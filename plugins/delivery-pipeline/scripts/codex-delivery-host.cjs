@@ -2005,6 +2005,26 @@ function repairIssueSnapshot(inventory) {
   return signatures.snapshot(findings);
 }
 
+// @contract: the actionable inventory is a subset of feedback.inventory, so a subject records it once, by ordered IDs.
+function compactActionableFeedback(normalized) {
+  const { inventory, ...rest } = normalized;
+  return Object.freeze({ ...rest, inventory_ids: inventory.map(item => item.id), inventory_sha256: sha256(canonical(inventory)) });
+}
+
+function actionableInventory(subject) {
+  const actionable = subject.actionable_feedback;
+  if (!object(actionable)) return subject.feedback.inventory;
+  if (Array.isArray(actionable.inventory)) return actionable.inventory;
+  const ids = actionable.inventory_ids;
+  const byId = new Map((Array.isArray(subject.feedback?.inventory) ? subject.feedback.inventory : []).map(item => [item.id, item]));
+  if (!Array.isArray(ids) || new Set(ids).size !== ids.length || ids.some(id => !byId.has(id)))
+    fail('STATE_RECORD_INVALID', 'actionable feedback references are missing, duplicated or outside the complete inventory');
+  const inventory = ids.map(id => byId.get(id));
+  if (sha256(canonical(inventory)) !== actionable.inventory_sha256)
+    fail('STATE_RECORD_INVALID', 'actionable feedback references no longer reconstruct the sealed inventory');
+  return inventory;
+}
+
 function prepareRepair(options, scope, context) {
   if (context.prompt !== undefined || context.task_prompt !== undefined || context.input !== undefined)
     fail('REPAIR_SUBJECT_REQUIRED', 'repair prompt is built by the host from canonical full feedback');
@@ -2037,7 +2057,7 @@ function prepareRepair(options, scope, context) {
       || normalized.coverage.some(row => row.dispatch_id === item.attempt.dispatch_id && !row.historical));
   const matching = known ? history.history.filter(item => {
     if (!eligible(item)) return false;
-    const prior = repairIssueSnapshot(item.attempt.subject.actionable_feedback?.inventory || item.attempt.subject.feedback.inventory);
+    const prior = repairIssueSnapshot(actionableInventory(item.attempt.subject));
     return prior.coverage.complete && prior.signatures.some(signature => issues.signatures.includes(signature));
   }) : history.history.filter((item, index) => index === 0 && eligible(item)
     && (item.attempt.normalized_feedback_digest || item.attempt.feedback_digest) === normalized.digest);
@@ -2050,7 +2070,7 @@ function prepareRepair(options, scope, context) {
     else fail('REPAIR_POLICY_EXHAUSTED', 'original completed deepest repair remains unresolved');
   }
   const subject = Object.freeze({ schema: 'shipyard.codex-repair-subject.v1', role: 'review-fix',
-    pr, evidence, live, feedback, actionable_feedback: normalized, signature, signature_state: signatureState,
+    pr, evidence, live, feedback, actionable_feedback: compactActionableFeedback(normalized), signature, signature_state: signatureState,
     prior_attempts: history.history.map(({ attempt }) => ({ dispatch_id: attempt.dispatch_id,
       feedback_digest: attempt.feedback_digest, receipt_sha256: attempt.receipt_sha256 || null,
       artifact_ref: attempt.artifact_ref, artifact_digest: attempt.artifact_digest,
@@ -2065,6 +2085,7 @@ function prepareRepair(options, scope, context) {
     + 'status (fixed/no-op/escalate), pushed=false (boolean), notes, hypothesis and review_dispositions. '
     + 'notes and hypothesis must be nonempty strings of at most 4096 bytes each; no additional fields are allowed. '
     + 'The complete final JSON must fit within 128 KiB without truncation. '
+    + 'actionable_feedback.inventory_ids lists every actionable feedback ID in order; each complete item is the feedback.inventory entry with that id. '
     + 'Historical action transition_sha256 references the complete entry in actionable_feedback.historical_transitions; '
     + 'these historical transitions grant no semantic credit. '
     + 'A coverage entry with feedback_evolved marks a comment its own author edited after that reply; judge its current body. '
@@ -2334,7 +2355,7 @@ function repairCompletion(completed, result, prepared, recorder) {
     prepared.commit.worktree, completed.last_agent_message));
   let output;
   try { output = JSON.parse(completed.last_agent_message); } catch { fail('REPAIR_COMPLETION_INVALID', 'repair completion is not complete JSON'); }
-  const inventory = prepared.repair.actionable_feedback?.inventory || prepared.repair.feedback.inventory;
+  const inventory = actionableInventory(prepared.repair);
   if (!object(output) || Object.keys(output).some(key => !['schema', 'id', 'pr', 'status', 'pushed', 'notes', 'hypothesis', 'review_dispositions'].includes(key)) || output.schema !== 'shipyard.repair-result.v1' || output.id !== prepared.commit.ticket
       || output.pr !== prepared.repair.pr || output.pushed !== false || !['fixed', 'no-op', 'escalate'].includes(output.status)
       || ['notes', 'hypothesis'].some(key => typeof output[key] !== 'string' || !output[key].trim() || Buffer.byteLength(output[key]) > 4096)
@@ -3983,6 +4004,8 @@ module.exports = Object.freeze({
   repairCoverageTransition,
   recheckHistoricalRepair,
   repairBaseEvolution,
+  compactActionableFeedback,
+  actionableInventory,
   repairSourceWalk,
   completeRepairFeedback,
   repairCommentEvolution,

@@ -36,6 +36,8 @@ const {
   repairCoverageTransition,
   recheckHistoricalRepair,
   repairBaseEvolution,
+  compactActionableFeedback,
+  actionableInventory,
   repairSourceWalk,
   runCli,
   validateArgs,
@@ -3707,7 +3709,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         assert.deepEqual(evolvedRows.map(item => item.feedback_id), [commentId]);
         assert.equal(evolvedRows[0].feedback_evolved.author, 'coderabbitai');
         assert.equal(evolvedRows[0].feedback_evolved.edits, 3);
-        const current = originalSecond.subject.actionable_feedback.inventory.find(item => item.id === commentId);
+        const current = actionableInventory(originalSecond.subject).find(item => item.id === commentId);
         assert.match(current.body, /Confirmed as addressed/);
         assert.equal(evolvedRows[0].feedback_evolved.to_sha256, current.body_sha256);
       }
@@ -3717,7 +3719,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         assert.deepEqual(originalSecond.subject.actionable_feedback.historical_dispatch_ids, [first.dispatch_id]);
         assert.ok(historicalCoverage.every(item => item.historical && item.semantic_credit === false
           && (!coveredSource || (item.source_transition.from === firstHead && item.source_transition.to === currentHead))));
-        assert.equal(originalSecond.subject.actionable_feedback.inventory.find(item => item.id === threadId).resolved, true);
+        assert.equal(actionableInventory(originalSecond.subject).find(item => item.id === threadId).resolved, true);
         if (evolution) {
           assert.ok(historicalCoverage.every(item => item.scope_transition
             && item.scope_transition.from.plan.sha256 !== item.scope_transition.to.plan.sha256));
@@ -3741,7 +3743,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         }
         if (locationMutation) {
           const originalThread = JSON.parse(retainedFiles[0].bytes).payload.feedback.inventory.find(item => item.id === threadId);
-          const currentThread = originalSecond.subject.actionable_feedback.inventory.find(item => item.id === threadId);
+          const currentThread = actionableInventory(originalSecond.subject).find(item => item.id === threadId);
           assert.equal(originalThread.line, 1653);
           assert.deepEqual(currentThread, { ...originalThread, line: feedback[0].line });
           const receiptDir = path.join(f.storageRoot, crypto.createHash('sha256').update(f.scope.run_id + '\0' + f.root).digest('hex'), 'receipts');
@@ -4236,6 +4238,38 @@ test('child merges the updated parent, the parent is squash-merged, the child im
   assert.throws(() => repairBaseEvolution({ execFileSync: () => JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
     headRefName: 'ticket/T-38-03', headRefOid: head(), baseRefName: 'main', mergeCommit: { oid: squash } } } } }) },
   prepared, { repo: 'acme/app' }, priorScope, currentScope), { code: 'REPAIR_SUBJECT_CHANGED' });
+});
+
+test('the repair subject records the actionable inventory once by ordered IDs, and the reader fails closed on any mismatch', () => {
+  const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+  const canonicalJson = value => JSON.stringify(value);
+  const body = n => 'Review finding ' + n + ': ' + 'source context line\n'.repeat(90);
+  const items = Array.from({ length: 155 }, (_, i) => {
+    const item = { kind: i % 3 ? 'thread-comment' : 'comment', id: 'feedback-' + i, body: body(i), author: 'coderabbitai', author_id: 'BOT' };
+    return { ...item, body_sha256: sha(item.body) };
+  });
+  const feedback = { repo: 'acme/app', inventory: items, digest: sha(canonicalJson(items)) };
+  const actionable = items.filter((_, i) => i % 10 !== 3);
+  const normalized = { inventory: actionable, digest: sha('normalized'), coverage: [], historical_dispatch_ids: [] };
+  const inline = { schema: 'shipyard.codex-repair-subject.v1', feedback, actionable_feedback: normalized };
+  const compact = { ...inline, actionable_feedback: compactActionableFeedback(normalized) };
+  const size = value => Buffer.byteLength(canonicalJson(value));
+  assert.ok(size(inline) > 512 * 1024, 'the inline subject is over the 512 KiB custody bound');
+  assert.ok(size(compact) < 512 * 1024, 'the compact subject fits the unchanged bound');
+  assert.equal(compact.actionable_feedback.inventory, undefined);
+  assert.deepEqual(compact.actionable_feedback.inventory_ids, actionable.map(item => item.id));
+  assert.equal(compact.actionable_feedback.digest, normalized.digest);
+  assert.deepEqual(actionableInventory(compact), actionable, 'the compact subject reconstructs the full actionable inventory');
+  assert.deepEqual(actionableInventory(inline), actionable, 'a legacy inline subject still reads');
+  assert.deepEqual(actionableInventory({ feedback }), items, 'a subject without actionable feedback reads the complete inventory');
+  const tamper = (mutate) => { const copy = JSON.parse(canonicalJson(compact)); mutate(copy); return copy; };
+  for (const altered of [
+    tamper(copy => { copy.actionable_feedback.inventory_ids.push('feedback-missing'); }),
+    tamper(copy => { copy.actionable_feedback.inventory_ids[1] = copy.actionable_feedback.inventory_ids[0]; }),
+    tamper(copy => { copy.feedback.inventory[0].body += ' edited'; }),
+    tamper(copy => { copy.actionable_feedback.inventory_sha256 = '0'.repeat(64); }),
+    tamper(copy => { delete copy.actionable_feedback.inventory_ids; }),
+  ]) assert.throws(() => actionableInventory(altered), { code: 'STATE_RECORD_INVALID' });
 });
 
 test('49 complete historical actions share authenticated transition bytes within unchanged custody bounds',
