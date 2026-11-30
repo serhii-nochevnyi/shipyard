@@ -176,4 +176,40 @@ test('(g) a second parent in another repository is not a diamond: the cross-repo
   assert.ok(!/non-primary/.test(s.blocked_reasons['T-90-02']));
 });
 
+suite('state-sync — a child of a parent merged into an open ticket branch keeps that branch as its base');
+
+function chain() {
+  return {
+    epics: { 90: { branch: EPIC } },
+    tickets: {
+      'T-90-01': row(1, []),
+      'T-90-04': row(4, []),
+      'T-90-05': row(5, ['T-90-01'], { primary_parent: 'T-90-01' }),
+    },
+    mode: 'epic-stacked',
+  };
+}
+
+test('(g) parent merged into an open ticket branch: the child base is that branch, not the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4)), pr(4, 4, 'OPEN', EPIC)], [B(4)]);
+  const s = state['T-90-05'];
+  assert.equal(state['T-90-01'].merged_into, B(4));
+  assert.equal(s.base, B(4), s.base_reason);
+  assert.match(s.base_reason, /MERGED into ticket\/T-90-04-t, whose ticket T-90-04 is still pr-open/);
+  assert.equal(s.ready, true, JSON.stringify(s));
+});
+
+test('(h) once the destination ticket lands in the epic, the child base is the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4)), pr(4, 4, 'MERGED', EPIC)], []);
+  assert.equal(state['T-90-05'].base, EPIC, state['T-90-05'].base_reason);
+});
+
+test('(i) a destination ticket that cannot be traced blocks instead of guessing the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4))], []);
+  const s = state['T-90-05'];
+  assert.equal(s.ready, false);
+  assert.ok(s.blocked_by.includes('T-90-01'), JSON.stringify(s));
+  assert.match(s.blocked_reasons['T-90-01'], /cannot be traced/);
+});
+
 done();

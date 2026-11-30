@@ -170,3 +170,34 @@ test('a parent merged into the integration branch without a retired-epic proof f
     assert.equal(mergedParentBase(child, value.state['T-43-17'], value.state['T-43-06']), null);
   }
 });
+
+function stackFixture(destinationStatus, boardBase) {
+  const value = fixture('merged', boardBase);
+  const destination = 'ticket/T-43-09-destination';
+  value.graph.tickets['T-43-09'] = { branch: destination, pr_base: 'epic/43', epic: 'epic/43', files: ['src/destination.js'] };
+  value.state['T-43-06'].merged_into = destination;
+  value.state['T-43-09'] = { branch: destination, status: destinationStatus,
+    ...(destinationStatus === 'merged' ? { merged_into: 'epic/43' } : {}) };
+  return { ...value, destination };
+}
+
+test('a parent merged into an open ticket branch resolves that branch, not the epic', () => {
+  const value = stackFixture('pr-open', 'ticket/T-43-09-destination');
+  assert.equal(resolveTicketBase({
+    ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+  }), value.destination);
+});
+
+test('a board that flattens that landing to the epic is refused', () => {
+  const value = stackFixture('pr-open', 'epic/43');
+  assert.throws(() => resolveTicketBase({
+    ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+  }), { code: 'BOARD_MISMATCH' });
+});
+
+test('once the destination ticket lands in the epic, the epic is the base again', () => {
+  const value = stackFixture('merged', 'epic/43');
+  assert.equal(resolveTicketBase({
+    ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+  }), 'epic/43');
+});

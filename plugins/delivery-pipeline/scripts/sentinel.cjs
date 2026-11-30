@@ -1436,6 +1436,8 @@ function mergeOne(id) {
   // MERGE path, not the tick: the conveyor's tick rate is state-sync's, and a
   // merge is rare next to a round of syncing.
   const epic = s.epic || t.epic;
+  // @contract: children follow the merged branch to where it actually landed, the epic or an open ticket branch.
+  const destination = pr.baseRefName || epic;
   if (epic) {
     // Candidates from both directions, so neither a graph without state nor
     // state without a graph edge is missed. The graph half is the fix; the state
@@ -1500,9 +1502,9 @@ function mergeOne(id) {
       }
       for (const row of rows) {
         if (row.baseRefName !== pr.headRefName) continue; // already retargeted, or never based here
-        const out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', epic], { tolerate: true });
+        const out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', destination], { tolerate: true });
         res.retargeted.push({
-          ticket: childId, pr: row.number, base: epic, from: row.from,
+          ticket: childId, pr: row.number, base: destination, from: row.from,
           ok: typeof out === 'string', error: typeof out === 'string' ? null : out.error,
         });
       }

@@ -1230,8 +1230,20 @@ for (const [id, t] of Object.entries(tickets)) {
       s.base = t.epic;
       s.base_reason = `no primary parent — a root ticket PRs into ${t.epic}`;
     } else if (ppState && ppState.status === 'merged') {
-      s.base = t.epic;
-      s.base_reason = `${pp} is MERGED, so its branch is no longer where work lands — the base is ${t.epic} (base-merge it in first to keep the review diff one slice)`;
+      const intoTicket = Boolean(ppState.merged_into) && ppState.merged_into !== t.epic
+        && Object.values(tickets).some((o) => o && o.branch === ppState.merged_into && repoOf(o) === repoOf(t));
+      const landing = intoTicket ? cascadeCarrier(pp, tickets, state, t.epic) : { landed: true };
+      if (landing.branch) {
+        s.base = landing.branch;
+        s.base_reason = `${pp} is MERGED into ${ppState.merged_into}, whose ticket ${landing.via} is still ${state[landing.via].status} — the base is ${landing.branch}; the sentinel retargets this PR onward when that one lands`;
+      } else if (landing.landed) {
+        s.base = t.epic;
+        s.base_reason = `${pp} is MERGED, so its branch is no longer where work lands — the base is ${t.epic} (base-merge it in first to keep the review diff one slice)`;
+      } else {
+        s.base = t.epic;
+        addBlocker(pp, `primary parent ${pp} is merged, but where it landed cannot be traced to ${t.epic} or a live ticket branch (${landing.reason})`);
+        s.base_reason = `${pp} is MERGED into an untraceable destination — no base is proposed until that is resolved`;
+      }
     } else if (!ppState) {
       s.base = t.epic;
       s.base_reason = `${pp}'s status could not be read (no entry in delivery state) — falling back to ${t.epic} rather than resolving a missing fact to a branch`;

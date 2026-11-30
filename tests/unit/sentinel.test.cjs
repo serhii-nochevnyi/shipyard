@@ -1692,6 +1692,30 @@ const cascadeMerge = (root, log, env) => JSON.parse(run(root, ['merge', 'T-P', '
   }),
 }).stdout).results[0];
 
+test('children of a parent merged into an open ticket branch follow it there, not to the epic', () => {
+  const log = logFile('cascade-stack');
+  const root = project({
+    tickets: {
+      'T-D': { phase: 24, branch: 'ticket/T-D', epic: 'epic/24-x' },
+      'T-P': { phase: 24, branch: 'ticket/T-P', epic: 'epic/24-x', primary_parent: 'T-D' },
+      'T-C': { phase: 24, branch: 'ticket/T-C', epic: 'epic/24-x', primary_parent: 'T-P' },
+    },
+    state: {
+      'T-D': inPhase(8, 'ticket/T-D', 'epic/24-x', 'epic/24-x'),
+      'T-P': inPhase(9, 'ticket/T-P', 'ticket/T-D', 'epic/24-x'),
+      'T-C': { status: 'branched', branch: 'ticket/T-C', epic: 'epic/24-x', ready: true },
+    },
+    config: epicConfig,
+  });
+  const r = JSON.parse(run(root, ['merge', 'T-P', '--json'], {
+    env: onPath(stubGh(), { STUB_BASE: 'ticket/T-D', STUB_HEAD: 'ticket/T-P', STUB_PR: '9', STUB_LOG: log,
+      STUB_CHILD_PRS: JSON.stringify([{ number: 78, baseRefName: 'ticket/T-P' }]) }),
+  }).stdout).results[0];
+  assert.strictEqual(r.merged, true, (r.blockers || []).join('; '));
+  assert.deepStrictEqual(r.retargeted.map((x) => [x.ticket, x.pr, x.base]), [['T-C', 78, 'ticket/T-D']]);
+  assert.ok(/pr edit 78 --base ticket\/T-D/.test(callsIn(log).join('\n')), callsIn(log).join('\n'));
+});
+
 test('a child whose PR the board has never seen is retargeted from the live query', () => {
   // As far as the board knows T-C is only branched — its PR is younger than the
   // last sync, which is precisely the case the cached loop could not see.

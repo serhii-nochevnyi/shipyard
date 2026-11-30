@@ -133,7 +133,10 @@ function limbRemedy(id, base, limbId, ctx = {}) {
   const s = ((state || {})[id]) || {};
   const t = ((tickets || {})[id]) || {};
   const repo = s.repo || null;
-  const epicOf = s.epic || t.epic;
+  const epic = s.epic || t.epic;
+  const { cascadeCarrier } = require('./diamond-parents.cjs');
+  const landing = epic ? cascadeCarrier(limbId, tickets || {}, state || {}, epic) : {};
+  const epicOf = landing.branch || epic;
   return `base "${base}" is ${limbId}, whose ticket is already MERGED — the branch survives the squash but ` +
     `its content is in ${epicOf || 'the epic'}, so landing here would strand this work on a limb nothing merges ` +
     `onward (PR #52). Retarget it${epicOf ? ` onto ${epicOf}` : ''} and bring the base in, then it lands: ` +
