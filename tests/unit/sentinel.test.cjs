@@ -1028,6 +1028,33 @@ test('the parent has MERGED → the SAME PR is refused, and the refusal is a com
   assert.ok(!('reachability' in r), `nothing was merged, so nothing is asserted about the epic: ${JSON.stringify(r.reachability)}`);
 });
 
+const dmTickets = {
+  'T-DM-P': { phase: '21', branch: 'ticket/T-DM-P', epic: 'epic/21-x' },
+  'T-DM-Q': { phase: '21', branch: 'ticket/T-DM-Q', epic: 'epic/21-x' },
+  'T-DM-C': { phase: '21', branch: 'ticket/T-DM-C', epic: 'epic/21-x', depends_on: ['T-DM-P', 'T-DM-Q'], primary_parent: 'T-DM-P' },
+};
+const dmState = (qStatus) => ({
+  'T-DM-P': { status: 'merged', pr: 31, merged_into: 'epic/21-x', branch: 'ticket/T-DM-P' },
+  'T-DM-Q': { ...openGreen(32, 'ticket/T-DM-Q', 'epic/21-x'), status: qStatus, ...(qStatus === 'merged' ? { merged_into: 'epic/21-x' } : {}) },
+  'T-DM-C': openGreen(33, 'ticket/T-DM-C', 'epic/21-x'),
+});
+const dmEnv = () => onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-DM-C', STUB_PR: '33' });
+
+test('a cascaded diamond child is refused until its non-primary parent lands, and duty says wait-parent', () => {
+  const root = project({ tickets: dmTickets, state: dmState('pr-open'), config: epicConfig });
+  const r = JSON.parse(run(root, ['merge', 'T-DM-C', '--json'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(r.merged, false);
+  assert.ok(/non-primary parent T-DM-Q/.test(r.blockers.join('; ')), r.blockers.join('; '));
+  const byId = Object.fromEntries(JSON.parse(run(root, ['duty', '--json']).stdout).items.map((i) => [i.ticket, i]));
+  assert.strictEqual(byId['T-DM-C'].action, 'wait-parent', byId['T-DM-C'].why);
+});
+
+test('the same child is mergeable once its non-primary parent is in the epic', () => {
+  const root = project({ tickets: dmTickets, state: dmState('merged'), config: epicConfig });
+  const r = JSON.parse(run(root, ['merge', 'T-DM-C', '--json', '--dry-run'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
+});
+
 test('duty does not hand out a merge the gate above would refuse', () => {
   // Found by arch-review on this same ticket: the gate above refuses a limb
   // base, but `dutyItems()` had no matching arm, so it kept answering `merge`

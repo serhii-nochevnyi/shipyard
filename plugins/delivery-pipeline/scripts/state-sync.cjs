@@ -70,7 +70,7 @@ const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resol
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
 // verdict the board and the guard must agree on cannot be held by three copies.
 const { readGate } = require(path.join(__dirname, 'gate-trailer.cjs'));
-const { nonPrimaryParents, landedInEpic } = require(path.join(__dirname, 'diamond-parents.cjs'));
+const { nonPrimaryParents, cascadeCarrier } = require(path.join(__dirname, 'diamond-parents.cjs'));
 const { retiredEpicProof, retiredEpicBase } = require(path.join(__dirname, 'ticket-base.cjs'));
 const { readCapacitySnapshot } = require(path.join(__dirname, 'capacity-lease.cjs'));
 
@@ -1212,12 +1212,16 @@ for (const [id, t] of Object.entries(tickets)) {
     // exist in this ticket's repo — `gh pr create --base` would just fail.
     const pp = t.primary_parent && repoOf(tickets[t.primary_parent]) === repoOf(t) ? t.primary_parent : null;
     const diamond = nonPrimaryParents(id, tickets).filter((d) => state[d]);
+    const cascade = [];
     for (const d of diamond) {
-      const l = landedInEpic(d, tickets, state, t.epic);
-      if (!l.landed) {
-        addBlocker(d, `non-primary parent ${d} is ${state[d].status} — ${id}'s worktree is cut from ${t.primary_parent} ` +
-          `and receives ${d} only through ${t.epic}; ${d} must merge into ${t.epic} first (${l.reason})`);
+      const carrier = cascadeCarrier(d, tickets, state, t.epic);
+      if (carrier.landed) continue;
+      if (carrier.branch) {
+        cascade.push({ parent: d, branch: carrier.branch });
+        continue;
       }
+      addBlocker(d, `non-primary parent ${d} is ${state[d].status} — ${id}'s worktree is cut from ${t.primary_parent} ` +
+        `and receives ${d} through ${t.epic} or a live branch carrying it; neither exists yet (${carrier.reason})`);
     }
     const ppState = pp ? state[pp] : null;
     const ppBranch = pp && tickets[pp] ? tickets[pp].branch : null;
@@ -1263,6 +1267,12 @@ for (const [id, t] of Object.entries(tickets)) {
     if (diamond.length && blockers.length === 0) {
       s.base_merge = t.epic;
       s.base_reason += `; ticket-worktree.sh create merges ${t.epic} in for non-primary parent(s) ${diamond.join(', ')}`;
+      const carried = [...new Set(cascade.map((c) => c.branch).filter((branch) => branch !== s.base))];
+      if (carried.length) {
+        s.cascade_merge = carried;
+        s.base_reason += `; cascade: ${cascade.map((c) => `${c.parent} via ${c.branch}`).join(', ')} merged in now, `
+          + `and the PR merges only after ${cascade.map((c) => c.parent).join(', ')} land in ${t.epic}`;
+      }
     }
 
     // The sentinel's mandate boundary, computed rather than judged: `stacked`

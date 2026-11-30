@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { parse, owns } = require('./path-owner.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
-const { scopeBase } = require('./diamond-parents.cjs');
+const { scopeBase, cascadeRefs } = require('./diamond-parents.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { SCRATCH_FILES, isScratch } = require('./conveyor-scratch.cjs');
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
@@ -166,11 +166,12 @@ function diamondTree(root, base, expectedBranch, env, graphDir) {
   } catch {
     return null;
   }
-  const row = Object.values(tickets).find((candidate) => candidate && candidate.branch === expectedBranch);
+  const id = Object.keys(tickets).find((key) => tickets[key] && tickets[key].branch === expectedBranch);
+  const row = id ? tickets[id] : null;
   if (!row) return null;
   let measured;
   try {
-    measured = scopeBase({ root, base, row, tickets, env });
+    measured = scopeBase({ root, base, row, tickets, env, cascade: cascadeRefs(id, tickets, dir) });
   } catch (error) {
     fail(error.message);
   }

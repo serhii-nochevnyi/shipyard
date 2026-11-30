@@ -36,7 +36,7 @@ const TICKETS = {
 };
 
 let sequence = 0;
-function project({ conflict = false } = {}) {
+function project({ conflict = false, carrier = false } = {}) {
   const dir = path.join(workspace, `p${++sequence}`);
   const origin = path.join(dir, 'origin.git');
   const seed = path.join(dir, 'seed');
@@ -47,19 +47,32 @@ function project({ conflict = false } = {}) {
   write(seed, 'shared.txt', 'one\n');
   commitAll(seed, 'root');
   git(seed, 'checkout', '-qb', EPIC);
-  write(seed, 'b.txt', 'b\n');
-  if (conflict) write(seed, 'shared.txt', 'epic\n');
-  commitAll(seed, 'T-90-02 lands');
+  if (carrier) {
+    write(seed, 'epic.txt', 'epic\n');
+    commitAll(seed, 'epic moves');
+    git(seed, 'checkout', '-qb', B(2), 'main');
+    write(seed, 'b.txt', 'b\n');
+    commitAll(seed, 'T-90-02 on its own branch');
+  } else {
+    write(seed, 'b.txt', 'b\n');
+    if (conflict) write(seed, 'shared.txt', 'epic\n');
+    commitAll(seed, 'T-90-02 lands');
+  }
   git(seed, 'checkout', '-qb', B(1), 'main');
   write(seed, 'a.txt', 'a\n');
   if (conflict) write(seed, 'shared.txt', 'primary\n');
   commitAll(seed, 'T-90-01');
   git(seed, 'remote', 'add', 'origin', origin);
-  git(seed, 'push', '-q', 'origin', 'main', EPIC, B(1));
+  git(seed, 'push', '-q', 'origin', 'main', EPIC, B(1), ...(carrier ? [B(2)] : []));
   git(dir, 'clone', '-q', origin, clone);
   const graph = path.join(clone, '.planning', 'graph');
   fs.mkdirSync(graph, { recursive: true });
   fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ epics: { 90: { branch: EPIC } }, tickets: TICKETS }));
+  if (carrier) {
+    fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({
+      'T-90-03': { status: 'pending', base: B(1), base_merge: EPIC, cascade_merge: [B(2), 'feature/not-a-ticket'] },
+    }));
+  }
   fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '.planning/\n');
   return { dir, clone, graph, wtRoot: path.join(dir, 'wt') };
 }
@@ -145,6 +158,28 @@ test('a non-diamond ticket is cut without a merge', () => {
   const wt = r.stdout.trim();
   assert.equal(git(wt, 'rev-parse', 'HEAD'), git(p.clone, 'rev-parse', `origin/${EPIC}`));
   assert.ok(!/base-merged/.test(r.stderr));
+});
+
+test('a cascaded child also merges the live branch carrying its non-primary parent', () => {
+  const p = project({ carrier: true });
+  const r = create(p, 'T-90-03', B(3), B(1));
+  assert.equal(r.status, 0, r.stderr);
+  const wt = r.stdout.trim();
+  assert.ok(fs.existsSync(path.join(wt, 'b.txt')), 'the carrier branch content is in the tree');
+  assert.ok(fs.existsSync(path.join(wt, 'epic.txt')), 'the epic is in the tree');
+  assert.equal(spawnSync('git', ['-C', wt, 'merge-base', '--is-ancestor', `origin/${B(2)}`, 'HEAD']).status, 0);
+  assert.match(r.stderr, /cascade-merged ticket\/T-90-02-t \([0-9a-f]{7}\)/);
+  assert.ok(!/not-a-ticket/.test(r.stderr), 'a listed branch outside the stack is ignored');
+  write(wt, 'c.txt', 'c\n');
+  commitAll(wt, 'child work');
+  const gate = scopeGate(p, wt, 'T-90-03', B(1));
+  assert.equal(gate.status, 0, gate.stderr + gate.stdout);
+  const out = JSON.parse(gate.stdout);
+  assert.deepEqual(out.outside, [], 'b.txt and epic.txt are not the child\'s changes');
+  assert.deepEqual(out.cascade, [`origin/${B(2)}`]);
+  git(wt, 'reset', '-q', '--soft', 'HEAD~1');
+  const message = finalize(p, wt, 'T-90-03', `origin/${B(1)}`);
+  assert.ok(!/out-of-scope|diamond scope base/.test(String(message || '')), String(message));
 });
 
 suite('scope-gate.cjs and the finalizer measure a diamond child against base ⊕ epic');

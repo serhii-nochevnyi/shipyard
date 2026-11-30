@@ -58,7 +58,7 @@ const requestedBase = flag('base');
 // own. Today the main loop calls this from the project, so it worked by luck of
 // the caller rather than by construction.
 const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
-const { tickets } = loadTickets(argv, worktree, 'scope-gate');
+const { tickets, graphDir } = loadTickets(argv, worktree, 'scope-gate');
 
 // origin/<base> when it exists, for the same reason as base-merge — measured
 // against a bare stale local epic, this gate flagged the parent's files as a
@@ -97,10 +97,10 @@ if (unanswerable.length) {
 
 const covered = (p) => declared.some((d) => owns(d, p));
 
-const { scopeBase } = require(path.join(__dirname, 'diamond-parents.cjs'));
+const { scopeBase, cascadeRefs } = require(path.join(__dirname, 'diamond-parents.cjs'));
 let measured;
 try {
-  measured = scopeBase({ root: worktree, base, row: t, tickets });
+  measured = scopeBase({ root: worktree, base, row: t, tickets, cascade: cascadeRefs(ticket, tickets, graphDir) });
 } catch (e) {
   fail(e.message);
 }
@@ -122,7 +122,10 @@ try {
 
 const outside = changed.filter((p) => !covered(p));
 const result = { ticket, base, requested_base: requestedBase, worktree, changed: changed.length, declared, outside };
-if (measured.kind === 'tree') result.diamond_epic = measured.epic;
+if (measured.kind === 'tree') {
+  result.diamond_epic = measured.epic;
+  if (measured.cascade && measured.cascade.length) result.cascade = measured.cascade;
+}
 
 if (asJson) {
   console.log(JSON.stringify(result, null, 2));

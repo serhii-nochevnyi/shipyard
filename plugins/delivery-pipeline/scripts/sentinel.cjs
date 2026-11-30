@@ -64,6 +64,8 @@ const {
   parentIsMoving: parentIsMovingIn,
   limbBaseOf: limbBaseOfIn,
   limbRemedy: limbRemedyIn,
+  diamondHoldOf: diamondHoldIn,
+  diamondHoldWhy,
 } = require(path.join(__dirname, 'parent-moving.cjs'));
 
 function currentReviewAdmission(input) {
@@ -840,6 +842,7 @@ const heldForNoCi = (checks) => noCiHold(checks, { autoMerge: AUTO_MERGE, mergeW
 // `pr.baseRefName` from the live view.
 const limbBaseOf = (id, base) => limbBaseOfIn(id, base, { tickets, state });
 const limbRemedy = (id, base, limbId) => limbRemedyIn(id, base, limbId, { tickets, state });
+const diamondHold = (id) => diamondHoldIn(id, { tickets, state });
 
 function dutyItems() {
   const items = [];
@@ -1012,6 +1015,9 @@ function dutyItems() {
           + 'Landing now would rewrite the diff that person is reading; it merges once they land theirs.'
         : `green + conform, but its base is ${cpParent} — a pre-authorized human_checkpoint PR still open. `
           + 'Nobody is reading it, but it lands first; this one follows once it does.';
+    } else if (AUTO_MERGE && s.merge_scope === 'stacked' && diamondHold(id)) {
+      item.action = 'wait-parent';
+      item.why = `green + conform, but its ${diamondHoldWhy(diamondHold(id), s.epic || (tickets[id] || {}).epic)}`;
     } else if (AUTO_MERGE && s.merge_scope === 'stacked' && heldForNoCi(c)) {
       // Ready in every other respect, and nothing verified it. `mergeOne` refuses
       // this against LIVE GitHub; the duty says so first, so the guard is not
@@ -1284,6 +1290,9 @@ function mergeOne(id) {
     const limbId = limbBaseOf(id, baseObj.branch || pr.baseRefName);
     if (limbId) return block(limbRemedy(id, pr.baseRefName, limbId));
   }
+
+  const hold = diamondHold(id);
+  if (hold) return block(diamondHoldWhy(hold, (state[id] || {}).epic || (tickets[id] || {}).epic));
 
   if (pr.reviewDecision === 'CHANGES_REQUESTED') return block('review decision is CHANGES_REQUESTED');
 

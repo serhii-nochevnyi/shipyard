@@ -167,7 +167,9 @@ ways runs have broken this rule:
 
 The cascade produces motion even in chains: once a ticket's PR is `pr-open` or
 `branched`, its children become `ready` — after each state-sync pick them up and
-execute them without waiting for a merge or a new command. A single
+execute them without waiting for a merge or a new command. Whenever the work can
+continue from a live branch, it does: never hold a ticket for a merge that only
+its own merge depends on. A single
 `/shipyard:deliver` run must exhaust the entire reachable graph. Human gates
 (high-risk approval, adr-outdated, merge) are parking "on a human": mark
 "awaiting human", continue, and tally at the end.
@@ -459,9 +461,10 @@ node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/jira-project.cjs plan --
 ```
 
 `enabled: false`, or an empty `items` — the ordinary outcome — is ONE line and
-nothing else (`jira_transitions` is empty by default, so it cannot fire
-unconfigured). Otherwise perform each emitted item as
-`${CLAUDE_PLUGIN_ROOT}/references/tracker.md` describes, then move on.
+nothing else. Only tickets bound to a Jira key are subjects, so a phase with no
+created or linked Jira issues plans nothing. With no `jira_transitions` configured
+the shipped map applies (`map_source: "default"`). Otherwise perform each emitted
+item as `${CLAUDE_PLUGIN_ROOT}/references/tracker.md` describes, then move on.
 
 **A pending projection is not actionable, and it is not a reason to block.** The
 watermark makes catch-up free: a skipped round costs one round of tracker lag.
@@ -643,6 +646,13 @@ blocked` before prompt construction, spawning or recording.
   direct-to-main it means the parent is not merged.
 - Cascade: a dependency needs a BRANCH, not a merge; selecting from the middle of
   the graph is legal, the root of the stack is the epic.
+- A ticket with several same-phase parents does not wait for its other parents to
+  merge. Its worktree is cut from the primary parent; `ticket-worktree.sh create`
+  merges in the epic, plus the live branch of every other parent that is not in the
+  epic yet (its own branch, or the open ticket branch it merged into). The ticket
+  executes, publishes and is reviewed now; only its MERGE waits until those parents
+  land in the epic (`waiting.parent`, or `waiting.human` behind a person). A parent
+  with no branch, or one whose branch cannot be traced, still blocks.
 
 ### Tracker eligibility read (only when `jira_todo_statuses` is non-empty)
 

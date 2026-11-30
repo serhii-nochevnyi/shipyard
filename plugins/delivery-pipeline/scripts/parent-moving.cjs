@@ -141,4 +141,15 @@ function limbRemedy(id, base, limbId, ctx = {}) {
     `then \`base-merge.cjs ${id} --worktree <p> --base ${epicOf || '<epic>'}\`, push.`;
 }
 
-module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy };
+function diamondHoldOf(id, ctx = {}) {
+  const { diamondHold } = require('./diamond-parents.cjs');
+  return diamondHold(id, ctx.tickets, ctx.state);
+}
+
+function diamondHoldWhy(hold, epic) {
+  const via = hold.via && hold.via !== hold.parent ? ` (carried by ${hold.via})` : '';
+  return `non-primary parent ${hold.parent}${via} is not in ${epic || 'the epic'} yet (${hold.reason}) — `
+    + 'merging now would carry its unreviewed work into this stack. It merges once that parent lands.';
+}
+
+module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy };

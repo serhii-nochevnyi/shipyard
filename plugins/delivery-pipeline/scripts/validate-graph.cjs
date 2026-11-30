@@ -723,7 +723,7 @@ for (const id of order) {
   }
   if (same.length > 1) {
     warnings.push(
-      `${id}: ${same.length} same-phase parents (${same.join(', ')}) — the cascade bases on ${t.primary_parent} only; the others land through the epic. Linearize the chain if ${id} needs every parent's code at once.`
+      `${id}: ${same.length} same-phase parents (${same.join(', ')}) — the cascade bases on ${t.primary_parent}; each other parent is merged in from the epic, or from its live branch while it is still open, and ${id} merges only after they land in the epic. Linearize the chain if ${id} needs every parent's code at once.`
     );
   }
   for (const d of same) {
