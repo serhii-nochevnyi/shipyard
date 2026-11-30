@@ -58,7 +58,7 @@ function mergedParentBase(row, board, parentState) {
   return !nonEmpty(row.epic) || parentState.merged_into === row.epic ? parentState.merged_into : null;
 }
 
-// @contract: a parent merged into another open ticket branch of the same stack lands where that branch lives.
+// @contract: a parent merged into an open stack branch lands where that branch lives.
 function stackLanding(parentId, row, tickets, stateMap) {
   const into = stateMap[parentId] && stateMap[parentId].merged_into;
   if (!nonEmpty(into) || into === row.epic) return null;

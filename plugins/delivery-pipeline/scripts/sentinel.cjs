@@ -1436,7 +1436,7 @@ function mergeOne(id) {
   // MERGE path, not the tick: the conveyor's tick rate is state-sync's, and a
   // merge is rare next to a round of syncing.
   const epic = s.epic || t.epic;
-  // @contract: children follow the merged branch to where it actually landed, the epic or an open ticket branch.
+  // @contract: children follow the merged branch to where it landed: the epic or an open stack branch.
   const destination = pr.baseRefName || epic;
   if (epic) {
     // Candidates from both directions, so neither a graph without state nor
