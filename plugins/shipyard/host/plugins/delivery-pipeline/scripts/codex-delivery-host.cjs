@@ -50,7 +50,7 @@ const VERIFICATION_SCHEMA = 'shipyard.verification-record.v1';
 const FINALIZATION_SCHEMA = 'shipyard.finalization-record.v1';
 const ENVELOPE_FORMAT = 'shipyard.host-authenticated.v1';
 const KEY_BYTES = 32;
-const MAX_STATE_BYTES = 1024 * 1024;
+const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const DOWNSTREAM_GATES = Object.freeze(['ci', 'review']);
 const REQUIRED_RESEARCH_LINES = Object.freeze(['system-state', 'alternatives', 'constraints', 'risks']);
 const MAX_RESEARCH_HANDBACK_BYTES = 16 * 1024;
@@ -1111,17 +1111,24 @@ function executorPreflight(options, scope, expectedPlanSha256) {
   return Object.freeze({ ...prepared, verificationAllowList, verificationAssignment });
 }
 
-const MAX_REPAIR_FEEDBACK_BYTES = 512 * 1024;
-const MAX_REPAIR_PAGES = 100;
+// @contract: each repair feedback budget is separate, and an exhausted one is named with the observed counts.
+const MAX_REPAIR_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_REPAIR_BODY_BYTES = 256 * 1024;
+const MAX_REPAIR_ARCHIVE_BYTES = 1536 * 1024;
+const MAX_REPAIR_REQUESTS = 1000;
+const MAX_REPAIR_CONNECTION_PAGES = 100;
 const MAX_REPAIR_ITEMS = 4096;
+const MAX_REPAIR_SUBJECT_BYTES = 1536 * 1024;
+const MAX_REPAIR_PROMPT_BYTES = 2 * 1024 * 1024;
 
 function repairCommand(options, worktree, argv, snapshot = false) {
   let raw;
   try { raw = (options.execFileSync || execFileSync)('gh', argv, {
-    cwd: worktree, encoding: 'utf8', timeout: 30000, maxBuffer: MAX_REPAIR_FEEDBACK_BYTES + 1,
+    cwd: worktree, encoding: 'utf8', timeout: 30000, maxBuffer: MAX_REPAIR_RESPONSE_BYTES + 1,
     stdio: ['ignore', 'pipe', 'pipe'],
   }); } catch (error) { fail('REPAIR_FEEDBACK_UNAVAILABLE', 'original GitHub response failed: ' + String(error.stderr || error.message)); }
-  if (Buffer.byteLength(raw) > MAX_REPAIR_FEEDBACK_BYTES) fail('REPAIR_FEEDBACK_OVERFLOW', 'original GitHub response exceeds bound');
+  if (Buffer.byteLength(raw) > MAX_REPAIR_RESPONSE_BYTES)
+    fail('REPAIR_FEEDBACK_OVERFLOW', 'response budget exhausted: one GitHub response exceeds ' + MAX_REPAIR_RESPONSE_BYTES + ' bytes');
   let value;
   try { value = JSON.parse(raw); } catch { fail('REPAIR_FEEDBACK_UNAVAILABLE', 'original GitHub response is not complete JSON'); }
   if (!object(value) || value.errors?.length) fail('REPAIR_FEEDBACK_UNAVAILABLE', 'original GitHub response reports errors');
@@ -1219,21 +1226,28 @@ function completeRepairFeedback(options, prepared, pr) {
     fail('REPAIR_SUBJECT_CHANGED', 'actual repository identity is unavailable');
   const [owner, name] = repo.split('/');
   const inventory = [], seen = new Set(), pages = [];
+  let requests = 0, archiveBytes = 2;
+  const exhausted = (budget, limit) => fail('REPAIR_FEEDBACK_OVERFLOW', budget + ' budget exhausted (limit ' + limit
+    + '); observed ' + inventory.length + ' items, ' + requests + ' requests, ' + archiveBytes + ' archive bytes');
   const add = (kind, node, extra = {}) => {
     if (!object(node) || typeof node.id !== 'string' || !node.id || node.id.length > 256
-        || typeof node.body !== 'string' || node.body_truncated === true || node.truncated === true || seen.has(node.id) || inventory.length >= MAX_REPAIR_ITEMS)
-      fail('REPAIR_FEEDBACK_INVALID', 'full feedback has missing, duplicate or overflowing identities/bodies');
+        || typeof node.body !== 'string' || node.body_truncated === true || node.truncated === true || seen.has(node.id))
+      fail('REPAIR_FEEDBACK_INVALID', 'full feedback has missing, duplicate or truncated identities/bodies');
+    if (inventory.length >= MAX_REPAIR_ITEMS) exhausted('item', MAX_REPAIR_ITEMS);
+    if (Buffer.byteLength(node.body) > MAX_REPAIR_BODY_BYTES) exhausted('body (' + node.id + ')', MAX_REPAIR_BODY_BYTES);
     seen.add(node.id);
-    inventory.push({ kind, id: node.id, body: node.body, body_sha256: sha256(node.body),
-      author: node.author?.login || null, author_id: node.author?.id || null, ...extra });
-    if (Buffer.byteLength(canonical(inventory)) > MAX_REPAIR_FEEDBACK_BYTES)
-      fail('REPAIR_FEEDBACK_OVERFLOW', 'full feedback exceeds finite bound');
+    const entry = { kind, id: node.id, body: node.body, body_sha256: sha256(node.body),
+      author: node.author?.login || null, author_id: node.author?.id || null, ...extra };
+    inventory.push(entry);
+    archiveBytes += Buffer.byteLength(canonical(entry)) + 1;
+    if (archiveBytes > MAX_REPAIR_ARCHIVE_BYTES) exhausted('archive', MAX_REPAIR_ARCHIVE_BYTES);
   };
-  const paginate = (field, query, select, extra = {}) => {
-    let cursor = null;
-    const cursors = new Set();
-    for (let page = 0; page < MAX_REPAIR_PAGES; page++) {
-      if (pages.length >= MAX_REPAIR_PAGES) fail('REPAIR_FEEDBACK_OVERFLOW', 'complete inventory exceeded its global pagination bound');
+  const paginate = (field, query, select, extra = {}, start = null) => {
+    let cursor = start;
+    const cursors = new Set(start ? [start] : []);
+    for (let page = start ? 1 : 0; page < MAX_REPAIR_CONNECTION_PAGES; page++) {
+      if (requests >= MAX_REPAIR_REQUESTS) exhausted('request', MAX_REPAIR_REQUESTS);
+      requests++;
       const value = repairCommand(options, worktree, ['api', 'graphql', '-f', 'query=' + query,
         ...(field === 'thread-comments' ? [] : ['-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + pr]),
         ...(cursor ? ['-f', 'cursor=' + cursor] : []),
@@ -1249,8 +1263,22 @@ function completeRepairFeedback(options, prepared, pr) {
             fail('REPAIR_FEEDBACK_INVALID', 'review thread identity is incomplete');
           add('thread', { id: node.id, body: '' }, { resolved: node.isResolved, path: node.path || null,
             line: node.line ?? null, original_line: node.originalLine || null });
-          paginate('thread-comments', 'query($cursor:String,$id:ID!){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$cursor){nodes{id body author{login ... on Node{id}}} pageInfo{hasNextPage endCursor}}}}}',
-            response => response.data?.node?.comments, { id: node.id });
+          const threadComments = 'query($cursor:String,$id:ID!){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$cursor){nodes{id body author{login ... on Node{id}}} pageInfo{hasNextPage endCursor}}}}}';
+          const embedded = node.comments;
+          if (embedded === undefined) {
+            paginate('thread-comments', threadComments, response => response.data?.node?.comments, { id: node.id });
+            continue;
+          }
+          if (!object(embedded) || !Array.isArray(embedded.nodes) || embedded.nodes.length > 100 || embedded.truncated === true
+              || !object(embedded.pageInfo) || typeof embedded.pageInfo.hasNextPage !== 'boolean')
+            fail('REPAIR_FEEDBACK_INVALID', 'full feedback pagination is incomplete');
+          for (const comment of embedded.nodes) add('thread-comment', comment, { thread_id: node.id });
+          if (embedded.pageInfo.hasNextPage) {
+            const next = embedded.pageInfo.endCursor;
+            if (!embedded.nodes.length || typeof next !== 'string' || !next)
+              fail('REPAIR_FEEDBACK_INVALID', 'full feedback pagination stalled');
+            paginate('thread-comments', threadComments, response => response.data?.node?.comments, { id: node.id }, next);
+          }
         } else add(field === 'thread-comments' ? 'thread-comment' : field, node,
           field === 'thread-comments' ? { thread_id: extra.id } : field === 'review' ? { state: node.state } : {});
       }
@@ -1260,17 +1288,18 @@ function completeRepairFeedback(options, prepared, pr) {
         fail('REPAIR_FEEDBACK_INVALID', 'full feedback pagination stalled');
       cursors.add(next); cursor = next;
     }
-    fail('REPAIR_FEEDBACK_OVERFLOW', 'full feedback pagination exceeds finite bound');
+    exhausted('connection page (' + field + ')', MAX_REPAIR_CONNECTION_PAGES);
   };
   const originalPr = repairCommand(options, worktree, ['api', 'graphql', '-f',
     'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id body title}}}',
     '-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + pr]).data?.repository?.pullRequest;
   if (!object(originalPr) || typeof originalPr.title !== 'string') fail('REPAIR_FEEDBACK_INVALID', 'complete original PR body/title is unavailable');
   add('pr-body', originalPr, { title: originalPr.title });
-  for (const [field, nativeField, nodeFields] of [['threads', 'reviewThreads', 'id isResolved path line originalLine'],
+  for (const [field, nativeField, nodeFields] of [['threads', 'reviewThreads',
+    'id isResolved path line originalLine comments(first:20){nodes{id body author{login ... on Node{id}}} pageInfo{hasNextPage endCursor}}'],
     ['comment', 'comments', 'id body author{login ... on Node{id}}'], ['review', 'reviews', 'id body state author{login ... on Node{id}}']]) {
     paginate(field, 'query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){'
-      + nativeField + '(first:100,after:$cursor){nodes{' + nodeFields + '} pageInfo{hasNextPage endCursor}}}}}',
+      + nativeField + '(first:' + (field === 'threads' ? 50 : 100) + ',after:$cursor){nodes{' + nodeFields + '} pageInfo{hasNextPage endCursor}}}}}',
       value => value.data?.repository?.pullRequest?.[nativeField]);
   }
   const sorted = inventory.sort((a, b) => a.id.localeCompare(b.id));
@@ -2095,8 +2124,12 @@ function prepareRepair(options, scope, context) {
     + 'reply-and-resolve is forbidden for ALL findings in that result, including findings individually repaired. Escalations remain unresolved.\n'
     + canonical({ subject, files_modified: prepared.commit.files_modified })
     + planDeliveryBlock(prepared.delivery, prepared.plan.path) + verificationAssignmentBlock(prepared.verificationAssignment);
-  if (Buffer.byteLength(prompt) > MAX_STATE_BYTES || Buffer.byteLength(canonical(subject)) > MAX_STATE_BYTES / 2)
-    fail('REPAIR_FEEDBACK_OVERFLOW', 'complete repair inventory and predecessor reasoning exceed host custody bounds');
+  const subjectBytes = Buffer.byteLength(canonical(subject)), promptBytes = Buffer.byteLength(prompt);
+  if (subjectBytes > MAX_REPAIR_SUBJECT_BYTES)
+    fail('REPAIR_FEEDBACK_OVERFLOW', 'subject budget exhausted: complete repair inventory and predecessor reasoning take '
+      + subjectBytes + ' of ' + MAX_REPAIR_SUBJECT_BYTES + ' bytes');
+  if (promptBytes > MAX_REPAIR_PROMPT_BYTES)
+    fail('REPAIR_FEEDBACK_OVERFLOW', 'prompt budget exhausted: the repair prompt takes ' + promptBytes + ' of ' + MAX_REPAIR_PROMPT_BYTES + ' bytes');
   const result = Object.freeze({ ...prepared, expectedRole: 'review-fix', repair: subject, prompt });
   repairPredecessors.set(result, { ...history, selected: previous });
   return result;
@@ -2488,7 +2521,7 @@ function performSignedRepairPublication(prepared, signed, options) {
     commit: artifact.commit, status: 'pending', subject: prepared.repair }, prepared.key)) + String.fromCharCode(10), { exclusive: true });
   const runner = options.execFileSync || execFileSync;
   try { runner('git', ['push', '--porcelain', 'origin', 'HEAD:refs/heads/' + prepared.commit.expectedBranch],
-    { cwd: prepared.commit.worktree, encoding: 'utf8', timeout: 120000, maxBuffer: MAX_REPAIR_FEEDBACK_BYTES }); }
+    { cwd: prepared.commit.worktree, encoding: 'utf8', timeout: 120000, maxBuffer: MAX_REPAIR_RESPONSE_BYTES }); }
   catch (error) { fail('REPAIR_PUBLICATION_PENDING', 'signed publication requires independent recovery: ' + error.message); }
   let live;
   try { live = repairLive(options, transitioned, prepared.repair.pr, { stage: 'post-push', staleHead: prepared.commit.expectedHead }); }

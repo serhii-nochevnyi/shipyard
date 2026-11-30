@@ -88,7 +88,7 @@ const { dispatchWhy, activeDispatches, agentIdOf } = require(path.join(__dirname
 // `actionable.merge` for exactly the PR `sentinel.cjs merge` declined, every
 // round, on a real phase.
 const {
-  movingParentOf, movingParentWhy, limbBaseOf, limbRemedy,
+  movingParentOf, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy,
 } = require(path.join(__dirname, 'parent-moving.cjs'));
 // The trailer's classification comes from its own module — the board and the
 // guard (sentinel.cjs) must never disagree about whether a verdict counts.
@@ -530,6 +530,7 @@ function computeFront(tickets, state, opts = {}) {
   const limbBase = (id) => limbBaseOf(
     id, ((state[id] || {}).pr_base || (state[id] || {}).base || null), { tickets, state }
   );
+  const diamondHold = (id) => diamondHoldOf(id, { tickets, state });
 
   const actionable = { execute: [], publish: [], fix: [], finalize: [], merge: [] };
   const waiting = { ci: [], dispatched: [], parent: [], merge_human: [], human: [] };
@@ -759,6 +760,17 @@ function computeFront(tickets, state, opts = {}) {
         why[id] = needsHuman(tickets && tickets[parent])
           ? `PR #${s.pr}: green + conform, but its base is ${parent} — a human_checkpoint PR still open. It merges once that one lands.`
           : `PR #${s.pr}: green + conform, but its base is ${parent} — a pre-authorized human_checkpoint PR still open. Nobody is reading it, but it lands first; this one follows.`;
+      } else if (autoMerge && gateConform(s) && s.merge_scope === 'stacked' && diamondHold(id)) {
+        const hold = diamondHold(id);
+        const viaTicket = (tickets && tickets[hold.via]) || {};
+        const driven = !parkedForParent.has(hold.via) && !viaTicket.human_checkpoint;
+        if (driven) {
+          waiting.parent.push(id);
+          parentOf[id] = hold.via;
+        } else {
+          waiting.human.push(id);
+        }
+        why[id] = `PR #${s.pr}: green + conform, but its ${diamondHoldWhy(hold, s.epic || (tickets[id] || {}).epic)}`;
       } else if (autoMerge && gateConform(s) && s.merge_scope === 'stacked' && heldForNoCi(s)) {
         // Ready in every other respect, and nothing verified it. `sentinel.cjs
         // merge` refuses this against LIVE GitHub, so the board must not offer
