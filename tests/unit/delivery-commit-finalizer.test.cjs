@@ -453,7 +453,7 @@ test('finalization refuses a new directory that differs only in case from a trac
   fs.mkdirSync(path.join(repo, 'SRC'));
   fs.writeFileSync(path.join(repo, 'SRC', 'new.txt'), 'new\n');
   assert.throws(() => finalizeDeliveryCommit({ ...options, files_modified: ['src/*.txt', 'SRC/*.txt'] }),
-    /case-colliding paths: SRC\/new\.txt differs only in letter case from tracked SRC?/);
+    /case-colliding paths: SRC\/new\.txt differs only in letter case from tracked src$/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), options.expectedHead);
 });
 
