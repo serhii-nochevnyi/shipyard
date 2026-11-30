@@ -283,9 +283,6 @@ const TICKET_STATUSES = ['pending', 'branched', 'pr-open', 'merged'];
 // of a transition: the performing half looks up the offered transition whose
 // target status matches, because a workflow's transition names are not a stable
 // schema and its status names are.
-//
-// Malformed entries are SKIPPED with a warning, never half-honoured; a wholly
-// unusable value keeps the empty map, which means the projection is off.
 function normalizeJiraTransitions(value, warnings) {
   const items = typeof value === 'string'
     ? value.split(',')
@@ -682,8 +679,6 @@ const DEFAULTS = {
   // `delivery_pipeline` is merged over `pipeline` SHALLOWLY, so an object-valued
   // `jira` in one namespace replaces the other's wholesale and a nested knob
   // would vanish the moment a user set one key in the other place.
-  // EMPTY IS OFF, and empty is the default — the same posture as `fable: off`:
-  // silence is not consent to write into someone's tracker.
   jira_transitions: {},
   epic_jira: {},
   // Tracker status NAME allowlist for the eligibility gate. EMPTY IS OFF.
@@ -1095,8 +1090,6 @@ function loadConfig(root, options = {}) {
     }
     if (key === 'jira_transitions') {
       const map = normalizeJiraTransitions(value, warnings);
-      // A wholly unusable value keeps the empty map, which is the projection
-      // switched off — the safe direction for anything that writes to a tracker.
       if (map !== null) cfg.jira_transitions = map;
       continue;
     }

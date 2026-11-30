@@ -94,6 +94,28 @@ const ARGV = GRAPH_FLAG_AT === -1
   : ARGV_ALL.filter((_, i) => i !== GRAPH_FLAG_AT && i !== GRAPH_FLAG_AT + 1);
 
 const STORE_NAME = 'jira-projection.json';
+// @contract: projected only for tickets with a Jira key and no configured map.
+const DEFAULT_TRANSITIONS = Object.freeze({
+  branched: 'In Progress',
+  'pr-open': 'On Review|In Review|Code Review|Review',
+  merged: 'Done',
+});
+
+function targetsOf(value) {
+  return String(value).split('|').map((name) => name.trim()).filter(Boolean);
+}
+
+function laterStatuses(map, to) {
+  const later = TICKET_STATUSES.slice(TICKET_STATUSES.indexOf(to) + 1);
+  return [...new Set(later.flatMap((status) => (Object.prototype.hasOwnProperty.call(map, status) ? targetsOf(map[status]) : [])))];
+}
+
+function matchTarget(item, status) {
+  const wanted = String(status === undefined || status === null ? '' : status).trim().toLowerCase();
+  if (!wanted) return null;
+  const names = Array.isArray(item.target_statuses) ? item.target_statuses : [item.target_status];
+  return names.find((name) => name.toLowerCase() === wanted) || null;
+}
 
 function fail(msg) {
   process.stderr.write(`jira-project: ${msg}\n`);
@@ -441,8 +463,10 @@ function unreachableFor(ticket, store) {
  * The record T-29-05 writes, built HERE so the reader and the writer cannot
  * disagree about a field name. `ts` must be the plan item's `ts`.
  */
-function unreachableRecord({ to, ts, key = null, offered = null }) {
-  return { to, ts: ts || null, key, offered };
+function unreachableRecord({ to, ts, key = null, offered = null, current = null }) {
+  const record = { to, ts: ts || null, key, offered };
+  if (current) record.current = current;
+  return record;
 }
 
 /**
@@ -510,15 +534,9 @@ function planItems(dir = GRAPH_DIR) {
     out.reason = 'pipeline.jira.enabled is false';
     return out;
   }
-  const map = config.jira_transitions || {};
-  if (!Object.keys(map).length) {
-    out.enabled = false;
-    out.reason = 'pipeline.jira_transitions is empty, which is the projection switched off (the default)';
-    out.configuration_hint = { file: '.planning/config.json', pipeline: { jira_transitions: {
-      branched: 'In progress', 'pr-open': 'On review', merged: 'Done',
-    } }, note: 'Use status names available in your Jira workflow. Review the local projection plan before applying it.' };
-    return out;
-  }
+  const configured = config.jira_transitions || {};
+  out.map_source = Object.keys(configured).length ? 'configured' : 'default';
+  const map = out.map_source === 'configured' ? configured : DEFAULT_TRANSITIONS;
 
   // The subjects: tickets carrying a `delivery.jira` key. A ticket without one
   // is NOT a subject and NOT a warning — ADR-008 D1 says so in as many words.
@@ -566,8 +584,8 @@ function planItems(dir = GRAPH_DIR) {
   for (const [ticket, e] of latest) {
     // An unmapped `to` is skipped SILENTLY: an operator who mapped only `merged`
     // asked for only `merged`.
-    const target = Object.prototype.hasOwnProperty.call(map, e.to) ? map[e.to] : null;
-    if (!target) continue;
+    const targets = Object.prototype.hasOwnProperty.call(map, e.to) ? targetsOf(map[e.to]) : [];
+    if (!targets.length) continue;
     // Exactly-once and forward-only, in OUR order — T-29-03's single comparator.
     if (hasProjected(ticket, e.to, store)) continue;
     const wm = projectionOf(ticket, store);
@@ -579,7 +597,9 @@ function planItems(dir = GRAPH_DIR) {
       // chosen by `to`, never by `from`.
       from: (wm && wm.projected_to) || (earliest.get(ticket) || {}).from || null,
       to: e.to,
-      target_status: target,
+      target_status: targets[0],
+      target_statuses: targets,
+      later_statuses: laterStatuses(map, e.to),
       ts: e.ts || null,
     };
     if (unreachableSuppressed(item, store)) continue;
@@ -653,10 +673,17 @@ function recordProjection(opts = {}, dir = GRAPH_DIR) {
   if (!ticket || !key) {
     throw new Error('record needs a ticket and a tracker key: record <ticket> <key> --to <item-to> --transition-id <id> [--status <name>]');
   }
+  const already = opts.already === true;
+  if (already && transitionId) {
+    throw new Error(`${ticket}: --already records an issue that needed no transition — omit --transition-id`);
+  }
+  if (already && !String(opts.status || '').trim()) {
+    throw new Error(`${ticket}: --already needs --status with the issue's current status name as the evidence`);
+  }
   // THE REFUSAL. One check, in one place, on the path both the CLI and any
   // library caller take — delete it and a bare "done" advances the watermark,
   // which is the mutation this ticket is witnessed by.
-  if (!transitionId) {
+  if (!transitionId && !already) {
     throw new Error(
       `--transition-id is missing for ${ticket} — refusing to advance the watermark on an unevidenced transition.\n` +
       '  "I transitioned it" is not evidence; the id of the transition that was performed is.\n' +
@@ -678,18 +705,20 @@ function recordProjection(opts = {}, dir = GRAPH_DIR) {
     if (item.to !== opts.to) {
       throw new Error(`${ticket}: stale projection evidence for ${opts.to}; pending item is ${item.to} — re-plan before recording`);
     }
-    if (opts.status !== undefined && opts.status !== item.target_status) {
-      throw new Error(`${ticket}: reported target status does not match ${item.target_status} — refusing to record a different transition`);
+    const matched = opts.status === undefined ? item.target_status : matchTarget(item, opts.status);
+    if (!matched) {
+      throw new Error(`${ticket}: reported target status is not one of ${(item.target_statuses || [item.target_status]).join(', ')} — refusing to record a different transition`);
     }
-    const status = item.target_status;
+    const status = matched;
     const at = new Date().toISOString();
     const record = {
       projected_to: item.to,
       ts: at,
       key,
       status,
-      transition_id: transitionId,
+      transition_id: already ? null : transitionId,
     };
+    if (already) record.already_at_target = true;
     store.tickets[ticket] = record;
     // A report about a target that has since been reached is answered, so it
     // does not sit in the store outliving the question it was about.
@@ -703,7 +732,8 @@ function recordProjection(opts = {}, dir = GRAPH_DIR) {
       from: item.from,
       to: item.to,
       status,
-      transition_id: transitionId,
+      transition_id: already ? null : transitionId,
+      ...(already ? { already_at_target: true } : {}),
       by: 'jira-project',
     };
     return { written: true, record, item, event };
@@ -748,7 +778,7 @@ function recordUnreachable(opts = {}, dir = GRAPH_DIR) {
         '  target the planner never offered. A report at the wrong `to` suppresses nothing.'
       );
     }
-    const record = unreachableRecord({ to, ts: item.ts, key, offered: opts.offered || null });
+    const record = unreachableRecord({ to, ts: item.ts, key, offered: opts.offered || null, current: opts.current || null });
     if (!store[UNREACHABLE_KEY] || typeof store[UNREACHABLE_KEY] !== 'object') store[UNREACHABLE_KEY] = {};
     store[UNREACHABLE_KEY][ticket] = record;
     return { written: true, record, item };
@@ -757,7 +787,7 @@ function recordUnreachable(opts = {}, dir = GRAPH_DIR) {
 
 module.exports = {
   compareStatus, statusRank, hasProjected, markProjected, projectionOf, load,
-  planItems, readTransitions, statusChangesIn,
+  planItems, readTransitions, statusChangesIn, DEFAULT_TRANSITIONS, targetsOf, matchTarget,
   unreachableFor, unreachableRecord, unreachableSuppressed,
   recordProjection, recordUnreachable, pendingItemFor,
   TICKET_STATUSES, STORE_NAME, UNREACHABLE_KEY, GRAPH_DIR, ARGV,
@@ -797,7 +827,7 @@ if (require.main === module) {
         console.log(`${out.items.length} pending projection${out.items.length === 1 ? '' : 's'}:`);
         for (const it of out.items) {
           console.log(`  ${it.ticket} ${it.key}: ${it.from || '(nothing)'} -> ${it.to}` +
-            `  =>  target status ${JSON.stringify(it.target_status)}`);
+            `  =>  target status ${(it.target_statuses || [it.target_status]).map((n) => JSON.stringify(n)).join(' | ')}`);
         }
       }
     }
@@ -805,8 +835,8 @@ if (require.main === module) {
     // Enumerated rather than inferred from `--key value`, for the reason
     // escalation-record.cjs gives: a misspelt flag must be a refusal, not a
     // positional silently swallowed into the ticket id.
-    const VALUED = ['--transition-id', '--status', '--to', '--offered'];
-    const BOOLEAN = ['--unreachable', '--json'];
+    const VALUED = ['--transition-id', '--status', '--to', '--offered', '--current'];
+    const BOOLEAN = ['--unreachable', '--already', '--json'];
     const flags = {};
     const pos = [];
     for (let i = 0; i < rest.length; i++) {
@@ -829,27 +859,30 @@ if (require.main === module) {
     try {
       if (flags['--unreachable']) {
         const r = recordUnreachable(
-          { ticket, key, to: flags['--to'], offered: flags['--offered'] }, GRAPH_DIR
+          { ticket, key, to: flags['--to'], offered: flags['--offered'], current: flags['--current'] }, GRAPH_DIR
         );
         if (flags['--json']) {
           console.log(JSON.stringify(r.record, null, 2));
         } else {
           console.log(
             `${ticket} ${key}: "${r.record.to}" is not reachable — reported, watermark UNMOVED.\n` +
-            `  ${r.record.offered ? `offered: ${r.record.offered}\n  ` : ''}` +
+            `  ${r.record.current ? `current: ${r.record.current}\n  ` : ''}` +
+            `${r.record.offered ? `offered: ${r.record.offered}\n  ` : ''}` +
             'The item is withheld until a newer status_change for this ticket arrives; nothing retries.'
           );
         }
       } else {
         const r = recordProjection(
-          { ticket, key, to: flags['--to'], transition_id: flags['--transition-id'], status: flags['--status'] }, GRAPH_DIR
+          { ticket, key, to: flags['--to'], transition_id: flags['--transition-id'], status: flags['--status'],
+            already: flags['--already'] === true }, GRAPH_DIR
         );
         if (flags['--json']) {
           console.log(JSON.stringify(r.record, null, 2));
         } else {
           console.log(
             `${ticket} ${key}: projected to "${r.record.projected_to}" ` +
-            `(status ${JSON.stringify(r.record.status)}, transition ${r.record.transition_id}) — ` +
+            `(status ${JSON.stringify(r.record.status)}, ` +
+            `${r.record.already_at_target ? 'already at target' : `transition ${r.record.transition_id}`}) — ` +
             'watermark advanced and journalled.'
           );
         }
@@ -860,6 +893,7 @@ if (require.main === module) {
   } else {
     fail('usage: jira-project.cjs read|plan|record [--json] [--graph <dir>]\n' +
       '  record <ticket> <key> --to <item-to> --transition-id <id> [--status <name>]\n' +
-      '  record --unreachable <ticket> <key> --to <item-to> [--offered "<names>"]');
+      '  record --already <ticket> <key> --to <item-to> --status <current status name>\n' +
+      '  record --unreachable <ticket> <key> --to <item-to> [--offered "<names>"] [--current "<status>"]');
   }
 }

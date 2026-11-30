@@ -764,9 +764,16 @@ exports that ticket, its transitive dependencies and required epics/links. Omitt
 `--ticket` retains full-graph export. Descriptions are bounded to 12 KB and retain
 the complete source-plan pointer.
 
-Jira transitions are configured by target status **names**, rather than workflow
-transition IDs. Projection remains disabled until a map is configured; its local
-plan prints a configuration hint when the map is empty. For example:
+Jira statuses follow the delivery board for tickets bound to a Jira issue: created
+by decomposition's Jira export, or linked to an existing issue. Tickets without a
+Jira key are never projected, and `pipeline.jira.enabled: false` turns the
+projection off. Transitions are matched by target status **names**, rather than
+workflow transition IDs. With no map configured, `branched` moves the issue to
+`In Progress`, `pr-open` to the first offered of `On Review`, `In Review`,
+`Code Review` or `Review`, and `merged` to `Done`. An issue already at its target
+is recorded without a transition, and an issue that is already finished is never
+moved. A configured map replaces the shipped one; separate alternative names with
+`|`. For example:
 
 ```json
 {
