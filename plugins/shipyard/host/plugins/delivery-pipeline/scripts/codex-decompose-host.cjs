@@ -2,6 +2,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const checkerResult = require('./checker-result.cjs');
 const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -22,13 +23,11 @@ const { createRunController, DEFAULT_LEASE_TTL_MS } = require('./run-controller.
 const { hintForError } = require('./refusal-hints.cjs');
 const { sealDecomposition, assertContained, captureContainmentBaseline,
   persistContainmentBaseline, restoreContainmentBaseline } = require('./planning-result-sealer.cjs');
-const { createPlanningWriterLease, sharedPlanningWriterRoot, legacyPlanningWriterRoots,
-  assertNoLegacyPlanningWriter, captureSealManifest, assertSealManifest } = require('./planning-writer-lease.cjs');
-const orchestrationOverhead = require('./orchestration-overhead.cjs');
+const { createPlanningWriterLease, sharedPlanningWriterRoot, captureSealManifest, assertSealManifest, pidAlive,
+  phaseDirectory: sharedPhaseDirectory, writeDurableFile, resolvePhaseArtifact, seedValidationStrategy } = require('./planning-writer-lease.cjs');
 
 const SCHEMA = 'shipyard.codex-decompose-host.v1';
 const LAUNCH_SCHEMA = 'shipyard.codex-decompose-launch.v1';
-const OUTPUT_SCHEMA = 'shipyard.codex-decompose-output.v1';
 const MAX_ARGS_BYTES = 4 * 1024 * 1024;
 const ROLES = Object.freeze({
   'gsd-phase-researcher': Object.freeze({ role: 'research', sandbox: 'workspace-write' }),
@@ -117,25 +116,15 @@ function defaultRunStoreDir(scope, stateRoot = path.join(os.homedir(), '.local',
   return path.join(root, key, 'runs');
 }
 
-function phaseDirectory(worktree, phase) {
-  const root = path.join(fs.realpathSync(worktree), '.planning', 'phases');
-  let names;
-  try { names = fs.readdirSync(root); }
-  catch (error) { fail('PHASE_DIRECTORY_MISSING', 'phase directory root is unavailable: ' + error.message); }
-  if (fs.realpathSync(root) !== root) fail('PHASE_DIRECTORY_MISSING', 'phase directory root is not canonical');
-  const matches = names.filter((name) => /^\d+-/.test(name) && Number(name.split('-')[0]) === Number(phase)
-    && fs.lstatSync(path.join(root, name)).isDirectory());
-  if (matches.length !== 1) {
-    fail('PHASE_DIRECTORY_MISSING', 'expected exactly one phase directory for phase ' + phase + ', found ' + matches.length);
-  }
-  const directory = path.join(root, matches[0]);
-  if (fs.realpathSync(directory) !== directory) fail('PHASE_DIRECTORY_MISSING', 'phase directory is not canonical');
-  return directory;
-}
+const phaseDirectory = (worktree, phase) => sharedPhaseDirectory(fs.realpathSync(worktree), phase, fail);
 
 function researchArtifact(worktree, phase) {
   const directory = phaseDirectory(worktree, phase);
-  return path.join(directory, path.basename(directory).split('-')[0] + '-RESEARCH.md');
+  let name;
+  try { name = resolvePhaseArtifact(directory, 'RESEARCH'); }
+  catch (error) { fail(error.code || 'AMBIGUOUS_ARTIFACT', error.message.replace(/^planning-writer-lease: /, '')); }
+  if (!name) fail('MISSING_ARTIFACT', 'phase research artifact is missing in ' + directory);
+  return path.join(directory, name);
 }
 
 function sourceRevision(worktree) {
@@ -208,8 +197,10 @@ function sealPlans(scope, root, output, leaseCtx, adr) {
   const directory = phaseDirectory(scope.worktree, scope.phase);
   const names = fs.readdirSync(directory).filter((name) => new RegExp(`^0*${scope.phase}-[0-9]+-PLAN\\.md$`).test(name)).sort();
   if (!names.length) fail('MISSING_ARTIFACT', 'no materialized PLAN.md files were found in ' + directory);
-  const plans = [...(fs.existsSync(path.join(directory, 'CONTEXT.md')) ? ['CONTEXT.md'] : []), ...names]
-    .map((name) => path.join(directory, name));
+  let context;
+  try { context = resolvePhaseArtifact(directory, 'CONTEXT'); }
+  catch (error) { fail(error.code || 'AMBIGUOUS_ARTIFACT', error.message.replace(/^planning-writer-lease: /, '')); }
+  const plans = [...(context ? [context] : []), ...names].map((name) => path.join(directory, name));
   assertContained({ worktree: scope.worktree,
     allowed: leaseCtx?.containmentBaseline === undefined ? [path.relative(scope.worktree, directory)]
       : plans.map((file) => path.relative(scope.worktree, file)),
@@ -231,17 +222,7 @@ function launchFile(directory, dispatchId) {
 function writeLaunchRecord(directory, record) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = launchFile(directory, record.dispatch_id);
-  const temporary = file + '.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ schema: LAUNCH_SCHEMA, version: 1, ...record }) + '\n', { mode: 0o600 });
-    const handle = fs.openSync(temporary, 'r');
-    try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); }
-    fs.renameSync(temporary, file);
-    const directoryHandle = fs.openSync(directory, 'r');
-    try { fs.fsyncSync(directoryHandle); } finally { fs.closeSync(directoryHandle); }
-  } finally {
-    try { fs.unlinkSync(temporary); } catch (_) {}
-  }
+  writeDurableFile(file, JSON.stringify({ schema: LAUNCH_SCHEMA, version: 1, ...record }) + '\n');
   return file;
 }
 
@@ -336,64 +317,13 @@ function validTaskRelay(value) {
     && /^[a-f0-9]{64}$/.test(value.sha256 || '');
 }
 
-function completionInstructions(prompt, gsdRole) {
-  const artifactRule = gsdRole === 'gsd-plan-checker'
-    ? 'Use an empty artifact_paths array.'
-    : 'List every worktree-relative file you created or changed inside the current phase directory.';
-  return prompt + '\n\nShipyard recovery completion format: finish with exactly one JSON object as your final message, '
-    + 'using schema "' + OUTPUT_SCHEMA + '" and an artifact_paths array. ' + artifactRule;
-}
-
-function declaredArtifactPaths(message, scope, gsdRole, code = 'RECOVERY_EVIDENCE_INCOMPLETE') {
-  let output;
-  try { output = JSON.parse(message); }
-  catch (_) { fail(code, 'authenticated child completion does not contain the required artifact declaration'); }
-  if (!object(output) || output.schema !== OUTPUT_SCHEMA || !Array.isArray(output.artifact_paths)
-      || output.artifact_paths.length > 256) {
-    fail(code, 'authenticated child completion has an invalid artifact declaration');
-  }
-  const directory = phaseDirectory(scope.worktree, scope.phase);
-  const declared = output.artifact_paths.map((value) => {
-    if (typeof value !== 'string' || !value || path.isAbsolute(value) || value.includes('\\')
-        || path.posix.normalize(value) !== value || value.split('/').includes('..')) {
-      fail(code, 'authenticated child declared an invalid artifact path');
-    }
-    const full = path.resolve(scope.worktree, ...value.split('/'));
-    const relativeToWorktree = path.relative(scope.worktree, full);
-    const relativeToPhase = path.relative(directory, full);
-    if (!relativeToWorktree || relativeToWorktree.startsWith('..') || path.isAbsolute(relativeToWorktree)
-        || relativeToPhase.startsWith('..') || path.isAbsolute(relativeToPhase)) {
-      fail(code, 'authenticated child declared an artifact outside the current phase directory');
-    }
-    const phaseRelative = relativeToPhase.split(path.sep).join('/');
-    if (gsdRole === 'gsd-planner' && phaseRelative !== 'CONTEXT.md' && !/^\d+-\d+-PLAN\.md$/.test(phaseRelative)) {
-      fail(code, 'planner declared a path that the decomposition sealer will not seal');
-    }
-    return phaseRelative;
-  }).sort();
-  if (new Set(declared).size !== declared.length) fail(code, 'authenticated child declared duplicate artifact paths');
-  if (gsdRole === 'gsd-phase-researcher') {
-    const expected = path.relative(directory, researchArtifact(scope.worktree, scope.phase)).split(path.sep).join('/');
-    if (declared.length > 1 || (declared.length === 1 && declared[0] !== expected)) {
-      fail(code, 'researcher may declare only the phase research artifact it wrote');
-    }
-  }
-  if (gsdRole === 'gsd-plan-checker' && declared.length !== 0) {
-    fail(code, 'read-only plan checker cannot declare modified artifacts');
-  }
-  return declared;
-}
-
-function artifactDigests(scope, writerLease, snapshot, declared, code, containmentBaseline) {
+function artifactDigests(scope, writerLease, snapshot, code, containmentBaseline) {
   const changed = writerLease.changedSince(snapshot).changed;
-  if (changed.length !== declared.length || changed.some((relPath, index) => relPath !== declared[index])) {
-    fail(code, 'planning tree delta differs from the authenticated child artifact declaration');
-  }
   const directory = phaseDirectory(scope.worktree, scope.phase);
   try {
     assertContained({ worktree: scope.worktree,
       allowed: containmentBaseline === undefined ? [path.relative(scope.worktree, directory)]
-        : declared.map((relative) => path.relative(scope.worktree, path.join(directory, relative))),
+        : changed.map((relative) => path.relative(scope.worktree, path.join(directory, relative))),
       baseline: containmentBaseline });
   } catch (error) {
     fail(code, 'planning tree containment refused: ' + error.message);
@@ -412,26 +342,26 @@ function artifactDigests(scope, writerLease, snapshot, declared, code, containme
     fail(code, 'planning phase directory resolves outside the current worktree');
   }
   const digests = {};
-  for (const relative of declared) {
+  for (const relative of changed) {
     const full = path.join(directory, ...relative.split('/'));
     let stat;
     try { stat = fs.lstatSync(full); }
-    catch (_) { fail(code, 'declared artifact is missing: ' + relative); }
-    if (stat.isSymbolicLink() || !stat.isFile()) fail(code, 'declared artifact is not a regular file: ' + relative);
+    catch (_) { fail(code, 'changed artifact is missing: ' + relative); }
+    if (stat.isSymbolicLink() || !stat.isFile()) fail(code, 'changed artifact is not a regular file: ' + relative);
     let real;
     try {
       real = fs.realpathSync(full);
-    } catch (_) { fail(code, 'declared artifact cannot be resolved within the current worktree: ' + relative); }
+    } catch (_) { fail(code, 'changed artifact cannot be resolved within the current worktree: ' + relative); }
     const artifactFromWorktree = path.relative(worktreeReal, real);
     const artifactFromDirectory = path.relative(directoryReal, real);
     if (artifactFromWorktree === '..' || artifactFromWorktree.startsWith('..' + path.sep)
         || path.isAbsolute(artifactFromWorktree)
         || artifactFromDirectory === '..' || artifactFromDirectory.startsWith('..' + path.sep)
         || path.isAbsolute(artifactFromDirectory)) {
-      fail(code, 'declared artifact resolves outside the current worktree phase: ' + relative);
+      fail(code, 'changed artifact resolves outside the current worktree phase: ' + relative);
     }
     const digest = sha256File(full);
-    if (!digest) fail(code, 'declared artifact cannot be digested: ' + relative);
+    if (!digest) fail(code, 'changed artifact cannot be digested: ' + relative);
     digests[relative] = digest;
   }
   return digests;
@@ -527,12 +457,6 @@ function verifyRuntimeEvidence(record, scope, binding, transcriptDir) {
   }
 }
 
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return !error || error.code !== 'ESRCH'; }
-}
-
 function recoverAgent(role, options) {
   const selection = selectAgent(role, {
     cwd: options.cwd, flags: new Map(), signals: options.signals, dispatch_id: options.dispatch_id,
@@ -598,6 +522,7 @@ function createCodexDecomposeHost(options = {}) {
           const chosen = ROLES[request.gsd_role];
           const agent = installedGsdAgent(request.gsd_role, env);
           let launched = false;
+          let checkerOutput;
           const host = Object.freeze({
         ...runtimeHost,
         async launchTypedGsd(selection, context) {
@@ -610,6 +535,7 @@ function createCodexDecomposeHost(options = {}) {
               runtime: 'codex', role: chosen.role, signals: request.signals, dispatch_id: context.dispatch_id,
             });
             let prompt = context.prompt;
+            if (request.gsd_role === 'gsd-plan-checker') prompt += checkerResult.instructions;
           let selected = {
             model: selection.model,
             reasoning_effort: selection.reasoning_effort,
@@ -713,13 +639,11 @@ function createCodexDecomposeHost(options = {}) {
                 || typeof completed.spawn_evidence.timed_out !== 'boolean') {
               fail('RUNTIME_EVIDENCE_MISMATCH', 'completed native launch does not match its durable session start');
             }
-            const declared = declaredArtifactPaths(completed.last_agent_message, scope, request.gsd_role,
-              'ARTIFACT_DECLARATION_INVALID');
-            const digests = artifactDigests(scope, leaseCtx.writerLease, leaseCtx.snapshot, declared,
-              'ARTIFACT_DECLARATION_INVALID', leaseCtx.containmentBaseline);
+            const digests = artifactDigests(scope, leaseCtx.writerLease, leaseCtx.snapshot,
+              'FOREIGN_EDIT', leaseCtx.containmentBaseline);
             const fullOutputManifest = captureSealManifest({ role: request.gsd_role,
               phaseDir: phaseDirectory(scope.worktree, scope.phase), snapshot: leaseCtx.snapshot,
-              declared, changed: Object.keys(digests).sort() });
+              changed: Object.keys(digests).sort() });
             const completedRecord = {
               launch_id: completed.launch_id,
               parent_session_id: completed.session_id,
@@ -729,7 +653,6 @@ function createCodexDecomposeHost(options = {}) {
               child_sha256: runtimeEvidence.native_child_evidence.sha256,
               completion_message_sha256: sha256Text(completed.last_agent_message),
               parent_wait_timed_out: completed.spawn_evidence.timed_out,
-              declared_paths: declared,
               changed_paths: Object.keys(digests).sort(),
               artifact_digests: digests,
               full_output_manifest: fullOutputManifest,
@@ -776,14 +699,13 @@ function createCodexDecomposeHost(options = {}) {
             ? runOptions.recovered.applied
             : await runtimeHost.launchTypedGsd(selected, {
               ...context,
-              prompt: launchRecord ? completionInstructions(prompt, request.gsd_role) : prompt,
+              prompt,
               ...(captureProcessSpawned ? { onProcessSpawned: captureProcessSpawned } : {}),
               ...(captureSessionStarted ? { onSessionStarted: captureSessionStarted } : {}),
               ...(captureNativeCompleted ? { onNativeCompleted: captureNativeCompleted } : {}),
               ...(captureTranscriptWritten ? { onTranscriptWritten: captureTranscriptWritten } : {}),
               ...(captureCompleted ? { onCompleted: captureCompleted } : {}),
             });
-          const evidence = applied && applied.runtime_evidence;
           if (launchRecord) {
             const durable = readLaunchRecord(options.launchDir, context.dispatch_id);
             if (!durable.completed || durable.completed.launch_id !== applied.launch_id
@@ -804,6 +726,9 @@ function createCodexDecomposeHost(options = {}) {
           const current = installedGsdAgent(request.gsd_role, env);
           if (current.file !== agent.file || current.sha256 !== agent.sha256) {
             fail('STALE_GSD_AGENT', 'installed GSD role changed during launch');
+          }
+          if (request.gsd_role === 'gsd-plan-checker') {
+            checkerOutput = applied.last_agent_message;
           }
           return chosen.role === 'research'
             ? { ...applied, agent_file_digest: selection.agent_file_digest }
@@ -844,27 +769,26 @@ function createCodexDecomposeHost(options = {}) {
             const completed = durable.completed;
             if (!object(completed) || !object(completed.artifact_digests)
                 || !object(completed.full_output_manifest)
-                || !Array.isArray(completed.declared_paths) || !Array.isArray(completed.changed_paths)
+                || !Array.isArray(completed.changed_paths)
                 || !object(durable.process_spawned)
                 || durable.process_spawned.pid !== durable.session_started?.process_id
                 || completed.pid !== durable.process_spawned.pid) {
               fail('RECOVERY_EVIDENCE_INCOMPLETE', 'typed dispatch lacks its original process and completion checkpoint');
             }
             const directory = phaseDirectory(scope.worktree, scope.phase);
-            const declared = Object.keys(completed.artifact_digests).sort();
-            if (canonicalJson(declared) !== canonicalJson(completed.declared_paths)
-                || canonicalJson(declared) !== canonicalJson(completed.changed_paths)) {
+            const changed = Object.keys(completed.artifact_digests).sort();
+            if (canonicalJson(changed) !== canonicalJson(completed.changed_paths)) {
               fail('RECOVERY_EVIDENCE_INCOMPLETE', 'typed dispatch completion path sets disagree');
             }
             assertNoForeignEdit(leaseCtx, scope, directory,
-              declared.map((item) => path.join(directory, item)));
+              changed.map((item) => path.join(directory, item)));
             const current = artifactDigests(scope, leaseCtx.writerLease, leaseCtx.snapshot,
-              declared, 'RECOVERY_ARTIFACT_ALTERED', leaseCtx.containmentBaseline);
+              'RECOVERY_ARTIFACT_ALTERED', leaseCtx.containmentBaseline);
             if (canonicalJson(current) !== canonicalJson(completed.artifact_digests)) {
               fail('RECOVERY_ARTIFACT_ALTERED', 'completed artifact bytes changed before recorder mutation');
             }
             assertSealManifest({ role: request.gsd_role, phaseDir: directory,
-              snapshot: leaseCtx.snapshot, declared: completed.declared_paths,
+              snapshot: leaseCtx.snapshot,
               changed: completed.changed_paths, outputs: completed.full_output_manifest,
               lease: leaseCtx.writerLease });
           },
@@ -875,7 +799,7 @@ function createCodexDecomposeHost(options = {}) {
         const completed = readLaunchRecord(options.launchDir, output.receipt.dispatch_id).completed;
         assertSealManifest({ role: request.gsd_role,
           phaseDir: phaseDirectory(scope.worktree, scope.phase), snapshot: leaseCtx.snapshot,
-          declared: completed.declared_paths, changed: completed.changed_paths,
+          changed: completed.changed_paths,
           outputs: completed.full_output_manifest, lease: leaseCtx.writerLease });
       }
       if (request.gsd_role === 'gsd-phase-researcher') {
@@ -886,7 +810,10 @@ function createCodexDecomposeHost(options = {}) {
         const sealed = sealPlans(scope, sealRoot, output, leaseCtx, request.adr);
         return recoveredFields ? Object.freeze({ ...sealed, ...recoveredFields }) : sealed;
       }
-      return recoveredFields ? Object.freeze({ ...output, ...recoveredFields }) : output;
+      const checked = checkerResult.sealCheckerResult({ raw: checkerOutput, receipt: output.receipt,
+        root: path.join(sealRoot, 'checker'), sourceRevision: sourceRevision(scope.worktree),
+        phaseDir: phaseDirectory(scope.worktree, scope.phase) });
+      return recoveredFields ? Object.freeze({ ...checked, ...recoveredFields }) : checked;
     },
   });
 }
@@ -908,13 +835,11 @@ function requestGraphDir(env, worktree) {
   return path.resolve(env.SHIPYARD_GRAPH_DIR || path.join(worktree, '.planning', 'graph'));
 }
 
-function writerPreflight(options, scope, launch) {
+function writerPreflight(options, scope) {
   try {
-    const phaseDir = phaseDirectory(scope.worktree, scope.phase);
-    const hostStateDir = path.dirname(options.testRunStoreDir || defaultRunStoreDir(scope, options.testStateRoot));
-    return { gsdRole: launch.gsd_role, phaseDir,
-      writerRoots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-        repository: scope.repository, privateRoots: [path.join(hostStateDir, 'writer')] }) };
+    phaseDirectory(scope.worktree, scope.phase);
+    if (!options.testRunStoreDir) defaultRunStoreDir(scope, options.testStateRoot);
+    return {};
   } catch (error) {
     const writerStateError = stateRefusalOf(error);
     return writerStateError ? { writerStateError } : {};
@@ -951,7 +876,7 @@ function preflightCli(parsed, stdout, options, host = 'codex-decompose-host.cjs'
   const scope = normalizeScope(request.scope);
   return runHostPreflight(options, {
     host, worktree: scope.worktree, graphDir: requestGraphDir(hostEnvironment(options), scope.worktree), stdout,
-    ...writerPreflight(options, scope, request.launch),
+    ...writerPreflight(options, scope),
   });
 }
 
@@ -1027,7 +952,7 @@ function detachCli(argv, stdout, options) {
 
   runHostPreflight(options, { host: 'codex-decompose-host.cjs', worktree: scope.worktree,
     graphDir: requestGraphDir(hostEnvironment(options), scope.worktree),
-    ...writerPreflight(options, scope, parsed.launch) });
+    ...writerPreflight(options, scope) });
 
   const dispatchId = detachedDispatchId(parsed.launch);
   if (dispatchId === '.' || dispatchId === '..' || /[\\/]/.test(dispatchId) || path.isAbsolute(dispatchId)) {
@@ -1100,42 +1025,6 @@ function detachCli(argv, stdout, options) {
   return response;
 }
 
-function recordChildModelEvidence(scope, dispatchId, result, resolution, options) {
-  const receipt = result && result.receipt;
-  const child = receipt && receipt.runtime_evidence && receipt.runtime_evidence.native_child_evidence;
-  if (!child) return;
-  try {
-    const env = options.env || process.env;
-    const graphDir = options.graphDir || env.SHIPYARD_GRAPH_DIR;
-    const recorder = options.overheadRecorder || (graphDir ? orchestrationOverhead.createRecorder(graphDir) : null);
-    if (!recorder) return;
-    orchestrationOverhead.recordMeasurement(recorder, {
-      observation_id: `codex-decompose:${dispatchId}:child`,
-      run_id: scope.run_id,
-      dispatch_id: dispatchId,
-      role: resolution.role,
-      runtime: 'codex',
-      backend: 'codex-agent',
-      policy_hash: resolution.policy_hash,
-      model: receipt.observed_model,
-      effort: receipt.observed_effort,
-      requested_model: receipt.requested_model,
-      requested_effort: receipt.requested_effort,
-      observed_model: receipt.observed_model,
-      observed_effort: receipt.observed_effort,
-      actor: 'child',
-      stage: 'model_turn',
-      evidence: 'none',
-      counts: { polls: null, model_turns: null, tool_calls: null, retries: null },
-      provider_tokens: null,
-      bytes: 0,
-      estimated_tokens: null,
-    });
-  } catch {
-    (options.stderr || process.stderr).write('codex-decompose-host: child model telemetry collection failed\n');
-  }
-}
-
 async function recoverCli(argv, stdout, options) {
   const { dispatchId, file } = parseRecoverArguments(argv);
   const parsed = readRequestFile(file);
@@ -1155,9 +1044,6 @@ async function recoverCli(argv, stdout, options) {
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
     ...(options.now === undefined ? {} : { now: options.now }),
   });
-  assertNoLegacyPlanningWriter({ worktree: scope.worktree, phaseDir,
-    roots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-      repository: scope.repository, privateRoots: [path.join(hostStateDir, 'writer')] }) });
   const writerLease = options.writerLease || createPlanningWriterLease({
     worktree: scope.worktree, phaseDir, stateRoot: sharedPlanningWriterRoot(options.testWriterStateRoot),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -1219,7 +1105,7 @@ async function recoverCli(argv, stdout, options) {
     if (!object(completed) || typeof completed.parent_session_id !== 'string'
         || !object(completed.runtime_evidence) || !object(completed.artifact_digests)
         || !object(completed.full_output_manifest)
-        || !Array.isArray(completed.declared_paths) || !Array.isArray(completed.changed_paths)) {
+        || !Array.isArray(completed.changed_paths)) {
       fail('RECOVERY_EVIDENCE_INCOMPLETE', 'dispatch ' + dispatchId + ' has no original completed checkpoint');
     }
     if (!Number.isSafeInteger(record.process_spawned?.pid) || record.process_spawned.pid <= 0
@@ -1254,25 +1140,23 @@ async function recoverCli(argv, stdout, options) {
         || verified.spawn_evidence.timed_out !== completed.parent_wait_timed_out) {
       fail('RECOVERY_ARTIFACT_ALTERED', 'native transcripts differ from the digests recorded at launch');
     }
-    const declared = declaredArtifactPaths(output, scope, request.gsd_role);
-    if (canonicalJson(declared) !== canonicalJson(completed.declared_paths)
-        || canonicalJson(declared) !== canonicalJson(completed.changed_paths)
-        || canonicalJson(declared) !== canonicalJson(Object.keys(completed.artifact_digests).sort())) {
+    const changed = [...completed.changed_paths].sort();
+    if (canonicalJson(changed) !== canonicalJson(Object.keys(completed.artifact_digests).sort())) {
       fail('RECOVERY_EVIDENCE_INCOMPLETE', 'original completion changed-path sets disagree');
     }
-    const declaredSet = new Set(declared);
-    const foreign = writerLease.changedSince(record.tree_snapshot).changed.filter((item) => !declaredSet.has(item));
-    if (foreign.length) fail('FOREIGN_EDIT', 'phase directory path(s) changed outside the authenticated child declaration: ' + foreign.join(', '));
+    const changedSet = new Set(changed);
+    const foreign = writerLease.changedSince(record.tree_snapshot).changed.filter((item) => !changedSet.has(item));
+    if (foreign.length) fail('FOREIGN_EDIT', 'phase directory path(s) changed outside the original completion: ' + foreign.join(', '));
     const containmentBaseline = restoreContainmentBaseline({ worktree: scope.worktree,
       binding: containmentBinding(record, scope.worktree), reference: record.containment_baseline,
       recoveredEpoch: leaseHandle.epoch });
-    const currentDigests = artifactDigests(scope, writerLease, record.tree_snapshot, declared,
+    const currentDigests = artifactDigests(scope, writerLease, record.tree_snapshot,
       'RECOVERY_ARTIFACT_ALTERED', containmentBaseline);
     if (canonicalJson(currentDigests) !== canonicalJson(completed.artifact_digests)) {
       fail('RECOVERY_ARTIFACT_ALTERED', 'phase artifacts differ from the digests recorded when the child completed');
     }
     assertSealManifest({ role: request.gsd_role, phaseDir: phaseDirectory(scope.worktree, scope.phase),
-      snapshot: record.tree_snapshot, declared: completed.declared_paths,
+      snapshot: record.tree_snapshot,
       changed: completed.changed_paths, outputs: completed.full_output_manifest, lease: writerLease });
     controller.begin(createRunScope({
       run_id: scope.run_id,
@@ -1301,6 +1185,7 @@ async function recoverCli(argv, stdout, options) {
       };
     }
     const applied = Object.freeze({
+      last_agent_message: output,
       launch_id: completed.launch_id,
       session_id: completed.parent_session_id,
       ...(Number.isInteger(completed.pid) ? { process_id: completed.pid } : {}),
@@ -1360,7 +1245,7 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
   if (!worktree.isDirectory()) fail('INVALID_INPUT', 'worktree path must be a directory');
   runHostPreflight(options, { host: 'codex-decompose-host.cjs', worktree: scope.worktree,
     graphDir: requestGraphDir(hostEnvironment(options), scope.worktree),
-    ...writerPreflight(options, scope, parsed.launch) });
+    ...writerPreflight(options, scope) });
   const runStoreDir = options.testRunStoreDir || defaultRunStoreDir(scope, options.testStateRoot);
   const hostStateDir = path.dirname(runStoreDir);
   const controller = createRunController({
@@ -1369,9 +1254,6 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
     ...(options.now === undefined ? {} : { now: options.now }),
   });
   const phaseDir = phaseDirectory(scope.worktree, scope.phase);
-  assertNoLegacyPlanningWriter({ worktree: scope.worktree, phaseDir,
-    roots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-      repository: scope.repository, privateRoots: [path.join(hostStateDir, 'writer')] }) });
   const writerLease = options.writerLease || createPlanningWriterLease({
     worktree: scope.worktree, phaseDir, stateRoot: sharedPlanningWriterRoot(options.testWriterStateRoot),
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -1379,12 +1261,17 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
   const leaseHandle = writerLease.acquire({
     owner: JSON.stringify({ run_id: scope.run_id, owner_id: controller.owner_id }),
     base_revision: sourceRevision(scope.worktree),
+    launch_dir: options.launchDir || path.join(hostStateDir, 'launches'),
   });
   let result;
   let resolution;
   let dispatchId;
   let stopHeartbeat = () => {};
   try {
+  if (parsed.launch.gsd_role === 'gsd-planner') {
+    seedValidationStrategy({ worktree: scope.worktree, phaseDir, templateFile: options.validationTemplate
+      || path.join(resolveCodexHome({ scriptDir: __dirname, env: options.env }), 'gsd-core', 'templates', 'VALIDATION.md') });
+  }
   const containmentBaseline = captureContainmentBaseline({ worktree: scope.worktree });
   const leaseSnapshot = writerLease.snapshotTree();
   const request = parsed.launch;
@@ -1463,7 +1350,6 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
     try { writerLease.release({ token: leaseHandle.token, epoch: leaseHandle.epoch }); }
     catch { /* @invariant: a fenced or expired lease has nothing left to release */ }
   }
-  recordChildModelEvidence(scope, dispatchId, result, resolution, options);
   stdout.write(JSON.stringify(result) + '\n');
   return result;
 }

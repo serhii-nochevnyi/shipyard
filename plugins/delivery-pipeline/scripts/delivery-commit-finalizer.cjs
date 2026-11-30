@@ -8,8 +8,8 @@ const { parse, owns } = require('./path-owner.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
 const { scopeBase } = require('./diamond-parents.cjs');
+const commitSigner = require('./commit-signer.cjs');
 const { SCRATCH_FILES, isScratch } = require('./conveyor-scratch.cjs');
-const { createCoverageWriter, repoSlug, repositoryIdentity, validateFinalizationEvidence } = require('./conveyor-coverage.cjs');
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
 
 function fail(message, code) {
@@ -66,6 +66,15 @@ function git(worktree, args, env, options = {}) {
   } catch (error) {
     const detail = String(error.stderr || error.message).trim();
     fail(`git ${args[0]} failed${detail ? `: ${detail}` : ''}`);
+  }
+}
+
+function verifiedSignature(root, commit, env) {
+  try {
+    return commitSigner.verifyCommitSignature(root, commit, { env });
+  } catch (error) {
+    if (error instanceof commitSigner.SignerError) fail(error.message);
+    throw error;
   }
 }
 
@@ -148,8 +157,8 @@ function indexEntries(worktree, env) {
   return entries;
 }
 
-function diamondTree(root, base, expectedBranch, env) {
-  const { dir, how } = resolveGraphDir([], root);
+function diamondTree(root, base, expectedBranch, env, graphDir) {
+  const { dir, how } = resolveGraphDir(graphDir ? ['--graph', graphDir] : [], root);
   if (how === 'none') return null;
   let tickets;
   try {
@@ -168,6 +177,45 @@ function diamondTree(root, base, expectedBranch, env) {
   return measured.kind === 'tree' ? measured.tree : null;
 }
 
+function caseCollisions(tracked, added) {
+  const known = new Map();
+  for (const file of tracked) {
+    const parts = file.split('/');
+    for (let length = 1; length <= parts.length; length += 1) {
+      const prefix = parts.slice(0, length).join('/');
+      const key = prefix.toLowerCase();
+      if (!known.has(key)) known.set(key, new Set());
+      known.get(key).add(prefix);
+    }
+  }
+  const collisions = [];
+  for (const file of added) {
+    const parts = file.split('/');
+    for (let length = 1; length <= parts.length; length += 1) {
+      const prefix = parts.slice(0, length).join('/');
+      const spellings = known.get(prefix.toLowerCase());
+      if (spellings && !spellings.has(prefix)) { collisions.push({ path: file, existing: [...spellings][0] }); break; }
+    }
+  }
+  return collisions;
+}
+
+function ignoresCase(root, env) {
+  try {
+    return execFileSync('git', ['-C', root, 'config', '--get', '--type=bool', 'core.ignorecase'],
+      { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true';
+  } catch { return false; }
+}
+
+function scopeMatcher(declared, ignoreCase) {
+  const fold = ignoreCase ? (value) => value.toLowerCase() : (value) => value;
+  const folded = declared.map(fold);
+  return Object.freeze({
+    covered: (file) => folded.some((entry) => owns(entry, fold(file))),
+    fold,
+  });
+}
+
 function finalizeDeliveryCommit(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) fail('trusted host options are required');
   const { ticket, worktree, expectedBranch, expectedBase, expectedHead, expectedSigner } = options;
@@ -181,8 +229,7 @@ function finalizeDeliveryCommit(options) {
     fail('files_modified must contain valid repository-relative declarations');
   }
   if (typeof expectedSigner !== 'string' || !expectedSigner.trim()) fail('expectedSigner is required');
-  const verificationEvidenceDigest = options.verificationEvidenceDigest === undefined
-    || options.verificationEvidenceDigest === null ? null : options.verificationEvidenceDigest;
+  const { verificationEvidenceDigest } = options;
 
   const root = fs.realpathSync(worktree);
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
@@ -207,31 +254,20 @@ function finalizeDeliveryCommit(options) {
   if (ancestor !== base) fail('expectedBase is not an ancestor of HEAD');
   const subject = finalizedSubject(ticket, root, base);
 
-  const covered = (file) => declared.some((entry) => owns(entry, file));
-  const from = diamondTree(root, base, expectedBranch, env) || base;
+  const matcher = scopeMatcher(declared, ignoresCase(root, env));
+  const covered = matcher.covered;
+  const from = diamondTree(root, base, expectedBranch, env, options.graphDir) || base;
   const committed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
   const status = scopedStatus(root, env);
   const outside = [...new Set([...committed, ...status].filter((file) => !covered(file)))];
   if (outside.length) fail(`out-of-scope paths: ${outside.join(', ')}`);
-  if (!status.length) fail('no worktree changes to commit');
+  const resume = !status.length && options.resumeCommitted === true;
+  if (!status.length && !resume) fail('no worktree changes to commit');
+  if (resume && !committed.length) fail('no committed changes to resume');
+  if (resume && options.expectedTree === undefined) fail('resume requires expectedTree from fresh verification');
 
-  if (verificationEvidenceDigest !== null
-      && (typeof verificationEvidenceDigest !== 'string' || !/^[0-9a-f]{64}$/.test(verificationEvidenceDigest))) {
-    fail('verificationEvidenceDigest must be a SHA-256 digest');
-  }
-  if (!options.coverage || !verificationEvidenceDigest) {
-    fail('trusted finalization requires executor or fixer coverage evidence and its signed verification digest',
-      'COVERAGE_EVIDENCE_REQUIRED');
-  }
-  const coverage = options.coverage;
-  if (coverage.verification_digest !== verificationEvidenceDigest) {
-    fail('coverage verification digest differs from the signed verification evidence digest', 'COVERAGE_EVIDENCE_INVALID');
-  }
-  try {
-    validateFinalizationEvidence({ ...coverage, ticket,
-      repo: repoSlug(root, coverage.repo), repository_id: repositoryIdentity(root) });
-  } catch (error) {
-    fail(`invalid finalization coverage evidence: ${error.message}`, 'COVERAGE_EVIDENCE_INVALID');
+  if (typeof verificationEvidenceDigest !== 'string' || !/^[0-9a-f]{64}$/.test(verificationEvidenceDigest)) {
+    fail('trusted finalization requires the signed verification evidence digest (SHA-256)');
   }
 
   const indexPath = path.resolve(root, git(root, ['rev-parse', '--git-path', 'index'], env).trim());
@@ -239,17 +275,25 @@ function finalizeDeliveryCommit(options) {
 
   const signingKey = git(root, ['config', '--get', 'user.signingkey'], env).trim();
   if (!signingKey) fail('host Git signer is not configured');
+  try {
+    commitSigner.signingFormat(root, env);
+  } catch (error) {
+    if (error instanceof commitSigner.SignerError) fail(error.message, error.code);
+    throw error;
+  }
 
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-commit-index-'));
   const privateEnv = { ...env, GIT_INDEX_FILE: path.join(temporary, 'index') };
   try {
     git(root, ['read-tree', head], privateEnv);
-    git(root, ['add', '--all', '--', ...status.map((file) => `:(literal)${file}`)], privateEnv);
+    if (status.length) stageStatus(root, privateEnv, status, options.caseOnlyRenames);
     const staged = nulPaths(git(root, ['diff', '--cached', '--name-only', '-z', '--no-renames', head], privateEnv, { binary: true }));
-    if (!staged.length) fail('no staged changes to commit');
+    if (!staged.length && !resume) fail('no staged changes to commit');
+    validateCaseTransition(root, from, privateEnv, options.caseOnlyRenames || []);
     const stagedOutside = staged.filter((file) => !covered(file));
     if (stagedOutside.length) fail(`out-of-scope staged paths: ${stagedOutside.join(', ')}`);
-    if (status.some((file) => !staged.includes(file))) fail('worktree changes could not all be staged');
+    const stagedFolded = new Set(staged.map(matcher.fold));
+    if (status.some((file) => !stagedFolded.has(matcher.fold(file)))) fail('worktree changes could not all be staged');
     const originalEntries = indexEntries(root, env);
     const privateEntries = indexEntries(root, privateEnv);
     const originallyStaged = nulPaths(git(root, ['diff', '--cached', '--name-only', '-z', '--no-renames', head], env, { binary: true }));
@@ -271,19 +315,17 @@ function finalizeDeliveryCommit(options) {
     if (options.expectedTree !== undefined && tree !== requireOid(options.expectedTree, 'expectedTree')) {
       fail('scoped tree differs from expectedTree');
     }
-    const verificationTrailer = verificationEvidenceDigest
-      ? `\n\nShipyard-Verification-Evidence: ${verificationEvidenceDigest}` : '';
+    const verificationTrailer = `\n\nShipyard-Verification-Evidence: ${verificationEvidenceDigest}`;
     const commit = git(root, ['commit-tree', '-S', tree, '-p', head], privateEnv, {
       input: `${subject}${verificationTrailer}\n`,
     }).trim();
-    git(root, ['verify-commit', commit], env);
-    const signature = git(root, ['show', '-s', '--format=%G?%x00%GF', commit], env).trim().split('\0');
-    if (!['G', 'U'].includes(signature[0]) || signature[1] !== expectedSigner.trim()) {
+    const signature = verifiedSignature(root, commit, env);
+    if (!['G', 'U'].includes(signature.code) || signature.signer !== expectedSigner.trim()) {
       fail('commit signature does not match expectedSigner');
     }
     const recordedEvidenceDigest = verificationEvidenceDigestFromMessage(
       git(root, ['show', '-s', '--format=%B', commit], env));
-    if (recordedEvidenceDigest !== (verificationEvidenceDigest || undefined)) {
+    if (recordedEvidenceDigest !== verificationEvidenceDigest) {
       fail('signed commit does not bind the supplied verification evidence digest');
     }
     const lockPath = `${indexPath}.lock`;
@@ -318,24 +360,91 @@ function finalizeDeliveryCommit(options) {
       if (lockFd !== undefined) fs.closeSync(lockFd);
       if (ownsLock) fs.rmSync(lockPath, { force: true });
     }
-    if (options.coverage) {
-      try {
-        const coverage = options.coverage;
-        createCoverageWriter(options.coverageWriterOptions).record({
-          commit, parents: [head], tree, ticket, worktree: root,
-          repo: repoSlug(root, coverage.repo), kind: coverage.kind,
-          dispatch_id: coverage.dispatch_id, receipt_digest: coverage.receipt_digest,
-          verification_digest: coverage.verification_digest, receipt_store: coverage.receipt_store,
-        });
-      } catch (error) {
-        fail(`commit ${commit} exists but coverage recording failed: ${error.message}`, 'COVERAGE_RECORD_FAILED');
-      }
-    }
-    return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature[1], changed: staged,
-      ...(verificationEvidenceDigest ? { verificationEvidenceDigest } : {}) });
+    return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature.signer, changed: resume ? committed : staged,
+      verificationEvidenceDigest });
   } finally {
     fs.rmSync(temporary, { recursive: true, force: true });
   }
+}
+
+function validateCaseTransition(root, from, env, pairs) {
+  const tracked = nulPaths(git(root, ['ls-tree', '-r', '-z', '--name-only', from], env, { binary: true }));
+  const added = nulPaths(git(root, ['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=A', from], env, { binary: true }));
+  const removed = nulPaths(git(root, ['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=D', from], env, { binary: true }));
+  const seen = new Set();
+  for (const pair of pairs) {
+    if (!pair || typeof pair.from !== 'string' || typeof pair.to !== 'string' || pair.from === pair.to
+        || pair.from.toLowerCase() !== pair.to.toLowerCase() || seen.has(pair.from.toLowerCase())
+        || !tracked.includes(pair.from) || tracked.includes(pair.to) || !removed.includes(pair.from) || !added.includes(pair.to)) {
+      fail('case-only rename differs from the exact tracked removal and addition');
+    }
+    seen.add(pair.from.toLowerCase());
+  }
+  const collisions = caseCollisions(tracked.filter(file => !pairs.some(pair => pair.from === file)), added);
+  if (collisions.length) fail('case-colliding paths: ' + collisions.map(pair => pair.path + ' differs only in letter case from tracked ' + pair.existing).join('; '));
+}
+
+function caseOnlyRenamesFromPlan(text, declarations) {
+  const { data, errors } = require('./frontmatter.cjs').parseFrontmatter(text);
+  const pairs = data?.case_only_renames;
+  if (pairs === undefined) return [];
+  if (errors.length || !Array.isArray(pairs) || pairs.length > 32
+      || !['review', 'merge', true].includes(data?.delivery?.human_checkpoint)) fail('case_only_renames requires a reviewed plan checkpoint');
+  const seen = new Set();
+  for (const pair of pairs) {
+    if (!pair || Object.keys(pair).sort().join(',') !== 'from,to'
+        || !validDeclaration(pair.from) || !validDeclaration(pair.to)
+        || /[?*[]/.test(pair.from + pair.to) || pair.from === pair.to
+        || pair.from.toLowerCase() !== pair.to.toLowerCase()
+        || !declarations.includes(pair.from) || !declarations.includes(pair.to)
+        || seen.has(pair.from.toLowerCase())) fail('invalid or undeclared case_only_renames pair');
+    seen.add(pair.from.toLowerCase());
+  }
+  return pairs.map(pair => Object.freeze({ ...pair }));
+}
+
+function stageStatus(root, env, status, pairs = []) {
+  if (!pairs.length) {
+    if (status.length) git(root, ['add', '--all', '--', ...status.map(file => `:(literal)${file}`)], env);
+    return;
+  }
+  const tracked = nulPaths(git(root, ['ls-files', '-z'], env, { binary: true }));
+  pairs = pairs.filter(pair => tracked.includes(pair.from));
+  const allowed = pairs.map(pair => pair.from);
+  const collisions = caseCollisions(tracked.filter(file => !allowed.includes(file)), status.filter(file => !allowed.includes(file)));
+  if (collisions.length) fail('case-colliding paths: ' + collisions.map(pair => pair.path + ' differs only in letter case from tracked ' + pair.existing).join('; '));
+  for (const pair of pairs) {
+    if (!tracked.includes(pair.from) || tracked.includes(pair.to) || !status.includes(pair.from) || !status.includes(pair.to)) {
+      fail('case-only rename no longer matches the admitted tracked removal and addition');
+    }
+    git(root, ['update-index', '--force-remove', '--', pair.from], env);
+  }
+  const paths = status.filter(file => !allowed.includes(file));
+  if (paths.length) git(root, ['-c', 'core.ignorecase=false', 'add', '--all', '--', ...paths.map(file => `:(literal)${file}`)], env);
+}
+
+function executorCandidate(options) {
+  const root = fs.realpathSync(options.worktree);
+  const env = { ...process.env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']) delete env[key];
+  const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim();
+  if (git(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], env).trim() !== options.expectedBranch) {
+    fail('executor branch changed during dispatch');
+  }
+  if (git(root, ['merge-base', options.expectedHead, head], env).trim() !== options.expectedHead) {
+    fail('executor HEAD is not a descendant of its admitted HEAD');
+  }
+  if (git(root, ['merge-base', options.expectedBase, head], env).trim() !== options.expectedBase) {
+    fail('executor base is not an ancestor of HEAD');
+  }
+  const from = diamondTree(root, options.expectedBase, options.expectedBranch, env, options.graphDir) || options.expectedBase;
+  const changed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
+  const status = scopedStatus(root, env);
+  if (head !== options.expectedHead && status.length) fail('executor HEAD moved and the worktree is not clean for resume');
+  const { covered } = scopeMatcher(options.files_modified, ignoresCase(root, env));
+  if ([...changed, ...status].some(file => !covered(file))) fail('executor candidate has out-of-scope paths');
+  if (!status.length && !changed.length) fail('no committed changes or worktree changes to finalize');
+  return Object.freeze({ ...options, expectedHead: head, resumeCommitted: status.length === 0, resumeDiffBase: from, committedPaths: changed });
 }
 
 function verificationEvidenceDigestFromMessage(message) {
@@ -361,13 +470,14 @@ function scopedTree(options) {
     fail('HEAD differs from expectedHead');
   }
   const status = scopedStatus(root, env);
-  const outside = status.filter((file) => !declared.some((entry) => owns(entry, file)));
+  const { covered } = scopeMatcher(declared, ignoresCase(root, env));
+  const outside = status.filter((file) => !covered(file));
   if (outside.length) fail(`out-of-scope paths: ${outside.join(', ')}`);
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-scoped-tree-'));
   const privateEnv = { ...env, GIT_INDEX_FILE: path.join(temporary, 'index') };
   try {
     git(root, ['read-tree', head], privateEnv);
-    if (status.length) git(root, ['add', '--all', '--', ...status.map((file) => `:(literal)${file}`)], privateEnv);
+    if (status.length) if (status.length) stageStatus(root, privateEnv, status, options.caseOnlyRenames);
     const changed = nulPaths(git(root, ['diff', '--cached', '--name-only', '-z', '--no-renames', head], privateEnv, { binary: true }));
     return Object.freeze({ head, tree: git(root, ['write-tree'], privateEnv).trim(), changed: Object.freeze(changed) });
   } finally {
@@ -375,4 +485,4 @@ function scopedTree(options) {
   }
 }
 
-module.exports = Object.freeze({ finalizeDeliveryCommit, scopedTree, verificationEvidenceDigestFromMessage });
+module.exports = Object.freeze({ finalizeDeliveryCommit, executorCandidate, caseOnlyRenamesFromPlan, caseCollisions, scopeMatcher, scopedTree, verificationEvidenceDigestFromMessage });

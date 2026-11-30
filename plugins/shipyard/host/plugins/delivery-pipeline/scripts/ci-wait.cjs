@@ -88,7 +88,7 @@ const lockModule = require(path.join(__dirname, 'lock.cjs'));
 const { withLock, lockDirFor, writeAtomic } = lockModule;
 const sharedWithLock = lockModule.withLock;
 lockModule.withLock = (dir, name, fn, options = {}) => {
-  if (!['wait-events', 'state', 'orchestration-overhead', 'run-waker-events'].includes(name)
+  if (!['wait-events', 'state', 'run-waker-events'].includes(name)
       || !Number.isFinite(activeSharedLockDeadline)) {
     return sharedWithLock(dir, name, fn, options);
   }
@@ -165,7 +165,7 @@ function resolveGraphDir() {
     return path.resolve(v);
   }
   if (process.env.SHIPYARD_GRAPH_DIR) return path.resolve(process.env.SHIPYARD_GRAPH_DIR);
-  return path.join(process.cwd(), '.planning', 'graph');
+  return require('./graph-dir.cjs').resolveGraphDir().dir;
 }
 
 let GRAPH = resolveGraphDir();
@@ -1127,7 +1127,7 @@ for (;;) {
   // elapsed wake into the next round after a bounded sleep.
   nextWakeAt = null;
   const seen = [];
-  const refresh = refreshPublishedState();
+  refreshPublishedState();
   for (const w of watch) {
     const c = checksOf(w);
     if (c) goodEver.add(w.id);

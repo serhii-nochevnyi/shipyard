@@ -5,13 +5,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase-review-authority-')));
 const homedir = os.homedir;
 os.homedir = () => home;
 process.on('exit', () => { os.homedir = homedir; fs.rmSync(home, { recursive: true, force: true }); });
+delete process.env.SHIPYARD_ROLE_CHILD;
+const withoutMarker = environment => { const copy = { ...environment }; delete copy.SHIPYARD_ROLE_CHILD; return copy; };
 const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
-const { createDispatchBoundary } = require(path.join(scripts, 'dispatch-boundary.cjs'));
 const flow = require(path.join(scripts, 'phase-code-review.cjs'));
 const target = require(path.join(scripts, 'architecture-target.cjs'));
 const artifact = require(path.join(scripts, 'role-artifact.cjs'));
@@ -74,6 +75,11 @@ function fixture(jira) {
   return { ...f, inputArtifact: f.input, branch, mode, live, input, options, args, advance };
 }
 
+test('extend tests start without the role-child marker', () => {
+  assert.equal(process.env.SHIPYARD_ROLE_CHILD, undefined);
+  assert.deepEqual(withoutMarker({ KEEP: '1', SHIPYARD_ROLE_CHILD: '1' }), { KEEP: '1' });
+});
+
 for (const jira of shapes) {
   test('exact graph matching, including unknown and ambiguous heads: ' + jira, () => {
     const f = fixture(jira);
@@ -119,10 +125,10 @@ for (const jira of shapes) {
       };
       const refused = gate();
       assert.equal(refused.status, 1, refused.stderr);
-      assert.match(refused.stderr, /owed.*delivery_pipeline.code_review.*report/);
+      assert.match(refused.stderr, /owed.*delivery_pipeline.code_review.*report.*whole project/);
       const owed = flow.verifyCodeReview(f.input());
       assert.equal(owed.mode, 'hold'); assert.equal(owed.state, 'owed'); assert.equal(owed.ok, false);
-      assert.match(owed.reason, /delivery_pipeline.code_review.*report/);
+      assert.match(owed.reason, /delivery_pipeline.code_review.*report.*whole project/);
       const binding = f.advance(1);
       artifact.sealJudgment(artifactInput(f, binding, raw()));
       const passed = gate();
@@ -131,15 +137,15 @@ for (const jira of shapes) {
       const unknown = { ...f.live(), headRefName: jira ? 'epic/52-unmatched' : 'feat/PRJ-42-unmatched' };
       const unmatchedGate = gate(unknown);
       assert.equal(unmatchedGate.status, 1, unmatchedGate.stderr);
-      assert.match(unmatchedGate.stderr, /unmatched.*delivery_pipeline.code_review.*report/);
+      assert.match(unmatchedGate.stderr, /unmatched.*delivery_pipeline.code_review.*report.*whole project/);
       const unmatched = flow.verifyCodeReview({ ...f.input(), live: unknown });
       assert.notEqual(unmatched, null);
       assert.equal(unmatched.mode, 'hold'); assert.equal(unmatched.state, 'unmatched'); assert.equal(unmatched.ok, false);
-      assert.match(unmatched.reason, /delivery_pipeline.code_review.*report/);
+      assert.match(unmatched.reason, /delivery_pipeline.code_review.*report.*whole project/);
       f.advance(2);
       const moved = gate();
       assert.equal(moved.status, 1, moved.stderr);
-      assert.match(moved.stderr, /owed.*delivery_pipeline.code_review.*report/);
+      assert.match(moved.stderr, /owed.*delivery_pipeline.code_review.*report.*whole project/);
     } finally { f.cleanup(); fs.rmSync(temporary, { recursive: true, force: true }); }
   });
 
@@ -163,7 +169,7 @@ for (const jira of shapes) {
       assert.equal(state.review_completeness, 'incomplete');
       assert.match(state.reason, /incomplete/);
       const refusal = flow.evaluateGate(f.input());
-      for (const word of ['owed', 'incomplete', 'delivery_pipeline.code_review', 'report', path.join(f.root, '.planning/config.json')])
+      for (const word of ['owed', 'incomplete', 'delivery_pipeline.code_review', 'report', 'whole project', path.join(f.root, '.planning/config.json')])
         assert.ok(refusal.message.includes(word), word);
       assert.throws(() => builder.build(f.args('arch-review'), f.options), /phase code review is owed/);
       for (const mode of ['hold', 'report']) {
@@ -202,7 +208,7 @@ for (const jira of shapes) {
           assert.deepEqual(fixes[0].files, ['source.js']);
           if (round === 1 && mode === 'hold') assertFixGraph(fixes[0]);
         } else {
-          assert.match(diagnostic, /no longer re-check.*BLOCKERs stay visible.*delivery_pipeline.code_review.*report/);
+          assert.match(diagnostic, /no longer re-check.*BLOCKERs stay visible.*delivery_pipeline.code_review.*report.*whole project/);
         }
         const configPath = path.join(f.root, '.planning/config.json');
         const originalConfig = fs.readFileSync(configPath);
@@ -220,7 +226,7 @@ for (const jira of shapes) {
       const status = flow.status(f.input());
       assert.equal(status.state, 'limit'); assert.equal(status.rounds_used, 3); assert.equal(status.round, null);
       const gate = flow.evaluateGate(f.input());
-      assert.equal(gate.ok, mode === 'report'); assert.match(gate.message, /three rounds.*delivery_pipeline.code_review.*report/);
+      assert.equal(gate.ok, mode === 'report'); assert.match(gate.message, /three rounds.*extend.*delivery_pipeline.code_review.*report.*whole project/);
       f.mode('hold');
       const held = flow.evaluateGate(f.input());
       assert.equal(held.ok, false);
@@ -249,8 +255,589 @@ function currentBinding(f) {
   return target.phaseBinding({ graph: f.graph, state: f.state, phase: 52, repository: target.repositoryIdentity(f.root),
     branch: f.branch, pr: 52, head: f.live().headRefOid, base: f.base });
 }
-function artifactInput(f, binding, result, round = 1, priorHead = null) {
-  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result));
+const stateFiles = () => { try { return fs.readdirSync(path.join(home, '.local/state/shipyard'), { recursive: true }).sort(); } catch { return []; } };
+const extendInput = (f, patch = {}) => ({ ...f.input(), reason: 'fixes pushed for the findings', confirm: 'extend-review-round', ...patch });
+function atLimit(f, push = true) {
+  const heads = [];
+  for (let round = 1; round <= 3; round++) {
+    artifact.sealJudgment(artifactInput(f, f.advance(round), raw(true, [blocker]), round, heads.at(-1) || null));
+    heads.push(f.live().headRefOid);
+  }
+  if (push) f.advance(4);
+}
+function refusedExtend(f, patch, pattern, run = flow) {
+  const before = stateFiles();
+  assert.throws(() => run.extend(extendInput(f, patch), f.options), error => error.code === 'EXTENSION_REFUSED' && pattern.test(error.message));
+  assert.deepEqual(stateFiles(), before);
+}
+function extendCli(f) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-extend-')));
+  const prFile = path.join(dir, 'pr.json');
+  fs.writeFileSync(path.join(dir, 'gh'), '#!/usr/bin/env node\nprocess.stdout.write(require("node:fs").readFileSync(process.env.REVIEW_PR));\n', { mode: 0o755 });
+  const args = ['--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir, '--reason', 'fixes are pushed', '--confirm', 'extend-review-round'];
+  const run = (list, env = {}, verb = 'extend') => {
+    write(prFile, f.live());
+    return spawnSync(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), verb, ...list], { cwd: dir, encoding: 'utf8',
+      env: { ...withoutMarker(process.env), HOME: home, PATH: dir + path.delimiter + process.env.PATH, REVIEW_PR: prFile, ...env } });
+  };
+  const start = list => new Promise(resolve => {
+    write(prFile, f.live());
+    const child = spawn(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), 'extend', ...list], { cwd: dir,
+      env: { ...withoutMarker(process.env), HOME: home, PATH: dir + path.delimiter + process.env.PATH, REVIEW_PR: prFile } });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; }); child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('close', status => resolve({ status, stdout, stderr }));
+  });
+  return { args, run, start, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+const readRecords = f => flow.readExtensions({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, roots: [f.root] });
+
+test('extend refuses under the role-child marker before any write, direct and CLI', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    atLimit(f);
+    const before = stateFiles();
+    process.env.SHIPYARD_ROLE_CHILD = '1';
+    try { for (const confirm of ['extend-review-round', 'wrong']) assert.throws(() => flow.extend(extendInput(f, { confirm }), f.options), { code: 'EXTENSION_REFUSED' }); }
+    finally { Reflect.deleteProperty(process.env, 'SHIPYARD_ROLE_CHILD'); }
+    const child = cli.run(cli.args, { SHIPYARD_ROLE_CHILD: '1' });
+    assert.equal(child.status, 1, child.stderr); assert.match(child.stderr, /EXTENSION_REFUSED/);
+    assert.deepEqual(stateFiles(), before);
+    const operator = cli.run(cli.args);
+    assert.equal(operator.status, 0, operator.stderr); assert.equal(JSON.parse(operator.stdout).recorded, 'created');
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('extend usage errors exit 2 and write nothing', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    atLimit(f);
+    const before = stateFiles(), without = name => cli.args.filter((_, k) => k !== cli.args.indexOf(name) && k !== cli.args.indexOf(name) + 1);
+    for (const [list, pattern] of [[without('--confirm'), /--confirm extend-review-round/],
+      [[...without('--confirm'), '--confirm', 'extend-review-rounds'], /--confirm extend-review-round/],
+      [without('--reason'), /--reason/], [without('--phase'), /--phase and --pr/], [[f.phase, ...cli.args], /invalid argument/],
+      [[...cli.args, '--rounds', '2'], /invalid argument --rounds/]]) {
+      const result = cli.run(list);
+      assert.equal(result.status, 2, result.stderr); assert.match(result.stderr, pattern);
+    }
+    for (const name of ['--reason', '--confirm']) {
+      const other = cli.run([f.phase, '--phase', '52', '--pr', '52', name, 'x'], {}, 'status');
+      assert.equal(other.status, 2, other.stderr); assert.match(other.stderr, new RegExp('invalid argument ' + name));
+    }
+    for (const confirm of [undefined, '', 'extend', 'extend-review-round ', 'Extend-Review-Round'])
+      assert.throws(() => flow.extend(extendInput(f, { confirm }), f.options), { exitCode: 2 });
+    assert.throws(() => flow.extend(extendInput(f, { reason: undefined }), f.options), { exitCode: 2 });
+    assert.deepEqual(stateFiles(), before);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('R-13 usage hint: status without --phase prints hint[USAGE]', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    for (const [verb, list] of [['status', [f.phase, '--pr', '52']], ['extend', cli.args.filter((_, k) => k < 8 || k > 9)]]) {
+      const result = cli.run(list, {}, verb);
+      assert.equal(result.status, 2, result.stderr);
+      const lines = result.stderr.trim().split('\n');
+      assert.match(lines[0], /^USAGE: (?!usage: )\S/); assert.match(lines[1], /^hint\[USAGE\]: .*refused before any work started.* remedy: /);
+      assert.equal(lines.length, 2); assert.doesNotMatch(result.stderr, /does not name/);
+    }
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('R-13 a refused extension prints hint[EXTENSION_REFUSED] on stderr', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    const result = cli.run(cli.args, { SHIPYARD_ROLE_CHILD: '1' });
+    assert.equal(result.status, 1, result.stderr);
+    const lines = result.stderr.trim().split('\n');
+    assert.match(lines[0], /^EXTENSION_REFUSED: a role-hosted child cannot grant/);
+    assert.match(lines[1], /^hint\[EXTENSION_REFUSED\]: The extension was not recorded.* remedy: .*role-hosted child/);
+    assert.equal(lines.length, 2);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('extend writes one private head-bound record at the limit and repeats idempotently', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    atLimit(f);
+    const before = stateFiles(), first = cli.run(cli.args);
+    assert.equal(first.status, 0, first.stderr);
+    const out = JSON.parse(first.stdout), head = f.live().headRefOid;
+    assert.deepEqual(Object.keys(out).sort(), ['base_commit', 'created_at', 'head', 'limit', 'operator', 'pr', 'recorded', 'round']);
+    assert.deepEqual({ ...out, created_at: null }, { pr: 52, head, base_commit: f.base, round: 4, limit: 4,
+      operator: 'Code Review Test', created_at: null, recorded: 'created' });
+    const file = stateFiles().filter(name => !before.includes(name)).find(name => name.endsWith('52.extensions.json'));
+    const full = path.join(home, '.local/state/shipyard', file);
+    assert.equal(fs.statSync(full).mode & 0o777, 0o600); assert.equal(fs.statSync(path.dirname(full)).mode & 0o777, 0o700);
+    assert.ok(!full.startsWith(f.root));
+    assert.ok(full.startsWith(flow.publicationsRoot() + path.sep), 'the sandbox deny lists protect the directory the records live in');
+    const read = () => flow.readExtensions({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, roots: [f.root] });
+    assert.deepEqual(read(), [{ head, base_commit: f.base, operator: 'Code Review Test', created_at: out.created_at, reason: 'fixes are pushed' }]);
+    const owed = flow.status(f.input());
+    assert.deepEqual([owed.state, owed.round, owed.scope, owed.round_limit], ['owed', 4, 'delta', 4]);
+    const second = cli.run(cli.args);
+    assert.equal(second.status, 0, second.stderr);
+    assert.deepEqual(JSON.parse(second.stdout), { ...out, recorded: 'existing' });
+    assert.equal(read().length, 1);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('extend refuses unless the limit is reached and a push settled the head', () => {
+  const f = fixture(null);
+  try {
+    refusedExtend(f, {}, /no review limit has been reached/);
+    atLimit(f, false);
+    assert.equal(flow.status(f.input()).state, 'current');
+    refusedExtend(f, {}, /push the fixes first/);
+    refusedExtend(f, { live: { ...f.live(), headRefName: 'unknown' } }, /unmatched/);
+    const passed = fixture(null);
+    try {
+      artifact.sealJudgment(artifactInput(passed, passed.advance(1), raw()));
+      refusedExtend(passed, {}, /no extension is needed/);
+    } finally { passed.cleanup(); }
+  } finally { f.cleanup(); }
+});
+
+test('extend refuses at the ceiling and when no delta is possible', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    const stub = override => { let calls = 0; return { './code-review-core.cjs': { ...core, roundLookup: options => ++calls === 1
+      ? { ...core.roundLookup(options), ...override.first } : { ...core.roundLookup(options), ...override.next } } }; };
+    withFlowDependencies(stub({ first: { limit: 5 }, next: {} }), isolated => {
+      refusedExtend(f, {}, /whole project.*report|report.*whole project/s, isolated);
+    });
+    withFlowDependencies(stub({ first: {}, next: { state: 'limit', round: null, reason: 'no-delta' } }), isolated => {
+      refusedExtend(f, {}, /must be a delta/, isolated);
+    });
+  } finally { f.cleanup(); }
+});
+
+const EXTEND_COMMAND = 'phase-code-review.cjs extend --phase N --pr P --reason "..." --confirm extend-review-round';
+const EXTEND_FILLED = EXTEND_COMMAND.replace('--phase N --pr P', '--phase 52 --pr 52');
+const WHOLE_PROJECT = /report applies to the whole project until it is set back to "hold"/;
+const OLD_CLAIMS = /waiver|override flag|for this PR|per PR/i;
+
+test('R-14 wording: the refusal text offers report as a project-wide setting in every state', () => {
+  const mode = { config_path: '/project/.planning/config.json' };
+  for (const state of ['owed', 'unmatched', 'ticket', 'current', 'limit']) {
+    const text = flow.refusalText(state, 'the reason', mode);
+    assert.ok(text.startsWith(`phase code review is ${state}: the reason.`), state);
+    assert.match(text, /delivery_pipeline\.code_review to "report" in \/project\/\.planning\/config\.json/, state);
+    assert.match(text, WHOLE_PROJECT, state); assert.match(text, /nothing is held in report mode/, state);
+    assert.doesNotMatch(text, OLD_CLAIMS, state); assert.doesNotMatch(text, /extend/, state);
+    assert.ok(!text.includes('\n'), state);
+  }
+  assert.match(flow.refusalText('owed', 'r', {}), /in the project root's \.planning\/config\.json/);
+});
+
+test('R-14 wording: the refusal names the extend command only for the limit state while the ceiling is not reached', () => {
+  const mode = { config_path: '/p/config.json' };
+  const open = flow.refusalText('limit', 'three rounds are spent', mode, { canExtend: true });
+  assert.ok(open.includes(EXTEND_COMMAND + '.'), open); assert.match(open, /one more round.*five in total at most/);
+  assert.match(open, WHOLE_PROJECT); assert.ok(open.indexOf('extend') < open.indexOf('"report"'), 'extend comes before report');
+  assert.doesNotMatch(open, OLD_CLAIMS);
+  assert.ok(flow.refusalText('limit', 'r', mode, { canExtend: true, phase: 7, pr: 12 }).includes(EXTEND_COMMAND.replace('--phase N --pr P', '--phase 7 --pr 12') + '.'));
+  for (const [state, options] of [['limit', { canExtend: false }], ['limit', {}], ['limit', undefined], ['owed', { canExtend: true }], ['current', { canExtend: true }]]) {
+    const closed = flow.refusalText(state, 'five rounds are spent', mode, options);
+    assert.doesNotMatch(closed, /extend/, `${state} ${JSON.stringify(options)}`); assert.match(closed, WHOLE_PROJECT);
+  }
+});
+
+test('R-14 wording: status at the limit names extend while another round can be granted and drops it at the ceiling', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    const open = flow.status(f.input());
+    assert.equal(open.state, 'limit'); assert.equal(open.round_limit, 3);
+    assert.match(open.reason, /^phase code review is limit: three rounds are spent; no further review can launch\./);
+    assert.ok(open.reason.includes(EXTEND_FILLED + '.'), open.reason); assert.match(open.reason, WHOLE_PROJECT);
+    assert.doesNotMatch(open.reason, OLD_CLAIMS);
+    const ceiling = { './code-review-core.cjs': { ...core, roundLookup: options => ({ ...core.roundLookup(options), limit: 5 }) } };
+    withFlowDependencies(ceiling, isolated => {
+      const closed = isolated.status(f.input());
+      assert.equal(closed.state, 'limit'); assert.equal(closed.round_limit, 5);
+      assert.match(closed.reason, /^phase code review is limit: five rounds are spent/);
+      assert.doesNotMatch(closed.reason, /extend/); assert.match(closed.reason, WHOLE_PROJECT);
+    });
+  } finally { f.cleanup(); }
+});
+
+test('R-14 wording: the refusal names extend exactly when the real extend would grant the round', () => {
+  const stub = change => ({ './code-review-core.cjs': { ...core, roundLookup: options => change(core.roundLookup(options), options) } });
+  const movedBase = f => {
+    atLimit(f, false); f.git(['switch', '--quiet', '-c', 'side', f.base]);
+    fs.writeFileSync(path.join(f.root, 'side.txt'), 'side'); f.git(['add', 'side.txt']); f.git(['commit', '--quiet', '-m', 'side']);
+    const moved = f.git(['rev-parse', 'HEAD']); f.git(['switch', '--quiet', f.branch]); f.git(['merge', '--no-ff', '--quiet', '-m', 'merge side', 'side']);
+    return { ...f.live(), baseRefOid: moved };
+  };
+  const recorded = f => { atLimit(f); flow.appendExtension({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, worktree: f.root,
+    mode: flow.resolveCodeReviewMode({ graphDir: f.graphDir, worktree: f.root }) }, { head: f.live().headRefOid, base_commit: f.base,
+    operator: 'Ada', created_at: new Date().toISOString(), reason: 'one more pass' }); };
+  const scenarios = [
+    ['spent with a delta', f => atLimit(f), null, true, 'created'],
+    ['spent, base moved so no delta is possible', movedBase, null, false, /must be a delta/],
+    ['limit 4 without a record', f => atLimit(f), real => real.state === 'limit' ? { ...real, limit: 4 } : real, true, 'created'],
+    ['ceiling', f => atLimit(f), real => ({ ...real, limit: 5 }), false, /ceiling of 5 rounds/],
+    ['no delta with a record', recorded, (real, options) => options.readRecords().length === 1 ? { ...real, state: 'limit', round: null, reason: 'no-delta', limit: 4 } : real, false, 'existing'],
+    ['current needs-fix', f => atLimit(f, false), null, false, /push the fixes first/],
+    ['owed', () => {}, null, false, /no review limit has been reached/],
+    ['unmatched', f => ({ ...f.live(), headRefName: 'unknown' }), null, false, /unmatched/],
+    ['ticket PR', f => ({ ...f.live(), headRefName: 'feat/review-ticket' }), null, false, /ticket PR/],
+  ];
+  for (const [name, setup, change, offered, outcome] of scenarios) {
+    const f = fixture(null);
+    try {
+      const live = setup(f), options = live ? { ...f.options, getPullRequest: () => live } : f.options, input = live ? { live } : {};
+      const attempt = run => {
+        const message = action => { try { return action(); } catch (error) { return { error: error.message }; } };
+        return [message(() => run.evaluateGate({ ...f.input(), ...input }, options).message), message(() => run.extend(extendInput(f, input), options).recorded)];
+      };
+      const [text, result] = change ? withFlowDependencies(stub(change), attempt) : attempt(flow);
+      assert.equal(typeof text === 'string' && text.includes(EXTEND_FILLED + '.'), offered, `${name}: ${JSON.stringify(text)}`);
+      if (typeof outcome === 'string') assert.equal(result, outcome, name); else assert.match(result?.error ?? String(result), outcome, name);
+      if (typeof text === 'string' && !/ticket/.test(name)) assert.match(text, WHOLE_PROJECT, name);
+      assert.equal(offered, typeof outcome === 'string' && outcome === 'created', `${name}: the offer matches what extend does`);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('R-14 wording: the owed refusal names report as project-wide and no extend command', () => {
+  const f = fixture(null);
+  try {
+    const state = flow.status(f.input());
+    assert.equal(state.state, 'owed');
+    const gate = flow.evaluateGate(f.input());
+    assert.equal(gate.ok, false); assert.match(gate.message, /^phase code review is owed: .*build code-review first\./);
+    assert.match(gate.message, WHOLE_PROJECT); assert.doesNotMatch(gate.message, /extend|waiver|override flag|for this PR/);
+    assert.throws(() => builder.build(f.args('arch-review'), f.options), error => error.message.includes(gate.message));
+  } finally { f.cleanup(); }
+});
+
+test('R-14 wording: the gate verb prints both exits on one line at the limit and nothing is held in report mode', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    atLimit(f);
+    const gate = () => cli.run([f.phase, '--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir], {}, 'gate');
+    const held = gate();
+    assert.equal(held.status, 1, held.stderr); assert.equal(held.stderr.trim().split('\n').length, 1);
+    assert.ok(held.stderr.includes(EXTEND_FILLED + '.'), held.stderr); assert.match(held.stderr, WHOLE_PROJECT);
+    assert.match(held.stderr, /three rounds.*extend.*delivery_pipeline\.code_review.*"report"/);
+    assert.doesNotMatch(held.stderr, OLD_CLAIMS);
+    f.mode('report');
+    const report = gate();
+    assert.equal(report.status, 0, report.stderr); assert.equal(report.stderr.trim().split('\n').length, 1);
+    assert.match(report.stderr, /nothing is held in report mode/);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+test('R-14 wording: the extend ceiling refusal says whole project, calls report no per-PR exit and names no waiver', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    const stub = { './code-review-core.cjs': { ...core, roundLookup: options => ({ ...core.roundLookup(options), limit: 5 }) } };
+    withFlowDependencies(stub, isolated => {
+      assert.throws(() => isolated.extend(extendInput(f), f.options), error => error.code === 'EXTENSION_REFUSED'
+        && /the ceiling of 5 rounds is reached/.test(error.message) && /report", which applies to the whole project until it is set back to "hold"/.test(error.message)
+        && !OLD_CLAIMS.test(error.message));
+    });
+  } finally { f.cleanup(); }
+});
+
+test('extend refuses an empty, long or hygiene-failing reason or operator', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    for (const [reason, pattern] of [['@<>`', /empty/], ['x'.repeat(201), /200 bytes/], ['é'.repeat(101), /200 bytes/],
+      ['see T-54-07 notes', /ticket-id/], ['Phase 54 findings', /phase-number/], ['per ADR-035', /adr-number/],
+      ['look in .planning/ files', /planning-path/], ['the shipyard run', /internal-tool-word/]]) refusedExtend(f, { reason }, pattern);
+    f.git(['config', 'user.name', 'Shipyard Dev']);
+    refusedExtend(f, {}, /internal-tool-word/);
+    const hygiene = require(path.join(scripts, 'pr-hygiene.cjs')), seen = [];
+    withFlowDependencies({ './pr-hygiene.cjs': { ...hygiene, internalLeakViolations: (field, text) => { seen.push(field); return hygiene.internalLeakViolations(field, text); } } },
+      isolated => refusedExtend(f, {}, /internal-tool-word/, isolated));
+    assert.deepEqual(seen, ['comment', 'status']);
+    refusedExtend(f, {}, /set a different git user\.name/);
+  } finally { f.cleanup(); }
+});
+
+test('extend stores the reason and operator cleaned, falling back to the OS user', () => {
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+    for (const [name, operator, reason, cleaned] of [
+      ['Ada <ada@example.test> `L`', 'Ada adaexample.test L', '  fix\u0007ed <b>@ada</b> `x`\n now ', 'fix ed bada/b x now'],
+      [null, os.userInfo().username, 'plain reason', 'plain reason'],
+      ['Ada\u202e\u0085\u200bX\u2066Y', 'Ada X Y', 'a\u202eb\u0085c\u200bd\u2066e\u2028f\u2029g\ufeffh', 'a b c d e f g h']]) {
+      const f = fixture(null);
+      try {
+        atLimit(f);
+        if (name) f.git(['config', 'user.name', name]); else f.git(['config', '--unset', 'user.name']);
+        const out = flow.extend(extendInput(f, { reason }), f.options);
+        assert.equal(out.operator, operator);
+        const [record] = readRecords(f);
+        assert.deepEqual([record.operator, record.reason], [operator, cleaned]);
+        assert.doesNotMatch(record.operator + record.reason, /[@<>`\p{Cc}\p{Cf}\u2028\u2029]/u);
+      } finally { f.cleanup(); }
+    }
+  } finally { for (const key of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM']) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; }
+});
+
+test('extend accepts the exact byte bounds and refuses one byte more', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    f.git(['config', 'user.name', 'a'.repeat(129)]);
+    refusedExtend(f, {}, /git user\.name.*128 bytes/);
+    f.git(['config', 'user.name', 'a'.repeat(128)]);
+    refusedExtend(f, { reason: 'x'.repeat(201) }, /200 bytes/);
+    const out = flow.extend(extendInput(f, { reason: 'x'.repeat(200) }), f.options);
+    assert.deepEqual([out.operator.length, readRecords(f)[0].reason.length], [128, 200]);
+  } finally { f.cleanup(); }
+});
+
+test('extend creates a new record for the same head on a different base commit', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    assert.equal(flow.extend(extendInput(f), f.options).recorded, 'created');
+    const moved = f.git(['commit-tree', f.base + '^{tree}', '-p', f.base, '-m', 'base moved']);
+    const live = { ...f.live(), baseRefOid: moved };
+    const out = flow.extend(extendInput(f, { live }), { ...f.options, getPullRequest: () => live });
+    assert.deepEqual([out.recorded, out.base_commit], ['created', moved]);
+    assert.deepEqual(readRecords(f).map(row => row.base_commit), [f.base, moved]);
+  } finally { f.cleanup(); }
+});
+
+test('extend refuses only for the marker value 1, the sandbox being the real barrier', () => {
+  const saved = process.env.SHIPYARD_ROLE_CHILD;
+  try {
+    for (const [value, code] of [['1', 'EXTENSION_REFUSED'], ['0', undefined], ['', undefined], ['true', undefined]]) {
+      process.env.SHIPYARD_ROLE_CHILD = value;
+      assert.throws(() => flow.extend({ confirm: 'wrong', reason: 'x' }), error => code ? error.code === code : error.exitCode === 2);
+    }
+  } finally { if (saved === undefined) Reflect.deleteProperty(process.env, 'SHIPYARD_ROLE_CHILD'); else process.env.SHIPYARD_ROLE_CHILD = saved; }
+});
+
+test('extend run by concurrent processes records one round once', async () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    atLimit(f);
+    const results = await Promise.all([1, 2, 3].map(() => cli.start(cli.args)));
+    for (const result of results) assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(results.map(result => JSON.parse(result.stdout).recorded).sort(), ['created', 'existing', 'existing']);
+    assert.equal(readRecords(f).length, 1);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
+
+const pusher = (f, count = 3) => () => f.advance(++count);
+const recordWrite = (f, pr, patch = {}) => flow.appendExtension({ repository: target.repositoryIdentity(f.root), repo: null, pr, worktree: f.root,
+  mode: flow.resolveCodeReviewMode({ graphDir: f.graphDir, worktree: f.root }) }, { head: f.live().headRefOid, base_commit: f.base,
+  operator: 'Ada', created_at: new Date().toISOString(), reason: 'one more pass', ...patch });
+function grant(f, live = f.live()) {
+  const options = { ...f.options, getPullRequest: () => live };
+  assert.equal(flow.extend(extendInput(f, { live }), options).recorded, 'created');
+  const record = readRecords(f).find(row => row.head === live.headRefOid && row.base_commit === live.baseRefOid);
+  return { operator: record.operator, at: record.created_at, reason: record.reason };
+}
+function extendedRound(f, push, round, prior) {
+  const binding = push(), extension = grant(f);
+  artifact.sealJudgment(artifactInput(f, binding, raw(true, [blocker]), round, prior, extension));
+  return { head: f.live().headRefOid, extension };
+}
+function derived(f) {
+  const seen = [], spy = { './code-review-core.cjs': { ...core, roundLookup: options => { const result = core.roundLookup(options); seen.push(result); return result; } } };
+  withFlowDependencies(spy, isolated => isolated.status(f.input()));
+  return seen[0];
+}
+function limited(f, used, limit, input = f.input()) {
+  const status = flow.status(input);
+  assert.deepEqual([status.state, status.round, status.round_cap, status.rounds_used, status.round_limit], ['limit', null, 3, used, limit]);
+  assert.equal(flow.evaluateGate(input).ok, false);
+  return status;
+}
+function humanRepair(f) {
+  let diagnostic = '';
+  assert.deepEqual(flow.fixTickets(f.input(), { stderr: { write: text => { diagnostic += text; } } }), []);
+  assert.match(diagnostic, /no longer re-check.*BLOCKERs stay visible.*delivery_pipeline.code_review.*report.*whole project/);
+}
+function extendedStatus(f, round, used, extension) {
+  const current = flow.status(f.input());
+  assert.deepEqual([current.state, current.round, current.rounds_used, current.round_limit, current.repair, current.verdict],
+    ['current', round, used, round, 'human', 'needs-fix']);
+  assert.deepEqual(current.extension, extension);
+  humanRepair(f);
+}
+
+for (const jira of shapes) test('R-11 sequence: refusal, round 4, new push, new record, round 5, push, limit and a refused third extend: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.git(['config', 'user.name', 'Ada Lovelace']);
+    atLimit(f, false);
+    const push = pusher(f), round3 = f.live().headRefOid;
+    let binding = push();
+    const refused = limited(f, 3, 3);
+    assert.ok(refused.reason.includes(EXTEND_FILLED + '.'), refused.reason); assert.match(refused.reason, WHOLE_PROJECT);
+    const first = grant(f);
+    assert.equal(first.operator, 'Ada Lovelace');
+    const owed4 = flow.status(f.input());
+    assert.deepEqual([owed4.state, owed4.round, owed4.scope, owed4.round_cap, owed4.round_limit, owed4.rounds_used], ['owed', 4, 'delta', 3, 4, 3]);
+    const lookup4 = derived(f);
+    assert.deepEqual([lookup4.priorHead, lookup4.extension], [round3, first]);
+    artifact.sealJudgment(artifactInput(f, binding, raw(true, [blocker]), 4, round3, first));
+    const round4 = f.live().headRefOid;
+    extendedStatus(f, 4, 4, first);
+    binding = push();
+    const spent4 = limited(f, 4, 4);
+    assert.match(spent4.reason, /^phase code review is limit: four rounds are spent/); assert.ok(spent4.reason.includes(EXTEND_FILLED + '.'));
+    const second = grant(f);
+    const owed5 = flow.status(f.input());
+    assert.deepEqual([owed5.state, owed5.round, owed5.scope, owed5.round_limit, owed5.rounds_used], ['owed', 5, 'delta', 5, 4]);
+    const lookup5 = derived(f);
+    assert.deepEqual([lookup5.priorHead, lookup5.extension], [round4, second]);
+    artifact.sealJudgment(artifactInput(f, binding, raw(true, [blocker]), 5, round4, second));
+    extendedStatus(f, 5, 5, second);
+    assert.notDeepEqual(second, first);
+    push();
+    const spent5 = limited(f, 5, 5);
+    assert.match(spent5.reason, /^phase code review is limit: five rounds are spent/); assert.doesNotMatch(spent5.reason, /extend/);
+    assert.match(spent5.reason, WHOLE_PROJECT);
+    refusedExtend(f, {}, /the ceiling of 5 rounds is reached/);
+    assert.equal(readRecords(f).length, 2);
+  } finally { f.cleanup(); }
+});
+
+test('R-11 many fixes cost one round: three pushes before any record give one round 4 from the round-3 head', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f, false);
+    const push = pusher(f), round3 = f.live().headRefOid, pushed = [];
+    for (let k = 0; k < 3; k++) { pushed.push(push()); limited(f, 3, 3); }
+    const extension = grant(f), owed = flow.status(f.input());
+    assert.equal(derived(f).priorHead, round3);
+    assert.deepEqual([owed.state, owed.round, owed.scope, owed.round_limit, owed.rounds_used], ['owed', 4, 'delta', 4, 3]);
+    artifact.sealJudgment(artifactInput(f, pushed.at(-1), raw(true, [blocker]), 4, round3, extension));
+    extendedStatus(f, 4, 4, extension);
+    assert.equal(readRecords(f).length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('R-11 a record voided by a push costs nothing and a fresh record at the new head still yields round 4', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f, false);
+    const push = pusher(f), round3 = f.live().headRefOid;
+    push();
+    grant(f);
+    assert.equal(flow.status(f.input()).round_limit, 4);
+    const binding = push();
+    limited(f, 3, 3);
+    const fresh = grant(f), owed = flow.status(f.input());
+    assert.deepEqual([owed.state, owed.round, owed.scope, owed.round_limit, owed.rounds_used], ['owed', 4, 'delta', 4, 3]);
+    assert.equal(readRecords(f).length, 2);
+    artifact.sealJudgment(artifactInput(f, binding, raw(true, [blocker]), 4, round3, fresh));
+    extendedStatus(f, 4, 4, fresh);
+    push();
+    limited(f, 4, 4);
+  } finally { f.cleanup(); }
+});
+
+test('R-11 a record voided by a base move or written for another head, base or PR applies to nothing', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    const other = 'c'.repeat(40);
+    recordWrite(f, 52, { head: other }); recordWrite(f, 52, { base_commit: other }); recordWrite(f, 53);
+    limited(f, 3, 3);
+    grant(f);
+    assert.equal(flow.status(f.input()).round_limit, 4);
+    const moved = f.git(['commit-tree', f.base + '^{tree}', '-p', f.base, '-m', 'base moved']);
+    const live = { ...f.live(), baseRefOid: moved }, options = { ...f.options, getPullRequest: () => live };
+    limited(f, 3, 3, { ...f.input(), live });
+    assert.equal(flow.extend(extendInput(f, { live }), options).recorded, 'created');
+    const owed = flow.status({ ...f.input(), live }, options);
+    assert.deepEqual([owed.state, owed.round, owed.round_limit], ['owed', 4, 4]);
+    const store = path.join(home, '.local/state/shipyard/code-review-publications');
+    for (const dir of fs.readdirSync(store)) fs.writeFileSync(path.join(store, dir, '52.extensions.json'), '{');
+    assert.throws(() => flow.status(f.input()), /JSON/);
+  } finally { f.cleanup(); }
+});
+
+test('R-11 a role-hosted child cannot grant a round: the CLI refuses with the named hint and writes no state', () => {
+  const f = fixture(null), cli = extendCli(f), isolated = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-child-home-')));
+  try {
+    atLimit(f);
+    const refusal = /^EXTENSION_REFUSED: a role-hosted child cannot grant a review round/;
+    const alone = cli.run(cli.args, { HOME: isolated, SHIPYARD_ROLE_CHILD: '1' });
+    assert.equal(alone.status, 1, alone.stderr); assert.match(alone.stderr, refusal); assert.match(alone.stderr, /^hint\[EXTENSION_REFUSED\]: /m);
+    assert.deepEqual(fs.readdirSync(isolated), []);
+    const before = stateFiles(), child = cli.run(cli.args, { SHIPYARD_ROLE_CHILD: '1' });
+    assert.equal(child.status, 1, child.stderr); assert.match(child.stderr, refusal);
+    assert.deepEqual(stateFiles(), before); assert.deepEqual(readRecords(f), []);
+    const operator = cli.run(cli.args);
+    assert.equal(operator.status, 0, operator.stderr); assert.equal(JSON.parse(operator.stdout).recorded, 'created');
+  } finally { f.cleanup(); cli.cleanup(); fs.rmSync(isolated, { recursive: true, force: true }); }
+});
+
+test('R-11 a record written after its head was already reviewed grants nothing once the head moves', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f, false);
+    recordWrite(f, 52);
+    assert.equal(flow.status(f.input()).round_limit, 4);
+    f.advance(4);
+    limited(f, 3, 3);
+  } finally { f.cleanup(); }
+});
+
+test('R-11 the ceiling of five is final: a hand-written third record leaves the limit at five', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f, false);
+    const push = pusher(f);
+    let prior = f.live().headRefOid;
+    for (const round of [4, 5]) prior = extendedRound(f, push, round, prior).head;
+    push();
+    limited(f, 5, 5);
+    recordWrite(f, 52);
+    assert.equal(readRecords(f).length, 3);
+    const status = limited(f, 5, 5);
+    assert.doesNotMatch(status.reason, /extend/);
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('R-11 publication: the sealed round 4 shows the extension in status and comment, the limit posts status only: ' + jira, () => {
+  const f = fixture(jira), writes = [], comments = [];
+  const options = { ...f.options, getPullRequest: ({ pr }) => pr === 52 ? f.live() : { number: pr, headRefOid: f.base },
+    gh(args) {
+      const field = args.filter((_, i) => args[i - 1] === '-f').map(value => [value.slice(0, value.indexOf('=')), value.slice(value.indexOf('=') + 1)]);
+      const fields = Object.fromEntries(field);
+      if (args[1].includes('/statuses/')) { writes.push(fields); return {}; }
+      if (!args.includes('--method')) return [comments];
+      const comment = { id: 77 + comments.length, body: fields.body }; comments.push(comment); return { ...comment };
+    } };
+  try {
+    f.git(['config', 'user.name', 'Ada Lovelace']);
+    atLimit(f, false);
+    const push = pusher(f);
+    const sealed = extendedRound(f, push, 4, f.live().headRefOid);
+    const line = `round 4 of 3, extended by Ada Lovelace at ${sealed.extension.at.slice(0, 16)}Z: fixes pushed for the findings`;
+    const result = flow.publish({ ...f.input(), live: undefined }, options);
+    assert.deepEqual([result.status.ok, result.comment.ok], [true, true]);
+    assert.equal(writes[0].description, 'code review: 1 blocking issues, 0 notes; ' + line);
+    assert.deepEqual(comments[0].body.split('\n').slice(0, 3), ['<!-- code-review -->', 'Code review \u2014 round 4, scope delta', line]);
+    extendedRound(f, push, 5, sealed.head);
+    push();
+    limited(f, 5, 5);
+    const spent = flow.publish({ ...f.input(), live: undefined }, options);
+    assert.deepEqual([writes.length, comments.length, spent.status.ok, spent.comment.action], [2, 1, true, 'skipped']);
+    assert.equal(writes[1].state, 'pending');
+    assert.equal(writes[1].description, 'code review limit reached: no further review will run for this head');
+  } finally { f.cleanup(); }
+});
+
+function artifactInput(f, binding, result, round = 1, priorHead = null, extension) {
+  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result, extension));
 }
 
 function assertFixGraph(fix) {
@@ -373,7 +960,7 @@ for (const jira of shapes) test('CLI status, gate, repair and usage exits are st
       const gate = run('gate');
       assert.equal(gate.status, mode === 'hold' ? 1 : 0, gate.stderr);
       assert.equal(gate.stderr.trim().split('\n').length, 1);
-      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report/ : /nothing is held/);
+      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report.*whole project/ : /nothing is held/);
       const unknown = run('status', { headRefName: 'unknown' });
       assert.equal(unknown.status, 0, unknown.stderr); assert.equal(JSON.parse(unknown.stdout).state, 'unmatched');
       const unknownGate = run('gate', { headRefName: 'unknown' });
@@ -630,28 +1217,6 @@ for (const mode of ['hold', 'report']) test('D35 completed normalization control
   } finally { f.cleanup(); }
 });
 
-test('D35 immutable input-only history retains rounds and cannot authorize public hold or delta coverage', () => {
-  const f = fixture(null);
-  const fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
-  try {
-    const binding = f.advance(1), input = f.inputArtifact(binding, 1, null, raw());
-    const old = fixtures.sealInputOnlyHistory(input), bytes = fs.readFileSync(old.artifact_ref);
-    const prior = artifact.priorCodeReviewVerdicts({ worktreePath: f.root,
-      repository: target.repositoryIdentity(f.root), phaseDir: f.phase });
-    assert.equal(prior.length, 1); assert.equal(prior[0].answer_authenticated, false);
-    assert.equal(flow.status(f.input()).state, 'owed'); assert.equal(flow.status(f.input()).rounds_used, 1);
-    assert.equal(flow.verifyCodeReview(f.input()).ok, false); assert.equal(flow.evaluateGate(f.input()).ok, false);
-    const delta = artifactInput(f, binding, raw(), 2, input.result.head);
-    assert.throws(() => artifact.sealJudgment(delta), { code: 'JUDGMENT_OUTCOME_MISMATCH' });
-    const fresh = f.inputArtifact(binding, 2, input.result.head, raw());
-    fresh.result.review_scope = 'full'; retainPlanningInput(f, fresh);
-    artifact.sealJudgment(fresh);
-    assert.equal(flow.status(f.input()).state, 'current'); assert.equal(flow.status(f.input()).rounds_used, 2);
-    assert.equal(flow.verifyCodeReview(f.input()).ok, true);
-    assert.deepEqual(fs.readFileSync(old.artifact_ref), bytes);
-  } finally { f.cleanup(); }
-});
-
 test('D35 cold public CLI refuses changed native evidence and accepts restored original bytes', () => {
   const f = fixture(null), directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'd35-gate-')));
   try {
@@ -671,7 +1236,7 @@ test('D35 cold public CLI refuses changed native evidence and accepts restored o
 });
 
 const d37Fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
-const d37Modes = ['claude', 'codex'].flatMap(runtime => ['inline', 'host-files'].map(transport => ({ runtime, transport })));
+const d37Modes = [{ runtime: 'claude', transport: 'inline' }, { runtime: 'codex', transport: 'inline' }];
 const d37Prior = f => artifact.priorCodeReviewVerdicts({ worktreePath: f.root, graphDir: f.graphDir,
   repository: target.repositoryIdentity(f.root), phaseDir: f.phase });
 function d37Input(f, binding, mode, original = raw(), round = 1, priorHead = null, priorFindings = [], extra = {}) {
@@ -802,7 +1367,7 @@ test('D37 historical authenticity grants no changed current authority: ' + JSON.
 });
 
 for (const mode of d37Modes) for (const change of ['session', 'selection', 'association', 'repository', 'packet', 'answer', 'evidence'])
-test('D37 pinned old archives cannot authenticate inconsistent originals: ' + JSON.stringify({ ...mode, change }), () => {
+test('D37 inconsistent originals cannot be sealed and leave no history: ' + JSON.stringify({ ...mode, change }), () => {
   const f = fixture(null);
   try {
     const input = d37Input(f, f.advance(1), mode, raw(), 1, null, [], {
@@ -834,26 +1399,9 @@ test('D37 pinned old archives cannot authenticate inconsistent originals: ' + JS
     }
     if (change === 'evidence') fs.writeFileSync(path.join(f.root, '.shipyard-code-review-evidence.md'), 'Substituted evidence\n');
     assert.throws(() => artifact.sealJudgment(input));
-    const old = d37Fixtures.sealInputOnlyHistory(input);
-    const prior = d37Prior(f);
-    assert.equal(prior.length, 1); assert.equal(prior[0].artifact_digest, old.artifact_digest);
-    assert.equal(prior[0].answer_authenticated, false); assert.equal(prior[0].coverage_range, null);
+    assert.deepEqual(d37Prior(f), []);
     assert.equal(f.lookup(), null); assert.equal(flow.evaluateGate(f.input()).ok, false);
-    assert.equal(flow.status(f.input()).rounds_used, change === 'answer' ? 0 : 1);
-  } finally { f.cleanup(); }
-});
-
-for (const mode of d37Modes) test('D37 input-only history cannot authorize successor coverage: ' + JSON.stringify(mode), () => {
-  const f = fixture(null);
-  try {
-    const binding = f.advance(1), input = f.inputArtifact(binding, 1, null, raw());
-    const old = d37Fixtures.sealInputOnlyHistory(input);
-    const prior = d37Prior(f);
-    assert.equal(prior[0].artifact_digest, old.artifact_digest);
-    assert.equal(prior[0].answer_authenticated, false); assert.equal(prior[0].coverage_range, null);
-    assert.equal(flow.status(f.input()).rounds_used, 1); assert.equal(flow.evaluateGate(f.input()).ok, false);
-    const delta = d37Input(f, binding, mode, raw(), 2, input.result.head);
-    assert.throws(() => artifact.sealJudgment(delta), { code: 'JUDGMENT_OUTCOME_MISMATCH' });
+    assert.equal(flow.status(f.input()).rounds_used, 0);
   } finally { f.cleanup(); }
 });
 

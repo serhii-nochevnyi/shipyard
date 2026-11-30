@@ -198,8 +198,6 @@ host_request() {
       + ". Each verification command bullet must be an entire bare line containing only a dash, a space and the exact command in backticks: - `node --test tests/greeting.test.cjs`. Put explanations outside command bullets."
       + " Put all acceptance assertions in that owned test file. The fixture approves only node --test and node -e sandbox prefixes;"
       + " no git, npm, shell pipelines or shell expansion."
-      + " Return changed_paths relative to the phase directory: 01-01-PLAN.md and 01-02-PLAN.md, without a .planning/phases/ prefix."
-      + " List every file actually changed, and do not list unchanged files."
       + " Research findings: " + path.relative(project, artifactRoot) + "/*.md.";
     const sourceRevision = git("rev-parse", "HEAD");
     const repository = fs.realpathSync(git("rev-parse", "--path-format=absolute", "--git-common-dir"));
@@ -214,7 +212,7 @@ host_request() {
         scope: { run_id: "live-" + crypto.randomUUID(), ticket: invId, phase: 1, worktree: project },
         args: {
           invId, invPath, problemStatement: problem, referencePath: "inv-research",
-          artifactContract: "planning.v1", worktreePath: project, artifactRoot, sourceRevision, repository,
+          worktreePath: project, artifactRoot, sourceRevision, repository,
           policyHash: policy.POLICY_HASH,
           artifactPaths: Object.fromEntries(lines.map((id) => [id, path.join(artifactRoot, id + ".md")])),
           lines: lines.map((id) => {
@@ -450,7 +448,8 @@ node "$SCRIPTS/pr-hygiene.cjs" check --project-root "$project" --repo "$repo" --
 pr_url="$(cd "$project" && gh pr create --repo "$repo" --base "$base_branch" --head "$head_branch" --title "$title" --body-file "$body_file")" \
   || fail_stage publish "gh pr create failed" "$executor_dispatch" "executor" null null
 pr_number="${pr_url##*/}"
-node "$SCRIPTS/pr-ledger.cjs" record --ticket "$ticket" --number "$pr_number" --head "$head_branch" --repo "$repo" --graph-dir "$graph_dir" >/dev/null \
+node -e 'require(process.argv[1]).recordPr({ graphDir: process.argv[2], ticket: process.argv[3], number: process.argv[4], head: process.argv[5], repo: process.argv[6] })' \
+  "$SCRIPTS/pr-ledger.cjs" "$graph_dir" "$ticket" "$pr_number" "$head_branch" "$repo" >/dev/null \
   || fail_stage publish "pr-ledger record failed for PR #$pr_number" "$executor_dispatch" "executor" null null
 publish_rung="$(printf '%s' "$(cat "$work/executor.wait.json")" | receipt_rungs)"
 stage_json publish true "PR #$pr_number recorded" "$executor_dispatch" executor "${publish_rung%%	*}" "${publish_rung#*	}"

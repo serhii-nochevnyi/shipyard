@@ -52,19 +52,37 @@ function refusal(message) {
   return error;
 }
 
+const SHELL_OPERATOR = /[|;&<>`$]/;
+
+function operatorDetail(char) {
+  return `unrunnable shell operator in PLAN command: ${JSON.stringify(char)} is unquoted`
+    + ' (commands run as plain argv); quote literal arguments or use an explicit bash -c or sh -c command';
+}
+
 function tokenize(command) {
-  if (!command || /[|;&<>`$\\\r\n]/.test(command)) throw refusal('unrunnable shell operator in PLAN command');
+  if (!command) throw refusal('unrunnable empty PLAN command');
+  const lineBreak = /[\r\n]/.exec(command);
+  if (lineBreak) throw refusal('unrunnable line break in PLAN command');
   const argv = [];
   let token = '';
   let quote = null;
   let active = false;
-  for (const char of command) {
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
     if (quote) {
       if (char === quote) quote = null;
-      else token += char;
+      else if (quote === '"' && char === '\\' && /["\\$`]/.test(command[index + 1] || '')) {
+        token += command[++index];
+      } else token += char;
     } else if (char === '"' || char === "'") {
       quote = char;
       active = true;
+    } else if (char === '\\') {
+      if (index + 1 === command.length) throw refusal('unrunnable trailing escape in PLAN command');
+      token += command[++index];
+      active = true;
+    } else if (SHELL_OPERATOR.test(char)) {
+      throw refusal(operatorDetail(char));
     } else if (/\s/.test(char)) {
       if (active) { argv.push(token); token = ''; active = false; }
     } else {
@@ -75,56 +93,53 @@ function tokenize(command) {
   if (quote || !argv.length && !active) throw refusal('unrunnable quoted PLAN command');
   if (active) argv.push(token);
   if (argv.some((part) => !part || part.includes('\0'))) throw refusal('unrunnable empty PLAN argument');
-  if ((argv[0] === 'bash' || argv[0] === '/bin/bash' || argv[0] === 'sh')
-      && argv.slice(1).some((part) => /^-[A-Za-z]*c[A-Za-z]*$/.test(part))) {
-    throw refusal('unrunnable shell command launcher in PLAN command');
-  }
   return argv;
 }
 
-function planCommands(pinnedPlanText) {
+function verificationBullets(pinnedPlanText) {
   if (typeof pinnedPlanText !== 'string') throw refusal('pinned PLAN text is required');
   const lines = pinnedPlanText.split(/\r?\n/);
   const heading = lines.findIndex((line) => /^##\s+Verification commands\s*$/.test(line));
   if (heading < 0) return [];
-  const commands = [];
+  const bullets = [];
   for (const line of lines.slice(heading + 1)) {
     if (/^#{1,2}\s/.test(line)) break;
     const bullet = /^\s*[-*]\s+`(.*)`\s*$/.exec(line);
-    if (bullet) commands.push(tokenize(bullet[1]));
+    if (bullet) bullets.push(bullet[1]);
   }
-  return commands;
+  return bullets;
+}
+
+function planCommands(pinnedPlanText) {
+  return verificationBullets(pinnedPlanText).map(tokenize);
 }
 
 function admit(commands, allowList) {
   if (!Array.isArray(commands)) throw refusal('PLAN commands must be an array');
-  if (!Array.isArray(allowList)) return Object.freeze({ commands: [], not_allowed: [], configured: false });
+  const entries = Array.isArray(allowList) ? allowList : [];
   const approved = [];
   const notAllowed = [];
   for (const argv of commands) {
-    const entry = [...allowList].sort((left, right) => (right.argv?.length || 0) - (left.argv?.length || 0))
+    const entry = [...entries].sort((left, right) => (right.argv?.length || 0) - (left.argv?.length || 0))
       .find((item) => Array.isArray(item.argv) && item.argv.length
       && item.argv.every((part, index) => part === argv[index])
       && (item.profile !== 'host' || item.argv.length === argv.length));
-    if (!entry || !['host', 'sandbox'].includes(entry.profile === undefined ? 'sandbox' : entry.profile)) {
+    if (entry && !['host', 'sandbox'].includes(entry.profile === undefined ? 'sandbox' : entry.profile)) {
       notAllowed.push(argv); continue;
     }
-    approved.push(Object.freeze({ argv: [...argv], profile: entry.profile || 'sandbox',
-      timeout_ms: (entry.timeout_s || DEFAULT_TIMEOUT_MS / 1000) * 1000 }));
+    approved.push(Object.freeze({ argv: [...argv], profile: entry?.profile || 'sandbox',
+      timeout_ms: (entry?.timeout_s || DEFAULT_TIMEOUT_MS / 1000) * 1000 }));
   }
   return Object.freeze({ commands: approved, not_allowed: notAllowed, configured: true });
 }
 
 function assignPlan(planText, allowList) {
   const commands = planCommands(planText);
-  // Preserve legacy explicit verification specs with no PLAN commands. A PLAN
-  // that names assertions requires current configuration before dispatch.
   if (!commands.length && !Array.isArray(allowList)) return null;
   const admitted = admit(commands, allowList);
-  if (!admitted.configured || admitted.not_allowed.length || !admitted.commands.length) {
-    const error = refusal(!admitted.configured ? 'HOLD: verification allow-list is absent'
-      : admitted.not_allowed.length ? 'HOLD: PLAN command has no approved profile or exact host argv'
-        : 'HOLD: PLAN has no verification commands');
+  if (admitted.not_allowed.length || !admitted.commands.length) {
+    const error = refusal(admitted.not_allowed.length ? 'HOLD: PLAN command has an invalid verification profile'
+      : 'HOLD: PLAN has no verification commands');
     error.status = 'hold';
     error.command = admitted.not_allowed[0] || commands[0] || null;
     error.retryable = false;
@@ -138,6 +153,33 @@ function assignPlan(planText, allowList) {
   }
   return Object.freeze(admitted.commands.map((command) => Object.freeze({ ...command,
     argv: Object.freeze([...command.argv]) })));
+}
+
+function inspectPlan(planText, allowList) {
+  const problems = [];
+  const argvs = [];
+  for (const bullet of verificationBullets(planText)) {
+    try { argvs.push({ bullet, argv: tokenize(bullet) }); }
+    catch (error) {
+      problems.push({ kind: 'unrunnable', command: bullet, reason: error.message.replace(/^host-verification: /, '') });
+    }
+  }
+  for (const { bullet, argv } of argvs) {
+    if (admit([argv], allowList).not_allowed.length) {
+      problems.push({ kind: 'invalid_profile', command: bullet,
+        reason: 'PLAN command has an invalid verification profile' });
+    }
+  }
+  if (Array.isArray(allowList) && !argvs.length && !problems.length) {
+    problems.push({ kind: 'no_commands', command: null, reason: 'PLAN has no verification commands but an allow-list is configured' });
+  }
+  if (!problems.length) {
+    try { assignPlan(planText, allowList); }
+    catch (error) {
+      problems.push({ kind: 'hold', command: null, reason: error.message.replace(/^host-verification: /, '') });
+    }
+  }
+  return Object.freeze(problems);
 }
 
 function executable(program, worktree) {
@@ -178,7 +220,7 @@ function run(admitted, options = {}) {
   if (!admitted.configured) return [];
   const worktree = fs.realpathSync(options.worktree);
   const treeDigest = options.treeDigest || (() => scopedTree({ worktree,
-    expectedHead: options.expectedHead, files_modified: options.files_modified }).tree);
+    expectedHead: options.expectedHead, files_modified: options.files_modified, caseOnlyRenames: options.caseOnlyRenames }).tree);
   const tree = () => {
     try { return { digest: treeDigest(), error: null }; }
     catch (error) { return { digest: null, error: error.code || 'TREE_UNAVAILABLE' }; }
@@ -280,9 +322,11 @@ function readEvidence(file, digest) {
 }
 
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
-  expectedHead, files_modified, sandboxRunner, hostRunner, treeDigest }) {
-  const admitted = Array.isArray(allowList) ? admit(planCommands(planText), allowList) : admit([], null);
-  const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified,
+  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest }) {
+  const commands = planCommands(planText);
+  const admitted = !commands.length && !Array.isArray(allowList)
+    ? { commands: [], not_allowed: [], configured: false } : admit(commands, allowList);
+  const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified, caseOnlyRenames,
     sandboxRunner, hostRunner, treeDigest });
   const sealed = evidence(results, { stateRoot, ticket, plan_sha256: planSha256,
     configured: admitted.configured });
@@ -301,5 +345,54 @@ function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha2
   return sealed;
 }
 
-module.exports = Object.freeze({ planCommands, admit, assignPlan, run, evidence, readEvidence,
-  collectVerificationEvidence: verifyPlan, verifyPlan });
+const CONTROL = /[\u0000-\u001f\u007f]/g;
+
+function retryableFailure(failure) {
+  return failure?.status === 'verification_failed' && failure.retryable === true
+    && Array.isArray(failure.command) && failure.command.length > 0
+    && /^[0-9a-f]{64}$/.test(failure.evidence_digest || '');
+}
+
+function failureContext(failure, overflow) {
+  const diagnostic = {
+    attempt: 1,
+    limit: 1,
+    command: failure.command.slice(0, 64).map((part) => String(part).replace(CONTROL, ' ').slice(0, 256)),
+    evidence_digest: failure.evidence_digest,
+    summary: String(failure.summary || 'host verification failed').replace(CONTROL, ' ').slice(0, 500),
+  };
+  while (Buffer.byteLength(JSON.stringify(diagnostic), 'utf8') > 2048) {
+    if (diagnostic.command.length && diagnostic.command[diagnostic.command.length - 1].length > 16) {
+      const index = diagnostic.command.length - 1;
+      diagnostic.command[index] = diagnostic.command[index].slice(0, Math.max(16, Math.floor(diagnostic.command[index].length / 2)));
+    } else if (diagnostic.command.length > 1) diagnostic.command.pop();
+    else if (diagnostic.summary.length > 32) diagnostic.summary = diagnostic.summary.slice(0, Math.floor(diagnostic.summary.length / 2));
+    else if (diagnostic.command.length) diagnostic.command.pop();
+    else overflow('verification failure diagnostic cannot fit its 2 KiB bound');
+  }
+  return Object.freeze({ ...diagnostic, command: Object.freeze(diagnostic.command) });
+}
+
+function scheduleRetry(controller, runId, failure) {
+  if (!controller || typeof controller.retry !== 'function' || typeof controller.wake !== 'function') return false;
+  const current = typeof controller.status === 'function' ? controller.status(runId) : null;
+  if (current?.retry && (current.retry.exhausted === true
+      || (Number.isSafeInteger(current.retry.max_attempts)
+        && current.retry.attempts >= current.retry.max_attempts - 1))) return false;
+  const reason = `host verification failed; one bounded executor repair: ${JSON.stringify(failure)}`.slice(0, 400);
+  const scheduled = controller.retry(runId, { target_state: 'retryable', reason, delay_ms: 0, capability_recheck_ms: 0 });
+  if (!scheduled?.result?.scheduled || scheduled.result.exhausted === true) return false;
+  const woken = controller.wake(runId, { force: true, reason: 'bounded host-verification repair' });
+  return Boolean(woken?.result?.woken === true);
+}
+
+function failureReason(failure) {
+  const command = Array.isArray(failure?.command) && failure.command.length
+    ? failure.command.map((part) => String(part)).join(' ') : 'no allow-listed verification command matched';
+  const summary = String(failure?.summary || 'host verification failed').replace(CONTROL, ' ').slice(0, 300);
+  return `host verification failed (${command}): ${summary}`.slice(0, 400);
+}
+
+module.exports = Object.freeze({ planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
+  collectVerificationEvidence: verifyPlan, verifyPlan,
+  retryableFailure, failureContext, scheduleRetry, failureReason });

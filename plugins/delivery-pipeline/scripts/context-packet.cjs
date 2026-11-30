@@ -12,7 +12,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { inventory, sections } = require('./backlog-index.cjs');
-const { recordMeasurement, ESTIMATOR_VERSION } = require('./orchestration-overhead.cjs');
 
 const CONTEXT_PACKET_SCHEMA = 'shipyard.context-packet.v1';
 const CONTEXT_PACKET_VERSION = 1;
@@ -410,63 +409,6 @@ function packetWithoutAccounting(packet) {
   return copy;
 }
 
-function packetSourceRefs(packet) {
-  const refs = [
-    ...(packet.required_refs || []),
-    ...(packet.optional_refs || []),
-    ...((packet.backlog && packet.backlog.selected) || []),
-  ];
-  const seen = new Set();
-  return refs.filter((ref) => {
-    if (!ref) return false;
-    const source = typeof ref.path === 'string' ? ref.path
-      : typeof ref.source === 'string' && ref.source.includes(':') ? ref.source.slice(ref.source.indexOf(':') + 1) : null;
-    if (!source || seen.has(source)) return false;
-    seen.add(source);
-    return true;
-  }).map((ref) => {
-    const source = typeof ref.path === 'string' ? ref.path : ref.source.slice(ref.source.indexOf(':') + 1);
-    const bytes = ref.bytes === undefined && typeof ref.content === 'string'
-      ? Buffer.byteLength(ref.content, 'utf8') : ref.bytes;
-    return {
-      path: source,
-      sha256: ref.sha256 || ref.source_hash,
-      ...(bytes === undefined ? {} : { bytes }),
-    };
-  });
-}
-
-function recordPacketMeasurement(packet, options) {
-  const recorder = options.overheadRecorder || options.overhead && options.overhead.recorder;
-  if (!recorder) return { recorded: false, skipped: 'no-recorder' };
-  const runId = options.runId || options.run_id || `context:${packet.subject}`;
-  const dispatchId = options.dispatchId || options.dispatch_id || null;
-  const runtime = options.runtime || options.runtimeName || 'unknown';
-  const treatment = options.treatment === undefined ? options.treatments : options.treatment;
-  return recordMeasurement(recorder, {
-    observation_id: options.measurementId || options.measurement_id
-      || `context-startup:${runId}:${dispatchId || packet.subject}:${packet.source_revision}`,
-    run_id: runId,
-    dispatch_id: dispatchId,
-    role: packet.role,
-    runtime,
-    backend: packet.accounting.backend,
-    ...(options.policyId || options.policy_id ? { policy_id: options.policyId || options.policy_id } : {}),
-    ...(options.policyVersion || options.policy_version ? { policy_version: options.policyVersion || options.policy_version } : {}),
-    policy_hash: packet.policy_hash,
-    treatment,
-    stage: 'startup',
-    source: 'context-packet',
-    source_refs: packetSourceRefs(packet),
-    bytes: packet.accounting.estimated_bytes,
-    estimated_tokens: packet.accounting.estimated_tokens,
-    estimator_version: ESTIMATOR_VERSION,
-    provider_tokens: null,
-    evidence: 'none',
-    counts: { polls: null, model_turns: null, tool_calls: null },
-  });
-}
-
 function buildContextPacket(options = {}) {
   if (!object(options)) fail('INVALID_CONTEXT_PACKET', 'builder options must be an object');
   const root = canonicalRoot(options.root || options.projectRoot || options.worktreePath);
@@ -579,7 +521,6 @@ function buildContextPacket(options = {}) {
     packet.accounting.estimated_tokens = estimate;
     packet.accounting.estimated_bytes = Buffer.byteLength(JSON.stringify(packetWithoutAccounting(packet)), 'utf8');
   }
-  recordPacketMeasurement(packet, options);
   return options.uniqueContent === true ? encodeUniqueContent(packet) : packet;
 }
 
@@ -764,13 +705,12 @@ function encodeUniqueContent(packet, maximumBytes = 16 * 1024 * 1024) {
     const result = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       const pointer = location + '/' + key.replace(/~/g, '~0').split('/').join('~1');
-      const jsonContent = key === 'retained_evidence' && (object(value[key]) || Array.isArray(value[key]));
-      if (!jsonContent && (key !== 'content' || typeof value[key] !== 'string')) {
+      if (key !== 'content' || typeof value[key] !== 'string') {
         result[key] = visit(value[key], pointer); continue;
       }
-      const content = jsonContent ? JSON.stringify(value[key]) : value[key];
+      const content = value[key];
       const sha256 = hash(content), bytes = Buffer.byteLength(content);
-      if (!jsonContent && value.path && value.sha256 && (value.sha256 !== sha256 || (value.bytes !== undefined && value.bytes !== bytes)))
+      if (value.path && value.sha256 && (value.sha256 !== sha256 || (value.bytes !== undefined && value.bytes !== bytes)))
         fail('INVALID_CONTEXT_PACKET', 'source content conflicts with its immutable identity');
       const previous = entries.get(sha256);
       if (previous && previous.content !== content) fail('INVALID_CONTEXT_PACKET', 'conflicting content digest');
@@ -779,7 +719,7 @@ function encodeUniqueContent(packet, maximumBytes = 16 * 1024 * 1024) {
         source_revision: revision, source_sha256: value.sha256 || value.source_hash || sha256,
         source_bytes: value.bytes ?? bytes, mandatory: !location.startsWith('/optional_refs/'),
         purpose: location, provenance: [pointer] });
-      result[key] = { $semantic_content: sha256, encoding: jsonContent ? 'json' : 'utf8' };
+      result[key] = { $semantic_content: sha256, encoding: 'utf8' };
     }
     return result;
   }
@@ -811,11 +751,9 @@ function decodeUniqueContent(value, maximumBytes = 16 * 1024 * 1024) {
     if (Array.isArray(item)) return item.map(child => restore(child, depth + 1));
     if (!object(item)) return item;
     if (Object.hasOwn(item, '$semantic_content')) {
-      if (Object.keys(item).length !== 2 || !['json', 'utf8'].includes(item.encoding) || !dictionary.has(item.$semantic_content))
+      if (Object.keys(item).length !== 2 || item.encoding !== 'utf8' || !dictionary.has(item.$semantic_content))
         fail('INVALID_CONTEXT_PACKET', 'dangling or aliased semantic content');
-      const content = dictionary.get(item.$semantic_content);
-      if (item.encoding === 'utf8') return content;
-      try { return JSON.parse(content); } catch { fail('INVALID_CONTEXT_PACKET', 'invalid complete JSON evidence'); }
+      return dictionary.get(item.$semantic_content);
     }
     return Object.fromEntries(Object.keys(item).map(key => [key, restore(item[key], depth + 1)]));
   }
@@ -852,6 +790,5 @@ module.exports = Object.freeze({
   buildContextPacket,
   encodeUniqueContent,
   decodeUniqueContent,
-  recordPacketMeasurement,
   validateContextPacket,
 });

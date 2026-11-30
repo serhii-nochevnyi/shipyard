@@ -115,7 +115,7 @@ function expectedVariants(phase) {
     .flatMap((role) => policy.CODEX_ROLE_RUNG_DEFINITIONS[role].map((rung) => ({
       role, rung: rung.name, file: policy.codexAgentFile(role, rung.name),
       model: policy.CODEX_MODEL_IDS[rung.model_key], effort: rung.effort,
-      sandbox: ['arch-review', 'code-review', 'drift-check'].includes(role) ? 'read-only' : 'workspace-write',
+      sandbox: ['arch-review', 'code-review', 'drift-check', 'integrator'].includes(role) ? 'read-only' : 'workspace-write',
     })));
 }
 
@@ -156,8 +156,8 @@ test('the capability declares the same palette the reader defaults to', () => {
   assert.ok(declared, 'capability.json must declare delivery_pipeline.codex_models');
   assert.strictEqual(declared.type, 'string', 'GSD accepts no array-typed config slice');
   assert.deepStrictEqual(pc.DEFAULT_CODEX_MODELS, [
-    { model: 'gpt-6.1-sol', effort: 'high', min_cli: '0.155.1' },
-    { model: 'gpt-6.1-sol', effort: 'xhigh', min_cli: '0.155.1' },
+    { model: 'gpt-6.2-sol', effort: 'high', min_cli: '0.169.1' },
+    { model: 'gpt-6.2-sol', effort: 'xhigh', min_cli: '0.169.1' },
   ]);
   const warnings = [];
   assert.deepStrictEqual(
@@ -314,7 +314,7 @@ test('the manifest records the Codex CLI version, or null when unreadable', () =
 
 test('the Codex CLI version probe leaves no helper links in the configured Codex home', () => {
   withFixture({}, (f) => {
-    write(f.codexFile, '#!/bin/sh\nmkdir -p "$CODEX_HOME/tmp/arg0/codex-arg0probe"\nln -s /bin/sh "$CODEX_HOME/tmp/arg0/codex-arg0probe/apply_patch"\necho "codex-cli 0.147.0"\n');
+    write(f.codexFile, '#!/bin/sh\nfor d in arg0 arg0-macos; do mkdir -p "$CODEX_HOME/tmp/$d/codex-arg0probe"\nln -s /bin/sh "$CODEX_HOME/tmp/$d/codex-arg0probe/apply_patch"; done\necho "codex-cli 0.147.0"\n');
     fs.chmodSync(f.codexFile, 0o755);
     const r = f.run();
     assert.strictEqual(r.status, 0, r.stderr);
@@ -335,7 +335,6 @@ test('the bundle carries canonical payloads and rewrites installed Shipyard refe
       'claude-dispatch-adapter.cjs',
       'claude-workflow-host.cjs',
       'session-handoff.cjs',
-      'orchestration-overhead.cjs',
       'runtime-context.cjs',
       'comment-policy.cjs',
     ]) {
@@ -367,28 +366,19 @@ test('the bundle carries canonical payloads and rewrites installed Shipyard refe
   });
 });
 
-test('the generated bundle keeps recommendation, checkpoint and capability refusals executable', () => {
+test('the generated bundle keeps checkpoint and capability refusals executable', () => {
   withFixture({}, (f) => {
     const manifest = generated(f);
     const generatedDeliver = read(path.join(f.out, 'skills/shipyard-deliver/SKILL.md'));
     assert.ok(manifest.bundle_files.includes('scripts/session-handoff.cjs'));
-    assert.ok(manifest.bundle_files.includes('scripts/orchestration-overhead.cjs'));
     assert.ok(manifest.bundle_files.includes('scripts/runtime-context.cjs'));
     assert.ok(manifest.bundle_files.includes('scripts/comment-policy.cjs'));
-    assert.match(generatedDeliver, /rotation_recommendation\.state/);
     assert.match(generatedDeliver, /automatic_transfer\.allowed/);
-    assert.match(generatedDeliver, /checkpoint_collection/);
-    assert.match(generatedDeliver, /successor_startup/);
-    assert.match(generatedDeliver, /cache_warmup/);
     const handoff = require(path.join(f.out, 'bundle/scripts/session-handoff.cjs'));
     const runtime = require(path.join(f.out, 'bundle/scripts/runtime-context.cjs'));
-    const overhead = require(path.join(f.out, 'bundle/scripts/orchestration-overhead.cjs'));
-    assert.equal(typeof handoff.recommendRotation, 'function');
     assert.equal(typeof handoff.createSessionHandoff, 'function');
     assert.equal(typeof runtime.reportTransferCapability, 'function');
     assert.equal(runtime.TRANSFER_PROOF_CATEGORIES.length, 6);
-    assert.equal(typeof overhead.recordHandoffCost, 'function');
-    assert.ok(overhead.STAGES.has('successor_startup'));
   });
 });
 
@@ -427,7 +417,7 @@ test('the generated bundle covers all ten canonical roles and planning reference
       assert.ok(agent.includes('# code-review agent'), `${file} must be generated from references/code-review.md`);
       assert.ok(agent.includes('sandbox_mode = "read-only"'), `${file} must be read-only`);
     }
-    assert.ok(read(path.join(f.out, 'skills/shipyard-investigate/SKILL.md')).includes('planning.v1'));
+    assert.ok(read(path.join(f.out, 'skills/shipyard-investigate/SKILL.md')).includes('shipyard.research-result.v1'));
     assert.ok(read(path.join(f.out, 'skills/shipyard-decompose/SKILL.md')).includes('artifact_index'));
   });
 });
@@ -571,28 +561,32 @@ test('capabilities can be supplied by the installer environment', () => {
   });
 });
 
+function useCatalogCli(f) {
+  const selectionsByModel = CAPABILITIES.supportedSelections.reduce((grouped, selection) => {
+    const levels = grouped.get(selection.model) || [];
+    levels.push(selection);
+    grouped.set(selection.model, levels);
+    return grouped;
+  }, new Map());
+  const entries = [...selectionsByModel]
+    .map(([slug, levels]) => ({
+      slug, visibility: 'list', supported_in_api: true,
+      supported_reasoning_levels: levels.map(({ effort }) => ({ effort })),
+    }));
+  entries.push(
+    { slug: 'private-model', visibility: 'list', supported_in_api: false,
+      supported_reasoning_levels: [{ effort: 'max' }] },
+    { slug: 'hidden-model', visibility: 'hide', supported_in_api: true,
+      supported_reasoning_levels: [{ effort: 'max' }] },
+  );
+  writeJson(f.catalogFile, { models: entries });
+  write(f.codexFile, `#!/bin/sh\n[ "$*" = "debug models" ] || exit 98\nmkdir -p "$CODEX_HOME/tmp/arg0"\ncat "${f.catalogFile}"\n`);
+  fs.chmodSync(f.codexFile, 0o755);
+}
+
 test('the local CLI catalog supplies listed API models and declared efforts', () => {
   withFixture({}, (f) => {
-    const selectionsByModel = CAPABILITIES.supportedSelections.reduce((grouped, selection) => {
-      const levels = grouped.get(selection.model) || [];
-      levels.push(selection);
-      grouped.set(selection.model, levels);
-      return grouped;
-    }, new Map());
-    const entries = [...selectionsByModel]
-      .map(([slug, levels]) => ({
-        slug, visibility: 'list', supported_in_api: true,
-        supported_reasoning_levels: levels.map(({ effort }) => ({ effort })),
-      }));
-    entries.push(
-      { slug: 'private-model', visibility: 'list', supported_in_api: false,
-        supported_reasoning_levels: [{ effort: 'max' }] },
-      { slug: 'hidden-model', visibility: 'hide', supported_in_api: true,
-        supported_reasoning_levels: [{ effort: 'max' }] },
-    );
-    writeJson(f.catalogFile, { models: entries });
-    write(f.codexFile, `#!/bin/sh\n[ "$*" = "debug models" ] || exit 98\ncat "${f.catalogFile}"\n`);
-    fs.chmodSync(f.codexFile, 0o755);
+    useCatalogCli(f);
     const result = f.run([]);
     assert.strictEqual(result.status, 0, result.stderr);
     const emitted = json(path.join(f.out, 'bundle', CODEX_CAPABILITIES_BUNDLE_FILE));
@@ -863,14 +857,38 @@ test('install and reinstall preserve foreign GSD skills, agents and registration
   });
 });
 
-test('the installer refuses a bare install without explicit host capability evidence', () => {
+test('the installer refuses a bare install when the Codex CLI cannot supply capability evidence', () => {
   withFixture({}, (f) => {
     const result = install(f, 2, { capabilities: false });
     assert.strictEqual(result.status, 2, result.stderr + result.stdout);
-    assert.match(result.stderr, /SHIPYARD_CODEX_CAPABILITIES_FILE/);
+    assert.match(result.stderr, /install the Codex CLI.*SHIPYARD_CODEX_CAPABILITIES_FILE/);
     assert.ok(!fs.existsSync(path.join(f.codexHome, 'agents/.shipyard-manifest.json')));
     assert.ok(!fs.existsSync(path.join(f.codexHome, 'shipyard')));
     assert.ok(!fs.existsSync(f.env.AGENTS_SKILLS_DIR));
+  });
+});
+
+test('a bare install reads the Codex CLI catalog and leaves no temporary evidence behind', () => {
+  withFixture({}, (f) => {
+    useCatalogCli(f);
+    const result = install(f, 2, { capabilities: false });
+    assert.strictEqual(result.status, 0, result.stderr + result.stdout);
+    const installed = json(path.join(f.codexHome, 'shipyard', CODEX_CAPABILITIES_BUNDLE_FILE));
+    assert.deepStrictEqual(installed.supportedModels, [...CAPABILITIES.supportedModels].sort());
+    assert.ok(!installed.supportedModels.includes('private-model'));
+    assert.deepStrictEqual(fs.readdirSync(f.dir).filter((name) => name.startsWith('shipyard-capabilities.')), []);
+    assert.ok(!fs.existsSync(path.join(f.codexHome, 'tmp')), 'the probe leaves no helper links in the install root');
+  });
+});
+
+test('an explicit capability file takes priority over the Codex CLI', () => {
+  withFixture({}, (f) => {
+    write(f.codexFile, '#!/bin/sh\n[ "$*" = "debug models" ] && touch "' + path.join(f.dir, 'cli-probed') + '"\necho "codex-cli 0.147.0"\n');
+    fs.chmodSync(f.codexFile, 0o755);
+    const result = install(f);
+    assert.strictEqual(result.status, 0, result.stderr + result.stdout);
+    assert.ok(!fs.existsSync(path.join(f.dir, 'cli-probed')), 'the model catalog is not consulted');
+    assert.strictEqual(read(path.join(f.codexHome, 'shipyard', CODEX_CAPABILITIES_BUNDLE_FILE)), read(f.capabilitiesFile));
   });
 });
 

@@ -21,10 +21,10 @@ const { createPlanningWriterLease } = require('../../plugins/delivery-pipeline/s
 const { captureContainmentBaseline } = require('../../plugins/delivery-pipeline/scripts/planning-result-sealer.cjs');
 const { createCodexRuntimeHost } = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
 const { runDecomposition: runClaudeDecomposition } = require('../../plugins/delivery-pipeline/scripts/claude-decompose-host.cjs');
-const orchestrationOverhead = require('../../plugins/delivery-pipeline/scripts/orchestration-overhead.cjs');
 const { repositoryIdentity } = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
 const {
   createCodexDecomposeHost, defaultRunStoreDir, parseCliArguments, parseRecoverArguments, readRequestFile, requestValue, runCli,
+  researchArtifact,
 } = require('../../plugins/delivery-pipeline/scripts/codex-decompose-host.cjs');
 
 for (const first of ['deliver-dispatch', 'codex-decompose-host']) {
@@ -137,9 +137,9 @@ for (const first of ['deliver-dispatch', 'codex-decompose-host']) {
 }
 
 const capabilities = {
-  supportedModels: ['gpt-6-luna', 'gpt-6.1-sol'],
+  supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
   supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  supportedSelections: [{ model: 'gpt-6.1-sol', effort: 'high' }],
+  supportedSelections: [{ model: 'gpt-6.2-sol', effort: 'high' }],
 };
 
 function git(root, ...args) {
@@ -240,6 +240,7 @@ function fixture() {
       calls.push({ selection, context });
       state.write(root, context.gsd_role);
       return {
+        last_agent_message: JSON.stringify({ verdict: 'pass', summary: 'Plans checked.', findings: [] }),
         launch_id: 'codex-decompose-' + calls.length,
         applied_model: selection.model,
         applied_effort: selection.reasoning_effort,
@@ -290,7 +291,7 @@ for (const [gsdRole, logicalRole, sandbox] of [
     try {
       const result = await f.create().run({ gsd_role: gsdRole, adr: ADR_PATH, prompt: 'Plan this phase.' });
       assert.equal(f.calls.length, 1);
-      assert.equal(f.calls[0].selection.model, 'gpt-6.1-sol');
+      assert.equal(f.calls[0].selection.model, 'gpt-6.2-sol');
       assert.equal(f.calls[0].selection.reasoning_effort, 'high');
       assert.equal(f.calls[0].selection.sandbox_mode || f.calls[0].context.sandbox_mode, sandbox);
       assert.equal(f.calls[0].context.gsd_role, gsdRole);
@@ -299,7 +300,7 @@ for (const [gsdRole, logicalRole, sandbox] of [
       assert.equal(result.receipt.gsd_role, gsdRole);
       assert.equal(result.receipt.gsd_launch_mechanism, 'typed-gsd-callback');
       assert.equal(result.receipt.compliance, 'verified');
-      assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
+      assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
       assert.equal(result.receipt.applied_effort, 'high');
       if (logicalRole === 'research') {
         assert.match(f.calls[0].context.prompt, /^Follow the generated research policy\./);
@@ -317,7 +318,8 @@ for (const [gsdRole, logicalRole, sandbox] of [
         assert.equal(result.plan_count, 2);
         assert.match(result.artifact_index.sha256, /^[a-f0-9]{64}$/);
       } else {
-        assert.equal(f.calls[0].context.prompt, 'Plan this phase.');
+        assert.match(f.calls[0].context.prompt, /Return your checker conclusion/);
+        assert.equal(result.verdict, 'pass');
       }
     } finally { f.clean(); }
   });
@@ -345,6 +347,22 @@ test('the researcher artifact path is computed by the host and a missing artifac
     await assert.rejects(() => f.create().run({ gsd_role: 'gsd-phase-researcher', prompt: 'Research.' }),
       (error) => error.code === 'MISSING_ARTIFACT');
   } finally { f.clean(); }
+});
+
+test('the researcher artifact is the RESEARCH file GSD wrote, padded or not, and a duplicate refuses', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-research-name-')));
+  try {
+    const phaseDir = path.join(root, '.planning', 'phases', '01-demo');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    assert.throws(() => researchArtifact(root, 1), { code: 'MISSING_ARTIFACT' });
+    fs.writeFileSync(path.join(phaseDir, '01-RESEARCH.md'), '# Research\n');
+    assert.equal(researchArtifact(root, 1), path.join(phaseDir, '01-RESEARCH.md'));
+    fs.rmSync(path.join(phaseDir, '01-RESEARCH.md'));
+    fs.writeFileSync(path.join(phaseDir, '1-RESEARCH.md'), '# Research\n');
+    assert.equal(researchArtifact(root, 1), path.join(phaseDir, '1-RESEARCH.md'));
+    fs.writeFileSync(path.join(phaseDir, '01-RESEARCH.md'), '# Research\n');
+    assert.throws(() => researchArtifact(root, 1), { code: 'AMBIGUOUS_ARTIFACT' });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('a callback cannot replace the original lease containment token with a refreshed baseline', async () => {
@@ -486,89 +504,6 @@ test('default run controller state is outside the model worktree and keyed to it
   } finally { f.clean(); }
 });
 
-for (const mode of ['active', 'corrupt']) {
-  test(`Codex CLI refuses ${mode} private legacy writer state before paid launch`, async () => {
-    const f = fixture();
-    try {
-      const phaseDir = path.join(f.root, '.planning', 'phases', '38-codex-decompose');
-      const privateRoot = path.join(path.dirname(defaultRunStoreDir(f.scope, f.stateRoot)), 'writer');
-      const oldLease = createPlanningWriterLease({ stateRoot: privateRoot, worktree: f.root, phaseDir });
-      oldLease.acquire({ owner: 'private-legacy', base_revision: headRevision(f.root) });
-      if (mode === 'corrupt') fs.writeFileSync(oldLease.file, '{invalid', { mode: 0o600 });
-      const original = fs.readFileSync(oldLease.file);
-      const file = path.join(f.root, 'legacy-request.json');
-      fs.writeFileSync(file, JSON.stringify({ scope: f.scope, gsd_role: 'gsd-planner', adr: ADR_PATH, prompt: 'Plan.' }));
-      let launches = 0;
-      await assert.rejects(runCli(['--args-file', file], { write() {} }, {
-        env: { CODEX_HOME: f.codexHome }, probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities },
-        testStateRoot: f.stateRoot, testWriterStateRoot: path.join(f.stateRoot, 'shared-writer'),
-        spawn: () => { launches++; throw new Error('paid launch was forbidden'); },
-      }), { code: 'LEGACY_WRITER_STATE' });
-      assert.equal(launches, 0);
-      assert.deepEqual(fs.readFileSync(oldLease.file), original);
-      const shared = createPlanningWriterLease({ stateRoot: path.join(f.stateRoot, 'shared-writer'),
-        worktree: f.root, phaseDir });
-      assert.equal(fs.existsSync(shared.file), false);
-    } finally { f.clean(); }
-  });
-}
-
-test('child telemetry collector failure warns without leaking collector details or changing the verified result', async () => {
-  const f = fixture();
-  const gsdRole = 'gsd-planner';
-  const fixtureData = buildNativeChildFixture(gsdRole);
-  const clock = manualClock(Date.now());
-  const heartbeat = manualHeartbeat();
-  try {
-    fs.writeFileSync(path.join(f.agentDir, 'gsd-planner.toml'),
-      gsdAgentToml(gsdRole, fixtureData.instructions.replace(/\n$/, '')));
-    const file = path.join(f.root, 'telemetry-failure-request.json');
-    fs.writeFileSync(file, JSON.stringify({
-      scope: f.scope, gsd_role: gsdRole, adr: ADR_PATH, prompt: 'Check this phase plan.',
-    }));
-    const stdout = [];
-    const stderr = [];
-    const secret = 'api_key=collector-secret';
-    const { spawn } = attachFakeSpawn(f, gsdRole, fixtureData, () => {
-      clock.advance(50);
-      heartbeat.fire();
-    });
-    const result = await runCli(['--args-file', file], { write(value) { stdout.push(value); } }, {
-      env: { CODEX_HOME: f.codexHome },
-      agentDir: f.agentDir,
-      agentManifest: path.join(f.agentDir, '.shipyard-manifest.json'),
-      testStateRoot: f.stateRoot, testWriterStateRoot: path.join(f.stateRoot, 'shared-writer'),
-      leaseTtlMs: 1000,
-      now: clock,
-      heartbeat: heartbeat.scheduler,
-      probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities },
-      spawn,
-      overheadRecorder: { record() { throw new Error(secret); } },
-      stderr: { write(value) { stderr.push(value); } },
-    });
-    assert.equal(result.receipt.compliance, 'verified');
-    assert.deepEqual(JSON.parse(stdout.join('')), result);
-    assert.deepEqual(stderr, [
-      'preflight: ok\npreflight: note legacy history: not evaluated, no graph directory\n',
-      'codex-decompose-host: child model telemetry collection failed\n',
-    ]);
-    assert.equal(JSON.stringify({ result, stdout, stderr }).includes(secret), false);
-    const storeDir = defaultRunStoreDir(f.scope, f.stateRoot);
-    const receipts = createDurableRecorder(path.join(path.dirname(storeDir), 'receipts'));
-    assert.deepEqual(receipts.getVerifiedRecord(result.receipt.dispatch_id).receipt, result.receipt);
-  } finally { f.clean(); }
-});
-
-test('multi-turn child telemetry consumes the real measured planning waiter', async () => {
-  const measured = await measuredPlanningFixture();
-  const rows = measured.rows;
-  const children = rows.filter((row) => row.actor === 'child');
-  assert.equal(children.length, 1);
-  assert.equal(children[0].dispatch_id, measured.result.receipt.dispatch_id);
-  assert.deepEqual(children[0].counts, { polls: null, model_turns: null, tool_calls: null, retries: null });
-  assert.ok(rows.some((row) => row.actor === 'parent' && row.counts.polls === 1));
-});
-
 const CAPTURED_SHA256 = 'de94a486861cedd3587db16ba051e5c5bf80e0ab05fa44ed50ad48688e6f8b4c';
 
 function captured(rel, values = {}) {
@@ -630,14 +565,18 @@ function buildNativeChildFixture(gsdRole, artifactPathsOrOptions = {}) {
   }
   const transform = (raw) => raw.split('\n').filter(Boolean).map((line) => {
     const record = JSON.parse(line);
+    if (record.type === 'response_item' && record.payload.type === 'custom_tool_call_output') {
+      record.payload.output = [record.payload.output[0],
+        { type: 'input_text', text: 'TASK_SHA256=' + CAPTURED_SHA256 }];
+    }
     if (record.type === 'turn_context') {
-      record.payload.model = 'gpt-6.1-sol';
+      record.payload.model = 'gpt-6.2-sol';
       record.payload.effort = 'high';
     }
     if (record.type === 'response_item' && record.payload.name === 'spawn_agent') {
       const args = JSON.parse(record.payload.arguments);
       args.agent_type = gsdRole;
-      args.model = 'gpt-6.1-sol';
+      args.model = 'gpt-6.2-sol';
       args.reasoning_effort = 'high';
       record.payload.arguments = JSON.stringify(args);
     }
@@ -646,9 +585,8 @@ function buildNativeChildFixture(gsdRole, artifactPathsOrOptions = {}) {
       record.payload.source.subagent.thread_spawn.agent_role = gsdRole;
     }
     if (record.type === 'event_msg' && record.payload.type === 'task_complete') {
-      record.payload.last_agent_message = JSON.stringify({
-        schema: 'shipyard.codex-decompose-output.v1', artifact_paths: declaredArtifactPaths,
-      });
+      record.payload.last_agent_message = gsdRole === 'gsd-plan-checker'
+        ? JSON.stringify({ verdict: 'pass', summary: 'Plans checked.', findings: [] }) : 'Work completed.';
     }
     return JSON.stringify(record);
   }).join('\n') + '\n';
@@ -731,7 +669,7 @@ test('production ' + gsdRole + ' reaches its native child and records session ev
     assert.equal(status.owner.status, 'completed');
     assert.ok(status.owner.heartbeat_at > status.owner.acquired_at);
     assert.equal(status.scope.dispatch.dispatch_id, result.receipt.dispatch_id);
-    assert.equal(status.scope.dispatch.model, 'gpt-6.1-sol');
+    assert.equal(status.scope.dispatch.model, 'gpt-6.2-sol');
     assert.equal(status.scope.dispatch.effort, 'high');
     assert.equal(status.scope.runtime.runtime, 'codex');
     assert.equal(status.scope.runtime.provider, 'openai');
@@ -743,7 +681,7 @@ test('production ' + gsdRole + ' reaches its native child and records session ev
     assert.equal(calls.length, 1);
     assert.ok(calls[0].args.includes('agents.' + gsdRole + '.config_file='
       + JSON.stringify(path.join(f.agentDir, gsdRole + '.toml'))));
-    assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
+    assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
     assert.equal(result.receipt.applied_effort, 'high');
     assert.equal(result.receipt.runtime_evidence.native_child_evidence.session_id, childId);
     assert.equal(result.receipt.runtime_evidence.native_child_evidence.parent_thread_id, parent);
@@ -864,7 +802,7 @@ test('direct ADR decomposition retains its subject through controller, in-flight
     fs.mkdirSync(graphDir, { recursive: true });
     fs.writeFileSync(path.join(graphDir, 'tickets.json'), '{"tickets":{}}\n');
     fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), '{}\n');
-    const input = { graphDir, ticket, role: 'decomposition', dispatch_id: dispatchId,
+    const input = { graphDir, worktree: f.root, ticket, role: 'decomposition', dispatch_id: dispatchId,
       pid: process.pid, host: 'codex', refreshBoard: false };
     recordInflight(input);
     const provenanceFile = path.join(graphDir, 'provenance', dispatchId + '.json');
@@ -1511,10 +1449,8 @@ test('recover rebuilds the original ' + gsdRole + ' receipt after completion was
     const result = await setup.recover();
     assert.equal(setup.spawned.length, 0);
     assert.equal(result.recovered, true);
-    assert.deepEqual(JSON.parse(result.recovered_output).artifact_paths,
-      gsdRole === 'gsd-phase-researcher'
-        ? ['.planning/phases/38-codex-decompose/38-RESEARCH.md']
-        : gsdRole === 'gsd-planner' ? ['.planning/phases/38-codex-decompose/38-01-PLAN.md'] : []);
+    assert.equal(result.recovered_output, gsdRole === 'gsd-plan-checker'
+      ? JSON.stringify({ verdict: 'pass', summary: 'Plans checked.', findings: [] }) : 'Work completed.');
     assert.equal(result.receipt.dispatch_id, setup.dispatchId);
     assert.equal(result.receipt.compliance, 'verified');
     assert.equal(result.receipt.gsd_role, gsdRole);
@@ -1602,7 +1538,7 @@ test('planner recovery seals an unchanged extra PLAN and CONTEXT from its origin
     assert.equal(setup.crashError.code, 'SIMULATED_HOST_DEATH');
     const launchDir = path.join(setup.hostState, 'launches');
     const launch = JSON.parse(fs.readFileSync(path.join(launchDir, fs.readdirSync(launchDir)[0]), 'utf8'));
-    assert.deepEqual(launch.completed.declared_paths, ['38-01-PLAN.md']);
+    assert.equal(launch.completed.declared_paths, undefined, 'the child declaration is no longer recorded');
     assert.deepEqual(launch.completed.changed_paths, ['38-01-PLAN.md']);
     assert.deepEqual(Object.keys(launch.completed.full_output_manifest).sort(),
       ['38-01-PLAN.md', '38-02-PLAN.md', 'CONTEXT.md']);
@@ -1672,41 +1608,61 @@ test('planner accepts zero-padded and ordinary declared plans with a preexisting
     const recovered = await setup.recover();
     assert.equal(recovered.receipt.dispatch_id, setup.dispatchId);
     assert.equal(recovered.receipt.compliance, 'verified');
-    assert.deepEqual(JSON.parse(recovered.recovered_output).artifact_paths, artifactPaths);
+    assert.equal(recovered.recovered_output, 'Work completed.');
     assert.equal(setup.spawned.length, 0);
   } finally { setup.f.clean(); }
 });
 
-test('planner refuses an undeclared planning delta when multiple plans are declared', async () => {
-  const declared = [
+test('the Codex planner launch seeds NN-VALIDATION.md from the runtime GSD template before the planner baseline', async () => {
+  const f = fixture();
+  const fixtureData = buildNativeChildFixture('gsd-planner');
+  try {
+    const phaseDir = path.join(f.root, '.planning', 'phases', '38-codex-decompose');
+    fs.writeFileSync(path.join(phaseDir, '38-RESEARCH.md'), '# Research\n\n## Validation Architecture\n\nRun the unit suite.\n');
+    const templates = path.join(f.codexHome, 'gsd-core', 'templates');
+    fs.mkdirSync(templates, { recursive: true });
+    fs.writeFileSync(path.join(templates, 'VALIDATION.md'), '---\nphase: "{N}"\nslug: "{phase-slug}"\n---\n\n# Phase {N} — Validation Strategy\n');
+    fs.writeFileSync(path.join(f.agentDir, 'gsd-planner.toml'), gsdAgentToml('gsd-planner', fixtureData.instructions.replace(/\n$/, '')));
+    const file = path.join(f.root, 'cli-request.json');
+    fs.writeFileSync(file, JSON.stringify({ scope: f.scope, gsd_role: 'gsd-planner', adr: ADR_PATH, prompt: 'Plan this phase.' }));
+    const { spawn } = attachFakeSpawn(f, 'gsd-planner', fixtureData);
+    const result = await runCli(['--args-file', file], { write() {} }, {
+      env: { CODEX_HOME: f.codexHome }, agentDir: f.agentDir, agentManifest: path.join(f.agentDir, '.shipyard-manifest.json'),
+      testStateRoot: f.stateRoot, testWriterStateRoot: path.join(f.stateRoot, 'shared-writer'),
+      probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities }, spawn,
+    });
+    assert.equal(result.receipt.compliance, 'verified');
+    assert.equal(fs.readFileSync(path.join(phaseDir, '38-VALIDATION.md'), 'utf8'),
+      '---\nphase: "38"\nslug: "codex-decompose"\n---\n\n# Phase 38 — Validation Strategy\n');
+    const launchDir = path.join(path.dirname(defaultRunStoreDir(f.scope, f.stateRoot)), 'launches');
+    const launchRecord = JSON.parse(fs.readFileSync(path.join(launchDir, fs.readdirSync(launchDir)[0]), 'utf8'));
+    assert.equal(Object.keys(launchRecord.completed.artifact_digests).includes('38-VALIDATION.md'), false,
+      'the seeded strategy is the planner baseline, not a planner change');
+  } finally { f.clean(); }
+});
+
+test('planner accepts several plans the child never listed and refuses a write outside the role outputs', async () => {
+  const plans = [
     '.planning/phases/38-codex-decompose/38-01-PLAN.md',
     '.planning/phases/38-codex-decompose/38-02-PLAN.md',
   ];
-  const setup = await recoverySetup('gsd-planner', {
-    artifactPaths: declared,
-    writeArtifactPaths: [...declared, '.planning/phases/38-codex-decompose/38-03-PLAN.md'],
+  const accepted = await recoverySetup('gsd-planner', { writeArtifactPaths: plans });
+  try {
+    assert.equal(accepted.crashError.code, 'SIMULATED_HOST_DEATH', accepted.crashError.message);
+    const launchDir = path.join(accepted.hostState, 'launches');
+    const launch = JSON.parse(fs.readFileSync(path.join(launchDir, fs.readdirSync(launchDir)[0]), 'utf8'));
+    assert.deepEqual(launch.completed.changed_paths, ['38-01-PLAN.md', '38-02-PLAN.md']);
+  } finally { accepted.f.clean(); }
+  const refused = await recoverySetup('gsd-planner', {
+    writeArtifactPaths: [...plans, '.planning/phases/38-codex-decompose/notes.md'],
   });
   try {
-    assert.equal(setup.crashError && setup.crashError.code, 'RUNTIME_EVIDENCE_INVALID',
-      setup.crashError && setup.crashError.message);
-    assert.match(setup.crashError.message, /planning tree delta differs/);
-    assert.equal(setup.recorder.getReservation(setup.dispatchId).recorded, false);
-    assert.equal(fs.existsSync(setup.recordFile), false);
-  } finally { setup.f.clean(); }
-});
-
-test('planner refuses an artifact path that escapes its phase', async () => {
-  const setup = await recoverySetup('gsd-planner', {
-    artifactPaths: ['../../outside.md'],
-    writeArtifactPaths: ['.planning/phases/38-codex-decompose/38-01-PLAN.md'],
-  });
-  try {
-    assert.equal(setup.crashError && setup.crashError.code, 'RUNTIME_EVIDENCE_INVALID',
-      setup.crashError && setup.crashError.message);
-    assert.match(setup.crashError.message, /invalid artifact path/);
-    assert.equal(setup.recorder.getReservation(setup.dispatchId).recorded, false);
-    assert.equal(fs.existsSync(setup.recordFile), false);
-  } finally { setup.f.clean(); }
+    assert.equal(refused.crashError && refused.crashError.code, 'RUNTIME_EVIDENCE_INVALID',
+      refused.crashError && refused.crashError.message);
+    assert.match(refused.crashError.message, /outside the role seal outputs/);
+    assert.equal(refused.recorder.getReservation(refused.dispatchId).recorded, false);
+    assert.equal(fs.existsSync(refused.recordFile), false);
+  } finally { refused.f.clean(); }
 });
 
 test('recover rebuilds a completed dispatch after the native checkpoint and before the final callback', async () => {
@@ -2081,7 +2037,6 @@ test('recover argv is exact', () => {
   assert.throws(() => parseRecoverArguments(['recover', '--dispatch', 'd-1']), (error) => error.code === 'INVALID_INPUT');
 });
 
-const MEASURED_HOST = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/codex-decompose-host.cjs');
 function measuredGit(root, ...args) {
   const result = spawnSync('git', ['-C', root, '-c', 'commit.gpgsign=false', '-c', 'user.name=t',
     '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' });
@@ -2109,14 +2064,18 @@ function measuredFixtureData(gsdRole) {
   const raw = childRaw.replace(JSON.stringify(elided), JSON.stringify(instructions));
   const transform = (source) => source.split('\n').filter(Boolean).map((line) => {
     const record = JSON.parse(line);
+    if (record.type === 'response_item' && record.payload.type === 'custom_tool_call_output') {
+      record.payload.output = [record.payload.output[0],
+        { type: 'input_text', text: 'TASK_SHA256=' + CAPTURED_SHA256 }];
+    }
     if (record.type === 'turn_context') {
-      record.payload.model = 'gpt-6.1-sol';
+      record.payload.model = 'gpt-6.2-sol';
       record.payload.effort = 'high';
     }
     if (record.type === 'response_item' && record.payload.name === 'spawn_agent') {
       const args = JSON.parse(record.payload.arguments);
       args.agent_type = gsdRole;
-      args.model = 'gpt-6.1-sol';
+      args.model = 'gpt-6.2-sol';
       args.reasoning_effort = 'high';
       record.payload.arguments = JSON.stringify(args);
     }
@@ -2125,12 +2084,8 @@ function measuredFixtureData(gsdRole) {
       record.payload.source.subagent.thread_spawn.agent_role = gsdRole;
     }
     if (record.type === 'event_msg' && record.payload.type === 'task_complete') {
-      const artifactPaths = gsdRole === 'gsd-phase-researcher'
-        ? ['.planning/phases/45-detached-contract/45-RESEARCH.md']
-        : gsdRole === 'gsd-planner' ? ['.planning/phases/45-detached-contract/45-01-PLAN.md'] : [];
-      record.payload.last_agent_message = JSON.stringify({
-        schema: 'shipyard.codex-decompose-output.v1', artifact_paths: artifactPaths,
-      });
+      record.payload.last_agent_message = gsdRole === 'gsd-plan-checker'
+        ? JSON.stringify({ verdict: 'pass', summary: 'Plans checked.', findings: [] }) : 'Work completed.';
     }
     return JSON.stringify(record) + (record.type === 'turn_context' ? '\n' + JSON.stringify(record) : '');
   }).join('\n') + '\n';
@@ -2220,9 +2175,9 @@ function measuredCreateFixture({ installPlanner = true, includeDispatchId = true
 
   const capabilityFile = path.join(codexHome, 'shipyard', 'codex-capabilities.json');
   fs.writeFileSync(capabilityFile, JSON.stringify({
-    supportedModels: ['gpt-6-luna', 'gpt-6.1-sol'],
+    supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
     supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-    supportedSelections: [{ model: 'gpt-6.1-sol', effort: 'high' }],
+    supportedSelections: [{ model: 'gpt-6.2-sol', effort: 'high' }],
   }));
   if (installPlanner) {
     fs.writeFileSync(path.join(codexHome, 'agents', 'gsd-planner.toml'),
@@ -2313,21 +2268,11 @@ async function measuredPlanningFixture({ includeDispatchId = true, timeout = fal
     const originalId = result.receipt.dispatch_id;
     pid = JSON.parse(fs.readFileSync(path.join(f.stateDir, originalId, 'record.json'))).pid;
     assert.equal(launches, 1);
-    const accounting = planning.readWaitAccounting({ scope: f.scope, dispatchId: originalId, graphDir: f.graph }, options);
-    const graphRows = orchestrationOverhead.readStream(f.graph).rows;
-    const rows = [...graphRows, ...accounting.parent_rows];
-    assert.ok(accounting.parent_rows.length > 0);
-    assert.ok(!accounting.sink.startsWith(f.root + path.sep));
-    assert.equal(graphRows.some(row => row.actor === 'parent'), false);
     const request = JSON.parse(fs.readFileSync(f.request));
     fs.writeFileSync(f.request, JSON.stringify({ ...request, dispatch_id: originalId }));
     const repeated = await planning.runCli(['--args-file', f.request], { write() {} }, options);
     assert.equal(repeated.receipt.dispatch_id, originalId);
     assert.equal(launches, 1);
-    assert.deepEqual(orchestrationOverhead.readStream(f.graph).rows, graphRows);
-    assert.deepEqual(planning.readWaitAccounting({ scope: f.scope, dispatchId: originalId, graphDir: f.graph }, options).parent_rows, accounting.parent_rows);
-    assert.equal(new Set(rows.map(row => row.observation_id)).size, rows.length);
-    assert.ok(rows.every(row => row.dispatch_id === originalId && row.run_id === f.scope.run_id));
     const record = JSON.parse(fs.readFileSync(path.join(f.stateDir, originalId, 'record.json')));
     const original = fs.readFileSync(record.result);
     for (const status of ['blocked', 'verification_failed']) {
@@ -2340,8 +2285,6 @@ async function measuredPlanningFixture({ includeDispatchId = true, timeout = fal
       error => error.code === 'DISPATCH_UNAVAILABLE');
     fs.writeFileSync(record.result, original);
     assert.equal(launches, 1);
-    assert.deepEqual(orchestrationOverhead.readStream(f.graph).rows, graphRows);
-    assert.deepEqual(planning.readWaitAccounting({ scope: f.scope, dispatchId: originalId, graphDir: f.graph }, options).parent_rows, accounting.parent_rows);
     const store = defaultRunStoreDir(f.scope, options.testStateRoot);
     const authenticated = createDurableRecorder(path.join(path.dirname(store), 'receipts')).getVerifiedRecord(originalId);
     assert.deepEqual(authenticated.receipt, result.receipt);
@@ -2349,7 +2292,7 @@ async function measuredPlanningFixture({ includeDispatchId = true, timeout = fal
     const transcript = path.join(f.codexHome, 'sessions', String(now.getFullYear()),
       String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'),
       'rollout-' + f.data.childId + '.jsonl');
-    return { rows, result, authenticated, accounting, childTranscript: fs.readFileSync(transcript, 'utf8') };
+    return { result, authenticated, childTranscript: fs.readFileSync(transcript, 'utf8') };
   } finally {
     if (pid && delivery.pidLive(pid)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
     f.clean();
@@ -2359,12 +2302,9 @@ async function measuredPlanningFixture({ includeDispatchId = true, timeout = fal
 module.exports = { measuredPlanningFixture };
 
 for (const input of [{ includeDispatchId: false }, { timeout: true }]) {
-  test('supported contained caller preserves external accounting through ' + (input.timeout ? 'timeout/resume' : 'generated identity'), async () => {
+  test('supported contained caller completes with an authenticated receipt through ' + (input.timeout ? 'timeout/resume' : 'generated identity'), async () => {
     const measured = await measuredPlanningFixture(input);
-    assert.equal(measured.accounting.dispatch_id, measured.result.receipt.dispatch_id);
-    assert.equal(measured.accounting.missing_evidence, null);
-    assert.equal(measured.accounting.savings, 'inconclusive');
-    assert.ok(measured.rows.some(row => row.actor === 'parent' && row.evidence === 'wait-event'));
+    assert.equal(measured.authenticated.receipt.dispatch_id, measured.result.receipt.dispatch_id);
   });
 }
 
@@ -2378,7 +2318,7 @@ for (const mutation of ['SOURCE', 'GRAPH']) test('supported caller keeps origina
     const options = { stateDir: f.stateDir, env: { ...f.env, ['MOCK_MUTATE_' + mutation]: '1' },
       probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities },
       testStateRoot: path.join(f.home, '.local/state/shipyard/codex-decompose'),
-      waitOptions: measuredWaitOptions(f), onWaitAccounting() {} };
+      waitOptions: measuredWaitOptions(f) };
     await assert.rejects(planning.runCli(['--args-file', f.request], { write() {} }, options),
       error => error.code === 'DISPATCH_UNAVAILABLE');
     const original = JSON.parse(fs.readFileSync(path.join(f.stateDir, f.dispatchId, 'record.json')));
@@ -2393,9 +2333,6 @@ for (const mutation of ['SOURCE', 'GRAPH']) test('supported caller keeps origina
     assert.deepEqual(fs.readFileSync(path.join(f.stateDir, f.dispatchId, 'args.json')), copied);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.stateDir, f.dispatchId, 'record.json'))), original);
     assert.equal(recorder.getVerifiedRecord(f.dispatchId), null);
-    const accounting = planning.readWaitAccounting({ scope: f.scope, dispatchId: f.dispatchId, graphDir: f.graph }, options);
-    assert.ok(accounting.parent_rows.length > 0);
-    assert.equal(orchestrationOverhead.readStream(f.graph).rows.some(row => row.actor === 'parent'), false);
   } finally {
     if (pid && dispatch.pidLive(pid)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
     f.clean();
@@ -2664,59 +2601,15 @@ test('a broken environment refuses before the run store, the lease and any detac
   } finally { f.clean(); }
 });
 
-function corruptLegacyWriter(f) {
-  const phaseDir = path.join(f.root, '.planning', 'phases', '38-codex-decompose');
-  const hostState = path.dirname(defaultRunStoreDir(f.scope, f.stateRoot));
-  const oldLease = createPlanningWriterLease({ stateRoot: path.join(hostState, 'writer'), worktree: f.root, phaseDir });
-  oldLease.acquire({ owner: 'private-legacy', base_revision: headRevision(f.root) });
-  fs.writeFileSync(oldLease.file, '{invalid', { mode: 0o600 });
-  return hostState;
-}
-
-test('legacy writer state is a preflight finding: launch and detach refuse before any state and --preflight names it', async () => {
+test('--preflight reports a state directory inside the worktree', async () => {
   const f = fixture();
-  try {
-    const hostState = corruptLegacyWriter(f);
-    const file = requestFileFor(f);
-    for (const argv of [['--args-file', file], ['--detach', '--args-file', file]]) {
-      const stderr = preflightSink();
-      let spawned = false;
-      await assert.rejects(() => runCli(argv, preflightSink(), {
-        env: {}, probe: PROBE_OK, stderr, testStateRoot: f.stateRoot,
-        spawn() { spawned = true; return {}; },
-      }), { code: 'LEGACY_WRITER_STATE' });
-      assert.match(stderr.text(), /hint\[LEGACY_WRITER_STATE\]/);
-      assert.equal(spawned, false);
-      assert.equal(fs.existsSync(path.join(hostState, 'runs')), false);
-    }
-    const out = preflightSink();
-    const check = await runCli(['--preflight', '--args-file', file], out, {
-      env: {}, probe: PROBE_OK, stderr: preflightSink(), testStateRoot: f.stateRoot });
-    assert.ok(check.findings.some((finding) => finding.code === 'LEGACY_WRITER_STATE'));
-    assert.ok(JSON.parse(out.text().trim()).findings.some((finding) => finding.code === 'LEGACY_WRITER_STATE'));
-  } finally { f.clean(); }
-});
-
-test('--preflight reports an unreadable private writer root and a state directory inside the worktree', async () => {
-  const f = fixture();
-  const home = process.env.HOME;
   try {
     const file = requestFileFor(f);
     const inside = await runCli(['--preflight', '--args-file', file], preflightSink(), {
       env: {}, probe: PROBE_OK, stderr: preflightSink(), testStateRoot: path.join(f.root, 'state-inside') });
     assert.equal(inside.ok, false);
     assert.deepEqual(inside.findings.map((finding) => finding.code), ['INVALID_STATE_DIR']);
-    const claudeBase = path.join(f.root, 'private-home', '.local', 'state', 'shipyard', 'claude-decompose');
-    fs.mkdirSync(claudeBase, { recursive: true });
-    fs.symlinkSync(f.root, path.join(claudeBase, 'linked'));
-    process.env.HOME = path.join(f.root, 'private-home');
-    const stderr = preflightSink();
-    const legacy = await runCli(['--preflight', '--args-file', file], preflightSink(), {
-      env: {}, probe: PROBE_OK, stderr, testStateRoot: f.stateRoot });
-    assert.equal(legacy.ok, false);
-    assert.deepEqual(legacy.findings.map((finding) => finding.code), ['LEGACY_WRITER_STATE']);
-    assert.match(stderr.text(), /hint\[LEGACY_WRITER_STATE\]/);
-  } finally { process.env.HOME = home; f.clean(); }
+  } finally { f.clean(); }
 });
 
 test('recover refuses a broken environment before it touches any recovery state', async () => {
@@ -2831,3 +2724,29 @@ test('a seal names the repository identity when the request supplies none and ke
     assert.equal(sealScope({ worktree: root, phase: 38, repository: { repository_id: 'owner/repo' } }, output, 's').repository, 'owner/repo');
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });
+
+for (const verdict of ['pass', 'issues_found', 'blocked', 'missing']) {
+  test('checker callback keeps receipt compliance separate from semantic ' + verdict, async () => {
+    const f = fixture();
+    try {
+      const originalLaunch = f.host.launchTypedGsd;
+      f.host.launchTypedGsd = async (selection, context) => ({
+        ...await originalLaunch(selection, context),
+        last_agent_message: verdict === 'missing' ? '## VERIFICATION PASSED' : JSON.stringify({
+          verdict, summary: 'Original checker conclusion.', findings: verdict === 'issues_found'
+            ? [{ severity: 'blocker', message: 'Binding failed.' }] : [],
+        }),
+      });
+      const request = { gsd_role: 'gsd-plan-checker', prompt: 'Check the original plan.' };
+      if (verdict === 'missing') {
+        await assert.rejects(f.create().run(request), { code: 'CHECKER_VERDICT_UNVERIFIED' });
+      } else {
+        const result = await f.create().run(request);
+        assert.equal(result.receipt.compliance, 'verified');
+        assert.equal(result.verdict, verdict);
+        assert.equal(result.status, verdict === 'pass' ? 'completed' : verdict);
+        assert.equal(JSON.parse(fs.readFileSync(result.artifact_index.path)).verdict, verdict);
+      }
+    } finally { f.clean(); }
+  });
+}

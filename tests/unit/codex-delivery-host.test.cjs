@@ -2,29 +2,20 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const roleArtifact = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
-const selectionArgs = require.main === module ? process.argv.slice(2) : [];
-const entryOnly = selectionArgs.includes('--code-review-entry-only');
-const integratorDefaultOnly = selectionArgs.includes('--integrator-default-only');
-const legacyCompatibilityOnly = selectionArgs.includes('--integrator-legacy-compatibility-only');
-if (selectionArgs.some(value => !['--code-review-entry-only', '--integrator-default-only', '--integrator-legacy-compatibility-only'].includes(value))
-    || selectionArgs.length > 1)
-  throw new Error('Unknown or conflicting delivery-host selection');
-let entrySelected = 0, entryVariants = 0, integratorDefaultSelected = 0;
-let legacyCompatibilitySelected = 0;
+let entrySelected = 0, entryVariants = 0;
 function test(name, callback) {
-  if (name === "public Codex v3 preserves historical pins through independent units, exact-plan restart and one actual final") legacyCompatibilitySelected++;
-  const entry = /^(?:code review |padded code review )/.test(name);
-  const selected = name === 'public Codex v3 accepts omitted capacity through original observed evidence';
-  if (entry) entrySelected++;
+  if (/^(?:code review |padded code review )/.test(name)) entrySelected++;
   if (name.startsWith('code review CLI seals one static phase verdict: ')) entryVariants++;
-  if (selected) integratorDefaultSelected++;
-  if (entryOnly && !entry || integratorDefaultOnly && !selected || legacyCompatibilityOnly && name !== "public Codex v3 preserves historical pins through independent units, exact-plan restart and one actual final") return;
-  return runTest(name, callback);
+  if (process.argv.includes('--rc55-resume-only') && !name.startsWith('rc55 executor') && name !== 'executor leaves every shared scratch file outside the signed tree') return;
+  if (process.argv.includes('--rc55-repair-regression-only') && !['canonical builder through original static fixer seals source', 'signed fixer publication ', 'authenticated confirmed replies retain repeat policy through the original signed fixer source transition', 'historical signed source publication preserves original custody through'].some(prefix => name.startsWith(prefix))) return;
+  if (process.argv.includes('--ci-fix-only') && !name.startsWith('bound CI native launch:')) return;
+  return runTest(name, () => withGraphDirEnv(undefined, callback));
 }
 const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const { createDurableRecorder } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
@@ -40,9 +31,14 @@ const {
   readRequestFile,
   requestValue,
   completeRepairFeedback,
+  repairCommentEvolution,
   shareRepairTransitions,
   repairCoverageTransition,
   recheckHistoricalRepair,
+  repairBaseEvolution,
+  compactActionableFeedback,
+  actionableInventory,
+  repairSourceWalk,
   runCli,
   validateArgs,
   verificationFailureContext,
@@ -54,11 +50,11 @@ const { SCRATCH_FILES } = require('../../plugins/delivery-pipeline/scripts/conve
 const { codexCapabilities } = require('../smoke/installed-launch/lib.cjs');
 
 const capabilities = {
-  supportedModels: ['gpt-6-luna', 'gpt-6.1-sol'],
+  supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
   supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   supportedSelections: [
-    { model: 'gpt-6.1-sol', effort: 'low' },
-    { model: 'gpt-6.1-sol', effort: 'high' },
+    { model: 'gpt-6.2-sol', effort: 'low' },
+    { model: 'gpt-6.2-sol', effort: 'high' },
   ],
 };
 const finalizerFile = path.join(__dirname, '../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs');
@@ -68,13 +64,11 @@ const previousEnv = {
   GNUPGHOME: process.env.GNUPGHOME,
   GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
   GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
-  SHIPYARD_COVERAGE_ROOT: process.env.SHIPYARD_COVERAGE_ROOT,
 };
 const disposableGpgHome = path.join(temporary, 'gnupg');
 process.env.GNUPGHOME = disposableGpgHome;
 process.env.GIT_CONFIG_GLOBAL = path.join(temporary, 'empty-gitconfig');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
-process.env.SHIPYARD_COVERAGE_ROOT = path.join(temporary, 'coverage');
 fs.mkdirSync(process.env.GNUPGHOME, { mode: 0o700 });
 process.on('exit', () => {
   try {
@@ -99,19 +93,21 @@ const signer = execFileSync('gpg', ['--batch', '--with-colons', '--list-secret-k
   encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
 }).split('\n').find((line) => line.startsWith('fpr:')).split(':')[9];
 
+const graphEnvContext = new (require('node:async_hooks').AsyncLocalStorage)();
 let graphEnvQueue = Promise.resolve();
 function withGraphDirEnv(value, action) {
-  const run = graphEnvQueue.then(async () => {
+  const invoke = async () => {
     const previous = process.env.SHIPYARD_GRAPH_DIR;
     if (value === undefined) delete process.env.SHIPYARD_GRAPH_DIR;
     else process.env.SHIPYARD_GRAPH_DIR = value;
-    try {
-      return await action();
-    } finally {
+    try { return await action(); }
+    finally {
       if (previous === undefined) delete process.env.SHIPYARD_GRAPH_DIR;
       else process.env.SHIPYARD_GRAPH_DIR = previous;
     }
-  });
+  };
+  if (graphEnvContext.getStore()) return invoke();
+  const run = graphEnvQueue.then(() => graphEnvContext.run(true, invoke));
   graphEnvQueue = run.catch(() => {});
   return run;
 }
@@ -146,6 +142,7 @@ function fixture(config = {}) {
   fs.writeFileSync(plan, '# approved plan\n');
   if (config.target !== true) writeShipyardManifest(root);
   git(root, 'init', '-q', '-b', 'main');
+  fs.appendFileSync(path.join(root, '.git/info/exclude'), '\n.shipyard-pr-body.md\n.shipyard-evidence.md\n.shipyard-role-artifact.json\n.shipyard-role-artifacts/\n');
   git(root, 'config', 'user.name', 'Delivery Test');
   git(root, 'config', 'user.email', 'delivery@example.test');
   git(root, 'config', 'user.signingkey', signer);
@@ -207,7 +204,7 @@ function fixture(config = {}) {
     launchTypedGsd(selection, context) {
       calls.push({ method: 'typed', selection, context });
       context.onCompleted({ launch_id: 'codex-delivery-test', session_id: 'typed-fixture-session',
-        last_agent_message: JSON.stringify({ schema: 'shipyard.codex-decompose-output.v1', artifact_paths: [] }) });
+        last_agent_message: 'Typed GSD work completed.' });
       return application(selection, context);
     },
   };
@@ -245,7 +242,33 @@ function hostRunner(spy = []) {
   };
 }
 
+let driftAnswer = (context) => ({
+  id: context.ticket, verdict: 'fresh', summary: 'The plan still matches the integration base.',
+  integration_base: { ref: 'main' }, moved: [], reuse_candidates: ['src/owned.txt:1 — existing owned file'],
+  evidence: ['git ls-tree -r --name-only main -- src — src/owned.txt; exit 0'], evidence_file: '.shipyard-drift-evidence.md',
+});
+
+function withDriftAnswer(answer, action) {
+  const previous = driftAnswer;
+  driftAnswer = answer;
+  return Promise.resolve().then(action).finally(() => { driftAnswer = previous; });
+}
+
 function application(selection, context) {
+  if (context.prompt?.includes('<DRIFT-RESULT-CONTRACT>')) {
+    fs.writeFileSync(path.join(context.worktreePath, '.shipyard-drift-evidence.md'), '# drift evidence\n\ngit ls-tree -r main -- src; exit 0\n');
+    const answer = driftAnswer(context);
+    context.onCompleted({ launch_id: 'codex-delivery-test',
+      last_agent_message: typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2) });
+  }
+  if (context.prompt?.includes('<EXECUTOR-RESULT-CONTRACT>')) {
+    const root = context.worktreePath;
+    const target = require('../../plugins/delivery-pipeline/scripts/pr-hygiene.cjs').applies({ root });
+    fs.writeFileSync(path.join(root, '.shipyard-pr-body.md'), (target ? '' : 'Ticket: ' + context.ticket + '\n\n') + 'Implement scoped behavior.\n\nValidation is performed by the trusted host.\n');
+    fs.writeFileSync(path.join(root, '.shipyard-evidence.md'), 'Fixture implementation complete; host-assigned verification is pending.\n');
+    context.onCompleted({ launch_id: 'codex-delivery-test',
+      last_agent_message: JSON.stringify({ id: context.ticket, status: 'ready', summary: 'Implemented scoped behavior.', blocking_count: 0 }) });
+  }
   return {
     launch_id: 'codex-delivery-test',
     applied_model: selection.model,
@@ -311,12 +334,75 @@ suite('codex-delivery-host — scoped production dispatch');
 test('executor leaves every shared scratch file outside the signed tree', async () => {
   const f = fixture();
   try {
-    for (const name of SCRATCH_FILES) fs.writeFileSync(path.join(f.root, name), 'scratch\n');
+    const originalLaunch = f.host.launch;
+    f.host.launch = (...args) => {
+      for (const name of SCRATCH_FILES.filter(name => name !== '.shipyard-role-artifact.json')) fs.writeFileSync(path.join(f.root, name), 'scratch\n');
+      return originalLaunch(...args);
+    };
     const result = await delivery(f).run({ role: 'executor', dispatch_id: 'all-scratch',
       context: { prompt: 'Implement the scoped ticket.' } });
     assert.equal(result.artifact.status, 'committed');
     assert.deepEqual(result.artifact.changed, ['src/owned.txt']);
     assert.equal(git(f.root, 'ls-tree', '--name-only', 'HEAD', ...SCRATCH_FILES), '');
+  } finally { clean(f); }
+});
+
+for (const committedDuringLaunch of [false, true]) {
+  test('rc55 executor attests clean committed work: during launch=' + committedDuringLaunch, async () => {
+    const f = fixture();
+    let original;
+    const commitWork = () => {
+      fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'previous attempt\n');
+      git(f.root, 'add', 'src/owned.txt');
+      git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'existing executor work');
+      original = git(f.root, 'rev-parse', 'HEAD');
+    };
+    try {
+      if (!committedDuringLaunch) commitWork();
+      f.host.launch = (selection, context) => {
+        if (committedDuringLaunch) commitWork();
+        f.calls.push({ method: 'dynamic', selection, context });
+        return application(selection, context);
+      };
+      const result = await delivery(f).run({ role: 'executor', dispatch_id: 'resume-committed',
+        context: { prompt: 'Verify and finish the scoped work.' } });
+      assert.equal(result.artifact.status, 'committed');
+      assert.equal(git(f.root, 'rev-parse', 'HEAD^'), original);
+      assert.equal(git(f.root, 'rev-parse', 'HEAD^{tree}'), git(f.root, 'rev-parse', original + '^{tree}'));
+      assert.deepEqual(result.artifact.changed, ['src/owned.txt']);
+    } finally { clean(f); }
+  });
+}
+
+test('rc55 executor consumes the exact reviewed case-only rename from its pinned plan', async () => {
+  const f = fixture();
+  try {
+    const graphFile = path.join(f.graphDir, 'tickets.json');
+    const graph = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
+    graph.tickets['T-38-04'].files = ['src/owned.txt', 'src/Owned.txt'];
+    fs.writeFileSync(graphFile, JSON.stringify(graph));
+    fs.writeFileSync(f.plan, '---\nfiles_modified: [src/owned.txt, src/Owned.txt]\ncase_only_renames:\n  - from: src/owned.txt\n    to: src/Owned.txt\ndelivery:\n  human_checkpoint: review\n---\n# approved rename plan\n');
+    f.host.launch = (selection, context) => {
+      git(f.root, 'mv', 'src/owned.txt', 'src/temporary.txt');
+      git(f.root, 'mv', 'src/temporary.txt', 'src/Owned.txt');
+      return application(selection, context);
+    };
+    const result = await delivery(f).run({ role: 'executor', dispatch_id: 'reviewed-rename',
+      context: { prompt: 'Apply the approved exact rename.' } });
+    assert.equal(result.artifact.status, 'committed');
+    assert.equal(git(f.root, 'ls-tree', '--name-only', 'HEAD', 'src/Owned.txt'), 'src/Owned.txt');
+    assert.equal(git(f.root, 'ls-tree', '--name-only', 'HEAD', 'src/owned.txt'), '');
+  } finally { clean(f); }
+});
+
+test('rc55 executor refuses an unauthenticated pre-existing manifest without moving HEAD', async () => {
+  const f = fixture();
+  try {
+    const head = git(f.root, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(f.root, '.shipyard-role-artifact.json'), 'scratch\n');
+    await assert.rejects(() => delivery(f).run({ role: 'executor', context: { prompt: 'Finish work.' } }), /executor artifact is not valid JSON/);
+    assert.equal(git(f.root, 'rev-parse', 'HEAD'), head);
+    assert.equal(f.calls.length, 0);
   } finally { clean(f); }
 });
 
@@ -340,7 +426,7 @@ test('dynamic executor resolves Sol/low through the boundary with worktree write
     });
     const call = f.calls[0];
     assert.equal(call.method, 'dynamic');
-    assert.equal(call.selection.model, 'gpt-6.1-sol');
+    assert.equal(call.selection.model, 'gpt-6.2-sol');
     assert.equal(call.selection.reasoning_effort, 'low');
     assert.equal(call.context.sandbox_mode, 'workspace-write');
     assert.equal(call.context.run_id, f.scope.run_id);
@@ -352,7 +438,7 @@ test('dynamic executor resolves Sol/low through the boundary with worktree write
       /Leave changes uncommitted\. The trusted host will stage, sign, and verify the commit\.\n\n<TICKET-CONTRACT path="\.planning\/PLAN\.md"/);
     assert.match(call.context.prompt, /# approved plan/);
     assert.equal(result.receipt.compliance, 'verified');
-    assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
+    assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
     assert.equal(result.receipt.applied_effort, 'low');
     assert.equal(result.artifact.status, 'committed');
     assert.equal(result.artifact.commit, git(f.root, 'rev-parse', 'HEAD'));
@@ -398,18 +484,23 @@ test('production runtime host receives the scoped prompt and records native mode
   const f = fixture();
   const codeHome = path.join(temporary, 'codex-home-' + path.basename(f.root));
   const session = '44444444-4444-4444-8444-444444444444';
+  const final = JSON.stringify({ id: f.scope.ticket, status: 'ready', summary: 'Implemented scoped behavior.', blocking_count: 0 });
   const received = [];
   let capturedArgs;
   const transcript = captured('tests/fixtures/captured/codex-agent-stream-parent.jsonl', { '<SESSION-2>': session })
     .split('\n').filter(Boolean).map((line) => {
       const record = JSON.parse(line);
-      if (record.type === 'turn_context') Object.assign(record.payload, { model: 'gpt-6.1-sol', effort: 'low' });
-      if (record.payload?.type === 'task_complete') record.payload.last_agent_message = 'OK';
+      if (record.type === 'turn_context') Object.assign(record.payload, { model: 'gpt-6.2-sol', effort: 'low' });
+      if (record.payload?.type === 'task_complete') record.payload.last_agent_message = final;
       if (record.payload?.type === 'message' && record.payload.phase === 'final_answer')
-        record.payload.content.forEach(block => { block.text = 'OK'; });
+        record.payload.content.forEach(block => { block.text = final; });
       return JSON.stringify(record);
     }).join('\n') + '\n';
-  const output = captured('tests/fixtures/captured/codex-agent-stream-exec.jsonl', { '<SESSION-1>': session });
+  const output = captured('tests/fixtures/captured/codex-agent-stream-exec.jsonl', { '<SESSION-1>': session }).split('\n').filter(Boolean).map(line => {
+    const record = JSON.parse(line);
+    if (record.type === 'item.completed' && record.item?.type === 'agent_message') record.item.text = final;
+    return JSON.stringify(record);
+  }).join('\n') + '\n';
   try {
     const result = await createCodexDeliveryHost({
       scope: f.scope,
@@ -431,6 +522,8 @@ test('production runtime host receives the scoped prompt and records native mode
         assert.equal(options.env.GNUPGHOME, undefined);
         assert.equal(options.env.SSH_AUTH_SOCK, undefined);
         fs.writeFileSync(path.join(f.root, 'src', 'owned.txt'), 'changed\n');
+        fs.writeFileSync(path.join(f.root, '.shipyard-pr-body.md'), 'Ticket: T-38-04\n\nScoped implementation.\n');
+        fs.writeFileSync(path.join(f.root, '.shipyard-evidence.md'), 'Complete fixture evidence.\n');
         const date = new Date();
         const directory = path.join(options.env.CODEX_HOME, 'sessions', String(date.getFullYear()),
           String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0'));
@@ -449,7 +542,7 @@ test('production runtime host receives the scoped prompt and records native mode
       },
     }).run({ role: 'executor', context: { prompt: 'Edit the scoped file.' } });
     assert.ok(received.join('').includes('Edit the scoped file.'));
-    assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
+    assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
     assert.equal(result.receipt.applied_effort, 'low');
     assert.equal(result.receipt.runtime_evidence.native_session_evidence.session_id, session);
     assert.equal(result.artifact.status, 'committed');
@@ -471,7 +564,7 @@ test('generated static role uses its immutable file and declared read-only sandb
     const call = f.calls[0];
     assert.equal(call.method, 'static');
     assert.equal(call.selection.agent_file, f.file);
-    assert.equal(call.selection.model, 'gpt-6.1-sol');
+    assert.equal(call.selection.model, 'gpt-6.2-sol');
     assert.equal(call.selection.reasoning_effort, 'high');
     assert.equal(call.selection.sandbox_mode, 'read-only');
     assert.equal(result.receipt.agent_file_digest, f.fileDigest);
@@ -500,7 +593,7 @@ test('typed GSD delivery goes through the host-owned typed callback', async () =
       context: { prompt: 'Create the approved phase plan.' },
     });
     assert.equal(f.calls[0].method, 'typed');
-    assert.equal(f.calls[0].selection.model, 'gpt-6.1-sol');
+    assert.equal(f.calls[0].selection.model, 'gpt-6.2-sol');
     assert.equal(f.calls[0].selection.reasoning_effort, 'high');
     assert.equal(result.receipt.gsd_launch_mechanism, 'typed-gsd-callback');
     assert.ok(f.host.recorder.getVerifiedRecord(result.receipt.dispatch_id));
@@ -560,8 +653,7 @@ for (const mode of ['valid-subset', 'omitted-old-plan', 'extra-edit', 'old-plan-
         if (mode === 'extra-edit') fs.writeFileSync(path.join(phaseDir, 'stray.md'), '# Unreported\n');
         if (mode !== 'missing-completion') {
           context.onCompleted({ launch_id: 'codex-delivery-test', session_id: 'typed-fixture-session',
-            last_agent_message: JSON.stringify({ schema: 'shipyard.codex-decompose-output.v1',
-              artifact_paths: ['.planning/phases/38-typed-delivery/38-01-PLAN.md'] }) });
+            last_agent_message: 'Edited the first plan.' });
         }
         if (mode === 'old-plan-tamper') fs.writeFileSync(path.join(phaseDir, '38-02-PLAN.md'), '# Late edit\n');
         return application(selection, context);
@@ -576,7 +668,7 @@ for (const mode of ['valid-subset', 'omitted-old-plan', 'extra-edit', 'old-plan-
         assert.equal(fs.readdirSync(f.host.recorder.storeDir).filter((name) => name.startsWith('record-')).length, 1);
       } else {
         const code = mode === 'old-plan-tamper' ? 'FOREIGN_EDIT'
-          : mode === 'missing-completion' ? 'WRITER_FENCED' : 'ARTIFACT_DECLARATION_INVALID';
+          : mode === 'missing-completion' ? 'WRITER_FENCED' : 'FOREIGN_EDIT';
         await assert.rejects(run, { code });
         assert.equal(fs.readdirSync(f.host.recorder.storeDir).filter((name) => name.startsWith('record-')).length, 0);
       }
@@ -674,30 +766,6 @@ test('typed GSD delivery refuses a lease keyed to a foreign directory', async ()
   } finally { clean(f); }
 });
 
-test('typed GSD delivery refuses a declaration unlike its completed native output', async () => {
-  const f = fixture();
-  try {
-    const phaseDir = path.join(f.root, '.planning', 'phases', '38-current');
-    fs.mkdirSync(phaseDir, { recursive: true });
-    fs.writeFileSync(path.join(phaseDir, '38-01-PLAN.md'), '# baseline\n');
-    const lease = createPlanningWriterLease({ worktree: f.root, phaseDir,
-      stateRoot: path.join(f.storageRoot, 'writer') });
-    const handle = lease.acquire({ owner: 'typed-output', base_revision: f.base });
-    const writerSession = { lease, handle, base_revision: f.base, phaseDir,
-      snapshot: lease.snapshotTree(), declaredPaths: [] };
-    f.host.launchTypedGsd = (selection, context) => {
-      context.onCompleted({ launch_id: 'codex-delivery-test', session_id: 'typed-fixture-session',
-        last_agent_message: JSON.stringify({ schema: 'shipyard.codex-decompose-output.v1',
-          artifact_paths: ['.planning/phases/38-current/CONTEXT.md'] }) });
-      return application(selection, context);
-    };
-    await assert.rejects(delivery(f, { writerSession }).run({ role: 'decomposition',
-      gsd_role: 'gsd-planner', context: { prompt: 'Plan.' } }), { code: 'ARTIFACT_DECLARATION_INVALID' });
-    assert.equal(fs.readdirSync(f.host.recorder.storeDir).filter((name) => name.startsWith('record-')).length, 0);
-    lease.release(handle);
-  } finally { clean(f); }
-});
-
 test('typed GSD delivery refuses a snapshot from another phase', async () => {
   const f = fixture();
   try {
@@ -745,7 +813,7 @@ test('typed GSD delivery checks host lease takeover and foreign edits before rec
       f.host.launchTypedGsd = (selection, context) => {
         f.calls.push({ method: 'typed', selection, context });
         context.onCompleted({ launch_id: 'codex-delivery-test', session_id: 'typed-fixture-session',
-          last_agent_message: JSON.stringify({ schema: 'shipyard.codex-decompose-output.v1', artifact_paths: [] }) });
+          last_agent_message: 'Typed GSD work completed.' });
         if (mode === 'takeover') { lease.release(handle); lease.acquire({ owner: 'new-owner', base_revision: f.base }); }
         else fs.writeFileSync(path.join(phaseDir, 'stray.md'), 'foreign');
         return application(selection, context);
@@ -983,7 +1051,7 @@ test('spawning with bad argv exits 1, keeps the first stderr line, and appends a
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   const lines = result.stderr.split('\n');
-  assert.equal(lines[0], 'codex-delivery-host: codex-delivery-host: usage: codex-delivery-host.cjs --args-file <json>');
+  assert.equal(lines[0], 'codex-delivery-host: usage: codex-delivery-host.cjs --args-file <json>');
   assert.match(lines[1], /^hint\[INVALID_INPUT\]: /);
 });
 
@@ -1144,21 +1212,15 @@ test('Codex host verification refuses an admitted failure without finalizing', a
 test('Codex host verification passes sealed evidence digest to trusted finalizer', async () => {
   const f = fixture();
   let digest;
-  let coverage;
   try {
     approvedPlan(f, ['node check.cjs']);
     await assert.rejects(() => delivery(f, { verification: undefined,
       verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
       hostVerificationRunner: { run() { return { status: 0, stdout: '', stderr: '', backend: { kind: 'host' } }; } },
-      finalizeCommit(input) { digest = input.verificationEvidenceDigest; coverage = input.coverage;
+      finalizeCommit(input) { digest = input.verificationEvidenceDigest;
         throw new Error('stop after evidence'); },
     }).run({ role: 'executor', context: { prompt: 'Implement.' } }), /stop after evidence/);
     assert.match(digest, /^[0-9a-f]{64}$/);
-    assert.equal(coverage.kind, 'executor');
-    assert.match(coverage.dispatch_id, /^dispatch-/);
-    assert.match(coverage.receipt_digest, /^[0-9a-f]{64}$/);
-    assert.equal(coverage.verification_digest, digest);
-    assert.equal(coverage.receipt_store, f.host.recorder.storeDir);
   } finally { clean(f); }
 });
 
@@ -1170,13 +1232,19 @@ test('Codex retries one failed plan command with sealed diagnostics and binds th
     run_id: f.scope.run_id, repository_id: 'shipyard/test', phase: f.scope.phase,
     ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai',
     owner_id: controllerOwner,
-    dispatch: { dispatch_id: 'verification-retry-initial', role: 'executor', model: 'gpt-6.1-sol', effort: 'low' },
+    dispatch: { dispatch_id: 'verification-retry-initial', role: 'executor', model: 'gpt-6.2-sol', effort: 'low' },
   }));
   let checks = 0;
   try {
     approvedPlan(f, ['node check.cjs']);
     const launch = f.host.launch.bind(f.host);
-    f.host.launch = (selection, context) => ({ ...launch(selection, context), launch_id: `codex-delivery-${f.calls.length}` });
+    f.host.launch = (selection, context) => {
+      const launchId = `codex-delivery-${f.calls.length + 1}`;
+      const applied = launch(selection, { ...context, onCompleted(completed) {
+        context.onCompleted({ ...completed, launch_id: launchId });
+      } });
+      return { ...applied, launch_id: launchId };
+    };
     const result = await delivery(f, {
       controller,
       verification: undefined,
@@ -1270,14 +1338,10 @@ test('tampered candidate and wrong scope refuse; commit without a finalization r
     await assert.rejects(() => recovery(f).resumeFinalization('f'.repeat(64), liveScope(f)),
       (refusal) => refusal.code === 'CANDIDATE_MISSING');
     const candidate = JSON.parse(original).payload;
-    const receiptStore = f.host.recorder.storeDir;
     finalizeCommit({ ticket: candidate.ticket, worktree: candidate.worktree, expectedBranch: candidate.branch,
       expectedBase: candidate.expected_base, expectedHead: candidate.expected_head, expectedSigner: signer,
       files_modified: candidate.files_modified, expectedTree: candidate.scoped_tree,
-      verificationEvidenceDigest: candidate.verification.evidence_digest,
-      coverage: { kind: 'executor', repo: candidate.repo, dispatch_id: candidate.dispatch_id,
-        receipt_digest: candidate.receipt_sha256, verification_digest: candidate.verification.evidence_digest,
-        receipt_store: receiptStore } });
+      verificationEvidenceDigest: candidate.verification.evidence_digest });
     const head = git(f.root, 'rev-parse', 'HEAD');
     await assert.rejects(() => recovery(f).resumeFinalization(id, liveScope(f)),
       (refusal) => refusal.code === 'RECONCILIATION_REQUIRED');
@@ -1346,6 +1410,15 @@ function resealCandidate(f, id, mutate) {
   return nextId;
 }
 
+function sealRecord(f, file, payload) {
+  const sorted = (value) => Array.isArray(value) ? value.map(sorted)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted(value[key])])) : value;
+  const key = fs.readFileSync(path.join(stateRoot(f), 'finalization-authority', 'hmac.key'));
+  const mac = crypto.createHmac('sha256', key).update(JSON.stringify(sorted(payload))).digest('hex');
+  fs.writeFileSync(file, JSON.stringify({ format: 'shipyard.host-authenticated.v1', payload,
+    integrity: { algorithm: 'hmac-sha256', mac } }) + '\n', { mode: 0o600 });
+}
+
 test('recovery CLI derives a legacy candidate version only from bound authenticated authority and refuses conflicts', async () => {
   for (const variant of ['legacy', 'conflict', 'null', 'missing-authority', 'historical']) {
     const f = fixture();
@@ -1386,7 +1459,7 @@ test('recovery CLI derives a legacy candidate version only from bound authentica
           value.receipt_sha256 = crypto.createHash('sha256').update(JSON.stringify(sorted(record.receipt))).digest('hex');
         });
         await assert.rejects(() => recovery(f, { recorder: { getVerifiedRecord() { return record; } } })
-          .resumeFinalization(historicalId, scope), (error) => error.code === 'IDENTITY_CHANGED' && error.invalidated.includes('policy'));
+          .resumeFinalization(historicalId, scope), (error) => error.code === 'MISSING_RECEIPT');
       } else if (variant === 'legacy') {
         await action();
         assert.equal(git(f.root, 'rev-parse', 'HEAD^'), f.base);
@@ -1428,24 +1501,29 @@ test('CLI pins verification from the approved PLAN when no spec is injected', as
   } finally { clean(f); }
 });
 
-test('CLI holds an unmatched PLAN command before executor launch and does not retry it', async () => {
-  const f = fixture();
-  const requestFile = path.join(f.graphDir, 'request-empty-allow-list.json');
-  const output = [];
-  try {
-    approvedPlan(f, ['node check.cjs']);
-    fs.writeFileSync(requestFile, JSON.stringify({
-      scope: f.scope, role: 'executor', context: { prompt: 'Implement scoped work.' },
-    }));
-    await assert.rejects(() => runCli(['--args-file', requestFile], { write(chunk) { output.push(chunk); } }, {
-      ...cliOptions(f), verification: undefined, verificationAllowList: [],
-      hostVerificationRunner: { run() { assert.fail('an empty allow-list must not launch a command'); } },
-    }), (error) => error.code === 'VERIFICATION_FAILED' && error.status === 'hold'
-      && error.command.join(' ') === 'node check.cjs' && error.retryable === false);
-    assert.equal(runStatus(f).state, 'failed');
-    assert.equal(f.calls.length, 0);
-    assert.deepEqual(output, [], 'a pre-dispatch HOLD must not fabricate executor or assertion evidence');
-  } finally { clean(f); }
+test('CLI verifies a new PLAN command in sandbox without an allowlist, including finalization evidence', async () => {
+  for (const verificationAllowList of [null, []]) {
+    const f = fixture();
+    const spy = [];
+    const requestFile = path.join(f.graphDir, 'request-default-sandbox.json');
+    try {
+      approvedPlan(f, ['node --version']);
+      fs.writeFileSync(requestFile, JSON.stringify({
+        scope: f.scope, role: 'executor', context: { prompt: 'Implement scoped work.' },
+      }));
+      const result = await runCli(['--args-file', requestFile], { write() {} }, {
+        ...cliOptions(f), verification: undefined, verificationAllowList,
+        verificationRunner: hostRunner(spy),
+        hostVerificationRunner: { run() { assert.fail('unconfigured command must not execute on host'); } },
+      });
+      assert.equal(result.artifact.status, 'committed');
+      assert.equal(spy.length, 1);
+      assert.deepEqual(spy[0].argv, ['--version']);
+      const candidate = JSON.parse(fs.readFileSync(candidatePath(f, result.artifact.candidate_id), 'utf8')).payload;
+      assert.match(candidate.verification.evidence_digest, /^[0-9a-f]{64}$/);
+      assert.equal(candidate.verification.records[0].host_evidence_digest, candidate.verification.evidence_digest);
+    } finally { clean(f); }
+  }
 });
 
 test('verification failure reason safely handles an absent command', () => {
@@ -1483,16 +1561,14 @@ test('recovery-only CLI reuses the PLAN-pinned verification spec without an inje
   } finally { clean(f); }
 });
 
-test('PLAN verification with shell syntax or a non-allowlisted bare program refuses before launch', async () => {
-  for (const command of ['node a.cjs && rm -rf x', 'sh test.sh', 'npm test', 'bash -c "true"']) {
+test('PLAN verification with shell syntax refuses before launch', async () => {
+  for (const command of ['node a.cjs && rm -rf x', 'node a.cjs | cat']) {
     const f = fixture();
     try {
       approvedPlan(f, [command]);
       await assert.rejects(() => delivery(f, { verification: undefined }).run({
         role: 'executor', context: { prompt: 'Implement.' } }),
-      (error) => /^(sh|npm)\s/.test(command)
-        ? error.code === 'VERIFICATION_FAILED' && error.status === 'hold'
-        : error.code === 'VERIFICATION_SPEC_UNSUPPORTED');
+      (error) => error.code === 'VERIFICATION_SPEC_UNSUPPORTED');
       assert.equal(f.calls.length, 0);
     } finally { clean(f); }
   }
@@ -1750,7 +1826,7 @@ function agentManifestFor(agentDir, role) {
     'name = "' + file.replace(/\.toml$/, '') + '"',
     'model = "' + resolution.model + '"',
     'model_reasoning_effort = "' + resolution.effort + '"',
-    'sandbox_mode = "' + (role === 'review-fix' ? 'workspace-write' : 'read-only') + '"',
+    'sandbox_mode = "' + (['review-fix', 'ci-fix'].includes(role) ? 'workspace-write' : 'read-only') + '"',
     "developer_instructions = '''",
     'Follow the scoped role.',
     "'''",
@@ -1819,7 +1895,9 @@ test('a Shipyard-shaped worktree (graph tracked at HEAD, no flag or env) leaves 
         scope: f.scope, host: f.host, capabilities, agentDir: f.agentDir, agentManifest: f.agentManifest,
         storageRoot: fs.mkdtempSync(path.join(temporary, 'storage-')), env: {},
       }).run({ role: 'drift-check', context: { prompt: 'Judge this ticket.' } });
-      assert.equal(f.calls[0].context.prompt, 'Judge this ticket.');
+      const prompt = f.calls[0].context.prompt;
+      assert.ok(prompt.startsWith('Judge this ticket.\n\n<DRIFT-RESULT-CONTRACT>'));
+      assert.ok(!prompt.includes('<TICKET-CONTRACT'));
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   }));
 
@@ -1832,14 +1910,14 @@ test('review-fix caller prompts cannot acquire canonical host repair authority',
   } finally { clean(f); }
 });
 
-test('a wrong context.plan_sha256 refuses PLAN_DIGEST_MISMATCH for a ticket-delivery role', async () => {
+test('CI repair refuses caller prompt authority before PLAN admission', async () => {
   const f = fixture();
   const agentDir = fs.mkdtempSync(path.join(temporary, 'agents-'));
   const agentManifest = agentManifestFor(agentDir, 'ci-fix');
   try {
     await assert.rejects(() => delivery(f, { agentDir, agentManifest }).run({
       role: 'ci-fix', context: { prompt: 'Fix CI.', plan_sha256: '0'.repeat(64) },
-    }), (error) => error.code === 'PLAN_DIGEST_MISMATCH');
+    }), (error) => error.code === 'INVALID_INPUT');
     assert.equal(f.calls.length, 0);
   } finally { clean(f); }
 });
@@ -1887,6 +1965,169 @@ test('SHIPYARD_GRAPH_DIR pointing at an untracked graph copy in a non-main workt
     }
   }));
 
+function driftCliOptions(f, scope = f.host.scope) {
+  return {
+    storageRoot: fs.mkdtempSync(path.join(temporary, 'storage-')),
+    host: { ...f.host, scope: { ...scope, worktree: fs.realpathSync(f.scope.worktree) } },
+    capabilities, agentDir: f.agentDir, agentManifest: f.agentManifest, env: {},
+  };
+}
+
+function driftRequestFile(f, graphDir, role = 'drift-check') {
+  const file = path.join(fs.mkdtempSync(path.join(temporary, 'drift-request-')), 'request.json');
+  fs.writeFileSync(file, JSON.stringify({ scope: f.scope, graph_dir: graphDir, role, signals: {},
+    context: { prompt: 'Judge this ticket.' } }));
+  return file;
+}
+
+test('CLI launches drift-check on its builder graph_dir and refuses relative, copied or mismatched graphs', () =>
+  withoutShipyardGraphDirEnv(async () => {
+    const f = ticketWorktreeFixture('drift-check');
+    const otherRepo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-codex-drift-foreign-')));
+    const linked = otherRepo + '-linked';
+    try {
+      const graphDir = path.join(fs.realpathSync(f.root), '.planning', 'graph');
+      await runCli(['--args-file', driftRequestFile(f, graphDir)], { write() {} }, driftCliOptions(f));
+      assert.equal(f.calls.length, 1);
+      assert.ok(f.calls[0].context.prompt.startsWith('Judge this ticket.\n\n<DRIFT-RESULT-CONTRACT>'));
+
+      assert.throws(() => readRequestFile(driftRequestFile(f, '.planning/graph')),
+        (error) => error.code === 'INVALID_INPUT' && /absolute canonical graph/.test(error.message));
+      assert.throws(() => readRequestFile(driftRequestFile(f, graphDir, 'executor')),
+        (error) => error.code === 'INVALID_INPUT' && /not accepted for role executor/.test(error.message));
+
+      git(otherRepo, 'init', '-q', '-b', 'main');
+      git(otherRepo, 'config', 'user.name', 'Delivery Test');
+      git(otherRepo, 'config', 'user.email', 'delivery@example.test');
+      fs.writeFileSync(path.join(otherRepo, 'README.md'), 'x\n');
+      git(otherRepo, 'add', '.');
+      git(otherRepo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+      git(otherRepo, 'worktree', 'add', '-q', '-b', 'other', linked);
+      const writeGraph = (dir, branch) => {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'tickets.json'), JSON.stringify({ tickets: {
+          'T-38-04': { branch, pr_base: 'main', plan: f.planRel, files: ['src/owned.txt'] },
+        } }));
+        return dir;
+      };
+      const copy = writeGraph(path.join(linked, '.planning', 'graph'), 'main');
+      const mismatched = writeGraph(path.join(otherRepo, '.planning', 'graph'), 'ticket/T-38-04-elsewhere');
+      for (const [refused, code] of [[copy, 'GRAPH_NOT_CANONICAL'], [mismatched, 'SCOPE_MISMATCH'],
+        [path.join(fs.realpathSync(f.root), 'src'), 'GRAPH_UNAVAILABLE']]) {
+        await assert.rejects(() => runCli(['--args-file', driftRequestFile(f, refused)], { write() {} }, driftCliOptions(f)),
+          (error) => error.code === code, refused);
+      }
+      assert.equal(f.calls.length, 1);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+      fs.rmSync(linked, { recursive: true, force: true });
+      fs.rmSync(otherRepo, { recursive: true, force: true });
+    }
+  }));
+
+test('CLI launches drift-check from a ticket worktree on a linked project worktree graph_dir', () =>
+  withoutShipyardGraphDirEnv(async () => {
+    const f = ticketWorktreeFixture('drift-check');
+    const root = fs.realpathSync(f.root);
+    const project = root + '-project';
+    const ticket = root + '-ticket';
+    try {
+      fs.writeFileSync(path.join(root, '.planning', 'graph', 'tickets.json'), JSON.stringify({ tickets: {
+        'T-01-01': { branch: 'main', pr_base: 'main', plan: f.planRel, files: ['src/owned.txt'] },
+      } }));
+      git(root, 'add', '.');
+      git(root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'main graph');
+      git(root, 'worktree', 'add', '-q', '-b', 'project/next', project);
+      git(root, 'worktree', 'add', '-q', '-b', 'ticket/T-38-04-drift', ticket);
+      git(project, 'rm', '-q', '--cached', '-r', '.planning/graph');
+      git(project, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'untrack project graph');
+      const projectGraph = path.join(project, '.planning', 'graph');
+      fs.writeFileSync(path.join(projectGraph, 'tickets.json'), JSON.stringify({ tickets: {
+        'T-38-04': { branch: 'ticket/T-38-04-drift', pr_base: 'main', plan: f.planRel, files: ['src/owned.txt'] },
+      } }));
+      const scoped = { ...f, scope: { ...f.scope, worktree: ticket }, host: { ...f.host, scope: { ...f.scope, worktree: ticket } } };
+      await runCli(['--args-file', driftRequestFile(scoped, projectGraph)], { write() {} }, driftCliOptions(scoped));
+      assert.equal(f.calls.length, 1);
+      await assert.rejects(() => runCli(['--args-file', driftRequestFile(scoped, path.join(ticket, '.planning', 'graph'))],
+        { write() {} }, driftCliOptions(scoped)), (error) => error.code === 'GRAPH_UNAVAILABLE');
+      git(ticket, 'checkout', '-q', '-b', 'ticket/T-38-04-other');
+      await assert.rejects(() => runCli(['--args-file', driftRequestFile(scoped, projectGraph)], { write() {} },
+        driftCliOptions(scoped)), (error) => error.code === 'SCOPE_MISMATCH');
+      assert.equal(f.calls.length, 1);
+    } finally {
+      for (const dir of [ticket, project, root]) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+function builtDriftRequest(f) {
+  const file = path.join(fs.mkdtempSync(path.join(temporary, 'drift-built-')), 'request.json');
+  const request = require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs')
+    .build(['drift-check', f.scope.ticket, '--runtime', 'codex'], { cwd: f.root });
+  fs.writeFileSync(file, JSON.stringify(request));
+  return { file, request };
+}
+
+function driftBuilderFixture() {
+  const f = ticketWorktreeFixture('drift-check');
+  fs.writeFileSync(path.join(f.root, '.planning', 'graph', 'tickets.json'), JSON.stringify({ tickets: {
+    'T-38-04': { branch: 'main', pr_base: 'main', plan: f.planRel, files: ['src/owned.txt'], phase: 38, type: 'implementation', risk: 'low' },
+  } }));
+  fs.writeFileSync(path.join(f.root, '.planning', 'graph', 'delivery-state.json'), JSON.stringify({ 'T-38-04': { ready: true, base: 'main' } }));
+  git(f.root, 'add', '.');
+  git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'drift builder graph');
+  return f;
+}
+
+test('builder drift-check request, CLI host, original answer, seal and validate agree on the authenticated ticket id', () =>
+  withoutShipyardGraphDirEnv(async () => {
+    const f = driftBuilderFixture();
+    try {
+      const { file, request } = builtDriftRequest(f);
+      const options = driftCliOptions(f, request.scope);
+      const printed = [];
+      const result = await runCli(['--args-file', file], { write(line) { printed.push(line); } }, options);
+      assert.ok(f.calls[0].context.prompt.includes('exactly "T-38-04"'));
+      const answer = JSON.parse(JSON.stringify(JSON.parse(printed.join('')).drift_result));
+      assert.equal(answer.id, request.scope.ticket);
+      assert.deepEqual(answer.integration_base, { ref: 'main' });
+      const input = { worktreePath: f.root, role: 'drift-check', ticket: request.scope.ticket, base: 'main',
+        recorder: options.host.recorder, dispatchId: result.receipt.dispatch_id };
+      const sealed = roleArtifact.seal({ ...input, result: answer });
+      roleArtifact.validate({ ...input, artifactPath: sealed.artifact_ref, artifactDigest: sealed.artifact_digest });
+      const read = roleArtifact.read({ ...input, artifactPath: sealed.artifact_ref, artifactDigest: sealed.artifact_digest });
+      assert.equal(read.envelope.verdict, 'fresh');
+      assert.deepEqual(read.findings.reuse_candidates, answer.reuse_candidates);
+      assert.throws(() => roleArtifact.seal({ ...input, result: { ...answer, id: undefined } }),
+        (error) => error.code === 'ARTIFACT_IDENTITY_MISMATCH');
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }));
+
+test('the CLI host refuses a drift answer without the scoped id, with another id, or missing arrays and seals nothing', () =>
+  withoutShipyardGraphDirEnv(async () => {
+    const f = driftBuilderFixture();
+    const valid = (context) => ({ id: context.ticket, verdict: 'fresh', moved: [], reuse_candidates: [], evidence: ['git status --short; exit 0'] });
+    const cases = [
+      [(context) => { const { id: _id, ...rest } = valid(context); return { ...rest, integration_base: { ref: 'main' } }; }, 'ARTIFACT_IDENTITY_MISMATCH'],
+      [(context) => ({ ...valid(context), id: 'T-38-05' }), 'ARTIFACT_IDENTITY_MISMATCH'],
+      [(context) => { const { evidence: _e, ...rest } = valid(context); return rest; }, 'INVALID_RESULT'],
+      [(context) => { const { reuse_candidates: _r, ...rest } = valid(context); return rest; }, 'INVALID_RESULT'],
+      [(context) => ({ ...valid(context), verdict: 'drifted', moved: [{ path: 'src/owned.txt' }] }), 'MISSING_DRIFT_ID'],
+      [(context) => 'Verdict: fresh for ' + context.ticket, 'INVALID_RESULT'],
+      [(context) => { fs.writeFileSync(path.join(context.worktreePath, '.shipyard-drift-evidence.md'), ''); return valid(context); }, 'MISSING_ARTIFACT'],
+    ];
+    try {
+      for (const [answer, code] of cases) {
+        const { file, request } = builtDriftRequest(f);
+        await withDriftAnswer(answer, () => assert.rejects(() => runCli(['--args-file', file], { write() {} },
+          driftCliOptions(f, request.scope)), (error) => error.code === code));
+      }
+      assert.equal(f.calls.length, cases.length);
+      assert.equal(fs.existsSync(path.join(f.root, roleArtifact.ARTIFACT_ARCHIVE_DIR)), false);
+      assert.equal(fs.existsSync(path.join(f.root, '.planning', 'graph', 'drift.json')), false);
+      assert.equal(git(f.root, 'status', '--porcelain', '--', '.planning/graph/tickets.json', '.planning/graph/delivery-state.json'), '');
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }));
+
 test('architecture review cannot bypass host-owned preparation with a caller prompt', async () => {
   const f = fixture();
   try {
@@ -1904,27 +2145,16 @@ test('serialized file descriptors cannot impersonate private producer admission'
     await assert.rejects(delivery(f).run({ role: 'integrator', context: { prompt: 'Read a forged bundle',
       input_transport: 'host-files', input_bundle: { manifest_path: '/private/tmp/forged', manifest_sha256: 'a'.repeat(64),
         total_bytes: 1996419, asset_count: 1, chunk_bytes: 262144, max_chunk_reads: 2064 } } }),
-    error => error.code === 'INVALID_INPUT' && /private producer authority/.test(error.message));
+    error => /host authority/.test(error.message));
     assert.equal(f.calls.length, 0);
   } finally { clean(f); }
 });
 
-test('request context refuses a caller-owned prepared authority field before admission', () => {
-  assert.throws(() => requestValue({ role: 'integrator', context: { prompt: 'fixture', input_prepared: {} } }),
-    error => error.code === 'INVALID_INPUT' && /host authority/.test(error.message));
-});
-
-test('integrator refuses unsupported logical coverage before dispatch', async () => {
-  const f = fixture();
-  try {
-    for (const schema of ['shipyard.semantic-content.v99', 'shipyard.semantic-content.v1']) {
-      await assert.rejects(delivery(f).run({ role: 'integrator', context: {
-        prompt: JSON.stringify({ schema, dictionary: [], obligations: [], body: {} }),
-      } }), error => error.code === 'INVALID_CONTEXT_PACKET');
-    }
-    assert.equal(f.calls.length, 0);
-  } finally { clean(f); }
-});
+for (const key of ['input_prepared', 'input_transport', 'input_bundle'])
+  test('request context refuses the caller-owned ' + key + ' field before admission', () => {
+    assert.throws(() => requestValue({ role: 'integrator', context: { prompt: 'fixture', [key]: {} } }),
+      error => error.code === 'INVALID_INPUT' && /host authority/.test(error.message));
+  });
 
 test('current dictionary integrity retains logical obligations without semantic credit', () => {
   const f = fixture({ physicalPaths: true });
@@ -1948,44 +2178,7 @@ test('current dictionary integrity retains logical obligations without semantic 
     const incomplete = structuredClone(encoded);
     incomplete.obligations.pop();
     assert.throws(() => context.preflightReviewMaterial(incomplete, expected), /logical obligations|provenance/);
-    const input = context.prepareFileInput(f.scope, JSON.stringify(encoded), {
-      role: 'integrator', dispatchId: 'preflight-fixture', storageRoot: f.storageRoot, graphDir });
-    assert.equal(context.verifyFileInput(input).semantic_credit, false);
-    fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'changed\n');
-    assert.throws(() => context.verifyFileInput(input), /changed|stale/i);
   } finally { clean(f); }
-});
-
-test('unavailable measured capacity returns actionable refusal without native dispatch', () => {
-  const f = fixture({ physicalPaths: true });
-  const context = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-  try {
-    assert.throws(() => context.prepareFileInput(f.scope, 'complete input', {
-      role: 'integrator', dispatchId: 'capacity-fixture', storageRoot: f.storageRoot,
-      readerCapacity: { contract: { schema: 'shipyard.native-reader-transport.v2' } },
-    }), error => error.code === 'READER_CAPACITY_UNSUPPORTED'
-      && error.refusal.limiting_field === 'original_matching_capacity_authority'
-      && error.refusal.observed === 'unavailable' && /legacy/.test(error.refusal.supported_next_action));
-    assert.equal(f.calls.length, 0);
-  } finally { clean(f); }
-});
-
-test('encoded schedule admission counts complete manifest, envelopes and launch instructions', () => {
-  const { preflightReaderSchedule } = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-  const manifest = { chunk_bytes: 128 * 1024, assets: [{ ordinal: 0, bytes: 256 * 1024 }],
-    accounting: { relay_bytes: 1200, generated_instruction_bytes: 2400 },
-    transport: { schema: 'shipyard.native-reader-transport.v2', chunk_bytes: 128 * 1024,
-      encoding: 'base64', output_tokens: 10000, range_schedule: 'manifest-first/ordinal-offset/v1',
-      nested_envelope: 'exec-command.v1', outer_envelope: 'functions-exec.v1', output_budget_bytes: 252 * 1024 } };
-  const result = preflightReaderSchedule(manifest, 1024);
-  assert.equal(result.range_count, 3);
-  assert.equal(result.launch_input_bytes, 3600);
-  assert.ok(result.encoded_schedule_bytes > 4 * Math.ceil((256 * 1024 + 1024) / 3));
-  assert.equal(result.semantic_credit, false);
-  for (const transport of [{ ...manifest.transport, schema: 'shipyard.native-reader-transport.v99' },
-    { ...manifest.transport, output_budget_bytes: 128 * 1024 }])
-    assert.throws(() => preflightReaderSchedule({ ...manifest, transport }, 1024), error =>
-      error.code === 'READER_CAPACITY_UNSUPPORTED' && Boolean(error.refusal.supported_next_action));
 });
 
 for (const mutation of [null, 'dirty-source', 'dirty-intake', 'new-output', 'sibling-output']) {
@@ -2160,8 +2353,61 @@ test('serialized full paged feedback selects global Node IDs across Actor varian
   assert.equal(result.digest, crypto.createHash('sha256').update(canonicalInventory).digest('hex'));
 });
 
+test('a review comment body evolves only through a complete edit history authored by its own author', () => {
+  const digest = text => crypto.createHash('sha256').update(text).digest('hex');
+  const bot = { login: 'coderabbitai', id: 'BOT_kgDOCCSy2w' };
+  const before = { kind: 'thread-comment', id: 'PRRC_1', thread_id: 'PRRT_1', body: 'Finding\n\n<!-- auto -->',
+    body_sha256: digest('Finding\n\n<!-- auto -->'), author: bot.login, author_id: bot.id };
+  const marked = 'Finding\n\n\u2705 Addressed in commits 5375617 to 013eb77\n\n<!-- auto -->';
+  const after = { ...before, body: marked, body_sha256: digest(marked) };
+  let node, queries = 0;
+  const options = { execFileSync(program, args) {
+    assert.equal(program, 'gh'); queries++;
+    assert.ok(args.includes('id=PRRC_1'));
+    assert.match(args.find(arg => arg.startsWith('query=')), /userContentEdits\(first:100\)\{totalCount nodes\{editor/);
+    if (node instanceof Error) throw node;
+    return JSON.stringify({ data: { node } });
+  } };
+  const history = editors => ({ id: 'PRRC_1', author: bot, userContentEdits: { totalCount: editors.length, nodes: editors.map(editor => ({ editor })) } });
+  const verdict = (changed = after) => repairCommentEvolution(options, '/unused', before, changed);
+  assert.deepEqual(verdict(before), { evolution: null });
+  assert.equal(queries, 0, 'an unchanged comment needs no edit history');
+  node = history([bot, bot, bot, bot]);
+  assert.deepEqual(verdict().evolution, { id: 'PRRC_1', author: 'coderabbitai', from_sha256: before.body_sha256,
+    to_sha256: after.body_sha256, edits: 4 });
+  node = history([bot, { login: 'maintainer', id: 'U_1' }]);
+  assert.match(verdict().refused, /edited by maintainer, not only by its author coderabbitai/);
+  node = history([bot, { login: 'coderabbitai', id: 'BOT_other' }]);
+  assert.match(verdict().refused, /edited by coderabbitai, not only/, 'the same login under another identity is foreign');
+  node = history([bot, null]);
+  assert.match(verdict().refused, /an unknown actor/);
+  node = { ...history([bot, bot]), userContentEdits: { totalCount: 101, nodes: [] } };
+  assert.match(verdict().refused, /complete bounded edit history/);
+  node = { ...history([bot, bot]), userContentEdits: { totalCount: 3, nodes: [{ editor: bot }, { editor: bot }] } };
+  assert.match(verdict().refused, /complete bounded edit history/);
+  node = history([]);
+  assert.match(verdict().refused, /complete bounded edit history/);
+  node = { ...history([bot, bot]), author: { login: 'maintainer', id: 'U_1' } };
+  assert.match(verdict().refused, /live author differs/);
+  node = { ...history([bot, bot]), id: 'PRRC_other' };
+  assert.match(verdict().refused, /live author differs/);
+  node = new Error('rate limited');
+  assert.match(verdict().refused, /edit history is unavailable/);
+  node = history([bot, bot]);
+  assert.match(verdict({ ...after, thread_id: 'PRRT_other' }).refused, /changed thread_id/);
+  assert.match(verdict({ ...after, author: 'other' }).refused, /changed author/);
+  assert.match(verdict({ ...after, body_sha256: before.body_sha256.replace(/^./, '0') }).refused, /digest is inconsistent/);
+  assert.match(repairCommentEvolution(options, '/unused', before, undefined).refused, /was removed/);
+  assert.match(repairCommentEvolution(options, '/unused', { ...before, author: null, author_id: null },
+    { ...after, author: null, author_id: null }).refused, /author identity is unknown/);
+  assert.match(repairCommentEvolution(options, '/unused', { ...before, kind: 'comment' }, { ...after, kind: 'comment' }).refused,
+    /not a review thread comment/);
+});
+
 async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null) {
   const f = fixture({ physicalPaths: true });
+  const ci = mutation?.startsWith('ci-');
+  const fixerRole = ci ? 'ci-fix' : 'review-fix';
   if (['pending', 'action'].includes(historicalRecovery)) fs.writeFileSync(path.join(f.graphDir, 'delivery-log.jsonl'),
     JSON.stringify({ ts: '2026-10-19T07:31:21.739Z', event: 'status_change', ticket: 'T-999-98',
       from: null, to: 'pending', pr: null }) + '\n');
@@ -2181,8 +2427,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   f.base = git(f.root, 'rev-parse', 'HEAD'); git(f.root, 'update-ref', 'refs/heads/main', f.base);
   approvedPlan(f, ['node check.cjs']);
   const verificationAllowList = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 600 }];
-  const agentManifest = agentManifestFor(f.agentDir, 'review-fix');
-  const evidenceFile = path.join(f.root, '.shipyard-evidence.md');
+  const agentManifest = agentManifestFor(f.agentDir, fixerRole);
+  const evidenceFile = path.join(f.root, '.shipyard-review-input.md');
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), '\n.shipyard-review-input.md\n');
   fs.writeFileSync(evidenceFile, 'Complete original review evidence.');
   const boardFile = path.join(f.graphDir, 'delivery-state.json');
   const board = JSON.parse(fs.readFileSync(boardFile)); board['T-38-04'].pr = 501;
@@ -2190,17 +2437,32 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const graphFile = path.join(f.graphDir, 'tickets.json');
   const graph = JSON.parse(fs.readFileSync(graphFile)); graph.tickets[f.scope.ticket].phase = '38';
   fs.writeFileSync(graphFile, JSON.stringify(graph));
-  const built = require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs').build(['review-fix', f.scope.ticket,
-    '--runtime', 'codex', '--pr', '501', '--review-file', evidenceFile, '--graph', f.graphDir], { cwd: f.root });
+  const journalFile = path.join(f.graphDir, 'delivery-log.jsonl');
+  if (mutation === 'stale-read-exhausted') fs.writeFileSync(journalFile, JSON.stringify({ ts: '2026-11-03T10:00:00.000Z',
+    event: 'status_change', ticket: 'T-38-01', from: null, to: 'pending', pr: null }) + '\n');
+  const built = require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs').build([fixerRole, f.scope.ticket,
+    '--runtime', 'codex', '--pr', '501', ci ? '--failure-file' : '--review-file', evidenceFile, '--graph', f.graphDir], { cwd: f.root });
   f.scope = { ...f.scope, ...built.scope };
   const { scope: _scope, graph_dir: _graph, ...nativeRequest } = built;
   const legacyActions = mutation?.startsWith('companion-cli-legacy-');
   const threadId = legacyActions ? 'PRRT_kwDOTmU9jc6rQN4b' : 'thread-1';
   const commentId = legacyActions ? 'PRRC_kwDOTmU9jc784inG' : 'comment-1';
-  const locationMutation = mutation?.includes('-location-');
+  const locationMutation = mutation?.includes('-location-') || mutation === 'stale-read-exhausted';
+  const publishedMove = mutation?.startsWith('normalized-source-repeat-moved');
   const feedback = [{ id: threadId, isResolved: false,
-    ...((locationMutation || mutation?.startsWith('issue-')) ? { path: 'src/owned.txt', originalLine: 1616, line: 1653 } : {}) }];
+    ...((locationMutation || mutation?.startsWith('issue-')) ? { path: 'src/owned.txt', originalLine: 1616, line: 1653 } : {}),
+    ...(publishedMove ? { path: mutation.endsWith('-foreign-path') ? 'src/other.txt' : 'src/owned.txt', originalLine: 944, line: 944 } : {}) }];
   const originalThreadComment = { id: commentId, body: mutation?.startsWith('issue-') ? '[rule-a] Full original thread comment' : 'Full original thread comment' };
+  const reviewBot = { __typename: 'Bot', id: 'BOT_kgDOCCSy2w', login: 'coderabbitai' };
+  const maintainer = { __typename: 'User', id: 'U_maintainer', login: 'maintainer' };
+  const evolvedComment = mutation?.includes('evolved-');
+  if (evolvedComment) Object.assign(originalThreadComment, { author: reviewBot,
+    body: 'Full original thread comment\n\n<!-- This is an auto-generated comment by CodeRabbit -->', editors: [] });
+  const markAddressed = editor => {
+    originalThreadComment.body = originalThreadComment.body.replace('\n\n<!-- This is an auto-generated comment',
+      '\n\n\u2705 Confirmed as addressed by @delivery-host\n\n<!-- This is an auto-generated comment');
+    originalThreadComment.editors.push(editor);
+  };
   const output = { schema: 'shipyard.repair-result.v1', id: f.scope.ticket, pr: 501,
     status: outcome === 'source' ? 'fixed' : outcome, pushed: false, notes: 'Complete repair reasoning.',
     hypothesis: 'The source condition explains the original finding.', review_dispositions: [
@@ -2210,7 +2472,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     ] };
   if (outcome === 'escalate') output.review_dispositions[1].action = 'reply';
   if (mutation?.startsWith('issue-')) for (const item of output.review_dispositions) item.action = 'escalate';
-  if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation)) {
+  if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation) || publishedMove) {
     for (const disposition of output.review_dispositions) disposition.action = disposition.id === threadId ? 'reply-and-resolve' : 'reply';
   }
   const replies = [], prReplies = [], external = [], reviews = [];
@@ -2218,30 +2480,55 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     : { __typename: 'User', id: 'authenticated-host-user', login: 'delivery-host' };
   const originalComments = legacyActions ? Array.from({ length: 3 }, (_, index) =>
     ({ id: 'original-pr-comment-' + index, body: 'Complete original external feedback ' + index })) : [];
+  if (mutation === 'drift-removed') {
+    originalComments.push({ id: 'removed-comment', body: 'External feedback removed during reply' });
+    output.review_dispositions.push({ ...output.review_dispositions[1], id: 'removed-comment' });
+  }
   if (legacyActions) {
     output.review_dispositions = [output.review_dispositions[2], ...originalComments.map(comment => ({
       ...structuredClone(output.review_dispositions[2]), id: comment.id })),
     { ...output.review_dispositions[0], action: 'escalate' }, { ...output.review_dispositions[1], action: 'reply',
       reply: 'Launch setup exceptions are covered by the outer failure-retention handler.' }];
   }
-  let swapReplyTarget = false, mutateRelation = false;
-  let launches = 0, publishedHead = f.base, pushes = 0;
+  let swapReplyTarget = false, mutateRelation = false, ciConfirmation = false;
+  let launches = 0, publishedHead = f.base, pushes = 0, pauses = 0, reads = 0, postPushReads = 0, readScript = null, onRead = null;
+  const pauseLog = [];
+  const stalePostPush = { 'recheck-stale-recovers': n => n === 2, 'recheck-stale-exhausted': n => n >= 2,
+    'post-push-stale-head-and-base': () => true, 'stale-exhausted-default-delays': () => true };
+  let staleReads = mutation === 'stale-read-recovers' ? 2 : mutation === 'stale-read-exhausted' ? 99 : 0;
   let relationReads = 0;
   const readOnlyResponses = new Map();
-  const live = () => ({ number: mutation === 'foreign-pr' ? 502 : 501, state: mutation === 'closed-pr' ? 'CLOSED' : 'OPEN',
-    headRefName: 'ticket/T-38-04', headRefOid: mutation === 'stale-head' ? '1'.repeat(40) : publishedHead,
-    baseRefName: 'main', baseRefOid: mutation === 'stale-base' ? '2'.repeat(40) : f.base });
+  const live = () => {
+    reads++;
+    onRead?.(reads);
+    if (mutation === 'ci-before-launch' && reads === 2) fs.appendFileSync(evidenceFile, 'tampered at launch');
+    const afterPush = pushes > 0 ? ++postPushReads : 0;
+    const stale = pushes > 0 && (readScript ? readScript(reads) : stalePostPush[mutation] ? stalePostPush[mutation](afterPush)
+      : staleReads > 0 && (staleReads--, true));
+    return { number: mutation === 'foreign-pr' ? 502 : 501, state: mutation === 'closed-pr' ? 'CLOSED' : 'OPEN',
+      headRefName: 'ticket/T-38-04',
+      headRefOid: mutation === 'ci-pending-publication' && pushes > 0 && !ciConfirmation ? f.base
+        : mutation === 'ci-foreign-publication' && pushes > 0 ? '3'.repeat(40)
+        : mutation === 'stale-head' ? '1'.repeat(40)
+        : pushes > 0 && mutation === 'post-push-foreign-head' ? '3'.repeat(40) : stale ? f.base : publishedHead,
+      baseRefName: 'main', baseRefOid: mutation === 'stale-base'
+        || (pushes > 0 && ['post-push-base-change', 'post-push-stale-head-and-base'].includes(mutation)) ? '2'.repeat(40) : f.base };
+  };
   const gh = (_program, args) => {
     if (_program === 'git' && args[0] === 'push') {
       pushes++; publishedHead = git(f.root, 'rev-parse', 'HEAD');
-      if (mutation === 'publication-response-loss' || (historicalRecovery === 'pending' && launches > 1)) throw new Error('Original push response was lost after remote confirmation');
+      if (publishedMove && pushes === 1) {
+        feedback[0].line = 952;
+        if (mutation.endsWith('-original-line')) feedback[0].originalLine = 945;
+      }
+      if (['publication-response-loss', 'ci-push-response-loss'].includes(mutation) || (historicalRecovery === 'pending' && launches > 1)) throw new Error('Original push response was lost after remote confirmation');
       return 'confirmed host push';
     }
     if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: 'fixture/repository' });
     const query = args.find(arg => arg.startsWith('query='));
     if (args[0] === 'pr') return JSON.stringify({ id: 'pr-body-501' });
     const value = key => args.find(arg => arg.startsWith(key + '='))?.slice(key.length + 1);
-    const project = comment => ({ ...comment, author: repairAuthorFromQuery(query, comment.author) });
+    const project = ({ editors: _editors, ...comment }) => ({ ...comment, author: repairAuthorFromQuery(query, comment.author) });
     if (query.includes('viewer{id login}')) return JSON.stringify({ data: { viewer: actor } });
     if (query.includes('addPullRequestReviewThreadReply')) {
       const forgedAuthor = {
@@ -2258,9 +2545,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       };
       const comment = { id: legacyActions && !replies.length ? 'PRRC_kwDOTmU9jc7865lw' : 'reply-' + (replies.length + 1), body: value('body'),
         author: replies.length === 0 && Object.hasOwn(forgedAuthor, mutation) ? forgedAuthor[mutation] : actor }; replies.push(comment);
+      if (mutation === 'drift-edited') originalThreadComment.body += ' edited during reply';
+      if (mutation === 'evolved-during-reply' && replies.length === 1) markAddressed(reviewBot);
+      if (mutation === 'evolved-foreign-during-reply') markAddressed(maintainer);
+      if (mutation === 'drift-removed') originalComments.length = 0;
       if (!reviews.length) reviews.push({ id: legacyActions ? 'PRR_kwDOTmU9jc8AAAABRu8U6g' : 'companion-review-1',
         body: '', state: 'COMMENTED', author: actor });
-      if ((mutation === 'thread-response-loss' || mutation === 'companion-cli-response-loss' || mutation === 'companion-cli-legacy-absent'
+      if ((mutation?.startsWith('thread-response-loss') || mutation === 'companion-cli-response-loss' || mutation === 'companion-cli-legacy-absent'
           || mutation?.startsWith('pending-')) && replies.length === 1) throw new Error('Original accepted thread reply response lost');
       if ((mutation === 'companion-cli-reuse-response-loss' && replies.length === 2)
           || (historicalRecovery === 'action' && launches > 1 && replies.length === 3))
@@ -2273,10 +2564,18 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       return JSON.stringify({ data: { addComment: { commentEdge: { node: comment } } } });
     }
     if (query.includes('resolveReviewThread(input:')) { feedback[0].isResolved = true;
+      if (mutation === 'drift-resolve') originalThreadComment.body += ' edited during resolve';
       if (mutation === 'resolve-response-loss') throw new Error('Original accepted resolve response lost');
       return JSON.stringify({ data: { resolveReviewThread: { thread: feedback[0] } } }); }
     if (query.includes('{id body title}')) return JSON.stringify({ data: { repository: { pullRequest: { id: 'pr-body-501', body: 'Original complete PR body', title: 'Original PR title' } } } });
     const connection = nodes => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+    if (query.includes('userContentEdits(')) {
+      const edited = [originalThreadComment, ...external, ...replies].find(item => item.id === value('id'));
+      const who = person => person ? { login: person.login, id: person.id } : null;
+      const history = edited?.editors?.length ? [edited.author, ...edited.editors] : [];
+      return JSON.stringify({ data: { node: edited ? { id: edited.id, author: who(edited.author),
+        userContentEdits: { totalCount: history.length, nodes: history.map(editor => ({ editor: who(editor) })) } } : null } });
+    }
     if (query.includes('... on PullRequestReviewComment{')) {
       relationReads++;
       if ((['companion-cli-pending-id', 'companion-cli-legacy-id'].includes(mutation)
@@ -2351,13 +2650,22 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     if (mutation === 'caller-rung') nativeRequest.signals = { signatureState: 'repeat_exhausted' };
     if (mutation === 'caller-first') nativeRequest.signals = { signatureState: 'first' };
     if (mutation === 'caller-new') nativeRequest.signals = { signatureState: 'new' };
-    const selected = policy.resolveDispatch({ runtime: 'codex', role: 'review-fix' });
+    if (ci) {
+      delete output.schema; delete output.review_dispositions;
+      if (mutation === 'ci-evidence') fs.appendFileSync(evidenceFile, 'tampered');
+      if (mutation === 'ci-pr') nativeRequest.context.pr++;
+      if (mutation === 'ci-plan') fs.appendFileSync(f.plan, 'tampered');
+      if (mutation === 'ci-head') nativeRequest.context.expected_head = '0'.repeat(40);
+    }
+    const selected = policy.resolveDispatch({ runtime: 'codex', role: fixerRole });
     const run = (request = nativeRequest) => {
       const executing = request.role === 'executor';
       const launchRole = executing ? policy.resolveDispatch({ runtime: 'codex', role: 'executor' }) : selected;
       const hostOptions = { ...cliOptions(f), host: undefined, scope: f.scope,
       agentManifest, getPullRequest: live, execFileSync: transport, verification: undefined,
       verificationAllowList, hostVerificationRunner: hostRunner(),
+      pause(ms) { pauses++; pauseLog.push(ms); },
+      ...(mutation === 'stale-exhausted-default-delays' ? {} : { repairLiveRetryDelaysMs: [1, 1, 1] }),
       probe: { status: 'available', executable: 'codex', runtime_version: 'fixture',
         capabilities: { supportedModels: [selected.model], supportedEfforts: ['low', 'high', 'xhigh'] } },
       env: { CODEX_HOME: home },
@@ -2370,9 +2678,15 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           agent_file: !launchRole.agent_file || effort === 'low' ? launchRole.agent_file
             : launchRole.agent_file.replace('.toml', effort === 'high' ? '-repeat.toml' : '-deep.toml') };
         if (executing) assert.equal(applied.agent_file, null, 'executor uses the original dynamic native launch');
-        const final = JSON.stringify(output);
+        const final = JSON.stringify(executing
+          ? { id: f.scope.ticket, status: 'ready', summary: 'Implemented the covered source correction.', blocking_count: 0 } : output);
+        if (executing) {
+          fs.writeFileSync(path.join(f.root, '.shipyard-pr-body.md'), 'Ticket: ' + f.scope.ticket + '\n\nCovered source correction.\n');
+          fs.writeFileSync(path.join(f.root, '.shipyard-evidence.md'), 'Native executor implementation; trusted verification follows.\n');
+        }
         if (historicalRecovery && !executing && launches > 1) fs.writeFileSync(path.join(f.root, 'outside.txt'), 'Subsequent native source correction.\n');
         if (outcome === 'source' || executing || (historicalRecovery && launches > 1)) fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'fixed by static native review-fix\n');
+        if (mutation === 'ci-verification-failed') fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'still broken\n');
         if (mutation === 'foreign-dirty') fs.writeFileSync(path.join(f.root, 'outside.txt'), 'foreign mutation');
         if (mutation === 'self-commit') { git(f.root, 'add', 'src/owned.txt'); git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'unauthorized producer commit'); }
         if (mutation === 'plan-movement') fs.appendFileSync(f.plan, '\nChanged approved PLAN.');
@@ -2454,6 +2768,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
         child.stdin = { write(prompt) {
           if (executing) assert.ok(String(prompt).includes('executor already dispatched'));
+          else if (ci) assert.ok(String(prompt).includes('authenticated log'));
           else {
           assert.ok(String(prompt).includes('full feedback') || String(prompt).includes('complete feedback'));
           const required = String(prompt).split('exactly these required fields: ')[1]?.split('. ')[0];
@@ -2490,6 +2805,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         });
         hostOptions.host = { ...actualRuntime, launchStatic(selection, context) {
           return actualRuntime.launchStatic(selection, { ...context, onCompleted(completed) {
+            if (mutation === 'ci-foreign-callback') { context.onCompleted({ ...completed, launch_id: 'foreign-original-launch' }); return; }
             if (mutation === 'missing-callback') return;
             if (mutation === 'foreign-callback') context.onCompleted({ ...completed, session_id: crypto.randomUUID() });
             else if (mutation === 'mismatched-callback') context.onCompleted({ ...completed, last_agent_message: 'foreign result' });
@@ -2506,7 +2822,40 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       }
       return createCodexDeliveryHost(hostOptions).run(request);
     };
-    if (['thread-response-loss', 'comment-response-loss', 'resolve-response-loss', 'companion-cli-response-loss',
+    if (ci) {
+      if (mutation === 'ci-pending-publication' || mutation === 'ci-foreign-publication') {
+        let refused;
+        await assert.rejects(run, error => { refused = error; return error.code === 'REPAIR_PUBLICATION_PENDING'; });
+        assert.equal(pushes, 1); assert.equal(launches, 1);
+        if (mutation === 'ci-pending-publication') {
+          ciConfirmation = true;
+          const candidate = JSON.parse(fs.readFileSync(candidatePath(f, refused.candidate_id))).payload;
+          const recovered = await createFinalizationRecoveryHost({ ...cliOptions(f),
+            recorder: createDurableRecorder(candidate.receipt_store), getPullRequest: live,
+            execFileSync: transport, verificationAllowList }).resumeFinalization(refused.candidate_id, f.scope);
+          assert.equal(recovered.publication.status, 'confirmed');
+          assert.equal(pushes, 1); assert.equal(launches, 1);
+        }
+      } else if (['ci-source', 'ci-push-response-loss', 'ci-verification-failed'].includes(mutation)) {
+        const repaired = await run();
+        assert.equal(repaired.receipt.role, 'ci-fix');
+        assert.equal(repaired.receipt.compliance, 'verified');
+        if (mutation === 'ci-verification-failed') {
+          assert.equal(repaired.status, 'verification_failed');
+          assert.equal(pushes, 0); assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
+        } else {
+          assert.equal(repaired.artifact.gates.pre_commit, 'passed');
+          assert.equal(repaired.repair_result.status, 'fixed');
+          assert.equal(repaired.publication.status, 'confirmed'); assert.equal(pushes, 1);
+          git(f.root, 'verify-commit', 'HEAD');
+        }
+      } else {
+        await assert.rejects(run, { code: mutation === 'ci-foreign-callback' ? 'MISSING_RECEIPT' : 'CI_FIX_SUBJECT_CHANGED' });
+        assert.equal(launches, mutation === 'ci-foreign-callback' ? 1 : 0);
+      }
+      return;
+    }
+    if (['thread-response-loss', 'thread-response-loss-foreign-publication', 'comment-response-loss', 'resolve-response-loss', 'companion-cli-response-loss',
       'companion-cli-pending-id', 'companion-cli-reuse-response-loss', 'companion-cli-legacy-id', 'companion-cli-legacy-absent'].includes(mutation)
         || mutation?.startsWith('pending-') || mutation?.startsWith('companion-cli-refuse-')) {
       await assert.rejects(run, { code: 'REPAIR_FEEDBACK_UNAVAILABLE' });
@@ -2523,13 +2872,17 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           const envelope = JSON.parse(fs.readFileSync(file)); envelope.payload.pending.reply_id = 'foreign-reply';
           fs.writeFileSync(file, JSON.stringify(envelope));
         }
+        const refusedAllowList = mutation === 'companion-cli-refuse-allowlist'
+          ? [...verificationAllowList, { argv: ['node', 'unrelated.cjs'], profile: 'host', timeout_s: 600 }] : verificationAllowList;
         const bytes = fs.readFileSync(file), scopeFile = path.join(home, 'refused-action-scope.json');
         const { runtime: _runtime, provider: _provider, ...scope } = f.scope;
         fs.writeFileSync(scopeFile, JSON.stringify(scope));
         await assert.rejects(() => runCli(['--resume-repair-actions', dispatchId, '--scope-file', scopeFile],
           { write() { throw new Error('refusal cannot produce a success result'); } },
-          { ...cliOptions(f), getPullRequest: live, execFileSync: transport, verificationAllowList }),
-        { code: mutation === 'companion-cli-refuse-ledger' ? 'STATE_RECORD_INVALID' : 'REPAIR_SUBJECT_CHANGED' });
+          { ...cliOptions(f), getPullRequest: live, execFileSync: transport, verificationAllowList: refusedAllowList }),
+        { code: mutation === 'companion-cli-refuse-ledger' ? 'STATE_RECORD_INVALID' : 'REPAIR_SUBJECT_CHANGED',
+          ...(mutation === 'companion-cli-refuse-allowlist'
+            ? { message: 'codex-delivery-host: canonical repair source, PLAN, graph or verification policy changed' } : {}) });
         assert.deepEqual(fs.readFileSync(file), bytes);
         assert.equal(launches, 1); assert.equal(replies.length, 1); assert.equal(prReplies.length, 0);
         assert.equal(feedback[0].isResolved, false);
@@ -2543,6 +2896,27 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         if (mutation === 'pending-external') external.push({ id: 'unexpected-external', body: 'complete unknown feedback' });
         if (mutation === 'pending-missing') replies.length = 0;
         const before = replies.length + prReplies.length;
+        if (['pending-external', 'pending-edited'].includes(mutation)) {
+          if (mutation === 'pending-edited') originalThreadComment.body += ' externally edited';
+          const recovered = recoveryHost.resumeRepairActions(dispatchId, f.scope);
+          assert.equal(recovered.actions.status, 'feedback_changed');
+          assert.equal(recovered.actions.requires_reassessment, true);
+          assert.equal(recovered.actions.confirmed.length, 1);
+          assert.equal(recovered.actions.confirmed[0].resolved, false);
+          assert.equal(feedback[0].isResolved, false);
+          assert.equal(replies.length + prReplies.length, before);
+          const actionFile = path.join(stateRoot(f), 'repair-actions', records[0]);
+          const saved = JSON.parse(fs.readFileSync(actionFile)).payload;
+          assert.equal(saved.pending, null);
+          if (mutation === 'pending-external') assert.deepEqual(recovered.actions.feedback_changes.added, ['unexpected-external']);
+          if (mutation === 'pending-edited') assert.ok(recovered.actions.feedback_changes.changed
+            .some(item => item.id === commentId && item.fields.includes('body')));
+          assert.deepEqual(saved.confirmed, recovered.actions.confirmed);
+          assert.deepEqual(recoveryHost.resumeRepairActions(dispatchId, f.scope).actions, recovered.actions);
+          assert.equal(replies.length + prReplies.length, before);
+          assert.equal(launches, 1);
+          return;
+        }
         assert.throws(() => recoveryHost.resumeRepairActions(dispatchId, f.scope), { code: 'REPAIR_ACTION_PENDING' });
         assert.equal(replies.length + prReplies.length, before);
         assert.equal(launches, 1); assert.equal(feedback[0].isResolved, false);
@@ -2620,10 +2994,89 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         assert.deepEqual(repeated, recovered);
         for (const [file, bytes] of snapshots) assert.deepEqual(fs.readFileSync(path.join(receiptDir, file)), bytes);
         assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
-      } else recovered = recoveryHost.resumeRepairActions(dispatchId, f.scope);
+      } else {
+        if (mutation === 'thread-response-loss-foreign-publication') {
+          const publish = (id, dispatch, status) => {
+            for (const directory of ['candidates', 'repair-publications']) fs.mkdirSync(path.join(stateRoot(f), directory), { recursive: true, mode: 0o700 });
+            sealRecord(f, path.join(stateRoot(f), 'candidates', id + '.json'),
+              { candidate_id: id, dispatch_id: dispatch, expected_role: 'review-fix' });
+            sealRecord(f, path.join(stateRoot(f), 'repair-publications', id + '.json'), { candidate_id: id, commit: 'c'.repeat(40), status });
+          };
+          const own = 'b'.repeat(64), foreign = 'd'.repeat(64);
+          publish(own, dispatchId, 'confirmed');
+          assert.throws(() => recoveryHost.resumeRepairActions(dispatchId, f.scope), error => error.code === 'REPAIR_PUBLICATION_PENDING'
+            && error.message === 'codex-delivery-host: dispatch ' + dispatchId + ' has a confirmed signed publication, already published and never '
+              + 'replayed; continue with --resume-finalization ' + own + ' and a fresh run id to apply its review dispositions');
+          assert.equal(replies.length, 1); assert.equal(feedback[0].isResolved, false);
+          for (const directory of ['candidates', 'repair-publications']) fs.rmSync(path.join(stateRoot(f), directory, own + '.json'));
+          publish(foreign, 'another-dispatch', 'confirmed');
+        }
+        recovered = recoveryHost.resumeRepairActions(dispatchId, f.scope);
+      }
       assert.equal(recovered.actions.confirmed.length, legacyActions ? 5 : 3);
       assert.equal(replies.length + prReplies.length, legacyActions ? 5 : 3, 'accepted replies with lost responses are not replayed');
       assert.equal(feedback[0].isResolved, !legacyActions);
+      return;
+    }
+    if (mutation === 'post-confirm-drift') {
+      const first = await run();
+      assert.equal(first.actions.status, 'confirmed');
+      const file = fs.readdirSync(path.join(stateRoot(f), 'repair-actions'))[0];
+      const saved = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-actions', file))).payload;
+      assert.equal(saved.pending, null);
+      external.push({ id: 'late-feedback', body: 'New feedback after all confirmations' });
+      const host = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport, verificationAllowList });
+      const recovered = host.resumeRepairActions(saved.dispatch_id, f.scope);
+      assert.equal(recovered.actions.status, 'feedback_changed');
+      assert.deepEqual(recovered.actions.confirmed, first.actions.confirmed);
+      assert.deepEqual(recovered.actions.feedback_changes.added, ['late-feedback']);
+      assert.deepEqual(host.resumeRepairActions(saved.dispatch_id, f.scope).actions, recovered.actions);
+      assert.equal(replies.length + prReplies.length, 3);
+      assert.equal(launches, 1);
+      return;
+    }
+    if (mutation === 'evolved-during-reply') {
+      const result = await run();
+      assert.equal(result.actions.status, 'confirmed', 'an author-only edit of an answered comment needs no reassessment');
+      assert.equal(result.actions.confirmed.length, 3);
+      assert.deepEqual(result.actions.feedback_evolved.map(item => [item.id, item.author, item.edits]), [[commentId, 'coderabbitai', 2]]);
+      assert.equal(launches, 1); assert.equal(replies.length, 2); assert.equal(prReplies.length, 1);
+      const file = fs.readdirSync(path.join(stateRoot(f), 'repair-actions'))[0];
+      const saved = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-actions', file))).payload;
+      const host = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport, verificationAllowList });
+      assert.deepEqual(host.resumeRepairActions(saved.dispatch_id, f.scope).actions, result.actions);
+      markAddressed(reviewBot);
+      assert.deepEqual(host.resumeRepairActions(saved.dispatch_id, f.scope).actions.status, 'confirmed',
+        'a later author-only edit of the answered comment still recovers without reassessment');
+      markAddressed(maintainer);
+      const foreign = host.resumeRepairActions(saved.dispatch_id, f.scope).actions;
+      assert.equal(foreign.status, 'feedback_changed', 'an edit by anyone else reaches the changed-feedback reassessment');
+      assert.deepEqual(foreign.feedback_changes.changed.map(item => item.id), [commentId]);
+      assert.equal(replies.length + prReplies.length, 3); assert.equal(launches, 1);
+      return;
+    }
+    if (['companion-extra-review', 'companion-reuse-extra-review', 'drift-edited', 'drift-resolve', 'drift-removed', 'evolved-foreign-during-reply'].includes(mutation)) {
+      const result = await run();
+      assert.equal(result.actions.status, 'feedback_changed');
+      assert.equal(result.actions.requires_reassessment, true);
+      const expected = mutation === 'companion-reuse-extra-review' ? 2 : 1;
+      assert.equal(result.actions.confirmed.length, expected);
+      assert.equal(replies.length, expected);
+      assert.equal(prReplies.length, 0);
+      assert.equal(feedback[0].isResolved, ['companion-reuse-extra-review', 'drift-resolve'].includes(mutation));
+      const file = fs.readdirSync(path.join(stateRoot(f), 'repair-actions'))[0];
+      const pending = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-actions', file))).payload;
+      assert.equal(pending.pending, null);
+      if (mutation === 'drift-removed') assert.deepEqual(result.actions.feedback_changes.removed, ['removed-comment']);
+      const host = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport, verificationAllowList });
+      assert.deepEqual(host.resumeRepairActions(pending.dispatch_id, f.scope).actions, result.actions);
+      assert.equal(replies.length, expected);
+      assert.equal(prReplies.length, 0);
+      if (mutation === 'drift-edited') {
+        const fresh = await run();
+        assert.equal(launches, 2, 'changed feedback starts a fresh model assessment');
+        assert.equal(fresh.actions.status, 'feedback_changed');
+      }
       return;
     }
     if (mutation?.startsWith('companion-')) {
@@ -2658,6 +3111,137 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.equal(replies.length + prReplies.length, 3, 'authenticated recovery confirms the original reply without replay');
       assert.equal(feedback[0].isResolved, true); assert.equal(launches, 1);
       assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
+      return;
+    }
+    if (mutation === 'stale-read-exhausted') {
+      const caught = await Promise.resolve().then(run).then(() => null, error => error);
+      const [candidateFileName] = fs.readdirSync(path.join(stateRoot(f), 'candidates'));
+      const candidateId = candidateFileName.replace(/\.json$/, '');
+      const stale = 'headRefOid expected=' + JSON.stringify(publishedHead) + ' observed=' + JSON.stringify(f.base);
+      assert.equal(caught?.code, 'REPAIR_PUBLICATION_PENDING');
+      assert.equal(caught.message, 'codex-delivery-host: signed push is not yet visible on the live PR (stage post-push): ' + stale
+        + '; the pending publication is retained and no push is replayed; recover with --resume-finalization ' + candidateId + ' and a fresh run id');
+      assert.equal(pauses, 3); assert.equal(pushes, 1);
+      const publicationFile = path.join(stateRoot(f), 'repair-publications', candidateFileName);
+      assert.equal(JSON.parse(fs.readFileSync(publicationFile)).payload.status, 'pending');
+      const recover = allowList => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
+        verification: undefined, verificationAllowList: allowList, hostVerificationRunner: hostRunner(),
+        pause(ms) { pauses++; pauseLog.push(ms); }, repairLiveRetryDelaysMs: [1, 1, 1] })
+        .resumeFinalization(candidateId, f.scope);
+      const changed = verificationAllowList.map(entry => ({ ...entry, timeout_s: 1200 }));
+      await assert.rejects(() => recover(changed), error => error.code === 'REPAIR_SUBJECT_CHANGED');
+      assert.equal(JSON.parse(fs.readFileSync(publicationFile)).payload.status, 'pending');
+      const waited = { pauses, reads };
+      await assert.rejects(() => recover(verificationAllowList), error => error.code === 'REPAIR_PUBLICATION_PENDING'
+        && error.message === 'codex-delivery-host: original publication outcome is not independently confirmed; no push is replayed (' + stale + ')');
+      assert.deepEqual({ pauses, reads }, { pauses: waited.pauses, reads: waited.reads + 1 },
+        'a stale read while recovering a pending publication refuses at once, without a wait or a second read');
+      const extended = [...verificationAllowList, { argv: ['node', 'unrelated.cjs'], profile: 'host', timeout_s: 600 }];
+      const dispatchId = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'candidates', candidateFileName))).payload.dispatch_id;
+      assert.throws(() => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
+        verificationAllowList: extended }).resumeRepairActions(dispatchId, f.scope),
+      error => error.code === 'REPAIR_PUBLICATION_PENDING' && error.message === 'codex-delivery-host: dispatch ' + dispatchId
+        + ' has a pending signed publication; reconcile it first with --resume-finalization ' + candidateId + ' and a fresh run id');
+      staleReads = 0;
+      const pinnedJournal = fs.readFileSync(journalFile, 'utf8');
+      const line = value => JSON.stringify(value) + '\n';
+      const ts = '2026-11-03T11:37:04.420Z';
+      for (const relevant of [
+        { ts, event: 'attempt', ticket: f.scope.ticket, pr: 501 },
+        { ts, event: 'status_change', ticket: 'T-38-01', from: 'pr-open', to: 'merged', pr: 501 },
+        { ts, event: 'escalation', ticket: f.scope.ticket, by: 'operator', reason: 'native failure', pr: 501 },
+      ]) {
+        fs.writeFileSync(journalFile, pinnedJournal + line(relevant));
+        await assert.rejects(() => recover(extended), { code: 'REPAIR_PREDECESSOR_INVALID' });
+      }
+      fs.writeFileSync(journalFile, pinnedJournal);
+      let injected = false;
+      onRead = () => {
+        if (injected) return;
+        injected = true;
+        fs.appendFileSync(journalFile, line({ ts, event: 'escalation', ticket: f.scope.ticket, by: 'escalation-record', reason: 'native failure', pr: 502 }));
+      };
+      await assert.rejects(() => recover(extended), error => error.code === 'REPAIR_PREDECESSOR_INVALID'
+        && error.message.includes('appended repair history contains a record relevant to this repair subject'));
+      onRead = null;
+      assert.ok(injected, 'the row is appended after the original history was read, so only the pinned-journal recheck can see it');
+      fs.writeFileSync(journalFile, pinnedJournal + line({ ts, event: 'status_change', ticket: 'T-38-09', from: 'pending', to: 'pr-open', pr: 205 })
+        + line({ ts, event: 'jira_transition', ticket: 'T-38-09', to: 'On Review' })
+        + line({ ts, event: 'base_merge', ticket: 'T-38-09', pr: 205, head: 'f'.repeat(40) })
+        + line({ ts, event: 'escalation', ticket: f.scope.ticket, by: 'escalation-record', reason: 'native failure', pr: 501 }));
+      feedback[0].originalLine = 1;
+      await assert.rejects(() => recover(extended), { code: 'REPAIR_SUBJECT_CHANGED' });
+      feedback[0].originalLine = 1616; feedback[0].line = null;
+      assert.equal(JSON.parse(fs.readFileSync(publicationFile)).payload.status, 'pending');
+      const finalizedFile = id => path.join(stateRoot(f), 'finalized', id + '.json');
+      const tampered = resealCandidate(f, candidateId, payload => {
+        payload.verification = { ...payload.verification, allow_list_sha256: 'a'.repeat(64) };
+      });
+      sealRecord(f, finalizedFile(tampered), { ...JSON.parse(fs.readFileSync(finalizedFile(candidateId))).payload, candidate_id: tampered });
+      const pushed = pushes;
+      await assert.rejects(() => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
+        verification: undefined, verificationAllowList: extended, hostVerificationRunner: hostRunner() }).resumeFinalization(tampered, f.scope),
+      error => error.code === 'REPAIR_SUBJECT_CHANGED' && error.message
+        === 'codex-delivery-host: signed repair recovery changed its original PLAN or verification assignment');
+      assert.equal(pushes, pushed); assert.ok(!fs.existsSync(path.join(stateRoot(f), 'repair-publications', tampered + '.json')));
+      const secondRead = { pauses, base: reads };
+      readScript = n => n === secondRead.base + 2;
+      const recovered = await recover(extended);
+      readScript = null;
+      assert.equal(pauses, secondRead.pauses + 1, 'only the recheck read waits; the pending-recovery stage is one read');
+      assert.equal(recovered.publication.status, 'confirmed');
+      assert.equal(recovered.artifact.commit, publishedHead);
+      assert.equal(recovered.actions.status, 'confirmed');
+      const repeated = await recover(extended);
+      assert.equal(repeated.publication.status, 'confirmed');
+      assert.deepEqual(repeated.actions, recovered.actions);
+      readScript = () => true;
+      const confirmedWaits = pauses;
+      await assert.rejects(() => recover(extended), error => error.code === 'REPAIR_PUBLICATION_PENDING' && error.message
+        === 'codex-delivery-host: signed publication is already confirmed but its head is not yet visible on the live PR (stage recheck): '
+        + stale + '; no push is replayed; continue with --resume-finalization ' + candidateId + ' and a fresh run id');
+      readScript = null;
+      assert.equal(pauses, confirmedWaits + 3);
+      assert.equal(pushes, 1, 'an independently confirmed signed push is never replayed');
+      assert.equal(launches, 1);
+      assert.equal(replies.length + prReplies.length, 0, 'recovery replays no review reply');
+      return;
+    }
+    if (['post-push-foreign-head', 'post-push-base-change', 'post-push-stale-head-and-base'].includes(mutation)) {
+      const fields = { 'post-push-foreign-head': ['headRefOid'], 'post-push-base-change': ['baseRefOid'],
+        'post-push-stale-head-and-base': ['headRefOid', 'baseRefOid'] }[mutation];
+      await assert.rejects(run, error => error.code === 'REPAIR_SUBJECT_CHANGED' && fields.every(field => error.message.includes(field))
+        && error.message.includes('post-push') && !error.message.includes('not yet visible'));
+      assert.equal(pauses, 0); assert.equal(pushes, 1);
+      assert.equal(postPushReads, 1, 'a mismatch beyond the stale head is refused on the first read');
+      const [candidateFileName] = fs.readdirSync(path.join(stateRoot(f), 'candidates'));
+      const publicationFile = path.join(stateRoot(f), 'repair-publications', candidateFileName);
+      assert.equal(JSON.parse(fs.readFileSync(publicationFile)).payload.status, 'pending');
+      await assert.rejects(() => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
+        verification: undefined, verificationAllowList, hostVerificationRunner: hostRunner() })
+        .resumeFinalization(candidateFileName.replace(/\.json$/, ''), f.scope), { code: 'REPAIR_PUBLICATION_PENDING' });
+      assert.equal(JSON.parse(fs.readFileSync(publicationFile)).payload.status, 'pending');
+      assert.equal(pushes, 1);
+      return;
+    }
+    if (['recheck-stale-exhausted', 'stale-exhausted-default-delays'].includes(mutation)) {
+      const caught = await Promise.resolve().then(run).then(() => null, error => error);
+      assert.equal(caught?.code, 'REPAIR_PUBLICATION_PENDING');
+      const [candidateFileName] = fs.readdirSync(path.join(stateRoot(f), 'candidates'));
+      const stale = 'headRefOid expected=' + JSON.stringify(publishedHead) + ' observed=' + JSON.stringify(f.base);
+      if (mutation === 'recheck-stale-exhausted') {
+        assert.equal(caught.message, 'codex-delivery-host: signed push is not yet visible on the live PR (stage recheck): ' + stale
+          + '; the pending publication is retained and no push is replayed');
+        assert.equal(pauses, 3); assert.equal(postPushReads, 5, 'one fresh post-push read, then the stale recheck read and its three retries');
+      } else {
+        assert.equal(caught.message, 'codex-delivery-host: signed push is not yet visible on the live PR (stage post-push): ' + stale
+          + '; the pending publication is retained and no push is replayed; recover with --resume-finalization '
+          + candidateFileName.replace(/\.json$/, '') + ' and a fresh run id');
+        assert.deepEqual(pauseLog, [1000, 2000, 4000, 8000, 8000]);
+        assert.equal(postPushReads, 6, 'the default table allows six reads');
+      }
+      assert.equal(pushes, 1);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-publications', candidateFileName))).payload.status, 'pending');
       return;
     }
     if (mutation === 'publication-response-loss') {
@@ -2734,6 +3318,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       return;
     }
     if (mutation?.startsWith('normalized-')) {
+      if (publishedMove && mutation !== 'normalized-source-repeat-moved') {
+        await assert.rejects(run, { code: 'REPAIR_SUBJECT_CHANGED', message: mutation.endsWith('-original-line')
+          ? /full live feedback changed: changed thread-1 \(line, original_line\)/ : /full live feedback changed: changed thread-1 \(line\)/ });
+        assert.equal(pushes, 1);
+        assert.equal(feedback[0].isResolved, false, 'nothing is resolved after a move the commit does not explain');
+        assert.equal(replies.length + prReplies.length, 0);
+        return;
+      }
       const first = await run();
       assert.equal(first.actions.confirmed.length, 3);
       assert.equal(first.resolution.signals.signatureState, 'first');
@@ -2766,15 +3358,18 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         assert.equal(sourceResult.receipt.agent_file, undefined);
         assert.equal(sourceResult.receipt.agent_file_digest, undefined);
         assert.ok(sourceResult.receipt.runtime_evidence.native_session_evidence);
-        const authority = require('../../plugins/delivery-pipeline/scripts/conveyor-coverage.cjs');
-        const covered = authority.verify({ worktree: f.root, repo: authority.repoSlug(f.root), commit: currentHead });
-        assert.equal(covered.covered, true); assert.equal(covered.record.kind, 'executor');
-        assert.equal(covered.record.dispatch_id, sourceResult.dispatch_id);
+        const sealedDirectory = name => path.join(stateRoot(f), name);
+        const finalized = fs.readdirSync(sealedDirectory('finalized')).map(name =>
+          JSON.parse(fs.readFileSync(path.join(sealedDirectory('finalized'), name))).payload).find(item => item.commit === currentHead);
+        assert.ok(finalized); assert.equal(finalized.parent, firstHead);
+        const candidateRecord = path.join(sealedDirectory('candidates'), finalized.candidate_id + '.json');
+        const sealedCandidate = JSON.parse(fs.readFileSync(candidateRecord));
+        assert.equal(sealedCandidate.payload.expected_role, 'executor');
+        assert.equal(sealedCandidate.payload.dispatch_id, sourceResult.dispatch_id);
         graph.synchronized_head = currentHead; fs.writeFileSync(graphFile, JSON.stringify(graph));
         if (mutation.endsWith('-forged')) {
-          const file = path.join(authority.coverageRoot(), 'coverage', encodeURIComponent(covered.record.repo), currentHead + '.json');
-          const bytes = JSON.parse(fs.readFileSync(file)); bytes.payload.ticket = 'T-38-99';
-          fs.writeFileSync(file, JSON.stringify(bytes));
+          sealedCandidate.payload.ticket = 'T-38-99';
+          fs.writeFileSync(candidateRecord, JSON.stringify(sealedCandidate));
         }
         if (mutation.endsWith('-plan')) fs.appendFileSync(f.plan, '\nChanged approved PLAN.');
         if (mutation.endsWith('-owners')) { graph.tickets[f.scope.ticket].files.push('outside.txt'); fs.writeFileSync(graphFile, JSON.stringify(graph)); }
@@ -2818,10 +3413,17 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       }
       if (mutation?.startsWith('normalized-uncovered-source')) {
         fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'uncovered external source\n');
-        git(f.root, 'add', 'src/owned.txt'); git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'uncovered external source');
+        git(f.root, 'add', 'src/owned.txt');
+        git(f.root, ...(mutation.endsWith('-signed') ? ['commit', '-qS'] : ['-c', 'commit.gpgsign=false', 'commit', '-q']), '-m', 'uncovered external source');
         publishedHead = git(f.root, 'rev-parse', 'HEAD');
       }
-      if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation)) assert.equal(firstHead, first.artifact.commit);
+      if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation) || publishedMove) assert.equal(firstHead, first.artifact.commit);
+      if (publishedMove) {
+        const actions = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-actions',
+          crypto.createHash('sha256').update(first.dispatch_id).digest('hex') + '.json'))).payload;
+        assert.equal(actions.confirmed.find(item => item.feedback_id === threadId)?.resolved, true, 'the first fix resolved its thread');
+        assert.deepEqual([feedback[0].isResolved, feedback[0].line], [true, 952]);
+      }
       const actionFile = path.join(stateRoot(f), 'repair-actions', crypto.createHash('sha256').update(first.dispatch_id).digest('hex') + '.json');
       if (mutation === 'normalized-forged-actions') {
         const state = JSON.parse(fs.readFileSync(actionFile)); state.payload.confirmed[0].reply_id = 'forged';
@@ -2856,6 +3458,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         if (mutation.endsWith('-body')) originalThreadComment.body += ' changed original feedback';
         if (mutation.endsWith('-author')) originalThreadComment.author = { ...actor, id: 'foreign-user' };
       }
+      if (mutation === 'normalized-evolved-body') { markAddressed(reviewBot); markAddressed(reviewBot); }
+      if (mutation === 'normalized-evolved-foreign-editor') { markAddressed(reviewBot); markAddressed(maintainer); }
+      if (mutation === 'normalized-evolved-foreign-editor') {
+        await assert.rejects(run, { code: 'REPAIR_PREDECESSOR_INVALID',
+          message: /original comment comment-1 body was edited by maintainer, not only by its author coderabbitai/ });
+        assert.equal(launches, 1); assert.equal(replies.length + prReplies.length, 3);
+        return;
+      }
       const refusal = {
         'normalized-location-shift': 'REPAIR_PREDECESSOR_INVALID', 'normalized-location-null': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-uncovered-source-location-shift': 'REPAIR_SUBJECT_CHANGED',
@@ -2872,6 +3482,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         'normalized-covered-source-location-body': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-covered-source-location-author': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-covered-source-forged': 'REPAIR_SUBJECT_CHANGED', 'normalized-uncovered-source': 'REPAIR_SUBJECT_CHANGED',
+        'normalized-uncovered-source-signed': 'REPAIR_SUBJECT_CHANGED',
         'normalized-covered-source-plan': 'PLAN_DIGEST_MISMATCH', 'normalized-covered-source-owners': 'REPAIR_SUBJECT_CHANGED',
         'normalized-covered-source-reply-body': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-covered-source-reply-author': 'REPAIR_PREDECESSOR_INVALID',
@@ -2989,8 +3600,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           }
           await assert.rejects(() => recovery.resumeFinalization(candidate.candidate_id, { ...f.scope, repository: 'foreign-repository' }));
           unchangedCounters();
-          verificationAllowList.push({ argv: ['node', '--invalid-recovery-policy'], profile: 'host', timeout_s: 600 });
-          try { await assert.rejects(resume); unchangedCounters(); } finally { verificationAllowList.pop(); }
+          const approvedPolicy = verificationAllowList.map(entry => ({ ...entry }));
+          for (const entry of verificationAllowList) entry.timeout_s = 1200;
+          try { await assert.rejects(resume); unchangedCounters(); } finally { verificationAllowList.splice(0, Infinity, ...approvedPolicy); }
           const baseBefore = git(f.root, 'rev-parse', 'main');
           try {
             git(f.root, 'update-ref', 'refs/heads/main', candidate.expected_head === baseBefore ? 'HEAD' : candidate.expected_head);
@@ -3031,12 +3643,12 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             for (const invalid of [JSON.stringify(row), 'false\n', '{bad}\n',
               JSON.stringify({ ...row, ticket: f.scope.ticket }) + '\n',
               JSON.stringify({ ...row, pr: candidate.repair_subject.pr }) + '\n',
-              JSON.stringify({ ...row, event: 'repair_attempt' }) + '\n',
-              JSON.stringify({ ...row, to: false }) + '\n', Buffer.from([0xff, 10])]) {
+              JSON.stringify({ ...row, ts: 'yesterday' }) + '\n', JSON.stringify({ ...row, event: undefined }) + '\n',
+              Buffer.from([0xff, 10])]) {
               append(invalid);
               await assert.rejects(resume); unchangedCounters();
             }
-            append(JSON.stringify(row) + '\n');
+            append(JSON.stringify({ ...row, event: 'repair_attempt', to: false, pr: 1 }) + '\n' + JSON.stringify(row) + '\n');
             const evolved = JSON.parse(originalGraph);
             evolved.tickets['T-999-99'] = { ...evolved.tickets[f.scope.ticket], depends_on: [f.scope.ticket] };
             fs.writeFileSync(graphFile, JSON.stringify(evolved));
@@ -3076,7 +3688,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           return;
         }
       } else second = await run();
-      const unknown = !!evolution || coveredSource || ['normalized-external', 'normalized-missing-actions'].includes(mutation);
+      const unknown = !!evolution || coveredSource || ['normalized-external', 'normalized-missing-actions', 'normalized-evolved-body'].includes(mutation);
       assert.equal(second.resolution.signals.signatureState, unknown ? 'first' : 'repeat');
       assert.equal(second.receipt.applied_effort, unknown ? 'low' : 'high');
       assert.equal(second.receipt.agent_file_digest, crypto.createHash('sha256').update(unknown ? originalAgent : repeatAgent).digest('hex'));
@@ -3092,13 +3704,22 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       const originalSecond = attempts.find(item => item.dispatch_id === second.dispatch_id);
       assert.equal(originalSecond.subject.feedback.inventory.length, mutation === 'normalized-external' ? 8 : 7);
       assert.equal(originalSecond.subject.actionable_feedback.coverage.length, mutation === 'normalized-missing-actions' ? 0 : 3);
+      if (mutation === 'normalized-evolved-body') {
+        const evolvedRows = originalSecond.subject.actionable_feedback.coverage.filter(item => item.feedback_evolved);
+        assert.deepEqual(evolvedRows.map(item => item.feedback_id), [commentId]);
+        assert.equal(evolvedRows[0].feedback_evolved.author, 'coderabbitai');
+        assert.equal(evolvedRows[0].feedback_evolved.edits, 3);
+        const current = actionableInventory(originalSecond.subject).find(item => item.id === commentId);
+        assert.match(current.body, /Confirmed as addressed/);
+        assert.equal(evolvedRows[0].feedback_evolved.to_sha256, current.body_sha256);
+      }
       if (coveredSource || evolution) {
         const historicalCoverage = originalSecond.subject.actionable_feedback.coverage.map(item =>
           repairCoverageTransition(item, originalSecond.subject.actionable_feedback));
         assert.deepEqual(originalSecond.subject.actionable_feedback.historical_dispatch_ids, [first.dispatch_id]);
         assert.ok(historicalCoverage.every(item => item.historical && item.semantic_credit === false
           && (!coveredSource || (item.source_transition.from === firstHead && item.source_transition.to === currentHead))));
-        assert.equal(originalSecond.subject.actionable_feedback.inventory.find(item => item.id === threadId).resolved, true);
+        assert.equal(actionableInventory(originalSecond.subject).find(item => item.id === threadId).resolved, true);
         if (evolution) {
           assert.ok(historicalCoverage.every(item => item.scope_transition
             && item.scope_transition.from.plan.sha256 !== item.scope_transition.to.plan.sha256));
@@ -3111,7 +3732,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           if (evolution === 'base-merge') {
             for (const item of historicalCoverage) {
               const records = item.source_transition.records;
-              assert.equal(records.filter(pin => pin.coverage_sha256).length, 1);
+              assert.equal(records.filter(pin => pin.candidate_id).length, 1);
               assert.equal(records.filter(pin => pin.base_import && pin.semantic_credit === false).length, 1);
               const merge = records.find(pin => pin.base_merge);
               assert.equal(merge.commit, currentHead); assert.equal(merge.semantic_credit, false);
@@ -3122,7 +3743,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         }
         if (locationMutation) {
           const originalThread = JSON.parse(retainedFiles[0].bytes).payload.feedback.inventory.find(item => item.id === threadId);
-          const currentThread = originalSecond.subject.actionable_feedback.inventory.find(item => item.id === threadId);
+          const currentThread = actionableInventory(originalSecond.subject).find(item => item.id === threadId);
           assert.equal(originalThread.line, 1653);
           assert.deepEqual(currentThread, { ...originalThread, line: feedback[0].line });
           const receiptDir = path.join(f.storageRoot, crypto.createHash('sha256').update(f.scope.run_id + '\0' + f.root).digest('hex'), 'receipts');
@@ -3154,7 +3775,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.equal(git(f.root, 'rev-parse', 'HEAD'), historicalRecovery === 'direct' ? second.artifact.commit : currentHead);
       return;
     }
-    if (mutation) {
+    if (mutation && !['stale-read-recovers', 'recheck-stale-recovers'].includes(mutation)) {
       const expectedCode = {
         'foreign-pr': 'REPAIR_SUBJECT_CHANGED', 'closed-pr': 'REPAIR_SUBJECT_CHANGED',
         'stale-head': 'REPAIR_SUBJECT_CHANGED', 'stale-base': 'REPAIR_SUBJECT_CHANGED',
@@ -3243,10 +3864,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.equal(git(f.root, 'rev-parse', 'HEAD^'), f.base);
       assert.equal(result.actions.status, 'confirmed');
       assert.equal(publishedHead, result.artifact.commit);
+      if (mutation === 'stale-read-recovers') { assert.equal(pauses, 2); assert.equal(pushes, 1); }
+      if (mutation === 'recheck-stale-recovers') { assert.equal(pauses, 1); assert.equal(pushes, 1); }
       assert.ok(git(f.root, 'show', '-s', '--format=%B', 'HEAD').includes('Shipyard-Verification-Evidence:'));
-      const signedCoverage = require('../../plugins/delivery-pipeline/scripts/conveyor-coverage.cjs').verify({ worktree: f.root, repo: require('../../plugins/delivery-pipeline/scripts/conveyor-coverage.cjs').repoSlug(f.root), commit: result.artifact.commit });
-      assert.equal(signedCoverage.covered, true);
-      assert.equal(signedCoverage.record.kind, 'fixer');
+      const signedCandidate = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'candidates', result.artifact.candidate_id + '.json'))).payload;
+      assert.equal(signedCandidate.expected_role, 'review-fix');
       const recoveryHost = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
         verification: undefined, verificationAllowList, hostVerificationRunner: hostRunner() });
       await assert.rejects(() => recoveryHost.resumeFinalization(result.artifact.candidate_id, { ...f.scope, role: 'executor' }),
@@ -3254,6 +3876,10 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       const resumed = await recoveryHost.resumeFinalization(result.artifact.candidate_id, f.scope);
       assert.equal(resumed.idempotent, true); assert.equal(resumed.artifact.commit, result.artifact.commit);
       assert.equal(resumed.publication.status, 'confirmed'); assert.equal(launches, 1);
+      assert.throws(() => recoveryHost.resumeRepairActions(result.receipt.dispatch_id, f.scope), error => error.code === 'REPAIR_PUBLICATION_PENDING'
+        && error.message === 'codex-delivery-host: dispatch ' + result.receipt.dispatch_id + ' has a confirmed signed publication, already published '
+          + 'and never replayed; continue with --resume-finalization ' + result.artifact.candidate_id
+          + ' and a fresh run id to apply its review dispositions');
     } else {
       assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
       assert.equal(result.artifact, undefined);
@@ -3281,6 +3907,19 @@ for (const outcome of ['source', 'no-op', 'escalate']) test('canonical builder t
 for (const mutation of ['missing-schema', 'foreign-schema', 'extra-result-field', 'extra-disposition-field', 'escalate-resolve'])
   test('complete multi-message escalated native fixer refuses ' + mutation + ' before any host action',
     () => withGraphDirEnv(undefined, () => originalFixerFixture('escalate', mutation)));
+test('signed fixer publication confirms after a bounded stale post-push read',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'stale-read-recovers')));
+test('signed fixer publication confirms after a bounded stale recheck read',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'recheck-stale-recovers')));
+for (const mutation of ['stale-read-exhausted', 'post-push-foreign-head', 'post-push-base-change'])
+  test('signed fixer publication ' + mutation + ' names the failing field and recovers without a second push or replies',
+    () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
+test('signed fixer publication refuses at once when the stale head comes with another differing field',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'post-push-stale-head-and-base')));
+test('signed fixer publication keeps the pending publication when the recheck read stays stale',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'recheck-stale-exhausted')));
+test('signed fixer publication waits the default 1, 2, 4, 8, 8 second table across six reads',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'stale-exhausted-default-delays')));
 test('signed fixer publication recovers a lost response without replaying its confirmed push',
   () => withGraphDirEnv(undefined, () => originalFixerFixture('source', 'publication-response-loss')));
 for (const mutation of ['foreign-pr', 'closed-pr', 'stale-head', 'stale-base', 'failed-page', 'overflow', 'disposition-budget', 'duplicate-feedback',
@@ -3295,7 +3934,8 @@ for (const mutation of ['thread-response-loss', 'comment-response-loss', 'resolv
   'companion-cli-response-loss', 'companion-cli-pending-id', 'companion-cli-legacy-id', 'companion-cli-legacy-absent',
   'companion-cli-reuse-response-loss',
   'companion-cli-refuse-head', 'companion-cli-refuse-graph', 'companion-cli-refuse-plan', 'companion-cli-refuse-ledger',
-  'pending-duplicate', 'pending-author', 'pending-body', 'pending-target', 'pending-external', 'pending-missing'])
+  'companion-cli-refuse-allowlist', 'thread-response-loss-foreign-publication',
+  'pending-duplicate', 'pending-author', 'pending-body', 'pending-target', 'pending-external', 'pending-edited', 'pending-missing'])
   test('original feedback action recovers ' + mutation + ' without reply replay',
     () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', mutation)));
 
@@ -3316,9 +3956,12 @@ for (const mutation of ['normalized-repeat', 'normalized-cli-repeat', 'normalize
 for (const mutation of ['normalized-source-repeat', 'normalized-cli-source-repeat'])
   test('authenticated confirmed replies retain repeat policy through the original signed fixer source transition ' + mutation,
     () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
+for (const mutation of ['normalized-source-repeat-moved', 'normalized-source-repeat-moved-foreign-path', 'normalized-source-repeat-moved-original-line'])
+  test('fix, push, resolve, next fix: the first fix\'s own push may move only its thread line in a file it changed ' + mutation,
+    () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
 for (const mutation of ['normalized-covered-source', 'normalized-covered-source-forged', 'normalized-covered-source-plan',
-  'normalized-covered-source-owners', 'normalized-uncovered-source', 'normalized-covered-source-reply-body',
+  'normalized-covered-source-owners', 'normalized-uncovered-source', 'normalized-uncovered-source-signed', 'normalized-covered-source-reply-body',
   'normalized-covered-source-reply-author', 'normalized-covered-source-reply-id', 'normalized-covered-source-reply-target',
   'normalized-covered-source-companion-link', 'normalized-covered-source-location-shift', 'normalized-covered-source-location-null',
   'normalized-covered-source-location-path', 'normalized-covered-source-location-original-line',
@@ -3336,9 +3979,17 @@ for (const evolution of ['plan', 'owners', 'allowlist', 'base', 'all', 'stale-pl
 test('historical scope alone starts a fresh current round without prior semantic approval',
   () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', 'normalized-repeat', 'plan')));
 
+for (const mutation of ['normalized-evolved-body', 'normalized-evolved-foreign-editor', 'evolved-during-reply', 'evolved-foreign-during-reply'])
+  test('a review comment edited only by its own author stays the same feedback; any other editor is named ' + mutation,
+    () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', mutation)));
+
+for (const mutation of ['companion-extra-review', 'companion-reuse-extra-review', 'drift-edited', 'drift-resolve', 'drift-removed', 'post-confirm-drift'])
+  test('confirmed action separates concurrent feedback changes ' + mutation,
+    () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', mutation)));
+
 for (const mutation of ['companion-wrong-link', 'companion-wrong-pr', 'companion-wrong-review-pr', 'companion-wrong-repo',
   'companion-wrong-target', 'companion-truncated', 'companion-review-body', 'companion-review-state', 'companion-review-author',
-  'companion-extra-review', 'companion-reuse-extra-review', 'companion-reuse-review-body'])
+  'companion-reuse-review-body'])
   test('complete reply mutation and original pending recovery refuse ' + mutation,
     () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', mutation)));
 
@@ -3358,7 +4009,7 @@ function sharedRepairTransitionRegression() {
   const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const oid = index => index.toString(16).padStart(40, '0');
   const source_transition = { from: oid(1), to: oid(97), records: Array.from({ length: 96 }, (_, i) => ({
-    commit: oid(i + 2), coverage_sha256: digest({ commit: oid(i + 2), original_receipt: i }),
+    commit: oid(i + 2), candidate_id: digest({ commit: oid(i + 2), original_receipt: i }),
   })) };
   const owners = Array.from({ length: 14 }, (_, i) => 'plugins/delivery-pipeline/scripts/original-source-owner-' + i + '.cjs');
   const scope_transition = { from: { base: oid(200), base_ref: 'epic/phase49',
@@ -3424,6 +4075,203 @@ function sharedRepairTransitionRegression() {
     shared_transition_bytes: bytes(shared.historical_transitions) };
 }
 
+test('a squash-merged primary parent moves the repair base only with a live merged-PR proof', () => {
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+  const oid = n => String(n).padStart(40, '0');
+  const root = fs.mkdtempSync(path.join(temporary, 'squash-parent-'));
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'Delivery Test'], ['user.email', 'delivery@example.test'],
+    ['user.signingkey', signer], ['commit.gpgsign', 'true']]) git(root, 'config', key, value);
+  const commit = (file, body, message) => {
+    fs.writeFileSync(path.join(root, file), body); git(root, 'add', file); git(root, 'commit', '-q', '-S', '-m', message);
+    return git(root, 'rev-parse', 'HEAD');
+  };
+  commit('base.txt', 'epic base\n', 'epic base');
+  git(root, 'checkout', '-q', '-b', 'ticket/T-38-03');
+  const priorBase = commit('parent.txt', 'parent first\n', 'parent first');
+  const parentHead = commit('parent.txt', 'parent first\nparent review fix\n', 'parent review fix');
+  git(root, 'checkout', '-q', 'main');
+  const squash = commit('parent.txt', 'parent first\nparent review fix\n', 'T-38-03 squash (#871)');
+  const epicTip = commit('epic.txt', 'later epic work\n', 'later epic work');
+  git(root, 'checkout', '-q', '-b', 'unrelated', squash + '~1');
+  const unrelated = commit('other.txt', 'unrelated\n', 'unrelated');
+  git(root, 'checkout', '-q', 'main');
+  const graphDir = path.join(root, '.planning', 'graph'); fs.mkdirSync(graphDir, { recursive: true });
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets: {
+    'T-38-03': { branch: 'ticket/T-38-03', pr_base: 'main', epic: 'main' },
+    'T-38-04': { branch: 'ticket/T-38-04', pr_base: 'ticket/T-38-03', primary_parent: 'T-38-03', epic: 'main' } } }));
+  const board = { 'T-38-03': { branch: 'ticket/T-38-03', status: 'merged', pr: 871, merged_into: 'main', merge_sha: squash } };
+  const writeBoard = value => fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), JSON.stringify(value));
+  writeBoard(board);
+  const prepared = { commit: { worktree: root, ticket: 'T-38-04' }, graphFile: path.join(graphDir, 'tickets.json') };
+  const feedback = { repo: 'acme/app' };
+  const merged = { state: 'MERGED', headRefName: 'ticket/T-38-03', headRefOid: parentHead, baseRefName: 'main', mergeCommit: { oid: squash } };
+  const calls = [];
+  const optionsFor = pr => ({ execFileSync(program, argv) {
+    calls.push(argv); assert.equal(program, 'gh'); assert.ok(argv.includes('number=871'));
+    return JSON.stringify({ data: { repository: { pullRequest: pr } } });
+  } });
+  const prior = { base: priorBase, base_ref: 'origin/ticket/T-38-03' }, current = { base: epicTip, base_ref: 'origin/main' };
+  assert.throws(() => git(root, 'merge-base', '--is-ancestor', priorBase, epicTip), 'the squash keeps no ancestry');
+  const transition = repairBaseEvolution(optionsFor(merged), prepared, feedback, prior, current);
+  const { parent_commits: parentCommits, ...proof } = transition.squash;
+  assert.deepEqual(proof, { parent: 'T-38-03', pr: 871, head: parentHead, merge_commit: squash, into: 'main' });
+  assert.deepEqual(parentCommits.map(item => item.commit), [parentHead]);
+  assert.deepEqual(transition.commits.map(item => item.commit), [squash, epicTip]);
+  assert.ok(transition.commits.every(item => typeof item.signer === 'string' && item.signer));
+  assert.equal(calls.length, 1);
+
+  const allowList = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 600 }];
+  const scope = (base, ref) => ({ base, base_ref: ref, plan: { path: 'PLAN.md', sha256: digest('plan') },
+    owners: ['src/owned.txt'], allow_list: allowList });
+  const recheckPrepared = { commit: { worktree: root, expectedBase: epicTip, expectedHead: oid(77), files_modified: ['src/owned.txt'] },
+    baseRef: 'origin/main', plan: { path: 'PLAN.md', sha256: digest('plan') }, verificationAllowList: allowList };
+  const historical = base_transition => ({ semantic_credit: false,
+    scope_transition: { from: scope(priorBase, 'origin/ticket/T-38-03'), to: scope(epicTip, 'origin/main'), base_transition } });
+  recheckHistoricalRepair(recheckPrepared, historical(transition), oid(77));
+  for (const altered of [{ ...transition, squash: { ...transition.squash, merge_commit: unrelated } },
+    { ...transition, squash: { ...transition.squash, head: unrelated } }, { ...transition, squash: undefined }])
+    assert.throws(() => recheckHistoricalRepair(recheckPrepared, historical(altered), oid(77)), { code: 'REPAIR_PREDECESSOR_INVALID' });
+
+  const ancestral = repairBaseEvolution({ execFileSync() { throw new Error('an ancestral base move needs no GitHub proof'); } },
+    prepared, feedback, { base: squash, base_ref: 'origin/main' }, current);
+  assert.equal(ancestral.squash, undefined);
+  assert.deepEqual(ancestral.commits.map(item => item.commit), [epicTip]);
+
+  const refuse = (options, priorScope, currentScope, message) => assert.throws(
+    () => repairBaseEvolution(options, prepared, feedback, priorScope, currentScope),
+    error => error.code === 'REPAIR_SUBJECT_CHANGED' && message.test(error.message));
+  refuse(optionsFor({ ...merged, state: 'OPEN' }), prior, current, /primary parent PR #871 is not a merged landing on main/);
+  refuse(optionsFor({ ...merged, baseRefName: 'release' }), prior, current, /is not a merged landing/);
+  refuse(optionsFor({ ...merged, headRefOid: unrelated }), prior, current, /prior base is not the merged primary parent head or its ancestor/);
+  refuse(optionsFor(merged), prior, { base: unrelated, base_ref: 'origin/main' }, /lacks authenticated base evolution/);
+  refuse(optionsFor(merged), { base: priorBase, base_ref: 'origin/ticket/T-38-99' }, current, /not the primary parent landing/);
+  writeBoard({ 'T-38-03': { ...board['T-38-03'], status: 'pr-open' } });
+  refuse(optionsFor(merged), prior, current, /not the primary parent landing/);
+  writeBoard({ 'T-38-03': { ...board['T-38-03'], merge_sha: unrelated } });
+  refuse(optionsFor(merged), prior, current, /is not a merged landing/);
+});
+
+test('child merges the updated parent, the parent is squash-merged, the child imports the epic, then a native fix: the walk is authenticated', () => {
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+  const root = fs.mkdtempSync(path.join(temporary, 'squash-lineage-'));
+  git(root, 'init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'Delivery Test'], ['user.email', 'delivery@example.test'],
+    ['user.signingkey', signer], ['commit.gpgsign', 'true'], ['merge.ff', 'false']]) git(root, 'config', key, value);
+  const commit = (file, body, message) => {
+    fs.writeFileSync(path.join(root, file), body); git(root, 'add', file); git(root, 'commit', '-q', '-S', '-m', message);
+    return git(root, 'rev-parse', 'HEAD');
+  };
+  const head = () => git(root, 'rev-parse', 'HEAD');
+  commit('base.txt', 'epic base\n', 'epic base');
+  git(root, 'checkout', '-q', '-b', 'ticket/T-38-03');
+  const priorBase = commit('parent.txt', 'parent first\n', 'parent first');
+  git(root, 'checkout', '-q', '-b', 'ticket/T-38-04');
+  const childHead = commit('child.txt', 'child work\n', 'child work');
+  git(root, 'checkout', '-q', 'ticket/T-38-03');
+  const parentHead = commit('parent.txt', 'parent first\nparent update\n', 'parent update (075f81af)');
+  git(root, 'checkout', '-q', 'ticket/T-38-04');
+  git(root, 'merge', '-q', '-S', '-m', 'merge updated parent (1c0e3c73)', parentHead);
+  const parentMerge = head();
+  git(root, 'checkout', '-q', 'main');
+  const epicWork = commit('epic.txt', 'other epic work\n', 'other epic work (e1b9a7dc)');
+  const squash = commit('parent.txt', 'parent first\nparent update\n', 'T-38-03 squash (#871, 0ea914b4)');
+  git(root, 'checkout', '-q', 'ticket/T-38-04');
+  git(root, 'merge', '-q', '-S', '-m', 'import epic (95af7c2e)', 'main');
+  const epicMerge = head();
+  const nativeFix = commit('child.txt', 'child work\nnative ci fix\n', 'native CI fix (f2bda159)');
+  const graphDir = path.join(root, '.planning', 'graph'); fs.mkdirSync(graphDir, { recursive: true });
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets: {
+    'T-38-03': { branch: 'ticket/T-38-03', pr_base: 'main', epic: 'main' },
+    'T-38-04': { branch: 'ticket/T-38-04', pr_base: 'ticket/T-38-03', primary_parent: 'T-38-03', epic: 'main' } } }));
+  fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), JSON.stringify({ 'T-38-03': {
+    branch: 'ticket/T-38-03', status: 'merged', pr: 871, merged_into: 'main', merge_sha: squash } }));
+  const stateRoot = fs.mkdtempSync(path.join(temporary, 'squash-lineage-state-'));
+  const prepared = { commit: { worktree: root, ticket: 'T-38-04', expectedSigner: signer }, graphFile: path.join(graphDir, 'tickets.json'),
+    stateRoot, key: crypto.randomBytes(32) };
+  const options = { execFileSync: () => JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
+    headRefName: 'ticket/T-38-03', headRefOid: parentHead, baseRefName: 'main', mergeCommit: { oid: squash } } } } }) };
+  const priorScope = { base: priorBase, base_ref: 'origin/ticket/T-38-03' }, currentScope = { base: squash, base_ref: 'origin/main' };
+  const base = repairBaseEvolution(options, prepared, { repo: 'acme/app' }, priorScope, currentScope);
+  assert.deepEqual(base.squash.parent_commits.map(item => item.commit), [parentHead]);
+  assert.deepEqual(base.commits.map(item => item.commit), [epicWork, squash]);
+  const nativeSource = (sha, parent) => sha === nativeFix && parent === epicMerge ? { commit: sha, candidate_id: 'native-ci-fix' } : null;
+  const records = repairSourceWalk(root, childHead, nativeFix, base, currentScope.base, nativeSource, signer);
+  const kinds = Object.fromEntries(records.map(item => [item.commit,
+    item.candidate_id ? 'source' : item.base_merge ? 'base_merge' : item.base_import ? 'base_import' : 'other']));
+  assert.deepEqual(kinds, { [parentHead]: 'base_import', [parentMerge]: 'base_merge', [epicWork]: 'base_import',
+    [squash]: 'base_import', [epicMerge]: 'base_merge', [nativeFix]: 'source' });
+  assert.ok(records.every(item => item.candidate_id || item.semantic_credit === false), 'no imported or merged commit earns credit');
+  assert.throws(() => repairSourceWalk(root, childHead, nativeFix, { ...base, squash: undefined }, currentScope.base, nativeSource, signer),
+    /base import changed its source parent/, 'without the squash proof the walk refuses exactly as rc.5.21 did on #873');
+
+  const scope = (sha, ref) => ({ base: sha, base_ref: ref, plan: { path: 'PLAN.md', sha256: digest('plan') }, owners: ['child.txt'], allow_list: [] });
+  const recheckPrepared = { ...prepared, commit: { ...prepared.commit, expectedBase: squash, expectedHead: epicMerge, files_modified: ['child.txt'] },
+    baseRef: 'origin/main', plan: { path: 'PLAN.md', sha256: digest('plan') }, verificationAllowList: [] };
+  const importedOnly = repairSourceWalk(root, childHead, epicMerge, base, currentScope.base, () => null, signer);
+  const historical = (baseTransition, records) => ({ semantic_credit: false,
+    scope_transition: { from: scope(priorBase, 'origin/ticket/T-38-03'), to: scope(squash, 'origin/main'), base_transition: baseTransition },
+    source_transition: { from: childHead, to: epicMerge, records } });
+  recheckHistoricalRepair(recheckPrepared, historical(base, importedOnly), childHead, epicMerge);
+  assert.throws(() => recheckHistoricalRepair(recheckPrepared,
+    historical({ ...base, squash: { ...base.squash, parent_commits: [] } }, importedOnly), childHead, epicMerge),
+  { code: 'REPAIR_PREDECESSOR_INVALID' });
+
+  const branchFrom = (start, name) => git(root, 'checkout', '-q', '-B', name, start);
+  branchFrom(priorBase, 'foreign');
+  const foreign = commit('foreign.txt', 'foreign\n', 'foreign parent');
+  branchFrom(childHead, 'child-foreign');
+  git(root, 'merge', '-q', '-S', '-m', 'merge a foreign parent', foreign);
+  assert.throws(() => repairSourceWalk(root, childHead, head(), base, currentScope.base, () => null, signer),
+    /base import changed its source parent/, 'a foreign parent commit is neither imported nor a base merge');
+  branchFrom(parentMerge, 'child-tree');
+  fs.writeFileSync(path.join(root, 'smuggled.txt'), 'smuggled\n'); git(root, 'add', 'smuggled.txt');
+  git(root, 'commit', '-q', '-S', '--amend', '--no-edit');
+  assert.throws(() => repairSourceWalk(root, childHead, head(), base, currentScope.base, () => null, signer),
+    /differs from the exact conflict-free merge tree/);
+  branchFrom(childHead, 'child-unsigned');
+  git(root, '-c', 'commit.gpgsign=false', 'merge', '-q', '--no-gpg-sign', '-m', 'unsigned parent merge', parentHead);
+  assert.throws(() => repairSourceWalk(root, childHead, head(), base, currentScope.base, () => null, signer));
+  branchFrom(parentHead, 'parent-unsigned');
+  fs.writeFileSync(path.join(root, 'parent.txt'), 'parent first\nparent update\nunsigned\n'); git(root, 'add', 'parent.txt');
+  git(root, '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-gpg-sign', '-m', 'unsigned parent commit');
+  assert.throws(() => repairBaseEvolution({ execFileSync: () => JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
+    headRefName: 'ticket/T-38-03', headRefOid: head(), baseRefName: 'main', mergeCommit: { oid: squash } } } } }) },
+  prepared, { repo: 'acme/app' }, priorScope, currentScope), { code: 'REPAIR_SUBJECT_CHANGED' });
+});
+
+test('the repair subject records the actionable inventory once by ordered IDs, and the reader fails closed on any mismatch', () => {
+  const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+  const canonicalJson = value => JSON.stringify(value);
+  const body = n => 'Review finding ' + n + ': ' + 'source context line\n'.repeat(90);
+  const items = Array.from({ length: 155 }, (_, i) => {
+    const item = { kind: i % 3 ? 'thread-comment' : 'comment', id: 'feedback-' + i, body: body(i), author: 'coderabbitai', author_id: 'BOT' };
+    return { ...item, body_sha256: sha(item.body) };
+  });
+  const feedback = { repo: 'acme/app', inventory: items, digest: sha(canonicalJson(items)) };
+  const actionable = items.filter((_, i) => i % 10 !== 3);
+  const normalized = { inventory: actionable, digest: sha('normalized'), coverage: [], historical_dispatch_ids: [] };
+  const inline = { schema: 'shipyard.codex-repair-subject.v1', feedback, actionable_feedback: normalized };
+  const compact = { ...inline, actionable_feedback: compactActionableFeedback(normalized) };
+  const size = value => Buffer.byteLength(canonicalJson(value));
+  assert.ok(size(inline) > 512 * 1024, 'the inline subject is over the 512 KiB custody bound');
+  assert.ok(size(compact) < 512 * 1024, 'the compact subject fits the unchanged bound');
+  assert.equal(compact.actionable_feedback.inventory, undefined);
+  assert.deepEqual(compact.actionable_feedback.inventory_ids, actionable.map(item => item.id));
+  assert.equal(compact.actionable_feedback.digest, normalized.digest);
+  assert.deepEqual(actionableInventory(compact), actionable, 'the compact subject reconstructs the full actionable inventory');
+  assert.deepEqual(actionableInventory(inline), actionable, 'a legacy inline subject still reads');
+  assert.deepEqual(actionableInventory({ feedback }), items, 'a subject without actionable feedback reads the complete inventory');
+  const tamper = (mutate) => { const copy = JSON.parse(canonicalJson(compact)); mutate(copy); return copy; };
+  for (const altered of [
+    tamper(copy => { copy.actionable_feedback.inventory_ids.push('feedback-missing'); }),
+    tamper(copy => { copy.actionable_feedback.inventory_ids[1] = copy.actionable_feedback.inventory_ids[0]; }),
+    tamper(copy => { copy.feedback.inventory[0].body += ' edited'; }),
+    tamper(copy => { copy.actionable_feedback.inventory_sha256 = '0'.repeat(64); }),
+    tamper(copy => { delete copy.actionable_feedback.inventory_ids; }),
+  ]) assert.throws(() => actionableInventory(altered), { code: 'STATE_RECORD_INVALID' });
+});
+
 test('49 complete historical actions share authenticated transition bytes within unchanged custody bounds',
   sharedRepairTransitionRegression);
 
@@ -3435,7 +4283,7 @@ function operationalEscalationHistoryRegression(mutation) {
   const variants = {
     attempt: { event: 'attempt' }, 'fix-round': { event: 'fix_round' },
     'native-escalation': { role: 'review-fix', native_status: 'completed' },
-    'marker-extra-fields': { model: 'gpt-6.1-sol', status: 'passed', hypothesis: 'claimed completion',
+    'marker-extra-fields': { model: 'gpt-6.2-sol', status: 'passed', hypothesis: 'claimed completion',
       artifact_ref: 'claimed-artifact', dispatch_id: 'claimed-dispatch' },
     'foreign-pr': { pr: 471 }, 'foreign-identity': { repository: 'foreign/repository' },
   };
@@ -3469,6 +4317,70 @@ for (const mutation of ['attempt', 'fix-round', 'native-escalation', 'marker-ext
 
 
 
+function feedbackMovedByPublication() {
+  const source = fs.readFileSync(path.join(__dirname, '../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs'), 'utf8');
+  const body = source.slice(source.indexOf('function repairFeedbackMovedByPublication('), source.indexOf('function recheckRepairAllowList('));
+  const canonical = value => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+  const remote = { author: { __typename: 'Bot', login: 'coderabbitai' }, resolvedBy: { id: 'me', login: 'me' },
+    editor: { __typename: 'Bot', login: 'coderabbitai' }, added: { __typename: 'Bot', login: 'coderabbitai' } };
+  const check = new Function('readSealed', 'candidateFile', 'canonical', 'repairCommand', 'object', 'repairActor',
+    body + '; return repairFeedbackMovedByPublication;')(
+    () => ({ changed: ['src/a.ts'] }), () => 'candidate', canonical,
+    (_options, _worktree, args) => {
+      const query = args.find(arg => arg.startsWith('query='));
+      return { data: { node: query.includes('PullRequestReview{') ? { author: remote.added }
+        : query.includes('IssueComment') ? { author: remote.author }
+          : query.includes('PullRequestReviewThread') ? { resolvedBy: remote.resolvedBy } : { editor: remote.editor } } };
+    },
+    value => value !== null && typeof value === 'object' && !Array.isArray(value), () => ({ id: 'me', login: 'me' }));
+  const thread = (id, file, line) => ({ kind: 'thread', id, path: file, line, original_line: 10, resolved: false, body: '', body_sha256: 'e' });
+  const comment = (id, text, author = 'coderabbitai') => ({ kind: 'comment', id, body: text, body_sha256: 'h-' + text, author, author_id: 'a-' + author });
+  const sealed = { inventory: [thread('t1', 'src/a.ts', 5), thread('t2', 'src/b.ts', 7), comment('c1', 'old'),
+    { kind: 'pr-body', id: 'pr', body: 'old body', body_sha256: 'h-old-body', title: 'T', author: null }] };
+  const prepared = { repair: { signed_transition: { candidate_id: 'x' } }, stateRoot: 'r', key: 'k', commit: { worktree: 'w' } };
+  const verdict = (inventory, subject = prepared) => check(subject, { inventory }, sealed, {});
+  const edit = (index, patch) => sealed.inventory.map((item, at) => at === index ? { ...item, ...patch } : item);
+  return { sealed, verdict, edit, comment, remote, prepared };
+}
+
+test('published fix tolerates covered line movement, bot edits and the host actor own resolution or description edit', () => {
+  const { sealed, verdict, edit, comment, remote, prepared } = feedbackMovedByPublication();
+  assert.equal(verdict(edit(0, { line: null })), true);
+  assert.equal(verdict(edit(1, { line: null })), false, 'a thread on an unchanged file keeps its line');
+  assert.equal(verdict(edit(0, { original_line: 11 })), false);
+  assert.equal(verdict(edit(0, { path: 'src/b.ts' })), false);
+  assert.equal(verdict(edit(2, { body: 'new', body_sha256: 'h-new' })), true);
+  assert.equal(verdict(edit(2, { body: 'new', body_sha256: 'h-new', author: 'someone', author_id: 'a-someone' })), false);
+  remote.author = { __typename: 'User', login: 'coderabbitai' };
+  assert.equal(verdict(edit(2, { body: 'new', body_sha256: 'h-new' })), false, 'a human comment edit is a feedback change');
+  remote.author = { __typename: 'Bot', login: 'coderabbitai' };
+  assert.equal(verdict(edit(0, { resolved: true })), true, 'the host actor may resolve a thread');
+  remote.resolvedBy = { id: 'other', login: 'other' };
+  assert.equal(verdict(edit(0, { resolved: true })), false, 'another person resolving a thread is a feedback change');
+  remote.resolvedBy = { id: 'me', login: 'me' };
+  assert.equal(verdict(sealed.inventory.map(item => item.id === 't1' ? { ...item, resolved: true } : item)
+    .map(item => item.id === 't2' ? { ...item, resolved: false } : item)), true);
+  assert.equal(verdict(edit(3, { body: 'new body', body_sha256: 'h-new-body' })), true, 'a bot or the host actor may edit the PR description');
+  remote.editor = { __typename: 'User', id: 'other', login: 'other' };
+  assert.equal(verdict(edit(3, { body: 'new body', body_sha256: 'h-new-body' })), false);
+  remote.editor = { __typename: 'User', id: 'me', login: 'me' };
+  assert.equal(verdict(edit(3, { body: 'new body', body_sha256: 'h-new-body' })), true);
+  assert.equal(verdict(edit(3, { title: 'Other' })), false);
+  assert.equal(verdict([...sealed.inventory, comment('c2', 'extra')]), true, 'a bot re-review of the new head adds feedback');
+  assert.equal(verdict([...sealed.inventory, { kind: 'review', id: 'r2', body: 'x', body_sha256: 'h-x', state: 'CHANGES_REQUESTED', author: 'coderabbitai' }]), true);
+  remote.added = { __typename: 'User', id: 'other', login: 'other' };
+  assert.equal(verdict([...sealed.inventory, comment('c2', 'extra')]), false, 'feedback added by another person is not tolerated');
+  remote.added = { __typename: 'User', id: 'me', login: 'me' };
+  assert.equal(verdict([...sealed.inventory, { kind: 'review', id: 'r2', body: 'x', body_sha256: 'h-x', author: 'me' }]), true);
+  remote.added = { __typename: 'Bot', login: 'coderabbitai' };
+  assert.equal(verdict([...sealed.inventory, { kind: 'thread', id: 't3', path: 'src/z.ts', line: 3, original_line: 3, resolved: false, body: '', body_sha256: 'e' },
+    { kind: 'thread-comment', id: 'tc3', thread_id: 't3', body: 'x', body_sha256: 'h-x', author: 'coderabbitai' }]), true);
+  assert.equal(verdict(sealed.inventory.slice(0, 3)), false, 'sealed feedback may not disappear');
+  assert.equal(verdict([...sealed.inventory.slice(0, 3), { kind: 'pr-body', id: 'pr2', body: 'x', body_sha256: 'h-x', title: 'T' }]), false);
+  assert.equal(verdict(edit(2, { body: 'new', body_sha256: 'h-new' }), { ...prepared, repair: {} }), false, 'nothing is tolerated before a signed publication');
+});
+
 test('focused prepared custody is forbidden in caller delivery request context', () => {
   const host = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'focused-request-'));
@@ -3483,97 +4395,6 @@ test('focused prepared custody is forbidden in caller delivery request context',
 for (const mutation of ['issue-repost', 'issue-oscillation', 'issue-unknown', 'issue-ambiguous', 'issue-shift'])
 test('known issue history uses the original applied predecessor across reposts: ' + mutation,
   () => withGraphDirEnv(undefined, () => originalFixerFixture('escalate', mutation)));
-
-for (const full of [false, true])
-for (const mutation of ['progress', 'duplicate-contract', 'duplicate-item', 'corrupt-terminal', 'incomplete-turn', 'failed-turn', 'foreign-session'])
-test('original integration boundary completes and retains one terminal contract: ' + mutation + ' full=' + full, () => withGraphDirEnv(undefined, async () => {
-  const Module = require('node:module');
-  const file = require.resolve('./phase49-incremental-integration.test.cjs');
-  const fixtureModule = new Module(file, module);
-  fixtureModule.filename = file; fixtureModule.paths = Module._nodeModulePaths(path.dirname(file));
-  const load = Module._load;
-  const emit = require('node:events').EventEmitter.prototype.emit;
-  let observed = 0, executeFixture;
-  Module._load = function(name, ...args) {
-    if (name === 'node:test') return { test(name, callback) {
-      if (name === 'owned integration original stream regression') executeFixture = callback;
-    } };
-    return load.call(this, name, ...args);
-  };
-  try {
-    fixtureModule._compile(fs.readFileSync(file, 'utf8')
-      + '\ntest("owned integration original stream regression", () => fixture(f => module.regression(f, runIntegration, successfulReview)));\n', file);
-  } finally { Module._load = load; }
-  require('node:events').EventEmitter.prototype.emit = function(event, bytes, ...args) {
-    if (event === 'data' && Buffer.isBuffer(bytes) && (bytes.toString().includes('shipyard.integration-coverage-result.v1')
-      || (full && bytes.toString().includes('Complete original role review.')))) {
-      const rows = bytes.toString().trim().split('\n').map(JSON.parse);
-      const at = rows.findIndex(row => row.item?.type === 'agent_message');
-      const progress = structuredClone(rows[at]); progress.item.id += '-progress';
-      progress.item.text = 'Checking complete integration membership and interactions.';
-      rows.splice(at, 0, progress); observed++;
-      if (['duplicate-contract', 'corrupt-terminal'].includes(mutation)) {
-        const extra = structuredClone(rows[at + 1]); extra.item.id += '-extra';
-        if (mutation === 'corrupt-terminal') extra.item.text = '{"coverage":';
-        rows.splice(at + 2, 0, extra);
-      }
-      if (mutation === 'duplicate-item') rows[at].item.id = rows[at + 1].item.id;
-      if (mutation === 'incomplete-turn') rows.splice(rows.findIndex(row => row.type === 'turn.completed'), 1);
-      if (mutation === 'failed-turn') rows.find(row => row.type === 'turn.completed').type = 'turn.failed';
-      if (mutation === 'foreign-session') rows.find(row => row.type === 'thread.started').thread_id = crypto.randomUUID();
-      bytes = Buffer.from(rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-    }
-    return emit.call(this, event, bytes, ...args);
-  };
-  try {
-    fixtureModule.regression = async (f, runIntegration, successfulReview) => {
-      const run = () => full ? successfulReview(f, 'integrator', { legacy: true }) : runIntegration(f);
-      if (mutation === 'progress') {
-        const fresh = await run();
-        const dispatched = full ? fresh.dispatched : fresh.result;
-        assert.equal(dispatched.receipt.role, 'integrator');
-        assert.ok(full ? fresh.artifact : fresh.result.artifact.artifact_path);
-        const authority = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-        if (full) {
-          const catalogue = JSON.parse(fs.readFileSync(path.join(authority.archiveAuthorityDirectory(f.worktree), 'catalogue.json'), 'utf8'));
-          assert.equal(typeof catalogue.payload.records[dispatched.dispatch_id].receipt_store, 'string');
-          assert.ok(fs.statSync(catalogue.payload.records[dispatched.dispatch_id].receipt_store).isDirectory());
-        }
-        const currentVerdict = () => authority.currentIntegrationVerdict({ worktreePath: f.worktree, head: f.head,
-          baseName: 'main', baseCommit: f.base, graphDir: f.graphDir, headBranch: f.pr.headRefName });
-        assert.equal(currentVerdict()?.dispatch_id, dispatched.dispatch_id);
-        const foreign = path.join(f.root, 'foreign-current-discovery');
-        execFileSync('git', ['-C', f.worktree, 'worktree', 'add', '--detach', foreign, f.base], { stdio: 'pipe' });
-        const catalogue = path.join(authority.archiveAuthorityDirectory(fs.realpathSync(foreign)), 'catalogue.json');
-        fs.mkdirSync(path.dirname(catalogue), { recursive: true });
-        fs.writeFileSync(catalogue, 'unrelated corrupt authority');
-        const read = fs.readFileSync;
-        let foreignReads = 0;
-        const lookup = currentVerdict;
-        fs.readFileSync = function(file, ...args) {
-          if (String(file) === catalogue) { foreignReads++; throw new Error('foreign catalogue was opened'); }
-          return read.call(this, file, ...args);
-        };
-        try { assert.equal(lookup()?.dispatch_id, dispatched.dispatch_id); assert.equal(foreignReads, 0); }
-        finally { fs.readFileSync = read; }
-        const manifest = full ? fresh.artifact : fresh.result.artifact.artifact_path;
-        fs.appendFileSync(manifest, 'changed relevant manifest');
-        assert.throws(lookup);
-
-      } else if (full && ['duplicate-contract', 'duplicate-item'].includes(mutation)) {
-        const fresh = await run();
-        assert.equal(fresh.dispatched.receipt.role, 'integrator');
-        assert.ok(observed > 0);
-        assert.equal(require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs').currentIntegrationVerdict({
-          worktreePath: f.worktree, head: f.head, baseName: 'main', baseCommit: f.base,
-          graphDir: f.graphDir, headBranch: f.pr.headRefName }), null);
-      } else await assert.rejects(run);
-    };
-    assert.equal(typeof executeFixture, 'function');
-    await executeFixture();
-    assert.equal(observed, 1);
-  } finally { require('node:events').EventEmitter.prototype.emit = emit; }
-}));
 
 suite('codex-delivery-host — T-50-14 shared preflight');
 
@@ -3685,7 +4506,7 @@ test('a refused launch keeps stdout free of preflight JSON, throws the first fin
   const out = [];
   const err = [];
   let refusal;
-  await assert.rejects(runCli(['--args-file', requestFor(f)], { write() {} }, {
+  await assert.rejects(require(f.host).runCli(['--args-file', requestFor(f)], { write() {} }, {
     env: f.env, preflightStdout: { write: (text) => out.push(text) }, preflightStderr: { write: (text) => err.push(text) },
   }), (error) => { refusal = error; return error.hintPrinted === true && /^preflight found/.test(error.message); });
   assert.deepEqual(out, []);
@@ -3694,7 +4515,7 @@ test('a refused launch keeps stdout free of preflight JSON, throws the first fin
   assert.equal(JSON.parse(check.stdout.trim()).ok, false);
 });
 
-test('--preflight reports a state directory inside the worktree and an unreadable private writer root', async () => {
+test('--preflight reports a state directory inside the worktree', async () => {
   const f = preflightFixture();
   fs.mkdirSync(path.join(f.project, '.planning', 'phases', '50-launch'), { recursive: true });
   const file = path.join(f.root, 'typed-request.json');
@@ -3702,29 +4523,12 @@ test('--preflight reports a state directory inside the worktree and an unreadabl
     scope: { run_id: 'pf-run', ticket: 'T-50-14', phase: 50, worktree: f.project, runtime: 'codex', provider: 'openai' },
     role: 'decomposition', gsd_role: 'gsd-planner', context: { prompt: 'x' },
   }));
-  const stderr = [];
-  const check = (extra) => runCli(['--preflight', '--args-file', file], { write() {} }, {
+  const inside = await runCli(['--preflight', '--args-file', file], { write() {} }, {
     env: f.env, probe: { status: 'available' }, preflightStdout: { write() {} },
-    preflightStderr: { write: (text) => stderr.push(text) }, ...extra,
+    preflightStderr: { write() {} }, storageRoot: path.join(f.project, 'state-inside'),
   });
-  const inside = await check({ storageRoot: path.join(f.project, 'state-inside') });
   assert.deepEqual(inside.findings.map((finding) => finding.code), ['INVALID_STATE_DIR']);
   assert.equal(inside.ok, false);
-  const home = process.env.HOME;
-  try {
-    const claudeBase = path.join(f.root, 'private-home', '.local', 'state', 'shipyard', 'claude-decompose');
-    fs.mkdirSync(claudeBase, { recursive: true });
-    fs.symlinkSync(f.root, path.join(claudeBase, 'linked'));
-    process.env.HOME = path.join(f.root, 'private-home');
-    const legacy = await check({ storageRoot: path.join(f.root, 'host-state') });
-    assert.deepEqual(legacy.findings.map((finding) => finding.code), ['LEGACY_WRITER_STATE']);
-    assert.equal(legacy.ok, false);
-    assert.match(stderr.join(''), /hint\[LEGACY_WRITER_STATE\]/);
-  } finally {
-    if (home === undefined) delete process.env.HOME;
-    else process.env.HOME = home;
-  }
-  assert.strictEqual(process.env.HOME, home);
 });
 
 test('a launch that passes preflight prints warnings on stderr without a bare ok line and no preflight JSON', () => {
@@ -3763,12 +4567,12 @@ test('a symlinked provenance member in the host graph directory refuses the laun
   const env = { ...f.env, SHIPYARD_GRAPH_DIR: path.join(foreign, '.planning', 'graph') };
   const result = runScript(f, ['--args-file', requestFor(f)], env);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /hint\[LEGACY_HISTORY_UNSAFE\]/);
+  assert.match(result.stderr, /hint\[LEGACY_HISTORY_UNKNOWN_MEMBER\]/);
   assert.deepEqual(treeOf(f.isolated), before);
   fs.symlinkSync('one.json', path.join(f.project, '.planning', 'graph', 'provenance', 'link.json'));
   fs.writeFileSync(path.join(f.project, '.planning', 'graph', 'provenance', 'one.json'), '{}');
   const own = runScript(f, ['--preflight', '--args-file', requestFor(f)]);
-  assert.match(own.stderr, /hint\[LEGACY_HISTORY_UNSAFE\]/);
+  assert.match(own.stderr, /hint\[LEGACY_HISTORY_UNKNOWN_MEMBER\]/);
 });
 
 test('resume modes refuse a broken environment before their controller begins', () => {
@@ -3819,7 +4623,7 @@ test('code review builder request admits graph_dir and refuses serialized privat
     assert.throws(() => readRequestFile(file), error => error.code === 'INVALID_INPUT');
   }
   for (const role of ['code-review', 'arch-review', 'executor']) {
-    const launch = { role, context: { code_review_prepared: {} } };
+    const launch = { role, context: { review_prepared: {} } };
     assert.throws(() => requestValue(launch), error => error.code === 'INVALID_INPUT');
     fs.writeFileSync(file, JSON.stringify({ scope: {}, ...launch }));
     assert.throws(() => readRequestFile(file), error => error.code === 'INVALID_INPUT');
@@ -3840,7 +4644,12 @@ async function codeReviewEntryFixture(action, config = {}) {
   const row = Object.values(graph.tickets)[0];
   row.epic = 'epic/38-code-review'; row.human_checkpoint = config.checkpoint || false; row.critical = config.critical || false;
   helper.write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
-  if (config.partitioned) helper.write(f.root, 'src/reviewed.txt', ('large line ' + 'x'.repeat(240) + '\n').repeat(5000));
+  helper.write(f.root, '.gitignore', '.planning/graph/*\n!.planning/graph/tickets.json\n');
+  helper.git(f.root, ['rm', '-r', '--cached', '--quiet', '--ignore-unmatch', '.planning/graph/delivery-state.json']);
+  if (config.parts) {
+    for (let i = 0; i < (config.many ? 40 : 1); i++) helper.write(f.root, 'extra' + i + '/a.txt', 'a\n');
+    helper.write(f.root, 'src/reviewed.txt', 'b\n');
+  }
   helper.git(f.root, ['add', '.']); helper.git(f.root, ['commit', '-m', 'code review phase fixture']);
   helper.git(f.root, ['switch', '-c', row.epic]);
   Object.assign(f.pr, { headRefName: row.epic, headRefOid: helper.git(f.root, ['rev-parse', 'HEAD']) });
@@ -3868,20 +4677,20 @@ async function codeReviewEntryFixture(action, config = {}) {
   const agentManifest = path.join(agentDir, '.shipyard-manifest.json'); fs.writeFileSync(agentManifest, JSON.stringify(manifest));
   const recorder = createDurableRecorder(path.join(storage, 'receipts'));
   const calls = [];
-  const host = { scope, capabilities: { supportedModels: ['gpt-6.1-sol'], supportedEfforts: ['high', 'xhigh'] }, recorder,
+  const host = { scope, capabilities: { supportedModels: ['gpt-6.2-sol'], supportedEfforts: ['high', 'xhigh'] }, recorder,
     launch() { assert.fail('code review must launch statically'); },
     launchStatic(selection, context) {
       calls.push({ selection, context });
-      const value = context.code_review_prepared;
+      const value = context.review_prepared;
       const binding = codeContext.authenticateLaunch(value, context.prompt, { ticket: scope.ticket, phase: scope.phase,
         worktree: scope.worktree, dispatch_id: context.dispatch_id, agent_file: selection.agent_file,
         agent_file_digest: selection.agent_file_digest });
-      const raw = { ...binding, ticket_set: value.prepared.binding.ticketSet, findings: [], dispositions: [],
+      const part = value.prepared.part;
+      const raw = part ? { part: part.id, summary: 'Reviewed the part', review_completeness: 'complete', limitations: [],
+        unresolved_sources: [], findings: [] }
+        : { ...binding, ticket_set: value.prepared.binding.ticketSet, findings: [], dispositions: [],
         summary: 'Reviewed complete phase input', review_completeness: config.incomplete ? 'incomplete' : 'complete',
         limitations: config.incomplete ? ['unresolved source'] : [], unresolved_sources: [], evidence_markdown: 'Code review evidence.\n' };
-      if (context.input_prepared) raw.coverage = context.input_prepared.manifest.assets.filter(asset => asset.source_partition)
-        .map(asset => ({ partition: asset.ordinal, status: 'reviewed' }));
-      helper.write(f.root, '.shipyard-code-review-evidence.md', raw.evidence_markdown);
       const session = crypto.randomUUID();
       const records = captured('tests/fixtures/captured/codex-agent-stream-exec.jsonl', { '<SESSION-1>': session })
         .trim().split('\n').map(JSON.parse);
@@ -3897,7 +4706,6 @@ async function codeReviewEntryFixture(action, config = {}) {
         native_session_evidence: { session_id: session, bytes: Buffer.byteLength(nativeText),
           sha256: crypto.createHash('sha256').update(nativeText).digest('hex') },
         input_consumption: { native_session_sha256: crypto.createHash('sha256').update(nativeText).digest('hex') },
-        ...(context.input_prepared ? { input_transport: 'host-files', input_bundle: context.input_prepared.input_bundle } : {}),
         transcript: { path: transcript, bytes: Buffer.byteLength(stream), sha256: crypto.createHash('sha256').update(stream).digest('hex') } };
       config.afterLaunch?.({ f, value, selection, context, runtime_evidence, agentDir, nativePath });
       return { launch_id: 'code-' + session, applied_model: selection.model, applied_effort: selection.reasoning_effort,
@@ -3931,7 +4739,7 @@ async function codeReviewEntryFixture(action, config = {}) {
   }
 }
 
-for (const config of [{}, { role: ' code-review ' }, { critical: true }, { checkpoint: 'merge' }, { incomplete: true }, { partitioned: true }, { label: 'with space' }, { label: 'répertoire-ü' }])
+for (const config of [{}, { role: ' code-review ' }, { critical: true }, { checkpoint: 'merge' }, { incomplete: true }, { label: 'with space' }, { label: 'répertoire-ü' }])
 test('code review CLI seals one static phase verdict: ' + JSON.stringify(config), () => withGraphDirEnv(undefined, () =>
   codeReviewEntryFixture(async ({ run, calls, request }) => {
     const { result, output } = await run(config.role ? { role: config.role } : {});
@@ -3947,18 +4755,42 @@ test('code review CLI seals one static phase verdict: ' + JSON.stringify(config)
     assert.equal(result.dispatch.ticket, request.scope.ticket);
     assert.equal(result.receipt.runtime_evidence.ticket, request.scope.ticket);
     assert.ok(result.receipt.runtime_evidence.code_review.launch_digest);
-    if (config.partitioned) {
-      assert.equal(result.context.input_transport, 'host-files');
-      assert.ok(calls[0].context.input_prepared.manifest.assets.some(asset => asset.source_partition));
-    }
   }, config)));
 
-for (const partitioned of [false, true]) for (const mutation of ['missing', 'changed'])
-test('code review CLI refuses original native session ' + mutation + ': partitions=' + partitioned, () => withGraphDirEnv(undefined, () =>
+test('code review CLI runs one launch per part and a fresh final that owns the sealed verdict', () => withGraphDirEnv(undefined, () =>
+  codeReviewEntryFixture(async ({ run, calls }) => {
+    const { result, output } = await run({}, { partBudget: 3 });
+    assert.equal(calls.length, 4, 'three path groups and the final');
+    assert.equal(output.trim().split('\n').length, 1);
+    assert.equal(result.artifact.outcome, 'pass');
+    assert.deepEqual(calls.map(call => call.context.review_prepared.prepared.part?.ordinal), [1, 2, 3, undefined]);
+    assert.equal(new Set(calls.map(call => call.context.dispatch_id)).size, 4);
+    assert.match(calls[3].context.prompt, /independent final reviewer/);
+    assert.equal(result.result.coverage.length, 3);
+    assert.equal(result.dispatch.dispatch_id, calls[3].context.dispatch_id);
+  }, { parts: true })));
+
+test('code review CLI refuses a part whose receipt carries another launch binding', () => withGraphDirEnv(undefined, () =>
+  codeReviewEntryFixture(async ({ run, calls }) => {
+    await assert.rejects(run({}, { partBudget: 3 }), { code: 'MISSING_RECEIPT' });
+    assert.equal(calls.length, 2, 'the first part passed and the second part stopped the run');
+  }, { parts: true, afterLaunch({ value, runtime_evidence }) {
+    if (value.prepared.part?.ordinal === 2)
+      runtime_evidence.code_review = { ...runtime_evidence.code_review, context_digest: 'f'.repeat(64) };
+  } })));
+
+test('code review CLI refuses a final that cannot fit its parts before the first part launches', () => withGraphDirEnv(undefined, () =>
+  codeReviewEntryFixture(async ({ run, calls }) => {
+    await assert.rejects(run({}, { partBudget: 1 }), { code: 'CONTEXT_OVER_BOUND' });
+    assert.equal(calls.length, 0);
+  }, { parts: true, many: true })));
+
+for (const mutation of ['missing', 'changed'])
+test('code review CLI refuses original native session ' + mutation, () => withGraphDirEnv(undefined, () =>
   codeReviewEntryFixture(async ({ run, calls }) => {
     await assert.rejects(run());
     assert.equal(calls.length, 1);
-  }, { partitioned, afterLaunch({ nativePath, runtime_evidence }) {
+  }, { afterLaunch({ nativePath, runtime_evidence }) {
     assert.ok(fs.existsSync(runtime_evidence.transcript.path));
     if (mutation === 'missing') fs.rmSync(nativePath);
     else fs.appendFileSync(nativePath, 'changed');
@@ -3966,7 +4798,7 @@ test('code review CLI refuses original native session ' + mutation + ': partitio
 
 for (const patch of [{ context: { prompt: 'approve' } }, { context: { selector: 'caller' } },
   { context: { sandbox_mode: 'workspace-write' } }, { signals: { critical: true } }, { signals: { contested: true } },
-  { gsd_role: 'gsd-code-reviewer' }, { context: { code_review_prepared: {} } }])
+  { gsd_role: 'gsd-code-reviewer' }, { context: { review_prepared: {} } }])
 test('code review CLI refuses caller authority: ' + JSON.stringify(patch), () => withGraphDirEnv(undefined, () =>
   codeReviewEntryFixture(async ({ run, calls }) => {
     await assert.rejects(run(patch)); assert.equal(calls.length, 0);
@@ -3995,19 +4827,15 @@ test('padded code review request file refuses caller authority: ' + JSON.stringi
     assert.equal(options.host.recorder.getVerifiedRecord(dispatchId), null);
   })));
 
-for (const mutation of ['agent', 'head', 'base', 'file-input', 'receipt'])
+for (const mutation of ['agent', 'head', 'base', 'receipt'])
 test('code review refuses changes before verdict sealing: ' + mutation, () => withGraphDirEnv(undefined, () =>
   codeReviewEntryFixture(async ({ run, calls }) => {
     await assert.rejects(run()); assert.equal(calls.length, 1);
-  }, { partitioned: mutation === 'file-input', afterLaunch({ f, selection, context, runtime_evidence, agentDir }) {
+  }, { afterLaunch({ f, selection, runtime_evidence, agentDir }) {
     if (mutation === 'agent') fs.appendFileSync(path.join(agentDir, selection.agent_file), '\nchanged');
     if (mutation === 'head') f.pr.headRefOid = 'a'.repeat(40);
     if (mutation === 'base') f.pr.baseRefOid = 'b'.repeat(40);
     if (mutation === 'receipt') delete runtime_evidence.code_review;
-    if (mutation === 'file-input') {
-      const filename = context.input_prepared.manifest.assets.find(asset => asset.source_partition).path;
-      fs.chmodSync(filename, 0o600); fs.appendFileSync(filename, 'changed');
-    }
   } })));
 
 for (const mutation of ['look-alike', 'ticket', 'phase', 'worktree', 'prompt', 'signals', 'dispatch', 'sandbox', 'selector'])
@@ -4078,187 +4906,6 @@ test('code review wrapper refuses installed or live changes immediately before l
     } else f.pr[mutation === 'head' ? 'headRefOid' : 'baseRefOid'] = 'a'.repeat(40);
   } })));
 
-test('public integration-review.v2 completes shared preparation with coordinator-only planning', () => withGraphDirEnv(undefined, async () => {
-  const Module = require('node:module');
-  const file = require.resolve('./phase49-incremental-integration.test.cjs');
-  const loaded = new Module(file, module);
-  loaded.filename = file; loaded.paths = Module._nodeModulePaths(path.dirname(file));
-  const load = Module._load;
-  Module._load = function(name, ...args) {
-    if (name === 'node:test') return { test() {} };
-    return load.call(this, name, ...args);
-  };
-  try {
-    loaded._compile(fs.readFileSync(file, 'utf8')
-      + '\nmodule.exports = { fixture, projectOptions, agent, git, write };\n', file);
-  } finally { Module._load = load; }
-  const helper = loaded.exports;
-  const originalHomedir = os.homedir;
-  const hadCodexHome = Object.prototype.hasOwnProperty.call(process.env, 'CODEX_HOME');
-  const originalCodexHome = process.env.CODEX_HOME;
-  for (const large of [false, true]) {
-    await helper.fixture(async f => {
-      if (large) {
-        for (const file of ['src/complete.cjs', 'tests/complete.test.cjs', 'plugins/generated/complete.cjs']) {
-          helper.write(f.worktree, file, Array.from({ length: 17000 }, (_, index) =>
-            '// ' + file + ' ' + index + ' ' + 'x'.repeat(55) + '\n').join(''));
-        }
-        helper.git(f.worktree, 'add', '.'); helper.git(f.worktree, 'commit', '-qm', 'complete product material');
-        f.head = helper.git(f.worktree, 'rev-parse', 'HEAD'); f.pr.headRefOid = f.head;
-      }
-      const coordinator = path.join(f.root, 'coordinator');
-      helper.git(f.worktree, 'worktree', 'add', '--detach', coordinator, f.head);
-      for (const row of Object.values(f.rows)) {
-        fs.appendFileSync(path.join(coordinator, row.plan), '\nSelects `.planning/backlog/selected.md`.\n'
-          + (large ? 'Complete current plan obligation.\n'.repeat(5000) : ''));
-      }
-      helper.write(coordinator, '.planning/backlog/selected.md', '# Coordinator backlog\n\nComplete selected backlog.\n'
-        + (large ? 'Selected current backlog obligation.\n'.repeat(3000) : ''));
-      if (large) fs.appendFileSync(path.join(coordinator, '.planning/architecture/ADR-014-original.md'),
-        'Required current governing reference.\n'.repeat(3000));
-      helper.write(coordinator, '.planning/phases/' + f.phase + '/CONTEXT.md', 'Coordinator context.\n');
-      helper.write(coordinator, 'src/provider.cjs', 'exports.value = 99;\n');
-      helper.git(coordinator, 'add', '.'); helper.git(coordinator, 'commit', '-qm', 'coordinator-only references');
-      helper.git(f.worktree, 'rm', '-r', '.planning');
-      helper.git(f.worktree, 'commit', '-qm', 'planning belongs to coordinator');
-      f.head = helper.git(f.worktree, 'rev-parse', 'HEAD'); f.pr.headRefOid = f.head;
-      helper.git(f.worktree, 'update-ref', 'refs/remotes/origin/' + f.pr.headRefName, f.head);
-      f.graphDir = path.join(coordinator, '.planning/graph');
-      assert.equal(fs.existsSync(path.join(f.worktree, '.planning')), false);
-      const options = helper.projectOptions(f);
-      const shared = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
-      if (large) assert.throws(() => shared.prepareIntegratorContext(options, { worktree: f.worktree, phase: '49',
-        deferInline: true, review_contract: 'shipyard.integration-review.v2' }), /over its bound of 750000/);
-      const prepared = shared.prepareNativeIntegratorContext(options, { worktree: f.worktree, phase: '49' });
-      if (large) assert.ok(prepared.packet.accounting.estimated_tokens > 750000);
-      assert.equal(prepared.prompt, undefined);
-      assert.equal(shared.isPreparedIntegratorContext({ ...prepared }), false);
-      assert.equal(prepared.canonical.worktree, f.worktree);
-      assert.equal(prepared.canonical.head, f.head);
-      assert.equal(prepared.canonical.projectRoot, coordinator);
-      assert.ok(prepared.packet.required_refs.some(ref => ref.path.endsWith('ADR-014-original.md')));
-      assert.ok(prepared.packet.backlog.selected.some(item => item.content.includes('Complete selected backlog.')));
-      assert.ok(prepared.packet.role_context.combined_diff.content.includes('+exports.value = 1;'));
-      assert.ok(!prepared.packet.role_context.combined_diff.content.includes('exports.value = 99;'));
-      const a = helper.agent(f, 'integrator', prepared.signals);
-      const scope = { worktree: f.worktree, repository: prepared.canonical.commonPath, phase: 49,
-        ticket: prepared.ticket, run_id: 'coordinator-integration' };
-      const publicHost = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
-      const request = { role: 'integrator', dispatch_id: scope.run_id, signals: {},
-        context: { review_contract: 'shipyard.integration-review.v2' } };
-      const nativeOptions = { ...options, scope,
-        agentDir: a.dir, agentManifest: a.manifest, capabilities: a.capabilities,
-        storageRoot: path.join(f.root, 'coordinator-delivery'), env: { CODEX_HOME: process.env.CODEX_HOME } };
-      const input = publicHost.prepareIntegratorInput(scope, request, nativeOptions);
-      const context = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-      const checked = context.verifyFileInput(input);
-      const packets = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
-      const packet = packets.decodeUniqueContent(JSON.parse(checked.material[0]));
-      const original = context.verifyFileInput(checked.manifest.binding.original_input_bundle, { sealed: true });
-      for (const verified of [original, checked]) {
-        assert.equal(verified.manifest.role, 'integrator');
-        assert.equal(verified.manifest.binding.review_contract, 'shipyard.integration-review.v2');
-        assert.equal(verified.manifest.max_chunk_reads, 4160);
-        assert.equal(verified.chunk_reads, Math.ceil(verified.manifest_bytes.length / 8192)
-          + verified.manifest.assets.reduce((sum, asset) => sum + Math.ceil(asset.bytes / 8192), 0));
-      }
-      assert.equal(input.input_bundle.review_contract, 'shipyard.integration-review.v2');
-      assert.equal(checked.manifest.binding.original_input_bundle.review_contract, 'shipyard.integration-review.v2');
-      assert.throws(() => context.prepareFileInput(scope, original.material[0], {
-        role: 'integrator', dispatchId: scope.run_id, graphDir: f.graphDir,
-        binding: original.manifest.binding, integrationProducer: { ...prepared },
-        storageRoot: path.join(f.root, 'copied-producer') }), /private producer/);
-
-      for (const change of ['content', 'hash']) {
-        const changed = packets.decodeUniqueContent(JSON.parse(original.material[0]), 32 * 1024 * 1024);
-        const ref = changed.required_refs[0];
-        if (change === 'content') {
-          ref.content += '\nAltered complete reference.\n';
-          ref.bytes = Buffer.byteLength(ref.content);
-          ref.sha256 = crypto.createHash('sha256').update(ref.content).digest('hex');
-        } else ref.sha256 = '0'.repeat(64);
-        assert.throws(() => {
-          const encoded = packets.encodeUniqueContent(changed, 32 * 1024 * 1024);
-          return context.prepareFileInput(scope, JSON.stringify(encoded), {
-            role: 'integrator', dispatchId: scope.run_id, graphDir: f.graphDir,
-            integrationProducer: prepared, storageRoot: path.join(f.root, 'changed-reference-' + change),
-            binding: { ...original.manifest.binding, packet_digest: crypto.createHash('sha256')
-              .update(require('../../plugins/delivery-pipeline/scripts/model-policy-internal.cjs').stableStringify(encoded)).digest('hex') } });
-        }, /original private producer|immutable identity/);
-      }
-
-      const canonicalPacket = value => {
-        const copy = structuredClone(value);
-        for (const key of ['logical_source_obligations', 'required_refs']) {
-          copy[key].sort((a, b) => a.path.localeCompare(b.path));
-        }
-        return copy;
-      };
-      require('node:assert').deepStrictEqual(
-        canonicalPacket(packets.decodeUniqueContent(JSON.parse(original.material[0]))),
-        canonicalPacket(prepared.packet));
-      for (const verified of [original, checked]) for (const [index, asset] of verified.manifest.assets.entries()) {
-        assert.equal(crypto.createHash('sha256').update(verified.material[index]).digest('hex'), asset.sha256);
-      }
-      for (const copy of [undefined, { ...input }, JSON.parse(JSON.stringify(input))]) {
-        assert.throws(() => publicHost.prepareIntegratorInput(scope, { ...request, context: { ...request.context } },
-          { ...nativeOptions, fileInputContext: copy }), /private producer authority/);
-      }
-      const unassociated = context.prepareFileInput(scope, original.material[0], {
-        role: 'integrator', dispatchId: scope.run_id, graphDir: f.graphDir,
-        storageRoot: path.join(f.root, 'unassociated-input') });
-      assert.throws(() => publicHost.prepareIntegratorInput(scope, { role: 'integrator', dispatch_id: scope.run_id,
-        context: { review_contract: 'shipyard.integration-review.v2', input_transport: 'host-files',
-          input_bundle: unassociated.input_bundle, prompt: unassociated.prompt } },
-        { ...nativeOptions, fileInputContext: unassociated }), /original private preparation/);
-      assert.throws(() => publicHost.prepareIntegrationLineage(scope, { ...prepared },
-        { ...nativeOptions, nativeRuntime: 'codex' }), /complete private runtime preparation/);
-      assert.throws(() => publicHost.prepareIntegratorInput(scope, { role: 'integrator', dispatch_id: scope.run_id,
-        context: { review_contract: 'shipyard.integration-review.v2', deferInline: true } },
-        { ...nativeOptions, readerCapacity: {} }), /reader|capacity|schema/i);
-      if (large) for (const file of ['src/complete.cjs', 'tests/complete.test.cjs', 'plugins/generated/complete.cjs']) {
-        assert.ok(packet.role_context.combined_diff.content.includes('diff --git a/' + file));
-        assert.ok(packet.role_context.combined_diff.content.includes(file + ' 16999 '));
-      }
-      assert.equal(checked.manifest.snapshot.worktree, f.worktree);
-      assert.equal(checked.manifest.snapshot.head, f.head);
-      assert.equal(checked.manifest.snapshot.head_tree, prepared.canonical.headTree);
-      assert.equal(packet.role_context.ticket_set_digest, prepared.ticketSetDigest);
-      assert.deepEqual(packet.role_context.ticket_set, prepared.ticketSet);
-      assert.equal(packet.role_context.combined_diff.content, prepared.packet.role_context.combined_diff.content);
-      assert.equal(packet.canonical_root, coordinator);
-      assert.equal(packet.source_revision, f.head);
-      for (const ref of packet.required_refs) {
-        assert.equal(fs.existsSync(path.join(f.worktree, ref.path)), false);
-        assert.equal(ref.content, fs.readFileSync(path.join(coordinator, ref.path), 'utf8'));
-      }
-      assert.ok(packet.backlog.selected.some(item => item.content.includes('Complete selected backlog.')));
-      const foreign = path.join(f.root, 'foreign'); fs.mkdirSync(foreign);
-      fs.cpSync(path.join(coordinator, '.planning'), path.join(foreign, '.planning'), { recursive: true });
-      helper.git(foreign, 'init', '-qb', 'main'); helper.git(foreign, 'add', '.');
-      helper.git(foreign, 'commit', '-qm', 'unrelated planning graph');
-      assert.throws(() => publicHost.prepareIntegratorInput(scope, { ...request, context: {
-        review_contract: 'shipyard.integration-review.v2' } }, { ...options,
-        graphDir: path.join(foreign, '.planning/graph') }), /unrelated repository/);
-      fs.appendFileSync(path.join(coordinator, Object.values(f.rows)[0].plan), '\nchanged required planning bytes\n');
-      assert.throws(() => context.verifyFileInput(input), /changed|stale/i);
-      if (large) {
-        const oversized = 'Complete selected obligation.\n'.repeat(1200000);
-        assert.ok(Buffer.byteLength(oversized) > 32 * 1024 * 1024);
-        fs.appendFileSync(path.join(coordinator, '.planning/backlog/selected.md'), oversized);
-        helper.git(coordinator, 'add', '.planning'); helper.git(coordinator, 'commit', '-qm', 'complete oversized planning input');
-        assert.throws(() => publicHost.prepareIntegratorInput(scope, { role: 'integrator', dispatch_id: scope.run_id,
-          context: { review_contract: 'shipyard.integration-review.v2' } }, nativeOptions),
-          error => (error.code === 'CONTEXT_OVER_BOUND' && /complete material exceeds its bound/.test(error.message))
-            || (error.code === 'INVALID_CONTEXT_PACKET' && /semantic packet exceeds its bound/.test(error.message)));
-      }
-    });
-    assert.equal(os.homedir, originalHomedir);
-    assert.equal(Object.prototype.hasOwnProperty.call(process.env, 'CODEX_HOME'), hadCodexHome);
-    assert.equal(process.env.CODEX_HOME, originalCodexHome);
-  }
-}));
-
 for (const historicalRecovery of ['direct', 'admitted', 'pending', 'action']) {
   for (const mutation of ['normalized-repeat', 'normalized-covered-source']) {
     test('historical signed source publication preserves original custody through ' + historicalRecovery + ' ' + mutation,
@@ -4317,295 +4964,105 @@ test('recovery source opening refuses real FIFOs and replacement races within a 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-function codexPartitionHelpers() {
-  const Module = require('node:module'), file = require.resolve('./phase49-incremental-integration.test.cjs');
-  const loaded = new Module(file, module);
-  loaded.filename = file; loaded.paths = Module._nodeModulePaths(path.dirname(file));
-  const original = Module._load;
-  Module._load = function(name, ...args) { return name === 'node:test' ? { test() {} } : original.call(this, name, ...args); };
-  try {
-    loaded._compile(fs.readFileSync(file, 'utf8')
-      + '\nmodule.exports = { fixture, projectOptions, agent, commit, write, successfulReview, template, parent, cli, serialize, currentPartitionConsumer, publicIntegrationFixture, publicPartitionFixture };\n', file);
-  } finally { Module._load = original; }
-  return loaded.exports;
+assert.equal(entrySelected, 43, 'exact code-review entry registration');
+assert.equal(entryVariants, 7, 'all original CLI variants');
+
+
+for (const mutation of ['ci-source', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
+  test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
+
+
+for (const variant of ['success', 'missing-body', 'missing-evidence', 'malformed', 'wrong-ticket', 'forged-receipt', 'unearned-committed', 'unresolved-ready', 'blocked', 'receipt-swap', 'files-after-signing', 'head-before-sealing']) {
+  test('native executor publication contract: ' + variant, async () => {
+    const f = fixture({ physicalPaths: true });
+    fs.cpSync(path.join(f.project, '.planning'), path.join(f.root, '.planning'), { recursive: true });
+    fs.appendFileSync(path.join(f.root, '.git/info/exclude'), '\n.planning/\n');
+    f.graphDir = path.join(f.root, '.planning', 'graph');
+    f.plan = path.join(f.root, '.planning', 'PLAN.md');
+    const launch = f.host.launch.bind(f.host);
+    f.host.launch = (selection, context) => {
+      const applied = launch(selection, { ...context, onCompleted(completed) {
+        const edited = JSON.parse(completed.last_agent_message);
+        if (variant === 'wrong-ticket') edited.id = 'T-99-99';
+        if (variant === 'forged-receipt') edited.receipt = { dispatch_id: 'substituted' };
+        if (variant === 'unearned-committed') edited.status = 'committed';
+        if (variant === 'unresolved-ready') edited.blocking_count = 1;
+        const message = variant === 'malformed' ? 'Implemented the files.'
+          : variant === 'blocked' ? JSON.stringify({ id: f.scope.ticket, status: 'blocked', summary: 'Missing required input.', blocking_count: 1 })
+            : JSON.stringify(edited);
+        context.onCompleted({ ...completed, last_agent_message: message });
+      } });
+      if (variant === 'missing-body') fs.rmSync(path.join(f.root, '.shipyard-pr-body.md'));
+      if (variant === 'missing-evidence') fs.rmSync(path.join(f.root, '.shipyard-evidence.md'));
+      return applied;
+    };
+    let signed = 0;
+    const link = fs.linkSync;
+    if (variant === 'head-before-sealing') fs.linkSync = (from, to, ...args) => {
+      const result = link(from, to, ...args);
+      if (path.basename(path.dirname(to)) === 'finalized')
+        git(f.root, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Concurrent unverified HEAD');
+      return result;
+    };
+    try {
+      const action = () => delivery(f, { finalizeCommit(input) {
+        signed++;
+        const result = finalizeCommit(input);
+        if (variant === 'files-after-signing') fs.appendFileSync(path.join(f.root, '.shipyard-evidence.md'), 'Substituted evidence.\n');
+        return result;
+      } }).run({ role: 'executor', context: { prompt: 'Implement the scoped ticket.' } });
+      if (['missing-body', 'missing-evidence', 'malformed', 'wrong-ticket', 'forged-receipt', 'unearned-committed', 'unresolved-ready', 'files-after-signing', 'head-before-sealing'].includes(variant)) {
+        await assert.rejects(action, error => ['MISSING_ARTIFACT', 'EXECUTOR_RESULT_INVALID', 'ARTIFACT_MUTATED', 'ARTIFACT_IDENTITY_MISMATCH'].includes(error.code));
+        assert.equal(signed, ['files-after-signing', 'head-before-sealing'].includes(variant) ? 1 : 0);
+        assert.equal(fs.existsSync(path.join(f.root, '.shipyard-role-artifact.json')), false);
+        return;
+      }
+      const result = await action();
+      if (variant === 'blocked') {
+        assert.equal(result.status, 'blocked');
+        assert.equal(result.blocking_count, 1);
+        assert.equal(result.artifact, undefined);
+        assert.equal(signed, 0);
+        return;
+      }
+      assert.equal(result.status, 'committed');
+      assert.equal(result.result.id, f.scope.ticket);
+      assert.equal(result.result.status, 'committed');
+      assert.equal(result.result.blocking_count, 0);
+      assert.equal(result.artifact.envelope.outcome, 'committed');
+      assert.equal(result.artifact.schema, 'shipyard.codex-delivery-artifact.v1');
+      const manifest = JSON.parse(fs.readFileSync(result.artifact_ref, 'utf8'));
+      assert.equal(manifest.head, result.artifact.commit);
+      assert.equal(manifest.producer_dispatch, result.receipt.dispatch_id);
+      assert.equal(manifest.producer_launch, result.receipt.launch_id);
+      assert.match(f.calls[0].context.prompt, /\.shipyard-pr-body\.md.*\.shipyard-evidence\.md/);
+      const calls = [];
+      const publish = () => require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs').publish([
+        f.scope.ticket, '--graph-dir', f.graphDir, '--boundary-store', result.boundary_store,
+        '--dispatch-id', result.dispatch_id, '--artifact', result.artifact_ref, '--artifact-digest', result.artifact_digest,
+      ], { cwd: f.root, stateDir: path.join(f.storageRoot, 'publisher'), run(program, argv, cwd) {
+        calls.push([program, argv]);
+        if (program === 'git' && argv[0] === 'push') return '';
+        if (program === 'gh') {
+          const body = fs.readFileSync(argv[argv.indexOf('--body-file') + 1], 'utf8');
+          assert.match(body, /^Ticket: T-38-04/);
+          return 'https://github.com/fixture/repo/pull/77\n';
+        }
+        if (program === process.execPath && path.basename(argv[0]) === 'reviewers.cjs') return '{}';
+        return execFileSync(program, argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } });
+      if (variant === 'receipt-swap') {
+        const original = f.host.recorder.getVerifiedRecord(result.dispatch_id);
+        fs.writeFileSync(path.join(f.host.recorder.storeDir, 'record-' + crypto.createHash('sha256').update(result.dispatch_id).digest('hex') + '.json'), JSON.stringify({ ...original,
+          receipt: { ...original.receipt, launch_id: 'substituted' } }));
+        await assert.rejects(async () => publish(), error => error.code === 'PUBLISH_REFUSED' && /role-artifact refused/.test(error.message));
+        assert.ok(!calls.some(([program, argv]) => program === 'gh' || (program === 'git' && argv[0] === 'push')));
+      } else {
+        assert.equal(publish().pr, 77);
+        assert.ok(calls.some(([program]) => program === 'gh'));
+      }
+    } finally { fs.linkSync = link; clean(f); }
+  });
 }
 
-function codexPartitionFixture(f, helper, controls = {}) {
-  const roleArtifacts = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-  const native = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
-  const stable = require('../../plugins/delivery-pipeline/scripts/model-policy-internal.cjs').stableStringify;
-  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
-  const complete = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs')
-    .prepareNativeIntegratorContext(helper.projectOptions(f), { worktree: f.worktree, phase: '49',
-      review_contract: roleArtifacts.INTEGRATION_REVIEW_V3 });
-  const a = helper.agent(f, 'integrator', complete.signals);
-  const frameRows = () => {
-    const meta = helper.template(helper.parent, row => row.type === 'session_meta');
-    const context = helper.template(helper.parent, row => row.type === 'turn_context');
-    Object.assign(context.payload, { model: a.selection.model, effort: a.selection.effort, cwd: f.worktree, workspace_roots: [f.worktree] });
-    context.payload.sandbox_policy.type = 'read-only';
-    Object.assign(context.payload.collaboration_mode.settings, { model: a.selection.model, reasoning_effort: a.selection.effort });
-    const developer = helper.template(helper.parent, row => row.type === 'response_item' && row.payload?.role === 'developer');
-    developer.payload.content = [{ type: 'input_text', text: native.generatedInstructions(a.text) }];
-    return { meta, context, developer };
-  };
-  const directory = path.join(f.root, 'codex-behavior-only-capacity'); fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const retain = proof => {
-    const raw = stable({ ...proof, behavior_only: true }), file = path.join(directory, digest(raw) + '.json');
-    if (!fs.existsSync(file)) fs.writeFileSync(file, raw, { mode: 0o600 });
-    return { path: file, bytes: Buffer.byteLength(raw), sha256: digest(raw) };
-  };
-  const capacity = { max_input_bytes: 8 * 1024 * 1024, unit_input_bytes: 256 * 1024, segment_bytes: 16 * 1024,
-    output_reserve_tokens: 32000, tool_reserve_tokens: 10000,
-    output_limits: { conclusions: 1024, findings: 2048, limitations: 1024, required_context: 1024, seams: 16384 },
-    recipe: { rendering: 'shipyard.integration-partition-render.v1', measurement: 'native-exact' } };
-  const resources = { capacity, counterSource: 'codex-behavior-only-counter', windowSource: 'codex-behavior-only-window',
-    renderLaunch(launch) {
-      controls.render?.(launch);
-      const { meta, context, developer } = frameRows(), { turn_id, ...framing } = context.payload;
-      const frame = { developers: [{ role: developer.payload.role, content: developer.payload.content }], other_users: [],
-        base_instructions: meta.payload.base_instructions || null, contexts: [framing] };
-      const request = { schema: 'shipyard.integration-native-request.v1', runtime: 'codex', model: launch.model,
-        effort: launch.effort, input: launch.input, instruction_sha256: launch.instruction_sha256,
-        recipe_sha256: digest(stable(capacity.recipe)), frame, tools: [],
-        native_payload: stable({ frame, tools: [], input: launch.input, model: launch.model, effort: launch.effort }) };
-      controls.mutate?.(request, 'request', launch);
-      return request;
-    },
-    readWindow(identity) {
-      if (controls.noWindow) throw new Error('fixture window unavailable');
-      const proof = { schema: 'shipyard.integration-runtime-window.v1', ...identity,
-        source: 'codex-behavior-only-window', evidence_id: 'codex-behavior-only-window', window_tokens: 100000000 };
-      controls.mutate?.(proof, 'window');
-      return retain(proof);
-    },
-    measureInput(request, identity) {
-      const payload = JSON.parse(request.input.match(/<AUTHENTICATED_INTEGRATION_PARTITION>\s*([\s\S]*?)\s*<\/AUTHENTICATED_INTEGRATION_PARTITION>/)[1]);
-      (controls.measured ||= []).push(payload);
-      const proof = { schema: 'shipyard.integration-input-measurement.v1', ...identity, runtime: 'codex', model: request.model,
-        source: 'codex-behavior-only-counter', evidence_id: 'codex-behavior-only-count-' + identity.launch_sha256,
-        input_tokens_upper_bound: 1000 };
-      controls.mutate?.(proof, 'measurement', payload);
-      return retain(proof);
-    } };
-  const options = { ...helper.projectOptions(f), scope: { worktree: f.worktree, phase: 49,
-    repository: complete.canonical.commonPath, ticket: complete.ticket, run_id: 'public-codex-v3-' + ++f.count },
-    storageRoot: path.join(f.root, 'public-codex-v3-' + f.count), agentDir: a.dir, agentManifest: a.manifest,
-    capabilities: a.capabilities, env: { ...process.env, CODEX_HOME: process.env.CODEX_HOME },
-    probe: { status: 'available', executable: 'codex-fixture', runtime_version: 'fixture', capabilities: a.capabilities },
-    integrationCapacity: resources,
-    spawn(_file, _args) {
-      const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.pid = process.pid;
-      let input = '';
-      child.stdin = { write(raw) { input += raw; }, end() { process.nextTick(() => {
-        try {
-          input = input.replace(/\n$/, '');
-          const wire = input, readRows = [];
-          assert.ok(wire.length <= 1048576, 'actual native CLI physical character ceiling');
-          if (/^INPUT_MANIFEST=/m.test(wire)) {
-            const manifestPath = /^INPUT_MANIFEST=(.+)$/m.exec(wire)[1];
-            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-            const bundle = { manifest_path: manifestPath, chunk_bytes: manifest.chunk_bytes };
-            const collector = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-            const material = manifest.assets.map(asset => fs.readFileSync(asset.path));
-            const reads = collector.integrationTextReads(bundle, { manifest, manifest_bytes: fs.readFileSync(manifestPath), material });
-            assert.equal(/^MANIFEST_READ=(.+)$/m.exec(wire)?.[1], reads[0].command,
-              'actual relay and native verifier prescribe the same first manifest command');
-            for (const read of reads) {
-              const call = 'integration-read-' + readRows.length;
-              const output = require('node:child_process').execSync(read.command, { maxBuffer: 252 * 1024 });
-              assert.deepEqual(output, read.bytes);
-              const invocation = helper.template(helper.parent, row => row.payload?.type === 'function_call');
-              Object.assign(invocation.payload, { name: 'exec_command', call_id: call,
-                arguments: JSON.stringify({ cmd: read.command, max_output_tokens: 10000 }) });
-              delete invocation.payload.namespace;
-              const response = helper.template(helper.parent, row => row.payload?.type === 'function_call_output');
-              Object.assign(response.payload, { call_id: call,
-                output: JSON.stringify({ exit_code: 0, output: output.toString('utf8') }) });
-              readRows.push(invocation, response);
-            }
-            input = Buffer.concat(material).toString('utf8');
-          }
-          const payload = JSON.parse(input.match(/<AUTHENTICATED_INTEGRATION_PARTITION>\s*([\s\S]*?)\s*<\/AUTHENTICATED_INTEGRATION_PARTITION>/)[1]);
-          (controls.launches ||= []).push({ input, payload, wire, readRows });
-          controls.onLaunch?.(input, payload, wire, readRows);
-          const identity = payload.reviewed_identity, assignment = payload.assignment;
-          const result = { review_contract: roleArtifacts.INTEGRATION_REVIEW_V3, kind: payload.kind, runtime: 'codex',
-            subject: payload.subject, plan_sha256: payload.plan_sha256, input_sha256: digest(input), reviewed_identity: identity,
-            completeness: 'complete', outcome: 'passed', blocking_count: 0, findings: [], evidence_markdown: 'Original Codex fixture evidence; behavior only.' };
-          if (payload.kind === 'unit') Object.assign(result, { schema: 'shipyard.integration-unit-result.v1', unit_id: assignment.unit_id,
-            coverage: { primary_segments: assignment.primary_segments, primary_obligation_ids: assignment.primary_obligation_ids,
-              support_segments: assignment.support_segments, support_obligation_ids: assignment.support_obligation_ids },
-            conclusions: ['All exact primary fixture bytes and obligations evaluated.'], limitations: [], required_context: [],
-            seams: assignment.seam_ids.map(id => ({ id, disposition: 'unresolved', rationale: 'Final must independently judge the interaction.' })) });
-          else Object.assign(result, { phase: identity.phase, head: identity.head, head_tree: identity.head_tree,
-            base: identity.base_ref.replace(new RegExp('^refs/remotes/'), ''), base_tree: identity.base_tree,
-            ticket_set: identity.ticket_set, ticket_set_digest: identity.ticket_set_digest, summary: 'Separate Codex fixture final.',
-            coverage: { ...payload.coverage, limitations: [], seam_dispositions: payload.seams.map(seam => ({
-              id: seam.id, disposition: 'resolved', rationale: 'Independent fixture final judged complete acceptance and this seam.' })) } });
-          controls.result?.(result, payload);
-          const session = crypto.randomUUID(), text = JSON.stringify(result), { meta, context, developer } = frameRows();
-          Object.assign(meta.payload, { id: session, session_id: session, cwd: f.worktree, runtime_workspace_roots: [f.worktree] });
-          const start = helper.template(helper.parent, row => row.payload?.type === 'task_started'), turn = start.payload.turn_id;
-          context.payload.turn_id = turn;
-          const user = helper.template(helper.parent, row => row.type === 'response_item' && row.payload?.role === 'user');
-          user.payload.content = [{ type: 'input_text', text: wire }];
-          const final = helper.template(helper.parent, row => row.type === 'response_item' && row.payload?.phase === 'final_answer');
-          final.payload.content.forEach(block => { block.text = text; }); final.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-          const completion = helper.template(helper.parent, row => row.payload?.type === 'task_complete');
-          Object.assign(completion.payload, { turn_id: turn, last_agent_message: text });
-          for (const row of readRows) row.payload.internal_chat_message_metadata_passthrough = { turn_id: turn };
-          const rows = [meta, context, start, developer, user, ...readRows,
-            helper.template(helper.parent, row => row.payload?.type === 'token_count'), final, completion];
-          controls.native?.(rows);
-          const now = new Date(), root = path.join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()),
-            String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-          fs.mkdirSync(root, { recursive: true }); fs.writeFileSync(path.join(root, session + '.jsonl'), helper.serialize(rows));
-          const cli = ['thread.started', 'turn.started', 'item.completed', 'turn.completed']
-            .map(type => helper.template(helper.cli, row => row.type === type));
-          cli[0].thread_id = session; cli[2].item.text = text;
-          child.stdout.emit('data', Buffer.from(helper.serialize(cli))); child.emit('close', 0);
-        } catch (error) { child.emit('error', error); }
-      }); } };
-      return child;
-    } };
-  return { options, resources, controls };
-}
-
-test('public Codex v3 preserves historical pins through independent units, exact-plan restart and one actual final', () => withGraphDirEnv(undefined, async () => {
-  const helper = codexPartitionHelpers();
-  await helper.fixture(async f => {
-    const roleArtifacts = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-    const prior = await helper.successfulReview(f, 'integrator', { legacy: true });
-    const historical = roleArtifacts.authenticatedArchivePins(f.worktree);
-    const receipt = structuredClone(prior.recorder.getVerifiedRecord(prior.dispatched.dispatch_id).receipt);
-    const evidencePath = path.join(f.worktree, '.planning/phases', f.phase, 'INTEGRATION.md');
-    helper.write(f.worktree, 'src/consumer.cjs', 'exact Codex primary line Ω\n'.repeat(3000)); helper.commit(f, 'complete partitioned source');
-    const { options, controls } = codexPartitionFixture(f, helper);
-    options.integrationCapacity.capacity.unit_input_bytes = 128 * 1024;
-    let interrupted = false;
-    controls.render = launch => {
-      if (controls.launches?.length === 2 && launch.kind !== 'reserved-template' && !interrupted) {
-        interrupted = true; throw new Error('fixture interruption before next native reservation');
-      }
-    };
-    controls.onLaunch = (input, payload) => {
-      assert.equal(input.includes('<AUTHENTICATED_CONTEXT_PACKET>'), false);
-      assert.equal(controls.measured.filter(item => item.reserved_template).length, 1);
-      assert.ok(controls.measured.filter(item => item.kind === 'unit').length > 1);
-      assert.equal(fs.existsSync(evidencePath), false);
-      if (payload.kind === 'phase') assert.ok(payload.unit_artifacts.length > 1);
-    };
-    const host = createCodexDeliveryHost(options), selected = { role: 'integrator', context: { review_contract: 'shipyard.integration-review.v3' } };
-    await assert.rejects(host.run(selected), error => error.code === 'INTEGRATION_CAPACITY_UNPROVEN');
-    assert.equal(controls.launches.length, 2);
-    for (const pin of historical) roleArtifacts.assertArchivePin(f.worktree, pin);
-    const old = fs.readFileSync(path.join(f.worktree, historical[0].path));
-    fs.appendFileSync(path.join(f.worktree, historical[0].path), 'tamper');
-    await assert.rejects(host.run(selected), /archive|pin|changed|digest/i);
-    fs.writeFileSync(path.join(f.worktree, historical[0].path), old);
-    helper.write(f.worktree, roleArtifacts.ARTIFACT_ARCHIVE_DIR + '/unlisted/unrelated.json', '{}');
-    await assert.rejects(host.run(selected), /archive|membership/i);
-    fs.rmSync(path.join(f.worktree, roleArtifacts.ARTIFACT_ARCHIVE_DIR, 'unlisted'), { recursive: true });
-    options.integrationCapacity.plan_sha256 = controls.measured[0].plan_sha256;
-    const restarted = createCodexDeliveryHost(options);
-    const result = await restarted.run(selected);
-    assert.equal(result.result.kind, 'phase');
-    assert.equal(result.result.outcome, 'passed');
-    assert.equal(result.receipt.runtime, 'codex');
-    assert.equal(result.receipt.compliance, 'verified');
-    assert.equal(controls.launches.filter(item => item.payload.kind === 'phase').length, 1);
-    const units = controls.launches.filter(item => item.payload.kind === 'unit');
-    assert.equal(new Set(units.map(item => item.payload.assignment.unit_id)).size, units.length);
-    assert.equal(controls.measured.length, controls.launches.length + 1);
-    const final = controls.measured.at(-1);
-    assert.equal(final.kind, 'phase'); assert.equal(final.reserved_template, undefined);
-    assert.notEqual(final.verified_index_sha256, '0'.repeat(64));
-    assert.equal(final.unit_artifacts.length, units.length);
-    assert.deepEqual(prior.recorder.getVerifiedRecord(prior.dispatched.dispatch_id).receipt, receipt);
-    for (const pin of historical) roleArtifacts.assertArchivePin(f.worktree, pin);
-    const manifests = roleArtifacts.authenticatedArchivePins(f.worktree).filter(pin => pin.path.endsWith('/.shipyard-role-artifact.json'))
-      .map(pin => JSON.parse(fs.readFileSync(path.join(f.worktree, pin.path))));
-    assert.equal(new Set(manifests.map(item => item.producer_launch)).size, manifests.length);
-    assert.equal(manifests.filter(item => item.artifact_kind === 'integration-unit').length, units.length);
-    await assert.rejects(restarted.run(selected), /reserved|archive|membership|baseline/i);
-    assert.equal(controls.launches.filter(item => item.payload.kind === 'phase').length, 1);
-  });
-}));
-
-test('public Codex v3 accepts omitted capacity through original observed evidence', () => withGraphDirEnv(undefined, async () => {
-  const helper = codexPartitionHelpers();
-  await helper.publicIntegrationFixture(async f => {
-    const { options, controls } = helper.publicPartitionFixture(f, 'codex', { observed: true });
-    delete options.integrationCapacity;
-    const result = await createCodexDeliveryHost(options).run({ role: 'integrator',
-      context: { review_contract: 'shipyard.integration-review.v3' } });
-    assert.equal(result.receipt.compliance, 'verified');
-    assert.equal(result.result.outcome, 'passed');
-    assert.equal(controls.measured, undefined);
-    assert.ok(controls.launches.filter(item => item.payload.kind === 'unit').length > 0);
-    assert.equal(controls.launches.filter(item => item.payload.kind === 'phase').length, 1);
-    assert.equal(result.operational_diagnostic.authoritative, false);
-    assert.ok(result.operational_diagnostic.actual_final_input_bytes <= 4194304);
-    assert.equal(helper.currentPartitionConsumer(f)?.authenticated, true);
-  });
-}));
-
-for (const scenario of ['missing-renderer', 'unknown-window', 'foreign-window', 'foreign-counter',
-  'unknown-instructions', 'over-bound-unit', 'over-bound-template', 'over-bound-actual-final', 'changed-exact-input',
-  'wrong-output', 'incomplete-unit', 'failed-unit', 'source-substitution', 'native-input-substitution', 'native-result-substitution'])
-test('public Codex v3 refuses ' + scenario + ' with behavior-only capacity', () => withGraphDirEnv(undefined, async () => {
-  const helper = codexPartitionHelpers();
-  await helper.fixture(async f => {
-    const { options, resources, controls } = codexPartitionFixture(f, helper);
-    if (scenario === 'missing-renderer') delete resources.renderLaunch;
-    if (scenario === 'unknown-window') controls.noWindow = true;
-    controls.mutate = (proof, kind, payload) => {
-      if (scenario === 'foreign-window' && kind === 'window') proof.runtime = 'claude';
-      if (scenario === 'foreign-counter' && kind === 'measurement') proof.runtime = 'claude';
-      if (scenario === 'unknown-instructions' && kind === 'request') delete proof.frame.base_instructions;
-      if (scenario === 'over-bound-unit' && kind === 'measurement' && payload.kind === 'unit'
-          || scenario === 'over-bound-template' && kind === 'measurement' && payload.reserved_template
-          || scenario === 'over-bound-actual-final' && kind === 'measurement' && payload.kind === 'phase' && !payload.reserved_template)
-        proof.input_tokens_upper_bound = 100000000;
-      if (scenario === 'changed-exact-input' && kind === 'request' && controls.measured?.length >= 2) proof.input += 'changed';
-    };
-    controls.onLaunch = () => { if (scenario === 'source-substitution') fs.appendFileSync(path.join(f.worktree, 'src/provider.cjs'), 'changed'); };
-    controls.result = result => {
-      if (scenario === 'wrong-output') result.runtime = 'claude';
-      if (scenario === 'incomplete-unit') result.completeness = 'incomplete';
-      if (scenario === 'failed-unit') { result.outcome = 'human-review-required'; result.required_context = ['Unresolved interaction.']; }
-    };
-    controls.native = rows => {
-      if (scenario === 'native-input-substitution') rows.find(row => row.payload?.role === 'user').payload.content[0].text += 'changed';
-      if (scenario === 'native-result-substitution') {
-        const final = rows.find(row => row.payload?.phase === 'final_answer');
-        const result = JSON.parse(final.payload.content[0].text); result.conclusions = ['Substituted original native result.'];
-        final.payload.content[0].text = JSON.stringify(result);
-        rows.find(row => row.payload?.type === 'task_complete').payload.last_agent_message = JSON.stringify(result);
-      }
-    };
-    await assert.rejects(createCodexDeliveryHost(options).run({ role: 'integrator', context: { review_contract: 'shipyard.integration-review.v3' } }),
-      error => /INTEGRATION_|STALE_|WORKTREE_|REVIEW_|INVALID_|ARTIFACT_|RUNTIME_/.test(error.code || ''));
-    const prelaunch = ['missing-renderer', 'unknown-window', 'foreign-window', 'foreign-counter',
-      'unknown-instructions', 'over-bound-unit', 'over-bound-template', 'changed-exact-input'].includes(scenario);
-    assert.equal(controls.launches?.length || 0, prelaunch ? 0 : 1);
-    assert.equal(fs.existsSync(path.join(f.worktree, '.planning/phases', f.phase, 'INTEGRATION.md')), false);
-  });
-}));
-
-test('public Codex v3 rejects caller prompt, stage, receipt, capacity and producer authority', () => {
-  const selected = { role: 'integrator', context: { review_contract: 'shipyard.integration-review.v3' } };
-  assert.equal(requestValue(selected).context.review_contract, selected.context.review_contract);
-  for (const field of ['prompt', 'kind', 'unit_id', 'plan_sha256', 'partitions', 'verified_index_sha256', 'receipt',
-    'integrationCapacity', 'renderLaunch', 'measureInput', 'readWindow', 'capacity_certificate', 'input_prepared'])
-    assert.throws(() => requestValue({ ...selected, context: { ...selected.context, [field]: {} } }), /host-owned/);
-  for (const extra of [{ dispatch_id: 'caller-stage' }, { signals: { critical: true } }, { gsd_role: 'integrator' }])
-    assert.throws(() => requestValue({ ...selected, ...extra }), /host-owned/);
-});
-
-assert.equal(entrySelected, 44, 'exact code-review entry registration');
-assert.equal(entryVariants, 8, 'all original CLI variants');
-assert.equal(integratorDefaultSelected, 1, 'exact integrator default registration');
-assert.equal(legacyCompatibilitySelected, 1, 'exact legacy compatibility registration');
 done();

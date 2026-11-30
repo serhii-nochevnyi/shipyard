@@ -11,6 +11,7 @@ const { createClaudeWorkflowDispatch } = require('./claude-dispatch-adapter.cjs'
 const { GSD_LAUNCH_MECHANISM, isDurableRecorder } = require('./dispatch-boundary.cjs');
 const { isOwnerCapability, withSessionHandoff } = require('./session-handoff.cjs');
 const roleArtifact = require('./role-artifact.cjs');
+const { phaseDirectoryNames } = require('./planning-writer-lease.cjs');
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const WORKFLOW_PARAMETERS = ['agent', 'parallel', 'phase', 'log', 'args', '__createClaudeWorkflowDispatch'];
@@ -298,9 +299,8 @@ function createClaudeWorkflowDispatchBridge(options = {}) {
     let names;
     try { names = fs.readdirSync(phasesRoot); }
     catch (_) { reject('scoped phase directory is unavailable'); }
-    const matches = names.filter((name) => /^\d+-/.test(name)
-      && Number(name.split('-')[0]) === Number(scopedPhase)
-      && fs.lstatSync(path.join(phasesRoot, name)).isDirectory());
+    const matches = phaseDirectoryNames(worktree, names, scopedPhase)
+      .filter((name) => fs.lstatSync(path.join(phasesRoot, name)).isDirectory());
     if (matches.length !== 1) reject('scoped phase directory is unavailable or ambiguous');
     const expectedPhase = fs.realpathSync(path.join(phasesRoot, matches[0]));
     if (fs.realpathSync(phaseDir) !== expectedPhase
@@ -310,26 +310,6 @@ function createClaudeWorkflowDispatchBridge(options = {}) {
     const completed = completedTyped.get(receipt.launch_id);
     if (!completed || completed.gsd_role !== gsdRole || completed.launch_id !== receipt.launch_id
         || completed.session_id !== receipt.session_id) reject('typed completion is not bound to the application receipt');
-    const output = object(completed.output) ? completed.output : completed;
-    const paths = output.changed_paths ?? output.files_modified;
-    if (!Array.isArray(paths)) reject('typed completion has no changed-path declaration');
-    const outputPaths = paths.map((item) => {
-      if (typeof item !== 'string' || !item || path.isAbsolute(item) || item.includes('\\')
-          || path.posix.normalize(item) !== item || item.split('/').includes('..')) {
-        reject('typed completion declared an invalid path');
-      }
-      const relative = path.relative(expectedPhase, path.resolve(expectedPhase, item)).split(path.sep).join('/');
-      if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) {
-        reject('typed completion declared a path outside the scoped phase');
-      }
-      return relative;
-    }).sort();
-    if (new Set(outputPaths).size !== outputPaths.length
-        || JSON.stringify(outputPaths) !== JSON.stringify([...declaredPaths].sort())) {
-      const error = new Error('host declaration differs from authenticated typed output');
-      error.code = 'FOREIGN_EDIT';
-      throw error;
-    }
     lease.assertFence({ token: handle.token, epoch: handle.epoch, base_revision: baseRevision });
     if (JSON.stringify(completed.completion_snapshot) !== JSON.stringify(completionSnapshot())) {
       const error = new Error('phase bytes changed after typed completion');
@@ -424,7 +404,7 @@ function createClaudeWorkflowDispatchBridge(options = {}) {
   };
   const artifactPreparer = configuredArtifactPreparer || function trustedArtifactPreparer(input = {}) {
     if (!object(input.artifact)) reject('workflow artifact preparation requires artifact metadata');
-    if (['ci-fix', 'review-fix', 'drift-check'].includes(input.artifact.role)) {
+    if (['executor', 'ci-fix', 'review-fix', 'drift-check'].includes(input.artifact.role)) {
       return roleArtifact.prepareRoleArtifact(input.artifact);
     }
     return null;

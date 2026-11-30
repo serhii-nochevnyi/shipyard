@@ -71,7 +71,7 @@ function fixture(t) {
   const options = { scope, graphDir, storageRoot: path.join(temp, 'host'),
     env: { CODEX_HOME: path.join(temp, 'codex') },
     probe: { status: 'available', executable: 'controlled-codex', capabilities: {
-      supportedModels: ['gpt-6.1-sol'], supportedEfforts: ['low'],
+      supportedModels: ['gpt-6.2-sol'], supportedEfforts: ['low'],
     } },
     spawn(program, argv) {
       const call = { program, argv, prompt: '' };
@@ -111,19 +111,17 @@ test('real native executor prompt assigns pinned exact host argv before launch w
   assert.deepEqual(assignment.commands.map(({ argv, profile }) => ({ argv, profile })), allowList.map(({ argv, profile }) => ({ argv, profile })));
   assert.match(prompt, /diagnostic data.*assertion authority/i);
   assert.match(prompt, /Historical GPG cause remains unknown/);
+  assert.doesNotMatch(prompt, /unapproved commands/);
+  assert.match(prompt, /invalid commands and unknown profiles remain HOLD/);
   assert.equal(f.git('status', '--porcelain'), '');
 });
 
-test('altered argv, unknown profile and absent exact admission refuse before native dispatch', async (t) => {
+test('unknown profiles refuse before native dispatch', async (t) => {
   const f = fixture(t);
-  for (const entries of [null, [], [{ argv: hostArgv.slice(0, -1), profile: 'host' }],
-    allowList.map((entry) => ({ ...entry, profile: 'unknown' }))]) {
+  for (const entries of [allowList.map((entry) => ({ ...entry, profile: 'unknown' }))]) {
     await assert.rejects(() => f.run({}, { verificationAllowList: entries }),
       (error) => error.code === 'VERIFICATION_FAILED' && error.status === 'hold');
   }
-  fs.appendFileSync(f.plan, '- `node unapproved.cjs`\n');
-  await assert.rejects(() => f.run({ plan_sha256: digest(fs.readFileSync(f.plan)) }),
-    (error) => error.code === 'VERIFICATION_FAILED' && error.status === 'hold');
   assert.equal(f.calls.length, 0);
 });
 
@@ -142,10 +140,15 @@ test('PLAN, approval or candidate changes after assignment refuse before host as
   for (const mutation of ['plan', 'approval', 'head', 'scope']) {
     const f = fixture(t);
     const captured = [];
+    fs.appendFileSync(path.join(f.root, '.git', 'info', 'exclude'), '\n.shipyard-pr-body.md\n.shipyard-evidence.md\n');
     const host = { scope: f.options.scope, capabilities: f.options.probe.capabilities,
       recorder: createDurableRecorder(path.join(f.temp, 'controlled-receipts')),
       launch(selection, context) {
         captured.push(context);
+        fs.writeFileSync(path.join(f.root, '.shipyard-pr-body.md'), 'Assignment test.\n');
+        fs.writeFileSync(path.join(f.root, '.shipyard-evidence.md'), 'Host verification pending.\n');
+        context.onCompleted({ launch_id: 'controlled-assignment-launch',
+          last_agent_message: JSON.stringify({ id: 'T-47-04', status: 'ready', summary: 'Assignment test', blocking_count: 0 }) });
         fs.writeFileSync(path.join(f.root, 'owned.txt'), 'changed\n');
         if (mutation === 'plan') fs.appendFileSync(f.plan, '# changed after assignment\n');
         if (mutation === 'approval') fs.writeFileSync(path.join(f.project, '.planning', 'config.json'), '{}');
@@ -168,5 +171,20 @@ test('PLAN, approval or candidate changes after assignment refuse before host as
     assert.equal(captured.length, 1);
     assert.equal(captured[0].verification_assignment.plan_sha256, digest(planText));
     assert.deepEqual(captured[0].verification_assignment.commands[1].argv, hostArgv);
+  }
+});
+
+test('new PLAN commands are assigned to sandbox before native dispatch without allowlist approval', async (t) => {
+  for (const entries of [null, [], [{ argv: ['node'], profile: 'host' }]]) {
+    const f = fixture(t);
+    fs.appendFileSync(f.plan, '- `node new-test.cjs`\n- `sh check.sh`\n');
+    await assert.rejects(() => f.run({ plan_sha256: digest(fs.readFileSync(f.plan)) },
+      { verificationAllowList: entries }), { code: 'RUNTIME_UNAVAILABLE' });
+    assert.equal(f.calls.length, 1);
+    const assignment = JSON.parse(/<HOST-VERIFICATION-ASSIGNMENT>\n(.*?)\n<\/HOST-VERIFICATION-ASSIGNMENT>/s.exec(f.calls[0].prompt)[1]);
+    assert.equal(assignment.commands.length, 4);
+    assert.ok(assignment.commands.every((command) => command.profile === 'sandbox'));
+    assert.deepEqual(assignment.commands[2].argv, ['node', 'new-test.cjs']);
+    assert.deepEqual(assignment.commands[3].argv, ['sh', 'check.sh']);
   }
 });

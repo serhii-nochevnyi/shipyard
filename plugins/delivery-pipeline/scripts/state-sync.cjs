@@ -71,6 +71,7 @@ const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resol
 // verdict the board and the guard must agree on cannot be held by three copies.
 const { readGate } = require(path.join(__dirname, 'gate-trailer.cjs'));
 const { nonPrimaryParents, landedInEpic } = require(path.join(__dirname, 'diamond-parents.cjs'));
+const { retiredEpicProof, retiredEpicBase } = require(path.join(__dirname, 'ticket-base.cjs'));
 const { readCapacitySnapshot } = require(path.join(__dirname, 'capacity-lease.cjs'));
 
 function currentReviewAdmission(input) {
@@ -80,10 +81,10 @@ function currentReviewAdmission(input) {
 module.exports = Object.freeze({ currentReviewAdmission });
 
 if (require.main === module) {
-const ROOT = process.cwd();
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const PROJECTION_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GSD_SYNC_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = path.join(ROOT, '.planning', 'graph');
+const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
+const ROOT = path.resolve(GRAPH_DIR, '..', '..');
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
 const STATE = path.join(GRAPH_DIR, 'delivery-state.json');
 const FRONT = path.join(GRAPH_DIR, 'delivery-front.json');
@@ -706,12 +707,14 @@ function verifiesPriorLandedPr(before, candidate) {
 function previousEpicProof(phase, repo, branch) {
   const candidates = Object.entries(tickets)
     .filter(([, ticket]) => String(ticket.phase) === String(phase) && repoOf(ticket) === repo && ticket.epic === branch)
-    .map(([id]) => prev[id] && prev[id].epic_pr)
+    .flatMap(([id]) => (prev[id] ? [prev[id].epic_pr, prev[id].epic_retired] : []))
     .filter((proof) => proof && Number.isSafeInteger(proof.number) && proof.branch === branch);
-  const rowProof = candidates.find((proof) => proof.state === 'MERGED') || candidates[0];
+  const rowProof = candidates.find((proof) => proof.state === 'MERGED' && validMergeSha(proof.merge_sha))
+    || candidates.find((proof) => proof.state === 'MERGED') || candidates[0];
   if (rowProof) return rowProof;
   const front = previousFront.epics && previousFront.epics[epicKey(phase, repo)];
   const pr = front && front.pr;
+  const frontMergeSha = mergeShaOf(pr);
   return pr && Number.isSafeInteger(pr.number) && front.branch === branch
     ? {
       number: pr.number,
@@ -719,6 +722,7 @@ function previousEpicProof(phase, repo, branch) {
       state: pr.state,
       base: pr.baseRefName || front.base,
       landed: front.landed === true,
+      ...(frontMergeSha ? { merge_sha: frontMergeSha } : {}),
     }
     : null;
 }
@@ -876,14 +880,11 @@ for (const [id, t] of Object.entries(tickets)) {
           if (admitted && (admitted.architecture.head !== pr.headRefOid || admitted.architecture.base_commit !== pr.baseRefOid))
             throw new Error('current review subject differs from the synchronization observation');
           entry.authenticated_architecture = admitted?.architecture.verdict || null;
-          entry.authenticated_integration = admitted?.integration || null;
-          entry.review_owed = { architecture: !entry.authenticated_architecture, integration: !entry.authenticated_integration };
         } catch {
-          entry.authenticated_architecture = null; entry.authenticated_integration = null;
-          entry.review_owed = { architecture: true, integration: true };
+          entry.authenticated_architecture = null;
         }
       } else {
-        delete entry.authenticated_architecture; delete entry.authenticated_integration; delete entry.review_owed;
+        delete entry.authenticated_architecture;
       }
       if (t.human_checkpoint === true && t.checkpoint === 'review') {
         Object.assign(entry, reviewCheckpointObservation(pr, repo));
@@ -959,6 +960,8 @@ for (const [id, t] of Object.entries(tickets)) {
 // Keyed per phase AND repo: one epic NAME per phase, but a separate branch (and
 // integration PR) in every repository the phase touches. `epicKey` comes from
 const epicInfo = {};
+const retiredEpics = new Map();
+const UNDELIVERED = new Set(['pending', 'branched']);
 if (mode === 'epic-stacked') {
   for (const [phase, e] of Object.entries(epics)) {
     const phaseRepos = Array.isArray(e.repos) && e.repos.length
@@ -1017,11 +1020,20 @@ if (mode === 'epic-stacked') {
               state: candidate.state,
               base: candidate.baseRefName,
               landed: false,
+              ...(mergeShaOf(candidate) ? { merge_sha: mergeShaOf(candidate) } : {}),
             }))[0] || null;
         }
       }
-      if (!observedPr && proof && proof.state === 'MERGED' && proof.base === base) {
-        previousPr = { number: proof.number, state: 'MERGED', headRefName: e.branch, baseRefName: base };
+      const retirementWanted = Object.entries(tickets).some(([id, ticket]) => {
+        if (String(ticket.phase) !== String(phase) || repoOf(ticket) !== repo || ticket.epic !== e.branch || !state[id]) return false;
+        const parent = ticket.primary_parent && repoOf(tickets[ticket.primary_parent]) === repo ? ticket.primary_parent : null;
+        if (parent && (!state[parent] || state[parent].status !== 'merged')) return false;
+        return UNDELIVERED.has(state[id].status) || (state[id].status === 'pr-open' && state[id].pr_base === base);
+      });
+      if (!observedPr && proof && proof.state === 'MERGED' && proof.base === base
+          && (validMergeSha(proof.merge_sha) || !retirementWanted || !rd.available)) {
+        previousPr = { number: proof.number, state: 'MERGED', headRefName: e.branch, baseRefName: base,
+          ...(validMergeSha(proof.merge_sha) ? { mergeCommit: { oid: proof.merge_sha } } : {}) };
       } else if (!observedPr && proof && rd.available && !FULL_SYNC) {
         listingStats.lookedUp += 1;
         const refreshed = prForNumber(repo, proof.number);
@@ -1039,8 +1051,12 @@ if (mode === 'epic-stacked') {
       }
       epicInfo[epicKey(phase, repo)] = { phase: String(phase), repo, branch: e.branch, base, exists, ahead, pr, landed, landed_reason: landedReason,
         architecture: architectureTarget({ base: pr?.baseRefName || base, integrationBranch: base }),
-        authenticated_architecture: admitted?.architecture.verdict || null, authenticated_integration: admitted?.integration || null,
-        review_owed: { architecture: !admitted?.architecture.ready, integration: !admitted?.integration } };
+        authenticated_architecture: admitted?.architecture.verdict || null };
+      const retirement = pr && pr.headRefName === e.branch && pr.baseRefName === base
+        && !rd.prs.some((candidate) => candidate.state === 'OPEN' && candidate.headRefName === e.branch)
+        ? { number: pr.number, branch: e.branch, state: pr.state, base, merge_sha: mergeShaOf(pr) }
+        : null;
+      if (retiredEpicProof(retirement, e.branch)) retiredEpics.set(epicKey(phase, repo), retirement);
     }
   }
 }
@@ -1063,6 +1079,7 @@ for (const [id, ticket] of Object.entries(tickets)) {
       base: info.base,
       landed: info.landed === true,
     };
+    if (pr.state === 'MERGED' && mergeShaOf(pr)) entry.epic_pr.merge_sha = mergeShaOf(pr);
   } else {
     delete entry.epic_pr;
   }
@@ -1084,7 +1101,6 @@ const phaseLanded = (phase, repo) => {
 // `ready` is computed for every not-yet-delivered status, `branched` included:
 // a branch pushed without a PR is unfinished work, and leaving it out of the
 // actionable front made a run declare "fixpoint" while a ticket sat idle.
-const UNDELIVERED = new Set(['pending', 'branched']);
 for (const [id, t] of Object.entries(tickets)) {
   if (skippedLanded.has(id)) continue;
   const s = state[id];
@@ -1229,6 +1245,21 @@ for (const [id, t] of Object.entries(tickets)) {
       s.base_reason = `${pp} is ${ppState.status} — cascade off ${ppBranch}; the sentinel retargets this PR onto ${t.epic} when ${pp} lands`;
     }
     s.epic = t.epic;
+    const retirement = retiredEpics.get(epicKey(t.phase, repoOf(t)));
+    const retiredArm = !pp || (ppState && ppState.status === 'merged');
+    if (retirement && retiredArm && s.base === t.epic) {
+      const integ = (repoData.get(repoOf(t)) || {}).defaultBranch || DEFAULT_BRANCH;
+      const candidate = { ...s, integration_branch: integ, epic_retired: retirement };
+      const retiredBase = retiredEpicBase(t, candidate, pp ? ppState : null);
+      if (retiredBase) {
+        s.base = retiredBase;
+        s.integration_branch = integ;
+        s.epic_retired = retirement;
+        s.base_reason = `${t.epic} landed on ${retiredBase} via PR #${retirement.number} (merge ${retirement.merge_sha})`
+          + (s.status === 'pr-open' ? ` and PR #${s.pr} already targets ${retiredBase}` : ` and ${id} has no open PR yet`)
+          + ` — the base is ${retiredBase}` + (pp ? `; ${pp} stays merged into ${ppState.merged_into}` : '');
+      }
+    }
     if (diamond.length && blockers.length === 0) {
       s.base_merge = t.epic;
       s.base_reason += `; ticket-worktree.sh create merges ${t.epic} in for non-primary parent(s) ${diamond.join(', ')}`;
@@ -1573,7 +1604,7 @@ if (epicNotice) console.log(`note: ${epicNotice}`);
 for (const n of notices) console.log(`⚠ ${n}`);
 console.log(`PR listing: listed_open=${listingStats.listedOpen}, looked_up=${listingStats.lookedUp}, skipped_landed=${listingStats.skippedLanded}`);
 console.log(`integration mode: ${mode}${mode === 'epic-stacked' ? ` (→ ${DEFAULT_BRANCH} via epic)` : ` (→ ${DEFAULT_BRANCH})`} [base from ${DEFAULT_BRANCH_SOURCE}]`);
-console.log(`model policy: ${cfg.model_policy} | workflow: ${cfg.use_workflow === false ? 'forced-off' : 'auto'} | max attempts: ${cfg.max_attempts}`);
+console.log(`model policy: ${cfg.model_policy} | max attempts: ${cfg.max_attempts}`);
 // The `⚠ config: … INVALID …` line comes from the warnings loop above (loadConfig
 // composes it, so the board and every other reader quote one sentence). This line
 // carries the CONSEQUENCE, and the epic-stacked note below it must not fire on an

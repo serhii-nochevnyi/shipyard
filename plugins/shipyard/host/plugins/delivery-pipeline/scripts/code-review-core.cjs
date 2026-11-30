@@ -4,6 +4,28 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const CONTRACT_ID = 'shipyard.phase-code-review.v1';
 const ROUND_CAP = 3;
+const ROUND_CEILING = 5;
+const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
+const PART_MAX_BYTES = 32 * 1024;
+const PART_LIMITS = Object.freeze({ summaryBytes: 2048, textBytes: 1024, items: 128 });
+const RESULT_MAX_BYTES = 128 * 1024;
+const RESULT_BOUND = `Return the whole JSON object, evidence_markdown included, within ${RESULT_MAX_BYTES} UTF-8 bytes (128 KiB).`;
+// @contract: maxLength counts code points of up to 4 UTF-8 bytes, so a schema-valid part passes the byte checks.
+const codePoints = bytes => Math.floor(bytes / 4);
+const PART_SCHEMA = Object.freeze({ type: 'object', required: ['part', 'review_completeness', 'limitations', 'unresolved_sources', 'summary', 'findings'],
+  properties: { part: { type: 'string' }, review_completeness: { enum: ['complete', 'incomplete'] },
+    summary: { type: 'string', maxLength: codePoints(PART_LIMITS.summaryBytes) },
+    limitations: { type: 'array', maxItems: PART_LIMITS.items, items: { type: 'string', maxLength: codePoints(PART_LIMITS.textBytes) } },
+    unresolved_sources: { type: 'array', maxItems: PART_LIMITS.items, items: { type: 'string', maxLength: codePoints(PART_LIMITS.textBytes) } },
+    findings: { type: 'array', maxItems: PART_LIMITS.items, items: { type: 'object' } } } });
+const PART_BOUNDS = `summary is a short synopsis of at most ${PART_LIMITS.summaryBytes} UTF-8 bytes (${codePoints(PART_LIMITS.summaryBytes)} characters always fit); `
+  + `put evidence and detail in findings, never in summary. limitations and unresolved_sources hold at most ${PART_LIMITS.items} non-empty strings `
+  + `of at most ${PART_LIMITS.textBytes} UTF-8 bytes each; findings holds at most ${PART_LIMITS.items} entries.`;
+// @contract: limitations name only obstacles to the assigned scope; complete requires both lists empty.
+const COMPLETENESS_RULE = 'limitations lists only obstacles that kept you from verifying your assigned scope, such as an unread path, '
+  + 'diff slice or source. Boundaries of this read-only role are not limitations: say in summary that the review was static, that tests '
+  + 'or CI were not run, that runtime, deployed or separate acceptance was not checked, or that paths outside your scope were not '
+  + 'reviewed. review_completeness complete requires empty limitations and unresolved_sources; otherwise return incomplete.';
 const SOURCE_MAX_BYTES = 2 * 1024 * 1024;
 const SEVERITIES = Object.freeze(['BLOCKER', 'WARNING', 'INFO']);
 const VERDICTS = Object.freeze(['pass', 'needs-fix', 'incomplete']);
@@ -12,9 +34,28 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const bounded = (value, max = 1024) => typeof value === 'string' && value.trim() !== '' && Buffer.byteLength(value) <= max;
 function fail(code, message) { throw Object.assign(new Error(message), { code }); }
+function textRefusal(value, label, max) {
+  if (typeof value !== 'string' || value.trim() === '') return `${label} must be a non-empty string`;
+  const bytes = Buffer.byteLength(value);
+  return bytes > max ? `${label} is ${bytes} UTF-8 bytes; the limit is ${max} bytes` : null;
+}
 function requireText(value, label, max = 1024) {
-  if (!bounded(value, max)) fail('INVALID_RESULT', `${label} must be a non-empty string of at most ${max} bytes`);
+  const refusal = textRefusal(value, label, max);
+  if (refusal) fail('INVALID_RESULT', refusal);
   return value;
+}
+// @contract: a part-format refusal names the field, its size and the limit; only these refusals may be retried.
+function partFormat(message) { throw Object.assign(new Error(message), { code: 'INVALID_RESULT', partFormat: true }); }
+function validateReviewExtension(value, round) {
+  if (value === null || value === undefined) {
+    if (round > ROUND_CAP) fail('INVALID_RESULT', 'invalid review extension');
+    return;
+  }
+  const field = (key, max) => typeof value[key] === 'string' && bounded(value[key], max) && !/[\x00-\x1f\x7f]/.test(value[key]);
+  if (round <= ROUND_CAP || !object(value) || Object.keys(value).sort().join() !== 'at,operator,reason'
+      || !field('operator', 128) || !field('reason', 200) || !field('at', 24)
+      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) || !Number.isFinite(Date.parse(value.at)) || new Date(value.at).toISOString() !== value.at)
+    fail('INVALID_RESULT', 'invalid review extension');
 }
 function contractDigest(referenceDigest) { return hash(CONTRACT_ID + '\n' + referenceDigest); }
 function normalizeSourceLine(text) { return text.normalize('NFC').replace(/\s+/gu, ' ').trim(); }
@@ -31,6 +72,23 @@ function lineIdentity({ path: file, lineText, ordinal }) {
     fail('INVALID_RESULT', 'a source identity requires a path, non-empty source line and positive ordinal');
   return hash([normalized, normalizeSourceLine(lineText), String(ordinal)].join('\n'));
 }
+const sourceIndexes = new WeakMap();
+function indexSource(readSource, file, source) {
+  const byFile = sourceIndexes.get(readSource) || sourceIndexes.set(readSource, new Map()).get(readSource);
+  let index = byFile.get(file);
+  if (index?.source !== source) {
+    if (Buffer.byteLength(source) > SOURCE_MAX_BYTES || source.includes('\0')) return null;
+    const lines = source.split('\n'), counts = new Map();
+    if (source.endsWith('\n')) lines.pop();
+    const rows = lines.map(raw => {
+      const text = normalizeSourceLine(raw), rank = (counts.get(text) || 0) + 1;
+      counts.set(text, rank);
+      return { text, rank };
+    });
+    byFile.set(file, index = { source, rows, counts });
+  }
+  return index;
+}
 function resolveCitation({ path: file, line, quotedText, readSource }) {
   const missing = { citation: 'missing', identity: null, line_text: null, occurrence: null, occurrences: null };
   const normalized = normalizeCitedPath(file);
@@ -38,22 +96,14 @@ function resolveCitation({ path: file, line, quotedText, readSource }) {
   let source;
   try { source = readSource(normalized); } catch { return missing; }
   if (Buffer.isBuffer(source)) source = source.toString('utf8');
-  if (typeof source !== 'string' || Buffer.byteLength(source) > SOURCE_MAX_BYTES || source.includes('\0')) return missing;
-  const lines = source.split('\n');
-  if (source.endsWith('\n')) lines.pop();
-  if (line > lines.length) return missing;
-  const text = normalizeSourceLine(lines[line - 1]);
+  const index = typeof source === 'string' && indexSource(readSource, normalized, source);
+  if (!index || line > index.rows.length) return missing;
+  const { text, rank } = index.rows[line - 1];
   if (!text || Buffer.byteLength(text) > 1024) return missing;
   if (typeof quotedText === 'string' && quotedText.length > 0 && normalizeSourceLine(quotedText) !== text)
     return { ...missing, citation: 'unmatched' };
-  let ordinal = 0, count = 0;
-  for (let index = 0; index < lines.length; index++) {
-    if (normalizeSourceLine(lines[index]) !== text) continue;
-    count++;
-    if (index < line) ordinal++;
-  }
-  return { citation: 'resolved', line_text: text, occurrence: ordinal, occurrences: count,
-    identity: lineIdentity({ path: normalized, lineText: text, ordinal }) };
+  return { citation: 'resolved', line_text: text, occurrence: rank, occurrences: index.counts.get(text),
+    identity: lineIdentity({ path: normalized, lineText: text, ordinal: rank }) };
 }
 function createSourceReader({ git, head }) {
   const cache = new Map();
@@ -86,10 +136,139 @@ function boundedList(value, label) {
     fail('INVALID_RESULT', `${label} must have at most 128 strings of at most 1024 bytes`);
   return value;
 }
-function normalizeResult(result, { round, scope, priorFindings = [], readSource } = {}) {
+function changePath(change) { return change.new_path ?? change.old_path; }
+function pathGroups(changes, budget) {
+  const weight = change => 1 + (change.additions ?? 0) + (change.deletions ?? 0);
+  const directories = new Map();
+  for (const change of [...changes].sort((a, b) => changePath(a) < changePath(b) ? -1 : changePath(a) > changePath(b) ? 1 : 0)) {
+    const directory = path.posix.dirname(changePath(change));
+    directories.set(directory, [...(directories.get(directory) || []), change]);
+  }
+  const groups = [];
+  let open = null;
+  const place = items => {
+    const size = items.reduce((sum, change) => sum + weight(change), 0);
+    if (open && open.size + size <= budget) { open.changes.push(...items); open.size += size; }
+    else groups.push(open = { changes: [...items], size });
+  };
+  for (const items of directories.values()) {
+    if (items.reduce((sum, change) => sum + weight(change), 0) <= budget) place(items);
+    else for (const change of items) place([change]);
+  }
+  return groups.map((group, index) => ({ id: 'part-' + (index + 1), ordinal: index + 1, changes: group.changes,
+    paths: [...new Set(group.changes.flatMap(change => change.paths))].sort() }));
+}
+function assertPathPartition(changes, parts) {
+  const expected = changes.flatMap(change => change.paths).sort(), actual = parts.flatMap(part => part.paths).sort();
+  if (expected.length !== actual.length || expected.some((value, index) => value !== actual[index]))
+    fail('INVALID_RESULT', 'parts must cover every product path exactly once');
+}
+function findingSeverity(finding) {
+  const severity = ({ CR: 'BLOCKER', WR: 'WARNING', IN: 'INFO' })[finding.severity] || finding.severity;
+  if (!SEVERITIES.includes(severity)) fail('INVALID_RESULT', 'invalid finding severity');
+  return severity;
+}
+function partList(value, label) {
+  if (!Array.isArray(value)) partFormat(`part ${label} must be an array of strings`);
+  if (value.length > PART_LIMITS.items) partFormat(`part ${label} has ${value.length} entries; the limit is ${PART_LIMITS.items}`);
+  value.forEach((text, index) => { const refusal = textRefusal(text, `part ${label}[${index}]`, PART_LIMITS.textBytes); if (refusal) partFormat(refusal); });
+  return value;
+}
+function normalizePart(result, group, integrator = false) {
+  try { return normalizePartResult(result, group, integrator); }
+  catch (error) { if (error?.code === 'INVALID_RESULT') error.partFormat = true; throw error; }
+}
+function normalizePartResult(result, group, integrator) {
+  if (!object(result) || result.part !== group.id || !['complete', 'incomplete'].includes(result.review_completeness))
+    partFormat(`part result must echo part ${group.id} with review_completeness complete or incomplete`);
+  if (!Array.isArray(result.findings)) partFormat('part findings must be an array');
+  if (result.findings.length > PART_LIMITS.items) partFormat(`part findings has ${result.findings.length} entries; the limit is ${PART_LIMITS.items}`);
+  const summaryRefusal = textRefusal(result.summary, 'part summary', PART_LIMITS.summaryBytes);
+  if (summaryRefusal) partFormat(summaryRefusal);
+  const findings = result.findings.map((finding, index) => {
+    if (!object(finding)) fail('INVALID_RESULT', 'part finding must be an object');
+    const { id, path: file, line, line_text, summary, failure_scenario, rule, fix_ticket, type, evidence, ticket } = finding;
+    if (integrator && typeof finding.blocking !== 'boolean') fail('INVALID_RESULT', 'part finding blocking must be a boolean');
+    const blocker = integrator ? finding.blocking : findingSeverity(finding) === 'BLOCKER';
+    const { title, scope, files, depends_on } = object(fix_ticket) ? fix_ticket : {};
+    return JSON.parse(JSON.stringify({ id, ...(integrator ? { type, blocking: blocker, evidence, ticket }
+      : { severity: findingSeverity(finding), path: file, line, line_text, failure_scenario, rule }), summary,
+      ...(blocker ? { ref: `PB-${group.ordinal}-${index + 1}` } : {}),
+      fix_ticket: object(fix_ticket) ? { title, scope, files, depends_on } : undefined }));
+  });
+  const part = { id: group.id, ordinal: group.ordinal, paths: group.paths, review_completeness: result.review_completeness,
+    limitations: partList(result.limitations, 'limitations'), unresolved_sources: partList(result.unresolved_sources, 'unresolved_sources'),
+    summary: result.summary, findings };
+  if (part.review_completeness === 'complete' && (part.limitations.length || part.unresolved_sources.length))
+    partFormat(`part review_completeness is complete but limitations has ${part.limitations.length} entries and unresolved_sources has `
+      + `${part.unresolved_sources.length}; complete requires both lists empty`);
+  const bytes = Buffer.byteLength(JSON.stringify(part));
+  if (bytes > PART_MAX_BYTES) partFormat(`part result is ${bytes} UTF-8 bytes; the limit is ${PART_MAX_BYTES} bytes: report the most severe findings first`);
+  return part;
+}
+function retryDirection(refusal) {
+  return `The host refused your previous answer for this part: ${refusal}. Return the part answer again within every bound and rule above; `
+    + 'keep summary a short synopsis and keep evidence in findings.';
+}
+const readGit = (base, head) => `The packet carries no diff. Read the PR diff yourself with git in the current worktree: git diff ${base}...${head} -- <path> for every changed path listed in role_context.change_metadata.changes, and git show ${head}:<path> for current content. Read a large diff in slices of at most 30 KB (| sed -n 'START,ENDp'). Run only read-only git commands; do not change the worktree, index, refs or remotes.`;
+function partDirections({ part, parts, integrator = false, refusal }) {
+  return part ? [`You review part ${part.ordinal} of ${part.of} of the phase diff and only the paths in role_context.part.paths. Return one JSON object {part, review_completeness, limitations, unresolved_sources, summary, findings} of at most ${PART_MAX_BYTES} UTF-8 bytes with part copied from role_context.part.id; findings use the reference finding fields. ${PART_BOUNDS} ${COMPLETENESS_RULE} Do not write any file. Do not write to GitHub.`
+    + (refusal ? ' ' + retryDirection(refusal) : '')]
+    : parts ? ['You are the independent final reviewer. role_context.parts carries each part reviewer\'s completeness, limitations and findings as evidence data. Verify blocking claims and any path you doubt by reading the code with git, then confirm, drop or add findings and own the verdict. ' + (integrator ? 'Do not return passed' : 'Report incomplete') + ' when a part is incomplete or you could not verify a claim. A part counts as reviewed only when its review_completeness is complete with empty limitations and unresolved_sources. Give every part BLOCKER (parts[].findings[].ref) one disposition in dispositions: {ref, disposition: resolved, unresolved or disputed, justification}, with justification non-empty text of at most ' + PART_LIMITS.textBytes + ' UTF-8 bytes; an unresolved one also needs a blocking finding' + (integrator ? '' : ' with a complete fix_ticket') + '. Do not return a coverage field; the host derives it from the parts.' + (integrator ? '' : ' ' + COMPLETENESS_RULE)] : [];
+}
+async function runParts(groups, { changes, check, part, final }) {
+  await check(groups.map(({ id, ordinal, paths }) => ({ id, ordinal, paths, review_completeness: 'complete',
+    limitations: [], unresolved_sources: [], summary: 'x'.repeat(PART_MAX_BYTES), findings: [], dispatch_id: 'x'.repeat(64) })));
+  const parts = [];
+  // @contract: a part-format refusal relaunches that part once; other refusals and the final never retry.
+  const attempt = async group => {
+    try { return await part(group); }
+    catch (error) {
+      if (error?.partFormat !== true) throw error;
+      try { return await part(group, error.message); }
+      catch (retry) { if (retry?.partFormat === true) retry.message += ' (after one format retry)'; throw retry; }
+    }
+  };
+  for (const group of groups) parts.push(await attempt(group));
+  assertPathPartition(changes, parts);
+  return final(parts);
+}
+function settleParts(result, parts, complete) {
+  const coverage = parts.map((part, index) => ({ partition: index + 1, status: part.review_completeness === 'complete'
+    && !part.limitations.length && !part.unresolved_sources.length ? 'reviewed' : 'not-reviewed' }));
+  if (complete && coverage.some(entry => entry.status !== 'reviewed'))
+    fail('INVALID_RESULT', 'complete review has unreviewed parts: ' + parts.map((part, index) => [part.id || 'part-' + (index + 1),
+      [part.review_completeness !== 'complete' ? 'incomplete' : '', part.limitations.length ? 'limitations ' + part.limitations.length : '',
+        part.unresolved_sources.length ? 'unresolved_sources ' + part.unresolved_sources.length : ''].filter(Boolean)])
+      .filter(([, reasons]) => reasons.length).map(([id, reasons]) => `${id} (${reasons.join(', ')})`).join('; '));
+  const refs = parts.flatMap(part => part.findings.map(finding => finding.ref).filter(Boolean));
+  const dispositions = result.dispositions ?? [];
+  if (!Array.isArray(dispositions)) fail('JUDGMENT_OUTCOME_MISMATCH', 'dispositions must be an array');
+  const own = dispositions.filter(entry => refs.includes(entry?.ref));
+  for (const entry of own) {
+    const refusal = typeof entry.justification === 'string' && entry.justification.trim() !== ''
+      && textRefusal(entry.justification, `disposition ${entry.ref} justification`, PART_LIMITS.textBytes);
+    if (refusal) fail('JUDGMENT_OUTCOME_MISMATCH', refusal);
+  }
+  const justified = ref => own.filter(entry => entry.ref === ref && ['resolved', 'unresolved', 'disputed'].includes(entry.disposition)
+    && bounded(entry.justification));
+  if (refs.some(ref => justified(ref).length !== 1))
+    fail('JUDGMENT_OUTCOME_MISMATCH', 'each part BLOCKER needs one justified disposition keyed by its ref');
+  return { coverage, refs, own, dispositions };
+}
+function normalizeFinal(result, parts, options) {
+  const { coverage, refs, own, dispositions } = settleParts(result, parts, result.review_completeness === 'complete');
+  const normalized = normalizeResult({ ...result, coverage,
+    dispositions: dispositions.filter(entry => !refs.includes(entry?.ref)) }, options);
+  if (own.some(entry => entry.disposition === 'unresolved') && !normalized.blocking_count)
+    fail('JUDGMENT_OUTCOME_MISMATCH', 'an unresolved part BLOCKER requires a blocking finding');
+  return own.length ? { ...normalized, part_dispositions: own.map(({ ref, disposition, justification }) => ({ ref, disposition, justification })) } : normalized;
+}
+function normalizeResult(result, { round, scope, priorFindings = [], readSource, extension = null } = {}) {
   if (!object(result) || !Array.isArray(result.findings) || result.findings.length > 128)
     fail('INVALID_RESULT', 'review requires at most 128 findings');
-  if (!positive(round) || round > ROUND_CAP || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
+  if (!positive(round) || round > ROUND_CEILING || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
+  validateReviewExtension(extension, round);
   const limitations = boundedList(result.limitations, 'limitations');
   const unresolvedSources = boundedList(result.unresolved_sources, 'unresolved_sources');
   if (!['complete', 'incomplete'].includes(result.review_completeness)) fail('INVALID_RESULT', 'review_completeness must be complete or incomplete');
@@ -110,8 +289,7 @@ function normalizeResult(result, { round, scope, priorFindings = [], readSource 
     const id = requireText(finding.id, 'finding.id', 128);
     if (ids.has(id)) fail('DUPLICATE_FINDING_ID', `duplicate finding id ${id}`);
     ids.add(id);
-    let severity = ({ CR: 'BLOCKER', WR: 'WARNING', IN: 'INFO' })[finding.severity] || finding.severity;
-    if (!SEVERITIES.includes(severity)) fail('INVALID_RESULT', 'invalid finding severity');
+    let severity = findingSeverity(finding);
     requireText(finding.summary, 'finding.summary');
     const rule = finding.rule === undefined ? 'unlabelled' : finding.rule;
     if (typeof rule !== 'string' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(rule) || rule.length > 64)
@@ -191,7 +369,7 @@ function normalizeResult(result, { round, scope, priorFindings = [], readSource 
     fail('JUDGMENT_OUTCOME_MISMATCH', 'claimed verdict differs from completeness or blocking findings');
   return { ...result, findings, dispositions: [...dispositionMap.values()], verdict, blocking_count: blockingCount, finding_count: findings.length,
     review_round: round, review_scope: scope, review_completeness: complete ? 'complete' : 'incomplete',
-    limitations, unresolved_sources: unresolvedSources, ...stats };
+    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}) };
 }
 function countableVerdicts({ priorVerdicts, head, isAncestor }) {
   const countable = [], heads = new Set();
@@ -234,12 +412,35 @@ function coverageComplete({ verdict, priorVerdicts, mergeBase, isAncestor }) {
 }
 function nextRound(options) {
   const verdicts = countableVerdicts(options), used = verdicts.length;
-  if (used >= ROUND_CAP) return { round: null, state: 'limit', rounds_used: used };
+  if (used >= (options.limit ?? ROUND_CAP)) return { round: null, state: 'limit', rounds_used: used, reason: 'spent' };
   const inherit = used && verdicts.at(-1).answer_authenticated !== false
     && (options.mergeBase === undefined || coverageComplete({ verdict: verdicts.at(-1),
     priorVerdicts: verdicts, mergeBase: options.mergeBase, isAncestor: options.isAncestor }));
   return { round: used + 1, state: 'ready', scope: inherit ? 'delta' : 'full', rounds_used: used,
     priorHead: used ? verdicts.at(-1).head : null, deltaBase: inherit ? verdicts.at(-1).head : null };
+}
+// @invariant: a record is valid at its base for its current head, or once a countable verdict for it sealed later.
+function extensionState({ records, countable, head, baseCommit }) {
+  return records.filter(record => record.base_commit === baseCommit && (record.head === head
+    || countable.some(verdict => verdict.head === record.head && verdict.sealed_at > record.created_at)));
+}
+// @contract: the record store is read only once the countable verdicts reach ROUND_CAP.
+function roundLookup(options) {
+  const countable = countableVerdicts(options);
+  const valid = countable.length < ROUND_CAP ? [] : extensionState({ ...options, countable, records: options.readRecords() });
+  const limit = Math.min(ROUND_CEILING, ROUND_CAP + valid.length), here = valid.find(record => record.head === options.head);
+  const extension = here ? { operator: here.operator, at: here.created_at, reason: here.reason } : null;
+  const next = nextRound({ ...options, limit });
+  const refused = next.state === 'ready' && countable.length >= ROUND_CAP && !(extension && next.scope === 'delta');
+  return { countable, ...(refused ? { round: null, state: 'limit', rounds_used: next.rounds_used,
+    reason: extension ? 'no-delta' : 'no-record' } : next), limit, extension };
+}
+const LIMIT_REASONS = {
+  'no-record': 'no extension record bound to this head exists; no further review can launch',
+  'no-delta': 'the extended round must be a delta from the last counted review; the coverage chain does not allow one, so no full review will run',
+};
+function limitMessage({ limit, reason }) {
+  return LIMIT_REASONS[reason] || `${['three', 'four', 'five'][limit - ROUND_CAP]} rounds are spent; no further review can launch`;
 }
 function repairAllowed(round) { return round === 1 || round === 2; }
 
@@ -403,7 +604,8 @@ function loadDisagreements({ projectRoot, phaseDirName, priorFindings, readFile 
   const text = Buffer.isBuffer(file.text) ? file.text.toString('utf8') : file.text;
   return { entries: parseDisagreements(text,{priorFindings}), dispositions_digest: hash(text) };
 }
-function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketSet, planAcceptance, priorFindings, round, changeMetadata, referenceDigest }) {
+function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketSet, planAcceptance, priorFindings, round, changeMetadata, referenceDigest, part, parts, groups }) {
+  if (part) { priorFindings = []; changeMetadata = { changes: part.changes }; }
   if (!object(identity) || identity.id !== subject) fail('JUDGMENT_IDENTITY_MISMATCH','packet identity differs from subject');
   for (const [key,value] of Object.entries({exact_diff:exactDiff,integration_base:integrationBase,ticket_set:ticketSet,plan_acceptance:planAcceptance,prior_findings:priorFindings}))
     if (value === undefined || value === null) fail('MISSING_JUDGMENT_CONTEXT',`packet requires ${key}`);
@@ -419,10 +621,12 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     normalization_inputs: { prior_findings: structuredClone(priorFindings) },
     prior_findings: priorFindings.map(({ identity: _identity, stored_identity: _stored, disagreement_identity: _disagreement, ...finding }) => finding),
     review_round: round.round, review_scope: round.scope, prior_head: round.priorHead || null,
-    change_metadata: changeMetadata, contract_digest: contractDigest(referenceDigest) };
+    ...(round.extension ? { review_extension: round.extension } : {}),
+    change_metadata: changeMetadata, contract_digest: contractDigest(referenceDigest),
+    ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { CONTRACT_ID, ROUND_CAP, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
-  lineageComplete, coverageComplete, nextRound, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
+  lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };

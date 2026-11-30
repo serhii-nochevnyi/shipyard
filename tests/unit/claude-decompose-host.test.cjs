@@ -8,7 +8,11 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
-const { transcriptEvidence } = require('./claude-test-evidence.cjs');
+const { transcriptEvidence: baseTranscriptEvidence } = require('./claude-test-evidence.cjs');
+function transcriptEvidence(value) {
+  return baseTranscriptEvidence({ ...value, ...(value.gsd_role === 'gsd-plan-checker'
+    ? { output: { verdict: 'pass', summary: 'Completed fixture', findings: [] } } : {}) });
+}
 const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const runtimeAdapters = require('../../plugins/delivery-pipeline/scripts/runtime-adapters.cjs');
 const { ROLES, canonicalRequest, inlineReferences, trustedAgent, parseArguments,
@@ -147,6 +151,24 @@ test('accepts exactly three canonical typed roles and rejects injected request a
     assert.throws(() => canonicalRequest({ ...request(f.worktree, 'gsd-planner'), effort: 'low' }), { code: 'INVALID_INPUT' });
     assert.throws(() => canonicalRequest({ ...request(f.worktree, 'gsd-planner'), agentFile: '/tmp/evil' }), { code: 'INVALID_INPUT' });
     assert.throws(() => canonicalRequest({ ...request(f.worktree, 'gsd-planner'), signals: { critical: 'true' } }), { code: 'INVALID_SIGNAL' });
+    const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
+    assert.deepEqual(policy.COMPLEXITY_SIGNALS, ['normal', 'very-complex']);
+    for (const complexity of [...policy.COMPLEXITY_SIGNALS, 'simple', 'moderate', 'complex', 'Normal', '']) {
+      const accepted = (() => {
+        try { canonicalRequest({ ...request(f.worktree, 'gsd-phase-researcher'), signals: { complexity } }); return true; }
+        catch (error) {
+          assert.equal(error.code, 'INVALID_SIGNAL');
+          assert.match(error.message, /use normal or very-complex, or omit it$/);
+          return false;
+        }
+      })();
+      const resolved = (() => {
+        try { policy.resolveDispatch({ runtime: 'claude', role: 'research', signals: { complexity } }); return true; }
+        catch (error) { assert.equal(error.code, 'UNSUPPORTED_SIGNAL'); return false; }
+      })();
+      assert.equal(accepted, resolved, `the host and the policy agree on complexity ${JSON.stringify(complexity)}`);
+    }
+    assert.equal(canonicalRequest({ ...request(f.worktree, 'gsd-phase-researcher'), signals: {} }).signals.complexity, undefined);
     assert.deepEqual(parseArguments(['--capability-only']), { capabilityOnly: true });
     assert.deepEqual(parseArguments(['recover', '--dispatch', 'decompose-test']), { recoverDispatch: 'decompose-test' });
     assert.throws(() => parseArguments(['--host-module', 'evil.js']), { code: 'INVALID_INPUT' });
@@ -164,6 +186,72 @@ test('inlines only bounded trusted GSD references and refuses missing or symlink
     fs.symlinkSync('/etc/hosts', path.join(f.config, 'gsd-core', 'references', 'required.md'));
     assert.throws(() => trustedAgent('gsd-planner', f.config), { code: 'REFERENCE_UNAVAILABLE' });
   } finally { f.clean(); }
+});
+
+function gsdTree(files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gsd-fence-'));
+  for (const [relative, content] of Object.entries(files)) {
+    fs.mkdirSync(path.join(root, path.dirname(relative)), { recursive: true });
+    fs.writeFileSync(path.join(root, relative), content);
+  }
+  return { root, clean: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+const included = output => [...output.matchAll(/<gsd-reference source="([^"]+)">/g)].map(match => match[1]);
+
+test('a GSD reference inside a fenced block stays literal while one outside it is inlined', () => {
+  const tree = gsdTree({ 'references/a.md': 'Body A.\n', 'references/b.md': 'Body B.\n', 'workflows/executor.md': 'EXECUTOR BODY\n' });
+  try {
+    const source = ['Read @gsd-core/references/a.md first.', '```markdown', '<execution_context>',
+      '@~/.claude/gsd-core/workflows/executor.md', '</execution_context>', '```', '~~~', '@gsd-core/workflows/executor.md', '~~~',
+      '   ````', '```', '@gsd-core/workflows/executor.md', '````', 'Then @gsd-core/references/b.md.', ''].join('\n');
+    const output = inlineReferences(source, tree.root);
+    assert.deepEqual(included(output), ['references/a.md', 'references/b.md']);
+    assert.doesNotMatch(output, /EXECUTOR BODY/);
+    for (const literal of ['```markdown\n<execution_context>\n@~/.claude/gsd-core/workflows/executor.md\n</execution_context>\n```\n',
+      '~~~\n@gsd-core/workflows/executor.md\n~~~\n', '   ````\n```\n@gsd-core/workflows/executor.md\n````\n'])
+      assert.ok(output.includes(literal), 'the fenced block is copied byte for byte');
+  } finally { tree.clean(); }
+});
+
+test('an inline triple backtick, a mismatched closer and an unclosed fence protect nothing', () => {
+  const tree = gsdTree({ 'references/a.md': 'Body A.\n', 'references/b.md': 'Body B.\n', 'references/c.md': 'Body C.\n' });
+  try {
+    const inline = 'Use ```code``` then @gsd-core/references/a.md\n';
+    assert.deepEqual(included(inlineReferences(inline, tree.root)), ['references/a.md']);
+    const mismatched = '```\n@gsd-core/references/a.md\n~~~\n@gsd-core/references/b.md\n';
+    assert.deepEqual(included(inlineReferences(mismatched, tree.root)), ['references/a.md', 'references/b.md']);
+    const unclosed = 'Intro.\n```bash\necho start\n@gsd-core/references/a.md\nmiddle @gsd-core/references/b.md\n``\n@gsd-core/references/c.md\n';
+    const output = inlineReferences(unclosed, tree.root);
+    assert.deepEqual(included(output), ['references/a.md', 'references/b.md', 'references/c.md']);
+    for (const text of ['Intro.\n```bash\necho start\n', 'middle ', 'Body A.', 'Body B.', 'Body C.'])
+      assert.ok(output.includes(text), 'no text after an unclosed fence is lost: ' + text);
+  } finally { tree.clean(); }
+});
+
+test('the GSD 1.21 planner chain keeps the executor documents its PLAN template quotes out of the 256 KiB planner prompt', () => {
+  const kib = (label, size) => `${label}\n${'x'.repeat(size * 1024)}\n`;
+  const template = ['# Phase prompt template', '```markdown', '<execution_context>', '@~/.claude/gsd-core/workflows/execute-plan.md',
+    '@~/.claude/gsd-core/templates/summary.md', '@~/.claude/gsd-core/references/checkpoints.md', '</execution_context>', '```',
+    kib('template body', 18), '```markdown', '@~/.claude/gsd-core/workflows/execute-plan.md', '@~/.claude/gsd-core/templates/summary.md',
+    '@~/.claude/gsd-core/references/checkpoints.md', '```', ''].join('\n');
+  const tree = gsdTree({
+    'references/planner-guidance.md': kib('guidance', 60) + 'Schema: @~/.claude/gsd-core/templates/phase-prompt.md\n',
+    'templates/phase-prompt.md': template,
+    'references/planner-antipatterns.md': kib('antipatterns', 70),
+    'workflows/execute-plan.md': kib('EXECUTE PLAN', 40) + '@~/.claude/gsd-core/references/git-integration.md\n',
+    'references/checkpoints.md': kib('CHECKPOINTS', 36), 'templates/summary.md': kib('SUMMARY TEMPLATE', 12),
+    'references/git-integration.md': kib('GIT INTEGRATION', 10) });
+  try {
+    const planner = kib('planner agent', 20) + 'See @~/.claude/gsd-core/references/planner-guidance.md and @~/.claude/gsd-core/references/planner-antipatterns.md.\n';
+    const output = inlineReferences(planner, tree.root);
+    assert.ok(Buffer.byteLength(output) <= 256 * 1024, 'the planner fits its bound');
+    assert.deepEqual(included(output), ['references/planner-guidance.md', 'templates/phase-prompt.md', 'references/planner-antipatterns.md']);
+    for (const executorDocument of ['EXECUTE PLAN', 'CHECKPOINTS', 'SUMMARY TEMPLATE', 'GIT INTEGRATION']) assert.doesNotMatch(output, new RegExp(executorDocument));
+    assert.equal(output.split('@~/.claude/gsd-core/workflows/execute-plan.md').length - 1, 2, 'the template keeps both literal execution_context lines');
+    fs.writeFileSync(path.join(tree.root, 'templates/phase-prompt.md'), template.replace(/```markdown/g, 'markdown:').replace(/^```$/gm, ''));
+    assert.throws(() => inlineReferences(planner, tree.root), { code: 'REFERENCE_UNAVAILABLE', message: /exceeds the 256 KiB limit/ },
+      'expanding the quoted executor documents would overflow the bound');
+  } finally { tree.clean(); }
 });
 
 test('removes inert source model and effort fields before building the explicit typed agent', () => {
@@ -243,7 +331,7 @@ test('routes each role through the boundary and durably records exact-role evide
       assert.ok(files.some((file) => file.startsWith('record-')));
       const state = JSON.parse(fs.readFileSync(path.join(f.root, `store-${role}`, 'runs', 'runs.json'), 'utf8'));
       assert.equal(state.runs[output.run_id].run.state, 'completed');
-      if (ROLES[role] === 'decomposition') {
+      if (role === 'gsd-planner') {
         assert.equal(output.envelope.schema, 'shipyard.decomposition-result.v1');
         assert.equal(output.envelope.role, 'decomposition');
         assert.equal(output.envelope.plan_count, 2);
@@ -394,7 +482,7 @@ test('a live Claude decomposition blocks both genuine Codex typed CLIs before a 
     role: 'decomposition', gsd_role: 'gsd-planner', context: { prompt: 'Plan.' } }));
   const owner = runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps);
   let childCalls = 0;
-  const codexCapabilities = { supportedModels: ['gpt-6-luna', 'gpt-6.1-sol'],
+  const codexCapabilities = { supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
     supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] };
   const probe = { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities: codexCapabilities };
   try {
@@ -428,6 +516,70 @@ test('a live Claude decomposition blocks both genuine Codex typed CLIs before a 
   } finally {
     unblock();
     await owner.catch(() => {});
+    f.clean();
+  }
+});
+
+function killedHostFixture(f, hostLaunchDir, record) {
+  const { spawn, spawnSync } = require('node:child_process');
+  const sharedRoot = path.join(f.root, 'shared-writer');
+  const lease = createPlanningWriterLease({ stateRoot: sharedRoot, worktree: f.worktree, phaseDir: f.phaseDir });
+  const base = execFileSync('git', ['-C', f.worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const script = ['const mod = require(process.argv[1]);',
+    'const lease = mod.createPlanningWriterLease({ stateRoot: process.argv[2], worktree: process.argv[3], phaseDir: process.argv[4] });',
+    'process.stdout.write(JSON.stringify(lease.acquire({ owner: "killed-host", base_revision: process.argv[5], launch_dir: process.argv[6] })));'].join('\n');
+  const held = JSON.parse(spawnSync(process.execPath, ['-e', script,
+    path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/planning-writer-lease.cjs'),
+    sharedRoot, f.worktree, f.phaseDir, base, hostLaunchDir], { encoding: 'utf8' }).stdout);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  fs.mkdirSync(hostLaunchDir, { recursive: true });
+  fs.writeFileSync(path.join(hostLaunchDir, 'killed.launch.json'),
+    JSON.stringify({ lease_epoch: held.epoch, writer_lease_file: lease.file, ...record(child.pid) }));
+  return { lease, held, child };
+}
+
+test('after a killed Codex host a live native process keeps the lease against a Claude run, then the next run takes over', async () => {
+  const f = preparedPhaseFixture();
+  const codexScope = { run_id: 'run-killed-codex', ticket: 'T-38-DECOMPOSE', phase: 38,
+    worktree: f.worktree, runtime: 'codex', provider: 'openai' };
+  const codexLaunches = path.join(path.dirname(defaultRunStoreDir(codexScope, path.join(f.root, 'codex-private'))), 'launches');
+  const { lease, held, child } = killedHostFixture(f, codexLaunches, (pid) => ({ process_spawned: { pid } }));
+  try {
+    const { deps, calls } = successDependencies(f, { store: path.join(f.root, 'store-after-codex') });
+    await assert.rejects(runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps),
+      (error) => error.code === 'WRITER_LEASED' && error.message.includes(`child pid ${child.pid}`));
+    assert.equal(calls.length, 0);
+    child.kill('SIGKILL');
+    await new Promise((resolve) => child.once('exit', resolve));
+    const output = await runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps);
+    assert.equal(output.receipt.compliance, 'verified');
+    assert.equal(JSON.parse(fs.readFileSync(lease.file, 'utf8')).recovered_from_epoch, held.epoch);
+  } finally {
+    child.kill('SIGKILL');
+    f.clean();
+  }
+});
+
+test('after a killed Claude host a live child keeps the lease against a Codex run and names that pid', async () => {
+  const f = preparedPhaseFixture();
+  const claudeLaunches = path.join(f.root, 'store-killed-claude', 'launches');
+  const { child } = killedHostFixture(f, claudeLaunches, (pid) => ({ child_pid: pid }));
+  const codexScope = { run_id: 'run-after-claude', ticket: 'T-38-DECOMPOSE', phase: 38,
+    worktree: f.worktree, runtime: 'codex', provider: 'openai' };
+  const request = path.join(f.root, 'codex-decompose-request.json');
+  fs.writeFileSync(request, JSON.stringify({ scope: codexScope, gsd_role: 'gsd-plan-checker', prompt: 'Check.' }));
+  const capabilities = { supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] };
+  let childCalls = 0;
+  try {
+    await assert.rejects(runCodexDecomposeCli(['--args-file', request], { write() {} }, {
+      testStateRoot: path.join(f.root, 'codex-private'), testWriterStateRoot: path.join(f.root, 'shared-writer'), capabilities,
+      probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities },
+      spawn: () => { childCalls++; throw new Error('paid child'); },
+    }), (error) => error.code === 'WRITER_LEASED' && error.message.includes(`child pid ${child.pid}`));
+    assert.equal(childCalls, 0);
+  } finally {
+    child.kill('SIGKILL');
     f.clean();
   }
 });
@@ -466,6 +618,111 @@ test('a lease takeover before sealing refuses with WRITER_FENCED and seals nothi
     await assert.rejects(runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps),
       (error) => error.code === 'WRITER_FENCED');
     assert.equal(fs.existsSync(path.join(store, 'decomposition-index')), false);
+  } finally { f.clean(); }
+});
+
+test('a planner revision then a fresh checker bind the checked PLAN digests to the latest planner seal', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    const plan = path.join(f.phaseDir, '38-01-PLAN.md');
+    const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const planDigests = (envelope) => Object.fromEntries(JSON.parse(fs.readFileSync(envelope.artifact_index.path, 'utf8'))
+      .entries.map((entry) => [path.basename(entry.path), entry.sha256]));
+    const revise = async (name, body) => runDecomposition(request(f.worktree, 'gsd-planner'),
+      successDependencies(f, { store: path.join(f.root, name), onLaunch: () => { fs.writeFileSync(plan, body); } }).deps);
+    const first = await revise('store-planner-one', '# Plan, first revision\n');
+    const firstDigest = sha(plan);
+    assert.equal(planDigests(first.envelope)['38-01-PLAN.md'], firstDigest);
+    const second = await revise('store-planner-two', '# Plan, revised after checker findings\n');
+    const secondDigest = sha(plan);
+    assert.notEqual(secondDigest, firstDigest);
+    assert.equal(planDigests(second.envelope)['38-01-PLAN.md'], secondDigest);
+    assert.equal(planDigests(second.envelope)['CONTEXT.md'], planDigests(first.envelope)['CONTEXT.md']);
+    assert.notEqual(second.envelope.artifact_index.sha256, first.envelope.artifact_index.sha256);
+    const checked = await runDecomposition(request(f.worktree, 'gsd-plan-checker'),
+      successDependencies(f, { store: path.join(f.root, 'store-checker-fresh') }).deps);
+    const report = JSON.parse(fs.readFileSync(checked.artifact_index.path, 'utf8'));
+    assert.deepEqual(report.plans.map((entry) => [path.basename(entry.path), entry.sha256]), [['38-01-PLAN.md', secondDigest]]);
+  } finally { f.clean(); }
+});
+
+test('the planner launch seeds NN-VALIDATION.md from the GSD template (plan-phase step 5.5) and never overwrites it', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    const template = path.join(f.root, 'VALIDATION.template.md');
+    fs.writeFileSync(template, '---\nphase: "{N}"\nslug: "{phase-slug}"\ncreated: "{date}"\n---\n\n# Phase {N} — Validation Strategy\n');
+    fs.writeFileSync(path.join(f.phaseDir, '38-RESEARCH.md'), '# Research\n\n## Validation Architecture\n\nRun the unit suite.\n');
+    const plan = path.join(f.phaseDir, '38-01-PLAN.md');
+    const run = (name) => runDecomposition(request(f.worktree, 'gsd-planner'), {
+      ...successDependencies(f, { store: path.join(f.root, name), onLaunch: () => { fs.writeFileSync(plan, `# Plan ${name}\n`); } }).deps,
+      validationTemplate: template });
+    const output = await run('store-seed');
+    const validation = path.join(f.phaseDir, '38-VALIDATION.md');
+    const body = fs.readFileSync(validation, 'utf8');
+    assert.match(body, /^---\nphase: "38"\nslug: "test-phase"\ncreated: "\d{4}-\d{2}-\d{2}"\n---/);
+    assert.match(body, /# Phase 38 — Validation Strategy/);
+    const names = JSON.parse(fs.readFileSync(output.envelope.artifact_index.path, 'utf8')).entries.map((entry) => path.basename(entry.path)).sort();
+    assert.deepEqual(names, ['38-01-PLAN.md', 'CONTEXT.md'], 'the seeded file is the planner baseline, not a planner output');
+    fs.writeFileSync(validation, '# Kept validation strategy\n');
+    await run('store-keep');
+    assert.equal(fs.readFileSync(validation, 'utf8'), '# Kept validation strategy\n');
+  } finally { f.clean(); }
+});
+
+test('VALIDATION.md is seeded only with Nyquist on and a Validation Architecture section, and a missing template refuses', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    const template = path.join(f.root, 'VALIDATION.template.md');
+    fs.writeFileSync(template, '# Phase {N}\n');
+    const research = path.join(f.phaseDir, '38-RESEARCH.md'), validation = path.join(f.phaseDir, '38-VALIDATION.md');
+    const config = path.join(f.worktree, '.planning', 'config.json');
+    const run = (name, templateFile = template) => runDecomposition(request(f.worktree, 'gsd-planner'), {
+      ...successDependencies(f, { store: path.join(f.root, name) }).deps, validationTemplate: templateFile });
+    fs.writeFileSync(research, '# Research\n\n## Validation Architecture\n');
+    fs.writeFileSync(config, JSON.stringify({ workflow: { nyquist_validation: false } }));
+    await run('store-nyquist-off');
+    assert.equal(fs.existsSync(validation), false, 'Nyquist off seeds nothing');
+    fs.rmSync(config);
+    fs.writeFileSync(research, '# Research\n\nNo validation section.\n');
+    await run('store-no-section');
+    assert.equal(fs.existsSync(validation), false, 'research without a Validation Architecture section seeds nothing');
+    fs.writeFileSync(research, '# Research\n\n## Validation Architecture\n');
+    await assert.rejects(run('store-no-template', path.join(f.root, 'missing-template.md')), /GSD validation template is unavailable/);
+    assert.equal(fs.existsSync(validation), false);
+  } finally { f.clean(); }
+});
+
+test('a researcher revision after a planner seal resolves Open Questions, and the next planner and checker run on it', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    const research = path.join(f.phaseDir, '38-RESEARCH.md'), plan = path.join(f.phaseDir, '38-01-PLAN.md');
+    fs.writeFileSync(research, '# Research\n\n## Open Questions\n\n1. Which store backs the cache?\n');
+    const run = (role, name, onLaunch) => runDecomposition(request(f.worktree, role),
+      successDependencies(f, { store: path.join(f.root, name), onLaunch }).deps);
+    await run('gsd-planner', 'store-plan-one', () => { fs.writeFileSync(plan, '# Plan: Redis backs the cache\n'); });
+    await assert.rejects(run('gsd-planner', 'store-plan-edits-research', () => {
+      fs.writeFileSync(research, '# Research\n\n## Open Questions (RESOLVED)\n');
+    }), (error) => error.code === 'FOREIGN_EDIT' || /FOREIGN_EDIT|foreign phase edit|outside the role seal outputs/.test(error.message));
+    fs.writeFileSync(research, '# Research\n\n## Open Questions\n\n1. Which store backs the cache?\n');
+    await run('gsd-phase-researcher', 'store-research-revision', () => {
+      fs.writeFileSync(research, '# Research\n\n## Open Questions (RESOLVED)\n\n1. Which store backs the cache? RESOLVED: Redis, decided in 38-01-PLAN.md\n');
+    });
+    assert.match(fs.readFileSync(research, 'utf8'), /## Open Questions \(RESOLVED\)/);
+    await run('gsd-planner', 'store-plan-two', () => { fs.writeFileSync(plan, '# Plan: Redis backs the cache (revised)\n'); });
+    const checked = await run('gsd-plan-checker', 'store-checker-after-research');
+    assert.ok(checked.artifact_index.path);
+  } finally { f.clean(); }
+});
+
+test('a planner run over a phase whose CONTEXT carries the GSD padded name seals that file', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    fs.renameSync(path.join(f.phaseDir, 'CONTEXT.md'), path.join(f.phaseDir, '38-CONTEXT.md'));
+    const output = await runDecomposition(request(f.worktree, 'gsd-planner'),
+      successDependencies(f, { store: path.join(f.root, 'store-padded-context') }).deps);
+    const names = JSON.parse(fs.readFileSync(output.envelope.artifact_index.path, 'utf8')).entries
+      .map((entry) => path.basename(entry.path)).sort();
+    assert.deepEqual(names, ['38-01-PLAN.md', '38-CONTEXT.md']);
   } finally { f.clean(); }
 });
 
@@ -574,7 +831,8 @@ function recoveryFixture(role, { cli = false, extraPlannerBaseline = false } = {
   fs.writeFileSync(streamFile, [
     { type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: 'completed' } },
     { type: 'result', session_id: sessionId, result: 'completed',
-      structured_output: { changed_paths: changedPaths } },
+      structured_output: role === 'gsd-plan-checker'
+        ? { verdict: 'pass', summary: 'Completed fixture', findings: [] } : { summary: 'Completed fixture' } },
   ].map((item) => JSON.stringify(item)).join('\n') + '\n', { mode: 0o600 });
   const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   const record = { dispatch_id: dispatchId, run_id: runId, session_id: sessionId,
@@ -592,10 +850,10 @@ function recoveryFixture(role, { cli = false, extraPlannerBaseline = false } = {
       policy_version: resolution.policy_version ?? null, policy_id: resolution.policy_id ?? null,
       policy_rung: resolution.rung ?? null },
     completed: { stream_sha256: digest(streamFile), selection_sha256: digest(savedNativeFile),
-      start_sha256: digest(startFile), declared_paths: changedPaths, changed_paths: changedPaths,
+      start_sha256: digest(startFile), changed_paths: changedPaths,
       artifact_digests: Object.fromEntries(changedPaths.map((name) => [name, digest(path.join(f.phaseDir, name))])),
       full_output_manifest: captureSealManifest({ role, phaseDir: f.phaseDir, snapshot,
-        declared: changedPaths, changed: changedPaths }) } };
+        changed: changedPaths }) } };
   const launchFile = path.join(store, 'launches', `${digestValue(dispatchId)}.launch.json`);
   fs.mkdirSync(path.dirname(launchFile), { recursive: true, mode: 0o700 });
   const save = () => fs.writeFileSync(launchFile, `${JSON.stringify(record)}\n`, { mode: 0o600 });
@@ -646,7 +904,8 @@ test('a live Claude launcher saves evidence that verifies identically after the 
     const stream = [
       { type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: 'completed' } },
       { type: 'result', session_id: sessionId, result: 'completed',
-        structured_output: { changed_paths: ['38-01-PLAN.md'] } },
+        structured_output: role === 'gsd-plan-checker'
+        ? { verdict: 'pass', summary: 'Completed fixture', findings: [] } : { summary: 'Completed fixture' } },
     ].map(JSON.stringify).join('\n') + '\n';
     let spawned = 0;
     let completed = 0;
@@ -709,10 +968,10 @@ test('fixture launcher and no-relaunch recovery produce identical authenticated 
         spawn: (_executable, args) => {
           launches++;
           const schemaIndex = args.indexOf('--json-schema');
-          assert.ok(schemaIndex >= 0, 'native completion must declare its changed paths');
+          assert.ok(schemaIndex >= 0, 'native completion must carry the summary schema');
           const outputSchema = JSON.parse(args[schemaIndex + 1]);
-          assert.deepEqual(outputSchema.required, ['changed_paths']);
-          assert.equal(outputSchema.properties.changed_paths.type, 'array');
+          assert.equal(outputSchema.required, undefined, 'the child is not asked to declare changed paths');
+          assert.equal(outputSchema.properties.changed_paths, undefined);
           assert.equal(outputSchema.properties.summary.maxLength, 500);
           assert.ok(args[args.indexOf('--tools') + 1].split(',').includes('StructuredOutput'));
           assert.ok(args[args.indexOf('--allowedTools') + 1].split(',').includes('StructuredOutput'));
@@ -738,7 +997,7 @@ test('fixture launcher and no-relaunch recovery produce identical authenticated 
           const stream = [
             { type: 'assistant', session_id: sessionId, message: { role: 'assistant', content: 'completed' } },
             { type: 'result', session_id: sessionId, result: 'Long native narrative. '.repeat(100),
-              structured_output: { changed_paths: ['038-01-PLAN.md'], summary: 'Completed padded plan' } },
+              structured_output: { summary: 'Completed padded plan' } },
           ].map(JSON.stringify).join('\n') + '\n';
           const child = new EventEmitter();
           child.pid = 99999999;
@@ -846,10 +1105,9 @@ test('a completed saved Claude launch recovers one receipt per judgment role wit
       assert.equal(output.receipt.dispatch_id, f.dispatchId);
       assert.equal(output.receipt.compliance, 'verified');
       assert.equal(output.receipt.gsd_role, role);
-      assert.deepEqual(output.result.output.changed_paths,
-        role === 'gsd-plan-checker' ? [] : [role === 'gsd-phase-researcher' ? '38-RESEARCH.md' : '38-01-PLAN.md']);
+      assert.equal(output.result.output.summary, 'Completed fixture');
       assert.equal(f.recorder.getReservation(f.dispatchId).recorded, true);
-      assert.equal(ROLES[role] === 'decomposition', Boolean(output.envelope));
+      assert.equal(role === 'gsd-planner', Boolean(output.envelope));
       await assert.rejects(recoverDecomposition(f.dispatchId, f.deps), { code: 'RECOVERY_ALREADY_RECORDED' });
     } finally { f.finish(); }
   }
@@ -961,7 +1219,7 @@ test('recovery refuses missing reservations, incomplete transcripts, mismatched 
     { code: 'RECOVERY_EVIDENCE_INCOMPLETE', mutate: (f) => { f.record.lease_epoch++; f.save(); } },
     { code: 'RECOVERY_ARTIFACT_ALTERED', mutate: (f) => { f.record.saved_native_transcript_bytes++; f.save(); } },
     { code: 'RECOVERY_EVIDENCE_INCOMPLETE', mutate: (f) => { f.record.saved_native_transcript = f.streamFile; f.save(); } },
-    { code: 'RECOVERY_ARTIFACT_ALTERED', mutate: (f) => { f.record.completed.declared_paths = []; f.save(); } },
+    { code: 'FOREIGN_EDIT', mutate: (f) => { f.record.completed.changed_paths = []; f.save(); } },
   ];
   for (const { code, mutate } of cases) {
     const f = recoveryFixture('gsd-planner');
@@ -1109,70 +1367,6 @@ test('--preflight parses alone and with --request-file', () => {
   assert.equal(both.requestFile, 'r.json');
 });
 
-function legacyWriterFixture() {
-  const f = preparedPhaseFixture();
-  const worktree = fs.realpathSync(f.worktree);
-  const sha = (text) => crypto.createHash('sha256').update(text).digest('hex');
-  const leaseDir = path.join(f.root, '.local', 'state', 'shipyard', 'codex-decompose', sha(worktree), 'writer',
-    sha(`${worktree}\n${fs.realpathSync(f.phaseDir)}`));
-  fs.mkdirSync(leaseDir, { recursive: true });
-  fs.writeFileSync(path.join(leaseDir, 'lease.json'), '{}');
-  return { ...f, claudeState: path.join(f.root, '.local', 'state', 'shipyard', 'claude-decompose') };
-}
-
-test('a refused decomposition because of legacy writer state creates no private store', async () => {
-  const f = legacyWriterFixture();
-  const home = process.env.HOME;
-  process.env.HOME = f.root;
-  try {
-    await assert.rejects(nativeRunDecomposition(request(f.worktree, 'gsd-planner'), {}), { code: 'LEGACY_WRITER_STATE' });
-    assert.equal(fs.existsSync(f.claudeState), false);
-  } finally { process.env.HOME = home; f.clean(); }
-});
-
-test('--preflight with a request reports LEGACY_WRITER_STATE and a launch refuses with its code and no state', () => {
-  const f = legacyWriterFixture();
-  try {
-    const requestFile = path.join(f.root, 'request.json');
-    fs.writeFileSync(requestFile, JSON.stringify(request(f.worktree, 'gsd-planner')));
-    const env = hostEnv({ HOME: f.root, PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: f.config });
-    const run = (args) => require('node:child_process').spawnSync(process.execPath, [HOST_SCRIPT, ...args],
-      { cwd: f.root, encoding: 'utf8', timeout: 30000, env });
-    const check = run(['--preflight', '--request-file', requestFile]);
-    const payload = JSON.parse(check.stdout.split('\n').filter((line) => line.startsWith('{')).pop());
-    assert.ok(payload.findings.some((finding) => finding.code === 'LEGACY_WRITER_STATE'), check.stderr);
-    const launch = run(['--request-file', requestFile]);
-    assert.equal(launch.status, 1, launch.stderr);
-    assert.equal(launch.stdout, '');
-    const first = /^([A-Z_]+): preflight found/m.exec(launch.stderr);
-    assert.ok(first, launch.stderr);
-    assert.equal(first[1], payload.findings[0].code);
-    assert.match(launch.stderr, /hint\[LEGACY_WRITER_STATE\]/);
-    assert.equal(launch.stderr.split('\n').filter((line) => line.startsWith(`hint[${first[1]}]`)).length, 1);
-    assert.equal(fs.existsSync(f.claudeState), false);
-  } finally { f.clean(); }
-});
-
-test('--preflight with a request reports an unreadable private writer root as LEGACY_WRITER_STATE', () => {
-  const f = preparedPhaseFixture();
-  try {
-    const home = path.join(f.root, 'home');
-    const base = path.join(home, '.local', 'state', 'shipyard', 'claude-decompose');
-    fs.mkdirSync(base, { recursive: true });
-    fs.symlinkSync(f.root, path.join(base, 'linked'));
-    const requestFile = path.join(f.root, 'request.json');
-    fs.writeFileSync(requestFile, JSON.stringify(request(f.worktree, 'gsd-planner')));
-    const bin = fakeAvailableClaudeBin(f.root);
-    const env = hostEnv({ HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH}`, CLAUDE_CONFIG_DIR: f.config });
-    const check = require('node:child_process').spawnSync(process.execPath,
-      [HOST_SCRIPT, '--preflight', '--request-file', requestFile], { cwd: f.root, encoding: 'utf8', timeout: 30000, env });
-    assert.equal(check.status, 1, check.stderr);
-    const payload = JSON.parse(check.stdout.split('\n').filter((line) => line.startsWith('{')).pop());
-    assert.deepEqual(payload.findings.map((item) => item.code), ['LEGACY_WRITER_STATE']);
-    assert.match(check.stderr, /hint\[LEGACY_WRITER_STATE\]/);
-  } finally { f.clean(); }
-});
-
 test('a launch whose preflight passes keeps preflight JSON off stdout', () => {
   const f = preparedPhaseFixture();
   try {
@@ -1314,3 +1508,29 @@ test('a seal subject with the old owner/repo form verifies through acceptedRepos
     assert.equal(decompositionAdr.assertDecompositionSubject(old, { worktree: f.worktree, repository, adr, acceptedRepositories: [...accepted, 'owner/repo'] }).repository, 'owner/repo');
   } finally { f.clean(); }
 });
+
+for (const verdict of ['pass', 'issues_found', 'blocked', 'missing']) {
+  test('Claude checker independently seals semantic ' + verdict, async () => {
+    const f = preparedPhaseFixture();
+    try {
+      const { deps } = successDependencies(f, { store: path.join(f.root, 'store'),
+        mutateEvidence(value) {
+          value.output = verdict === 'missing' ? { summary: 'Completed.' } : {
+            verdict, summary: 'Original checker conclusion.', findings: verdict === 'issues_found'
+              ? [{ severity: 'blocker', message: 'Binding failed.' }] : [],
+          };
+        } });
+      if (verdict === 'missing') {
+        await assert.rejects(runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps),
+          { code: 'CHECKER_VERDICT_UNVERIFIED' });
+      } else {
+        const result = await runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps);
+        assert.equal(result.receipt.compliance, 'verified');
+        assert.equal(result.verdict, verdict);
+        assert.equal(result.status, verdict === 'pass' ? 'completed' : verdict);
+        assert.equal(result.envelope, undefined);
+        assert.equal(JSON.parse(fs.readFileSync(result.artifact_index.path)).verdict, verdict);
+      }
+    } finally { f.clean(); }
+  });
+}

@@ -36,12 +36,12 @@ exit 0 from validate-graph.cjs.
 
 ## Runtime and host selection
 
-Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/pipeline-config.cjs resolve --json` and
+Run `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/pipeline-config.cjs resolve --json` and
 take the active runtime from `config.gsd.runtime`; it must be exactly `claude`
 or `codex`. Keep it fixed for the complete GSD chain. Claude uses
-`${CLAUDE_PLUGIN_ROOT}/scripts/claude-decompose-host.cjs --request-file
+`${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/claude-decompose-host.cjs --request-file
 <json>`. Codex uses
-`${CLAUDE_PLUGIN_ROOT}/scripts/codex-planning-context-host.cjs --args-file <json>`;
+`${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/codex-planning-context-host.cjs --args-file <json>`;
 that adapter verifies the structured packet against the live worktree, then
 delegates the typed launch and durable receipt to `codex-decompose-host.cjs`.
 Each host request carries one exact typed role (`gsd-phase-researcher`,
@@ -52,12 +52,8 @@ generates or validates the dispatch id, builds `createDispatchBoundary`, calls
 not pass caller-selected model/effort fields or invoke GSD callbacks outside
 that host.
 
-Use `run-rollout.cjs status --json` to read the selected provider's controller
-status at `runtimes.<runtime>.launches_enabled`. This flag gates autonomous
-controller launches; it does not disable a command-issued decomposition.
-Controller opt-in does not change host selection. An unavailable or refused
-host cannot switch to the other provider; stop its launch before planning
-output is accepted.
+An unavailable or refused host cannot switch to the other provider; stop its
+launch before planning output is accepted.
 
 ## Host evidence directory
 
@@ -84,7 +80,7 @@ to clean.
 5. Bootstrap a missing GSD project from the accepted ADR: when
    `.planning/config.json`, `.planning/ROADMAP.md` or
    `.planning/REQUIREMENTS.md` is missing, run `node
-   ${CLAUDE_PLUGIN_ROOT}/scripts/adr-bootstrap.cjs --adr <accepted ADR>
+   ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/adr-bootstrap.cjs --adr <accepted ADR>
    [--phase <N>] --json` from the project root; it creates only missing
    files. Exit 1 means the ADR has no decisions — relay the message to the
    user and stop. Requirements come from the bootstrap report, never
@@ -109,8 +105,8 @@ is explicit and confirmed, never automatic — the conveyor never writes
 `.gitignore` on its own:
 
 ```bash
-node ${CLAUDE_PLUGIN_ROOT}/scripts/planning-untrack.cjs --project-root <repo-root>
-node ${CLAUDE_PLUGIN_ROOT}/scripts/planning-untrack.cjs --project-root <repo-root> \
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/planning-untrack.cjs --project-root <repo-root>
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/planning-untrack.cjs --project-root <repo-root> \
   --apply --confirm untrack-planning
 ```
 
@@ -140,7 +136,7 @@ boundary contract describes what the host enforces.
    and host selection. A project preference, an installed integration, or an
    ambiguous host is not runtime selection.
 2. With `runtime` fixed, preflight the project-relative delivery contract. Run
-   `node ${CLAUDE_PLUGIN_ROOT}/scripts/gsd-tune.cjs --check --runtime "$runtime"`
+   `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gsd-tune.cjs --check --runtime "$runtime"`
    and inspect the report by category. Tuning drift is harmless and MUST NOT
    block decomposition; required delivery-contract or projection failures and
    every entry in the report's `blockers` array do block. A required failure
@@ -178,7 +174,7 @@ boundary contract describes what the host enforces.
    The boundary resolves and validates the canonical policy, invokes the
    runtime adapter, verifies application evidence, and records the receipt.
    Do not resolve a model and then launch it through another path.
-6. On a non-zero exit from any of these three host launches, read its
+6. On a non-zero exit from any of these host launches, read its
    `hint[<CODE>]` stderr line and explain the hint and its remedy to the
    user in the user's language; never propose bypassing the host or
    switching runtime because of it.
@@ -213,7 +209,9 @@ starts at sonnet/xhigh and escalates to opus/high under the declared critical or
 checkpoint signal. If both declared signals are present, let the canonical
 policy choose the highest applicable rung and retain the signal evidence.
 Pass signals as policy inputs; never compose a model, effort, alias, or literal
-fallback in this command.
+fallback in this command. `complexity` takes only `normal` or `very-complex`;
+omit it unless the phase is very complex. The decomposition host refuses any
+other value, such as `complex`, before launch.
 
 For the Anthropic alias ladder, `sonnet/xhigh` is the ADR-014 policy result for
 the base research and decomposition selections, and `opus/high` is the result
@@ -299,12 +297,27 @@ seals `shipyard.role-artifact.v1` with one of these envelopes:
 | callback | envelope | authenticated subject | complete files that must remain on disk |
 | --- | --- | --- | --- |
 | `gsd-phase-researcher` | `shipyard.research-result.v1` | `<INV-ID>:<line-id>` | the complete line artifact |
-| `gsd-planner` / `gsd-plan-checker` | `shipyard.decomposition-result.v1` | `phase=<phase>;repository=<repo>;adr=<ADR digest>` | `CONTEXT.md` and every materialized `PLAN.md` |
+| `gsd-planner` | `shipyard.decomposition-result.v1` | `phase=<phase>;repository=<repo>;adr=<ADR digest>` | `CONTEXT.md` and every materialized `PLAN.md` |
 
-This table is identical on both runtimes: `claude-decompose-host.cjs` and
-`codex-decompose-host.cjs` each seal their `gsd-planner` / `gsd-plan-checker`
-callback into this same `shipyard.decomposition-result.v1` envelope — one
-shared sealer, not a runtime-specific format.
+Both runtimes seal planner output as `shipyard.decomposition-result.v1`.
+The checker returns `shipyard.checker-result.v1` with an explicit `verdict`
+(`pass`, `issues_found`, or `blocked`), a short summary, findings, its independently
+verified application receipt, and an `artifact_index` for the original result,
+receipt/transcript references and checked PLAN digests. A verified receipt
+proves the launch, not a positive checker conclusion. Only `verdict: pass` with
+`status: completed` may advance to Gate 2. Missing/invalid semantic output refuses
+with `CHECKER_VERDICT_UNVERIFIED`; retain negative results and retry only the
+failed checker, preserving accepted researcher/planner output and PLAN bytes.
+An `issues_found` verdict is not a retry: it starts a revision cycle (Step 2,
+item 6).
+
+Codex relay proof must be the first standalone `TASK_SHA256=<computed digest>`
+forwarded text item of the first tool call after reading the exact TASK_FILE.
+Only a standalone `Script completed` / `Wall time … seconds` / `Output:` framing
+item is ignored. Warnings before the marker, a marker embedded in source text,
+or a marker from a later call refuse with `TASK_RELAY_UNVERIFIED`, including
+plaintext task delivery. Keep the first command digest-only and read bodies in
+bounded later calls to avoid both nested and outer truncation.
 
 The decomposition envelope must carry a bounded `artifact_index` reference.
 That index lists the exact relative paths, byte counts, and SHA-256 digests of
@@ -363,7 +376,7 @@ context first, then one callback set, then materialization verification.
    <INV-id|ADR-id> --phase <N>`. Pass the active runtime explicitly:
 
    ```bash
-   node ${CLAUDE_PLUGIN_ROOT}/scripts/deliver-dispatch.cjs \
+   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs \
      build decomposition "$planningInput" --phase "$phase" --runtime "$runtime"
    ```
 
@@ -384,7 +397,7 @@ context first, then one callback set, then materialization verification.
    packet as structured JSON data in the typed planner prompt and delegates
    runtime selection and receipt creation to `codex-decompose-host.cjs`.
 2. Normalize every selected ADR before invoking GSD:
-   `mkdir -p .planning/.adr-ingest && node ${CLAUDE_PLUGIN_ROOT}/scripts/adr-ingest.cjs
+   `mkdir -p .planning/.adr-ingest && node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/adr-ingest.cjs
    --input <adr-path> [--input <another-adr-path>] --output-dir .planning/.adr-ingest --json`.
    Repeat `--input` in the same invocation for multiple ADRs; the staging directory
    is refreshed before the command writes its outputs. The command converts nested
@@ -398,12 +411,16 @@ context first, then one callback set, then materialization verification.
    selected ADR lacks that line, invoke exactly as before, with no
    `--skip-ui`. The Skill must first establish one explicit context carrying phase
    `<N>`, the ADR path(s), mode, granularity, and relevant reads; no callback is
-   eligible before that context is fixed. If GSD, the Skill, callback wiring,
+   eligible before that context is fixed. The phase must already be in
+   `ROADMAP.md`: `/gsd-plan-phase` creates `.planning/phases/<NN>-<slug>/` and
+   its `CONTEXT` before the researcher callback, and the host never invents a
+   directory or slug. A `PHASE_DIRECTORY_MISSING` refusal means this step has not
+   run for `<N>`; add the phase to `ROADMAP.md` if needed and run the chain again. If GSD, the Skill, callback wiring,
    or the durable recorder is unavailable, refuse before launching or making
    any callback; do not prompt the user to run an external command and do not
    run the Skill opaquely.
    Build the callback context with
-   `${CLAUDE_PLUGIN_ROOT}/scripts/context-packet.cjs` before the first typed
+   `${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/context-packet.cjs` before the first typed
    launch. The decomposition packet uses the resolved project root and source
    revision, role `decomposition`, subject
    `phase=<N>;input=<INV-id|ADR-id>;repository=<repo>`, the ADR-014 policy object and
@@ -417,8 +434,8 @@ context first, then one callback set, then materialization verification.
    refuses the callback before reservation. The packet keeps the full ADR,
    requirements and mandatory GSD policy even when the estimated UTF-8/4 size
    exceeds 12,000 tokens, recording overflow and indexed optional references.
-4. With that context fixed, invoke the selected host exactly three times, once
-   for each typed GSD role, in this order:
+4. With that context fixed, invoke the selected host once for each typed GSD
+   role, in this order (the first pass):
    - `gsd-phase-researcher` → `role: research`, with only the declared research
      signals.
    - `gsd-planner` → `role: decomposition`, with only the declared
@@ -430,13 +447,15 @@ context first, then one callback set, then materialization verification.
    declared signals, and the planning artifact contract above. The host resolves
    the model and effort and binds them to its dispatch id. Each call must return
    one acknowledged, verified durable receipt and one bounded, receipt-bound
-   artifact reference. The set is exactly three host dispatches and three
-   verified receipts, one per typed role. Never collapse these roles into one
-   inline prompt or launch a generic agent when a host refuses.
+   artifact reference. The first pass is one host dispatch and one verified
+   receipt per typed role; any later dispatch (the revision loop in item 6) is
+   a new host dispatch with its own verified receipt. Never collapse these roles
+   into one inline prompt or launch a generic agent when a host refuses.
 5. **Verify materialization**: inspect the trusted artifact index, then run
    `ls .planning/phases/<N>-*/*-PLAN.md` and verify the listed `CONTEXT.md` plus
-   every `PLAN.md` still matches its sealed digest. The files MUST exist, and
-   the three receipts from item 3 must be present and verified. If the GSD
+   every `PLAN.md` still matches its sealed digest from the latest planner seal.
+   The files MUST exist, and the receipts from item 4 (the researcher, the
+   latest planner and the latest checker) must be present and verified. If the GSD
    chain is unavailable, any receipt is missing or failed, the phase/ADR
    identity is wrong, or the files were not created or were altered — stop with
    a BLOCK. Do NOT substitute Jira tickets for them and do NOT create PLAN.md
@@ -479,16 +498,31 @@ context first, then one callback set, then materialization verification.
    `files_modified`/`requirements` is rejected by Gate 2: it is almost always a
    comment that leaked into the value, and a corrupted path silently disables the
    file-overlap guarantee for that entry.
-5. Convergence belongs to the single checker path from item 3. That callback
-   may perform `/gsd-plan-review-convergence <N> --all --max-cycles 3` as
-   internal work, and its result must be covered by the same checker receipt;
-   it MUST NOT dispatch or record a second `gsd-plan-checker`. If the callback
-   cannot own convergence, use a deterministic local check that launches no
-   agent and creates no receipt. Either path leaves exactly three typed
-   callbacks, exactly three verified receipts, and the materialized PLAN set
-   above. If neither path is available, stop with a BLOCK. Never invoke an
-   opaque Skill, skip convergence as a tuning choice, or synthesize a
-   convergence result without evidence.
+6. Revision loop. The checker is read-only, like GSD's own `gsd-plan-checker`:
+   it never edits `CONTEXT.md` or any `PLAN.md`, and a checker that changes a
+   phase file is refused with `FOREIGN_EDIT`. On `verdict: issues_found`,
+   re-dispatch `gsd-planner` through the host as a revision (same context and
+   signals, the checker findings in its prompt, a new dispatch and receipt) so
+   the planner re-seals `CONTEXT.md` and every `PLAN.md`, then dispatch a fresh
+   `gsd-plan-checker` against the revised files. Item 5's digest verification
+   and Gate 2 bind to the latest planner seal and the latest checker result.
+   The planner may write only `CONTEXT.md` and its `PLAN.md` files, so findings
+   about `RESEARCH.md`, such as an unresolved `## Open Questions` section, go
+   to the researcher first. Re-dispatch `gsd-phase-researcher` through the host
+   as a revision, with the checker findings and the current `CONTEXT.md` and
+   plans in its prompt. It may mark a question `RESOLVED` only where `CONTEXT.md`
+   or a plan actually decides it, naming that decision; a question nothing
+   decides stays open and leads to a BLOCK for a human. Then rebuild the
+   context packet, re-dispatch the planner and run a fresh checker. These three
+   dispatches count as one revision cycle. `NN-VALIDATION.md` needs no revision:
+   when Nyquist validation is on and the research has a `## Validation
+   Architecture` section, the host seeds it from the runtime's GSD template
+   before the planner launches (GSD plan-phase step 5.5) and never overwrites it.
+   Run at most 3 revision cycles; if the checker still returns `issues_found`,
+   or returns `blocked` at any point, stop with a BLOCK for a human. Never run
+   `/gsd-plan-review-convergence` inside the checker callback, never open an
+   opaque Skill, never skip the loop as a tuning choice, and never synthesize a
+   convergence result without a verified checker receipt.
 
 ## Step 3 — Delivery frontmatter extension
 
@@ -575,11 +609,18 @@ Gate 2 is a MECHANICAL check, not a judgment. It passes if and only if
 `validate-graph.cjs` finished with exit 0 and `.planning/graph/tickets.json` is
 freshly written. Do not report decomposition success without this.
 
-1. `node ${CLAUDE_PLUGIN_ROOT}/scripts/validate-graph.cjs`
+1. `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/validate-graph.cjs`
 2. Errors (cycle, file conflict, empty files_modified/requirements,
    high-risk without checkpoint) → fix the frontmatter/slicing and retry. A file
    conflict is more honestly resolved by a dependency or re-slicing than by extending
-   files_modified.
+   files_modified. Gate 2 also applies the delivery host's own verification
+   admission to every PLAN not yet merged. Ordinary verification commands run in
+   the OS sandbox without allowlist approval. Explicit repository entries may
+   select host execution only for exact argv. Quoted inline code and explicit
+   `bash -c` / `sh -c` are supported. Unquoted shell operators fail Gate 2: put
+   pipelines and compound commands inside an explicit shell command. Do not ask
+   the user to approve new sandbox commands or widen host permissions to make a
+   failing check pass. Do not export to Jira until Gate 2 passes.
 3. OK → show the user a summary for approval:
    - the phase epic branch (`tickets.json.epics`) — where the whole phase integrates;
    - a table of tickets: id / title / wave / depends_on / pr_base (epic or parent
@@ -644,7 +685,7 @@ artifact, per delivery-rules).
 The ticket → existing Jira issue mapping proposed at Gate 2 comes from Jira keys
 named in the investigation's `PROBLEM.md` or intake material. After the user
 approves the mapping, record each approved key with
-`node ${CLAUDE_PLUGIN_ROOT}/scripts/jira-export.cjs record <T-NN-MM> <KEY>`.
+`node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/jira-export.cjs record <T-NN-MM> <KEY>`.
 Then re-run `validate-graph.cjs` so `tickets.json` carries those authoritative
 keys before planning the export.
 
@@ -686,6 +727,15 @@ The `pipeline.jira` block, once persisted, looks like:
 }
 ```
 
+**Epic key (optional).** By default an epic's Jira key is the first ticket's key
+(`delivery.jira`) and an epic branch carries it as `feat/<KEY>-<slug>`. To give an
+epic its own Jira issue, map the phase in `.planning/config.json`:
+`"delivery_pipeline": { "epic_jira": { "1": "MYD-100", "02-billing": "MYD-200" } }`
+(keys are a phase number, `1` and `01` alike, or the phase directory name; invalid
+entries warn and are skipped). A configured key sets the epic's `jira` in
+`tickets.json`, its branch name and the epic PR title, and the export looks the
+epic up by that key and never creates it. Unset phases keep the default.
+
 **Tooling.** Use whatever Jira/Atlassian MCP is connected at runtime (e.g.
 Atlassian Rovo: `getVisibleJiraProjects`, `getJiraProjectIssueTypesMetadata`,
 `searchJiraIssuesUsingJql`, `createJiraIssue`, `editJiraIssue`, `createIssueLink`,
@@ -705,7 +755,7 @@ export content, the repo-namespaced labels, and the `is blocked by` link
 direction are computed once by a script instead of being worked out ad hoc
 per run:
 
-1. Run `node ${CLAUDE_PLUGIN_ROOT}/scripts/jira-export.cjs plan --repo
+1. Run `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/jira-export.cjs plan --repo
    <owner>/<repo> --project <KEY> [--issue-type <t>] [--epic-issue-type
    <t|none>] --json` (it reads `tickets.json` for the validated graph and
    returns the ordered steps — parents before their links — with content,
@@ -725,8 +775,19 @@ per run:
      `labelled_only_fields` (`summary` and `description`).
    - If the issue is unlabelled, only transition and comment; leave its summary
      and description unchanged.
+   An epic step whose lookup has `kind: key` follows the same rules; its key comes
+   from `delivery_pipeline.epic_jira` (below), never from a ticket.
    For steps without a recorded key, run each `lookup` entry's `jql` in order.
-   Apply an entry's `on_match` only when the hit's `Source of truth` line names
+   On a `primary` hit, update only when its `Source of truth` line equals
+   `requires_source_of_truth` exactly (same repository, same path;
+   `accepts_unprefixed` is the bare-path spelling). When it names a different path
+   or repository (`on_foreign: refuse`), the issue belongs to another graph: refuse
+   that step — never update it and never create a duplicate — and report both
+   pointers with the remedy (record the intended key with `jira-export.cjs record`,
+   or set `delivery_pipeline.epic_jira` for an epic, or export the other graph
+   separately). A hit with no `Source of truth` line at all is updated
+   (`on_absent: update`), and the report notes it. On a fallback entry, apply
+   `on_match` only when the hit's `Source of truth` line names
    this repository (matching `requires_source_of_truth`) or carries no prefix
    (matching `accepts_unprefixed`). On a `migrate` match, add `add_label`, replace
    the pointer line with `pointer`, and post the comment `label migrated`. Never
@@ -734,27 +795,13 @@ per run:
    none — skip it and move to the next entry. Create an issue only when the step
    says `on_no_match: create`. Stop and report to the user when one entry's
    `jql` returns more than one issue.
-3. For each issue the plan created or found, run `node
-   ${CLAUDE_PLUGIN_ROOT}/scripts/jira-export.cjs record <T-NN-MM> <KEY>` —
+3. For each issue the plan created or found (not a refused step), run `node
+   ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/jira-export.cjs record <T-NN-MM> <KEY>` —
    this writes `delivery.jira: <KEY>` back into that ticket's plan
    frontmatter.
 4. Re-run `validate-graph.cjs` so `tickets.json` carries the `jira` field.
 5. Report a compact map to the user (ticket-id → Jira key, epic key) in the
    user's language.
-
-## Phase 34 experiment intake
-
-When a phase evaluates an optimization treatment, keep the baseline and
-treatment versions, runtime provider, declared account scope, cohort arm and
-policy revision in the plan metadata. Use one treatment per experiment and keep
-failed, parked and interrupted runs in the denominator. Missing attribution or
-quality evidence produces an inconclusive result and does not authorize a model
-ladder or orchestration change.
-
-At the experiment boundary, save the versioned report and register its linked
-candidate through `backlog-index.cjs candidate`. Candidate creation is a triage
-write with `auto_launch: false`; a later plan and review are required before any
-candidate becomes executable work.
 
 ## Rules
 

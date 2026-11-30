@@ -1,7 +1,6 @@
 'use strict';
 
 const fs = require('node:fs');
-const { createDispatchBoundary } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -464,6 +463,29 @@ test('graph-less planning build resolves the owning repository from a linked wor
   }
 }));
 
+test('a planning build in a linked project worktree uses its own .planning, graph-less or with its own graph', () => withoutGraphEnv(() => {
+  const fixture = graphlessFixture('INV-004-project');
+  const linked = path.join(os.tmpdir(), `deliver-project-linked-${process.pid}`);
+  try {
+    writeJson(path.join(fixture.root, '.planning', 'graph', 'tickets.json'), { tickets: { 'T-01-01': ticketRow() } });
+    git(fixture.root, 'worktree', 'add', '-q', '-b', 'project/next', linked);
+    for (const dir of ['investigations', 'architecture']) {
+      fs.cpSync(path.join(fixture.root, '.planning', dir), path.join(linked, '.planning', dir), { recursive: true });
+    }
+    const realLinked = fs.realpathSync(linked);
+    process.chdir(linked);
+    const graphless = deliverDispatch.build(['research', fixture.invId, '--runtime', 'claude'], { cwd: linked });
+    assert.equal(graphless.scope.worktree, realLinked);
+    writeJson(path.join(linked, '.planning', 'graph', 'tickets.json'), {
+      tickets: { 'T-02-01': ticketRow({ branch: 'ticket/T-02-01-new', phase: 2 }) },
+    });
+    const owned = deliverDispatch.build(['research', fixture.invId, '--runtime', 'claude'], { cwd: linked });
+    assert.equal(owned.scope.worktree, realLinked);
+  } finally {
+    cleanup(linked, fixture.root);
+  }
+}));
+
 test('graph-less fallback does not relax a graph that was named or that exists but is wrong', () => withoutGraphEnv(() => {
   const fixture = graphlessFixture('INV-003-strict');
   try {
@@ -574,39 +596,40 @@ test('Codex arch-review builder delegates context and signals to its trusted hos
   }
 });
 
-test('fix builders refuse shape-only hosts after checking evidence paths and digests', () => {
+test('fix builders emit host-bound requests after checking evidence paths and digests', () => {
   const fixture = builderFixture('T-13-13');
   const failureFile = path.join(fixture.root, 'failure.log');
   const reviewFile = path.join(fixture.root, 'review.md');
   fs.writeFileSync(failureFile, 'failing test output\n');
   fs.writeFileSync(reviewFile, 'review thread evidence\n');
+  const digest = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   try {
     for (const runtime of ['claude', 'codex']) {
-      for (const [role, flag, evidence, hostName] of [
-        ['ci-fix', '--failure-file', failureFile, 'failure evidence'],
-        ['review-fix', '--review-file', reviewFile, 'review evidence'],
+      for (const [role, flag, evidence, key] of [
+        ['ci-fix', '--failure-file', failureFile, 'failureEvidence'],
+        ['review-fix', '--review-file', reviewFile, 'reviewEvidence'],
       ]) {
         if (runtime === 'codex') {
-          const shape = validateArgs({ role, signals: {}, context: { evidence_path: evidence,
-            evidence_sha256: crypto.createHash('sha256').update(fs.readFileSync(evidence)).digest('hex') } });
+          const shape = validateArgs({ role, signals: {}, context: { evidence_path: evidence, evidence_sha256: digest(evidence) } });
           assert.equal(shape.request.role, role);
         }
-        if (runtime === 'codex' && role === 'review-fix') {
-          const built = deliverDispatch.build([role, fixture.id, '--runtime', runtime, '--pr', '501', flag, evidence], {
-            cwd: fixture.root, graphDir: fixture.graphDir,
-          });
-          assert.equal(built.role, 'review-fix');
-          assert.equal(built.context.prompt, undefined);
-          assert.equal(built.context.evidence_sha256, crypto.createHash('sha256').update(fs.readFileSync(evidence)).digest('hex'));
+        const built = deliverDispatch.build([role, fixture.id, '--runtime', runtime, '--pr', '501', flag, evidence], {
+          cwd: fixture.root, graphDir: fixture.graphDir,
+        });
+        if (runtime === 'claude') {
+          const entry = built.args.prs[0];
+          assert.equal(entry[key].path, fs.realpathSync(evidence));
+          assert.equal(entry[key].sha256, digest(evidence));
+          assert.equal(built.graph_dir, fs.realpathSync(fixture.graphDir));
+          assert.equal(entry.expected_head, git(fixture.root, 'rev-parse', 'HEAD'));
+          assert.equal(entry.plan_sha256, crypto.createHash('sha256').update(PLAN_TEXT).digest('hex'));
+          assert.equal(entry.needsReviewFix, role === 'review-fix');
+          assert.equal(entry.needsCiFix, role === 'ci-fix');
           continue;
         }
-        assert.throws(
-          () => deliverDispatch.build([role, fixture.id, '--runtime', runtime, '--pr', '501', flag, evidence], {
-            cwd: fixture.root, graphDir: fixture.graphDir,
-          }),
-          (error) => error.exitCode === 2 && new RegExp(`${runtime} ${role} host contract missing`).test(error.message)
-            && new RegExp(hostName).test(error.message),
-        );
+        assert.equal(built.role, role);
+        assert.equal(built.context.prompt, undefined);
+        assert.equal(built.context.evidence_sha256, digest(evidence));
       }
     }
   } finally {
@@ -634,6 +657,24 @@ test('build exits 2 and names --failure-file when CI evidence is missing', () =>
   } finally {
     cleanup(fixture.root);
   }
+});
+
+test('both CI builders refuse outside-worktree and empty evidence before emitting a request', () => {
+  const fixture = builderFixture('T-14-15');
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-outside-evidence-'));
+  const outside = path.join(outsideDir, 'failure.log');
+  const empty = path.join(fixture.root, 'empty.log');
+  fs.writeFileSync(outside, 'failure\n');
+  fs.writeFileSync(empty, '');
+  try {
+    for (const runtime of ['claude', 'codex']) {
+      for (const file of [outside, empty]) {
+        assert.throws(() => deliverDispatch.build(['ci-fix', fixture.id, '--runtime', runtime,
+          '--pr', '501', '--failure-file', file], { cwd: fixture.root, graphDir: fixture.graphDir }),
+        /failure-file.*(?:inside.*worktree|nonempty)/);
+      }
+    }
+  } finally { cleanup(fixture.root, outsideDir); }
 });
 
 test('Pitfall 2: planPath satisfies the canonical-plan formula regardless of process.cwd()', async () => {
@@ -717,6 +758,33 @@ test('an explicit canonical project graph overrides stale ticket-branch state', 
   }
 });
 
+test('a launch from a linked worktree without --graph-dir resolves and passes on the main checkout graph', async () => {
+  const fixture = shipyardFixture();
+  const linked = path.join(fixture.root, '..', `${path.basename(fixture.root)}-ticket`);
+  const saved = process.env.SHIPYARD_GRAPH_DIR;
+  delete process.env.SHIPYARD_GRAPH_DIR;
+  try {
+    git(fixture.root, 'branch', ticketRow().branch);
+    git(fixture.root, 'worktree', 'add', '-q', linked, ticketRow().branch);
+    assert.equal(fs.existsSync(path.join(linked, '.planning', 'graph', 'tickets.json')), true);
+    let env;
+    const result = await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], {
+      cwd: linked,
+      stateDir: sharedStateDir,
+      spawn(command, spawnArgs, spawnOptions) {
+        env = spawnOptions.env;
+        return { pid: 999999, unref() {}, on() {} };
+      },
+    });
+    assert.equal(env.SHIPYARD_GRAPH_DIR, fs.realpathSync(fixture.graphDir));
+    assert.equal(result.ticket, fixture.id);
+  } finally {
+    if (saved !== undefined) process.env.SHIPYARD_GRAPH_DIR = saved;
+    try { git(fixture.root, 'worktree', 'remove', '--force', linked); } catch {}
+    cleanup(fixture.root, linked);
+  }
+});
+
 test('D-43: a target-project fixture resolves the project graph, and its packet has no .planning ref', async () => {
   const fixture = targetProjectFixture();
   try {
@@ -769,6 +837,83 @@ test('D-43: a --graph-dir copy inside a linked worktree refuses GRAPH_NOT_CANONI
   }
 });
 
+function projectWorktreeFixture() {
+  const projectRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-deliver-dispatch-pw-')));
+  initRepo(projectRoot);
+  fs.mkdirSync(path.join(projectRoot, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(projectRoot, 'src', 'thing.js'), 'module.exports = 1;\n');
+  fs.writeFileSync(path.join(projectRoot, 'src', 'helper.js'), 'module.exports = 2;\n');
+  commitAll(projectRoot, 'demo: seed project');
+  writeJson(path.join(projectRoot, '.planning', 'graph', 'tickets.json'), { tickets: { 'T-01-01': ticketRow() } });
+  const linked = `${projectRoot}-project`;
+  git(projectRoot, 'worktree', 'add', '-q', '-b', 'project/next', linked);
+  const id = 'T-05-01';
+  const branch = 'ticket/T-05-01-demo';
+  const plan = '.planning/phases/05-demo/05-01-PLAN.md';
+  fs.mkdirSync(path.join(linked, '.planning', 'phases', '05-demo'), { recursive: true });
+  fs.writeFileSync(path.join(linked, plan), PLAN_TEXT);
+  const graphDir = path.join(linked, '.planning', 'graph');
+  writeJson(path.join(graphDir, 'tickets.json'), { tickets: { [id]: ticketRow({ branch, plan, phase: 5 }) } });
+  writeJson(path.join(graphDir, 'delivery-state.json'), { [id]: { ready: true } });
+  const ticketWorktree = `${projectRoot}-ticket`;
+  git(projectRoot, 'worktree', 'add', '-q', '-b', branch, ticketWorktree);
+  return { projectRoot, linked, ticketWorktree, id, plan, graphDir };
+}
+
+test('a ticket worktree of a linked project worktree graph resolves main by default and launches on --graph-dir', async () => {
+  const fixture = projectWorktreeFixture();
+  const saved = process.env.SHIPYARD_GRAPH_DIR;
+  delete process.env.SHIPYARD_GRAPH_DIR;
+  try {
+    await assert.rejects(
+      () => deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], {
+        cwd: fixture.ticketWorktree,
+        stateDir: sharedStateDir,
+      }),
+      (error) => error.code === 'UNKNOWN_TICKET' && /linked project worktree/.test(error.message),
+    );
+    let env;
+    let captured;
+    await deliverDispatch.launch([
+      '--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor', '--graph-dir', fixture.graphDir,
+    ], {
+      cwd: fixture.ticketWorktree,
+      stateDir: sharedStateDir,
+      spawn(command, spawnArgs, spawnOptions) {
+        env = spawnOptions.env;
+        captured = JSON.parse(fs.readFileSync(spawnArgs[spawnArgs.indexOf('--request-file') + 1], 'utf8'));
+        return { pid: 999999, unref() {}, on() {} };
+      },
+    });
+    assert.equal(env.SHIPYARD_GRAPH_DIR, fs.realpathSync(fixture.graphDir));
+    assert.equal(captured.args.tickets[0].planPath, path.join(fs.realpathSync(fixture.linked), fixture.plan));
+  } finally {
+    if (saved !== undefined) process.env.SHIPYARD_GRAPH_DIR = saved;
+    cleanup(fixture.projectRoot, fixture.linked, fixture.ticketWorktree);
+  }
+});
+
+test('a launch standing in the linked project worktree auto-resolves its own untracked graph', async () => {
+  const fixture = projectWorktreeFixture();
+  const saved = process.env.SHIPYARD_GRAPH_DIR;
+  delete process.env.SHIPYARD_GRAPH_DIR;
+  try {
+    let env;
+    await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], {
+      cwd: fixture.linked,
+      stateDir: sharedStateDir,
+      spawn(command, spawnArgs, spawnOptions) {
+        env = spawnOptions.env;
+        return { pid: 999999, unref() {}, on() {} };
+      },
+    });
+    assert.equal(env.SHIPYARD_GRAPH_DIR, fs.realpathSync(fixture.graphDir));
+  } finally {
+    if (saved !== undefined) process.env.SHIPYARD_GRAPH_DIR = saved;
+    cleanup(fixture.projectRoot, fixture.linked, fixture.ticketWorktree);
+  }
+});
+
 test('a --graph-dir naming nothing refuses GRAPH_UNRESOLVED', async () => {
   const fixture = targetProjectFixture('T-04-04');
   const emptyGraphDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-deliver-dispatch-empty-'));
@@ -782,6 +927,143 @@ test('a --graph-dir naming nothing refuses GRAPH_UNRESOLVED', async () => {
     );
   } finally {
     cleanup(fixture.projectRoot, fixture.ticketWorktree, emptyGraphDir);
+  }
+});
+
+test('build drift-check derives the whole drift request from the ticket row for both runtimes', () => {
+  const fixture = builderFixture('T-12-12');
+  try {
+    const claude = deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'claude'], { cwd: fixture.root });
+    const accepted = validateRequest('drift-gate', claude);
+    assert.equal(accepted.workflow, 'drift-gate');
+    assert.equal(claude.scope.ticket, fixture.id);
+    assert.equal(claude.scope.phase, 1);
+    assert.equal(claude.args.tickets[0].baseRef, 'main');
+    assert.equal(claude.args.baseRef, 'main');
+    assert.equal(claude.args.graphDir, fs.realpathSync(fixture.graphDir));
+    assert.equal(claude.args.tickets[0].worktreePath, fs.realpathSync(fixture.root));
+    assert.ok(claude.args.tickets[0].model && claude.args.tickets[0].effort);
+    const codex = deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'codex'], { cwd: fixture.root });
+    assert.equal(codex.role, 'drift-check');
+    assert.equal(codex.scope.phase, 1);
+    assert.equal(codex.context.plan_sha256, crypto.createHash('sha256').update(PLAN_TEXT).digest('hex'));
+    assert.equal(codex.graph_dir, fs.realpathSync(fixture.graphDir));
+    const requestFile = path.join(fixture.root, 'drift-request.json');
+    writeJson(requestFile, codex);
+    const parsed = codexDeliveryHost.readRequestFile(requestFile);
+    assert.equal(parsed.graphDir, codex.graph_dir);
+    assert.equal(parsed.launch.role, 'drift-check');
+    assert.throws(() => deliverDispatch.build(['drift-check', fixture.id, '--pr', '5'], { cwd: fixture.root }),
+      (error) => error.code === 'BUILD_REFUSED' && error.field === '--pr');
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+test('build drift-check for Codex binds a linked project worktree graph the host request reader accepts', () => {
+  const fixture = projectWorktreeFixture();
+  try {
+    const request = deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'codex', '--graph', fixture.graphDir],
+      { cwd: fixture.ticketWorktree });
+    assert.equal(request.graph_dir, fs.realpathSync(fixture.graphDir));
+    assert.equal(request.scope.worktree, fs.realpathSync(fixture.ticketWorktree));
+    const requestFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-drift-request-')), 'request.json');
+    writeJson(requestFile, request);
+    assert.equal(codexDeliveryHost.readRequestFile(requestFile).graphDir, request.graph_dir);
+    fs.rmSync(path.dirname(requestFile), { recursive: true, force: true });
+  } finally {
+    cleanup(fixture.projectRoot, fixture.linked, fixture.ticketWorktree);
+  }
+});
+
+test('build drift-check measures a dependent ticket against its merged parent destination', () => {
+  const fixture = builderFixture('T-12-13');
+  try {
+    writeJson(path.join(fixture.graphDir, 'tickets.json'), { tickets: {
+      [fixture.id]: ticketRow({ primary_parent: 'T-12-12', pr_base: 'ticket/T-12-12-parent' }) } });
+    writeJson(path.join(fixture.graphDir, 'delivery-state.json'), {
+      'T-12-12': { status: 'merged', branch: 'ticket/T-12-12-parent', merged_into: 'epic/12-demo' },
+      [fixture.id]: { ready: true, status: 'pr-open', pr: 502, branch: ticketRow().branch, base: 'main' },
+    });
+    const request = deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'claude'], { cwd: fixture.root });
+    assert.equal(request.args.tickets[0].baseRef, 'epic/12-demo');
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+const RETIRED_EPIC = { number: 257, branch: 'epic/12-demo', state: 'MERGED', base: 'main', merge_sha: 'f'.repeat(40) };
+
+function retiredChildFixture(board) {
+  const fixture = builderFixture('T-12-13');
+  writeJson(path.join(fixture.graphDir, 'tickets.json'), { tickets: {
+    [fixture.id]: ticketRow({ primary_parent: 'T-12-12', pr_base: 'ticket/T-12-12-parent', epic: 'epic/12-demo' }) } });
+  writeJson(path.join(fixture.graphDir, 'delivery-state.json'), {
+    'T-12-12': { status: 'merged', branch: 'ticket/T-12-12-parent', merged_into: 'main' },
+    [fixture.id]: { status: 'pending', pr: null, branch: ticketRow().branch, base: 'main', epic: 'epic/12-demo',
+      integration_branch: 'main', epic_retired: RETIRED_EPIC, ...board },
+  });
+  return fixture;
+}
+
+test('build drift-check measures a pending child of a parent merged into main against main once the epic is retired', () => {
+  const fixture = retiredChildFixture({});
+  try {
+    const request = deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'claude'], { cwd: fixture.root });
+    assert.equal(request.args.tickets[0].baseRef, 'main');
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+test('build drift-check refuses a parent merged into main without a retired-epic proof', () => {
+  for (const board of [{ epic_retired: undefined }, { epic_retired: { ...RETIRED_EPIC, merge_sha: undefined } }, { base: 'epic/12-demo', epic_retired: undefined }]) {
+    const fixture = retiredChildFixture(board);
+    try {
+      assert.throws(() => deliverDispatch.build(['drift-check', fixture.id, '--runtime', 'claude'], { cwd: fixture.root }),
+        (error) => error.code === 'BUILD_REFUSED' && error.field === 'base' && /outside a proven retired epic/.test(error.message));
+    } finally {
+      cleanup(fixture.root);
+    }
+  }
+});
+
+test('an unknown ticket names the --graph-dir remedy for a foreign repository', async () => {
+  const fixture = shipyardFixture('T-05-06');
+  try {
+    await assert.rejects(
+      () => deliverDispatch.launch(['--runtime', 'claude', '--ticket', 'T-99-99', '--role', 'executor'], {
+        cwd: fixture.root,
+        stateDir: sharedStateDir,
+      }),
+      (error) => error.code === 'UNKNOWN_TICKET' && /--graph-dir <project>\/\.planning\/graph/.test(error.message),
+    );
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+test('an executor launch installs worktree dependencies first and refuses before spawning when that fails', async () => {
+  const fixture = shipyardFixture('T-05-07');
+  try {
+    const order = [];
+    const spawn = () => { order.push('spawn'); return { pid: 999999, unref() {}, on() {} }; };
+    await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], {
+      cwd: fixture.root, stateDir: sharedStateDir, spawn,
+      ensureDependencies(worktree) { order.push(['deps', worktree]); },
+    });
+    assert.deepEqual(order, [['deps', fs.realpathSync(fixture.root)], 'spawn']);
+    const refused = [];
+    await assert.rejects(
+      () => deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], {
+        cwd: fixture.root, stateDir: sharedStateDir, spawn: () => refused.push('spawn'),
+        ensureDependencies() { const error = new Error('worktree-deps: pnpm is not on the host PATH'); error.code = 'DEPENDENCIES_UNAVAILABLE'; throw error; },
+      }),
+      (error) => error.code === 'DEPENDENCIES_UNAVAILABLE' && /pnpm is not on the host PATH/.test(error.message),
+    );
+    assert.deepEqual(refused, []);
+  } finally {
+    cleanup(fixture.root);
   }
 });
 
@@ -829,7 +1111,7 @@ test('the detached child pid is the host process; status/wait report exit and re
   detachedChildRun = (async () => {
     const fixture = shipyardFixture('T-07-07');
     const stub = path.join(fixture.root, 'stub-host.cjs');
-    fs.writeFileSync(stub, "process.stdout.write(JSON.stringify({pid: process.pid}) + '\\n');\n");
+    fs.writeFileSync(stub, "process.stdout.write(JSON.stringify({pid: process.pid, boundary_store: '/actual/receipts', dispatch_id: 'host-record-7'}) + '\\n');\n");
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-deliver-dispatch-state-'));
     try {
       const launched = await deliverDispatch.launch(
@@ -840,8 +1122,12 @@ test('the detached child pid is the host process; status/wait report exit and re
       assert.equal(waited.status, 'exited-ok');
       assert.equal(typeof waited.result.pid, 'number');
       assert.notEqual(waited.result.pid, process.pid);
+      assert.equal(typeof launched.boundary_store, 'string');
+      assert.equal(waited.boundary_store, '/actual/receipts');
+      assert.equal(waited.boundary_dispatch_id, 'host-record-7');
       const status = deliverDispatch.statusOnce(launched.dispatch_id, { stateDir });
       assert.equal(status.status, 'exited-ok');
+      assert.equal(status.boundary_store, waited.boundary_store);
       const events = fs.readFileSync(path.join(fixture.graphDir, 'runs', 'wake-events.jsonl'), 'utf8')
         .split('\n').filter(Boolean).map((line) => JSON.parse(line));
       assert.ok(events.some((event) => event.kind === 'dispatch' && event.run_id === launched.dispatch_id));
@@ -850,47 +1136,6 @@ test('the detached child pid is the host process; status/wait report exit and re
     }
   })();
   return detachedChildRun;
-});
-
-test('blocking observations are measured once across repeat waits and lost recovery adds no poll', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-wait-measurement-'));
-  const stateDir = path.join(root, 'dispatch');
-  const graphDir = path.join(root, 'graph');
-  const id = 'original-wait';
-  const directory = path.join(stateDir, id);
-  fs.mkdirSync(directory, { recursive: true });
-  writeJson(path.join(directory, 'record.json'), { dispatch_id: id, pid: 999999,
-    role: 'gsd-planner', runtime: 'codex', ticket: 'T-47-02', graph_dir: graphDir,
-    started_at: '2026-10-06T00:00:00.000Z', result: path.join(directory, 'result.jsonl') });
-  writeJson(path.join(directory, 'args.json'), { scope: { run_id: 'original-run', worktree: root } });
-  const overhead = require('../../plugins/delivery-pipeline/scripts/orchestration-overhead.cjs');
-  try {
-    let genericTick = 0;
-    await deliverDispatch.waitOnce(id, { stateDir, pidLive: () => true,
-      timeoutMs: 20, intervalMs: 10, clock: () => genericTick,
-      sleep: async (ms) => { genericTick += ms; } });
-    assert.equal(overhead.readStream(graphDir).rows.length, 0,
-      'generic wait must not mutate a live contained planner worktree');
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let tick = 0;
-      const result = await deliverDispatch.waitOnce(id, { stateDir,
-        waitScope: { run_id: 'original-run', worktree: root }, pidLive: () => true,
-        timeoutMs: 20, intervalMs: 10, clock: () => tick,
-        sleep: async (ms) => { tick += ms; } });
-      assert.equal(result.status, 'running');
-      assert.equal(result.exit_code, 3);
-    }
-    const rows = overhead.readStream(graphDir).rows;
-    assert.equal(rows.length, 2, 'same original observations are deduplicated in storage');
-    assert.ok(rows.every((row) => row.actor === 'parent' && row.run_id === 'original-run'
-      && row.dispatch_id === id && row.counts.polls === 1 && row.counts.model_turns === null));
-    const lost = await deliverDispatch.waitOnce('lost-original', { stateDir });
-    assert.equal(lost.status, 'lost');
-    assert.equal(lost.exit_code, 2);
-    const failed = await deliverDispatch.waitOnce(id, { stateDir, pidLive: () => false, recordWakeEvent() {} });
-    assert.equal(failed.status, 'exited-failed');
-    assert.equal(overhead.readStream(graphDir).rows.length, 2);
-  } finally { cleanup(root); }
 });
 
 test('an unknown dispatch id reports lost', () => {
@@ -1086,6 +1331,28 @@ test('decomposition build carries repositoryIdentity for a path with a space and
   }
 });
 
+test('decomposition build carries the zero-padded phase CONTEXT and RESEARCH for a single-digit phase', () => {
+  const fixture = planningBuilderFixture('INV-50-21', 'deliver-dispatch-padded-');
+  try {
+    const phaseDir = path.join(fixture.root, '.planning', 'phases', '01-demo');
+    fs.mkdirSync(phaseDir, { recursive: true });
+    fs.writeFileSync(path.join(phaseDir, '01-CONTEXT.md'), '# Context\n');
+    fs.writeFileSync(path.join(phaseDir, '01-RESEARCH.md'), '# Research\n');
+    for (const runtime of ['claude', 'codex']) {
+      const request = deliverDispatch.build(['decomposition', fixture.invId, '--phase', '1', '--runtime', runtime],
+        { cwd: fixture.root, graphDir: fixture.graphDir });
+      const serialized = JSON.stringify(request);
+      assert.ok(serialized.includes('.planning/phases/01-demo/01-RESEARCH.md'), `${runtime} keeps the padded research ref`);
+      assert.ok(serialized.includes('.planning/phases/01-demo/01-CONTEXT.md'), `${runtime} keeps the padded context ref`);
+    }
+    fs.writeFileSync(path.join(phaseDir, '1-RESEARCH.md'), '# Research again\n');
+    assert.throws(() => deliverDispatch.build(['decomposition', fixture.invId, '--phase', '1', '--runtime', 'claude'],
+      { cwd: fixture.root, graphDir: fixture.graphDir }), (error) => error.code === 'BUILD_REFUSED' && /ambiguous/.test(error.message));
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
 test('preflight reads the launch graph directory project, not the worktree project', async () => {
   const fixture = shipyardFixture('T-50-64');
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'deliver-dispatch-graph-'));
@@ -1140,7 +1407,7 @@ for (const jira of [null, 'PRJ-42']) test(`phase code-review builders use graph 
     graph.epics[1].branch = branch;
     writeJson(path.join(f.graphDir, 'tickets.json'), graph);
     const arch = ['arch-review', ...args.slice(1)];
-    assert.throws(() => deliverDispatch.build(arch, options), /phase code review is owed.*delivery_pipeline.code_review.*report/);
+    assert.throws(() => deliverDispatch.build(arch, options), /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
     writeJson(path.join(f.root, '.planning/config.json'), { git: { base_branch: 'main' }, delivery_pipeline: { code_review: 'report' } });
     assert.strictEqual(deliverDispatch.build(arch, options).role, 'arch-review');
     graph.tickets[f.id].branch = branch; delete graph.epics[1];
@@ -1177,7 +1444,7 @@ for (const jira of [null, 'PRJ-42']) test(`default hold guards phase architectur
     const args = ['arch-review', f.phase, '--phase', '52', '--pr', '52'];
     for (const runtime of ['claude', 'codex']) {
       assert.throws(() => deliverDispatch.build([...args, '--runtime', runtime], options),
-        /phase code review is owed.*delivery_pipeline.code_review.*report/);
+        /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
     }
     const advance = round => {
       fs.writeFileSync(path.join(f.root, 'round.txt'), String(round));
@@ -1197,15 +1464,261 @@ for (const jira of [null, 'PRJ-42']) test(`default hold guards phase architectur
     const unknown = { ...options, getPullRequest: () => ({ ...live(), headRefName: unknownBranch }) };
     for (const runtime of ['claude', 'codex']) {
       assert.throws(() => deliverDispatch.build([...args, '--runtime', runtime], unknown),
-        /phase code review is unmatched.*delivery_pipeline.code_review.*report/);
+        /phase code review is unmatched.*delivery_pipeline.code_review.*report.*whole project/);
     }
     f.git(['branch', '-m', branch]);
     advance(2);
     for (const runtime of ['claude', 'codex']) {
       assert.throws(() => deliverDispatch.build([...args, '--runtime', runtime], options),
-        /phase code review is owed.*delivery_pipeline.code_review.*report/);
+        /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
     }
   } finally { f.cleanup(); }
+});
+
+test('R-13 an arch-review build refused at the round limit names the limit hint and no other refusal does', async () => {
+  await unreadableAuthorityRun;
+  await detachedChildRun;
+  const f = withOriginalPlanning(require('../fixtures/code-review/artifact-fixture.cjs').fixture());
+  const artifact = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+  const target = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
+  try {
+    f.graph.epics = { 52: { branch: f.branch, phaseDir: f.phase, repos: [null], jira: null } };
+    Object.assign(f.graph.tickets['T-52-01'], { epic: f.branch, branch: 'feat/review-ticket', repo: null, phaseDir: f.phase });
+    writeJson(path.join(f.root, '.planning/config.json'), { git: { base_branch: 'main' } });
+    f.writeGraph();
+    const live = () => ({ number: 52, state: 'OPEN', headRefName: f.branch, headRefOid: f.git(['rev-parse', 'HEAD']),
+      baseRefName: 'main', baseRefOid: f.base });
+    const options = { cwd: f.root, graphDir: f.graphDir, getPullRequest: live };
+    const args = ['arch-review', f.phase, '--phase', '52', '--pr', '52', '--runtime', 'claude'];
+    const refusal = () => { try { deliverDispatch.build(args, options); } catch (error) { return error; } throw new Error('build was not refused'); };
+    const owed = refusal();
+    assert.match(owed.message, /phase code review is owed/);
+    assert.strictEqual(owed.details, undefined);
+    const finding = { id: 'fix-source', rule: 'source-error', severity: 'BLOCKER', path: 'source.js', line: 1,
+      line_text: fs.readFileSync(path.join(__dirname, '../fixtures/code-review/source.js'), 'utf8').split('\n')[0],
+      summary: 'Repair the failing source', failure_scenario: 'A caller receives the wrong result.',
+      fix_ticket: { title: 'Repair source', scope: 'Correct the cited failure', files: ['source.js'], depends_on: [] } };
+    let prior = null;
+    for (let round = 1; round <= 3; round++) {
+      const binding = f.advance(round);
+      artifact.sealJudgment(f.input(binding, round, prior, { review_completeness: 'complete', limitations: [],
+        unresolved_sources: [], findings: [finding], dispositions: [] }));
+      prior = f.git(['rev-parse', 'HEAD']);
+    }
+    f.advance(4);
+    const limited = refusal();
+    assert.strictEqual(limited.code, 'BUILD_REFUSED');
+    assert.strictEqual(limited.field, '--pr');
+    assert.deepStrictEqual(limited.details, { hint_code: 'CODE_REVIEW_ROUND_LIMIT' });
+    assert.match(limited.message, /three rounds.*extend.*whole project/);
+    const cli = spawnSync(process.execPath, [path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs'), 'build', ...args],
+      { cwd: f.root, encoding: 'utf8', env: { ...process.env, SHIPYARD_GRAPH_DIR: f.graphDir } });
+    assert.strictEqual(cli.status, 2, cli.stderr);
+    const [message, hint] = cli.stderr.trim().split('\n');
+    assert.match(message, /three rounds.*extend.*whole project/);
+    assert.match(hint, /^hint\[BUILD_REFUSED\]: .* remedy: .*phase-code-review\.cjs extend --phase N --pr P --reason "why" --confirm extend-review-round/);
+    assert.doesNotMatch(cli.stderr, /does not name/);
+  } finally { f.cleanup(); }
+});
+
+test('fix builds refuse caller-supplied launch fields even when the required file is given', () => {
+  for (const [role, required] of [['review-fix', '--review-file'], ['ci-fix', '--failure-file']])
+    for (const field of ['--model', '--effort', '--prompt', '--prepared'])
+      assert.throws(() => deliverDispatch.parseBuildArgs([role, '01-demo', required, '/tmp/input.json', field, 'x']),
+        (error) => error.code === 'BUILD_REFUSED' && /unsupported build field/.test(error.message));
+});
+
+function publishFixture({ row = {}, board = {}, manifestName = 'shipyard', tickets = {} } = {}) {
+  const f = shipyardFixture();
+  writeJson(path.join(f.root, 'plugins', 'delivery-pipeline', '.claude-plugin', 'plugin.json'), { name: manifestName });
+  writeJson(path.join(f.graphDir, 'tickets.json'), { tickets: { [f.id]: ticketRow({ title: 'Demo ticket', epic: 'epic/demo', ...row }), ...tickets } });
+  writeJson(path.join(f.graphDir, 'delivery-state.json'), { [f.id]: { base: 'main', ...(board.repo && !('repo_resolution' in board) ? { repo_resolution: { repository_root: `${f.root}-checkout` } } : {}), ...board } });
+  const calls = [];
+  const flags = ['--boundary-store', '/s', '--dispatch-id', 'd', '--artifact', 'a', '--artifact-digest', 'x'];
+  const publish = (refusing = {}, extra = flags) => deliverDispatch.publish([f.id, ...extra], {
+    cwd: f.root, stateDir: sharedStateDir,
+    run(file, args) {
+      const [name, arg] = file === process.execPath ? [path.basename(args[0], '.cjs'), args[1]] : [file, args[0]];
+      const key = `${name} ${arg}`;
+      calls.push({ key, args });
+      if (key in refusing) throw Object.assign(new Error('failed'), { stderr: refusing[key] });
+      if (key === 'gh label' && `gh label ${args[1]}` in refusing) throw Object.assign(new Error('failed'), { stderr: refusing[`gh label ${args[1]}`] });
+      if (key === 'role-artifact read') fs.writeFileSync(args[args.indexOf('--pr-body-out') + 1], refusing.body || 'Ticket: T-01-01\nbody\n');
+      return { 'git symbolic-ref': refusing.head ?? `${ticketRow().branch}\n`, 'git log': refusing.empty ? '' : 'c0ffee\n', 'pr-hygiene format': 'feat: Demo ticket\n', 'gh pr': refusing.url ?? 'https://github.com/o/r/pull/77\n',
+        'gh label': args[1] === 'list' ? refusing.labels ?? '[]' : '' }[key] || '';
+    },
+  });
+  const keys = () => calls.map((c) => c.key);
+  const args = (key) => calls.find((c) => c.key === key).args;
+  const arg = (key, flag) => args(key)[args(key).indexOf(flag) + 1];
+  return { f, publish, calls, keys, args, arg, ledger: () => require('../../plugins/delivery-pipeline/scripts/pr-ledger.cjs').readLedger(f.graphDir).entries };
+}
+
+const PUBLISH_HEAD = ['git symbolic-ref', 'git log', 'scope-gate T-01-01', 'comment-policy check', 'role-artifact validate', 'role-artifact read'];
+const PUBLISH_TAIL = ['publish-gate --worktree', 'install-shipyard-git-hook --worktree', 'git push', 'gh pr', 'reviewers reinit'];
+
+test('publish runs gates, validation, push, PR, ledger and reinit in order and records the match', () => {
+  const p = publishFixture();
+  try {
+    assert.equal(p.publish().pr, 77);
+    assert.deepEqual(p.keys(), [...PUBLISH_HEAD, ...PUBLISH_TAIL]);
+    assert.equal(p.arg('gh pr', '--title'), 'T-01-01: Demo ticket');
+    assert.equal(p.arg('gh pr', '--base'), 'main');
+    assert.equal(p.args('gh pr').includes('--draft'), true);
+    assert.equal(p.arg('publish-gate --worktree', '--base'), 'main');
+    assert.equal(p.arg('scope-gate T-01-01', '--graph'), fs.realpathSync(p.f.graphDir));
+    assert.equal(p.arg('comment-policy check', '--project-root'), fs.realpathSync(p.f.root));
+    assert.equal(p.args('publish-gate --worktree').includes('--working-tree'), false);
+    assert.equal(p.arg('publish-gate --worktree', '--head'), 'HEAD');
+    assert.equal(p.arg('install-shipyard-git-hook --worktree', '--graph'), fs.realpathSync(p.f.graphDir));
+    assert.equal(p.args('reviewers reinit')[2], '77');
+    assert.equal(p.ledger()[p.f.id].number, 77);
+  } finally { cleanup(p.f.root); }
+});
+
+test('a PR into its epic or onto a same-epic parent branch is created with pdf-review:skip, ensured before the push', () => {
+  assert.equal(deliverDispatch.PDF_REVIEW_SKIP, 'pdf-review:skip');
+  const parent = { 'T-01-00': { id: 'T-01-00', branch: 'feat/parent-ticket', epic: 'epic/demo' } };
+  for (const [base, row, tickets] of [['epic/demo', {}, {}], ['feat/demo-epic', { epic: 'feat/demo-epic' }, {}], ['feat/parent-ticket', {}, parent]]) {
+    const p = publishFixture({ row, board: { base }, tickets });
+    try {
+      assert.equal(p.publish().pr, 77);
+      const labelCalls = p.calls.filter((c) => c.key === 'gh label').map((c) => c.args.slice(0, 3));
+      assert.deepEqual(labelCalls, [['label', 'list', '--json'], ['label', 'create', 'pdf-review:skip']]);
+      assert.ok(p.keys().lastIndexOf('gh label') < p.keys().indexOf('git push'), 'the label exists before anything is pushed');
+      assert.equal(p.arg('gh pr', '--label'), 'pdf-review:skip');
+      assert.equal(p.arg('gh pr', '--base'), base);
+      assert.equal(p.ledger()[p.f.id].number, 77);
+    } finally { cleanup(p.f.root); }
+  }
+});
+
+test('an existing pdf-review:skip label is reused by exact name and a near match is not', () => {
+  const exact = publishFixture({ board: { base: 'epic/demo' } });
+  try {
+    exact.publish({ labels: JSON.stringify([{ name: 'pdf-review:skip-old' }, { name: 'pdf-review:skip' }]) });
+    assert.deepEqual(exact.calls.filter((c) => c.key === 'gh label').map((c) => c.args[1]), ['list']);
+    assert.equal(exact.arg('gh pr', '--label'), 'pdf-review:skip');
+  } finally { cleanup(exact.f.root); }
+  const near = publishFixture({ board: { base: 'epic/demo' } });
+  try {
+    near.publish({ labels: JSON.stringify([{ name: 'pdf-review:skip-old' }]) });
+    assert.deepEqual(near.calls.filter((c) => c.key === 'gh label').map((c) => c.args[1]), ['list', 'create']);
+  } finally { cleanup(near.f.root); }
+});
+
+test('a PR into the default branch or onto another epic\'s branch carries no pdf-review label and asks for none', () => {
+  const other = { 'T-02-00': { id: 'T-02-00', branch: 'feat/other-epic-ticket', epic: 'epic/other' } };
+  for (const [board, tickets] of [[{}, {}], [{ base: 'feat/other-epic-ticket' }, other], [{ base: 'ticket/T-09-09-unknown' }, {}]]) {
+    const p = publishFixture({ board, tickets });
+    try {
+      p.publish();
+      assert.equal(p.keys().includes('gh label'), false);
+      assert.equal(p.args('gh pr').includes('--label'), false);
+    } finally { cleanup(p.f.root); }
+  }
+});
+
+test('a label that cannot be listed or created refuses before the push, with no PR and no ledger entry', () => {
+  for (const [refusing, message] of [
+    [{ 'gh label list': 'HTTP 403' }, /label pdf-review:skip refused: HTTP 403/],
+    [{ labels: 'not json' }, /label pdf-review:skip refused: gh label list returned no label list: not json/],
+    [{ 'gh label create': 'HTTP 422' }, /label pdf-review:skip refused: HTTP 422/],
+  ]) {
+    const p = publishFixture({ board: { base: 'epic/demo' } });
+    try {
+      assert.throws(() => p.publish(refusing), (error) => error.code === 'PUBLISH_REFUSED' && message.test(error.message));
+      assert.equal(p.keys().includes('git push'), false);
+      assert.equal(p.keys().includes('gh pr'), false);
+      assert.deepEqual(p.ledger(), {});
+    } finally { cleanup(p.f.root); }
+  }
+});
+
+test('publish stops at the first refusal, names it, and runs nothing after it', () => {
+  const cases = [
+    [{ head: 'other\n' }, /branch check refused: the worktree is on other/, 1], [{ empty: true }, /did-work gate refused/, 2],
+    [{ 'scope-gate T-01-01': 'out of scope' }, /scope-gate refused: out of scope/, 3], [{ 'comment-policy check': 'bad' }, /comment-policy refused/, 4],
+    [{ 'role-artifact validate': 'stale head' }, /role-artifact refused: stale head/, 5], [{ body: 'no marker\n' }, /marker "Ticket: T-01-01"/, 6],
+    [{ 'publish-gate --worktree': 'blocked' }, /publish-gate refused/, 7],
+    [{ 'install-shipyard-git-hook --worktree': 'unavailable' }, /install-shipyard-git-hook refused/, 8],
+    [{ 'git push': 'rejected' }, /push refused/, 9], [{ url: 'no url\n' }, /no pull request number/, 10],
+  ];
+  for (const [refusing, message, ran] of cases) {
+    const p = publishFixture();
+    try {
+      assert.throws(() => p.publish(refusing), (error) => error.code === 'PUBLISH_REFUSED' && message.test(error.message));
+      assert.deepEqual(p.keys(), [...PUBLISH_HEAD, ...PUBLISH_TAIL].slice(0, ran));
+      assert.deepEqual(p.ledger(), {});
+    } finally { cleanup(p.f.root); }
+  }
+  const unresolved = publishFixture({ board: { base: '' } });
+  try {
+    assert.throws(() => unresolved.publish({}, ['--dispatch-id', 'd']), (error) => error.code === 'USAGE');
+    assert.throws(() => unresolved.publish(), (error) => error.code === 'BASE_UNRESOLVED');
+    assert.deepEqual(unresolved.keys(), []);
+  } finally { cleanup(unresolved.f.root); }
+});
+
+test('publish opens a retired-epic child PR against the integration branch without merging the epic in', () => {
+  const p = publishFixture({ row: { primary_parent: 'T-00-00', epic: 'epic/demo' }, board: { base: 'main', status: 'pending',
+    integration_branch: 'main', epic_retired: { number: 9, branch: 'epic/demo', state: 'MERGED', base: 'main', merge_sha: 'f'.repeat(40) } } });
+  try {
+    assert.equal(p.publish().base, 'main');
+    assert.equal(p.arg('gh pr', '--base'), 'main');
+    assert.equal(p.arg('publish-gate --worktree', '--base'), 'main');
+    assert.equal(p.keys().includes('base-merge T-01-01'), false);
+  } finally { cleanup(p.f.root); }
+});
+
+test('publish merges the base in only for a primary parent on the epic, and renders and checks a target-project title with the repo', () => {
+  for (const [row, board, merges] of [[{ primary_parent: 'T-00-00' }, { base: 'epic/demo' }, true], [{ primary_parent: 'T-00-00' }, {}, false], [{}, { base: 'epic/demo' }, false]]) {
+    const p = publishFixture({ row, board, manifestName: 'target' });
+    try {
+      p.publish();
+      assert.equal(p.keys().includes('base-merge T-01-01'), merges);
+      if (!merges) continue;
+      const at = (key) => p.keys().indexOf(key);
+      assert.ok(at('role-artifact read') < at('base-merge T-01-01') && at('base-merge T-01-01') < at('publish-gate --worktree') && at('publish-gate --worktree') < at('git push'));
+      assert.equal(p.ledger()[p.f.id].head, p.args('git push')[3]);
+      assert.equal(p.ledger()[p.f.id].head, p.arg('gh pr', '--head'));
+    } finally { cleanup(p.f.root); }
+  }
+  const p = publishFixture({ row: { jira: 'PRJ-7', type: 'fix' }, board: { repo: 'o/r' }, manifestName: 'target' });
+  try {
+    p.publish();
+    assert.deepEqual(p.keys(), [...PUBLISH_HEAD, 'pr-hygiene format', 'pr-hygiene check', ...PUBLISH_TAIL]);
+    for (const key of ['pr-hygiene format', 'pr-hygiene check', 'gh pr', 'reviewers reinit']) assert.equal(p.arg(key, '--repo'), 'o/r');
+    assert.equal([p.arg('pr-hygiene format', '--type'), p.arg('pr-hygiene format', '--jira')].join(), 'fix,PRJ-7');
+    assert.equal(p.arg('pr-hygiene check', '--jira'), 'PRJ-7');
+    assert.equal([p.arg('pr-hygiene check', '--title'), p.arg('gh pr', '--title')].join(), 'feat: Demo ticket,feat: Demo ticket');
+    assert.equal(p.ledger()[p.f.id].repo, 'o/r');
+    assert.equal([p.arg('pr-hygiene check', '--project-root'), p.arg('publish-gate --worktree', '--project-root')].join(), `${p.f.root}-checkout,${fs.realpathSync(p.f.root)}`);
+  } finally { cleanup(p.f.root); }
+  const keyless = publishFixture({ manifestName: 'target' });
+  try {
+    keyless.publish();
+    assert.equal(keyless.args('pr-hygiene check').includes('--jira'), false);
+  } finally { cleanup(keyless.f.root); }
+  const refused = publishFixture({ manifestName: 'target' });
+  try {
+    assert.throws(() => refused.publish({ 'pr-hygiene check': 'leaked id' }), /pr-hygiene refused: leaked id/);
+    assert.equal(refused.keys().includes('git push'), false);
+  } finally { cleanup(refused.f.root); }
+});
+
+test('publish refuses a repository ticket without a resolved checkout, and reports an open PR whose ledger write failed', () => {
+  const unresolved = publishFixture({ board: { repo: 'o/r', repo_resolution: null }, manifestName: 'target' });
+  try {
+    assert.throws(() => unresolved.publish(), (error) => error.code === 'PUBLISH_REFUSED' && /no checkout of it is resolved/.test(error.message));
+    assert.deepEqual(unresolved.keys(), []);
+  } finally { cleanup(unresolved.f.root); }
+  const p = publishFixture();
+  try {
+    require('../../plugins/delivery-pipeline/scripts/pr-ledger.cjs').recordPr({ graphDir: p.f.graphDir, ticket: p.f.id, number: 5, head: ticketRow().branch });
+    assert.throws(() => p.publish(), (error) => error.code === 'PUBLISH_REFUSED' && /^deliver-dispatch: PR #77 is already open; ledger not recorded: .*PR #5/.test(error.message) && !/--replace/.test(error.message));
+    assert.equal(p.keys().includes('reviewers reinit'), false);
+  } finally { cleanup(p.f.root); }
 });
 
 assert.equal(d37Selected, 2, 'exact dispatch D37 registration');

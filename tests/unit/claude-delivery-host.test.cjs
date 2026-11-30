@@ -5,7 +5,11 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { suite, test, done, assert } = require('./assert-harness.cjs');
+const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
+const test = (name, callback) => {
+  if (process.argv.includes('--rc55-resume-only') && !name.startsWith('rc55 executor')) return;
+  runTest(name, callback);
+};
 const { createDurableRecorder } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
 const { createClaudeDeliveryHost, runClaudeDeliveryCli, validateRequest, REQUEST_SCHEMA,
   verificationFailureContext, verificationFailureReason } = require('../../plugins/delivery-pipeline/scripts/claude-delivery-host.cjs');
@@ -96,6 +100,10 @@ function repairFixture(config = {}) {
   fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), JSON.stringify({
     'T-38-03': { branch: 'ticket/T-38-03', base: 'main', pr: 303, status: 'pr-open' },
   }));
+  fs.appendFileSync(path.join(worktree, '.git', 'info', 'exclude'), '\ndist/\n');
+  fs.mkdirSync(path.join(worktree, 'dist'));
+  fs.writeFileSync(path.join(worktree, 'dist', '.shipyard-ci-failure.log'), 'Actual CI diagnostic for fixture\n');
+  const failurePath = path.join(worktree, 'dist', '.shipyard-ci-failure.log');
   const controller = owner(root, worktree);
   const evidence = new WeakMap();
   const prompts = [];
@@ -130,12 +138,17 @@ function repairFixture(config = {}) {
     prs: [{
       id: 'T-38-03', pr: 303, branch: 'ticket/T-38-03',
       worktreePath: worktree, planPath,
-      base: 'main', needsCiFix: true, needsReviewFix: config.needsReviewFix === true,
+      base: 'main', needsCiFix: config.needsReviewFix !== true, needsReviewFix: config.needsReviewFix === true,
+      expected_head: git(worktree, 'rev-parse', 'HEAD'),
+      plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(planPath)).digest('hex'),
+      failureEvidence: { path: failurePath, sha256: crypto.createHash('sha256').update(fs.readFileSync(failurePath)).digest('hex') },
       model: CLAUDE_REPAIR.model, effort: CLAUDE_REPAIR.effort,
     }],
   };
   const host = createClaudeDeliveryHost({
     graphDir, controller, runtimeHost, storageRoot: path.join(root, 'host-storage'),
+    getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+      headRefOid: git(worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
     ...(config.hostOptions || {}),
   });
   return { root, worktree, graphDir, planPath, host, runtimeHost, args, prompts, launches: () => launches };
@@ -159,6 +172,8 @@ test('CLI constructs a durable owned run and dispatches a canonical repair', asy
       { write(value) { output += value; } },
       {
         graphDir: fixture.graphDir,
+        getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+          headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
         storageRoot,
         probe: { status: 'available' },
         createRuntimeHost(options) {
@@ -211,6 +226,8 @@ for (const outcome of ['success', 'failure']) {
         { write() {} },
         {
           graphDir: fixture.graphDir,
+          getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+            headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
           storageRoot: path.join(fixture.root, 'cli-storage'),
           probe: { status: 'available' },
           createRuntimeHost(options) {
@@ -269,10 +286,12 @@ test('CLI fails closed on a noncanonical PR before launching the runtime', async
       { write() { throw new Error('rejected CLI must not emit success'); } },
       {
         graphDir: fixture.graphDir,
+        getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+          headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
         storageRoot: path.join(fixture.root, 'cli-storage'),
         probe: { status: 'available', executable: 'claude' },
       },
-    ), /canonical delivery board/);
+    ), /canonical delivery board|canonical PR/);
     assert.equal(fixture.launches(), 0);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
@@ -480,6 +499,7 @@ test('allow-listed host verification failure blocks Claude repair finalization',
     } });
   try {
     fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n');
+    fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
     const result = await fixture.host.run('fix-round', fixture.args);
     assert.equal(result[0].status, 'verification_failed');
     assert.deepEqual(result[0].command, ['node', 'check.cjs']);
@@ -490,28 +510,54 @@ test('allow-listed host verification failure blocks Claude repair finalization',
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 
-test('passing Claude host verification sends sealed digest to finalizer', async () => {
-  let digest;
-  let coverage;
-  const fixture = repairFixture({ status: 'fixed', changeCode: true,
-    hostOptions: { verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
-      verificationTreeDigest() { return 'same'; },
-      hostVerificationRunner: { run() { return { status: 0, stdout: '', stderr: '' }; } },
-      signingFingerprint() { return 'A'.repeat(40); },
-      finalizeCommit(input) { digest = input.verificationEvidenceDigest; coverage = input.coverage;
-        return { commit: 'signed', verificationEvidenceDigest: digest }; },
-      publishRepair() { return { pushed: true }; },
-    } });
-  try {
-    fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n');
-    await fixture.host.run('fix-round', fixture.args);
-    assert.match(digest, /^[0-9a-f]{64}$/);
-    assert.equal(coverage.kind, 'fixer');
-    assert.match(coverage.dispatch_id, /^dispatch-/);
-    assert.match(coverage.receipt_digest, /^[0-9a-f]{64}$/);
-    assert.equal(coverage.verification_digest, digest);
-    assert.equal(coverage.receipt_store, fixture.runtimeHost.recorder.storeDir);
-  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+test('new Claude PLAN verification runs in sandbox without approval and blocks failed repair finalization', async () => {
+  for (const verificationAllowList of [null, []]) {
+    let finalized = 0;
+    let checks = 0;
+    const fixture = repairFixture({ status: 'fixed', changeCode: true,
+      hostOptions: { verificationAllowList,
+        verificationTreeDigest() { return 'same'; },
+        verificationRunner: { run(spec) {
+          checks++;
+          assert.deepEqual(spec.argv, ['new-check.cjs']);
+          return { status: 7, stdout: '', stderr: 'failed' };
+        } },
+        hostVerificationRunner: { run() { assert.fail('sandbox failure must never fall back to host'); } },
+        signingFingerprint() { return 'A'.repeat(40); },
+        finalizeCommit() { finalized++; },
+      } });
+    try {
+      fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node new-check.cjs`\n');
+      fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+      const result = await fixture.host.run('fix-round', fixture.args);
+      assert.equal(result[0].status, 'verification_failed');
+      assert.match(result[0].evidence_digest, /^[0-9a-f]{64}$/);
+      assert.equal(checks, 1);
+      assert.equal(finalized, 0);
+    } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+  }
+});
+
+test('passing Claude verification seals finalization evidence with host approval or automatic sandbox admission', async () => {
+  for (const verificationAllowList of [[{ argv: ['node', 'check.cjs'], profile: 'host' }], null, []]) {
+    let digest;
+    const fixture = repairFixture({ status: 'fixed', changeCode: true,
+      hostOptions: { verificationAllowList,
+        verificationTreeDigest() { return 'same'; },
+        verificationRunner: { run() { assert.ok(!verificationAllowList?.length); return { status: 0, stdout: '', stderr: '' }; } },
+        hostVerificationRunner: { run() { assert.ok(verificationAllowList?.length); return { status: 0, stdout: '', stderr: '' }; } },
+        signingFingerprint() { return 'A'.repeat(40); },
+        finalizeCommit(input) { digest = input.verificationEvidenceDigest;
+          return { commit: 'signed', verificationEvidenceDigest: digest }; },
+        publishRepair() { return { pushed: true }; },
+      } });
+    try {
+      fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n');
+      fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+      await fixture.host.run('fix-round', fixture.args);
+      assert.match(digest, /^[0-9a-f]{64}$/);
+    } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+  }
 });
 
 test('trusted repair host refuses a mismatched canonical PR and caller-supplied reference data', () => {
@@ -519,7 +565,7 @@ test('trusted repair host refuses a mismatched canonical PR and caller-supplied 
   try {
     assert.throws(() => fixture.host.run('fix-round', {
       ...fixture.args, prs: [{ ...fixture.args.prs[0], pr: 304 }],
-    }), /canonical delivery board/);
+    }), /canonical delivery board|canonical PR/);
     assert.throws(() => fixture.host.run('fix-round', {
       ...fixture.args, ciFixRefContent: '# forged',
     }), /host-owned/);
@@ -582,6 +628,35 @@ test('drift preflight takes the merge destination as the base once the primary p
   }
 });
 
+function retireEpicForChild(fixture, childBoard) {
+  const graphFile = path.join(fixture.graphDir, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
+  graph.tickets['T-38-03'].epic = 'epic/38-demo';
+  graph.tickets['T-38-02'].epic = 'epic/38-demo';
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  const boardFile = path.join(fixture.graphDir, 'delivery-state.json');
+  const board = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+  Object.assign(board['T-38-03'], { epic: 'epic/38-demo', integration_branch: 'main', pr_base: 'main',
+    epic_retired: { number: 257, branch: 'epic/38-demo', state: 'MERGED', base: 'main', merge_sha: 'f'.repeat(40) }, ...childBoard });
+  fs.writeFileSync(boardFile, JSON.stringify(board));
+}
+
+test('drift preflight accepts a parent merged into main only once the board proves the epic retired', async () => {
+  const fixture = repairFixture();
+  const parentBranch = stackTicketOnParent(fixture, { status: 'merged', merged_into: 'main' });
+  retireEpicForChild(fixture, {});
+  const { host } = driftCapableHost(fixture);
+  try {
+    await host.run('drift-gate', driftArgs(fixture, 'main'));
+    fs.rmSync(path.join(fixture.worktree, '.shipyard-drift-evidence.md'), { force: true });
+    assert.throws(() => host.run('drift-gate', driftArgs(fixture, parentBranch)), /base differs from the canonical graph/);
+    retireEpicForChild(fixture, { epic_retired: null });
+    assert.throws(() => host.run('drift-gate', driftArgs(fixture, 'main')), /outside a proven retired epic/);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('drift preflight keeps the parent branch as the base while the primary parent is open', async () => {
   const fixture = repairFixture();
   const parentBranch = stackTicketOnParent(fixture, { status: 'open' });
@@ -602,7 +677,7 @@ test('moved repair base fails closed when the trusted host cannot fetch origin',
   try {
     assert.throws(() => fixture.host.run('fix-round', {
       prs: [{ ...fixture.args.prs[0], needsBaseMerge: true }],
-    }), /Git preflight failed/);
+    }), /bound CI repair must run as a dedicated round/);
     assert.equal(fixture.launches(), 0);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
@@ -625,14 +700,14 @@ test('trusted base reconciliation rejects unresolved conflict output before mode
     git(fixture.worktree, 'push', '-q', 'origin', 'main');
     assert.throws(() => fixture.host.run('fix-round', {
       prs: [{ ...fixture.args.prs[0], needsBaseMerge: true }],
-    }), /unresolved conflicts or ambiguous evidence/);
+    }), /bound CI repair must run as a dedicated round/);
     assert.equal(fixture.launches(), 0);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
 });
 
-test('default base reconciliation creates a verified signed merge before repair dispatch', async () => {
+test('bound CI repair refuses a base merge before dispatch', async () => {
   const releaseGpg = await holdGpg();
   const fixture = repairFixture({
     status: 'no-op',
@@ -667,16 +742,10 @@ test('default base reconciliation creates a verified signed merge before repair 
       { encoding: 'utf8' });
     const fingerprint = keys.split('\n').find((line) => line.startsWith('fpr:')).split(':')[9];
     git(fixture.worktree, 'config', 'user.signingkey', fingerprint);
-    const [result] = await fixture.host.run('fix-round', {
+    assert.throws(() => fixture.host.run('fix-round', {
       prs: [{ ...fixture.args.prs[0], needsBaseMerge: true }],
-    });
-    assert.equal(fixture.launches(), 1);
-    assert.equal(result.status, 'fixed');
-    assert.equal(result.host_publication.pushed, true);
-    assert.equal(git(fixture.worktree, 'merge-base', 'main', 'HEAD'), git(fixture.worktree, 'rev-parse', 'main'));
-    git(fixture.worktree, 'verify-commit', 'HEAD');
-    assert.equal(git(fixture.worktree, 'show', '-s', '--format=%GF', 'HEAD'), fingerprint);
-    assert.ok(fs.existsSync(path.join(fixture.worktree, '.shipyard-role-artifacts')));
+    }), /bound CI repair must run as a dedicated round/);
+    assert.equal(fixture.launches(), 0);
   } finally {
     if (previousHome === undefined) delete process.env.GNUPGHOME;
     else process.env.GNUPGHOME = previousHome;
@@ -686,7 +755,7 @@ test('default base reconciliation creates a verified signed merge before repair 
   }
 });
 
-test('fast-forwarded base receives a host-signed marker before publication', async () => {
+test('bound CI repair refuses a fast-forward base round before dispatch', async () => {
   const releaseGpg = await holdGpg();
   const fixture = repairFixture({
     status: 'no-op',
@@ -718,14 +787,10 @@ test('fast-forwarded base receives a host-signed marker before publication', asy
       { encoding: 'utf8' });
     const fingerprint = keys.split('\n').find((line) => line.startsWith('fpr:')).split(':')[9];
     git(fixture.worktree, 'config', 'user.signingkey', fingerprint);
-    const [result] = await fixture.host.run('fix-round', {
+    assert.throws(() => fixture.host.run('fix-round', {
       prs: [{ ...fixture.args.prs[0], needsBaseMerge: true }],
-    });
-    assert.equal(result.status, 'fixed');
-    assert.equal(result.host_publication.pushed, true);
-    assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD^'), git(fixture.worktree, 'rev-parse', 'main'));
-    git(fixture.worktree, 'verify-commit', 'HEAD');
-    assert.equal(git(fixture.worktree, 'show', '-s', '--format=%GF', 'HEAD'), fingerprint);
+    }), /bound CI repair must run as a dedicated round/);
+    assert.equal(fixture.launches(), 0);
   } finally {
     if (previousHome === undefined) delete process.env.GNUPGHOME;
     else process.env.GNUPGHOME = previousHome;
@@ -919,7 +984,6 @@ test('investigation inlines its approved contract without exposing the plugin pa
       invId: 'INV-TEST',
       invPath,
       worktreePath: root,
-      artifactContract: 'planning.v1',
       artifactRoot,
       artifactPaths: Object.fromEntries(Object.keys(labels).map((id) => [id, path.join(artifactRoot, `${id}.md`)])),
       sourceRevision,
@@ -1014,7 +1078,6 @@ test('investigation runs in a repository that has no graph yet', async () => {
       invId: 'INV-TEST',
       invPath,
       worktreePath: root,
-      artifactContract: 'planning.v1',
       artifactRoot,
       artifactPaths: Object.fromEntries(Object.keys(labels).map((id) => [id, path.join(artifactRoot, `${id}.md`)])),
       sourceRevision,
@@ -1098,7 +1161,7 @@ test('the host accepts a single-line re-dispatch only once its three siblings ve
     });
     const baseArgs = {
       invId: 'INV-REDISPATCH', invPath, worktreePath: root,
-      artifactContract: 'planning.v1', artifactRoot,
+      artifactRoot,
       artifactPaths: Object.fromEntries(Object.keys(labels).map((id) => [id, path.join(artifactRoot, `${id}.md`)])),
       sourceRevision, repository: 'shipyard/test', policyHash,
       problemStatement: 'Inspect the single-line re-dispatch boundary',
@@ -1180,7 +1243,7 @@ test('production investigation CLI owns a T-scoped run while sealing INV researc
     fs.writeFileSync(requestFile, JSON.stringify({ schema: REQUEST_SCHEMA,
       scope: { run_id: 'cli-inv-38', ticket: 'INV-TEST', phase: 38, worktree },
       args: { invId: 'INV-TEST', invPath, worktreePath: worktree,
-        artifactContract: 'planning.v1', artifactRoot,
+        artifactRoot,
         artifactPaths: Object.fromEntries(Object.keys(labels).map((id) => [id, path.join(artifactRoot, `${id}.md`)])),
         sourceRevision: git(worktree, 'rev-parse', 'HEAD'), repository: 'shipyard/test',
         policyHash: policy.resolveDispatch({ runtime: 'claude', role: 'research', signals: { type: 'facts' } }).policy_hash,
@@ -1464,6 +1527,98 @@ test('executor and drift-check prompts carry the delivered plan contract; a call
   }
 });
 
+for (const variant of ['success', 'missing-body', 'missing-evidence', 'wrong-ticket', 'files-after-signing', 'head-before-sealing']) {
+test('Claude executor publication contract: ' + variant, async () => {
+  const releaseGpg = await holdGpg();
+  const fixture = repairFixture();
+  const prompts = [];
+  let originalHead;
+  fs.writeFileSync(fixture.planPath, '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n');
+  const evidence = new WeakMap();
+  const host = createClaudeDeliveryHost({
+    verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+    finalizeCommit(input) {
+      const result = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs').finalizeDeliveryCommit(input);
+      if (variant === 'files-after-signing') fs.appendFileSync(path.join(fixture.worktree, '.shipyard-evidence.md'), 'Substituted evidence.\n');
+      if (variant === 'head-before-sealing') git(fixture.worktree, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Concurrent unverified HEAD');
+      return result;
+    },
+    hostVerificationRunner: { run() { return { status: 0, stdout: '', stderr: '' }; } },
+    graphDir: fixture.graphDir,
+    controller: owner(fixture.root, fixture.worktree, 'T-38-03', 'run-executor-delivery'),
+    runtimeHost: {
+      ...fixture.runtimeHost,
+      scope: { run_id: 'run-executor-delivery', ticket: 'T-38-03', worktree: fixture.worktree },
+      async agent(prompt, launchOptions) {
+        prompts.push(prompt);
+        if (variant !== 'missing-body') fs.writeFileSync(path.join(fixture.worktree, '.shipyard-pr-body.md'), 'Ticket: T-38-03\n\nDone.\n');
+        if (variant !== 'missing-evidence') fs.writeFileSync(path.join(fixture.worktree, '.shipyard-evidence.md'), 'complete evidence\n');
+        fs.writeFileSync(path.join(fixture.worktree, 'src', 'owned.txt'), 'after\n');
+        git(fixture.worktree, 'add', 'src/owned.txt');
+        git(fixture.worktree, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'executor committed work');
+        originalHead = git(fixture.worktree, 'rev-parse', 'HEAD');
+        const result = { id: variant === 'wrong-ticket' ? 'T-99-99' : 'T-38-03', status: 'committed', summary: 'done', blocking_count: 0 };
+        evidence.set(result, transcriptEvidence({
+          launch_id: `executor-${crypto.randomUUID()}`, applied_model: launchOptions.model,
+          applied_effort: launchOptions.effort, observed_model: launchOptions.model,
+          observed_effort: launchOptions.effort,
+        }));
+        return result;
+      },
+      applicationEvidence: ({ result }) => evidence.get(result),
+      capabilities: CLAUDE_CAPABILITIES,
+    },
+  });
+  const gnupgHome = fs.mkdtempSync(path.join(os.tmpdir(), 'g6-'));
+  fs.chmodSync(gnupgHome, 0o700);
+  const previousHome = process.env.GNUPGHOME;
+  try {
+    process.env.GNUPGHOME = gnupgHome;
+    execFileSync('gpg', ['--batch', '--pinentry-mode', 'loopback', '--passphrase', '',
+      '--quick-generate-key', 'Repair Host Test <repair@example.test>', 'ed25519', 'sign', '0'],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+    const keys = execFileSync('gpg', ['--batch', '--with-colons', '--list-secret-keys'], { encoding: 'utf8' });
+    const fingerprint = keys.split('\n').find((line) => line.startsWith('fpr:')).split(':')[9];
+    git(fixture.worktree, 'config', 'user.signingkey', fingerprint);
+    const action = () => host.run('executors', {
+      tickets: [{
+        id: 'T-38-03', branch: 'ticket/T-38-03', prBase: 'main',
+        worktreePath: fixture.worktree, planPath: fixture.planPath,
+        model: CLAUDE_EXECUTOR.model, effort: CLAUDE_EXECUTOR.effort,
+      }],
+      deliveryRulesHint: 'CUSTOM RULES HINT FROM THE CALLER',
+    });
+    if (variant !== 'success') {
+      await assert.rejects(action, /artifact|identity|ticket|PR body|evidence/i);
+      assert.equal(fs.existsSync(path.join(fixture.worktree, '.shipyard-role-artifact.json')), false);
+      return;
+    }
+    const completion = await action();
+    const produced = completion[0];
+    assert.equal(produced.status, 'committed');
+    assert.ok(produced.artifact_ref);
+    assert.equal(produced.artifact.envelope.blocking_count, 0);
+    const manifest = JSON.parse(fs.readFileSync(produced.artifact_ref, 'utf8'));
+    assert.equal(manifest.head, git(fixture.worktree, 'rev-parse', 'HEAD'));
+    assert.equal(manifest.producer_dispatch, produced.receipt.dispatch_id);
+    assert.equal(manifest.producer_launch, produced.receipt.launch_id);
+    assert.match(prompts[0], /<TICKET-CONTRACT path="\.planning\/phases\/38\/38-03-PLAN\.md"/);
+    assert.match(prompts[0], /# Repair plan/);
+    assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD^'), originalHead);
+    assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD^{tree}'), git(fixture.worktree, 'rev-parse', originalHead + '^{tree}'));
+    git(fixture.worktree, 'verify-commit', 'HEAD');
+    assert.match(prompts[0], /CUSTOM RULES HINT FROM THE CALLER/);
+  } finally {
+    if (previousHome === undefined) delete process.env.GNUPGHOME;
+    else process.env.GNUPGHOME = previousHome;
+    fs.rmSync(gnupgHome, { recursive: true, force: true });
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+    releaseGpg();
+  }
+});
+
+}
+
 test('executor retries one failed host verification with its sealed diagnostic', async () => {
   const releaseGpg = await holdGpg();
   const fixture = repairFixture();
@@ -1660,7 +1815,6 @@ test('SHIPYARD_GRAPH_DIR pointing at an untracked graph copy in a non-main workt
   }
 });
 
-const { classifyLegacyProvenance } = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
 const { spawnSync } = require('node:child_process');
 
 const DELIVERY_SCRIPT = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/claude-delivery-host.cjs');
@@ -1719,38 +1873,35 @@ function treeSnapshot(dir) {
   return out;
 }
 
-test('Claude delivery CLI refuses an unsafe legacy member before any run state exists', () => {
+test('Claude delivery CLI refuses a symlinked provenance member before any run state exists', () => {
   const fixture = preflightProject({ 'one.json': '{}' });
   try {
     fs.symlinkSync('one.json', path.join(fixture.graphDir, 'provenance', 'link.json'));
     const before = treeSnapshot(fixture.root);
     const result = spawnHost(fixture, ['--workflow', 'executors', '--request-file', fixture.requestFile]);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /hint\[LEGACY_HISTORY_UNSAFE\]/);
+    assert.match(result.stderr, /hint\[LEGACY_HISTORY_UNKNOWN_MEMBER\]/);
     assert.deepEqual(treeSnapshot(fixture.root), before);
     assert.equal(fs.existsSync(path.join(fixture.home, '.local')), false);
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 
-test('Claude delivery CLI adopts adoptable legacy history on first launch and refuses a changed member', () => {
+test('Claude delivery CLI refuses unrecorded provenance before any state exists and launches once it is moved away', () => {
   const fixture = preflightProject({ 'one.json': '{}' });
-  const state = () => spawnSync(process.execPath, ['-e',
-    `process.stdout.write(require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/role-artifact.cjs'))}).classifyLegacyProvenance(${JSON.stringify(fixture.worktree)}).state)`],
-  { encoding: 'utf8', env: { ...process.env, HOME: fixture.home } }).stdout;
   const launch = () => spawnHost(fixture, ['--workflow', 'executors', '--request-file', fixture.requestFile]);
   try {
-    assert.equal(state(), 'adoptable');
-    const first = launch();
-    assert.doesNotMatch(first.stderr, /hint\[LEGACY_HISTORY/);
-    assert.equal(state(), 'adopted');
-    fs.writeFileSync(path.join(fixture.graphDir, 'provenance', 'one.json'), '{"changed":1}');
-    const second = launch();
-    assert.notEqual(second.status, 0);
-    assert.match(second.stderr, /hint\[LEGACY_HISTORY_CHANGED\]/);
+    const before = treeSnapshot(fixture.root);
+    const refused = launch();
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /hint\[LEGACY_HISTORY_UNKNOWN_MEMBER\].*provenance\/one\.json/);
+    assert.deepEqual(treeSnapshot(fixture.root), before);
+    assert.equal(fs.existsSync(path.join(fixture.home, '.local')), false);
+    fs.renameSync(path.join(fixture.graphDir, 'provenance', 'one.json'), path.join(fixture.root, 'moved-one.json'));
+    assert.doesNotMatch(launch().stderr, /hint\[LEGACY_HISTORY/);
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 
-test('Claude delivery preflight judges the legacy history of the graph directory project', async () => {
+test('Claude delivery preflight judges the provenance of the graph directory project', async () => {
   const worktreeProject = preflightProject();
   const graphProject = preflightProject({ 'one.json': '{}' });
   fs.symlinkSync('one.json', path.join(graphProject.graphDir, 'provenance', 'link.json'));
@@ -1761,7 +1912,7 @@ test('Claude delivery preflight judges the legacy history of the graph directory
       { write: (value) => out.push(value) },
       { graphDir: graphProject.graphDir, probe: { status: 'available' }, stderr: { write() {} } },
     ).then((result) => { if (!result.ok) throw Object.assign(new Error('refused'), { findings: result.findings }); }),
-    (error) => error.findings.some((finding) => finding.code === 'LEGACY_HISTORY_UNSAFE'));
+    (error) => error.findings.some((finding) => finding.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER'));
   } finally {
     fs.rmSync(worktreeProject.root, { recursive: true, force: true });
     fs.rmSync(graphProject.root, { recursive: true, force: true });
@@ -1784,7 +1935,7 @@ test('Claude delivery preflight calls an injected probe function and keeps a pro
 });
 
 test('Claude delivery --preflight exits by result and starts nothing, with and without a request', () => {
-  const fixture = preflightProject({ 'one.json': '{}' });
+  const fixture = preflightProject();
   try {
     const before = treeSnapshot(fixture.root);
     const bare = spawnHost(fixture, ['--preflight']);
@@ -1797,11 +1948,133 @@ test('Claude delivery --preflight exits by result and starts nothing, with and w
     fs.symlinkSync('one.json', unsafe);
     const refused = spawnHost(fixture, ['--preflight']);
     assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /hint\[LEGACY_HISTORY_UNSAFE\]/);
+    assert.match(refused.stderr, /hint\[LEGACY_HISTORY_UNKNOWN_MEMBER\]/);
     const bad = spawnHost(fixture, ['--preflight', '--workflow', 'executors']);
     assert.equal(bad.status, 1);
     assert.match(bad.stderr, /usage: claude-delivery-host\.cjs/);
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
+
+for (const mutation of ['evidence', 'plan', 'head', 'pr', 'ticket', 'symlink']) {
+  test('CI repair refuses substituted ' + mutation + ' before launch', async () => {
+    const f = repairFixture();
+    try {
+      const entry = f.args.prs[0];
+      if (mutation === 'evidence') fs.appendFileSync(entry.failureEvidence.path, 'tampered');
+      if (mutation === 'plan') fs.appendFileSync(f.planPath, 'tampered');
+      if (mutation === 'head') entry.expected_head = '0'.repeat(40);
+      if (mutation === 'pr') entry.pr++;
+      if (mutation === 'ticket') entry.id = 'T-38-99';
+      if (mutation === 'symlink') { fs.unlinkSync(entry.failureEvidence.path); fs.symlinkSync(f.planPath, entry.failureEvidence.path); }
+      await assert.rejects(async () => f.host.run('fix-round', f.args), /ci-fix:|contradicts/);
+      assert.equal(f.launches(), 0);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  });
+}
+
+function boundReviewFixture(config = {}) {
+  const fixture = repairFixture({
+    needsReviewFix: true,
+    status: 'escalate',
+    hostOptions: {
+      fetchReviewFeedback() { return { pr: 303, threads: [{ id: 'thread-1', comments: ['Fix the guard.'] }] }; },
+      applyReviewActions() { return { applied: true }; },
+    },
+    ...config,
+  });
+  const reviewPath = path.join(fixture.worktree, 'dist', '.shipyard-review.md');
+  fs.writeFileSync(reviewPath, 'Reviewer asks for a guard in owned.txt\n');
+  const entry = fixture.args.prs[0];
+  delete entry.failureEvidence;
+  entry.reviewEvidence = { path: reviewPath, sha256: crypto.createHash('sha256').update(fs.readFileSync(reviewPath)).digest('hex') };
+  return { ...fixture, reviewPath };
+}
+
+test('bound review repair delivers the authenticated evidence and the host-fetched threads to the fixer', async () => {
+  const f = boundReviewFixture();
+  try {
+    const [result] = await f.host.run('fix-round', f.args);
+    assert.equal(result.status, 'escalate');
+    assert.equal(f.launches(), 1);
+    assert.match(f.prompts[0], /Host-authenticated review evidence/);
+    assert.match(f.prompts[0], /Reviewer asks for a guard in owned\.txt/);
+    assert.match(f.prompts[0], /thread-1/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+for (const mutation of ['evidence', 'plan', 'head', 'pr', 'symlink']) {
+  test('bound review repair refuses substituted ' + mutation + ' before launch', async () => {
+    const f = boundReviewFixture();
+    try {
+      const entry = f.args.prs[0];
+      if (mutation === 'evidence') fs.appendFileSync(entry.reviewEvidence.path, 'tampered');
+      if (mutation === 'plan') fs.appendFileSync(f.planPath, 'tampered');
+      if (mutation === 'head') entry.expected_head = '0'.repeat(40);
+      if (mutation === 'pr') entry.pr++;
+      if (mutation === 'symlink') { fs.unlinkSync(entry.reviewEvidence.path); fs.symlinkSync(f.planPath, entry.reviewEvidence.path); }
+      await assert.rejects(async () => f.host.run('fix-round', f.args), /review-fix:|contradicts|differs/);
+      assert.equal(f.launches(), 0);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  });
+}
+
+test('bound review repair must run as a dedicated round and takes its model from the native policy', async () => {
+  const f = boundReviewFixture();
+  try {
+    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], needsBaseMerge: true }] }),
+      /bound review repair must run as a dedicated round/);
+    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], needsCiFix: true }] }),
+      /must run as a dedicated round/);
+    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], model: 'claude-opus-5-5' }] }),
+      /review model or effort differs from native policy/);
+    assert.equal(f.launches(), 0);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('CI repair refuses a caller supplied foreign predecessor receipt', async () => {
+  const f = repairFixture();
+  try {
+    f.args.prs[0].priorReceipt = { dispatch_id: 'foreign-dispatch', role: 'ci-fix', compliance: 'verified' };
+    f.args.prs[0].signals = { signatureState: 'repeat', priorApplied: f.args.prs[0].priorReceipt };
+    await assert.rejects(async () => f.host.run('fix-round', f.args), /receipt|predecessor|policy|signature|prior/i);
+    assert.equal(f.launches(), 0);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+for (const [program, script, status] of [
+  ['node', 'const value = 0; process.exit(value)', 0],
+  ['node', 'const value = 7; process.exit(value)', 7],
+  ['bash', 'true && exit 0', 0], ['bash', 'true && exit 7', 7],
+  ['sh', 'true && exit 0', 0], ['sh', 'true && exit 7', 7],
+]) {
+  test('Claude inline and explicit-shell verification preserves real exit status: ' + program + '/' + status, async () => {
+    let finalized = 0, published = 0, checked = 0;
+    const fixture = repairFixture({ status: 'fixed', changeCode: true, hostOptions: {
+      verificationAllowList: null, verificationTreeDigest() { return 'stable'; },
+      verificationRunner: { run(spec) {
+        checked++;
+        assert.deepEqual(spec.argv, [program === 'node' ? '-e' : '-c', script]);
+        const run = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs').runBounded;
+        const result = run(spec.executable, spec.argv, { cwd: spec.cwd, timeoutMs: 10000, env: {} });
+        assert.equal(result.status, status);
+        return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+      } },
+      hostVerificationRunner: { run() { assert.fail('default inline commands must never receive host authority'); } },
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) { finalized++; return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest }; },
+      publishRepair() { published++; return { pushed: true }; },
+    } });
+    try {
+      fs.writeFileSync(fixture.planPath, '## Verification commands\n- `' + program + ' '
+        + (program === 'node' ? '-e ' : '-c ') + JSON.stringify(script) + '`\n');
+      fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+      const result = await fixture.host.run('fix-round', fixture.args);
+      assert.equal(checked, 1);
+      assert.equal(finalized, status === 0 ? 1 : 0);
+      assert.equal(published, status === 0 ? 1 : 0);
+      if (status) assert.equal(result[0].status, 'verification_failed');
+    } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+  });
+}
 
 done();

@@ -27,7 +27,6 @@ function captured(name) {
 }
 const cli = captured('exec');
 const parent = captured('parent');
-const child = captured('child');
 function template(records, predicate) {
   const original = records.find(predicate);
   assert.ok(original, 'registered native template is required');
@@ -47,7 +46,6 @@ function commit(f, message) {
   git(f.worktree, 'update-ref', 'refs/remotes/origin/' + f.pr.headRefName, f.head);
 }
 
-const delivery = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
 const secondRuntime = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
 
 test('focused original inline judgment reaches finish, archive lookup and the existing live gate without reads', async () => {
@@ -93,9 +91,7 @@ for (const completeness of ['complete', 'incomplete']) test('direct ticket origi
         epic: f.rows[f.directTicket].epic, pr_base: f.pr.baseRefName, integration_branch: 'main',
         head_sha: f.pr.headRefOid, pr_base_sha: f.pr.baseRefOid,
         checks: { total: 3, failing: 0, pending: 0, none_reported: false },
-        authenticated_architecture: admitted?.architecture.verdict || null,
-        authenticated_integration: admitted?.integration || null };
-      assert.equal(entry.authenticated_integration, null);
+        authenticated_architecture: admitted?.architecture.verdict || null };
       write(f.worktree, '.planning/graph/delivery-state.json', JSON.stringify({ ...f.state, [f.directTicket]: entry }));
       return invoke(['duty', '--scope', f.directTicket]);
     };
@@ -161,21 +157,20 @@ test('focused incomplete original review retains limitations and findings but ca
   });
 });
 
-for (const producer of ['codex', 'claude']) test(producer + ' focused overflow reaches original finish, archive and live gate without read proof', async () => {
+for (const producer of ['codex', 'claude']) test(producer + ' large diff reaches original finish, archive and live gate while the reviewer reads it through git', async () => {
   await claudeFixture(async f => {
+    const line = 'complete current producer and consumer boundary';
     write(f.worktree, 'src/provider.cjs', Array.from({ length: 24000 }, (_, index) =>
-      'exports.field' + index + ' = "complete current producer and consumer boundary";').join('\n') + '\n');
-    commit(f, 'focused overflow source');
+      'exports.field' + index + ' = "' + line + '";').join('\n') + '\n');
+    commit(f, 'large diff source');
     const reviewed = producer === 'codex' ? await runFocusedArchitecture(f) : await runClaudeCurrentReview(f, 'arch-review');
     const manifest = JSON.parse(fs.readFileSync(reviewed.artifact.ref));
     assert.equal(manifest.current_review.contract, collector.FOCUSED_CONTRACT);
     assert.equal(manifest.current_review.review_completeness, 'complete');
-    if (producer === 'codex') {
-      assert.equal(reviewed.receipt.runtime_evidence.input_transport, 'host-files');
-      assert.equal(reviewed.receipt.runtime_evidence.input_consumption, undefined);
-      const checked = collector.verifyFileInput(reviewed.receipt.runtime_evidence.input_bundle, { sealed: true });
-      assert.ok(checked.manifest.assets.some(asset => asset.source_partition?.source === 'current-pr.diff'));
-    } else assert.match(f.lastClaudeUserInput.message.content, /AUTHENTICATED_FOCUSED_INPUT/);
+    const prompt = producer === 'codex' ? collector.admittedPrompt(f.lastArchitecture) : f.lastClaudeUserInput.message.content;
+    assert.doesNotMatch(prompt, new RegExp(line), 'the diff is not in the prompt');
+    assert.doesNotMatch(prompt, /AUTHENTICATED_FOCUSED_INPUT/);
+    if (producer === 'codex') assert.equal(reviewed.receipt.runtime_evidence.input_transport, undefined);
     for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
   });
 });
@@ -183,7 +178,6 @@ for (const producer of ['codex', 'claude']) test(producer + ' focused overflow r
 for (const [name, edit] of [
   ['forged contract', result => { result.review_contract = 'forged'; }],
   ['wrong repository', result => { result.repository += '-foreign'; }],
-  ['wrong membership', result => { result.ticket_set_digest = '0'.repeat(64); }],
   ['wrong base', result => { result.base_commit = '0'.repeat(40); }],
   ['wrong launch', result => { result.launch_digest = '0'.repeat(64); }],
   ['malformed completeness', result => { result.review_completeness = 'maybe'; }],
@@ -192,6 +186,40 @@ for (const [name, edit] of [
   await fixture(async f => {
     await assert.rejects(runFocusedArchitecture(f, edit));
     for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
+  });
+});
+
+for (const [name, edit] of [['digest', result => { result.ticket_set_digest = '0'.repeat(64); delete result.ticket_set; }],
+  ['camelCase', result => { result.ticketSet = [{ id: 'x' }]; result.ticketSetDigest = 'forged'; delete result.ticket_set; delete result.ticket_set_digest; }],
+  ['both-form', result => { result.ticketSet = [{ id: 'x' }]; result.ticketSetDigest = 'forged'; }]])
+test('focused original completion ignores a model-supplied ' + name + ' membership and returns the host membership', async () => {
+  await claudeFixture(async f => {
+    const reviewed = await runFocusedArchitecture(f, edit);
+    assert.equal(reviewed.artifact.outcome, 'conform');
+    const binding = f.lastArchitecture.prepared.binding;
+    assert.ok(binding);
+    assert.deepEqual(reviewed.result.ticket_set, binding.ticketSet);
+    assert.equal(reviewed.result.ticket_set_digest, binding.membership);
+    assert.equal(reviewed.result.ticketSet, undefined);
+    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
+  });
+});
+
+for (const [name, edit] of [['echoed', () => {}], ['omitted', result => { delete result.ticket_set; delete result.ticket_set_digest; }],
+  ['camelCase', result => { result.ticketSet = [{ id: 'x' }]; result.ticketSetDigest = 'forged'; delete result.ticket_set; delete result.ticket_set_digest; }],
+  ['both-form', result => { result.ticketSet = [{ id: 'x' }]; result.ticketSetDigest = 'forged'; }],
+  ['condensed', result => { result.ticket_set = result.ticket_set.map(({ id }) => ({ id, status: 'ok' })); result.ticket_set_digest = 'forged'; }]])
+test('Claude phase architecture with ' + name + ' ticket_set seals the host membership and admits at every consumer', async () => {
+  await claudeFixture(async f => {
+    const reviewed = await runClaudeCurrentReview(f, 'arch-review', { originalResult: edit });
+    const hostSet = f.lastClaudePacket.role_context.ticket_set;
+    assert.deepEqual(reviewed.result.ticket_set, hostSet);
+    assert.equal(reviewed.result.ticket_set_digest, f.lastClaudePacket.role_context.ticket_set_digest);
+    const manifest = JSON.parse(fs.readFileSync(reviewed.artifact.ref));
+    const findings = JSON.parse(fs.readFileSync(path.join(f.worktree, manifest.files.findings.path)));
+    assert.deepEqual(findings.ticket_set, hostSet);
+    assert.equal(findings.ticket_set_digest, manifest.ticket_set_digest);
+    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
   });
 });
 
@@ -209,7 +237,7 @@ test('Claude original incomplete focused judgment is archived without granting c
 
 async function runFocusedArchitecture(f, edit = () => {}) {
   const dispatchId = 'focused-original-' + ++f.count;
-  const auxiliary = currentInput(f, 'arch-review', dispatchId);
+  prepareArchitecture(f, 'arch-review', dispatchId);
   const prepared = f.lastArchitecture;
   const scope = { worktree: f.worktree, ticket: prepared.prepared.ticket, phase: 49, run_id: dispatchId };
   const prompt = collector.admittedPrompt(prepared);
@@ -220,7 +248,7 @@ async function runFocusedArchitecture(f, edit = () => {}) {
     evidence_markdown: 'Complete independent review of the current diff and selected governing ADR.' };
   edit(result);
   const a = f.agents['arch-review'], session = crypto.randomUUID(), text = JSON.stringify(result);
-  const native = nativeRecords(scope, auxiliary, session, a.selection, text, true, prompt);
+  const native = nativeRecords(scope, session, a.selection, text, prompt);
   const now = new Date(), dir = path.join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()),
     String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
   fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, session + '.jsonl'), serialize(native));
@@ -238,34 +266,15 @@ async function runFocusedArchitecture(f, edit = () => {}) {
     } });
   const launched = await host.launchStatic({ model: a.selection.model, effort: a.selection.effort, sandbox_mode: 'read-only',
     agent_file: a.selection.agent_file, agent_file_content: a.text, agent_file_digest: hash(a.text) },
-    { dispatch_id: dispatchId, prompt, focused_prepared: prepared,
-      ...(collector.admittedFileInput(prepared) ? { input_transport: 'host-files', input_bundle: collector.admittedFileInput(prepared).input_bundle, input_prepared: collector.admittedFileInput(prepared) } : {}) });
+    { dispatch_id: dispatchId, prompt, focused_prepared: prepared });
   const adapter = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs').createCodexDispatchAdapter({
     agentsDir: a.dir, agentManifest: a.manifest, capabilities: a.capabilities,
     host: { requireRuntimeEvidence: true, launchStatic: () => launched } });
   const dispatched = boundary.createDispatchBoundary({ adapters: { codex: adapter }, recorder }).dispatch(
     { runtime: 'codex', role: 'arch-review', dispatch_id: dispatchId, signals: prepared.launch.signals },
     { ticket: scope.ticket, ...(prepared.prepared.binding ? { subject_kind: 'phase' } : {}) });
-  write(f.worktree, '.shipyard-arch-review-evidence.md', result.evidence_markdown);
   return collector.finish(prepared, dispatched, recorder);
 }
-
-test('fresh native architecture delta reaches sealer, exact-current lookup and all consumers', async () => {
-  await fixture(async f => {
-    const prior = await successfulReview(f, 'arch-review');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'another contributor repair');
-    const fresh = await runArchitecture(f);
-    assert.equal(fresh.coverage.mode, 'incremental');
-    assert.equal(fresh.coverage.baseline.head, prior.head);
-    assert.ok(fresh.coverage.impact.paths.includes('src/consumer.cjs'));
-    assert.ok(fresh.coverage.inherited.length);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
-    assert.deepEqual(fs.readFileSync(prior.artifact), prior.original);
-    git(f.worktree, 'commit', '--allow-empty', '-qm', 'tree-equal moved head');
-    f.head = git(f.worktree, 'rev-parse', 'HEAD'); f.pr.headRefOid = f.head;
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
-  });
-});
 
 function currentSubject(f) {
   return { worktreePath: f.worktree, graphDir: f.graphDir, pr: f.pr.number,
@@ -286,71 +295,6 @@ const consumers = [gate.verifyCurrentReviews,
   require('../../plugins/delivery-pipeline/scripts/sentinel.cjs').currentReviewAdmission,
   require('../../plugins/delivery-pipeline/scripts/state-sync.cjs').currentReviewAdmission];
 
-test('fresh integration admission retains its independent role authority', async () => {
-  await fixture(async f => {
-    const prior = await successfulReview(f, 'integrator');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'integration repair');
-    const fresh = await runIntegration(f);
-    assert.equal(fresh.coverage.baseline.head, prior.head);
-    for (const consumer of consumers) {
-      const admitted = consumer(currentSubject(f));
-      assert.equal(admitted.integration.authenticated, true);
-      assert.equal(admitted.architecture.ready, false);
-    }
-    assert.deepEqual(fs.readFileSync(prior.artifact), prior.original);
-  });
-});
-
-async function runArchitecture(f, edit = {}) {
-  const dispatchId = 'fresh-architecture-' + ++f.count;
-  const original = currentInput(f, 'arch-review', dispatchId, { legacy: true });
-  const input = authority.prepareCurrentReviewInput({ currentInput: original, storageRoot: path.join(f.root, 'architecture-delta') });
-  const checked = collector.verifyFileInput(input);
-  const packet = packets.decodeUniqueContent(JSON.parse(checked.material[0]));
-  const coverage = packet.review_coverage;
-  const result = structuredClone({ id: packet.ticket, pr: f.pr.number, verdict: 'conform',
-    head: f.head, head_tree: git(f.worktree, 'rev-parse', 'HEAD^{tree}'),
-    base_tree: git(f.worktree, 'rev-parse', f.base + '^{tree}'),
-    ticket_set: f.lastArchitecture.prepared.binding.ticketSet, ticket_set_digest: coverage.current.ticket_set_digest,
-    reviewed_identity: coverage.reviewed_identity, coverage: { ...coverageResult(coverage), schema: 'shipyard.architecture-coverage-result.v1' },
-    context_digest: input.manifest.binding.packet_digest, input_manifest_sha256: input.input_bundle.manifest_sha256,
-    input_material_bytes: input.input_bundle.total_bytes, input_asset_count: input.input_bundle.asset_count,
-    input_chunk_reads: checked.chunk_reads, blocking_count: 0, findings: [], summary: 'Fresh current architecture',
-    evidence_markdown: 'Complete architecture baseline, current delta and expanded boundaries.' });
-  edit.result?.(result);
-  const a = f.agents['arch-review'], scope = { worktree: f.worktree, phase: 49, ticket: packet.ticket, run_id: dispatchId };
-  const session = crypto.randomUUID(), text = JSON.stringify(result);
-  const native = nativeRecords(scope, input, session, a.selection, text); edit.native?.(native);
-  const now = new Date(), dir = path.join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()),
-    String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, session + '.jsonl'), serialize(native));
-  const records = ['thread.started', 'turn.started', 'item.completed', 'turn.completed'].map(type => template(cli, r => r.type === type));
-  records[0].thread_id = session; records[2].item.text = text;
-  const recorder = boundary.createDurableRecorder(path.join(f.root, 'receipts'));
-  const host = runtime.createCodexRuntimeHost({ scope, recorder, capabilities: a.capabilities,
-    env: { CODEX_HOME: process.env.CODEX_HOME }, transcriptDir: path.join(f.root, 'transcripts'),
-    probe: { status: 'available', executable: 'codex', runtime_version: 'fixture', capabilities: a.capabilities },
-    spawn() {
-      const p = new EventEmitter(); p.stdout = new EventEmitter(); p.stderr = new EventEmitter(); p.pid = process.pid;
-      p.stdin = { write() {}, end() { process.nextTick(() => { p.stdout.emit('data', Buffer.from(serialize(records))); p.emit('close', 0); }); } }; return p;
-    } });
-  const launched = await host.launchStatic({ model: a.selection.model, effort: a.selection.effort, sandbox_mode: 'read-only',
-    agent_file: a.selection.agent_file, agent_file_content: a.text, agent_file_digest: hash(a.text) },
-    { dispatch_id: dispatchId, prompt: input.prompt, input_transport: 'host-files', input_bundle: input.input_bundle, input_prepared: input });
-  const adapter = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs').createCodexDispatchAdapter({
-    agentsDir: a.dir, agentManifest: a.manifest, capabilities: a.capabilities,
-    host: { requireRuntimeEvidence: true, launchStatic: () => launched } });
-  const dispatched = boundary.createDispatchBoundary({ adapters: { codex: adapter }, recorder }).dispatch(
-    { runtime: 'codex', role: 'arch-review', dispatch_id: dispatchId, signals: f.lastArchitecture.launch.signals },
-    { ticket: scope.ticket, subject_kind: 'phase' });
-  const { evidence_markdown, ...judgment } = result;
-  write(f.worktree, '.shipyard-arch-review-evidence.md', evidence_markdown);
-  const artifact = authority.sealJudgment({ worktreePath: f.worktree, role: 'arch-review', phase: f.phase,
-    pr: f.pr.number, base: 'origin/main', recorder, dispatchId, result: judgment,
-    ticketSet: edit.inputTicketSet || result.ticket_set, ticketSetDigest: result.ticket_set_digest });
-  return { input, artifact, dispatched, coverage };
-}
-
 function projectOptions(f) {
   const live = branch => {
     const id = Object.keys(f.rows).find(id => f.rows[id].branch === branch);
@@ -368,175 +312,22 @@ function projectOptions(f) {
     } };
 }
 
-function prepareCurrentIntegration(f) {
-  const context = secondRuntime.prepareIntegratorContext(projectOptions(f), { worktree: f.worktree, phase: '49' });
-  const a = agent(f, 'integrator', context.signals);
-  const scope = { worktree: f.worktree, repository: context.canonical.commonPath, phase: 49,
-    ticket: context.ticket, run_id: 'fresh-integrator-' + ++f.count };
-  const request = { role: 'integrator', dispatch_id: scope.run_id, signals: {},
-    context: { review_contract: 'shipyard.integration-review.v2' } };
-  const options = { ...projectOptions(f), scope, capabilities: a.capabilities,
-    agentDir: a.dir, agentManifest: a.manifest, storageRoot: path.join(f.root, 'delivery-state'), env: { CODEX_HOME: process.env.CODEX_HOME } };
-  const input = delivery.prepareIntegratorInput(scope, request, options);
-  const packet = packets.decodeUniqueContent(JSON.parse(collector.verifyFileInput(input).material[0]));
-  return { input, scope, request, options, coverage: packet.role_context.review_coverage, a };
-}
-
-function coveredResult(prepared) {
-  const { input, coverage } = prepared;
-  const checked = collector.verifyFileInput(input);
-  return { outcome: 'passed', phase: coverage.reviewed_identity.phase,
-    head: coverage.reviewed_identity.head, head_tree: coverage.reviewed_identity.head_tree,
-    base: 'origin/main', base_tree: coverage.reviewed_identity.base_tree,
-    ticket_set: coverage.current_membership.ticket_set, ticket_set_digest: coverage.current.ticket_set_digest,
-    reviewed_identity: coverage.reviewed_identity,
-    coverage: coverageResult(coverage),
-    context_digest: input.manifest.binding.packet_digest, input_manifest_sha256: input.input_bundle.manifest_sha256,
-    input_material_bytes: input.input_bundle.total_bytes, input_asset_count: input.input_bundle.asset_count,
-    input_chunk_reads: checked.chunk_reads, blocking_count: 0, findings: [],
-    summary: 'Fresh complete current integration fixture', evidence_markdown: 'Fresh integration evidence with inherited/new/impact/limitations coverage.' };
-}
-
-function coverageResult(coverage) {
-  return { schema: 'shipyard.integration-coverage-result.v1', mode: coverage.mode, lineage_digest: coverage.digest,
-    inherited_obligations: coverage.current_logical_obligations.filter(item => item.coverage === 'inherited').map(item => item.identity),
-    newly_reviewed_obligations: coverage.current_logical_obligations.filter(item => item.coverage !== 'inherited').map(item => item.identity),
-    impact_paths: coverage.impact.paths, limitations: coverage.limitations };
-}
-
-async function runIntegration(f, edit = {}) {
-  const prepared = prepareCurrentIntegration(f);
-  const { input, scope, request, options, a } = prepared;
-  const result = structuredClone(coveredResult(prepared));
-  edit.result?.(result);
-  const resultText = JSON.stringify(result), session = crypto.randomUUID();
-  const native = nativeRecords(scope, input, session, a.selection, resultText);
-  edit.native?.(native);
-  const now = new Date();
-  const directory = path.join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()),
-    String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(path.join(directory, session + '.jsonl'), serialize(native));
-  const records = ['thread.started', 'turn.started', 'item.completed', 'turn.completed']
-    .map(type => template(cli, record => record.type === type));
-  records[0].thread_id = session; records[2].item.text = resultText;
-  const recorder = boundary.createDurableRecorder(path.join(f.root, 'receipts'));
-  const host = runtime.createCodexRuntimeHost({ scope, recorder, capabilities: a.capabilities,
-    env: options.env, transcriptDir: path.join(f.root, 'transcripts'),
-    probe: { status: 'available', executable: 'codex', runtime_version: 'fixture', capabilities: a.capabilities },
-    spawn() {
-      const processFixture = new EventEmitter();
-      processFixture.stdout = new EventEmitter(); processFixture.stderr = new EventEmitter(); processFixture.pid = process.pid;
-      processFixture.stdin = { write() {}, end() { process.nextTick(() => {
-        processFixture.stdout.emit('data', Buffer.from(serialize(records))); processFixture.emit('close', 0);
-      }); } };
-      return processFixture;
-    } });
-  edit.beforeLaunch?.(prepared);
-  const dispatched = await delivery.createCodexDeliveryHost({ ...options, host, fileInputContext: input }).run(request);
-  return { ...prepared, result: dispatched };
-}
-
-const resultMutations = [
-  ['unsupported coverage version', value => { value.coverage.schema = 'shipyard.architecture-coverage-result.v9'; }],
-  ['forged lineage digest', value => { value.coverage.lineage_digest = 'f'.repeat(64); }],
-  ['missing inherited coverage', value => { value.coverage.inherited_obligations = []; }],
-  ['missing new coverage', value => { value.coverage.newly_reviewed_obligations = []; }],
-  ['hidden interaction boundary', value => { value.coverage.impact_paths = []; }],
-  ['invented limitations', value => { value.coverage.limitations.push({ reason: 'caller authority' }); }],
-  ['mixed-role coverage', value => { value.coverage.schema = 'shipyard.integration-coverage-result.v1'; }],
-  ['moved reviewed head', value => { value.reviewed_identity.head = 'f'.repeat(40); }],
-  ['moved reviewed base', value => { value.reviewed_identity.base = 'f'.repeat(40); }],
-  ['changed native policy', value => { value.reviewed_identity.policy_hash = 'f'.repeat(64); }],
-  ['partial current member set', value => { value.ticket_set.pop(); }],
-  ['extra unsupported envelope field', value => { value.coverage.accepted = true; }],
-];
-for (const [name, mutation] of resultMutations) test('architecture publication refuses ' + name, async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'arch-review');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'current repair');
-    await assert.rejects(runArchitecture(f, { result: mutation }), error =>
-      ['REVIEW_COVERAGE_INVALID', 'JUDGMENT_IDENTITY_MISMATCH', 'JUDGMENT_DIGEST_MISMATCH'].includes(error.code));
-  });
-});
-
-for (const [name, mutation] of resultMutations.filter(([name]) => name !== 'mixed-role coverage'))
-  test('integration publication refuses ' + name, async () => {
-    await fixture(async f => {
-      await successfulReview(f, 'integrator');
-      write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'current integration repair');
-      await assert.rejects(runIntegration(f, { result: mutation }), error =>
-        ['ARTIFACT_IDENTITY_MISMATCH', 'REVIEW_COVERAGE_INVALID', 'JUDGMENT_IDENTITY_MISMATCH'].includes(error.code));
-    });
-  });
-
-const archiveMutations = [
-  ['baseline artifact bytes', (f, prior) => { fs.appendFileSync(prior.artifact, 'altered'); }],
-  ['baseline original native bytes', (f, prior) => { fs.appendFileSync(prior.nativeFile, '\n'); }],
-  ['missing original role baseline authority', (f, prior) => { fs.unlinkSync(prior.artifact); }],
-  ['forged protected catalogue signature', f => {
-    const file = path.join(authority.archiveAuthorityDirectory(f.worktree), 'catalogue.json');
-    const value = JSON.parse(fs.readFileSync(file)); value.mac = 'f'.repeat(64); fs.writeFileSync(file, JSON.stringify(value));
-  }],
-  ['moved whole phase membership', f => {
-    const rows = structuredClone(f.rows); rows['T-49-02'].files.push('src/unchanged.cjs');
-    write(f.worktree, '.planning/graph/tickets.json', JSON.stringify({ tickets: rows }));
-  }],
-  ['changed whole member evidence', f => {
-    const state = structuredClone(f.state); state['T-49-02'].head_sha = 'f'.repeat(40);
-    write(f.worktree, '.planning/graph/delivery-state.json', JSON.stringify(state));
-  }],
-  ['changed governing source', f => { write(f.worktree, '.planning/architecture/ADR-014-original.md', '# ADR-014\nChanged contract.\n'); }],
-  ['hidden working tree source', f => { write(f.worktree, 'src/unchanged.cjs', 'exports.hidden = true;\n'); }],
-  ['moved base reference', f => { git(f.worktree, 'update-ref', 'refs/remotes/origin/main', f.head); }],
-];
-for (const [name, mutation] of archiveMutations) test('all current consumers refuse ' + name, async () => {
-  await fixture(async f => {
-    const prior = await successfulReview(f, 'arch-review');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'current repair');
-    await runArchitecture(f);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
-    mutation(f, prior);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
-  });
-});
-
-test('original fresh v1 full reviews remain current and tree-equal stale reviews do not', async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'arch-review');
-    const integration = await successfulReview(f, 'integrator');
-    for (const consumer of consumers) {
-      const admitted = consumer(currentSubject(f));
-      assert.equal(admitted.architecture.ready, true);
-      assert.equal(admitted.integration.authenticated, true);
-    }
-    git(f.worktree, 'commit', '--allow-empty', '-qm', 'new identity with identical tree');
-    f.head = git(f.worktree, 'rev-parse', 'HEAD'); f.pr.headRefOid = f.head;
-    for (const consumer of consumers) {
-      const admitted = consumer(currentSubject(f));
-      assert.equal(admitted.architecture.ready, false); assert.equal(admitted.integration, null);
-    }
-    assert.deepEqual(fs.readFileSync(integration.artifact), integration.original);
-  });
-});
-
-test('last-moment live PR or membership drift re-owes both roles', async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'arch-review');
-    await successfulReview(f, 'integrator');
+test('last-moment live PR or membership drift re-owes the architecture verdict', async () => {
+  await claudeFixture(async f => {
+    await runClaudeCurrentReview(f, 'arch-review');
     for (const [field, changed] of [['headRefOid', 'f'.repeat(40)], ['baseRefOid', 'f'.repeat(40)],
       ['baseRefName', 'another-target'], ['headRefName', 'another-branch']]) {
       for (const consumer of consumers) {
         let calls = 0;
         const admitted = consumer({ ...currentSubject(f), getPullRequest: () => ++calls === 1 ? f.pr : { ...f.pr, [field]: changed } });
-        assert.equal(calls, 2); assert.equal(admitted.architecture.ready, false); assert.equal(admitted.integration, null);
+        assert.equal(calls, 2); assert.equal(admitted.architecture.ready, false);
       }
     }
     let calls = 0;
     const admitted = gate.verifyCurrentReviews({ ...currentSubject(f), getPullRequest: () => {
       if (++calls === 2) write(f.worktree, '.planning/graph/delivery-state.json', '{}'); return f.pr;
     } });
-    assert.equal(admitted.architecture.ready, false); assert.equal(admitted.integration, null);
+    assert.equal(admitted.architecture.ready, false);
   });
 });
 
@@ -545,62 +336,13 @@ test('ticket and stacked targets preserve skipped-by-target architecture policy'
     for (const base of ['ticket/T-49-01', 'epic/49-parent']) for (const consumer of consumers) {
       const admitted = consumer({ ...currentSubject(f), getPullRequest: () => ({ ...f.pr, baseRefName: base }) });
       assert.equal(admitted.architecture.status, 'skipped-by-target');
-      assert.equal(admitted.architecture.ready, true); assert.equal(admitted.integration, null);
+      assert.equal(admitted.architecture.ready, true);
     }
   });
 });
 
-test('missing independent architecture baseline selects a fresh full current contract', async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'integrator');
-    const fresh = await runArchitecture(f);
-    assert.equal(fresh.coverage.mode, 'full'); assert.equal(fresh.coverage.baseline, null);
-    assert.deepEqual(fresh.coverage.inherited, []);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
-  });
-});
-
-test('current architecture cannot reinterpret the fresh signed native response after publication', async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'arch-review');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'current repair');
-    const fresh = await runArchitecture(f);
-    const original = fresh.dispatched.receipt.runtime_evidence.transcript.path;
-    const bytes = fs.readFileSync(original); fs.appendFileSync(original, '\n');
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
-    assert.deepEqual(fs.readFileSync(original).subarray(0, bytes.length), bytes);
-  });
-});
-
-test('canonicalized Codex architecture membership retains the original complete input digest at current consumers', async () => {
-  await fixture(async f => {
-    await successfulReview(f, 'arch-review');
-    write(f.worktree, 'src/provider.cjs', 'exports.value = 2;\n'); commit(f, 'current input representation repair');
-    const original = phaseBinding(f).ticketSet;
-    const sorted = value => Array.isArray(value) ? value.map(sorted) : value && typeof value === 'object'
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, sorted(value[key])])) : value;
-    const fresh = await runArchitecture(f, { inputTicketSet: original,
-      result: result => { result.ticket_set = sorted(result.ticket_set); } });
-    const checked = collector.verifyFileInput(fresh.input);
-    const packet = packets.decodeUniqueContent(JSON.parse(checked.material[0]));
-    assert.equal(packet.refs.some(ref => ref.path === '.planning/graph/tickets.json'), false);
-    assert.equal(packet.graph.path, '.planning/graph/tickets.json');
-    assert.equal(packet.graph.sha256, hash(fs.readFileSync(path.join(f.graphDir, 'tickets.json'))));
-    const manifest = JSON.parse(fs.readFileSync(fresh.artifact.artifact_path));
-    const file = path.join(f.worktree, manifest.files.findings.path), bytes = fs.readFileSync(file);
-    assert.notEqual(hash(JSON.stringify(JSON.parse(bytes).ticket_set)), manifest.ticket_set_digest);
-    assert.equal(hash(JSON.stringify(original)), manifest.ticket_set_digest);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true, admissionDiagnostic(f, consumer));
-    assert.deepEqual(fs.readFileSync(file), bytes);
-    const graphFile = path.join(f.graphDir, 'tickets.json');
-    fs.appendFileSync(graphFile, '\n');
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
-    assert.deepEqual(fs.readFileSync(file), bytes);
-  });
-});
-
-test('genuine finalized Claude receipts admit full architecture and inline integration at all current consumers', async () => {
-  for (const role of ['arch-review', 'integrator']) await claudeFixture(async f => {
+test('genuine finalized Claude receipts admit full architecture at all current consumers', async () => {
+  for (const role of ['arch-review']) await claudeFixture(async f => {
     const scratch = require('../../plugins/delivery-pipeline/scripts/conveyor-scratch.cjs');
     const before = scratch.statusIgnoringScratch(f.worktree, { forJudge: false });
     assert.equal(before.ok, true);
@@ -624,7 +366,7 @@ test('genuine finalized Claude receipts admit full architecture and inline integ
     if (role === 'arch-review') {
       const manifest = JSON.parse(fs.readFileSync(fresh.artifact.ref));
       const findings = JSON.parse(fs.readFileSync(path.join(f.worktree, manifest.files.findings.path)));
-      assert.notEqual(hash(JSON.stringify(findings.ticket_set)), manifest.ticket_set_digest);
+      assert.equal(hash(JSON.stringify(findings.ticket_set)), manifest.ticket_set_digest);
       assert.equal(hash(JSON.stringify(phaseBinding(f).ticketSet)), manifest.ticket_set_digest);
       assert.deepEqual(findings.ticket_set, f.lastClaudePacket.role_context.ticket_set);
       assert.equal(f.lastClaudePacket.required_refs.some(ref => ref.path === '.planning/graph/tickets.json'), false);
@@ -645,13 +387,7 @@ test('genuine finalized Claude receipts admit full architecture and inline integ
     }
     for (const consumer of consumers) {
       const admitted = consumer(currentSubject(f));
-      if (role === 'arch-review') {
-        assert.equal(admitted.architecture.ready, true, admissionDiagnostic(f, consumer));
-        assert.equal(admitted.integration, null);
-      } else {
-        assert.equal(admitted.integration.authenticated, true);
-        assert.equal(admitted.architecture.ready, false);
-      }
+      assert.equal(admitted.architecture.ready, true, admissionDiagnostic(f, consumer));
     }
     if (role === 'arch-review') {
       const dirty = scratch.statusIgnoringScratch(f.worktree, { forJudge: false });
@@ -659,44 +395,6 @@ test('genuine finalized Claude receipts admit full architecture and inline integ
       for (const relative of ['.planning/graph/dispatches.json',
         '.planning/graph/provenance/' + receipt.dispatch_id + '.json']) {
         assert.ok(dirty.entries.some(entry => entry.status === '??' && entry.path === relative), relative);
-      }
-      await assert.rejects(runClaudeCurrentReview(f, 'integrator'),
-        error => error.code === 'INVALID_HOST' && /worktree has local changes before role dispatch/.test(error.message));
-    }
-  });
-});
-
-test('explicit legacy Claude original input retains its native receipt and current architecture admission', async () => {
-  await claudeFixture(async f => {
-    const reviewed = await runClaudeCurrentReview(f, 'arch-review', { legacy: true });
-    assert.equal(reviewed.result.review_contract, undefined);
-    assert.equal(JSON.parse(fs.readFileSync(reviewed.artifact.ref)).current_review, undefined);
-    for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true,
-      admissionDiagnostic(f, consumer));
-  });
-});
-
-for (const [name, mutate, valid] of [
-  ['reordered', refs => refs.reverse(), true],
-  ['missing', refs => refs.pop(), false],
-  ['additional', refs => refs.push({ ...refs[0], path: 'extra.md' }), false],
-  ['duplicate', refs => refs.push({ ...refs[0] }), false],
-  ['changed hash', refs => { refs[0].sha256 = '0'.repeat(64); }, false],
-  ['changed bytes', refs => { refs[0].bytes++; }, false],
-  ['changed identity', refs => { refs[0].path += '.changed'; }, false],
-]) test('legacy selected reference inventory ' + name, async () => {
-  await claudeFixture(async f => {
-    const run = () => runClaudeCurrentReview(f, 'arch-review', { legacy: true, selectedRefs: mutate });
-    if (valid) {
-      await run();
-      for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, true,
-        admissionDiagnostic(f, consumer));
-    } else {
-      await run();
-      for (const consumer of consumers) {
-        assert.equal(consumer(currentSubject(f)).architecture.ready, false);
-        const { refusals } = JSON.parse(admissionDiagnostic(f, consumer));
-        assert.ok(refusals.some(refusal => refusal.message === 'selected references differ from original native input'));
       }
     }
   });
@@ -718,7 +416,7 @@ for (const [name, edit] of [
     const match = /<AUTHENTICATED_CONTEXT_PACKET>\s*([\s\S]*?)\s*<\/AUTHENTICATED_CONTEXT_PACKET>/.exec(text);
     const packet = packets.decodeUniqueContent(JSON.parse(match[1]));
     const ref = packet.required_refs.find(item => item.path.endsWith('ADR-014-original.md'));
-    assert.ok(ref, 'the original legacy packet carries its governing decision');
+    assert.ok(ref, 'the original packet carries its governing decision');
     ref.content += '\nAltered original governing boundary.\n';
     ref.sha256 = ref.digest = hash(ref.content); ref.bytes = ref.content_bytes = Buffer.byteLength(ref.content);
     for (const item of packet.logical_source_obligations.filter(item => item.path === ref.path)) {
@@ -726,12 +424,9 @@ for (const [name, edit] of [
     }
     rows[0].message.content = text.replace(match[1], JSON.stringify(packets.encodeUniqueContent(packet)));
   }],
-]) test('Claude architecture archive reconstruction refuses ' + name, async () => {
+]) test('Claude architecture refuses to seal over a tampered original input: ' + name, async () => {
   await claudeFixture(async f => {
-    const fresh = await runClaudeCurrentReview(f, 'arch-review', { legacy: true, native: edit });
-    const manifest = JSON.parse(fs.readFileSync(fresh.artifact.ref));
-    assert.notEqual(hash(JSON.stringify(JSON.parse(fs.readFileSync(path.join(f.worktree,
-      manifest.files.findings.path))).ticket_set)), manifest.ticket_set_digest);
+    await assert.rejects(runClaudeCurrentReview(f, 'arch-review', { native: edit }));
     for (const consumer of consumers) assert.equal(consumer(currentSubject(f)).architecture.ready, false);
   });
 });
@@ -768,7 +463,7 @@ for (const [name, mutate] of [
   });
 });
 
-for (const role of ['arch-review', 'integrator']) for (const [name, mutate] of [
+for (const role of ['arch-review']) for (const [name, mutate] of [
   ['missing physical stream', pin => fs.unlinkSync(pin.path)],
   ['changed original final JSON', pin => {
     const rows = fs.readFileSync(pin.path, 'utf8').trim().split('\n').map(JSON.parse);
@@ -787,51 +482,8 @@ for (const role of ['arch-review', 'integrator']) for (const [name, mutate] of [
     mutate(receipt.transcript, claudeNativePin(receipt));
     for (const consumer of consumers) {
       const admitted = consumer(currentSubject(f));
-      if (role === 'arch-review') assert.equal(admitted.architecture.ready, false);
-      else assert.equal(admitted.integration, null);
+      assert.equal(admitted.architecture.ready, false);
     }
-  });
-});
-
-for (const [name, edit] of [
-  ['absent user packet', rows => rows.shift()],
-  ['duplicate user packet', rows => rows.unshift(structuredClone(rows[0]))],
-  ['changed original user packet', rows => { rows[0].message.content = rows[0].message.content.replace('AUTHENTICATED_CONTEXT_PACKET', 'ALTERED_CONTEXT_PACKET'); }],
-  ['foreign user session', rows => { rows[0].sessionId = crypto.randomUUID(); }],
-]) test('Claude inline integration refuses ' + name, async () => {
-  await claudeFixture(async f => {
-    await assert.rejects(runClaudeCurrentReview(f, 'integrator', { native: edit }),
-      error => error.code === 'REVIEW_COVERAGE_INVALID');
-  });
-});
-
-for (const [name, edit] of [
-  ['incomplete stream without terminal newline', raw => raw.slice(0, -1)],
-  ['stream with records after final result', raw => raw + serialize([JSON.parse(raw.split('\n')[0])])],
-]) test('Claude inline integration refuses ' + name + ' even with matching original pins', async () => {
-  await claudeFixture(async f => {
-    await assert.rejects(runClaudeCurrentReview(f, 'integrator', { stream: edit }),
-      error => error.code === 'REVIEW_NATIVE_INVALID');
-  });
-});
-
-for (const [name, edit] of [
-  ['wrong native policy', { native: rows => { rows[1].effort = rows[1].effort === 'low' ? 'high' : 'low'; } }],
-  ['wrong original stream session', { stream: raw => serialize(raw.trim().split('\n').map(JSON.parse).map(row => ({ ...row, session_id: 'foreign-session' }))) }],
-]) test('Claude inline integration refuses ' + name, async () => {
-  await claudeFixture(async f => {
-    await assert.rejects(runClaudeCurrentReview(f, 'integrator', edit),
-      error => error.code === 'RUNTIME_EVIDENCE_MISMATCH');
-  });
-});
-
-for (const [name, edit] of [
-  ['caller-altered completed JSON', output => { output.summary = 'Caller replacement'; }],
-  ['caller-provided evidence alias', output => { output.runtime_evidence = { session_id: 'caller-session' }; }],
-]) test('Claude inline integration refuses ' + name, async () => {
-  await claudeFixture(async f => {
-    await assert.rejects(runClaudeCurrentReview(f, 'integrator', { result: edit }),
-      error => error.code === 'REVIEW_NATIVE_INVALID');
   });
 });
 
@@ -879,19 +531,11 @@ async function runClaudeCurrentReview(f, role, edit = {}) {
               const userInput = JSON.parse(framedInput.slice(0, -1));
               f.lastClaudeUserInput = structuredClone(userInput);
               const prompt = userInput.message.content;
-              const fileMatch = /<AUTHENTICATED_FOCUSED_INPUT>\s*([\s\S]*?)\s*<\/AUTHENTICATED_FOCUSED_INPUT>/.exec(prompt);
-              const encoded = fileMatch ? JSON.parse(collector.verifyFileInput(JSON.parse(fileMatch[1]), { sealed: true }).material[0])
-                : JSON.parse(prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[1].split('</AUTHENTICATED_CONTEXT_PACKET>')[0]);
+              const encoded = JSON.parse(prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[1].split('</AUTHENTICATED_CONTEXT_PACKET>')[0]);
               const packet = packets.decodeUniqueContent(encoded), context = packet.role_context;
               f.lastClaudePacket = structuredClone(packet);
               let result;
-              if (role === 'arch-review' && !context.focused) {
-                result = { id: packet.subject, pr: f.pr.number, head: f.head,
-                  base_tree: git(f.worktree, 'rev-parse', f.base + '^{tree}'),
-                  ticket_set: context.ticket_set, ticket_set_digest: context.ticket_set_digest,
-                  verdict: 'conform', blocking_count: 0, summary: 'Complete original legacy architecture fixture', findings: [] };
-                write(f.worktree, '.shipyard-arch-review-evidence.md', 'Complete original architecture fixture evidence.\n');
-              } else if (role === 'arch-review') {
+              if (role === 'arch-review') {
                 const stable = value => Array.isArray(value) ? '[' + value.map(stable).join(',') + ']'
                   : value && typeof value === 'object' ? '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + stable(value[key])).join(',') + '}'
                     : JSON.stringify(value);
@@ -908,15 +552,6 @@ async function runClaudeCurrentReview(f, role, edit = {}) {
                   base_tree: git(f.worktree, 'rev-parse', f.base + '^{tree}'),
                   ticket_set: context.ticket_set, ticket_set_digest: context.ticket_set_digest,
                   verdict: 'conform', blocking_count: 0, summary: 'Complete original architecture fixture', findings: [] };
-                write(f.worktree, '.shipyard-arch-review-evidence.md', 'Complete original architecture fixture evidence.\n');
-              } else {
-                const coverage = context.review_coverage;
-                result = { outcome: 'passed', phase: context.phase, head: context.combined_diff.head,
-                  head_tree: context.combined_diff.head_tree, base: context.integration_base.ref,
-                  base_tree: context.integration_base.tree, ticket_set: context.ticket_set,
-                  ticket_set_digest: context.ticket_set_digest, reviewed_identity: coverage.reviewed_identity,
-                  coverage: coverageResult(coverage), blocking_count: 0, summary: 'Complete inline integration fixture', findings: [] };
-                write(f.worktree, '.planning/phases/' + f.phase + '/INTEGRATION.md', 'Complete original integration fixture evidence.\n');
               }
               edit.originalResult?.(result);
               const model = args[args.indexOf('--model') + 1], effort = args[args.indexOf('--effort') + 1];
@@ -958,52 +593,8 @@ async function runClaudeCurrentReview(f, role, edit = {}) {
         return originalHost.applicationEvidence({ result: originals.get(result) });
       } };
     } };
-  if (edit.legacy) {
-    assert.equal(role, 'arch-review');
-    const dispatchId = 'legacy-claude-original-' + ++f.count;
-    currentInput(f, role, dispatchId, { legacy: true });
-    const prepared = f.lastArchitecture.prepared;
-    const reference = require('../../plugins/delivery-pipeline/scripts/claude-reference-content.cjs').loadClaudeReferenceContent(role);
-    const packet = packets.buildContextPacket({ root: f.worktree, role, subject: prepared.ticket,
-      sourceRevision: f.head, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
-      scope: { files_modified: prepared.binding.rows.flatMap(item => item.row.files) },
-      acceptance: [], verification: [], requiredRefs: prepared.packet.refs.map(ref => ref.path),
-      selectedBacklogIds: [], backlogInventory: 'selected',
-      roleContext: { ticket_set: prepared.binding.ticketSet, ticket_set_digest: prepared.binding.membership,
-        pr: prepared.packet.pr, exact_diff: prepared.packet.diff,
-        adr_refs: prepared.packet.refs.filter(ref => ref.path.startsWith('.planning/architecture/')),
-        integration_base: { ref: prepared.base, commit: prepared.baseCommit, tree: prepared.mergeBaseTree },
-        reference_digest: { sha256: hash(reference), bytes: Buffer.byteLength(reference) } } });
-    const prompt = '<AUTHENTICATED_CONTEXT_PACKET>\n' + JSON.stringify(packets.encodeUniqueContent(packet))
-      + '\n</AUTHENTICATED_CONTEXT_PACKET>';
-    const host = options.createRuntimeHost({ scope: { worktree: f.worktree, ticket: prepared.ticket,
-      phase: 49, run_id: dispatchId }, recorderDir: path.join(f.root, dispatchId, 'receipts'),
-      transcriptDir: path.join(f.root, dispatchId, 'transcripts') });
-    let launched;
-    const adapter = require('../../plugins/delivery-pipeline/scripts/claude-dispatch-adapter.cjs').createClaudeDispatchAdapter({
-      capabilities: host.capabilities, host: { async launch(selection) {
-        launched = await host.agent(prompt, { model: selection.model, effort: selection.effort });
-        return host.applicationEvidence({ result: launched });
-      } } });
-    const dispatch = await boundary.createDispatchBoundary({ adapters: { claude: adapter }, recorder: host.recorder }).dispatch(
-      { runtime: 'claude', role, dispatch_id: dispatchId, signals: prepared.signals },
-      { ticket: prepared.ticket, subject_kind: 'phase' });
-    const result = { ...launched.output, host_context: { graph_dir: f.graphDir, source_root: f.worktree,
-      phase_repo: prepared.binding.repo, phase_archive_selection: prepared.packet.phase_archive_selection,
-      phase_evidence_digest: prepared.packet.retained_history_digest,
-      selected_refs: packet.required_refs.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })) } };
-    edit.selectedRefs?.(result.host_context.selected_refs);
-    const artifact = authority.sealJudgment({ worktreePath: f.worktree, role, ticket: prepared.ticket,
-      phase: f.phase, pr: f.pr.number, base: prepared.base, recorder: host.recorder, dispatchId,
-      ticketSet: prepared.binding.ticketSet, ticketSetDigest: prepared.binding.membership, result,
-      evidencePath: path.join(f.worktree, '.shipyard-arch-review-evidence.md') });
-    fs.unlinkSync(path.join(f.worktree, '.shipyard-arch-review-evidence.md'));
-    return { dispatch, artifact: { ref: artifact.artifact_path }, result };
-  }
-  if (role === 'integrator') options.getPullRequest = projectOptions(f).getPullRequest;
   return secondRuntime.createClaudeRoleHost(options).run({ schema: secondRuntime.REQUEST_SCHEMA,
-    role, worktree: f.worktree, phase: f.phase,
-    ...(role === 'arch-review' ? { pr: f.pr.number } : { review_contract: 'shipyard.integration-review.v2' }) });
+    role, worktree: f.worktree, phase: f.phase, pr: f.pr.number });
 }
 
 async function fixture(action) {
@@ -1038,11 +629,6 @@ async function fixture(action) {
     f.pr = { number: 301, state: 'OPEN', isDraft: false, headRefName: 'epic/' + phase, headRefOid: '',
       baseRefName: 'main', baseRefOid: base, reviewDecision: 'REVIEW_REQUIRED' };
     commit(f, 'original implementation'); f.memberHead = f.head;
-    const binding = phaseBinding(f);
-    const inventoryPath = path.join(root, 'original-phase-roster.json');
-    fs.writeFileSync(inventoryPath, JSON.stringify({ rows: [] }), { mode: 0o600 });
-    authority.registerPhaseArchiveRoster({ worktreePath: worktree, binding, graphDir, inventoryPath,
-      expectedInventoryDigest: hash(fs.readFileSync(inventoryPath)) });
     await action(f);
   } finally {
     os.homedir = originalHome;
@@ -1077,60 +663,21 @@ function agent(f, role, signals) {
     capabilities: { supportedModels: [selection.model], supportedEfforts: [selection.effort] } };
 }
 
-function currentInput(f, role, dispatchId = 'current-' + role + '-' + ++f.count, options = {}) {
+function architectureScope(f, dispatchId) {
   const binding = f.directTicket ? null : phaseBinding(f);
-  const storage = path.join(f.root, 'inputs');
-  if (role === 'arch-review') {
-    const scope = { worktree: f.worktree, phase: 49, ticket: f.directTicket || binding.subject, run_id: dispatchId };
-    const value = collector.prepare(scope, { role, context: {}, signals: {} }, { graphDir: f.graphDir,
-      refreshGit: false, getPullRequest: () => f.pr, inflightDispatchId: dispatchId, storageRoot: storage,
-      ...(options.legacy ? { readerProfile: collector.createReaderBatchProfile({
-        chunk_bytes: 8192, ranges_per_batch: 3,
-        candidate: { source_sha256: hash(fs.readFileSync(require.resolve('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))),
-          instructions_sha256: '0'.repeat(64), model: 'gpt-6.1-sol', effort: 'low', provider: 'openai' },
-      }) } : {}) });
-    const a = agent(f, role, value.launch.signals);
-    collector.admitInstalledLaunch(value, { agentDir: a.dir, agentFile: a.selection.agent_file,
-      agentManifest: a.manifest, capabilities: a.capabilities });
-    f.lastArchitecture = value;
-    const admitted = collector.admittedFileInput(value);
-    if (admitted) return admitted;
-    const instructions = collector.instructionEvidence(a.dir, a.selection.agent_file, a.manifest);
-    return collector.prepareFileInput(scope, JSON.stringify(packets.encodeUniqueContent(value.prepared.packet)), {
-      role, dispatchId, storageRoot: storage, graphDir: f.graphDir, architecturePacket: value.prepared.packet,
-      generatedInstructionBytes: instructions.generated_instruction_bytes,
-      relayPrefix: collector.admittedPrompt(value).split('<AUTHENTICATED_CONTEXT_PACKET>')[0],
-      binding: { packet_digest: value.prepared.packet.digest, base: f.base, base_ref: 'refs/remotes/origin/main',
-        merge_base: value.prepared.packet.diff.merge_base,
-        ticket_set: f.directTicket ? [f.directTicket] : binding.ticketSet.map(item => item.id),
-        ticket_set_digest: f.directTicket ? hash(JSON.stringify([f.directTicket])) : binding.membership,
-        agent_sha256: instructions.sha256, agent_path: path.join(a.dir, a.selection.agent_file),
-        installed_files: instructions.installed_files } });
-  }
-  const complete = secondRuntime.prepareIntegratorContext(projectOptions(f), { worktree: f.worktree, phase: String(49) });
-  f.lastIntegrator = complete;
-  const a = agent(f, role, complete.signals);
-  const instructions = collector.instructionEvidence(a.dir, a.selection.agent_file, a.manifest);
-  const encoded = packets.encodeUniqueContent(complete.packet);
-  const referencePath = require('../../plugins/delivery-pipeline/scripts/claude-reference-content.cjs').REFERENCE_PATHS.integrator;
-  const reference = fs.readFileSync(referencePath);
-  const producerRoot = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
-  const producerPins = ['claude-role-host.cjs', 'phase-integrator-preflight.cjs'].map(name => {
-    const bytes = fs.readFileSync(path.join(producerRoot, name));
-    return { root: producerRoot, path: name, bytes: bytes.length, sha256: hash(bytes) };
-  });
-  return collector.prepareFileInput({ worktree: f.worktree, phase: 49, ticket: complete.ticket, run_id: dispatchId },
-    JSON.stringify(encoded), { role, dispatchId, storageRoot: storage, graphDir: f.graphDir,
-      generatedInstructionBytes: instructions.generated_instruction_bytes,
-      binding: { base: complete.baseCommit, base_ref: 'refs/remotes/origin/main', merge_base: complete.mergeBase,
-        ticket_set: complete.ticketSet.map(record => record.id), ticket_set_digest: complete.ticketSetDigest,
-        packet_digest: hash(require('../../plugins/delivery-pipeline/scripts/model-policy-internal.cjs').stableStringify(encoded)),
-        agent_sha256: instructions.sha256, agent_path: path.join(a.dir, a.selection.agent_file),
-        installed_files: [...instructions.installed_files, { root: path.dirname(referencePath),
-          path: path.basename(referencePath), bytes: reference.length, sha256: hash(reference) }, ...producerPins] } });
+  return { worktree: f.worktree, phase: 49, ticket: f.directTicket || binding.subject, run_id: dispatchId };
 }
 
-function nativeRecords(scope, input, session, selection, resultText, legacy = false, prompt) {
+function prepareArchitecture(f, role, dispatchId = 'current-' + role + '-' + ++f.count) {
+  const value = collector.prepare(architectureScope(f, dispatchId), { role, context: {}, signals: {} }, { graphDir: f.graphDir,
+    refreshGit: false, getPullRequest: () => f.pr, inflightDispatchId: dispatchId, storageRoot: path.join(f.root, 'inputs') });
+  const a = agent(f, role, value.launch.signals);
+  collector.admitInstalledLaunch(value, { agentDir: a.dir, agentFile: a.selection.agent_file,
+    agentManifest: a.manifest, capabilities: a.capabilities });
+  f.lastArchitecture = value;
+}
+
+function nativeRecords(scope, session, selection, resultText, prompt) {
   const meta = template(parent, record => record.type === 'session_meta');
   Object.assign(meta.payload, { id: session, session_id: session, cwd: scope.worktree, runtime_workspace_roots: [scope.worktree] });
   const context = template(parent, record => record.type === 'turn_context');
@@ -1140,26 +687,6 @@ function nativeRecords(scope, input, session, selection, resultText, legacy = fa
   const start = template(parent, record => record.payload?.type === 'task_started');
   const turn = start.payload.turn_id;
   context.payload.turn_id = turn;
-  const wrap = (type, fields) => {
-    const record = template(child, record => record.type === 'response_item' && record.payload.type === type);
-    Object.assign(record.payload, fields); record.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-    return record;
-  };
-  const checked = collector.verifyFileInput(input);
-  const assets = legacy ? [] : [{ path: input.input_bundle.manifest_path, bytes: checked.manifest_bytes },
-    ...checked.manifest.assets.map((asset, index) => ({ path: asset.path, bytes: checked.material[index] }))];
-  const reads = [];
-  for (const asset of assets) for (let index = 0; index < Math.ceil(asset.bytes.length / input.input_bundle.chunk_bytes); index++) {
-    const callId = 'original-' + reads.length;
-    const cmd = "dd if='" + asset.path.replaceAll("'", "'\\''") + "' bs=" + input.input_bundle.chunk_bytes
-      + ' skip=' + index + ' count=1 2>/dev/null | base64';
-    const output = wrap('custom_tool_call_output', { call_id: callId });
-    output.payload.output[0].text = 'Script completed\nWall time 0.1 seconds\nOutput:\n';
-    output.payload.output[1].text = JSON.stringify({ exit_code: 0,
-      output: asset.bytes.subarray(index * input.input_bundle.chunk_bytes, (index + 1) * input.input_bundle.chunk_bytes).toString('base64') });
-    reads.push(wrap('custom_tool_call', { name: 'exec', call_id: callId,
-      input: 'text(await tools.exec_command(' + JSON.stringify({ cmd, max_output_tokens: 10000 }) + '));' }), output);
-  }
   const final = template(parent, record => record.type === 'response_item' && record.payload.phase === 'final_answer');
   final.payload.content.forEach(block => { block.text = resultText; });
   final.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
@@ -1171,79 +698,5 @@ function nativeRecords(scope, input, session, selection, resultText, legacy = fa
     user[0].payload.content = [{ type: 'input_text', text: prompt }];
     user[0].payload.internal_chat_message_metadata_passthrough.turn_id = turn;
   }
-  return [meta, context, start, ...user, ...reads, final, completion];
-}
-
-async function successfulReview(f, role, options = {}) {
-  const dispatchId = 'original-' + role + '-' + ++f.count;
-  const input = currentInput(f, role, dispatchId, { legacy: role === 'arch-review' });
-  const value = role === 'arch-review' ? f.lastArchitecture : null;
-  const a = f.agents[role];
-  const checked = collector.verifyFileInput(input);
-  const ticketSet = value ? value.prepared.binding.ticketSet : f.lastIntegrator.ticketSet;
-  assert.equal(hash(JSON.stringify(ticketSet)), input.manifest.binding.ticket_set_digest);
-  const scope = { worktree: f.worktree, phase: 49, ticket: input.manifest.ticket, run_id: dispatchId };
-  const result = { head: f.head, base_tree: git(f.worktree, 'rev-parse', f.base + '^{tree}'),
-    ...(role === 'arch-review' ? { id: scope.ticket, pr: f.pr.number, verdict: 'conform' }
-      : { phase: f.phase, outcome: 'passed', base: 'origin/main' }),
-    summary: 'Original complete fixture review', findings: [], blocking_count: 0,
-    ticket_set: ticketSet, ticket_set_digest: input.manifest.binding.ticket_set_digest,
-    context_digest: input.manifest.binding.packet_digest,
-    ...(value ? { launch_digest: collector.admittedPrompt(value).match(/launch_digest=([a-f0-9]{64})/)[1] } : {}),
-    input_manifest_sha256: input.input_bundle.manifest_sha256, input_material_bytes: input.input_bundle.total_bytes,
-    input_asset_count: input.input_bundle.asset_count, input_chunk_reads: checked.chunk_reads,
-    evidence_markdown: 'Complete original role review.', ...options.result };
-  if (options.legacy) for (const field of ['input_manifest_sha256', 'input_material_bytes', 'input_asset_count', 'input_chunk_reads']) delete result[field];
-  const resultText = JSON.stringify(result), session = crypto.randomUUID();
-  const native = nativeRecords(scope, input, session, a.selection, resultText, options.legacy);
-  if (options.nativeMutation) options.nativeMutation(native);
-  const now = new Date();
-  const nativeDir = path.join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()),
-    String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-  fs.mkdirSync(nativeDir, { recursive: true });
-  const nativeFile = path.join(nativeDir, session + '.jsonl');
-  fs.writeFileSync(nativeFile, serialize(native));
-  const records = ['thread.started', 'turn.started', 'item.completed', 'turn.completed']
-    .map(type => template(cli, record => record.type === type));
-  records[0].thread_id = session; records[2].item.text = resultText;
-  const recorder = boundary.createDurableRecorder(path.join(f.root, 'receipts'));
-  const host = runtime.createCodexRuntimeHost({ scope, recorder, capabilities: a.capabilities,
-    env: { CODEX_HOME: process.env.CODEX_HOME }, transcriptDir: path.join(f.root, 'transcripts'),
-    probe: { status: 'available', executable: 'codex', runtime_version: 'fixture', capabilities: a.capabilities },
-    spawn() {
-      const processFixture = new EventEmitter();
-      processFixture.stdout = new EventEmitter(); processFixture.stderr = new EventEmitter(); processFixture.pid = process.pid;
-      processFixture.stdin = { write() {}, end() { process.nextTick(() => {
-        processFixture.stdout.emit('data', Buffer.from(serialize(records))); processFixture.emit('close', 0);
-      }); } };
-      return processFixture;
-    } });
-  const launched = await host.launchStatic({ model: a.selection.model, effort: a.selection.effort,
-    sandbox_mode: 'read-only', agent_file: a.selection.agent_file, agent_file_content: a.text, agent_file_digest: hash(a.text) },
-  { dispatch_id: dispatchId, prompt: options.legacy ? checked.material[0].toString('utf8') : input.prompt,
-    ...(options.legacy ? {} : { input_transport: 'host-files', input_bundle: input.input_bundle, input_prepared: input }) });
-  const adapter = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs').createCodexDispatchAdapter({
-    agentsDir: a.dir, agentManifest: a.manifest,
-    host: { requireRuntimeEvidence: true, launchStatic: () => launched }, capabilities: a.capabilities });
-  const dispatched = boundary.createDispatchBoundary({ adapters: { codex: adapter }, recorder }).dispatch(
-    { runtime: 'codex', role, dispatch_id: dispatchId, signals: value?.launch.signals
-      || secondRuntime.prepareIntegratorContext(projectOptions(f), { worktree: f.worktree, phase: '49' }).signals },
-    { ticket: scope.ticket, ...(role === 'arch-review' ? { subject_kind: 'phase' } : {}) });
-  let sealed;
-  if (value) {
-    write(f.worktree, '.shipyard-arch-review-evidence.md', result.evidence_markdown);
-    sealed = collector.finish(value, dispatched, recorder).artifact;
-  }
-  else {
-    const { evidence_markdown: _markdown, ...judgment } = result;
-    const evidencePath = path.join(f.worktree, '.planning/phases/' + f.phase + '/INTEGRATION.md');
-    fs.writeFileSync(evidencePath, result.evidence_markdown);
-    const artifact = authority.sealJudgment({ worktreePath: f.worktree, role, phase: f.phase,
-      ticket: scope.ticket, base: 'origin/main', recorder, dispatchId,
-      result: judgment, ticketSet, ticketSetDigest: input.manifest.binding.ticket_set_digest, evidencePath });
-    sealed = { ref: artifact.artifact_path }; fs.unlinkSync(evidencePath);
-  }
-  const review = { head: f.head, artifact: sealed.ref, original: fs.readFileSync(sealed.ref),
-    dispatched, nativeFile, input, recorder, role };
-  f.reviews.push(review); return review;
+  return [meta, context, start, ...user, final, completion];
 }

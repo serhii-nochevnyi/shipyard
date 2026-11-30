@@ -2,6 +2,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const checkerResult = require('./checker-result.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -15,11 +16,12 @@ const { createRunScope } = require('./run-scope.cjs');
 const { matchesModelObservation } = require('./runtime-adapters.cjs');
 const pipelineConfig = require('./pipeline-config.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
-const { resolveClaudeHome, preflight, emitPreflight, stateRefusalOf } = require('./runtime-context.cjs');
+const { resolveClaudeHome, preflight, emitPreflight } = require('./runtime-context.cjs');
 const { repositoryIdentity } = require('./architecture-target.cjs');
+const { COMPLEXITY_SIGNALS } = require('./model-policy.cjs');
 const { sealDecomposition } = require('./planning-result-sealer.cjs');
-const { createPlanningWriterLease, sharedPlanningWriterRoot, legacyPlanningWriterRoots,
-  assertNoLegacyPlanningWriter, captureSealManifest, assertSealManifest } = require('./planning-writer-lease.cjs');
+const { createPlanningWriterLease, sharedPlanningWriterRoot, captureSealManifest, assertSealManifest, pidAlive,
+  phaseDirectory: sharedPhaseDirectory, writeDurableFile, parsePhaseDirectoryName, resolvePhaseArtifact, seedValidationStrategy } = require('./planning-writer-lease.cjs');
 
 const { decompositionAdr } = require('./planning-result-sealer.cjs');
 
@@ -62,9 +64,37 @@ function realFile(file, directory, max = MAX_SOURCE) {
   return fs.readFileSync(target, 'utf8');
 }
 
+// @contract: a closed fenced block (``` or ~~~ line, closed by a same-char line at least as long) is literal text.
+function fencedSegments(text) {
+  const lines = text.split(/(?<=\n)/), segments = [];
+  let start = 0, offset = 0;
+  for (let index = 0; index < lines.length; index++) {
+    const open = /^ {0,3}(`{3,}|~{3,})/.exec(lines[index]);
+    if (open && !(open[1][0] === '`' && lines[index].slice(open[0].length).includes('`'))) {
+      let end = offset + lines[index].length, close = -1;
+      for (let next = index + 1; next < lines.length; next++) {
+        const fence = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(lines[next]);
+        if (fence && fence[1][0] === open[1][0] && fence[1].length >= open[1].length) { close = next; break; }
+      }
+      if (close !== -1) {
+        for (let line = index + 1; line <= close; line++) end += lines[line].length;
+        segments.push({ text: text.slice(start, offset), literal: false }, { text: text.slice(offset, end), literal: true });
+        start = end;
+        for (; index < close; index++) offset += lines[index].length;
+      }
+    }
+    offset += lines[index].length;
+  }
+  segments.push({ text: text.slice(start), literal: false });
+  return segments;
+}
+
 function inlineReferences(source, root) {
   const included = new Set();
   function expand(text, stack) {
+    return fencedSegments(text).map(segment => segment.literal ? segment.text : expandReferences(segment.text, stack)).join('');
+  }
+  function expandReferences(text, stack) {
     return text.replace(REFERENCE, (reference, relative) => {
       if (!/^(references|templates|workflows)\/[A-Za-z0-9_./-]+\.md$/.test(relative)
           || relative.split('/').includes('..') || relative.split('/').includes('.')) {
@@ -124,8 +154,9 @@ function canonicalRequest(input) {
   if (!object(signals) || Object.keys(signals).some((key) => !['complexity', 'critical', 'checkpoint'].includes(key))) {
     refuse('INVALID_SIGNAL', 'unsupported decomposition signal');
   }
-  if (signals.complexity !== undefined && !['simple', 'moderate', 'complex', 'very-complex'].includes(signals.complexity)) {
-    refuse('INVALID_SIGNAL', 'invalid complexity signal');
+  if (signals.complexity !== undefined && !COMPLEXITY_SIGNALS.includes(signals.complexity)) {
+    refuse('INVALID_SIGNAL', `invalid complexity signal ${JSON.stringify(signals.complexity)}; use ${COMPLEXITY_SIGNALS.join(' or ')}, `
+      + 'or omit it');
   }
   for (const key of ['critical', 'checkpoint']) {
     if (signals[key] !== undefined && typeof signals[key] !== 'boolean') refuse('INVALID_SIGNAL', `invalid ${key} signal`);
@@ -140,36 +171,17 @@ function canonicalRequest(input) {
     ticket: `T-${phase}-DECOMPOSE`, repository: common, adr });
 }
 
-function phaseDirectory(worktree, phase) {
-  const phasesRoot = path.join(worktree, '.planning', 'phases');
-  let names;
-  try {
-    names = fs.readdirSync(phasesRoot);
-  } catch (error) {
-    refuse('PHASE_DIRECTORY_MISSING', `phase directory root is unavailable: ${error.message}`);
-  }
-  if (fs.realpathSync(phasesRoot) !== phasesRoot) {
-    refuse('PHASE_DIRECTORY_MISSING', 'phase directory root is not canonical');
-  }
-  const matches = names.filter((name) => /^\d+-/.test(name) && Number(name.split('-')[0]) === Number(phase)
-    && fs.lstatSync(path.join(phasesRoot, name)).isDirectory());
-  if (matches.length !== 1) {
-    refuse('PHASE_DIRECTORY_MISSING', `expected exactly one phase directory for phase ${phase}, found ${matches.length}`);
-  }
-  const directory = path.join(phasesRoot, matches[0]);
-  if (fs.realpathSync(directory) !== directory) {
-    refuse('PHASE_DIRECTORY_MISSING', 'phase directory is not canonical');
-  }
-  return directory;
-}
+const phaseDirectory = (worktree, phase) => sharedPhaseDirectory(worktree, phase, refuse);
 
 function decompositionPlans(directory) {
-  const contextPath = path.join(directory, 'CONTEXT.md');
-  if (!fs.existsSync(contextPath)) refuse('MISSING_ARTIFACT', `phase CONTEXT.md is missing: ${contextPath}`);
-  const phase = Number(path.basename(directory).split('-')[0]);
+  let context;
+  try { context = resolvePhaseArtifact(directory, 'CONTEXT'); }
+  catch (error) { refuse(error.code || 'AMBIGUOUS_ARTIFACT', error.message.replace(/^planning-writer-lease: /, '')); }
+  if (!context) refuse('MISSING_ARTIFACT', `phase CONTEXT.md (or <NN>-CONTEXT.md) is missing in ${directory}`);
+  const phase = parsePhaseDirectoryName(path.basename(directory))?.number;
   const planNames = fs.readdirSync(directory).filter((name) => new RegExp(`^0*${phase}-[0-9]+-PLAN\\.md$`).test(name)).sort();
   if (!planNames.length) refuse('MISSING_ARTIFACT', `no materialized PLAN.md files were found in ${directory}`);
-  return [contextPath, ...planNames.map((name) => path.join(directory, name))];
+  return [path.join(directory, context), ...planNames.map((name) => path.join(directory, name))];
 }
 
 function decompositionEnvelope(scope, store, output) {
@@ -216,17 +228,9 @@ function writeLaunch(store, record) {
   const file = launchFile(store, record.dispatch_id);
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.chmodSync(path.dirname(file), 0o700);
-  const temporary = `${file}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
   const raw = `${JSON.stringify(record)}\n`;
   if (Buffer.byteLength(raw, 'utf8') > MAX_LAUNCH) refuse('INVALID_INPUT', 'private launch snapshot exceeds 4 MiB');
-  try {
-    fs.writeFileSync(temporary, raw, { mode: 0o600 });
-    const handle = fs.openSync(temporary, 'r');
-    try { fs.fsyncSync(handle); } finally { fs.closeSync(handle); }
-    fs.renameSync(temporary, file);
-    const directory = fs.openSync(path.dirname(file), 'r');
-    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
-  } finally { try { fs.unlinkSync(temporary); } catch {} }
+  writeDurableFile(file, raw);
 }
 
 function digestValue(value) {
@@ -270,12 +274,6 @@ function readLaunch(store, dispatchId) {
   return record;
 }
 
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { return !error || error.code !== 'ESRCH'; }
-}
-
 function fileDigest(file) {
   try {
     const stat = fs.lstatSync(file);
@@ -299,35 +297,34 @@ function receiptCompliant(output, scope, resolution) {
     && output.receipt.selection_evidence?.session_id === output.receipt.session_id;
 }
 
-function foreignPhaseEdits(directory, declaredAbsolutePaths, writerLease, snapshot) {
-  const declared = new Set(declaredAbsolutePaths.map((full) => path.relative(directory, full).split(path.sep).join('/')));
+function foreignPhaseEdits(directory, ownedAbsolutePaths, writerLease, snapshot) {
+  const owned = new Set(ownedAbsolutePaths.map((full) => path.relative(directory, full).split(path.sep).join('/')));
   const { changed, lease: currentLease } = writerLease.changedSince(snapshot);
-  return { foreign: changed.filter((relPath) => !declared.has(relPath)), currentLease };
+  return { foreign: changed.filter((relPath) => !owned.has(relPath)), currentLease };
 }
 
 function validateJudgmentWriter(scope, directory, writerLease, leaseHandle, snapshot, launch) {
   writerLease.assertFence({ token: leaseHandle.token, epoch: leaseHandle.epoch,
     base_revision: git(scope.worktree, 'rev-parse', 'HEAD') });
   const completed = launch.completed;
-  if (!object(completed) || !Array.isArray(completed.declared_paths)
-      || !Array.isArray(completed.changed_paths) || !object(completed.artifact_digests)
+  if (!object(completed) || !Array.isArray(completed.changed_paths) || !object(completed.artifact_digests)
       || !object(completed.full_output_manifest)) {
     refuse('RECOVERY_EVIDENCE_INCOMPLETE', 'typed Claude dispatch lacks its original completed checkpoint');
   }
-  const declared = completed.declared_paths;
+  const recorded = completed.changed_paths;
   const { changed, lease } = writerLease.changedSince(snapshot);
-  const foreign = changed.filter((item) => !declared.includes(item));
+  const foreign = changed.filter((item) => !recorded.includes(item));
   if (foreign.length) {
     refuse('FOREIGN_EDIT', `phase directory path(s) changed outside this run's own paths: ${foreign.join(', ')} `
       + `(lease owner ${lease.owner}, epoch ${lease.epoch})`);
   }
-  if (!sameValue(changed, declared) || !sameValue(completed.changed_paths, declared)
-      || !sameValue(Object.keys(completed.artifact_digests).sort(), declared)
-      || declared.some((item) => fileDigest(path.join(directory, item)) !== completed.artifact_digests[item])) {
+  if (!sameValue(changed, recorded)
+      || !sameValue(Object.keys(completed.artifact_digests).sort(), recorded)
+      || recorded.some((item) => fileDigest(path.join(directory, item)) !== completed.artifact_digests[item])) {
     refuse('RECOVERY_ARTIFACT_ALTERED', 'completed Claude artifact bytes changed before recorder mutation');
   }
   assertSealManifest({ role: scope.role, phaseDir: directory, snapshot,
-    declared, changed: completed.changed_paths, outputs: completed.full_output_manifest,
+    changed: completed.changed_paths, outputs: completed.full_output_manifest,
     lease: writerLease });
 }
 
@@ -335,9 +332,6 @@ async function runDecomposition(request, dependencies = {}) {
   const scope = canonicalRequest(request);
   const store = dependencies.store || privateStore(scope);
   const phaseDir = phaseDirectory(scope.worktree, scope.phase);
-  assertNoLegacyPlanningWriter({ worktree: scope.worktree, phaseDir,
-    roots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-      repository: scope.repository, privateRoots: [path.join(store, 'writer')] }) });
   ensurePrivateStore(store);
   const controller = (dependencies.controllerFactory || createRunController)({ storeDir: path.join(store, 'runs') });
   const runId = `decompose-${crypto.randomUUID()}`;
@@ -350,7 +344,12 @@ async function runDecomposition(request, dependencies = {}) {
     leaseHandle = writerLease.acquire({
       owner: JSON.stringify({ run_id: runId, owner_id: controller.owner_id }),
       base_revision: git(scope.worktree, 'rev-parse', 'HEAD'),
+      launch_dir: path.join(store, 'launches'),
     });
+    if (scope.role === 'gsd-planner') {
+      seedValidationStrategy({ worktree: scope.worktree, phaseDir, templateFile: dependencies.validationTemplate
+        || path.join(dependencies.configRoot || resolveClaudeHome(), 'gsd-core', 'templates', 'VALIDATION.md') });
+    }
     const preLaunchSnapshot = writerLease.snapshotTree();
     const resolution = (dependencies.resolveDispatch || pipelineConfig.resolveDispatch)({
       root: scope.worktree, runtime: 'claude', role: ROLES[scope.role],
@@ -414,14 +413,12 @@ async function runDecomposition(request, dependencies = {}) {
           onCompleted: (completed) => {
             if (scope.role === 'gsd-planner') decompositionPlans(phaseDir);
             const changed = writerLease.changedSince(preLaunchSnapshot).changed;
-            const declared = declaredChanges({ output: completed.output }, phaseDir);
-            if (!sameValue(changed, declared)) refuse('RECOVERY_ARTIFACT_ALTERED', 'final assistant declaration differs from completed phase changes');
             const artifactDigests = Object.fromEntries(changed.map((rel) => [rel, fileDigest(path.join(phaseDir, rel))]));
             if (Object.values(artifactDigests).some((digest) => digest === null)) {
               refuse('RECOVERY_ARTIFACT_ALTERED', 'completed artifact is missing');
             }
             const fullOutputManifest = captureSealManifest({ role: scope.role, phaseDir,
-              snapshot: preLaunchSnapshot, declared, changed });
+              snapshot: preLaunchSnapshot, changed });
             const reservation = recorder.getReservation(dispatchId);
             if (!reservation || reservation.recorded || !reservation.reserved_at) {
               refuse('RECOVERY_NO_RESERVATION', 'completed Claude launch has no original reservation');
@@ -433,7 +430,7 @@ async function runDecomposition(request, dependencies = {}) {
               stream_sha256: completed.applicationEvidence.transcript.sha256,
               selection_sha256: completed.applicationEvidence.selection_evidence.transcript.sha256,
               start_sha256: fileDigest(startEvidenceFile),
-              declared_paths: declared, changed_paths: changed, artifact_digests: artifactDigests,
+              changed_paths: changed, artifact_digests: artifactDigests,
               full_output_manifest: fullOutputManifest,
             };
             launchRecord.saved_native_transcript = selectionPath;
@@ -445,16 +442,12 @@ async function runDecomposition(request, dependencies = {}) {
           },
         });
         const output = await createClaudeWorkflowDispatch({
-          host, prompt: scope.prompt, role: ROLES[scope.role], gsdRole: scope.role,
+          host, prompt: scope.prompt + (scope.role === 'gsd-plan-checker' ? checkerResult.instructions : ''), role: ROLES[scope.role], gsdRole: scope.role,
           model: resolution.model, effort: resolution.effort, signals: scope.signals,
           dispatchId, requireGsdRole: true,
-          agentOptions: { session_id: sessionId, schema: {
-            type: 'object', additionalProperties: false, required: ['changed_paths'],
-            properties: {
-              changed_paths: { type: 'array', items: { type: 'string', minLength: 1 },
-                description: 'Every file changed by this run, relative to the phase directory. Use an empty array when no files changed.' },
-              summary: { type: 'string', maxLength: 500 },
-            },
+          agentOptions: { session_id: sessionId, schema: scope.role === 'gsd-plan-checker' ? checkerResult.schema : {
+            type: 'object', additionalProperties: false,
+            properties: { summary: { type: 'string', maxLength: 500 } },
           } },
           context: { ticket: scope.ticket, phase: scope.phase, run_id: runId,
             worktreePath: scope.worktree, runtime: 'claude', provider: 'anthropic',
@@ -472,7 +465,7 @@ async function runDecomposition(request, dependencies = {}) {
         if (launchRecord.completed) validateJudgmentWriter(
           scope, phaseDir, writerLease, leaseHandle, preLaunchSnapshot, launchRecord);
         let envelope = null;
-        if (ROLES[scope.role] === 'decomposition') {
+        if (scope.role === 'gsd-planner') {
           writerLease.assertFence({ token: leaseHandle.token, epoch: leaseHandle.epoch,
             base_revision: git(scope.worktree, 'rev-parse', 'HEAD') });
           const directory = phaseDirectory(scope.worktree, scope.phase);
@@ -484,9 +477,12 @@ async function runDecomposition(request, dependencies = {}) {
           }
           envelope = decompositionEnvelope(scope, store, output);
         }
+        const checked = scope.role === 'gsd-plan-checker' ? checkerResult.sealCheckerResult({
+          raw: output.result?.output ?? output.result, receipt: output.receipt, root: path.join(store, 'checker'),
+          sourceRevision: git(scope.worktree, 'rev-parse', 'HEAD'), phaseDir }) : null;
         controller.complete(runId);
         return Object.freeze({ role: scope.role, result: output.result, receipt: output.receipt,
-          run_id: runId, dispatch_id: dispatchId, ...(envelope ? { envelope } : {}) });
+          run_id: runId, dispatch_id: dispatchId, ...(envelope ? { envelope } : {}), ...(checked || {}) });
       } catch (error) {
         if (controller.status(runId).state === 'running') controller.fail(runId, { reason: error.message });
         throw error;
@@ -521,24 +517,6 @@ function recoveryStore(dispatchId, dependencies) {
   return path.join(root, stores[0].name);
 }
 
-function declaredChanges(result, phaseDir) {
-  const output = result && result.output;
-  const paths = object(output) ? output.changed_paths ?? output.files_modified : undefined;
-  if (!Array.isArray(paths) || paths.some((item) => typeof item !== 'string' || !item.trim())) {
-    refuse('RECOVERY_EVIDENCE_INCOMPLETE', 'final assistant result has no declared changed paths');
-  }
-  const relative = paths.map((item) => {
-    const absolute = path.resolve(phaseDir, item);
-    const rel = path.relative(phaseDir, absolute).split(path.sep).join('/');
-    if (!rel || rel.startsWith('../') || rel === '..' || path.isAbsolute(rel)) {
-      refuse('RECOVERY_EVIDENCE_INCOMPLETE', `declared path escaped the phase directory: ${item}`);
-    }
-    return rel;
-  });
-  if (new Set(relative).size !== relative.length) refuse('RECOVERY_EVIDENCE_INCOMPLETE', 'final assistant result repeats a changed path');
-  return relative.sort();
-}
-
 async function recoverDecomposition(dispatchId, dependencies = {}) {
   safeText(dispatchId, 'dispatch id', 128);
   const store = recoveryStore(dispatchId, dependencies);
@@ -556,9 +534,6 @@ async function recoverDecomposition(dispatchId, dependencies = {}) {
   if (dependencies.environmentGate) dependencies.environmentGate(scope);
   const phaseDir = phaseDirectory(scope.worktree, scope.phase);
   const controller = (dependencies.controllerFactory || createRunController)({ storeDir: path.join(store, 'recovery-runs') });
-  assertNoLegacyPlanningWriter({ worktree: scope.worktree, phaseDir,
-    roots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-      repository: scope.repository, privateRoots: [path.join(store, 'writer')] }) });
   const writerLease = dependencies.writerLease || createPlanningWriterLease({
     worktree: scope.worktree, phaseDir, stateRoot: sharedPlanningWriterRoot(dependencies.testWriterStateRoot),
   });
@@ -586,8 +561,7 @@ async function recoverDecomposition(dispatchId, dependencies = {}) {
         || !object(launch.completed) || typeof launch.completed.stream_sha256 !== 'string'
         || typeof launch.completed.selection_sha256 !== 'string'
         || typeof launch.completed.start_sha256 !== 'string'
-        || !object(launch.completed.artifact_digests) || !Array.isArray(launch.completed.declared_paths)
-        || !Array.isArray(launch.completed.changed_paths)
+        || !object(launch.completed.artifact_digests) || !Array.isArray(launch.completed.changed_paths)
         || !object(launch.completed.full_output_manifest)
         || typeof launch.saved_native_transcript !== 'string'
         || !Number.isSafeInteger(launch.saved_native_transcript_bytes)
@@ -631,16 +605,13 @@ async function recoverDecomposition(dispatchId, dependencies = {}) {
       refuse('RECOVERY_ARTIFACT_ALTERED', 'saved Claude transcripts differ from the completed launch');
     }
     const changed = writerLease.changedSince(launch.tree_snapshot).changed;
-    const declared = declaredChanges(verified.result, phaseDir);
-    const foreign = changed.filter((item) => !declared.includes(item));
-    if (foreign.length) refuse('FOREIGN_EDIT', `phase directory path(s) changed outside the original Claude declaration: ${foreign.join(', ')}`);
-    const savedPaths = Object.keys(launch.completed.artifact_digests).sort();
-    if (changed.length !== declared.length || changed.some((item, index) => item !== declared[index])
-        || !sameValue(launch.completed.declared_paths, declared)
-        || !sameValue(launch.completed.changed_paths, changed)
-        || savedPaths.length !== declared.length || savedPaths.some((item, index) => item !== declared[index])
-        || declared.some((item) => fileDigest(path.join(phaseDir, item)) !== launch.completed.artifact_digests[item])) {
-      refuse('RECOVERY_ARTIFACT_ALTERED', 'phase artifacts differ from the final assistant result');
+    const recorded = launch.completed.changed_paths;
+    const foreign = changed.filter((item) => !recorded.includes(item));
+    if (foreign.length) refuse('FOREIGN_EDIT', `phase directory path(s) changed outside the original completion: ${foreign.join(', ')}`);
+    if (!sameValue(changed, recorded)
+        || !sameValue(Object.keys(launch.completed.artifact_digests).sort(), changed)
+        || changed.some((item) => fileDigest(path.join(phaseDir, item)) !== launch.completed.artifact_digests[item])) {
+      refuse('RECOVERY_ARTIFACT_ALTERED', 'phase artifacts differ from the original completion');
     }
     writerLease.assertFence({ token: leaseHandle.token, epoch: leaseHandle.epoch,
       base_revision: git(scope.worktree, 'rev-parse', 'HEAD') });
@@ -668,10 +639,13 @@ async function recoverDecomposition(dispatchId, dependencies = {}) {
     if (!receiptCompliant(output, scope, resolution)) {
       refuse('NONCOMPLIANT_RECEIPT', 'typed GSD dispatch has no compliant exact-role receipt');
     }
-    const envelope = ROLES[scope.role] === 'decomposition' ? decompositionEnvelope(scope, store, output) : null;
+    const envelope = scope.role === 'gsd-planner' ? decompositionEnvelope(scope, store, output) : null;
+    const checked = scope.role === 'gsd-plan-checker' ? checkerResult.sealCheckerResult({
+      raw: output.result?.output ?? output.result, receipt: output.receipt, root: path.join(store, 'checker'),
+      sourceRevision: git(scope.worktree, 'rev-parse', 'HEAD'), phaseDir }) : null;
     return Object.freeze({ role: scope.role, result: output.result, receipt: output.receipt,
       run_id: launch.run_id, dispatch_id: dispatchId, recovered: true,
-      ...(envelope ? { envelope } : {}) });
+      ...(envelope ? { envelope } : {}), ...(checked || {}) });
   } finally {
     try { writerLease.release({ token: leaseHandle.token, epoch: leaseHandle.epoch }); }
     catch { }
@@ -687,20 +661,6 @@ function parseArguments(argv) {
   }
   if (argv.length !== 2 || argv[0] !== '--request-file') refuse('INVALID_INPUT', 'expected --request-file <bounded JSON file>');
   return { requestFile: argv[1] };
-}
-
-function writerPreflight(scope) {
-  let phaseDir;
-  try { phaseDir = phaseDirectory(scope.worktree, scope.phase); } catch { return {}; }
-  try {
-    return { gsdRole: scope.role, phaseDir,
-      writerRoots: legacyPlanningWriterRoots({ worktree: scope.worktree, phase: scope.phase,
-        repository: scope.repository, privateRoots: [path.join(privateStore(scope), 'writer')] }) };
-  } catch (error) {
-    const writerStateError = stateRefusalOf(error);
-    if (!writerStateError) throw error;
-    return { writerStateError };
-  }
 }
 
 function launchPreflight(worktree, { stdout = { write() {} }, scope = 'launch', ...extra } = {}) {
@@ -773,12 +733,11 @@ async function main(argv = process.argv.slice(2)) {
     return;
   }
   process.chdir(scope.worktree);
-  const gateOptions = writerPreflight(scope);
   if (args.preflightOnly) {
-    if (!launchPreflight(scope.worktree, { stdout: process.stdout, ...gateOptions }).ok) process.exitCode = 1;
+    if (!launchPreflight(scope.worktree, { stdout: process.stdout }).ok) process.exitCode = 1;
     return;
   }
-  requirePreflight(scope.worktree, gateOptions);
+  requirePreflight(scope.worktree);
   const output = await runDecomposition(request);
   process.stdout.write(`${JSON.stringify(output)}\n`);
 }

@@ -5,7 +5,7 @@ const test = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { planCommands, admit, assignPlan, run, evidence, readEvidence, verifyPlan } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+const { planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence, verifyPlan } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
 
 test('PLAN bullets tokenize quoted arguments and reject shell operators', () => {
   assert.deepEqual(planCommands('# Plan\n## Verification commands\n- `node --test "a b.cjs"`\n- `make check`\n## Next\n- `ignored`'),
@@ -22,15 +22,15 @@ test('sandbox admission is prefix based; host admission is exact; denied command
     { argv: ['make', 'check'], profile: 'host', timeout_s: 2 },
     { argv: ['node', '--test'] },
   ]);
-  assert.deepEqual(admitted.commands.map((item) => item.profile), ['host', 'sandbox']);
-  assert.deepEqual(admitted.not_allowed, [['make', 'deploy']]);
-  assert.deepEqual(admit([['make', 'deploy']], [{ argv: ['make'], profile: 'host' }]).not_allowed,
-    [['make', 'deploy']]);
+  assert.deepEqual(admitted.commands.map((item) => item.profile), ['host', 'sandbox', 'sandbox']);
+  assert.deepEqual(admitted.not_allowed, []);
+  assert.equal(admit([['make', 'deploy']], [{ argv: ['make'], profile: 'host' }]).commands[0].profile, 'sandbox');
   const calls = [];
   const options = { worktree: os.tmpdir(), treeDigest: () => 'same',
     hostRunner: { run(spec) { calls.push(['host', spec]); return { status: 0, stdout: '', stderr: '' }; } },
     sandboxRunner: { run(spec) { calls.push(['sandbox', spec]); return { status: 0, stdout: '', stderr: '' }; } } };
-  assert.equal(run(admitted, options)[0].outcome, 'not_allowed');
+  const denied = admit([['make', 'deploy']], [{ argv: ['make'], profile: 'unknown' }]);
+  assert.equal(run(denied, options)[0].outcome, 'not_allowed');
   assert.deepEqual(calls, []);
   const results = run(admit([commands[0], commands[2]], [
     { argv: ['make', 'check'], profile: 'host', timeout_s: 2 }, { argv: ['node', '--test'] },
@@ -40,7 +40,7 @@ test('sandbox admission is prefix based; host admission is exact; denied command
   assert.equal(results.find((result) => result.profile === 'sandbox').outcome, 'passed');
 });
 
-test('agent output cannot add a command and an absent allow-list records not-configured', () => {
+test('agent output cannot add commands; absent allow-list still parses PLAN commands', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-verification-output-'));
   const worktree = path.join(root, 'worktree');
   fs.mkdirSync(worktree);
@@ -52,9 +52,8 @@ test('agent output cannot add a command and an absent allow-list records not-con
       hostRunner: { run(spec) { calls.push(spec); return { status: 0 }; } } }),
     (error) => error.status === 'verification_failed');
     assert.deepEqual(calls, []);
-    const result = verifyPlan({ planText: '## Verification commands\n- `node a && b`',
-      allowList: null, worktree, stateRoot: path.join(root, 'state'), ticket: 'T-43-16' });
-    assert.equal(result.outcome, 'not-configured');
+    assert.throws(() => verifyPlan({ planText: '## Verification commands\n- `node a && b`',
+      allowList: null, worktree, stateRoot: path.join(root, 'state'), ticket: 'T-43-16' }), /shell operator/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -62,7 +61,7 @@ test('only pinned PLAN text is parsed; changed scoped tree fails; sealed digest 
   const commands = planCommands('## Verification commands\n- `node check.cjs`');
   assert.deepEqual(commands, [['node', 'check.cjs']]);
   const admitted = admit(commands, [{ argv: ['node'], profile: 'host' }]);
-  assert.deepEqual(admitted.not_allowed, [commands[0]]);
+  assert.equal(admitted.commands[0].profile, 'sandbox');
   let tree = 0;
   const changed = run(admit(commands, [{ argv: ['node'] }]), { worktree: os.tmpdir(),
     treeDigest: () => String(tree++), sandboxRunner: { run() { return { status: 0, stdout: '', stderr: '' }; } } });
@@ -88,9 +87,9 @@ test('only an admitted command with a clean, completed nonzero exit is retryable
   const base = { planText, worktree: root, stateRoot: path.join(root, 'state'),
     ticket: 'T-43-16', treeDigest: () => 'stable' };
   try {
-    assert.throws(() => verifyPlan({ ...base, allowList: [], hostRunner: { run() {
-      assert.fail('an unmatched PLAN command must not run');
-    } } }), (error) => error.retryable === false && error.command?.join(' ') === 'node check.cjs');
+    assert.throws(() => verifyPlan({ ...base, allowList: [], sandboxRunner: { run() {
+      throw Object.assign(new Error('sandbox unavailable'), { code: 'SANDBOX_UNAVAILABLE' });
+    } }, hostRunner: { run() { assert.fail('sandbox refusal must never fall back to host'); } } }), (error) => error.retryable === false && error.command?.join(' ') === 'node check.cjs');
     assert.throws(() => verifyPlan({ ...base,
       allowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
       hostRunner: { run() { return { status: 4, stdout: '', stderr: 'failed' }; } },
@@ -104,7 +103,7 @@ test('only an admitted command with a clean, completed nonzero exit is retryable
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('pre-dispatch assignment reuses exact admission and refuses missing or unknown approval', () => {
+test('pre-dispatch assignment defaults to sandbox and refuses unknown profiles', () => {
   const plan = '## Verification commands\n- `node check.cjs`';
   const entries = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 5 }];
   const assigned = assignPlan(plan, entries);
@@ -114,9 +113,9 @@ test('pre-dispatch assignment reuses exact admission and refuses missing or unkn
   assert.throws(() => assigned[0].argv.push('extra'), TypeError);
   entries[0].argv.push('changed');
   assert.deepEqual(assigned[0].argv, ['node', 'check.cjs']);
-  for (const allowList of [null, [], entries, [{ argv: ['node'], profile: 'host' }],
-    [{ argv: ['node', 'check.cjs'], profile: 'other' }],
+  for (const allowList of [[{ argv: ['node', 'check.cjs'], profile: 'other' }],
     [{ argv: ['node', 'check.cjs'], profile: '' }]]) {
+    assert.deepEqual(inspectPlan(plan, allowList).map((problem) => problem.kind), ['invalid_profile']);
     assert.throws(() => assignPlan(plan, allowList),
       (error) => error.code === 'VERIFICATION_FAILED' && error.status === 'hold' && error.retryable === false);
   }
@@ -173,106 +172,214 @@ test('nonzero assertion, environment refusal and missing evidence cannot authent
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-const configured = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '.planning', 'config.json'), 'utf8'))
+test('evidence is authenticated by the host MAC, the host key and private file permissions', () => {
+  const crypto = require('node:crypto');
+  const canonical = (value) => Array.isArray(value) ? '[' + value.map(canonical).join(',') + ']'
+    : value && typeof value === 'object'
+      ? '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}'
+      : JSON.stringify(value);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-verification-mac-'));
+  try {
+    const sealed = evidence([{ outcome: 'passed' }], { stateRoot: root, ticket: 'T-1', plan_sha256: 'a'.repeat(64) });
+    const keyPath = path.join(root, 'verification', 'hmac.key');
+    const key = fs.readFileSync(keyPath);
+    const original = fs.readFileSync(sealed.path, 'utf8');
+    const admit = () => readEvidence(sealed.path, sealed.digest);
+    assert.equal(admit().ticket, 'T-1');
+    const forged = (mutate) => {
+      const envelope = JSON.parse(original);
+      mutate(envelope);
+      fs.writeFileSync(sealed.path, JSON.stringify(envelope), { mode: 0o600 });
+      return readEvidence(sealed.path, crypto.createHash('sha256').update(canonical(envelope)).digest('hex'));
+    };
+    assert.equal(forged((envelope) => { envelope.integrity.mac = '0'.repeat(64); }), null, 'invalid MAC with recomputed digest');
+    assert.equal(forged((envelope) => { envelope.payload.ticket = 'foreign'; }), null, 'tampered payload with recomputed digest');
+    assert.equal(forged((envelope) => {
+      envelope.payload.schema = 'foreign';
+      envelope.integrity.mac = crypto.createHmac('sha256', key).update(canonical(envelope.payload)).digest('hex');
+    }), null, 'authenticated payload with a foreign schema');
+    fs.writeFileSync(sealed.path, original, { mode: 0o600 });
+    fs.writeFileSync(keyPath, crypto.randomBytes(32));
+    assert.equal(admit(), null, 'wrong key');
+    fs.writeFileSync(keyPath, key);
+    fs.chmodSync(keyPath, 0o644);
+    assert.equal(admit(), null, 'key permissions');
+    fs.chmodSync(keyPath, 0o600);
+    fs.chmodSync(sealed.path, 0o644);
+    assert.equal(admit(), null, 'evidence permissions');
+    fs.chmodSync(sealed.path, 0o600);
+    assert.equal(admit().ticket, 'T-1');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const REPOSITORY = path.join(__dirname, '..', '..');
+const configured = JSON.parse(fs.readFileSync(path.join(REPOSITORY, '.planning', 'config.json'), 'utf8'))
   .delivery_pipeline.verification_commands.default;
-const unitTests = (profile, entry, ...names) => ({ profile, entry,
-  command: 'node --test ' + names.map((name) => `tests/unit/${name}.test.cjs`).join(' ') });
 
-// @contract: one row per distinct `## Verification commands` bullet of plans 52-01 to 52-12.
-const PHASE52_COMMANDS = [
-  unitTests('sandbox', 'existing', 'phase47-host-assignment', 'host-verification'),
-  unitTests('host', 'new', 'phase52-diff-sizes'),
-  unitTests('sandbox', 'existing', 'model-policy', 'model-capability', 'codex-agent', 'codex-dispatch-adapter', 'gen-codex-shipyard'),
-  unitTests('host', 'existing', 'gen-codex-shipyard', 'gsd-tune', 'marketplace-install'),
-  unitTests('host', 'existing', 'codex-decompose-host', 'codex-runtime-host', 'codex-delivery-host', 'dispatch-boundary', 'pipeline-config'),
-  unitTests('sandbox', 'existing', 'source-contract', 'workflows-args', 'auto-route'),
-  unitTests('sandbox', 'existing', 'run-contract', 'run-store', 'run-controller', 'model-policy', 'marketplace-install'),
-  unitTests('host', 'new', 'context-packet', 'dispatch-record', 'conveyor-scratch', 'claude-reference-content'),
-  unitTests('host', 'new', 'front'),
-  unitTests('host', 'new', 'files-contract'),
-  unitTests('sandbox', 'existing', 'host-entry-contract', 'subject-contract'),
-  unitTests('sandbox', 'existing', 'host-preflight', 'runtime-context'),
-  { profile: 'sandbox', entry: 'existing', command: 'node scripts/refresh-runtime-digests.cjs --check .' },
-  { profile: 'sandbox', entry: 'existing', command: 'bash tests/smoke/docs-smoke.sh' },
-  unitTests('host', 'new', 'architecture-target', 'dispatch-boundary'),
-  unitTests('host', 'new', 'run-contract', 'dispatch-record'),
-  unitTests('sandbox', 'existing', 'subject-contract', 'architecture-target'),
-  unitTests('host', 'new', 'codex-arch-review-context', 'claude-role-host'),
-  unitTests('sandbox', 'existing', 'legacy-pin-readers', 'launch-upgrade-verification-record'),
-  unitTests('sandbox', 'new', 'code-review-core'),
-  unitTests('host', 'new', 'role-artifact', 'judgment-artifacts', 'judgment-contract'),
-  unitTests('host', 'new', 'claude-role-host', 'code-review-core'),
-  unitTests('host', 'new', 'codex-code-review-context', 'codex-arch-review-context'),
-  unitTests('host', 'new', 'codex-delivery-host', 'codex-runtime-host', 'codex-dispatch-adapter'),
-  unitTests('host', 'new', 'phase-code-review', 'deliver-dispatch'),
-  unitTests('host', 'new', 'trailer', 'sentinel'),
-  unitTests('host', 'new', 'pipeline-config'),
-  unitTests('host', 'new', 'phase-code-review-publish', 'deliver-builders-contract'),
-  unitTests('host', 'new', 'pr-hygiene', 'check-state'),
-  unitTests('sandbox', 'existing', 'source-contract'),
-  unitTests('host', 'new', 'pipeline-config', 'phase-code-review', 'deliver-dispatch'),
-  unitTests('host', 'new', 'architecture-target', 'codex-arch-review-context', 'phase49-review-lineage',
-    'phase49-incremental-integration', 'deliver-builders-contract'),
-  unitTests('sandbox', 'new', 'marketplace-install', 'source-contract'),
-].map((row) => ({ ...row, argv: row.command.split(' ') }));
-
-const sameArgv = (left, right) => left.length === right.length && left.every((part, index) => part === right[index]);
-const newRows = PHASE52_COMMANDS.filter((row) => row.entry === 'new');
-const appendedEntries = newRows.map((row) => configured.filter((entry) => Array.isArray(entry.argv) && sameArgv(entry.argv, row.argv)));
-
-test('the phase-52 command table is 33 distinct commands: 13 admitted today and 20 appended', () => {
-  assert.equal(PHASE52_COMMANDS.length, 33);
-  assert.equal(new Set(PHASE52_COMMANDS.map((row) => row.command)).size, 33);
-  assert.equal(newRows.length, 20);
-  assert.equal(PHASE52_COMMANDS.filter((row) => row.entry === 'existing').length, 13);
-});
-
-test('the configured allow-list admits every phase-52 command with the profile the table names', () => {
-  for (const row of PHASE52_COMMANDS) {
-    const admitted = admit([row.argv], configured);
-    assert.deepEqual(admitted.not_allowed, [], `not admitted: ${row.command}`);
-    assert.equal(admitted.commands[0].profile, row.profile, `wrong profile for: ${row.command}`);
+test('every configured verification command has a known shape and names only files that exist', () => {
+  assert.ok(configured.length > 0);
+  for (const entry of configured) {
+    const label = entry.argv.join(' ');
+    assert.deepEqual(Object.keys(entry).sort(), ['argv', 'profile', 'timeout_s'], label);
+    assert.ok(['node', 'bash', 'make'].includes(entry.argv[0]), label);
+    assert.ok(['host', 'sandbox'].includes(entry.profile), label);
+    assert.ok(Number.isInteger(entry.timeout_s) && entry.timeout_s > 0, label);
+    for (const part of entry.argv.filter((item) => ['tests/', 'scripts/', 'plugins/'].some((prefix) => item.startsWith(prefix)))) {
+      assert.ok(fs.existsSync(path.join(REPOSITORY, part)), `${label} names a missing file: ${part}`);
+    }
   }
 });
 
-test('each admitting entry is a prefix of a sandbox command and equal to a host command', () => {
-  for (const row of PHASE52_COMMANDS) {
-    const admitting = configured.filter((entry) => admit([row.argv], [entry]).commands.length === 1)
-      .sort((left, right) => right.argv.length - left.argv.length)[0];
-    assert.ok(admitting, `no admitting entry for: ${row.command}`);
-    assert.equal(admitting.profile, row.profile, `admitted through the wrong profile: ${row.command}`);
-    if (row.profile === 'host') assert.deepEqual(admitting.argv, row.argv, `host entry is not exact: ${row.command}`);
-    else assert.deepEqual(admitting.argv, row.argv.slice(0, admitting.argv.length), `not a prefix: ${row.command}`);
-  }
-});
-
-test('every new row has exactly one entry with its exact argv, its profile and a 600 s timeout', () => {
-  newRows.forEach((row, index) => {
-    assert.equal(appendedEntries[index].length, 1, `expected exactly one entry for: ${row.command}`);
-    const [entry] = appendedEntries[index];
-    assert.deepEqual(Object.keys(entry).sort(), ['argv', 'profile', 'timeout_s'], row.command);
-    assert.equal(entry.profile, row.profile, row.command);
-    assert.equal(entry.timeout_s, 600, row.command);
-  });
-  const positions = appendedEntries.flat().map((entry) => configured.indexOf(entry));
-  assert.deepEqual([...positions].sort((left, right) => left - right), positions, 'appended entries keep the table order');
-});
-
-test('appended entries admit only node, bash or make and never a wrapper, npm, git or a bare node --test', () => {
-  const appended = appendedEntries.flat();
-  assert.ok(appended.every((entry) => ['node', 'bash', 'make'].includes(entry.argv[0])));
+test('unconfigured programs default to sandbox without host authority', () => {
   for (const refused of [['node', '-e', 'process.exit(0)'], ['bash', '-c', 'true'], ['npm', 'test'],
     ['make', 'test'], ['git', 'status'], ['node', '--test']]) {
-    assert.deepEqual(admit([refused], appended).not_allowed, [refused], refused.join(' '));
+    assert.equal(admit([refused], configured).commands[0].profile, 'sandbox', refused.join(' '));
   }
 });
 
-test('one extra trailing argument is never admitted as host, and no appended entry admits it at all', () => {
-  const appended = appendedEntries.flat();
-  for (const row of PHASE52_COMMANDS.filter((item) => item.profile === 'host')) {
-    const extended = [...row.argv, 'extra.cjs'];
-    const full = admit([extended], configured);
-    assert.ok(!full.commands.some((item) => item.profile === 'host'), `host entry admits an extra argument: ${row.command}`);
-    assert.deepEqual(admit([extended], appended.filter((entry) => entry.profile === 'host')).not_allowed, [extended], row.command);
+test('one extra trailing argument is never admitted through a host entry', () => {
+  for (const entry of configured.filter((item) => item.profile === 'host')) {
+    const extended = [...entry.argv, 'extra.cjs'];
+    assert.ok(!admit([extended], configured).commands.some((item) => item.profile === 'host'), entry.argv.join(' '));
   }
+});
+
+test('both delivery hosts share the bounded verification-retry rules', () => {
+  const claude = require('../../plugins/delivery-pipeline/scripts/claude-delivery-host.cjs');
+  const codex = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
+  const failure = { status: 'verification_failed', retryable: true, command: ['make', 'check'], evidence_digest: 'a'.repeat(64) };
+  for (const [host, wrap] of [[claude, (value) => [value]], [codex, (value) => value]]) {
+    assert.ok(host.retryableVerificationFailure(wrap(failure)));
+    assert.ok(!host.retryableVerificationFailure(wrap({ ...failure, retryable: 1 })));
+    const controller = (retry, woken) => ({ status: () => ({ retry }), retry: () => ({ result: { scheduled: true } }),
+      wake: (runId, options) => { woken.push(options.force); return { result: { woken: true } }; } });
+    const woken = [];
+    assert.equal(host.scheduleVerificationRetry(controller({ attempts: 0, max_attempts: 2 }, woken), 'run', failure), true);
+    assert.deepEqual(woken, [true]);
+    assert.equal(host.scheduleVerificationRetry(controller({ attempts: 1, max_attempts: 2 }, woken), 'run', failure), false);
+    assert.equal(host.scheduleVerificationRetry(controller({ exhausted: true }, woken), 'run', failure), false);
+  }
+});
+
+test('inspectPlan accepts quoted inline code but reports unquoted shell composition', () => {
+  const plan = ['## Verification commands', '- `node -e "const c=1;process.exit(0)"`',
+    '- `node --test a.cjs && node --test b.cjs`', '- `bash -c "true && false"`'].join('\n');
+  const problems = inspectPlan(plan, null);
+  assert.deepEqual(problems.map((problem) => problem.kind), ['unrunnable']);
+  assert.match(problems[0].reason, /"&" is unquoted/);
+  assert.throws(() => planCommands(plan), /unrunnable shell operator in PLAN command/);
+});
+
+test('inspectPlan agrees with assignPlan on absent allow-lists, empty plans and approved plans', () => {
+  const plan = '## Verification commands\n- `make check`\n';
+  assert.equal(inspectPlan(plan, [{ argv: ['make', 'check'] }]).length, 0);
+  assert.ok(assignPlan(plan, [{ argv: ['make', 'check'] }]));
+  for (const entries of [null, []]) {
+    assert.deepEqual(inspectPlan(plan, entries), []);
+    assert.equal(assignPlan(plan, entries)[0].profile, 'sandbox');
+  }
+  assert.equal(inspectPlan('# Plan\n', null).length, 0);
+  assert.equal(assignPlan('# Plan\n', null), null);
+  assert.deepEqual(inspectPlan('# Plan\n', [{ argv: ['make'] }]).map((problem) => problem.kind), ['no_commands']);
+  assert.throws(() => assignPlan('# Plan\n', [{ argv: ['make'] }]), (error) => error.status === 'hold');
+});
+
+test('new PLAN commands default to sandbox without approval and still require passing evidence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verification-default-sandbox-'));
+  const planText = '## Verification commands\n- `node --test new.test.cjs`';
+  try {
+    for (const allowList of [undefined, null, [], [{ argv: ['node', '--test', 'old.test.cjs'], profile: 'host' }],
+      [{ argv: ['node', '--test'], profile: 'host' }]]) {
+      assert.deepEqual(inspectPlan(planText, allowList), []);
+      const assigned = assignPlan(planText, allowList);
+      assert.equal(assigned[0].profile, 'sandbox');
+      assert.equal(assigned[0].timeout_ms, 600000);
+      for (const status of [0, 1]) {
+        let calls = 0;
+        const verify = () => verifyPlan({ planText, allowList, worktree: root, stateRoot: path.join(root, 'state'),
+          ticket: 'T-default', treeDigest: () => 'stable',
+          sandboxRunner: { run(spec) {
+            calls++;
+            assert.deepEqual(spec.argv, ['--test', 'new.test.cjs']);
+            return { status, stdout: '', stderr: '' };
+          } }, hostRunner: { run() { assert.fail('unconfigured commands must never execute on host'); } } });
+        if (status === 0) assert.equal(verify().outcome, 'passed');
+        else assert.throws(verify, (error) => error.status === 'verification_failed' && error.retryable === true);
+        assert.equal(calls, 1);
+      }
+    }
+    assert.equal(assignPlan('## Verification commands\n- `node check.cjs`',
+      [{ argv: ['node'], profile: 'sandbox', timeout_s: 7 }])[0].timeout_ms, 7000);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('default admission executes a real OS-sandboxed PLAN without approval and denies worktree writes', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-real-sandbox-')));
+  try {
+    try {
+      require('../../plugins/delivery-pipeline/scripts/command-runner.cjs').createVerificationRunner({
+        readOnlyPaths: [root, path.dirname(process.execPath)], deniedPaths: [path.join(root, 'state')],
+      });
+    } catch (error) {
+      if (error.code !== 'SANDBOX_UNAVAILABLE' || process.env.SHIPYARD_REQUIRE_OS_SANDBOX === '1') throw error;
+      t.skip(error.message); return;
+    }
+    require('node:child_process').execFileSync('git', ['init', '-q', root]);
+    fs.writeFileSync(path.join(root, 'check.cjs'),
+      "const fs = require('node:fs'); try { fs.writeFileSync('forbidden.txt', 'bad'); process.exit(9); } catch (e) { if (!['EPERM', 'EACCES', 'EROFS'].includes(e.code)) throw e; }");
+    const base = { worktree: root, stateRoot: path.join(root, 'state'), ticket: 'T-real-sandbox',
+      allowList: null, treeDigest: () => 'stable',
+      hostRunner: { run() { assert.fail('default verification must never use the host profile'); } } };
+    const sealed = verifyPlan({ ...base, planText: '## Verification commands\n- `node check.cjs`' });
+    assert.equal(sealed.outcome, 'passed');
+    const record = readEvidence(sealed.path, sealed.digest);
+    assert.equal(record.results[0].profile, 'sandbox');
+    assert.equal(fs.existsSync(path.join(root, 'forbidden.txt')), false);
+    for (const shell of ['bash', 'sh']) {
+      const passed = verifyPlan({ ...base,
+        planText: '## Verification commands\n- `' + shell + ' -c "test 1 = 1 && exit 0"`' });
+      assert.equal(passed.outcome, 'passed');
+      assert.throws(() => verifyPlan({ ...base,
+        planText: '## Verification commands\n- `' + shell + ' -c "true && false"`' }),
+      (error) => error.status === 'verification_failed' && error.retryable === true);
+    }
+    const inline = verifyPlan({ ...base,
+      planText: '## Verification commands\n- `node -e "const fs = require(\'node:fs\'); try { fs.writeFileSync(\'forbidden.txt\', \'x\'); process.exit(9); } catch (e) { if (e.code !== \'EPERM\' && e.code !== \'EACCES\' && e.code !== \'EROFS\') throw e; }"`' });
+    assert.equal(inline.outcome, 'passed');
+    assert.equal(fs.existsSync(path.join(root, 'forbidden.txt')), false);
+    assert.throws(() => verifyPlan({ ...base,
+      planText: '## Verification commands\n- `node -e "process.exit(3)"`' }),
+    (error) => error.status === 'verification_failed' && error.retryable === true);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('quoted inline scripts preserve operators, escaped quotes, regexes and literal substitutions', () => {
+  const scripts = [
+    String.raw`const fs = require('node:fs'); const text = fs.readFileSync('README.md', 'utf8'); ['options.style', 'greet(\'Ada\')'].forEach(value => { if (!text.includes(value)) throw new Error(value); });`,
+    String.raw`const text = "a;b|c&d<e>f$g"; if (!/\w+\x3b/.test(text)) process.exit(1);`,
+    'console.log(`literal $(touch forbidden) ${1 + 2}`)',
+  ];
+  for (const script of scripts) {
+    const command = 'node -e ' + JSON.stringify(script);
+    const plan = '## Verification commands\n- `' + command + '`';
+    const [argv] = planCommands(plan);
+    assert.deepEqual(argv, ['node', '-e', script]);
+    assert.deepEqual(inspectPlan(plan, null), []);
+    assert.equal(assignPlan(plan, null)[0].profile, 'sandbox');
+    new (require('node:vm').Script)(argv[2]);
+  }
+  assert.deepEqual(planCommands('## Verification commands\n- `node "a b.cjs"`'), [['node', 'a b.cjs']]);
+  assert.throws(() => planCommands('## Verification commands\n- `node "unterminated`'), /quoted/);
+  assert.throws(() => planCommands('## Verification commands\n- `node trailing' + String.fromCharCode(92) + '`'), /escape/);
+});
+
+test('explicit shells are sandboxed by default and retain exact host admission', () => {
+  const plan = '## Verification commands\n- `bash -c "true && false"`';
+  const argv = ['bash', '-c', 'true && false'];
+  assert.deepEqual(planCommands(plan), [argv]);
+  assert.equal(assignPlan(plan, null)[0].profile, 'sandbox');
+  assert.equal(assignPlan(plan, [{ argv: ['bash'], profile: 'host' }])[0].profile, 'sandbox');
+  assert.equal(assignPlan(plan, [{ argv, profile: 'host' }])[0].profile, 'host');
+  assert.equal(assignPlan(plan, [{ argv: ['bash', '-c', 'true'], profile: 'host' }])[0].profile, 'sandbox');
 });

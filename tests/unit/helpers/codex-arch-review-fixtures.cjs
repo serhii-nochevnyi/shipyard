@@ -84,7 +84,6 @@ async function unitJudgment(f, afterLaunch) {
   const crypto = require('node:crypto');
   const policy = require('../../../plugins/delivery-pipeline/scripts/model-policy.cjs');
   const { createDurableRecorder } = require('../../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
-  const { createCodexDeliveryHost } = require('../../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
   const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-arch-unit-')));
   f.storage = storage;
   const builder = require('../../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs');
@@ -143,7 +142,6 @@ async function unitJudgment(f, afterLaunch) {
         findings: [], blocking_count: 0, context_digest: launchContext.focused_prepared.prepared.packet.digest,
         launch_digest: launchContext.prompt.match(/launch_digest=([a-f0-9]{64})/)[1],
         evidence_markdown: 'Complete evidence from the unit adapter.' };
-      write(worktree, '.shipyard-arch-review-evidence.md', judgment.evidence_markdown);
       const capture = fs.readFileSync(path.join(__dirname,
         '../../fixtures/captured/codex-agent-stream-exec.jsonl'), 'utf8')
         .trim().split('\n').map(line => JSON.parse(line));
@@ -224,28 +222,6 @@ function retainedLegacyReviewModules(root, revision = 'b3eab6c12ecebed1b14947fe5
     authority: load('role-artifact'), boundary: load('dispatch-boundary'), directory, revision };
 }
 
-async function legacyUnitJudgment(f, afterLaunch) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-legacy-producer-')));
-  f.legacyProducerRoot = root;
-  const revision = 'b3eab6c12ecebed1b14947fe5e037f93b549c524';
-  const repository = path.resolve(__dirname, '../../..');
-  const names = git(repository, ['ls-tree', '-r', '--name-only', revision, '--',
-    'plugins/delivery-pipeline/scripts', 'tests/unit/helpers/codex-arch-review-fixtures.cjs',
-    'tests/fixtures/captured/codex-agent-stream-exec.jsonl']).split('\n');
-  for (const name of names) {
-    const bytes = execFileSync('git', ['-C', repository, 'show', revision + ':' + name], { maxBuffer: 16 * 1024 * 1024 });
-    const target = path.join(root, name); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, bytes);
-  }
-  const original = require(path.join(root, 'tests/unit/helpers/codex-arch-review-fixtures.cjs'));
-  const result = await original.unitJudgment(f, afterLaunch);
-  result.recorder = require('../../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs')
-    .createDurableRecorder(path.join(f.storage, 'receipts'));
-  result.validationInput.recorder = result.recorder;
-  assert.equal(result.result.result.review_contract, undefined);
-  assert.equal(result.result.receipt.runtime_evidence.focused_review, undefined);
-  return result;
-}
-
 function focusedNativeSession({ session, worktree, model, effort, text, prompt }) {
   const capture = fs.readFileSync(path.join(__dirname, '../../fixtures/captured/codex-agent-stream-parent.jsonl'), 'utf8')
     .trim().split('\n').map(JSON.parse);
@@ -279,40 +255,7 @@ function cleanupJudgment(f) {
   if (fs.existsSync(f.root)) fs.rmSync(require('../../../plugins/delivery-pipeline/scripts/role-artifact.cjs')
     .archiveAuthorityDirectory(f.root), { recursive: true, force: true });
   fs.rmSync(f.root, { recursive: true, force: true });
-  if (f.legacyProducerRoot) fs.rmSync(f.legacyProducerRoot, { recursive: true, force: true });
   if (f.storage) fs.rmSync(f.storage, { recursive: true, force: true });
 }
 
-function partitionPacket(root, head, { role = 'code-review', diffBytes = 3 * 1024 * 1024, references = [], paddingBytes = 0 } = {}) {
-  const packets = require('../../../plugins/delivery-pipeline/scripts/context-packet.cjs');
-  const policy = require('../../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-  const line = '+ ' + 'x'.repeat(125) + '\n';
-  const content = line.repeat(Math.floor(diffBytes / line.length)) + 'x'.repeat(diffBytes % line.length);
-  return packets.buildContextPacket({ root, role, subject: 'partition-fixture', sourceRevision: head,
-    policy: policy.POLICY, policyHash: policy.POLICY_HASH, scope: { files_modified: ['src/reviewed.txt'] },
-    requiredRefs: references, tokenCeiling: 550000,
-    roleContext: { exact_diff: { content }, reference_digest: { bytes: 100 }, focused: {},
-      integration_base: 'main', ticket_set: [], plan_acceptance: [], prior_findings: [], padding: 'p'.repeat(paddingBytes),
-      adr_refs: [], phase_contracts: [], acceptance_criteria: [] } });
-}
-
-function rewriteInputManifest(input, mutate) {
-  const manifest = structuredClone(input.manifest);
-  mutate(manifest);
-  let raw;
-  for (let i = 0; i < 10; i++) {
-    raw = JSON.stringify(manifest) + '\n';
-    if (manifest.accounting.manifest_bytes === Buffer.byteLength(raw)) break;
-    manifest.accounting.manifest_bytes = Buffer.byteLength(raw);
-  }
-  const filename = input.input_bundle.manifest_path;
-  fs.chmodSync(filename, 0o600);
-  fs.writeFileSync(filename, raw);
-  fs.chmodSync(filename, 0o400);
-  const stat = fs.statSync(filename);
-  return { ...input.input_bundle,
-    manifest_sha256: require('node:crypto').createHash('sha256').update(raw).digest('hex'),
-    manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, stat[key]])) };
-}
-
-module.exports = { partitionPacket, rewriteInputManifest, retainedLegacyReviewModules, TICKET, BRANCH, ADR, git, write, fixture, planPath, prepared, unitJudgment, legacyUnitJudgment, focusedNativeSession, cleanupJudgment };
+module.exports = { retainedLegacyReviewModules, TICKET, BRANCH, ADR, git, write, fixture, planPath, prepared, unitJudgment, focusedNativeSession, cleanupJudgment };

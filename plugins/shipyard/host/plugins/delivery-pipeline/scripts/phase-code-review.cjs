@@ -9,6 +9,8 @@ const core = require('./code-review-core.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
 const { loadConfig, DEFAULTS } = require('./pipeline-config.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
+const EXTEND_CONFIRM = 'extend-review-round';
+const extendCommand = (phase, pr) => `phase-code-review.cjs extend --phase ${phase ?? 'N'} --pr ${pr ?? 'P'} --reason "..." --confirm ${EXTEND_CONFIRM}`;
 const details = new WeakMap();
 const phaseNumber = value => Number(String(value).match(/^0*(\d+)/)?.[1]);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -84,9 +86,11 @@ function git(worktree, args) {
     stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 65536 }).trim();
 }
 
-function refusal(state, reason, mode) {
-  return `phase code review is ${state}: ${reason}. The operator can set delivery_pipeline.code_review to "report" in ${
-    mode.config_path || "the project root's .planning/config.json"} for this PR (nothing is held in report mode); there is no override flag and no waiver record.`;
+function refusal(state, reason, mode, options = {}) {
+  const extend = state === 'limit' && options.canExtend === true;
+  return `phase code review is ${state}: ${reason}.${extend ? ` The operator can allow one more round (one per record, five in total at most): ${extendCommand(options.phase, options.pr)}.` : ''}`
+    + ` The operator can ${extend ? 'also ' : ''}set delivery_pipeline.code_review to "report" in ${mode.config_path || "the project root's .planning/config.json"}`
+    + ' (nothing is held in report mode); report applies to the whole project until it is set back to "hold".';
 }
 
 function rejectTicket(mode) {
@@ -123,15 +127,23 @@ function context(input, options) {
   return { worktree, repository, mode, repo, live, pr, graph, state, match };
 }
 
+const probeLookup = (history, records, probe) => core.roundLookup({ ...history, readRecords: () => [...records, probe] });
+// @contract: the refusal names extend only when extend's own probe lookup would grant a round for this head and base.
+function extensionGrantable(history, live, limit) {
+  const records = history.readRecords();
+  return limit < core.ROUND_CEILING && !records.some(row => row.head === live.headRefOid && row.base_commit === live.baseRefOid)
+    && probeLookup(history, records, { head: live.headRefOid, base_commit: live.baseRefOid, operator: 'probe', created_at: new Date().toISOString(), reason: 'probe' }).state === 'ready';
+}
+
 function status(input, options = {}) {
   const ctx = context(input, options);
   const { worktree, repository, mode, repo, live, pr, graph, match } = ctx;
   if (match.kind === 'ticket') rejectTicket(mode);
   const result = { schema: 'shipyard.phase-code-review-status.v1', mode: mode.mode, phase: null, pr,
     head: live.headRefOid, base_commit: live.baseRefOid, subject: null, state: 'unmatched', round: null,
-    round_cap: core.ROUND_CAP, rounds_used: 0, scope: null, verdict: null, blocking_count: null,
+    round_cap: core.ROUND_CAP, round_limit: core.ROUND_CAP, rounds_used: 0, scope: null, verdict: null, blocking_count: null,
     warning_count: null, review_completeness: null, reuse: false, retry: false, repair: 'none',
-    disagreement_suppressed: 0, partitions_not_reviewed: 0, artifact_ref: null, reason: match.reason || null };
+    disagreement_suppressed: 0, partitions_not_reviewed: 0, artifact_ref: null, extension: null, reason: match.reason || null };
   details.set(result, { mode, current: null, ctx });
   if (match.kind === 'unmatched') return Object.freeze(result);
   const binding = target.phaseBinding({ graph, state: ctx.state?.tickets || ctx.state, phase: match.phase,
@@ -144,14 +156,15 @@ function status(input, options = {}) {
   const authority = require('./role-artifact.cjs');
   const prior = authority.priorCodeReviewVerdicts({ worktreePath: worktree, repository,
     phaseDir: binding.phase, graphDir: mode.graph_dir });
-  const history = { priorVerdicts: prior, mergeBase: git(worktree, ['merge-base', live.baseRefOid, live.headRefOid]), head: live.headRefOid, isAncestor: (a, b) => {
+  const history = { priorVerdicts: prior, mergeBase: git(worktree, ['merge-base', live.baseRefOid, live.headRefOid]), head: live.headRefOid,
+    baseCommit: live.baseRefOid, readRecords: () => readExtensions({ repository, repo, pr, roots: [worktree, mode.project_root] }), isAncestor: (a, b) => {
     try { git(worktree, ['merge-base', '--is-ancestor', a, b]); return true; }
     catch (error) {
       if (error.status === 1 && !error.signal && !error.code && !error.killed && !error.error) return false;
       throw error;
     }
   } };
-  const countable = core.countableVerdicts(history), next = core.nextRound(history);
+  const { countable, ...next } = core.roundLookup(history);
   let current = null;
   try {
     current = authority.currentCodeReviewVerdict({ worktreePath: worktree, graphDir: mode.graph_dir,
@@ -159,7 +172,7 @@ function status(input, options = {}) {
   } catch (error) {
     if (error.code === 'REPOSITORY_IDENTITY_INVALID') throw error;
   }
-  result.rounds_used = countable.length;
+  result.rounds_used = countable.length; result.round_limit = next.limit;
   const counted = current && current.subject === binding.subject && countable.some(entry => entry.artifact_ref === current.artifact_ref
     && entry.head === current.head && entry.base_commit === current.base_commit);
   if (current && current.review_completeness === 'complete' && counted) {
@@ -168,9 +181,9 @@ function status(input, options = {}) {
       review_completeness: current.review_completeness, reuse: true,
       repair: current.verdict === 'needs-fix' ? (core.repairAllowed(current.round) ? 'tickets' : 'human') : 'none',
       disagreement_suppressed: current.disagreement_suppressed, partitions_not_reviewed: current.partitions_not_reviewed,
-      artifact_ref: current.artifact_ref, reason: current.verdict === 'pass' ? 'the complete verdict is current'
+      artifact_ref: current.artifact_ref, extension: current.extension ?? null, reason: current.verdict === 'pass' ? 'the complete verdict is current'
         : `the current verdict is ${current.verdict} with ${current.blocking_count} BLOCKERs` });
-    details.set(result, { mode, current, ctx, prior: countable });
+    details.set(result, { mode, current, ctx, prior: countable, history });
     return Object.freeze(result);
   }
   const incomplete = current || prior.filter(entry => entry.head === live.headRefOid
@@ -178,10 +191,10 @@ function status(input, options = {}) {
   Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.round, scope: next.scope || null,
     retry: !!incomplete, review_completeness: incomplete?.review_completeness || null,
     partitions_not_reviewed: incomplete?.partitions_not_reviewed ?? 0, reason: next.state === 'limit'
-      ? refusal('limit', 'three rounds are spent; no further review can launch', mode)
+      ? refusal('limit', core.limitMessage(next), mode, { canExtend: extensionGrantable(history, live, next.limit), phase: match.phase, pr })
       : `${incomplete ? (incomplete.review_completeness !== 'complete' ? 'the sealed review is incomplete'
         : 'the sealed delta has no complete full-scope lineage') + '; ' : ''}run deliver-dispatch.cjs build code-review first` });
-  details.set(result, { mode, current, ctx, prior: countable });
+  details.set(result, { mode, current, ctx, prior: countable, history });
   return Object.freeze(result);
 }
 
@@ -206,10 +219,26 @@ function fixTickets(input, options = {}) {
     files: [...finding.fix_ticket.files], depends_on: [...(finding.fix_ticket.depends_on || [])] }));
 }
 
+const clip = (value, max) => value.slice(0, Math.max(0, max)).replace(/[\ud800-\udbff]$/, '').trimEnd();
+// @security: sealed operator text is re-cleaned and cut here; it never reaches a public surface as markup.
+function extensionLine(round, extension, room = Infinity) {
+  let operator = clip(cleanText(extension.operator), 128) || 'unknown', reason = clip(cleanText(extension.reason), 200) || 'unknown';
+  const time = clip(cleanText(extension.at), 16);
+  const line = () => `round ${round} of ${core.ROUND_CAP}, extended by ${operator} at ${time}Z${reason ? `: ${reason}` : ''}`;
+  const excess = () => Math.max(0, line().length - room);
+  reason = clip(reason, reason.length - excess());
+  operator = clip(operator, operator.length - excess());
+  return line();
+}
+
 function statusDescription(current) {
   const count = value => {
     if (!Number.isSafeInteger(value) || value < 0) throw new Error('status counts must be non-negative safe integers');
     return String(value);
+  };
+  const shown = text => {
+    if (current.state !== 'current' || !current.extension) return text;
+    return `${text}; ${extensionLine(current.round, current.extension, require('./gate-trailer.cjs').STATUS_MAX - text.length - 2)}`;
   };
   if (current.state === 'limit') return { state: 'pending',
     description: 'code review limit reached: no further review will run for this head' };
@@ -217,9 +246,9 @@ function statusDescription(current) {
     description: `code review incomplete: ${count(current.partitions_not_reviewed)} partitions not reviewed` };
   if (current.state === 'current' && current.verdict === 'pass' && current.review_completeness === 'complete'
       && current.blocking_count === 0) return { state: 'success',
-    description: `code review: no blocking issues, ${count(current.warning_count)} notes` };
+    description: shown(`code review: no blocking issues, ${count(current.warning_count)} notes`) };
   if (current.state === 'current' && current.verdict === 'needs-fix') return { state: 'pending',
-    description: `code review: ${count(current.blocking_count)} blocking issues, ${count(current.warning_count)} notes` };
+    description: shown(`code review: ${count(current.blocking_count)} blocking issues, ${count(current.warning_count)} notes`) };
   throw new Error('publication requires a sealed verdict for the exact head or the limit state');
 }
 
@@ -268,11 +297,17 @@ function originalLocator(finding, sealed, prior, ctx, readSource) {
 
 function findingsComment(current, sealed, prior, ctx) {
   const readSource = core.createSourceReader({ git: args => git(ctx.worktree, args), head: sealed.head });
-  const header = `<!-- code-review -->\nCode review — round ${sealed.round}, scope ${sealed.scope}\nVerdict: ${sealed.verdict}\n\n`;
+  const header = `<!-- code-review -->\nCode review — round ${sealed.round}, scope ${sealed.scope}\n`
+    + (current.extension ? extensionLine(sealed.round, current.extension) + '\n' : '') + `Verdict: ${sealed.verdict}\n\n`;
   const stop = current.mode === 'hold' && !(current.state === 'current' && current.verdict === 'pass');
+  const projectWide = 'set delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold".';
+  const exits = current.round_limit < core.ROUND_CEILING
+    ? `Operator exits: when the rounds are spent and the fixes are pushed, the operator can allow one more round with the extend command (five rounds in total at most); the operator can also ${projectWide}`
+    : `Operator exit: ${projectWide}`;
   const footer = `\n${sealed.disagreement_suppressed} findings not raised again because of a recorded disagreement.\n`
     + `citations_unresolved: ${sealed.citations_unresolved}\n`
-    + (stop ? '\nOperator exit: set delivery_pipeline.code_review to "report" for this PR.\n' : '');
+    + (stop ? `\n${exits}\n` : '')
+    + (current.mode === 'report' ? '\nReport mode is on for the whole project and nothing is held; set delivery_pipeline.code_review back to "hold" when this PR merges.\n' : '');
   const blocks = sealed.findings.map(finding => {
     let text = `${finding.severity} [${finding.rule}] ${finding.path || '(unresolved path)'}:${finding.line || '?'}`
       + (finding.suppressed ? ' (recorded disagreement; not blocking)' : '') + '\n'
@@ -303,68 +338,91 @@ const publicationHash = value => crypto.createHash('sha256').update(value).diges
 const positiveId = value => Number.isSafeInteger(value) && value > 0;
 const PUBLICATION_BOUND = 8192;
 
-function publicationNamespace(ctx) {
+const publicationsRoot = () => path.join(fs.realpathSync(require('node:os').homedir()), '.local/state/shipyard/code-review-publications');
+
+function publicationLocation(input) {
+  const { repository, repo = null, pr, roots } = input ?? {};
+  if (!positiveId(pr)) throw new Error('a pull request number is required');
+  if (typeof repository !== 'string' || !repository) throw new Error('a repository identity is required');
+  if (!Array.isArray(roots) || !roots.some(Boolean)) throw new Error('the checkout roots are required');
   const home = fs.realpathSync(require('node:os').homedir());
-  const selector = ctx.repo === null ? null : ctx.repo.trim().toLowerCase();
-  const identity = { schema: 'shipyard.code-review-publication.v1', repository: ctx.repository,
-    selector, pr: ctx.pr };
-  const directory = path.join(home, '.local/state/shipyard/code-review-publications',
-    publicationHash(JSON.stringify([identity.repository, selector])));
-  for (const root of [ctx.worktree, ctx.mode.project_root].filter(Boolean)) {
+  const selector = repo === null ? null : repo.trim().toLowerCase();
+  const directory = path.join(publicationsRoot(), publicationHash(JSON.stringify([repository, selector])));
+  for (const root of roots.filter(Boolean)) {
     const relative = path.relative(fs.realpathSync(root), directory);
     if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)))
       throw new Error('publication state cannot be inside a source or planning checkout');
   }
-  const validate = () => {
-    let current = home;
-    const homeStat = fs.lstatSync(home);
-    if (!homeStat.isDirectory() || homeStat.uid !== process.getuid()) throw new Error('unsafe publication home');
-    for (const part of path.relative(home, directory).split(path.sep)) {
-      current = path.join(current, part);
-      assertPublicationConfig(ctx.mode);
-      try { fs.mkdirSync(current, { mode: 0o700 }); }
-      catch (error) { if (error.code !== 'EEXIST') throw error; }
-      const stat = fs.lstatSync(current);
-      const privateDirectory = current === directory || part === 'code-review-publications';
-      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()
-          || (stat.mode & (privateDirectory ? 0o777 : 0o022)) !== (privateDirectory ? 0o700 : 0))
-        throw new Error('unsafe publication namespace');
-    }
-  };
-  validate();
-  return { directory, file: path.join(directory, `${ctx.pr}.json`), identity, validate };
+  return { home, selector, directory };
 }
 
-function readPublication(state) {
+// @invariant: the writer and the reader judge every namespace segment by this one predicate.
+function walkNamespace({ home, directory }, beforeSegment = () => {}) {
+  let current = home;
+  const homeStat = fs.lstatSync(home);
+  if (!homeStat.isDirectory() || homeStat.uid !== process.getuid()) throw new Error('unsafe publication home');
+  for (const part of path.relative(home, directory).split(path.sep)) {
+    current = path.join(current, part);
+    beforeSegment(current);
+    const stat = fs.lstatSync(current);
+    const privateDirectory = current === directory || part === 'code-review-publications';
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()
+        || (stat.mode & (privateDirectory ? 0o777 : 0o022)) !== (privateDirectory ? 0o700 : 0))
+      throw new Error('unsafe publication namespace');
+  }
+}
+
+function publicationNamespace(ctx) {
+  const location = publicationLocation({ repository: ctx.repository, repo: ctx.repo, pr: ctx.pr,
+    roots: [ctx.worktree, ctx.mode.project_root] });
+  const identity = { schema: 'shipyard.code-review-publication.v1', repository: ctx.repository,
+    selector: location.selector, pr: ctx.pr };
+  const validate = () => walkNamespace(location, current => {
+    assertPublicationConfig(ctx.mode);
+    try { fs.mkdirSync(current, { mode: 0o700 }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  });
+  validate();
+  return { directory: location.directory, file: path.join(location.directory, `${ctx.pr}.json`), identity, validate };
+}
+
+// @security: private state files are read only here: own uid, mode 0600, bounded, no symlink.
+function readPrivateRecord(file, bound, label, validate) {
   let stat;
-  try { stat = fs.lstatSync(state.file); }
+  try { stat = fs.lstatSync(file); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid()
-      || (stat.mode & 0o777) !== 0o600 || stat.size > PUBLICATION_BOUND)
-    throw new Error('unsafe publication record');
+      || (stat.mode & 0o777) !== 0o600 || stat.nlink !== 1 || stat.size > bound)
+    throw new Error(`unsafe ${label} record`);
   const same = value => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode']
     .every(key => value[key] === stat[key]);
-  const fd = fs.openSync(state.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   let record;
   try {
-    if (!same(fs.fstatSync(fd))) throw new Error('publication record changed');
+    if (!same(fs.fstatSync(fd))) throw new Error(`${label} record changed`);
     const bytes = Buffer.alloc(stat.size);
     let offset = 0;
     while (offset < bytes.length) {
       const count = fs.readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (!count) throw new Error('publication record is unreadable');
+      if (!count) throw new Error(`${label} record is unreadable`);
       offset += count;
     }
     if (fs.readSync(fd, Buffer.alloc(1), 0, 1, offset) || !same(fs.fstatSync(fd))
-        || !same(fs.lstatSync(state.file))) throw new Error('publication record changed');
+        || !same(fs.lstatSync(file))) throw new Error(`${label} record changed`);
     record = JSON.parse(bytes.toString('utf8'));
   } finally { fs.closeSync(fd); }
-  if (!object(record) || Object.keys(record).sort().join(',') !== 'body_hash,comment_id,pr,repository,schema,selector'
-      || Object.entries(state.identity).some(([key, value]) => record[key] !== value)
-      || !positiveId(record.comment_id) || typeof record.body_hash !== 'string'
-      || !/^[a-f0-9]{64}$/.test(record.body_hash))
-    throw new Error('publication record identity or schema mismatch');
-  return record;
+  return validate(record);
+}
+
+function readPublication(state) {
+  return readPrivateRecord(state.file, PUBLICATION_BOUND, 'publication', record => {
+    if (!object(record) || Object.keys(record).sort().join(',') !== 'body_hash,comment_id,pr,repository,schema,selector'
+        || Object.entries(state.identity).some(([key, value]) => record[key] !== value)
+        || !positiveId(record.comment_id) || typeof record.body_hash !== 'string'
+        || !/^[a-f0-9]{64}$/.test(record.body_hash))
+      throw new Error('publication record identity or schema mismatch');
+    return record;
+  });
 }
 
 function persistPublication(ctx, state, record) {
@@ -388,6 +446,117 @@ function persistPublication(ctx, state, record) {
     if (JSON.stringify(readPublication(state)) !== JSON.stringify(record))
       throw new Error('publication record persistence failed');
   } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+}
+
+const EXTENSION_SCHEMA = 'shipyard.code-review-extension.v1';
+const EXTENSION_LIMIT = 16;
+const hex40 = /^[a-f0-9]{40}$/;
+const plainText = (value, max) => typeof value === 'string' && value.length > 0
+  && Buffer.byteLength(value) <= max && !/[\u0000-\u001f\u007f]/.test(value);
+const exactKeys = (value, keys) => object(value) && Object.keys(value).sort().join(',') === keys;
+const extensionRecord = value => exactKeys(value, 'base_commit,created_at,head,operator,reason')
+  && hex40.test(value.head) && hex40.test(value.base_commit)
+  && plainText(value.operator, 128) && plainText(value.reason, 200)
+  && typeof value.created_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.created_at)
+  && !Number.isNaN(Date.parse(value.created_at)) && new Date(value.created_at).toISOString() === value.created_at;
+
+function extensionStore(location, input) {
+  return { ...location, file: path.join(location.directory, `${input.pr}.extensions.json`),
+    identity: { schema: EXTENSION_SCHEMA, repository: input.repository, selector: location.selector, pr: input.pr } };
+}
+
+function readExtensionFile(store) {
+  return readPrivateRecord(store.file, PUBLICATION_BOUND, 'extension', file => {
+    if (!exactKeys(file, 'pr,records,repository,schema,selector')
+        || Object.entries(store.identity).some(([key, value]) => file[key] !== value)
+        || !Array.isArray(file.records) || file.records.length > EXTENSION_LIMIT
+        || !file.records.every(extensionRecord)
+        || new Set(file.records.map(row => row.head + row.base_commit)).size !== file.records.length)
+      throw new Error('extension record identity or schema mismatch');
+    return file;
+  });
+}
+
+// @security: this read grants rounds, so it checks the namespace with lstat only and creates nothing.
+// @contract: a corrupt store throws and never reads as empty; only an absent store is empty.
+function readExtensions(input) {
+  let store;
+  try { store = extensionStore(publicationLocation(input), input); walkNamespace(store); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  return readExtensionFile(store)?.records ?? [];
+}
+
+function appendExtension(ctx, record) {
+  if (!extensionRecord(record)) throw new Error('extension record is invalid');
+  if (!object(ctx?.mode)) throw new Error('the code review mode is required');
+  const state = publicationNamespace(ctx);
+  const store = extensionStore({ directory: state.directory, selector: state.identity.selector }, ctx);
+  return withLock(state.directory, `extend-${ctx.pr}`, () => {
+    state.validate();
+    const records = readExtensionFile(store)?.records ?? [];
+    const existing = records.find(row => row.head === record.head && row.base_commit === record.base_commit);
+    if (existing) return existing;
+    if (records.length >= EXTENSION_LIMIT) throw new Error('extension record limit reached');
+    const next = { ...store.identity, records: [...records, record] };
+    const bytes = JSON.stringify(next) + '\n';
+    if (Buffer.byteLength(bytes) > PUBLICATION_BOUND) throw new Error('extension record exceeds bound');
+    const temporary = path.join(state.directory, `.${path.basename(store.file)}.tmp-${process.pid}`);
+    assertPublicationConfig(ctx.mode);
+    fs.closeSync(fs.openSync(temporary, 'wx', 0o600));
+    try {
+      assertPublicationConfig(ctx.mode);
+      writeAtomic(store.file, bytes);
+      for (const target of [store.file, state.directory]) {
+        const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      }
+      state.validate();
+      if (JSON.stringify(readExtensionFile(store)) !== JSON.stringify(next))
+        throw new Error('extension record persistence failed');
+    } finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+    return record;
+  }, { label: 'code review extension', waitMs: 10000 });
+}
+
+const EXTEND_USAGE = `${extendCommand()} [--repo owner/name] [--graph dir] [--worktree path]`;
+const refuseExtension = message => { throw Object.assign(new Error(message), { code: 'EXTENSION_REFUSED' }); };
+const cleanText = value => String(value).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/[@<>`]/g, '').replace(/\s+/g, ' ').trim();
+
+function extend(input, options = {}) {
+  // @security: only the operator grants a round; a role-hosted child is refused before any other step.
+  if (process.env.SHIPYARD_ROLE_CHILD === '1') refuseExtension('a role-hosted child cannot grant a review round; only the operator runs extend');
+  if (input.confirm !== EXTEND_CONFIRM || typeof input.reason !== 'string')
+    throw Object.assign(new Error(EXTEND_USAGE), { code: 'USAGE', exitCode: 2 });
+  const worktree = input.worktree || input.worktreePath || process.cwd();
+  let named = '';
+  try { named = git(worktree, ['config', 'user.name']); } catch {}
+  const operator = cleanText(named) || cleanText(require('node:os').userInfo().username), reason = cleanText(input.reason);
+  if (!reason) refuseExtension('the reason is empty after cleaning; state why one more round is needed');
+  if (Buffer.byteLength(reason) > 200) refuseExtension('the reason is over 200 bytes');
+  if (!operator || Buffer.byteLength(operator) > 128) refuseExtension('the operator name from git user.name is empty or over 128 bytes; set a shorter git user.name and run extend again');
+  const created_at = new Date().toISOString(), hygiene = require('./pr-hygiene.cjs');
+  if (hygiene.applies({ root: worktree })) {
+    const line = `round ${core.ROUND_CAP + 1} of ${core.ROUND_CAP}, extended by ${operator} at ${created_at}: ${reason}`;
+    const rules = [...new Set(['comment', 'status'].flatMap(field => hygiene.internalLeakViolations(field, line)).map(found => found.rule))];
+    if (rules.length) refuseExtension(`the reason or the git user.name would be refused in public text (${rules.join(', ')}); rephrase the reason or set a different git user.name`);
+  }
+  const current = status(input, options), { ctx, history } = details.get(current);
+  const records = readExtensions({ repository: ctx.repository, repo: ctx.repo, pr: ctx.pr, roots: [ctx.worktree, ctx.mode.project_root] });
+  const report = (record, recorded, round, limit) => ({ pr: ctx.pr, head: record.head, base_commit: record.base_commit, round, limit,
+    operator: record.operator, created_at: record.created_at, recorded });
+  const existing = records.find(row => row.head === current.head && row.base_commit === current.base_commit);
+  if (existing) return report(existing, 'existing', current.round, current.round_limit);
+  if (current.state === 'current') refuseExtension(current.verdict === 'pass' ? 'this head already has a passing counted review; no extension is needed'
+    : 'this head already has a counted review that needs fixes; push the fixes first, then run extend for the new head');
+  if (current.state === 'owed') refuseExtension('no review limit has been reached for this head; the review is owed, so no extension is needed');
+  if (current.state !== 'limit') refuseExtension(`phase code review is ${current.state}: ${current.reason}`);
+  if (current.round_limit >= core.ROUND_CEILING) refuseExtension(`the ceiling of ${core.ROUND_CEILING} rounds is reached; the human decides from the findings on the PR,`
+    + ' or sets delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold"');
+  const probe = { head: current.head, base_commit: current.base_commit, operator, created_at, reason };
+  const lookup = probeLookup(history, records, probe);
+  if (lookup.state !== 'ready') refuseExtension(core.limitMessage(lookup));
+  const stored = appendExtension(ctx, probe);
+  return report(stored, stored === probe ? 'created' : 'existing', lookup.round, lookup.limit);
 }
 
 function publish(input, options = {}) {
@@ -427,7 +596,10 @@ function publish(input, options = {}) {
   if (['number', 'state', 'headRefName', 'headRefOid', 'baseRefName', 'baseRefOid'].some(key => live[key] !== ctx.live[key])
       || live.headRefOid !== current.head || git(ctx.worktree, ['rev-parse', 'HEAD']) !== current.head)
     throw new Error('live phase PR identity changed before publication');
-  const summary = statusDescription(current);
+  const screen = require('./pr-hygiene.cjs');
+  let summary = statusDescription(current);
+  if (current.extension && screen.applies({ root: ctx.worktree }) && screen.internalLeakViolations('status', summary.description).length)
+    summary = statusDescription({ ...current, extension: null });
   const api = ctx.repo ? `repos/${ctx.repo}` : 'repos/{owner}/{repo}';
   const result = { schema: 'shipyard.phase-code-review-publish.v1',
     status: { ok: false, action: 'failed', head: current.head, ...summary }, comment: { ok: false }, rules: [] };
@@ -503,17 +675,19 @@ function verifyCodeReview(input, options = {}) {
   return { ...current, ok: gate.ok, reason: gate.ok ? current.reason : gate.message };
 }
 
-module.exports = { publish, statusDescription, status, evaluateGate, fixTickets, matchEpicPullRequest, resolveCodeReviewMode, verifyCodeReview };
+module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
 
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2), verb = argv[0];
-    const usage = message => { throw Object.assign(new Error(message), { exitCode: 2 }); };
-    if (!['status', 'gate', 'fix-tickets', 'publish'].includes(verb) || !argv[1] || argv[1].startsWith('--'))
-      usage('usage: phase-code-review.cjs <status|gate|fix-tickets|publish> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
-    const input = { phaseDirectory: argv[1] }, seen = new Set();
-    const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree' };
-    for (let i = 2; i < argv.length; i += 2) {
+    const usage = message => { throw Object.assign(new Error(message), { code: 'USAGE', exitCode: 2 }); };
+    const extending = verb === 'extend';
+    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
+      usage('phase-code-review.cjs <status|gate|fix-tickets|publish> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
+    const input = extending ? {} : { phaseDirectory: argv[1] }, seen = new Set();
+    const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree',
+      ...(extending ? { '--reason': 'reason', '--confirm': 'confirm' } : {}) };
+    for (let i = extending ? 1 : 2; i < argv.length; i += 2) {
       const name = names[argv[i]], value = argv[i + 1];
       if (!name || seen.has(name) || !value || value.startsWith('--')) usage(`invalid argument ${argv[i]}`);
       seen.add(name);
@@ -532,7 +706,8 @@ if (require.main === module) {
     } else if (verb === 'publish') {
       const result = publish(input); console.log(JSON.stringify(result));
       process.exitCode = result.status.ok && result.comment.ok ? 0 : 1;
-    } else console.log(JSON.stringify(verb === 'status' ? status(input) : fixTickets(input)));
+    } else if (extending) console.log(JSON.stringify(extend(input)));
+    else console.log(JSON.stringify(verb === 'status' ? status(input) : fixTickets(input)));
   } catch (error) {
     process.stderr.write(`${error.code ? error.code + ': ' : ''}${error.message}\n`);
     const hint = hintForError(error); if (hint) process.stderr.write(`${hint}\n`);

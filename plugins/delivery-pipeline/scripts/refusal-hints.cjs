@@ -54,6 +54,14 @@ const HINTS = Object.freeze({
     hint: 'The produced artifact does not match the schema the trusted consumer requires.',
     remedy: 'Fix the artifact fields to match the documented schema and re-run.',
   }),
+  ARTIFACT_IDENTITY_MISMATCH: Object.freeze({
+    hint: 'The role result names a repository, PR, commit or tree that differs from the authenticated snapshot; the refusal names the field.',
+    remedy: 'Re-run the role against the current PR head and base; if the same field differs again, the PR changed while the role ran, so wait for it to settle first.',
+  }),
+  ARTIFACT_IDENTITY_MISSING: Object.freeze({
+    hint: 'The role result omits an identity field the host pinned at launch, such as launch_digest; the refusal names the field. The value was not compared because it is absent.',
+    remedy: 'Re-run the role: its prompt lists every identity, including launch_digest, to copy exactly. If the same field is omitted again, keep the run output and report it as a Shipyard prompt-contract defect.',
+  }),
   INVALID_RESULT: Object.freeze({
     hint: 'The dispatch result does not match the shape the boundary requires.',
     remedy: 'Fix the result fields to match the documented schema and re-run.',
@@ -92,7 +100,7 @@ const HINTS = Object.freeze({
   }),
   RUNTIME_CAPABILITY_MISSING: Object.freeze({
     hint: 'The runtime host has no capability evidence for the requested selection.',
-    remedy: `Installed bundle: its capability evidence is missing or stale, so upgrade and reinstall (${UPGRADE}). Source checkout or direct installer run: point SHIPYARD_CODEX_CAPABILITIES_FILE at a capability evidence file (README, Launch and upgrade). If the runtime CLI itself reports an unsupported option, upgrade that CLI instead. Then retry.`,
+    remedy: `Installed bundle: its capability evidence is missing or stale, so upgrade and reinstall (${UPGRADE}). Source checkout without an install: point SHIPYARD_CODEX_CAPABILITIES_FILE at a capability evidence file (README, Launch and upgrade). If the runtime CLI itself reports an unsupported option, upgrade that CLI instead. Then retry.`,
   }),
   CLAUDE_GSD_AGENT_UNAVAILABLE: Object.freeze({
     hint: 'The GSD agent definition for this role is missing, unreadable, or lacks the scoped tools the launch needs.',
@@ -103,8 +111,8 @@ const HINTS = Object.freeze({
     remedy: `Update Shipyard (${CLAUDE_UPGRADE}) so the plugin and the installed host agree, then re-run.`,
   }),
   LEGACY_WRITER_STATE: Object.freeze({
-    hint: 'A planning writer state file was written by an older layout.',
-    remedy: `Upgrade the installed bundle (${UPGRADE}) and re-run.`,
+    hint: 'The original dispatch used a different planning writer lease file than this recovery would.',
+    remedy: 'That dispatch cannot be recovered; start a new run of the same step.',
   }),
   UNKNOWN_RUNTIME: Object.freeze({
     hint: 'The runtime could not be recognised from the environment.',
@@ -158,33 +166,41 @@ const HINTS = Object.freeze({
     hint: 'Warning: the capability snapshot is aged but still usable.',
     remedy: 'Run node {bundle}/scripts/{host} --preflight to refresh it when convenient.',
   }),
-  LEGACY_HISTORY_UNSAFE: Object.freeze({
-    hint: 'The legacy history at {path} cannot be adopted safely.',
-    remedy: 'Leave the history in place and report it; adoption stays blocked until the host that wrote it is updated.',
-  }),
-  LEGACY_HISTORY_CHANGED: Object.freeze({
-    hint: 'The legacy history at {path} changed during adoption.',
-    remedy: 'Wait for the other writer to finish, then re-run; the history is left as it is.',
-  }),
   LEGACY_HISTORY_UNKNOWN_MEMBER: Object.freeze({
-    hint: 'The legacy history at {path} contains a member this host does not know.',
-    remedy: `Update the host that wrote the file (${UPGRADE}), then re-run.`,
-  }),
-  LEGACY_HISTORY_COLLISION: Object.freeze({
-    hint: 'Adopting the legacy history at {path} would collide with existing content.',
-    remedy: 'Leave both in place and report the collision; adoption stays blocked.',
-  }),
-  LEGACY_HISTORY_MISSING: Object.freeze({
-    hint: 'Warning: the expected legacy history at {path} was not found.',
-    remedy: 'Continue if this project has no earlier history; otherwise re-run from the original checkout location.',
+    hint: 'The provenance file at {path} is not recorded by this host.',
+    remedy: 'An earlier release or another writer left it. Move it out of .planning/graph/provenance (untracked runtime state), then re-run.',
   }),
   REPOSITORY_IDENTITY_INVALID: Object.freeze({
     hint: 'The repository identity could not be established.',
     remedy: 'Check that git can resolve the common directory of this worktree and that its real path contains no ";" or control character, then re-run.',
   }),
+  CODE_REVIEW_ROUND_LIMIT: Object.freeze({
+    hint: 'The phase code review has used every round it may run for this PR.',
+    remedy: `Read the findings on the PR. When the fixes are pushed, fewer than five rounds are spent and a delta from the last counted review is possible, run node {bundle}/scripts/phase-code-review.cjs extend --phase N --pr P --reason "why" --confirm extend-review-round with the operator's word (N and P are the phase and PR numbers; a role-hosted child is refused) to allow one more round bound to the new head, five rounds in total at most; a record that already exists for this head means the round is already granted, and extend only prints it. At five rounds, or when no delta is possible, the human decides from the findings, or sets delivery_pipeline.code_review to report, which applies to the whole project until it is set back to hold.`,
+  }),
+  EXTENSION_REFUSED: Object.freeze({
+    hint: 'The extension was not recorded.',
+    remedy: `Read the printed reason and fix what it names: run extend with the operator's word, not from a role-hosted child; the review must be at its limit with fewer than five rounds spent (a head that already has a counted review is not at the limit: push the fixes first, or no extension is needed if it passed); the PR must match the phase; a delta from the last counted review must be possible; the reason must be plain text of at most 200 bytes with no internal identifiers, and the git user.name (or the OS user name when it is empty) at most 128 bytes. Then re-run.`,
+  }),
+  REPAIR_PREDECESSOR_INVALID: Object.freeze({
+    hint: 'A prior authenticated repair action, reply or the comment it answered no longer matches its live GitHub state; the message names the item and the condition.',
+    remedy: 'Inspect the named item on the PR. A comment edited by someone other than its author, or a changed reply, needs a human decision before another repair round.',
+  }),
+  REPAIR_ACTION_PENDING: Object.freeze({
+    hint: 'A reply or resolve action of this repair could not be independently confirmed against its original ID, author, body, target or companion review.',
+    remedy: 'Re-run with --resume-repair-actions for the same dispatch once GitHub shows the action; if the message names a changed item, check that item on the PR first.',
+  }),
+  REPAIR_SUBJECT_CHANGED: Object.freeze({
+    hint: 'The PR, its feedback, source, plan or verification policy changed after the repair was prepared; the message names what moved.',
+    remedy: 'Start a fresh review-fix round so the host prepares the current PR and its complete feedback.',
+  }),
+  USAGE: Object.freeze({
+    hint: 'The command line or its inputs were refused before any work started.',
+    remedy: 'Fix the argument or input named in the message (or the usage line when one is printed) and re-run.',
+  }),
 });
 
-const LAUNCH_CODES = Object.freeze(["ARCHIVE_AUTHORITY_INVALID", "ARCHIVE_AUTHORITY_REQUIRED", "ARCHIVE_AUTHORITY_BUSY", "RUNTIME_CAPABILITY_MISSING", "LEGACY_WRITER_STATE", "UNKNOWN_RUNTIME", "AMBIGUOUS_RUNTIME", "INVALID_STORE", "ADR_REQUIRED", "ADR_PATH_INVALID", "ADR_UNAVAILABLE", "ADR_CHANGED", "ADR_DIGEST_MISMATCH", "DECOMPOSITION_SUBJECT_INVALID", "ENV_CONFLICT", "BUNDLE_MANIFEST_INVALID", "CAPABILITY_EVIDENCE_STALE", "CAPABILITY_SNAPSHOT_AGED", "LEGACY_HISTORY_UNSAFE", "LEGACY_HISTORY_CHANGED", "LEGACY_HISTORY_UNKNOWN_MEMBER", "LEGACY_HISTORY_COLLISION", "LEGACY_HISTORY_MISSING", "REPOSITORY_IDENTITY_INVALID", "REFERENCE_UNAVAILABLE", "RUNTIME_UNAVAILABLE", "STALE_GENERATED_AGENT", "CODEX_CONFIG_FIX", "CODEX_GENERATED_AGENT_FIX"]);
+const LAUNCH_CODES = Object.freeze(["ARCHIVE_AUTHORITY_INVALID", "ARCHIVE_AUTHORITY_REQUIRED", "ARCHIVE_AUTHORITY_BUSY", "RUNTIME_CAPABILITY_MISSING", "LEGACY_WRITER_STATE", "UNKNOWN_RUNTIME", "AMBIGUOUS_RUNTIME", "INVALID_STORE", "ADR_REQUIRED", "ADR_PATH_INVALID", "ADR_UNAVAILABLE", "ADR_CHANGED", "ADR_DIGEST_MISMATCH", "DECOMPOSITION_SUBJECT_INVALID", "ENV_CONFLICT", "BUNDLE_MANIFEST_INVALID", "CAPABILITY_EVIDENCE_STALE", "CAPABILITY_SNAPSHOT_AGED", "LEGACY_HISTORY_UNKNOWN_MEMBER", "REPOSITORY_IDENTITY_INVALID", "REFERENCE_UNAVAILABLE", "RUNTIME_UNAVAILABLE", "STALE_GENERATED_AGENT", "CODEX_CONFIG_FIX", "CODEX_GENERATED_AGENT_FIX"]);
 
 function hintFor(code) {
   if (typeof code === 'string' && Object.hasOwn(HINTS, code)) return HINTS[code];
@@ -283,7 +299,7 @@ function errorVars(error) {
     const bundle = scalar(bag.bundle);
     if (bundle) vars.bundle = bundle;
   }
-  if (vars.path === undefined && typeof source.code === 'string' && source.code.startsWith('LEGACY_HISTORY_')) {
+  if (vars.path === undefined && source.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER') {
     const found = PLANNING_PATH_IN_MESSAGE.exec(String(source.message || ''));
     if (found) vars.path = found[1];
   }

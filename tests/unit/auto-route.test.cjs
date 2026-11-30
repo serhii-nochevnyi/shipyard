@@ -34,7 +34,7 @@ test('codexBlock is marker-delimited and names the investigate route for phase 1
     assert.strictEqual(block.endsWith(AUTO_ROUTE_END), true);
     assert.match(block, /\$shipyard-investigate/);
     assert.match(block, /\$shipyard-route/);
-    assert.match(block, /gpt-6\.1-sol/);
+    assert.match(block, /gpt-6\.2-sol/);
     assert.match(block, /Sol\/low/);
     assert.match(block, /Luna\/medium/);
   }
@@ -48,6 +48,14 @@ test('codexBlock keeps the phase-aware large-work route', () => {
 });
 
 suite('auto-route — shouldInject classification');
+
+test('both runtimes forbid pdf-review without permission and name the reviews to run instead', () => {
+  for (const text of [claudePolicy(), codexBlock(1), codexBlock(2), codexBlock(2, true)]) {
+    const flat = text.replace(/\s+/g, ' ');
+    assert.match(flat, /Never run pdf-review .* without the user's explicit permission\./);
+    assert.match(flat, /shipyard's own review roles and your own review tools, plus GitHub's reviewers \(CodeRabbit, Copilot\)/);
+  }
+});
 
 test('a plain prompt injects', () => {
   assert.strictEqual(shouldInject(JSON.stringify({ prompt: 'add a feature' })), true);

@@ -11,7 +11,6 @@ const homedir = os.homedir;
 os.homedir = () => home;
 process.on('exit', () => { os.homedir = homedir; fs.rmSync(home, { recursive: true, force: true }); });
 const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
-const { createDispatchBoundary } = require(path.join(scripts, 'dispatch-boundary.cjs'));
 const flow = require(path.join(scripts, 'phase-code-review.cjs'));
 const artifact = require(path.join(scripts, 'role-artifact.cjs'));
 const target = require(path.join(scripts, 'architecture-target.cjs'));
@@ -23,8 +22,7 @@ const blocker = { id: 'repair-source', rule: 'source-error', severity: 'BLOCKER'
   line_text: sourceLine, summary: 'Repair the failing source', failure_scenario: 'A caller receives the wrong result.',
   fix_ticket: { title: 'Repair source', scope: 'Correct the cited failure', files: ['source.js'], depends_on: [] } };
 const raw = (complete = true, findings = []) => ({ review_completeness: complete ? 'complete' : 'incomplete',
-  limitations: complete ? [] : ['unread partition'], unresolved_sources: [], findings, dispositions: [],
-  coverage: complete ? [] : [{ status: 'not-reviewed' }] });
+  limitations: complete ? [] : ['unread partition'], unresolved_sources: [], findings, dispositions: [] });
 
 function fixture(jira = null, mode = 'report', pr = 52) {
   const f = artifactFixture('publish');
@@ -72,7 +70,7 @@ function fixture(jira = null, mode = 'report', pr = 52) {
     return [comments];
   } };
   const input = () => ({ phase: 52, phaseDirectory: f.phase, pr, worktree: f.root, graphDir: f.graphDir });
-  const seal = (result = raw(), round = 1, priorHead = null, priorFindings = [], scope = round === 1 ? 'full' : 'delta') => {
+  const seal = (result = raw(), round = 1, priorHead = null, priorFindings = [], scope = round === 1 ? 'full' : 'delta', extension) => {
     fs.writeFileSync(path.join(f.root, 'round.txt'), String(round));
     f.git(['add', 'round.txt']); f.git(['commit', '--quiet', '-m', 'round ' + round]);
     if (round > 1) {
@@ -86,8 +84,8 @@ function fixture(jira = null, mode = 'report', pr = 52) {
     if (planningRoot !== f.root) fs.cpSync(f.graphDir, path.join(planningRoot, '.planning/graph'), { recursive: true });
     const binding = target.phaseBinding({ graph: f.graph, state: f.state, phase: 52,
       repository: target.repositoryIdentity(f.root), branch, pr, head: live().headRefOid, base: f.base });
-    const request = f.input(binding, round, priorHead, raw());
-    Object.assign(request.result, core.normalizeResult(result, { round, scope,
+    const request = f.input(binding, round, priorHead, raw(), extension);
+    Object.assign(request.result, core.normalizeResult(result, { round, scope, extension,
       priorFindings, readSource: file => fs.readFileSync(path.join(f.root, file), 'utf8') }));
     require('../fixtures/code-review/artifact-fixture.cjs').setOriginalReview(request, result, priorFindings);
     return artifact.sealJudgment(retainPlanningInput(f, request, planningRoot));
@@ -170,7 +168,7 @@ for (const jira of [null, 'PRJ-42']) {
 
   for (const [name, result, description] of [
     ['needs-fix', raw(true, [blocker]), 'code review: 1 blocking issues, 0 notes'],
-    ['incomplete', raw(false), 'code review incomplete: 1 partitions not reviewed'],
+    ['incomplete', raw(false), 'code review incomplete: 0 partitions not reviewed'],
   ]) test('publish ' + name + ' as pending: ' + jira, () => {
     const f = fixture(jira, 'hold');
     try {
@@ -181,7 +179,7 @@ for (const jira of [null, 'PRJ-42']) {
       assert.equal(published.comment.ok, true);
       assert.deepEqual(published.rules, []);
       if (name === 'needs-fix') assert.match(f.comments[0].body, /Proposed fix-ticket title: Repair source/);
-      assert.match(f.comments[0].body, /delivery_pipeline.code_review.*report/);
+      assert.match(f.comments[0].body, /delivery_pipeline.code_review.*report.*whole project/);
       assert(!f.writes.some(write => ['failure', 'error'].includes(write.fields.state)));
     } finally { f.cleanup(); }
   });
@@ -359,8 +357,72 @@ test('D37 third-round needs-fix publishes pending with the operator exit', () =>
     const result = flow.publish(f.input(), f.options);
     assert.equal(result.status.state, 'pending');
     assert.equal(result.comment.ok, true); assert.match(f.comments[0].body, /round 3/);
-    assert.match(f.comments[0].body, /delivery_pipeline.code_review.*report/);
+    assert.match(f.comments[0].body, /extend command.*delivery_pipeline.code_review.*report.*whole project/);
   } finally { f.cleanup(); }
+});
+
+const lastLines = body => body.trimEnd().split('\n');
+function thirdRound(f, findings = [blocker]) {
+  let prior = null;
+  for (let round = 1; round <= 3; round++) { f.seal(round === 3 ? raw(true, findings) : raw(), round, prior); prior = f.live().headRefOid; }
+}
+
+test('R-14 wording: the hold footer names the extend command in words and report as a project-wide setting', () => {
+  const f = fixture(null, 'hold');
+  try {
+    thirdRound(f);
+    const result = flow.publish(f.input(), f.options);
+    assert.equal(result.comment.ok, true); assert.deepEqual(result.rules, []);
+    const body = f.comments[0].body, footer = lastLines(body).at(-1);
+    assert.match(footer, /^Operator exits: when the rounds are spent and the fixes are pushed, the operator can allow one more round with the extend command \(five rounds in total at most\); /);
+    assert.match(footer, /set delivery_pipeline\.code_review to "report", which applies to the whole project until it is set back to "hold"\.$/);
+    assert.doesNotMatch(body, /phase-code-review|extend-review-round|--confirm|waiver|override flag|for this PR/);
+    assert.deepEqual(hygiene.internalLeakViolations('comment', body), []);
+    const original = core.roundLookup;
+    core.roundLookup = options => ({ ...original(options), limit: core.ROUND_CEILING });
+    try {
+      assert.equal(flow.publish(f.input(), f.options).comment.ok, true);
+    } finally { core.roundLookup = original; }
+    const ceiling = lastLines(f.comments.at(-1).body).at(-1);
+    assert.equal(ceiling, 'Operator exit: set delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold".');
+    assert.doesNotMatch(f.comments.at(-1).body, /extend/);
+  } finally { f.cleanup(); }
+});
+
+test('R-14 wording: the report-mode footer says report is on for the whole project and tells the operator to restore hold', () => {
+  const f = fixture(null, 'report');
+  try {
+    thirdRound(f);
+    const result = flow.publish(f.input(), f.options);
+    assert.equal(result.comment.ok, true); assert.deepEqual(result.rules, []);
+    const body = f.comments[0].body;
+    assert.equal(lastLines(body).at(-1), 'Report mode is on for the whole project and nothing is held; set delivery_pipeline.code_review back to "hold" when this PR merges.');
+    assert.doesNotMatch(body, /Operator exit|extend|waiver/);
+    assert.deepEqual(hygiene.internalLeakViolations('comment', body), []);
+  } finally { f.cleanup(); }
+});
+
+test('R-14 wording: a passing hold comment carries no operator exit and the length bound counts the footer', () => {
+  const f = fixture(null, 'hold');
+  try {
+    f.seal(raw());
+    assert.equal(flow.publish(f.input(), f.options).comment.ok, true);
+    assert.doesNotMatch(f.comments[0].body, /Operator exit|extend|"report"/);
+  } finally { f.cleanup(); }
+  const publishMany = extra => {
+    const many = fixture(null, 'report');
+    try {
+      many.seal(raw(true, Array.from({ length: 128 }, (_, k) => ({ ...blocker, id: 'finding-' + k, summary: 's'.repeat(240 + extra), failure_scenario: 'f'.repeat(250) }))));
+      assert.equal(flow.publish(many.input(), many.options).comment.ok, true);
+      const body = many.comments[0].body, more = body.match(/\nand (\d+) more findings\.\n/);
+      assert(more && body.length <= 60000);
+      return { body, included: 128 - Number(more[1]), slack: 60000 - 64 - (body.length - more[0].length + 1) };
+    } finally { many.cleanup(); }
+  };
+  const loose = publishMany(0), tight = publishMany(Math.floor((loose.slack - 20) / loose.included));
+  assert.equal(tight.included, loose.included);
+  assert.ok(tight.slack >= 0 && tight.slack < 60, `the omission loop counts the whole footer, including the report-mode line: slack ${tight.slack}`);
+  assert.match(lastLines(tight.body).at(-1), /^Report mode is on for the whole project/);
 });
 
 test('injected gh runner covers every read as well as writes and refuses a head race', () => {
@@ -395,6 +457,237 @@ test('every status grammar uses safe integer counts and passes hygiene at the ma
     assert.equal(result.state, value.verdict === 'pass' ? 'success' : 'pending');
   }
   assert.throws(() => flow.statusDescription({ state: 'current', verdict: 'needs-fix', blocking_count: 'model text', warning_count: 0 }));
+});
+
+const GRANT = { operator: 'Ada Lovelace', at: '2026-11-02T10:45:12.345Z', reason: 'fixes are pushed' };
+const GRANT_LINE = 'round 4 of 3, extended by Ada Lovelace at 2026-11-02T10:45Z: fixes are pushed';
+const BASE_NEEDS_FIX = 'code review: 1 blocking issues, 0 notes';
+function sealExtended(f, extension = GRANT, last = raw(true, [blocker])) {
+  let prior = null;
+  for (let round = 1; round <= 3; round++) {
+    f.seal(round === 3 ? raw(true, [blocker]) : raw(), round, prior); prior = f.live().headRefOid;
+  }
+  f.seal(last, 4, prior, [], 'delta', extension);
+}
+const extended = (round, extension) => ({ state: 'current', verdict: 'needs-fix', blocking_count: 1, warning_count: 0, round, extension });
+
+test('extended round 4 shows the sealed line in the status and under the comment round line', () => {
+  const f = fixture(null, 'hold');
+  try {
+    sealExtended(f);
+    assert.deepEqual(flow.status(f.input(), f.options).extension, GRANT);
+    const result = flow.publish(f.input(), f.options);
+    assert.equal(result.status.description, BASE_NEEDS_FIX + '; ' + GRANT_LINE);
+    assert.equal(f.writes[0].fields.description, BASE_NEEDS_FIX + '; ' + GRANT_LINE);
+    assert.equal(result.comment.ok, true); assert.equal(result.comment.action, 'created'); assert.deepEqual(result.rules, []);
+    assert.deepEqual(f.comments[0].body.split('\n').slice(0, 4),
+      ['<!-- code-review -->', 'Code review — round 4, scope delta', GRANT_LINE, 'Verdict: needs-fix']);
+    assert.equal(f.comments[0].body.split(GRANT_LINE).length, 2);
+  } finally { f.cleanup(); }
+});
+
+test('extended passing round 4 appends the line to the success text', () => {
+  const f = fixture(null);
+  try {
+    sealExtended(f, GRANT, raw());
+    assert.equal(flow.publish(f.input(), f.options).status.description, 'code review: no blocking issues, 0 notes; ' + GRANT_LINE);
+  } finally { f.cleanup(); }
+});
+
+test('extended line shows the sealed value, not any record in the store', () => {
+  const f = fixture(null);
+  try {
+    sealExtended(f);
+    const head = f.live().headRefOid;
+    flow.appendExtension({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, worktree: f.root,
+      mode: flow.resolveCodeReviewMode(f.input()) }, { head, base_commit: f.base, operator: 'Mallory', created_at: '2027-01-01T00:00:00.000Z', reason: 'a different record' });
+    assert.equal(flow.readExtensions({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, roots: [f.root] })[0].operator, 'Mallory');
+    flow.publish(f.input(), f.options);
+    assert.equal(f.writes[0].fields.description, BASE_NEEDS_FIX + '; ' + GRANT_LINE);
+    assert.equal(f.comments[0].body.split('\n')[2], GRANT_LINE);
+    assert(!f.writes[0].fields.description.includes('Mallory') && !f.comments[0].body.includes('Mallory'));
+  } finally { f.cleanup(); }
+});
+
+test('extended line is absent for the limit and owed states, and the limit text is unchanged', () => {
+  const f = fixture(null);
+  try {
+    sealExtended(f);
+    fs.writeFileSync(path.join(f.root, 'after.txt'), 'new head');
+    f.git(['add', 'after.txt']); f.git(['commit', '--quiet', '-m', 'after round 4']);
+    const limited = flow.status(f.input(), f.options);
+    assert.equal(limited.state, 'limit'); assert.equal(limited.extension, null);
+    assert.equal(flow.publish(f.input(), f.options).status.description,
+      'code review limit reached: no further review will run for this head');
+  } finally { f.cleanup(); }
+  const incomplete = fixture(null);
+  try {
+    sealExtended(incomplete, GRANT, raw(false));
+    flow.appendExtension({ repository: target.repositoryIdentity(incomplete.root), repo: null, pr: 52, worktree: incomplete.root,
+      mode: flow.resolveCodeReviewMode(incomplete.input()) }, { head: incomplete.live().headRefOid, base_commit: incomplete.base,
+      operator: GRANT.operator, created_at: '2026-11-02T10:00:00.000Z', reason: GRANT.reason });
+    const owed = flow.status(incomplete.input(), incomplete.options);
+    assert.equal(owed.state, 'owed'); assert.equal(owed.extension, null);
+    const published = flow.publish(incomplete.input(), incomplete.options);
+    assert.equal(published.status.description, 'code review incomplete: 0 partitions not reviewed');
+    assert(!incomplete.comments[0].body.includes('extended by'));
+  } finally { incomplete.cleanup(); }
+  const grammar = { state: 'limit', extension: GRANT, round: 4 };
+  assert.equal(flow.statusDescription(grammar).description, 'code review limit reached: no further review will run for this head');
+  assert.equal(flow.statusDescription({ state: 'owed', retry: true, partitions_not_reviewed: 2, extension: GRANT, round: 4 }).description,
+    'code review incomplete: 2 partitions not reviewed');
+});
+
+test('extended-round fields absent: rounds 1 to 3 status and comment stay byte-identical', () => {
+  const f = fixture(null, 'hold');
+  try {
+    let prior = null;
+    for (let round = 1; round <= 3; round++) {
+      f.seal(round === 3 ? raw(true, [blocker]) : raw(), round, prior); prior = f.live().headRefOid;
+      assert.equal(flow.status(f.input(), f.options).extension, null);
+      const result = flow.publish(f.input(), f.options);
+      assert.equal(result.status.description, round === 3 ? BASE_NEEDS_FIX : 'code review: no blocking issues, 0 notes');
+      assert.equal(f.comments[0].body.split('\n').slice(0, 4).join('\n'),
+        `<!-- code-review -->\nCode review — round ${round}, scope ${round === 1 ? 'full' : 'delta'}\nVerdict: ${round === 3 ? 'needs-fix' : 'pass'}\n`);
+      assert(!f.comments[0].body.includes('extended by'));
+    }
+  } finally { f.cleanup(); }
+  for (const absent of [undefined, null]) {
+    assert.equal(flow.statusDescription({ ...extended(3), extension: absent }).description, BASE_NEEDS_FIX);
+    assert.equal(flow.statusDescription({ ...extended(1), extension: absent, verdict: 'pass', review_completeness: 'complete', blocking_count: 0 }).description,
+      'code review: no blocking issues, 0 notes');
+  }
+});
+
+test('extended status description truncates the reason first, then the operator, within 140', () => {
+  const at = '2026-11-02T10:45:12.345Z', fixed = ' at 2026-11-02T10:45Z: ', head = BASE_NEEDS_FIX + '; round 4 of 3, extended by ';
+  const describe = (operator, reason, over = {}) => flow.statusDescription({ ...extended(4, { operator, at, reason }), ...over }).description;
+  assert.equal(describe('Ada', 'x'.repeat(10)), head + 'Ada' + fixed + 'x'.repeat(10));
+  const room = 140 - (head + 'Ada' + fixed).length;
+  assert.equal(describe('Ada', 'x'.repeat(room)), head + 'Ada' + fixed + 'x'.repeat(room));
+  assert.equal(describe('Ada', 'x'.repeat(room + 1)), head + 'Ada' + fixed + 'x'.repeat(room));
+  assert.equal(describe('Ada', 'x'.repeat(200)).length, 140);
+  assert.equal(describe('Ada', 'x'.repeat(200)), head + 'Ada' + fixed + 'x'.repeat(room));
+  const maximum = Number.MAX_SAFE_INTEGER, counts = { blocking_count: maximum, warning_count: maximum };
+  for (const verdict of [{ ...counts }, { verdict: 'pass', review_completeness: 'complete', blocking_count: 0, warning_count: maximum }]) {
+    const base = flow.statusDescription({ ...extended(4), ...verdict }).description;
+    const text = describe('o'.repeat(128), 'r'.repeat(200), verdict);
+    assert(text.length <= 140, text.length);
+    assert(text.startsWith(base + '; round 4 of 3, extended by o'), text);
+    assert(/Z$/.test(text), 'the reason is gone before the operator is cut: ' + text);
+    assert.equal(text.length, 140);
+    assert.deepEqual(hygiene.internalLeakViolations('status', text), []);
+  }
+  const cutOperator = describe('o'.repeat(60), 'r'.repeat(200), { blocking_count: 1, warning_count: 0 });
+  assert.equal(cutOperator, head + 'o'.repeat(52) + fixed.slice(0, -2));
+  assert(!/\s$/.test(cutOperator));
+});
+
+test('extended line counts toward the 60000-character comment bound', () => {
+  const f = fixture(null);
+  try {
+    const many = Array.from({ length: 128 }, (_, i) => ({ ...blocker, id: 'finding-' + i, summary: 's'.repeat(200), failure_scenario: 'f'.repeat(250) }));
+    sealExtended(f, { operator: 'o'.repeat(128), at: GRANT.at, reason: 'r'.repeat(200) }, raw(true, many));
+    assert.equal(flow.publish(f.input(), f.options).comment.ok, true);
+    const body = f.comments[0].body, more = body.match(/and (\d+) more findings\.\n/);
+    assert(more); assert(body.length <= 60000 - 64 + more[0].length, String(body.length));
+    assert.equal(body.split('\n')[2].length, 'round 4 of 3, extended by  at 2026-11-02T10:45Z: '.length + 328);
+  } finally { f.cleanup(); }
+});
+
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+test('extended truncation never leaves half of a surrogate pair', () => {
+  const at = '2026-11-02T10:45:12.345Z', counts = { blocking_count: 1, warning_count: 0 };
+  const describe = (operator, reason) => flow.statusDescription({ ...extended(4, { operator, at, reason }), ...counts }).description;
+  for (const [operator, reason] of [['a' + '\u{1F600}'.repeat(60), 'x'.repeat(200)], ['Ada', '\u{1F600}'.repeat(100)],
+    ['Ada', 'a' + '\u{1F600}'.repeat(100)], ['\u{1F600}'.repeat(60), '\u{1F600}'.repeat(100)]]) {
+    const text = describe(operator, reason);
+    assert(text.length <= 140 && text.length >= 138, String(text.length));
+    assert(!LONE_SURROGATE.test(text), JSON.stringify(text));
+    assert.equal(Buffer.from(text, 'utf8').toString('utf8'), text);
+    assert(!/\s$/.test(text));
+  }
+  assert(describe('Ada', '\u{1F600}'.repeat(100)).endsWith('Z: ' + '\u{1F600}'.repeat(23)));
+});
+
+test('extended status never ends in whitespace; a reason empty after cleaning shows unknown on both surfaces', () => {
+  const at = '2026-11-02T10:45:12.345Z', counts = { blocking_count: 1, warning_count: 0 };
+  const describe = (operator, reason) => flow.statusDescription({ ...extended(4, { operator, at, reason }), ...counts }).description;
+  assert(describe('o'.repeat(128), 'r'.repeat(200)).endsWith('Z'));
+  assert(describe('Ada', 'x'.repeat(46) + ' tail').endsWith('x'.repeat(46)));
+  assert.equal(describe('Ada', '@@'), BASE_NEEDS_FIX + '; round 4 of 3, extended by Ada at 2026-11-02T10:45Z: unknown');
+  const f = fixture(null);
+  try {
+    sealExtended(f, { ...GRANT, reason: '@@' });
+    flow.publish(f.input(), f.options);
+    assert.equal(f.writes[0].fields.description, BASE_NEEDS_FIX + '; round 4 of 3, extended by Ada Lovelace at 2026-11-02T10:45Z: unknown');
+    assert.equal(f.comments[0].body.split('\n')[2], 'round 4 of 3, extended by Ada Lovelace at 2026-11-02T10:45Z: unknown');
+  } finally { f.cleanup(); }
+});
+
+test('extended hostile sealed values are neutralized and cannot break the comment structure', () => {
+  const f = fixture(null);
+  try {
+    const hostile = { operator: '@ada `x` <!-- code-review --> **bold**', at: GRANT.at,
+      reason: 'ping @team <!-- code-review --> `tick` <b>x</b>\u2028\u0085 ' + 'y'.repeat(100) };
+    sealExtended(f, hostile);
+    const result = flow.publish(f.input(), f.options);
+    const lines = f.comments[0].body.split('\n'), line = lines[2];
+    assert.equal(result.comment.ok, true);
+    assert.equal(lines[0], '<!-- code-review -->'); assert.equal(f.comments[0].body.split('<!--').length, 2);
+    assert.equal(lines[1], 'Code review — round 4, scope delta'); assert.equal(lines[3], 'Verdict: needs-fix');
+    assert(line.startsWith('round 4 of 3, extended by ada x !-- code-review -- **bold** at 2026-11-02T10:45Z: ping team'), line);
+    assert(!/[@<>`\u2028\u0085]/.test(line), line);
+    assert(!/[@<>`\u2028\u0085]/.test(f.writes[0].fields.description), f.writes[0].fields.description);
+    assert(f.writes[0].fields.description.length <= 140);
+  } finally { f.cleanup(); }
+  const huge = fixture(null);
+  try {
+    sealExtended(huge, { operator: 'o'.repeat(128), at: GRANT.at, reason: 'r'.repeat(200) });
+    const result = flow.publish(huge.input(), huge.options);
+    assert.equal(result.status.description.length, 140);
+    assert.equal(result.comment.ok, true);
+    assert.equal(huge.comments[0].body.split('\n')[2], 'round 4 of 3, extended by ' + 'o'.repeat(128) + ' at 2026-11-02T10:45Z: ' + 'r'.repeat(200));
+  } finally { huge.cleanup(); }
+});
+
+test('extended value from an older writer with newlines, markup or huge text is neutralized and bounded', () => {
+  const f = fixture(null);
+  const entry = require.cache[require.resolve(path.join(scripts, 'role-artifact.cjs'))], exported = entry.exports;
+  try {
+    sealExtended(f);
+    for (const hostile of [
+      { operator: 'Ada\n-->\n<!-- code-review -->\r\n@all', at: '2026-11-02T10:45:12.345Z', reason: 'one\ntwo\n\n```\n<script>' },
+      { operator: 'o'.repeat(100000), at: '2026-11-02T10:45:12.345Z', reason: 'r'.repeat(100000) },
+      { operator: { toString: () => 'obj\n@x' }, at: '2026-11-02T10:45:12.345Z\n<!--', reason: ['a', 'b\n'] },
+      { operator: '@@<>``', at: '2026-11-02T10:45:12.345Z', reason: ' \u2028 ' }]) {
+      entry.exports = { ...exported, currentCodeReviewVerdict: args => {
+        const verdict = exported.currentCodeReviewVerdict(args); return verdict && { ...verdict, extension: hostile }; } };
+      f.writes.length = 0; f.comments.length = 0;
+      const result = flow.publish(f.input(), f.options), lines = f.comments[0].body.split('\n');
+      assert.equal(result.comment.ok, true);
+      assert(f.writes[0].fields.description.length <= 140 && !/[\n\r@<>`]/.test(f.writes[0].fields.description), f.writes[0].fields.description);
+      assert(f.comments[0].body.length <= 60000);
+      assert.deepEqual([lines[0], lines[1], lines[3]], ['<!-- code-review -->', 'Code review — round 4, scope delta', 'Verdict: needs-fix']);
+      assert(/^round 4 of 3, extended by \S.* at \S+Z: \S/.test(lines[2]) && lines[2].length <= 26 + 128 + 4 + 17 + 2 + 200, lines[2]);
+      assert(!/[@<>`]/.test(lines[2]) && f.comments[0].body.split('<!--').length === 2);
+    }
+  } finally { entry.exports = exported; f.cleanup(); }
+});
+
+test('extended sealed text that fails the hygiene scan refuses the comment and keeps a clean status', () => {
+  for (const [name, extension] of [['reason', { ...GRANT, reason: 'see T-12-03' }], ['operator', { ...GRANT, operator: 'gsd bot' }]]) {
+    const f = fixture(null);
+    try {
+      sealExtended(f, extension);
+      const result = flow.publish(f.input(), f.options);
+      assert.equal(result.comment.ok, false, name); assert.equal(result.comment.action, 'refused', name);
+      assert.equal(result.status.ok, true, name);
+      assert.equal(result.status.description, BASE_NEEDS_FIX, name);
+      assert.equal(f.writes[0].fields.description, BASE_NEEDS_FIX, name);
+      assert.equal(f.writes.length, 1); assert.equal(f.comments.length, 0);
+    } finally { f.cleanup(); }
+  }
 });
 
 test('D37 comment stays within 60000 characters and names omitted findings', () => {
@@ -1145,11 +1438,10 @@ test('a contended publication lock fails the comment independently without a wri
   } finally { if (handle) handle.release(); f.cleanup(); }
 });
 
-for (const partitioned of [false, true]) test('D35 publication requires the completed original normalized answer: ' + partitioned, () => {
+test('D35 publication requires the completed original normalized answer', () => {
   const f = fixture(null, 'hold');
   try {
     const review = raw(true, [{ ...blocker, failure_scenario: undefined, fix_ticket: undefined }]);
-    if (partitioned) review.coverage = Array.from({ length: 129 }, () => ({ status: 'reviewed' }));
     f.seal(review);
     assert.equal(f.lookup().verdict, 'pass');
     assert.equal(flow.verifyCodeReview({ ...f.input(), live: f.live() }).ok, true);
@@ -1164,22 +1456,5 @@ for (const partitioned of [false, true]) test('D35 publication requires the comp
     assert.equal(f.writes.length, writes); assert.equal(flow.verifyCodeReview({ ...f.input(), live: f.live() }).ok, false);
     fs.writeFileSync(pin.path, bytes);
     assert.equal(flow.publish(f.input(), f.options).status.ok, true);
-  } finally { f.cleanup(); }
-});
-
-test('D35 input-only historical pass cannot publish success or open hold', () => {
-  const f = fixture(null, 'hold');
-  const fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
-  try {
-    fs.writeFileSync(path.join(f.root, 'round.txt'), '1');
-    f.git(['add', 'round.txt']); f.git(['commit', '--quiet', '-m', 'reviewed history head']);
-    const binding = target.phaseBinding({ graph: f.graph, state: f.state, phase: 52,
-      repository: target.repositoryIdentity(f.root), branch: f.branch, pr: 52, head: f.live().headRefOid, base: f.base });
-    const unretained = f.rawInput(binding, 1, null, raw());
-    const sealed = fixtures.sealInputOnlyHistory(unretained), bytes = fs.readFileSync(sealed.artifact_ref);
-    assert.equal(f.lookup(), null); assert.equal(flow.status({ ...f.input(), live: f.live() }).rounds_used, 1);
-    assert.equal(flow.verifyCodeReview({ ...f.input(), live: f.live() }).ok, false);
-    assert.throws(() => flow.publish(f.input(), f.options), /owed/); assert.equal(f.writes.length, 0);
-    assert.deepEqual(fs.readFileSync(sealed.artifact_ref), bytes);
   } finally { f.cleanup(); }
 });

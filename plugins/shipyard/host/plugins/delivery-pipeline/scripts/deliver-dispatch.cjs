@@ -8,24 +8,32 @@ const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 
 const { computeFront } = require('./front.cjs');
-const { resolveGraphDir } = require('./graph-dir.cjs');
+const { resolveGraphDir, resolveBaseRef } = require('./graph-dir.cjs');
+const { mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
+const { ensureDependencies } = require('./worktree-deps.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
 const claudeHost = require('./claude-delivery-host.cjs');
 const claudeDecomposeHost = require('./claude-decompose-host.cjs');
+const { phaseDirectoryNames, resolvePhaseArtifact } = require('./planning-writer-lease.cjs');
 const codexHost = require('./codex-delivery-host.cjs');
 const claudeRoleHost = require('./claude-role-host.cjs');
 const sentinelPreflight = require('./sentinel-preflight.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
+const { recordPr } = require('./pr-ledger.cjs');
 const { buildContextPacket } = require('./context-packet.cjs');
 const modelPolicy = require('./model-policy.cjs');
 const pipelineConfig = require('./pipeline-config.cjs');
 const runWaker = require('./run-waker.cjs');
-const overhead = require('./orchestration-overhead.cjs');
 const { repositoryIdentity, buildSubject } = require('./architecture-target.cjs');
 
 const { preflight, emitPreflight, launchEnvironment, resolveHostEnvironment } = require('./runtime-context.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const DELIVERY_HOSTS = Object.freeze({ codex: 'codex-delivery-host.cjs', claude: 'claude-delivery-host.cjs' });
+// @contract: epic-flow PRs (base is the epic or a same-epic parent branch) carry pdf-review:skip, ensured pre-push.
+const PDF_REVIEW_SKIP = 'pdf-review:skip';
+const PDF_REVIEW_SKIP_DESCRIPTION = 'Shipyard epic-flow PR: pdf-review runs only with the operator\'s consent';
+const epicFlowBase = (base, row, graph) => typeof row.epic === 'string' && row.epic !== '' && (base === row.epic
+  || Object.values(object(graph) && object(graph.tickets) ? graph.tickets : {}).some((t) => object(t) && t.epic === row.epic && t.branch === base));
 
 const ROLE_BUCKETS = Object.freeze({
   executor: Object.freeze(['execute']),
@@ -58,15 +66,6 @@ function git(dir, argv) {
   return execFileSync('git', ['-C', dir, ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function trackedAtHead(dir, relPath) {
-  try {
-    execFileSync('git', ['-C', dir, 'cat-file', '-e', `HEAD:${relPath}`], { stdio: ['ignore', 'pipe', 'pipe'] });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function readJsonBounded(file, maxBytes = 8 * 1024 * 1024) {
   let stat;
   try { stat = fs.lstatSync(file); } catch { return null; }
@@ -78,6 +77,9 @@ function isInsidePath(root, candidate) {
   const rel = path.relative(root, candidate);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
+
+const graphRemedy = (flag) => `pass ${flag} <project>/.planning/graph or set SHIPYARD_GRAPH_DIR; for a graph kept in a `
+  + 'linked project worktree, name <that worktree>/.planning/graph';
 
 function canonicalizeGraphDir(dir, worktree, source) {
   let resolved;
@@ -95,12 +97,9 @@ function resolveLaunchGraphDir({ worktree, explicitGraphDir }) {
     }
     return canonicalizeGraphDir(explicitGraphDir, worktree, 'flag');
   }
-  if (trackedAtHead(worktree, '.planning/graph/tickets.json')) {
-    return canonicalizeGraphDir(path.join(worktree, '.planning', 'graph'), worktree, 'worktree');
-  }
-  const resolved = resolveGraphDir([], null);
+  const resolved = resolveGraphDir([], worktree);
   if (resolved.how === 'none' || !fs.existsSync(path.join(resolved.dir, 'tickets.json'))) {
-    fail('GRAPH_UNRESOLVED', `no canonical ticket graph found (looked in ${resolved.dir}); pass --graph-dir <project>/.planning/graph`);
+    fail('GRAPH_UNRESOLVED', `no canonical ticket graph found (looked in ${resolved.dir}); ${graphRemedy('--graph-dir')}`);
   }
   return canonicalizeGraphDir(resolved.dir, worktree, resolved.how);
 }
@@ -245,6 +244,10 @@ function writeRequestFile(dir, name, value) {
 
 // @invariant: no intermediate shell — process.execPath is invoked directly (Pitfall 3).
 function spawnDetached({ dir, dispatchId, hostScript, hostArgs, worktreePath, graphDir, ticket, role, runtime, options }) {
+  const inputFlag = hostArgs.includes('--request-file') ? '--request-file' : '--args-file';
+  const request = readJsonBounded(hostArgs[hostArgs.indexOf(inputFlag) + 1]);
+  const boundaryStore = request?.scope
+    ? (runtime === 'claude' ? claudeHost : codexHost).boundaryStoreFor(request.scope) : null;
   const resultFile = path.join(dir, 'result.jsonl');
   const logFile = path.join(dir, 'host.log');
   const outFd = fs.openSync(resultFile, 'a');
@@ -267,11 +270,12 @@ function spawnDetached({ dir, dispatchId, hostScript, hostArgs, worktreePath, gr
   });
   child.unref();
   const record = {
-    dispatch_id: dispatchId, ticket, role, runtime, graph_dir: graphDir,
+    dispatch_id: dispatchId, ticket, role, runtime, graph_dir: graphDir, boundary_store: boundaryStore,
     pid: child.pid, result: resultFile, log: logFile, started_at: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(record));
-  return Object.freeze({ dispatch_id: dispatchId, ticket, role, runtime, log: logFile, result: resultFile });
+  return Object.freeze({ dispatch_id: dispatchId, ticket, role, runtime, log: logFile, result: resultFile,
+    boundary_store: boundaryStore, boundary_store_status: 'pending', boundary_dispatch_id: null });
 }
 
 function launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, options }) {
@@ -310,6 +314,16 @@ function launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, o
   });
 }
 
+function loadTicket(graphDir, ticket) {
+  const graph = readJsonBounded(path.join(graphDir, 'tickets.json'));
+  const row = graph && object(graph.tickets) ? graph.tickets[ticket] : undefined;
+  if (!object(row)) fail('UNKNOWN_TICKET', `ticket ${ticket} has no canonical graph entry in ${graphDir}; `
+    + 'for a ticket that belongs to another repository or to a graph kept in a linked project worktree, '
+    + 'pass --graph-dir <project>/.planning/graph of the project that owns it');
+  const rawState = readJsonBounded(path.join(graphDir, 'delivery-state.json')) || {};
+  return { graph, row, state: object(rawState) && object(rawState.tickets) ? rawState.tickets : rawState };
+}
+
 async function launch(argv, options = {}) {
   const args = parseLaunchArgs(argv);
   const cwd = options.cwd || process.cwd();
@@ -318,11 +332,7 @@ async function launch(argv, options = {}) {
   catch { return fail('USAGE', `worktree ${cwd} does not exist`); }
 
   const graphDir = resolveLaunchGraphDir({ worktree: worktreePath, explicitGraphDir: args.graphDir });
-  const graph = readJsonBounded(path.join(graphDir, 'tickets.json'));
-  const row = graph && object(graph.tickets) ? graph.tickets[args.ticket] : undefined;
-  if (!object(row)) fail('UNKNOWN_TICKET', `ticket ${args.ticket} has no canonical graph entry in ${graphDir}`);
-  const rawState = readJsonBounded(path.join(graphDir, 'delivery-state.json')) || {};
-  const state = object(rawState) && object(rawState.tickets) ? rawState.tickets : rawState;
+  const { graph, row, state } = loadTicket(graphDir, args.ticket);
 
   const computeFrontFn = options.computeFront || computeFront;
   const front = computeFrontFn(graph.tickets, state, options.frontOptions || {});
@@ -357,6 +367,9 @@ async function launch(argv, options = {}) {
     });
     return launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, options });
   }
+
+  try { (options.ensureDependencies || ensureDependencies)(worktreePath); }
+  catch (error) { fail(error.code || 'DEPENDENCIES_UNAVAILABLE', error.message.replace(/^worktree-deps: /, '')); }
 
   const planPath = path.resolve(projectRoot, row.plan);
   let planBytes;
@@ -423,15 +436,23 @@ function statusOnce(dispatchId, options = {}) {
   if (isLive) {
     return Object.freeze({
       dispatch_id: dispatchId, status: 'running', ticket: record.ticket, role: record.role, runtime: record.runtime,
+      boundary_store: record.boundary_store || null, boundary_store_status: 'pending', boundary_dispatch_id: null,
     });
   }
   const result = readResult(record.result);
+  const locations = (Array.isArray(result) ? result : [result]).filter(entry => typeof entry?.boundary_store === 'string'
+    && path.isAbsolute(entry.boundary_store));
+  const location = new Set(locations.map(entry => entry.boundary_store)).size === 1 ? locations[0] : null;
   return Object.freeze({
     dispatch_id: dispatchId,
     status: result ? 'exited-ok' : 'exited-failed',
     ticket: record.ticket,
     role: record.role,
     runtime: record.runtime,
+    boundary_store: location?.boundary_store || record.boundary_store || null,
+    boundary_store_status: location ? 'available' : 'pending',
+    run_id: location?.run_id || null, run_store: location?.run_store || null,
+    boundary_dispatch_id: location?.boundary_dispatch_id || location?.dispatch_id || location?.receipt?.dispatch_id || null,
     ...(result ? { result } : {}),
   });
 }
@@ -460,29 +481,90 @@ async function waitOnce(dispatchId, options = {}) {
       }
       return Object.freeze({ ...current, exit_code: EXIT_CODES[current.status] });
     }
-    const observedAt = clock();
-    const remaining = deadline - observedAt;
+    const remaining = deadline - clock();
     if (remaining <= 0) return Object.freeze({ ...current, exit_code: 3 });
     await sleep(Math.min(intervalMs, remaining));
-    // Only a real blocking running observation owns a parent poll. Absolute
-    // observation identity survives repeat waits; no per-call sequence resets.
-    const record = readRecord(dispatchStateDir(options), dispatchId);
-    const graphDir = record && record.graph_dir;
-    if (record && graphDir && options.waitScope) {
-      try {
-        const copied = readJsonBounded(path.join(dispatchStateDir(options), dispatchId, 'args.json'));
-        const scope = copied && copied.scope || options.waitScope || {};
-        overhead.recordWaitPoll(options.overheadRecorder || overhead.createRecorder(graphDir), {
-          observation_id: `deliver-dispatch:${dispatchId}:${record.started_at}:wait:${observedAt}`,
-          run_id: scope.run_id || dispatchId, dispatch_id: dispatchId,
-          role: record.role, runtime: record.runtime,
-          source: 'deliver-dispatch.waitOnce', pass_id: record.ticket,
-          counts: { polls: 1, model_turns: null, tool_calls: null, retries: null },
-          bytes: 0, estimated_tokens: null, provider_tokens: null,
-        });
-      } catch { /* best-effort telemetry must preserve the original wait outcome */ }
-    }
   }
+}
+
+function execStep(file, args, cwd) {
+  return execFileSync(file, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 });
+}
+
+function publish(argv, options = {}) {
+  const ticket = argv[0];
+  const boundary = ['--boundary-store', '--dispatch-id', '--artifact', '--artifact-digest'];
+  if (!ticket || ticket.startsWith('--') || boundary.some((name) => !flagValue(argv, name))) {
+    fail('USAGE', `usage: deliver-dispatch.cjs publish <ticket> ${boundary.map((name) => `${name} <v>`).join(' ')} [--graph-dir <d>]`);
+  }
+  const worktree = fs.realpathSync(options.cwd || process.cwd());
+  const graphDir = resolveLaunchGraphDir({ worktree, explicitGraphDir: flagValue(argv, '--graph-dir') });
+  const { graph, row, state } = loadTicket(graphDir, ticket);
+  const board = object(state[ticket]) ? state[ticket] : {};
+  const base = board.base;
+  if (typeof base !== 'string' || !base) fail('BASE_UNRESOLVED', `ticket ${ticket} has no live base on the delivery board`);
+  const branch = row.branch;
+  const repoArgs = board.repo ? ['--repo', board.repo] : [];
+  const checkout = object(board.repo_resolution) && board.repo_resolution.repository_root;
+  if (board.repo && !checkout) fail('PUBLISH_REFUSED', `ticket ${ticket} belongs to ${board.repo} but no checkout of it is resolved`);
+  const root = checkout || path.resolve(graphDir, '..', '..');
+  const projectRoot = path.resolve(graphDir, '..', '..');
+  const step = (name, file, args) => {
+    try { return (options.run || execStep)(file, args, worktree); } catch (error) {
+      return fail('PUBLISH_REFUSED', `${name} refused: ${`${error.stderr || ''}${error.stdout || ''}`.trim() || error.message}`);
+    }
+  };
+  const script = (name, args) => step(name, process.execPath, [path.join(__dirname, `${name}.cjs`), ...args]);
+  const gate = ['--worktree', worktree, '--base', base];
+  const artifact = ['--role', 'executor', '--ticket', ticket, ...gate, ...boundary.flatMap((name) => [name, flagValue(argv, name)])];
+  if (row.plan || row.file) artifact.push('--plan-path', path.resolve(projectRoot, row.plan || row.file));
+
+  const head = step('branch check', 'git', ['symbolic-ref', '--short', 'HEAD']).trim();
+  if (head !== branch) fail('PUBLISH_REFUSED', `branch check refused: the worktree is on ${head || 'a detached HEAD'}, the ticket branch is ${branch}`);
+  if (!step('did-work gate', 'git', ['log', '--oneline', `${base}..HEAD`]).trim()) fail('PUBLISH_REFUSED', `did-work gate refused: ${branch} has no commits beyond ${base}`);
+  script('scope-gate', [ticket, ...gate, '--graph', graphDir]);
+  script('comment-policy', ['check', ticket, ...gate, '--project-root', projectRoot, '--json']);
+  script('role-artifact', ['validate', ...artifact]);
+  fs.mkdirSync(dispatchStateDir(options), { recursive: true });
+  const outDir = fs.mkdtempSync(path.join(dispatchStateDir(options), `publish-${ticket}-`));
+  const bodyFile = path.join(outDir, 'pr-body.md');
+  const evidenceFile = path.join(outDir, 'evidence.md');
+  script('role-artifact', ['read', ...artifact, '--pr-body-out', bodyFile, '--evidence-out', evidenceFile]);
+  if (row.primary_parent && base === row.epic) script('base-merge', [ticket, ...gate, '--graph', graphDir]);
+
+  let title = `${ticket}: ${row.title}`;
+  if (prHygiene.applies({ root })) {
+    title = script('pr-hygiene', ['format', '--project-root', root, ...repoArgs, '--type', prHygiene.conventionalType(row.type),
+      ...(row.jira ? ['--jira', row.jira] : []), '--subject', row.title]).trim();
+    script('pr-hygiene', ['check', '--project-root', root, ...repoArgs, '--base', base, '--head', branch, '--title', title, '--body-file', bodyFile,
+      ...(row.jira ? ['--jira', row.jira] : []), '--json']);
+  } else if (fs.readFileSync(bodyFile, 'utf8').split('\n', 1)[0] !== `Ticket: ${ticket}`) {
+    fail('PUBLISH_REFUSED', `the validated PR body does not start with the marker "Ticket: ${ticket}"`);
+  }
+  script('publish-gate', ['--worktree', worktree, '--head', 'HEAD', '--managed', '--branch', branch,
+    '--ticket', ticket, '--base', base, '--project-root', projectRoot, '--graph', graphDir]);
+  script('install-shipyard-git-hook', ['--worktree', worktree, '--project-root', projectRoot, '--graph', graphDir]);
+  const labels = epicFlowBase(base, row, graph) ? [PDF_REVIEW_SKIP] : [];
+  for (const label of labels) ensureLabel(step, label, PDF_REVIEW_SKIP_DESCRIPTION, repoArgs);
+  step('push', 'git', ['push', '-u', 'origin', branch]);
+  const url = step('gh pr create', 'gh', ['pr', 'create', '--base', base, '--head', branch, '--draft', '--title', title, '--body-file', bodyFile,
+    ...labels.flatMap((label) => ['--label', label]), ...repoArgs]).trim();
+  const number = Number((/\/pull\/(\d+)\s*$/.exec(url) || [])[1]);
+  if (!number) fail('PUBLISH_REFUSED', `gh pr create returned no pull request number: ${url}`);
+  try { recordPr({ graphDir, ticket, number, head: branch, repo: board.repo }); } catch (error) {
+    fail('PUBLISH_REFUSED', `PR #${number} is already open; ledger not recorded: ${error.message}`);
+  }
+  step(`reviewers reinit (PR #${number} is already open and recorded)`, process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(number), ...repoArgs]);
+  return { ticket, pr: number, head: branch, base, url, evidence: evidenceFile };
+}
+
+function ensureLabel(step, label, description, repoArgs) {
+  const listed = step(`label ${label}`, 'gh', ['label', 'list', '--json', 'name', '--limit', '1000', ...repoArgs]);
+  let names;
+  try { names = JSON.parse(listed).map((entry) => entry.name); } catch (error) {
+    return fail('PUBLISH_REFUSED', `label ${label} refused: gh label list returned no label list: ${String(listed).trim() || error.message}`);
+  }
+  if (!names.includes(label)) step(`label ${label}`, 'gh', ['label', 'create', label, '--description', description, '--color', 'ededed', ...repoArgs]);
 }
 
 function flagValue(argv, name) {
@@ -503,10 +585,11 @@ function parseLaunchArgs(argv) {
   return { runtime, ticket, role, graphDir };
 }
 
-function buildFail(field, message) {
+function buildFail(field, message, hintCode) {
   const error = new Error(`deliver-dispatch: ${message}`);
   error.code = 'BUILD_REFUSED';
   error.field = field;
+  if (hintCode) error.details = { hint_code: hintCode };
   error.exitCode = 2;
   throw error;
 }
@@ -514,8 +597,8 @@ function buildFail(field, message) {
 function parseBuildArgs(argv) {
   const role = argv[0];
   const ticket = argv[1];
-  if (!['arch-review', 'code-review', 'ci-fix', 'review-fix', 'research', 'decomposition'].includes(role)) {
-    buildFail('--role', 'build role must be arch-review, code-review, ci-fix, review-fix, research, or decomposition');
+  if (!['arch-review', 'code-review', 'ci-fix', 'review-fix', 'drift-check', 'research', 'decomposition'].includes(role)) {
+    buildFail('--role', 'build role must be arch-review, code-review, ci-fix, review-fix, drift-check, research, or decomposition');
   }
   if (typeof ticket !== 'string' || !ticket.trim()) buildFail('<ticket>', 'build ticket or planning input is required');
   const args = { role, ticket, runtime: 'claude' };
@@ -590,17 +673,13 @@ function resolveBuildGraphDir(worktree, options, { optional = false } = {}) {
     try { return canonicalizeGraphDir(options.graphDir, worktree, 'flag'); }
     catch (error) { buildFail('--graph-dir', error.message.replace(/^deliver-dispatch: /, '')); }
   }
-  if (trackedAtHead(worktree, '.planning/graph/tickets.json')) {
-    try { return canonicalizeGraphDir(path.join(worktree, '.planning', 'graph'), worktree, 'worktree'); }
-    catch (error) { buildFail('graph', error.message.replace(/^deliver-dispatch: /, '')); }
-  }
   const resolved = resolveGraphDir([], worktree);
   // A planning build that precedes the first decomposition has no graph to find: decompose
   // is what creates it. Only that case may proceed graph-less; a graph that was named but is
   // missing, or one that exists but is invalid, still refuses.
   if (optional && resolved.how === 'none') return null;
   if (resolved.how === 'none' || !fs.existsSync(path.join(resolved.dir, 'tickets.json'))) {
-    buildFail('graph', `no canonical ticket graph found (looked in ${resolved.dir}); set SHIPYARD_GRAPH_DIR`);
+    buildFail('graph', `no canonical ticket graph found (looked in ${resolved.dir}); ${graphRemedy('--graph')}`);
   }
   try { return canonicalizeGraphDir(resolved.dir, worktree, resolved.how); }
   catch (error) { buildFail('graph', error.message.replace(/^deliver-dispatch: /, '')); }
@@ -637,7 +716,7 @@ function buildTicketContext(args, options) {
   const rawState = readJsonBounded(path.join(graphDir, 'delivery-state.json')) || {};
   const state = object(rawState) && object(rawState.tickets) ? rawState.tickets : rawState;
   const stateRow = object(state) && object(state[args.ticket]) ? state[args.ticket] : {};
-  return { worktree, graphDir, graph, row, projectRoot, planPath, stateRow, branch };
+  return { worktree, graphDir, graph, row, projectRoot, planPath, stateRow, state, branch };
 }
 
 function evidenceInput(worktree, value, field) {
@@ -648,10 +727,18 @@ function evidenceInput(worktree, value, field) {
   let stat;
   try { stat = fs.lstatSync(candidate); } catch { buildFail(field, `${field} file is unavailable: ${candidate}`); }
   if (!stat.isFile() || stat.isSymbolicLink()) buildFail(field, `${field} must be a regular non-symlink file`);
+  if (!realPath.startsWith(fs.realpathSync(worktree) + path.sep)) {
+    buildFail(field, `${field} must be inside the ticket worktree; copy the evidence there and rebuild the request`);
+  }
+  if (!stat.size) buildFail(field, `${field} must be nonempty`);
   if (stat.size > 8 * 1024 * 1024) buildFail(field, `${field} exceeds the 8388608-byte limit`);
   let bytes;
   try { bytes = fs.readFileSync(candidate); } catch { buildFail(field, `${field} file cannot be read: ${candidate}`); }
-  if (bytes.length !== stat.size) buildFail(field, `${field} changed while its digest was computed`);
+  const after = fs.lstatSync(candidate);
+  if (bytes.length !== stat.size || after.isSymbolicLink() || after.ino !== stat.ino || after.dev !== stat.dev
+    || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) {
+    buildFail(field, `${field} changed while its digest was computed`);
+  }
   return Object.freeze({ path: realPath, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
 }
 
@@ -763,7 +850,7 @@ function phasePlanningInputs(projectRoot, phase) {
   let names;
   try { names = fs.readdirSync(phaseRoot); }
   catch { return { requiredRefs: [], optionalRefs: [] }; }
-  const matches = names.filter((name) => /^\d+-/.test(name) && Number(name.split('-')[0]) === phase);
+  const matches = phaseDirectoryNames(projectRoot, names, phase);
   if (matches.length > 1) buildFail('--phase', `phase ${phase} has more than one planning directory`);
   if (!matches.length) return { requiredRefs: [], optionalRefs: [] };
   const directory = path.join(phaseRoot, matches[0]);
@@ -772,10 +859,13 @@ function phasePlanningInputs(projectRoot, phase) {
     buildFail('--phase', `phase ${phase} planning directory must be a regular directory`);
   }
   const phaseRelative = path.relative(projectRoot, directory);
-  return {
-    requiredRefs: optionalPlanningSources(projectRoot, [path.join(phaseRelative, `${phase}-CONTEXT.md`)]),
-    optionalRefs: optionalPlanningSources(projectRoot, [path.join(phaseRelative, `${phase}-RESEARCH.md`)]),
+  const refs = (kind) => {
+    let name;
+    try { name = resolvePhaseArtifact(directory, kind); }
+    catch (error) { buildFail('--phase', error.message.replace(/^planning-writer-lease: /, '')); }
+    return optionalPlanningSources(projectRoot, name ? [path.join(phaseRelative, name)] : []);
   };
+  return { requiredRefs: refs('CONTEXT'), optionalRefs: refs('RESEARCH') };
 }
 
 function decompositionPlanningInputs(projectRoot, inputId, phase, { graphless = false } = {}) {
@@ -955,7 +1045,6 @@ function buildPlanningRequest(args, options) {
           referencePath: 'inv-research',
           problemStatement: `Read ${refs[0].path} (sha256: ${refs[0].sha256}).`,
           sourceRefs,
-          artifactContract: 'planning.v1',
           artifactRoot: path.join(invPath, 'research'),
           artifactPaths: Object.fromEntries(RESEARCH_LINE_IDS.map((id) => [id, path.join(invPath, 'research', `${id}.md`)])),
           sourceRevision,
@@ -1070,16 +1159,65 @@ function buildPlanningRequest(args, options) {
   return request;
 }
 
+function driftBase(input, ticket) {
+  const { row, state } = input;
+  const board = object(state) ? state[ticket] : null;
+  const parent = row.primary_parent && object(state) ? state[row.primary_parent] : null;
+  if (row.primary_parent && object(parent) && parent.branch === row.pr_base && parent.status === 'merged') {
+    if (typeof parent.merged_into !== 'string' || !parent.merged_into.trim()) {
+      buildFail('base', `primary parent ${row.primary_parent} is merged without a destination`);
+    }
+    const base = mergedParentBase(row, board, parent);
+    if (!base) buildFail('base', `primary parent ${row.primary_parent} merged into ${parent.merged_into} outside a proven retired epic`);
+    return base;
+  }
+  if (typeof row.pr_base !== 'string' || !row.pr_base.trim()) buildFail('base', 'drift-check needs a canonical graph pr_base');
+  return row.primary_parent ? row.pr_base : rootTicketBase(row, board);
+}
+
+function buildDriftCheckRequest(args, input, signals) {
+  if (args.pr !== undefined) buildFail('--pr', '--pr is not valid for drift-check');
+  const expectedBase = driftBase(input, args.ticket);
+  const base = resolveBaseRef(input.worktree, expectedBase);
+  const scope = { run_id: `deliver-drift-${crypto.randomUUID()}`, ticket: args.ticket,
+    phase: phaseNumber(input.row.phase), worktree: input.worktree };
+  if (args.runtime === 'codex') {
+    const request = { scope: { ...scope, runtime: 'codex', provider: 'openai' }, graph_dir: input.graphDir,
+      role: 'drift-check', signals,
+      context: { prompt: `Judge whether ticket ${args.ticket}${input.row.title ? ` (${input.row.title})` : ''} still matches the codebase `
+        + `before an executor implements its delivered PLAN; its base is ${base}. Read only; change no source file.`,
+      plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(input.planPath)).digest('hex') } };
+    validateBuildRequest(args.role, ({ scope: _scope, graph_dir: _graphDir, ...value }) => codexHost.validateArgs(value), request);
+    return request;
+  }
+  const selection = pipelineConfig.resolveDispatch({ root: input.projectRoot, runtime: 'claude', role: 'drift-check', signals });
+  const request = {
+    schema: claudeHost.REQUEST_SCHEMA,
+    scope,
+    args: {
+      tickets: [{ id: args.ticket, planPath: input.planPath, baseRef: base, worktreePath: input.worktree,
+        model: selection.model, effort: selection.effort, signals }],
+      driftRefPath: 'drift-check',
+      baseRef: base,
+      recordCmd: `node ${path.join(__dirname, 'drift-record.cjs')}`,
+      graphDir: input.graphDir,
+    },
+  };
+  validateBuildRequest(args.role, (value) => claudeHost.validateRequest('drift-gate', value), request);
+  return request;
+}
+
 function claudeFixCandidate(args, input, evidence) {
   const isCi = args.role === 'ci-fix';
   const pr = args.pr || input.stateRow.pr;
-  if (!Number.isSafeInteger(pr) || pr < 1) buildFail('--pr', 'fix request needs --pr or a canonical delivery-state PR number');
+  if (!Number.isSafeInteger(pr) || pr < 1 || pr !== input.stateRow.pr) buildFail('--pr', 'fix request needs --pr or a canonical delivery-state PR number');
   const base = input.stateRow.base || input.stateRow.pr_base || input.row.pr_base;
   if (typeof base !== 'string' || !base.trim()) buildFail('base', 'fix request needs a canonical delivery-state base');
   return {
     schema: claudeHost.REQUEST_SCHEMA,
+    graph_dir: input.graphDir,
     scope: {
-      run_id: `deliver-build-${args.role}-${args.ticket}`,
+      run_id: `deliver-build-${args.role}-${crypto.randomUUID()}`,
       ticket: args.ticket,
       phase: phaseNumber(input.row.phase),
       worktree: input.worktree,
@@ -1098,6 +1236,8 @@ function claudeFixCandidate(args, input, evidence) {
         repo: input.row.repo || null,
         files_modified: input.row.files,
         ...(isCi ? { failureEvidence: evidence } : { reviewEvidence: evidence }),
+        expected_head: git(input.worktree, ['rev-parse', 'HEAD']),
+        plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(input.planPath)).digest('hex'),
       }],
     },
   };
@@ -1172,13 +1312,13 @@ function buildPhaseArchitectureRequest(args, options) {
   const live = requireArchitectureTarget({ ...input, row, branch, stateRow: {} }, args, options);
   const flow = require('./phase-code-review.cjs');
   const match = flow.matchEpicPullRequest({ graph: input.graph, state, live, repo, phase: args.phase });
-  if (args.role === 'code-review' && match.kind !== 'epic') buildFail('--pr',
-    `phase code review is ${match.kind}: ${match.reason || 'this PR is a ticket PR; the phase code review applies only to the phase epic PR'}. ` +
-    `The operator can set delivery_pipeline.code_review to "report" in ${path.join(input.projectRoot, '.planning/config.json')} for this PR (nothing is held in report mode); there is no override flag and no waiver record.`);
+  if (args.role === 'code-review' && match.kind !== 'epic') buildFail('--pr', flow.refusalText(match.kind,
+    match.reason || 'this PR is a ticket PR; the phase code review applies only to the phase epic PR',
+    { config_path: path.join(input.projectRoot, '.planning/config.json') }));
   if (args.role === 'arch-review') {
     const gate = flow.evaluateGate({ phase: args.phase, pr: args.pr, worktree: input.worktree,
       graphDir: input.graphDir, repo, live }, options);
-    if (!gate.ok) buildFail('--pr', gate.message);
+    if (!gate.ok) buildFail('--pr', gate.message, gate.state === 'limit' ? 'CODE_REVIEW_ROUND_LIMIT' : undefined);
   }
   const binding = require('./architecture-target.cjs').phaseBinding({ graph: input.graph, state,
     phase: args.phase, repository, repo, branch: match.branch || branch, pr: args.pr, head: live.headRefOid, base: live.baseRefOid });
@@ -1216,6 +1356,7 @@ function build(argv, options = {}) {
   const input = buildTicketContext(args, options);
   if (args.role === 'arch-review') requireArchitectureTarget(input, args, options);
   const signals = buildSignals(input.row);
+  if (args.role === 'drift-check') return buildDriftCheckRequest(args, input, signals);
   const evidence = args.failureFile
     ? evidenceInput(input.worktree, args.failureFile, '--failure-file')
     : args.reviewFile ? evidenceInput(input.worktree, args.reviewFile, '--review-file') : null;
@@ -1254,17 +1395,18 @@ function build(argv, options = {}) {
   if (args.runtime === 'claude') {
     const request = claudeFixCandidate(args, input, evidence);
     validateBuildRequest(args.role, (value) => claudeHost.validateRequest('fix-round', value), request);
-    buildFail('host contract', incompleteHostReason(args.runtime, args.role));
+    return request;
   }
 
-  if (args.role === 'review-fix' && args.runtime === 'codex') {
+  if (['review-fix', 'ci-fix'].includes(args.role) && args.runtime === 'codex') {
     const pr = args.pr || input.stateRow.pr;
     if (!evidence || !Number.isSafeInteger(pr) || pr < 1 || pr !== input.stateRow.pr)
-      buildFail('--pr', 'review-fix requires canonical PR and complete review evidence');
-    if (!evidence.path.startsWith(input.worktree + path.sep)) buildFail('--review-file', 'review evidence escapes worktree');
-    const request = { scope: { run_id: 'deliver-review-fix-' + crypto.randomUUID(), ticket: args.ticket,
+      buildFail('--pr', `${args.role} requires canonical PR and complete evidence`);
+    if (!evidence.path.startsWith(input.worktree + path.sep)) buildFail(args.role === 'ci-fix' ? '--failure-file' : '--review-file', 'evidence escapes worktree');
+    const request = { scope: { run_id: 'deliver-' + args.role + '-' + crypto.randomUUID(), ticket: args.ticket,
       phase: phaseNumber(input.row.phase), worktree: input.worktree, runtime: 'codex', provider: 'openai' },
-      graph_dir: input.graphDir, role: 'review-fix', signals: {}, context: { pr,
+      graph_dir: input.graphDir, role: args.role, signals: {}, context: { pr,
+        ...(args.role === 'ci-fix' ? { expected_head: git(input.worktree, ['rev-parse', 'HEAD']) } : {}),
         evidence_path: evidence.path, evidence_sha256: evidence.sha256,
         plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(input.planPath)).digest('hex') } };
     validateBuildRequest(args.role, ({ scope: _scope, graph_dir: _graphDir, ...value }) => codexHost.validateArgs(value), request);
@@ -1304,7 +1446,11 @@ async function main(argv = process.argv.slice(2), output = process.stdout, optio
     output.write(`${JSON.stringify(result)}\n`);
     return result.exit_code;
   }
-  return fail('USAGE', 'usage: deliver-dispatch.cjs build|launch|status|wait ...');
+  if (command === 'publish') {
+    output.write(`${JSON.stringify(publish(rest, options))}\n`);
+    return 0;
+  }
+  return fail('USAGE', 'usage: deliver-dispatch.cjs build|launch|status|wait|publish ...');
 }
 
 module.exports = Object.freeze({
@@ -1322,6 +1468,8 @@ module.exports = Object.freeze({
   launch,
   statusOnce,
   waitOnce,
+  publish,
+  PDF_REVIEW_SKIP,
   pidLive,
   dispatchStateDir,
   main,

@@ -9,7 +9,6 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const crypto = require('crypto');
 const { execFileSync, spawnSync } = require('child_process');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
 const { nativeModel, transcriptEvidence: testTranscriptEvidence } = require('./claude-test-evidence.cjs');
@@ -34,9 +33,6 @@ function project({ tickets, state, config, configRaw }) {
   fs.mkdirSync(graph, { recursive: true });
   fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets, epics: {} }));
   fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify(state));
-  const coverageRoot = path.join(root, 'coverage-state');
-  fs.mkdirSync(coverageRoot, { mode: 0o700 });
-  fs.writeFileSync(path.join(coverageRoot, 'coverage.key'), crypto.randomBytes(32), { mode: 0o600 });
   fs.writeFileSync(
     path.join(root, '.planning', 'config.json'),
     configRaw !== undefined ? configRaw : JSON.stringify(config || { pipeline: {} })
@@ -51,7 +47,7 @@ function run(root, args, opts = {}) {
     // The merge path re-reads the PR from LIVE GitHub by design, so every case
     // past the pre-gh refusals needs a `gh` on PATH that answers. `stubGh`
     // below builds one; the cases that must stay hermetic pass the deny-all.
-    env: { ...process.env, SHIPYARD_COVERAGE_ROOT: path.join(root, 'coverage-state'), ...(opts.env || {}) },
+    env: { ...process.env, ...(opts.env || {}) },
   });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
@@ -683,15 +679,15 @@ test('foreign integration lookup uses planning Git identity and keeps checkout a
   const artifactModule = path.join(path.dirname(SENTINEL),'role-artifact.cjs');
   fs.writeFileSync(preload, `const fs=require('fs'),target=${JSON.stringify(artifactModule)};
 const original=require(target);
-const observe=(role,input)=>{fs.appendFileSync(${JSON.stringify(observed)},JSON.stringify({role,input})+'\\n');return role==='integration'||process.env.STUB_ARCHITECTURE_MISSING==='1'?null:{authenticated:true,verdict:'conform'};};
-require.cache[require.resolve(target)].exports={...original,currentArchitectureVerdict:input=>observe('architecture',input),currentIntegrationVerdict:input=>observe('integration',input)};`);
+const observe=(role,input)=>{fs.appendFileSync(${JSON.stringify(observed)},JSON.stringify({role,input})+'\\n');return process.env.STUB_ARCHITECTURE_MISSING==='1'?null:{authenticated:true,verdict:'conform'};};
+require.cache[require.resolve(target)].exports={...original,currentArchitectureVerdict:input=>observe('architecture',input)};`);
   const env = onPath(stubGh(), {STUB_BASE:'main',STUB_BASE_OID:'c'.repeat(40),STUB_HEAD:'ticket/T-FR',STUB_PR:'9',STUB_HEAD_OID:'a'.repeat(40),STUB_ARCHITECTURE_MISSING:'0',NODE_OPTIONS:'--require=' + preload});
   const result = run(root,['merge','T-FR','--json','--dry-run'],{env});
   assert.strictEqual(result.status,0,result.stderr);
   assert.ok(fs.existsSync(observed),result.stdout);
   const observations = () => fs.readFileSync(observed,'utf8').trim().split('\n').map(JSON.parse);
   const inputs = observations();
-  assert.deepStrictEqual(inputs.map(({role})=>role),['architecture','integration']);
+  assert.deepStrictEqual(inputs.map(({role})=>role),['architecture']);
   for (const {input} of inputs) {
     assert.strictEqual(input.worktreePath,fs.realpathSync(root));
     assert.strictEqual(input.repo,repo);
@@ -709,7 +705,7 @@ require.cache[require.resolve(target)].exports={...original,currentArchitectureV
   fs.unlinkSync(observed);
   const unavailableRole = run(root,['merge','T-FR','--json','--dry-run'],{env:{...env,STUB_ARCHITECTURE_MISSING:'1'}});
   assert.strictEqual(unavailableRole.status,0,unavailableRole.stderr);
-  assert.deepStrictEqual(observations().map(({role})=>role),['architecture','integration']);
+  assert.deepStrictEqual(observations().map(({role})=>role),['architecture']);
   const roleRow = JSON.parse(unavailableRole.stdout).results[0];
   assert.strictEqual(roleRow.merged,false);
   assert.strictEqual(roleRow.would_merge,undefined);
@@ -1617,7 +1613,7 @@ test('an observed branch from another repository remains outside the stack', () 
   assert.ok(r.blockers.some((b) => /outside the stack/.test(b)), r.blockers.join('; '));
 });
 
-suite('base freshness is measured in the ticket\'s OWN repository, and an unknown answer refuses');
+suite('a base that moved on does not refuse a merge inside the stack');
 
 // External audit 2026-09-07, F06. `behindBy` ran `gh api repos/{owner}/{repo}/…
 // --repo <o/n>`: `gh api` does not accept `--repo`, and the placeholders resolve
@@ -1634,26 +1630,15 @@ const foreignMerge = (env) => JSON.parse(run(foreignRoot(), ['merge', 'T-FR', '-
   env: onPath(stubGh(), { STUB_BASE: 'epic/24-x', STUB_HEAD: 'ticket/T-FR', STUB_PR: '9', ...env }),
 }).stdout).results[0];
 
-test('the compare is repo-qualified and passes no --repo flag', () => {
+test('a branch behind its epic base still merges and no compare is asked', () => {
   const log = logFile('compare');
-  const r = foreignMerge({ STUB_LOG: log });
+  const r = foreignMerge({ STUB_LOG: log, STUB_BEHIND: '3' });
   assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
-  const cmp = callsIn(log).find((c) => c.startsWith('api repos/') && c.includes('/compare/'));
-  assert.ok(cmp, callsIn(log).join(' | '));
-  assert.ok(cmp.startsWith('api repos/acme/other/compare/'), `the ticket's own repo, not {owner}/{repo}: ${cmp}`);
-  assert.ok(!/--repo/.test(cmp), `gh api does not accept --repo: ${cmp}`);
+  assert.ok(!callsIn(log).some((c) => c.includes('/compare/')), callsIn(log).join(' | '));
 });
 
-test('a compare gh cannot answer refuses the merge instead of reading as "not behind"', () => {
-  const r = foreignMerge({ STUB_COMPARE_FAIL: '1' });
-  assert.strictEqual(r.merged, false);
-  assert.strictEqual(r.would_merge, undefined);
-  assert.ok(r.blockers.some((b) => /base freshness unproven/.test(b)), r.blockers.join('; '));
-  assert.ok(r.blockers.some((b) => /404/.test(b)), 'the gh error itself, or the reason is unactionable');
-});
-
-test('GitHub\'s own BEHIND verdict still refuses when the compare cannot be read', () => {
-  const r = foreignMerge({ STUB_COMPARE_FAIL: '1', STUB_MERGE_STATE: 'BEHIND' });
+test('GitHub\'s own BEHIND verdict still refuses the merge', () => {
+  const r = foreignMerge({ STUB_MERGE_STATE: 'BEHIND' });
   assert.strictEqual(r.would_merge, undefined);
   assert.ok(r.blockers.some((b) => /the base moved/.test(b)), r.blockers.join('; '));
 });
@@ -1982,13 +1967,26 @@ test('mergeStateStatus BEHIND is an actionable base-merge naming the script', ()
   assert.strictEqual(d.actionable_count, 1, 'the guard can do this one now');
 });
 
-test('a stale-but-clean branch is caught by the compare, which reports how far', () => {
+const mainDuty = (extra, gh = stubGh()) => JSON.parse(run(project({
+  tickets: { 'T-BM': { branch: 'ticket/T-BM', epic: 'epic/24-x' } },
+  state: { 'T-BM': { status: 'pr-open', pr: 9, draft: false, checks: checks(), gate: conform,
+    pr_base: 'main', integration_branch: 'main', epic: 'epic/24-x', branch: 'ticket/T-BM' } },
+  config: epicConfig,
+}), ['duty', '--json'], {
+  env: onPath(gh, { STUB_BASE: 'main', STUB_HEAD: 'ticket/T-BM', STUB_PR: '9', ...extra }),
+}).stdout).items[0];
+
+test('a stale-but-clean branch is caught by the compare only where it targets the integration branch', () => {
   // GitHub only says BEHIND where branch protection requires up-to-date
   // branches; everywhere else a stale branch reports CLEAN.
-  const i = bmDuty({ STUB_BEHIND: '3' }).items[0];
-  assert.strictEqual(i.action, 'base-merge', i.why);
-  assert.strictEqual(i.behind_by, 3);
-  assert.ok(/3 commit/.test(i.why), i.why);
+  const log = logFile('duty');
+  const stack = bmDuty({ STUB_BEHIND: '3', STUB_LOG: log }).items[0];
+  assert.notStrictEqual(stack.action, 'base-merge', stack.why);
+  assert.ok(!callsIn(log).some((c) => c.includes('/compare/')), callsIn(log).join(' | '));
+  const main = mainDuty({ STUB_BEHIND: '3' });
+  assert.strictEqual(main.action, 'base-merge', main.why);
+  assert.strictEqual(main.behind_by, 3);
+  assert.ok(/3 commit/.test(main.why), main.why);
 });
 
 test('DIRTY names the conflicts instead of a commit count', () => {
@@ -1997,10 +1995,17 @@ test('DIRTY names the conflicts instead of a commit count', () => {
   assert.ok(/conflict/.test(i.why), i.why);
 });
 
-test('an up-to-date branch still merges, and says the base was checked', () => {
+test('an up-to-date branch still merges, and a stacked one does not claim a base check it skipped', () => {
   const i = bmDuty().items[0];
   assert.strictEqual(i.action, 'merge', i.why);
-  assert.strictEqual(i.base_check, 'clean');
+  assert.strictEqual(i.base_check, 'unknown');
+  assert.strictEqual(mainDuty({ STUB_BEHIND: '0' }).base_check, 'clean');
+});
+
+test('an unreadable compare for a PR into the integration branch is unknown, not zero behind', () => {
+  const i = mainDuty({ STUB_COMPARE_FAIL: '1' });
+  assert.strictEqual(i.base_check, 'unknown');
+  assert.notStrictEqual(i.action, 'base-merge', i.why);
 });
 
 test('a base freshness gh could not answer falls through rather than inventing work', () => {
@@ -2279,8 +2284,6 @@ test('an ABSENT config is untouched by all of this — the defaults still apply'
   fs.mkdirSync(path.join(root, '.planning', 'graph'), { recursive: true });
   fs.writeFileSync(path.join(root, '.planning', 'graph', 'tickets.json'), JSON.stringify({ tickets: cfgTickets, epics: {} }));
   fs.writeFileSync(path.join(root, '.planning', 'graph', 'delivery-state.json'), JSON.stringify(cfgState));
-  fs.mkdirSync(path.join(root, 'coverage-state'), { mode: 0o700 });
-  fs.writeFileSync(path.join(root, 'coverage-state', 'coverage.key'), crypto.randomBytes(32), { mode: 0o600 });
   const r = JSON.parse(run(root, ['merge', 'T-OK', '--json', '--dry-run'], { env: cfgEnv() }).stdout).results[0];
   assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
 });
@@ -2338,163 +2341,6 @@ test('GitHub BLOCKED still refuses when stale bot evidence is ignorable', () => 
   assert.match(result.blockers.join('; '), /BLOCKED/);
   assert.strictEqual(result.merged, false);
   assert.strictEqual(fs.existsSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl')), false);
-});
-
-suite('merge — sealed conveyor coverage');
-
-function coverageMergeFixture({ signTicket = false } = {}) {
-  const root = project({ tickets: { 'T-43-19': { repo: 'acme/demo', phase: 43,
-    branch: 'ticket/T-43-19', epic: 'epic/43-x' } },
-  state: { 'T-43-19': { ...openGreen(19, 'ticket/T-43-19', 'epic/43-x'),
-    repo: 'acme/demo', epic: 'epic/43-x' } }, config: epicConfig });
-  const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-coverage-checkout-'));
-  const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-coverage-origin-'));
-  roots.push(checkout, origin);
-  gitIn(origin, ['init', '--bare', '-q']);
-  gitIn(checkout, ['init', '-q', '-b', 'main']);
-  gitIn(checkout, ['config', 'user.email', 'sentinel@example.test']);
-  gitIn(checkout, ['config', 'user.name', 'Sentinel Fixture']);
-  gitIn(checkout, ['remote', 'add', 'origin', origin]);
-  writeIn(checkout, 'base.txt', 'base\n');
-  gitIn(checkout, ['add', '.']); gitIn(checkout, ['commit', '-qm', 'base']);
-  gitIn(checkout, ['checkout', '-qb', 'epic/43-x']);
-  writeIn(checkout, 'sibling.txt', 'sibling squash\n');
-  gitIn(checkout, ['add', '.']); gitIn(checkout, ['commit', '-qm', 'sibling squash']);
-  gitIn(checkout, ['checkout', '-qb', 'ticket/T-43-19']);
-  if (signTicket) {
-    const key = path.join(root, 'signing-key');
-    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
-    gitIn(checkout, ['config', 'gpg.format', 'ssh']);
-    gitIn(checkout, ['config', 'user.signingkey', key]);
-  }
-  writeIn(checkout, 'ticket.txt', 'ticket\n');
-  gitIn(checkout, ['add', '.']); gitIn(checkout, ['commit', ...(signTicket ? ['-S'] : []), '-qm', 'ticket work']);
-  const ticketCommit = gitIn(checkout, ['rev-parse', 'HEAD']);
-  gitIn(checkout, ['push', '-q', 'origin', 'epic/43-x', 'ticket/T-43-19']);
-  const configFile = path.join(root, '.planning', 'config.json');
-  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  config.pipeline.repos = { 'acme/demo': checkout };
-  fs.writeFileSync(configFile, JSON.stringify(config));
-  const coverage = require('../../plugins/delivery-pipeline/scripts/conveyor-coverage.cjs');
-  const coverageRoot = path.join(root, 'coverage-state');
-  const writer = coverage.createCoverageWriter({ root: coverageRoot });
-  const record = (commit) => writer.record({ commit, repo: 'acme/demo', ticket: 'T-43-19',
-    parents: gitIn(checkout, ['show', '-s', '--format=%P', commit]).split(' ').filter(Boolean),
-    tree: gitIn(checkout, ['show', '-s', '--format=%T', commit]), kind: 'base-merge', worktree: checkout,
-    base_merge: { base: 'epic/43-x', requested_base: 'epic/43-x', taken_from_base: [] } });
-  const marker = () => coverage.ensureRolloutMarker({ recorded_at: '2026-09-29T12:00:00Z',
-    repo: 'acme/demo', repository_id: coverage.repositoryIdentity(checkout), root: coverageRoot });
-  const merge = (extra = {}) => {
-    const log = logFile('coverage-merge');
-    const env = onPath(stubGh(), { STUB_BASE: 'epic/43-x', STUB_HEAD: 'ticket/T-43-19',
-      STUB_PR: '19', STUB_HEAD_OID: ticketCommit, STUB_TRAILER_HEAD: ticketCommit,
-      STUB_LOG: log, ...extra });
-    const result = JSON.parse(run(root, ['merge', 'T-43-19', '--json'], { env }).stdout).results[0];
-    return { result, calls: callsIn(log) };
-  };
-  const journal = () => {
-    const file = path.join(root, '.planning', 'graph', 'delivery-log.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(JSON.parse) : [];
-  };
-  return { root, checkout, origin, ticketCommit, record, marker, merge, journal, coverageRoot };
-}
-
-test('a post-rollout hand commit refuses with the first commit and the fixer command', () => {
-  const f = coverageMergeFixture({ signTicket: true });
-  assert.match(gitIn(f.checkout, ['cat-file', '-p', f.ticketCommit]), /gpgsig -----BEGIN SSH SIGNATURE-----/);
-  f.marker();
-  const { result, calls } = f.merge();
-  assert.strictEqual(result.merged, false);
-  assert.match(result.blockers.join('; '), new RegExp(f.ticketCommit));
-  assert.match(result.blockers.join('; '), /deliver-dispatch\.cjs build ci-fix\|review-fix/);
-  assert.ok(!calls.some((call) => call.startsWith('pr merge ')));
-  assert.strictEqual(f.journal().filter((row) => row.event === 'merge_gate_uncovered')[0].commit, f.ticketCommit);
-});
-
-test('covered post-rollout commit merges while sibling squashes on the base need no record', () => {
-  const f = coverageMergeFixture();
-  f.record(f.ticketCommit);
-  f.marker();
-  const covered = f.merge();
-  assert.strictEqual(covered.result.merged, true, covered.result.blockers.join('; '));
-  assert.strictEqual(f.journal().find((row) => row.event === 'merge').coverage, 'chain');
-});
-
-test('a pre-rollout PR with a hand commit merges and journals legacy once', () => {
-  const f = coverageMergeFixture();
-  f.marker();
-  const old = { STUB_CREATED_AT: '2026-09-28T12:00:00Z' };
-  assert.strictEqual(f.merge(old).result.merged, true);
-  assert.strictEqual(f.merge(old).result.merged, true);
-  assert.strictEqual(f.journal().filter((row) => row.event === 'merge_gate_legacy').length, 1);
-});
-
-test('a readable store without a marker keeps the legacy merge rule', () => {
-  const f = coverageMergeFixture();
-  const { result } = f.merge();
-  assert.strictEqual(result.merged, true, result.blockers.join('; '));
-  assert.strictEqual(f.journal().find((row) => row.event === 'merge').coverage, 'legacy');
-  assert.strictEqual(f.journal().filter((row) => row.event === 'merge_gate_legacy').length, 1);
-});
-
-test('post-rollout missing checkout refuses with the remedy and checkout hint', () => {
-  const f = coverageMergeFixture();
-  f.marker();
-  const configFile = path.join(f.root, '.planning', 'config.json');
-  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  config.pipeline.repos['acme/demo'] = path.join(f.root, 'missing-checkout');
-  fs.writeFileSync(configFile, JSON.stringify(config));
-  const { result, calls } = f.merge();
-  assert.strictEqual(result.merged, false);
-  assert.match(result.blockers.join('; '), /local checkout/);
-  assert.match(result.blockers.join('; '), /deliver-dispatch\.cjs/);
-  assert.ok(!calls.some((call) => call.startsWith('pr merge ')));
-});
-
-test('post-rollout unreadable Git chain refuses with the remedy and checkout hint', () => {
-  const f = coverageMergeFixture();
-  f.marker();
-  gitIn(f.checkout, ['remote', 'set-url', 'origin', path.join(f.root, 'missing-origin')]);
-  const { result, calls } = f.merge();
-  assert.strictEqual(result.merged, false);
-  assert.match(result.blockers.join('; '), /coverage base could not be fetched/);
-  assert.match(result.blockers.join('; '), /local checkout and state root/);
-  assert.match(result.blockers.join('; '), /deliver-dispatch\.cjs/);
-  assert.ok(!calls.some((call) => call.startsWith('pr merge ')));
-});
-
-test('an unrecorded hand resolution of a base merge refuses', () => {
-  const f = coverageMergeFixture();
-  f.record(f.ticketCommit);
-  writeIn(f.checkout, 'base.txt', 'ticket edition\n');
-  gitIn(f.checkout, ['add', '.']); gitIn(f.checkout, ['commit', '-qm', 'ticket edition']);
-  f.record(gitIn(f.checkout, ['rev-parse', 'HEAD']));
-  gitIn(f.checkout, ['checkout', '-q', 'epic/43-x']);
-  writeIn(f.checkout, 'base.txt', 'epic edition\n');
-  gitIn(f.checkout, ['add', '.']); gitIn(f.checkout, ['commit', '-qm', 'epic edition']);
-  gitIn(f.checkout, ['push', '-q', 'origin', 'epic/43-x']);
-  gitIn(f.checkout, ['checkout', '-q', 'ticket/T-43-19']);
-  const conflict = spawnSync('git', ['merge', '--no-ff', 'epic/43-x'], { cwd: f.checkout, encoding: 'utf8' });
-  assert.notStrictEqual(conflict.status, 0, 'the merge must need a hand resolution');
-  writeIn(f.checkout, 'base.txt', 'hand resolution\n');
-  gitIn(f.checkout, ['add', '.']); gitIn(f.checkout, ['commit', '-qm', 'hand base-merge resolution']);
-  const resolution = gitIn(f.checkout, ['rev-parse', 'HEAD']);
-  gitIn(f.checkout, ['push', '-q', 'origin', 'ticket/T-43-19']);
-  f.marker();
-  const { result } = f.merge({ STUB_HEAD_OID: resolution, STUB_TRAILER_HEAD: resolution });
-  assert.strictEqual(result.merged, false);
-  assert.match(result.blockers.join('; '), new RegExp(resolution));
-  assert.match(result.blockers.join('; '), /hand base-merge resolution/);
-});
-
-test('a missing state root or tampered marker refuses instead of becoming legacy', () => {
-  const f = coverageMergeFixture();
-  f.marker();
-  const markerFile = path.join(f.coverageRoot, 'rollout-markers', 'acme%2Fdemo.json');
-  fs.writeFileSync(markerFile, '{}');
-  assert.match(f.merge().result.blockers.join('; '), /coverage|marker|checkout/i);
-  fs.rmSync(f.coverageRoot, { recursive: true });
-  assert.match(f.merge().result.blockers.join('; '), /coverage|state root|checkout/i);
 });
 
 for (const r of roots) {

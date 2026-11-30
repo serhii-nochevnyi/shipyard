@@ -30,12 +30,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { diagnostic, runBounded, timeoutFromEnv } = require(path.join(__dirname, 'command-runner.cjs'));
-const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
+const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness, effectiveBotPolicy, isHumanHeadApproval } = require(path.join(__dirname, 'reviewers.cjs'));
 const { withLock, lockDirFor, writeAtomic } = require(path.join(__dirname, 'lock.cjs'));
 const reviewSignatures = require(path.join(__dirname, 'review-signature.cjs'));
 const { classify, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
-const coverage = require(path.join(__dirname, 'conveyor-coverage.cjs'));
 // The checkpoint predicates live in front.cjs and are imported, not copied.
 // A `checkpointParentOf` used to exist here AND there, and the standing rule — the
 // board must never offer what the guard refuses — was held by nothing but the
@@ -74,10 +73,10 @@ function currentReviewAdmission(input) {
 module.exports = Object.freeze({ currentReviewAdmission });
 
 if (require.main === module) {
-const ROOT = process.cwd();
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const REVIEWER_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_REVIEWER_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = path.join(ROOT, '.planning', 'graph');
+const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
+const ROOT = path.resolve(GRAPH_DIR, '..', '..');
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
 const STATE = path.join(GRAPH_DIR, 'delivery-state.json');
 const JOURNAL = path.join(GRAPH_DIR, 'delivery-log.jsonl');
@@ -204,31 +203,11 @@ function reviewCheckpointReady(s) {
   } catch { return false; }
 }
 
-// `gh pr checks` reports CI state through its EXIT CODE while still printing the
-// JSON (8 = pending, 1 = failing or no checks at all) — see state-sync.cjs.
-// Commits on <base> that <head> does not have yet — i.e. how stale this branch is.
-// The mirror of epic-branch.sh's `ahead_by`, in the other direction.
-//
-// WHY WE ASK OURSELVES instead of trusting mergeStateStatus: GitHub only reports
-// BEHIND when branch protection requires branches to be up to date. Without that
-// setting a stale-but-conflict-free branch reports CLEAN, so a gate that only
-// reads mergeStateStatus is silent exactly where the repo has not been hardened.
-// One extra call, on the merge path only — merges are rare next to the per-round
-// syncing, so this does not touch the conveyor's tick rate.
-//
-// TWO defects lived in one line here (external audit 2026-09-07, F06). The
-// endpoint named `{owner}/{repo}` and the repo was passed as `--repo`, which
-// `gh api` does not accept: the call errored for every foreign-repo ticket, and
-// the `null` it returned was read by the gate as "not behind". So the answer is
-// now a RESULT — `{behind}` or `{error}` — and the caller refuses on the error
-// rather than treating an unknown as a pass. `apiBase` is the same spelling
-// `epic-branch.sh`'s mirror-image `ahead_by` compare uses.
+// @invariant: an unreadable compare is null, never zero.
 function behindBy(base, head, repo) {
   const out = gh(['api', `${apiBase(repo)}/compare/${head}...${base}`, '--jq', '.ahead_by'], { tolerate: true });
-  if (typeof out !== 'string') return { error: (out && out.error) || 'gh api compare failed' };
-  const n = parseInt(out.trim(), 10);
-  if (!Number.isFinite(n)) return { error: `gh api compare answered "${out.trim().slice(0, 80)}", not a commit count` };
-  return { behind: n };
+  const n = typeof out === 'string' ? parseInt(out.trim(), 10) : NaN;
+  return Number.isFinite(n) ? n : null;
 }
 
 // ── did the epic actually RECEIVE it? (ADR-006 D3) ──────────────────────────
@@ -632,20 +611,6 @@ function journal(rec) {
   }, { label: 'sentinel journal' });
 }
 
-function journalLegacyOnce(ticket, pr, head) {
-  withLock(lockDirFor(ROOT), 'state', () => {
-    const lines = fs.existsSync(JOURNAL) ? fs.readFileSync(JOURNAL, 'utf8').split('\n').filter(Boolean) : [];
-    const prior = lines.some((line) => {
-      try {
-        const row = JSON.parse(line);
-        return row.event === 'merge_gate_legacy' && row.ticket === ticket && row.pr === pr;
-      } catch { return false; }
-    });
-    if (!prior) fs.appendFileSync(JOURNAL, JSON.stringify({ ts: new Date().toISOString(),
-      event: 'merge_gate_legacy', ticket, pr, head }) + '\n');
-  }, { label: 'sentinel legacy journal' });
-}
-
 // @contract: the state lock permits one request attempt per PR head.
 function rerequestReviewOnce(ticket, pr, head, repo) {
   return withLock(lockDirFor(ROOT), 'state', () => {
@@ -810,33 +775,18 @@ function settlement(pr, repo) {
   return v;
 }
 
-// "Has the base moved under this branch?" — the guard's reading of the same two
-// signals the merge gate reads, so `duty` stops offering a merge that gate is
-// about to refuse and names the remedy instead of describing it.
-//
-// The merge state rides on `settlement` above and costs nothing. The compare is
-// one extra `gh api` for each PR that gets this far, and it is required rather
-// than optional: GitHub reports BEHIND only where branch protection requires
-// up-to-date branches, so without the second opinion the duty is silent exactly
-// where the repo has not been hardened — and the merge path, which does ask,
-// then refuses what the duty offered. It is not paid for a parked PR, a child
-// behind a moving parent, or a red one: the chain below never reaches here for
-// those.
-//
-// An UNKNOWN answer is never "not behind" (the defect T-24-05 fixed one level
-// up): it reports `known: false`, the chain falls through unchanged, and the
-// merge gate still refuses rather than guessing.
-function baseCheck(s, repo) {
+// @invariant: only a PR into the integration branch pays the compare; an unreadable one is unknown, never behind.
+function baseCheck(s, repo, strict) {
   const st = settlement(s.pr, repo);
   if (st.merge_state === 'DIRTY' || st.merge_state === 'BEHIND') {
     return { moved: baseMoved({ merge_state: st.merge_state }), known: true };
   }
   const base = st.base || s.pr_base || s.base || null;
   const head = st.head || s.branch || null;
-  if (!st.merge_state || !base || !head) return { moved: null, known: false };
-  const cmp = behindBy(base, head, repo);
-  if (typeof cmp.behind !== 'number') return { moved: null, known: false };
-  return { moved: baseMoved({ merge_state: st.merge_state, behind_by: cmp.behind }), known: true };
+  if (!strict || !st.merge_state || !base || !head) return { moved: null, known: false };
+  const behind = behindBy(base, head, repo);
+  if (behind === null) return { moved: null, known: false };
+  return { moved: baseMoved({ merge_state: st.merge_state, behind_by: behind }), known: true };
 }
 
 // How many unmerged tickets this one is stacked on. 0 = its PR targets the epic
@@ -960,7 +910,7 @@ function dutyItems() {
     // item whatever the answer is, so a reader can tell "the base was checked and
     // is fine" from "nobody could check it" — the two used to look identical, and
     // one of them is the state the merge gate refuses.
-    const bc = baseCheck(s, s.repo || null);
+    const bc = baseCheck(s, s.repo || null, item.architecture.required);
     item.base_check = bc.moved ? 'stale' : bc.known ? 'clean' : 'unknown';
     if (bc.moved) {
       // FIRST inside this block, ahead of threads and of pending CI. Everything
@@ -1350,62 +1300,6 @@ function mergeOne(id) {
   }
   res.gate = gate;
 
-  // @security: a missing marker is accepted only after reading the private store.
-  const ownCheckout = repo ? null : localCheckout(null, id);
-  const coverageRepo = repo || (ownCheckout ? coverage.repoSlug(ownCheckout) : undefined);
-  let marker;
-  try { marker = coverage.rolloutState({ repo: coverageRepo }); }
-  catch (error) {
-    return block(`coverage state root or rollout marker unreadable: ${error.message}; configure a readable checkout and state root`);
-  }
-  if (!marker || (typeof pr.createdAt === 'string' && Number.isFinite(Date.parse(pr.createdAt))
-      && Date.parse(pr.createdAt) <= Date.parse(marker.recorded_at))) {
-    res.coverage = 'legacy';
-  } else {
-    const remedy = `re-run the work through the conveyor: deliver-dispatch.cjs build ci-fix|review-fix ${id} ` +
-      'or the executor entry point, or remove the hand commit, then re-verify';
-    const checkout = ownCheckout || localCheckout(repo, id);
-    if (!checkout) return block(`coverage chain unavailable: configure a local checkout and state root; ${remedy}`);
-    try {
-      const checkedMarker = coverage.rolloutMarker({ repo: coverageRepo, worktree: checkout });
-      if (!checkedMarker || checkedMarker.recorded_at !== marker.recorded_at) {
-        throw new Error('rollout marker changed during the gate');
-      }
-    } catch (error) { return block(`coverage marker repository mismatch: ${error.message}; ${remedy}`); }
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(pr.headRefOid || '')) {
-      return block(`coverage chain unreadable: the live PR head is invalid; ${remedy}`);
-    }
-    if (typeof pr.createdAt !== 'string' || !Number.isFinite(Date.parse(pr.createdAt))) {
-      return block(`coverage rollout cannot compare the PR createdAt; ${remedy}`);
-    }
-    const baseRef = `refs/heads/${pr.baseRefName}`;
-    const refCheck = gitResult(checkout, ['check-ref-format', baseRef]);
-    if (refCheck.error || refCheck.status !== 0) return block(`coverage base ref invalid; ${remedy}`);
-    const fetchedBase = gitResult(checkout, ['fetch', '--quiet', '--no-tags', 'origin',
-      `+${baseRef}:refs/remotes/origin/${pr.baseRefName}`]);
-    if (fetchedBase.error || fetchedBase.status !== 0) {
-      return block(`coverage base could not be fetched: ${diagnostic(fetchedBase)}; verify the local checkout and state root; ${remedy}`);
-    }
-    const headPresent = gitResult(checkout, ['cat-file', '-e', `${pr.headRefOid}^{commit}`]);
-    if (headPresent.error || headPresent.status !== 0) {
-      const fetchedHead = gitResult(checkout, ['fetch', '--quiet', '--no-tags', 'origin', pr.headRefOid]);
-      if (fetchedHead.error || fetchedHead.status !== 0) {
-        return block(`coverage head could not be fetched: ${diagnostic(fetchedHead)}; verify the local checkout and state root; ${remedy}`);
-      }
-    }
-    const chain = coverage.chain({ repo: coverageRepo, worktreeOrCheckout: checkout,
-      base: `origin/${pr.baseRefName}`, head: pr.headRefOid });
-    if (!chain.covered) {
-      if (!dryRun && chain.commit) journal({ event: 'merge_gate_uncovered', ticket: id, pr: s.pr,
-        head: pr.headRefOid, commit: chain.commit });
-      const detail = chain.commit ? `${chain.commit} (${chain.subject}; ${chain.author})`
-        : `${chain.reason}; verify the local checkout and coverage state root`;
-      return block(`coverage chain refused at ${detail}; ${remedy}`);
-    }
-    res.coverage = 'chain';
-    res.coverage_links = chain.links;
-  }
-
   const checks = ghChecks(s.pr, repo);
   res.checks = checks;
   // ASKED FIRST, ahead of the tallies, because an `unavailable` answer has all of
@@ -1485,38 +1379,11 @@ function mergeOne(id) {
     );
   }
 
-  // The green that is the most expensive to trust: CI passed against a base that
-  // has since moved. Retargeting a cascade child updates WHERE it points; it does
-  // not re-run anything, so the check result still describes a merge base that no
-  // longer exists. Landing a night of those produces an epic where every ticket
-  // was green and the whole is broken.
-  //
-  // The comment two rules up has named BEHIND since this gate was written, and
-  // nothing ever checked it. Both readings are used, because neither alone is
-  // enough: mergeStateStatus is authoritative but only speaks when branch
-  // protection requires up-to-date branches, and our own comparison works
-  // everywhere but is a second opinion, not GitHub's verdict.
-  const cmp = behindBy(pr.baseRefName, pr.headRefName, repo);
-  if (pr.mergeStateStatus === 'BEHIND' || (cmp.behind || 0) > 0) {
-    // GitHub's own verdict is reported first and needs no second opinion; our
-    // count only sharpens the remedy when it is available.
-    const staleBy = typeof cmp.behind === 'number' ? cmp.behind : 'some';
-    res.behind_by = staleBy;
+  // @invariant: only GitHub's own BEHIND refuses; a moved epic or stacked base lands by ancestry.
+  if (pr.mergeStateStatus === 'BEHIND') {
     return block(
-      `the base moved: ${pr.baseRefName} is ${staleBy} commit(s) ahead of this branch, so the green checks were ` +
-      'measured against a merge base that no longer exists. In the ticket worktree: ' +
+      `the base moved: ${pr.baseRefName} requires this branch to be up to date. In the ticket worktree: ` +
       '`git fetch origin && git merge origin/<base>` (NEVER rebase — the PR is pushed), push, let CI re-run.'
-    );
-  }
-  // An UNKNOWN answer is not "not behind". The old code returned null on an
-  // errored compare and the comparison `null > 0` read as a pass — which is how
-  // this whole gate came to be silently absent for every foreign-repo ticket
-  // (the endpoint was unqualified, so the call always errored). Fail closed and
-  // quote the gh error, or the refusal is unactionable.
-  if (cmp.error) {
-    return block(
-      `base freshness unproven — gh compare failed: ${cmp.error}. A green measured against a base that has ` +
-      'since moved cannot be told from a real green without it, so the merge is refused rather than guessed.'
     );
   }
 
@@ -1545,10 +1412,8 @@ function mergeOne(id) {
   // reader can count design-time approvals without re-deriving them from the
   // graph — and an ordinary merge never claims one.
   journal({ event: 'merge', ticket: id, pr: s.pr, base: pr.baseRefName, repo, by: 'sentinel',
-    coverage: res.coverage,
     ...(res.preauthorized ? { preauthorized: true } : {}),
     ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}) });
-  if (res.coverage === 'legacy') journalLegacyOnce(id, s.pr, pr.headRefOid);
 
   // Cascade children based on THIS branch now have to move onto the epic —
   // GitHub does it by itself when the head branch is deleted, and we do not

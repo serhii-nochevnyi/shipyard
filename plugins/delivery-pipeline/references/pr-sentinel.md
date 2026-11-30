@@ -26,8 +26,8 @@ phase, omit `--repo` and invoke from its epic worktree as above.
 Both hosts derive the aggregate subject from actual phase graph membership,
 repository, PR, exact live head and base. The context includes the entire aggregate
 PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Repeat the complete ticket set
-and digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
+available authenticated retained ticket artifacts. Judge the complete ticket set; the host
+binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
 or dispatch a provider/model replacement. The native boundary and durable receipt
 validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
 
@@ -268,15 +268,15 @@ For a matching declaration within the attempt budget, run the returned
 `entry_index` with `repo-remedy.cjs run <ticket> --repo <owner/repo> --pr <number> --entry <index> --signature-file <current-signature-evidence.json>`.
 The command rechecks both the selected signature and current PR head before dispatch.
 Then use `repo-remedy.cjs attribute <ticket> --repo <owner/repo> --run <id>` on
-the successful run. That commit is a coverage link and still needs architecture review when targeting the integration branch
+the successful run. That commit still needs architecture review when targeting the integration branch
 and CI before merge. If there is no declared match, include the candidate
 workflow name in the escalation reason; no discovered workflow may run.
 Pass the same signature file to `escalation-record.cjs mark` when repository
 remedy declarations exist.
 
 **`base-merge`** — the base moved under the branch. TWO different facts with one
-remedy, and the duty does not blur them: `mergeStateStatus: BEHIND`, or
-`behind_by` above zero, is STALENESS — the branch is simply behind its base;
+remedy, and the duty does not blur them: `mergeStateStatus: BEHIND` (or `behind_by` above zero, only for a PR
+into the integration branch — an epic or stacked PR that is merely behind lands by ancestry) is STALENESS;
 `mergeStateStatus: DIRTY` is a merge CONFLICT — the two editions disagree about a
 line. `front.cjs`'s `baseMoved` reports them under different words for that
 reason, and the second is the one that can hand you real work rather than a
@@ -351,9 +351,9 @@ session, or in-process fallback may perform or record this `review-fix`.
 
 ## Complete sentinel judgment artifact
 
-The sentinel report is round-scoped. It must repeat the complete guarded ticket
-set and every duty outcome; a single ticket receipt or a short summary cannot
-stand in for the round. Keep complete evidence in a regular file inside the
+The sentinel report is round-scoped. The host binds the complete guarded ticket
+set; the report states every duty outcome, and a single ticket receipt or a
+short summary cannot stand in for the round. Keep complete evidence in a regular file inside the
 sentinel worktree, including the live commands, the tickets checked, performed
 duties, refused duties with reasons, and the resulting outcome.
 
@@ -373,10 +373,8 @@ The result passed to the host has this shape:
 ```json
 {
   "outcome": "clear | blocked | awaiting-human",
-  "ticket_set": [{"id": "T-…", "pr": 123, "head": "<40-char sha>", "base": "<base-ref>#<40-char base sha>", "branch": "<ticket branch>"}],
   "head": "<40-char worktree sha>",
   "head_tree": "<40-char worktree tree sha>",
-  "ticket_set_digest": "<sha256 of the complete ticket set>",
   "performed": [{"ticket": "T-…", "duty": "wait-ci", "status": "complete"}],
   "refused": [{"ticket": "T-…", "duty": "merge", "status": "refused", "reason": "…"}],
   "blocking_count": 0,
@@ -441,10 +439,8 @@ points here instead of creating a second launch protocol.
    this ticket's own `conform` — as a contest. A prior line for THIS ticket
    carrying `verdict=violation` is what `--contested` reports.
 
-   The old compatibility invocation `pipeline-config.cjs model arch-review` is
-   named here only as a prohibition: do not execute it or use its output.
-   `boundary.dispatch` resolves and validates the canonical selection, so the
-   actual launch never contains that literal model command.
+   `boundary.dispatch` resolves and validates the canonical selection; no other
+   command chooses the model.
 
 2. **RESOLVE, VALIDATE, and LAUNCH through the boundary** — never assume or
    inherit the guard's own selection. Measure `<n>` and then call:
@@ -554,17 +550,6 @@ The script re-verifies everything against live GitHub and refuses on anything
 unproven; a refusal is data, not an error — read the reason, fix that, come back.
 It squashes into the ticket's base (the phase epic, or its parent's branch),
 leaves the branch for the reaper, and retargets cascade children onto the epic.
-
-The merge guard reads the sealed rollout marker and fetches the PR's current base.
-For a PR opened after the marker, every commit between that base and the live
-head needs a sealed conveyor coverage record. An uncovered commit, including a
-hand-resolved base merge, refuses with its SHA, subject and author. Re-run the
-work through `deliver-dispatch.cjs build ci-fix|review-fix <ticket>` or the
-executor entry point, or remove the hand commit, then re-verify. A missing local
-checkout or unreadable coverage store also refuses and names the checkout or
-state root to repair. PRs opened on or before the marker, and PRs in a readable
-store with no marker, keep the prior merge rule; successful legacy merges are
-journalled once per PR as `merge_gate_legacy`.
 
 Two refusals you must NOT retry in a loop, because no amount of work by you will
 clear them: `BLOCKED` (branch protection wants a human review or a check that
@@ -699,11 +684,8 @@ work twice. The Workflow runtime's phase-wide `pr-sentinel` uses one authenticat
   `codex-agent.cjs` launches, and keep concrete observed model/effort separate
   from the requested tier/effort. Missing observations remain unknown and are
   excluded from efficiency comparisons.
-  **Keep the boundary and recorder representations separate.** The boundary
-  receipt keeps its canonical `role=… rung=… model=… signals=…` route. The
-  recorder adapter supplies its separately validated compatibility tier/effort/
-  route projection; do not pass the boundary route to `--route` or re-derive a
-  ladder decision here. A routed
+  The boundary receipt's canonical `role=… rung=… model=… signals=…` route is
+  what `mark` records; do not re-derive a ladder decision here. A routed
   fixer must launch only through a surface that explicitly applies the resolved
   model and effort and returns that application receipt; record its concrete
   `--effort-applied <effort>`. If that surface is unavailable, hard-refuse before

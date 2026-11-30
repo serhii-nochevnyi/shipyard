@@ -35,7 +35,7 @@ decomposition skills.
 ```bash
 make test-fast          # deterministic local checks
 make test-unit          # parser, policy, attribution and matching tests
-make test-fast-rest     # test-fast without the unit suite; CI runs the unit suite as UNIT_SHARD=<i>/4 ./tests/unit/run.sh
+make test-fast-rest     # test-fast without the unit suite; CI runs the unit suite as UNIT_SHARD=<i>/<n> ./tests/unit/run.sh (n = the matrix size in test.yml)
 UNIT_WORKERS=auto make test-unit  # run unit-test files on every core (default 4)
 make test-graph         # graph and plan:post gate fixtures
 make test-worktree      # local git worktree lifecycle
@@ -79,16 +79,16 @@ The conveyor has three layers:
 Codex artifacts are generated. Edit the Claude command or shared script first,
 then run `make package-shipyard-codex` and inspect the generated result.
 The marketplace package under `plugins/shipyard` is generated; never edit its
-`host/` copy directly. Ticket PRs into an `epic/*` branch, or stacked on a `ticket/*` branch, do not regenerate it and CI
-skips its staleness check for them; regenerate it once on the epic before the
-epic → `main` PR, where the check is enforced. GSD is a required marketplace dependency on both hosts.
+`host/` copy directly. CI skips the staleness check for ticket PRs into an `epic/*` branch, but the package tests compare
+the build with the committed mirror, so a ticket that changes the packaged file set regenerates it;
+the check is enforced on the epic → `main` PR. GSD is a required marketplace dependency on both hosts.
 
 The deterministic scripts own decisions that can be computed: frontmatter
 parsing, graph validation, ticket and PR matching, state synchronization,
 worktree lifecycle, dispatch records, model resolution, convergence and stop
 conditions. When adding a rule, add a focused unit or fixture test with it.
 
-**Active routed dispatch policy (ADR-014 v8, accepted):** ADR-014 supersedes ADR-005 and ADR-012 for model and effort selection. The one boundary contract has two independent native grids: Codex Sol is `gpt-6.1-sol`, Luna is `gpt-6-luna`; Claude Sonnet is `claude-sonnet-5-5`, Opus is `claude-opus-5-5`, and Fable is a measured-window-only ceiling. Do not alias either grid through the other, and do not use a compatibility palette, generic GSD tier default, or per-role override as launch authority.
+**Active routed dispatch policy (ADR-014 v9, accepted):** ADR-014 supersedes ADR-005 and ADR-012 for model and effort selection. The one boundary contract has two independent native grids: Codex Sol is `gpt-6.2-sol`, Luna is `gpt-6-luna`; Claude Sonnet is `claude-sonnet-5-5`, Opus is `claude-opus-5-5`, and Fable is a measured-window-only ceiling. Do not alias either grid through the other, and do not use a compatibility palette, generic GSD tier default, or per-role override as launch authority.
 
 **Codex grid:** research Sol/high → Sol/xhigh only for explicit very-complex; decomposition Sol/high → Sol/xhigh only for explicit critical/checkpoint; executor Sol/low → Sol/high only for explicit `critical`/`checkpoint`; pr-sentinel Luna/medium; integrator Sol/high → Sol/xhigh only for contested, explicit `critical`/`checkpoint`, or a measured window; drift-check Sol/low; arch-review Sol/high → Sol/xhigh only for contested, explicit `critical`/`checkpoint`, or a measured window; code-review Sol/high → Sol/xhigh only for explicit `critical`/`checkpoint` (contested and a measured window never promote); ci-fix and review-fix Sol/low → Sol/high for verified `repeat` → Sol/xhigh for verified `repeat_exhausted`.
 
@@ -97,13 +97,14 @@ conditions. When adding a rule, add a focused unit or fixture test with it.
 **Mandatory boundary:** every routed launch must resolve → validate → launch → receipt. The selected runtime-native model and effort must be explicit at launch; validate the policy fingerprint and selected generated Codex agent or dynamic launch arguments before side effects; then record requested and applied model/effort with an application receipt. Unknown or ambiguous runtimes, unsupported selections, stale or missing generated variants, conflicting overrides, inline or session-inherited selection, and missing receipts hard-refuse. A successful process exit is not evidence that the runtime applied the selection. Historical ADR reasoning stays in ADR-005 and ADR-012; it is not operating guidance.
 
 `model-policy.cjs` is the versioned reader for routed model and effort selections.
-`pipeline-config.cjs` remains a compatibility reader; it cannot authorize routed
-dispatches. Claude launches use the runtime-native model ID, including
+`pipeline-config.cjs` reads `.planning/config.json` and validates it against the
+routed policy; it has no tier or effort resolver of its own. Claude launches use the runtime-native model ID, including
 `claude-sonnet-5-5` and `claude-opus-5-5`; Codex writes a concrete
 model and effort into generated agent files because its agents are static.
 Codex model ids are resolved from the runtime-native ADR-014 grid; the active
-policy is `adr-014.v8` and historical v6 and v7 receipts remain unchanged. Legacy
-palette input is compatibility-only and cannot authorize a routed dispatch.
+policy is `adr-014.v9`; earlier policy versions are not recognized. A live gate refuses
+a record that names one (rerun the work), the run store skips it and deletes it at its next write, and
+historical aggregates report it as stale; any other unknown version stays a refusal. Legacy palette input is compatibility-only and cannot authorize a routed dispatch.
 
 Fable is a Claude-only ceiling and is reached only by an explicit measured
 route with `pipeline.fable: auto`. The default remains conservative. A Codex

@@ -34,6 +34,8 @@ const { parseFrontmatter } = require(path.join(__dirname, 'frontmatter.cjs'));
 // answer exactly — see path-owner.cjs for what the old prefix stump got wrong.
 const { parse: parseDecl, mayIntersect, literalPrefix, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
 const { applies, conventionalType, CONVENTIONAL_TYPES } = require(path.join(__dirname, 'pr-hygiene.cjs'));
+const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
+const { loadConfig, repoValue, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
 
 const ROOT = process.cwd();
 const PHASES_DIR = path.join(ROOT, '.planning', 'phases');
@@ -395,6 +397,84 @@ for (const file of planFiles.sort()) {
   }
 }
 
+{
+  const config = loadConfig(ROOT);
+  if (config.valid === false) errors.push('.planning/config.json is invalid — fix the file before delivery');
+  for (const t of Object.values(tickets)) {
+    if (config.valid === false || (deliveryStateRows[t.id] || {}).status === 'merged') continue;
+    const allowList = repoValue(config, 'verification_commands', t.repo);
+    let problems;
+    try { problems = inspectPlan(fs.readFileSync(path.join(ROOT, t.file), 'utf8'), allowList); }
+    catch (error) { errors.push(`${t.id}: ${t.file}: ${error.message}`); continue; }
+    for (const problem of problems) {
+      errors.push(`${t.id}: ${t.file}: verification command ${problem.command === null ? '' : '`' + problem.command + '` '}`
+        + `would be refused by the delivery host — ${problem.reason}`);
+    }
+  }
+}
+
+{
+  let tracked = [];
+  try {
+    tracked = execFileSync('git', ['-C', ROOT, 'ls-files', '-z'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'] }).split('\0').filter(Boolean);
+  } catch { tracked = []; }
+  const { caseCollisions } = require('./delivery-commit-finalizer.cjs');
+  const pathConfig = loadConfig(ROOT);
+  const { repositorySlug } = require('./comment-policy.cjs');
+  const ownRepository = repositorySlug(ROOT);
+  const indices = new Map([[ROOT, tracked]]);
+  for (const t of Object.values(tickets)) {
+    if ((deliveryStateRows[t.id] || {}).status === 'merged') continue;
+    let targetTracked = tracked;
+    if (t.repo && t.repo.toLowerCase() !== ownRepository?.toLowerCase()) {
+      const target = pathConfig.valid && pathConfig.config.repos[t.repo];
+      if (!target || repositorySlug(target)?.toLowerCase() !== t.repo.toLowerCase()) {
+        warnings.push(`${t.id}: exact tracked spelling cannot be checked until pipeline.repos maps ${t.repo} to its matching checkout`);
+        continue;
+      }
+      if (!indices.has(target)) {
+        try { indices.set(target, execFileSync('git', ['-C', target, 'ls-files', '-z'],
+          { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).split('\0').filter(Boolean)); }
+        catch { errors.push(`${t.id}: cannot read target repository index at ${target}`); continue; }
+      }
+      targetTracked = indices.get(target);
+    }
+    let renames = [];
+    try { renames = require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(fs.readFileSync(path.join(ROOT, t.file), 'utf8'), t.files); }
+    catch (error) { errors.push(`${t.id}: ${error.message}`); }
+    for (const pair of renames) {
+      if (!targetTracked.includes(pair.from) || targetTracked.includes(pair.to)) errors.push(`${t.id}: case_only_renames must remove an exactly tracked old path and add an untracked spelling`);
+    }
+    const literal = t.files.map(literalPrefix).filter(Boolean);
+    for (const mismatch of caseCollisions(targetTracked.filter(file => !renames.some(pair => pair.from === file)), literal.filter(file => !renames.some(pair => pair.from === file || pair.to === file)))) {
+      errors.push(`${t.id}: files_modified path "${mismatch.path}" differs from tracked spelling "${mismatch.existing}"; use git ls-files spelling exactly`);
+    }
+  }
+  const spellings = new Map();
+  for (const file of tracked) {
+    const parts = file.split('/');
+    for (let length = 1; length < parts.length; length += 1) {
+      const prefix = parts.slice(0, length).join('/');
+      const key = prefix.toLowerCase();
+      if (!spellings.has(key)) spellings.set(key, new Set());
+      spellings.get(key).add(prefix);
+    }
+  }
+  const twins = [...spellings].filter(([, names]) => names.size > 1);
+  if (twins.length) {
+    for (const t of Object.values(tickets)) {
+      if ((deliveryStateRows[t.id] || {}).status === 'merged') continue;
+      const declared = t.files.map((file) => file.toLowerCase());
+      for (const [key, names] of twins) {
+        if (declared.some((file) => file === key || file.startsWith(key + '/'))) {
+          warnings.push(`${t.id}: files_modified touches ${[...names].sort().join(' and ')}, tracked side by side and differing only in letter case — a case-insensitive checkout holds one of them; check the paths the executor really changes`);
+        }
+      }
+    }
+  }
+}
+
 // --- referential integrity ---
 for (const t of Object.values(tickets)) {
   for (const d of t.depends_on) {
@@ -496,9 +576,10 @@ if (acyclic) {
             // real graph produced 52 errors that were really a handful of files.
             // A gate whose output cannot be read is a gate that gets skimmed.
             const key = fa === fb ? fa : `${fa} ~ ${fb}`;
-            const entry = contested.get(key) || { ids: new Set(), phases: new Set() };
+            const entry = contested.get(key) || { ids: new Set(), phases: new Set(), samePhase: false };
             entry.ids.add(a.id); entry.ids.add(b.id);
             entry.phases.add(String(a.phase)); entry.phases.add(String(b.phase));
+            if (String(a.phase) === String(b.phase)) entry.samePhase = true;
             contested.set(key, entry);
           }
         }
@@ -506,14 +587,26 @@ if (acyclic) {
     }
   }
 
-  for (const [path_, { ids, phases }] of [...contested.entries()].sort()) {
+  // @contract: merge-on-land downgrades only cross-phase clashes; an unordered same-phase pair stays an error.
+  const contentionMode = loadConfig(ROOT).config.cross_phase_contention;
+  const phaseOrder = (x, y) => Number(x) - Number(y) || String(x).localeCompare(String(y));
+  for (const [path_, { ids, phases, samePhase }] of [...contested.entries()].sort()) {
     const who = [...ids].sort().join(', ');
+    if (contentionMode === 'merge-on-land' && phases.size > 1 && !samePhase) {
+      const order = [...phases].sort(phaseOrder);
+      warnings.push(`contested path "${path_}" — ${who} span phases ${order.join('/')}; merge-on-land: phase ${order[0]} lands first, `
+        + `and each later phase (${order.slice(1).join(', ')}) adapts when the earlier epic lands — deliver merges the default branch `
+        + 'into its epic (epic-branch.sh refresh) and its PRs, CI and phase reviews run against the merged head; '
+        + 'a conflict in that merge stops for a person');
+      continue;
+    }
     // The remedy depends on whether the clash crosses a phase boundary, and
     // getting this wrong sends the reader into a construct the conveyor warns
     // about: a cross-phase dependency cannot cascade (delivery-rules §7), so
     // "add a dependency" is advice that only works inside one phase.
     const remedy = phases.size > 1
       ? `these tickets span phases ${[...phases].sort().join('/')}, and a cross-phase dependency cannot cascade (there is no shared branch to stack on) — RE-SLICE so the path belongs to one phase, do not wire a dependency across them`
+        + (samePhase ? '' : ', or set delivery_pipeline.cross_phase_contention to merge-on-land so the later phase adapts when the earlier epic lands')
       : 'add a dependency between them, or re-slice';
     errors.push(`contested path "${path_}" — ${who} are dependency-unordered but all touch it; ${remedy}`);
   }
@@ -579,6 +672,19 @@ for (const id of order) {
   // One epic branch NAME per phase, but it has to exist in every repo the phase
   // touches — each repo integrates its own slice through its own epic PR.
   if (!epics[t.phase].repos.includes(t.repo || null)) epics[t.phase].repos.push(t.repo || null);
+}
+{
+  const epicConfig = loadConfig(ROOT);
+  const configured = epicConfig.valid === false ? {} : epicConfig.config.epic_jira;
+  for (const w of epicConfig.warnings) if (w.includes('epic_jira')) warnings.push(w);
+  for (const [phase, e] of Object.entries(epics)) {
+    const key = epicJiraFor(configured, phase, e.phaseDir);
+    if (key) e.jira = key;
+  }
+  for (const name of Object.keys(configured)) {
+    const matched = Object.entries(epics).some(([phase, e]) => epicJiraFor({ [name]: 1 }, phase, e.phaseDir) === 1);
+    if (!matched) warnings.push(`delivery_pipeline.epic_jira."${name}" matches no phase in the graph (phases: ${Object.entries(epics).map(([phase, e]) => `${phase} / ${e.phaseDir}`).join(', ')})`);
+  }
 }
 for (const e of Object.values(epics)) {
   e.base = null;

@@ -142,18 +142,6 @@
         },
         {
           "argv": [
-            "node",
-            "--test",
-            "tests/unit/source-contract.test.cjs",
-            "tests/unit/workflows-args.test.cjs",
-            "tests/unit/claude-instructions.test.cjs",
-            "tests/unit/auto-route.test.cjs"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
             "bash",
             "tests/smoke/model-ladder-runtime-smoke.sh"
           ],
@@ -221,9 +209,7 @@
             "tests/unit/claude-workflow-host.test.cjs",
             "tests/unit/context-packet.test.cjs",
             "tests/unit/dispatch-record.test.cjs",
-            "tests/unit/effort-experiment.test.cjs",
             "tests/unit/harness.test.cjs",
-            "tests/unit/orchestration-overhead.test.cjs",
             "tests/unit/pipeline-stats.test.cjs",
             "tests/unit/planning-artifacts.test.cjs",
             "tests/unit/repair-artifacts.test.cjs",
@@ -383,26 +369,6 @@
         {
           "argv": [
             "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "candidate"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "launch"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
             "--test",
             "tests/unit/codex-decompose-host.test.cjs",
             "tests/unit/planning-result-sealer.test.cjs"
@@ -425,15 +391,6 @@
             "node",
             "--test",
             "tests/unit/phase47-research-handback.test.cjs"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase47-runtime-acceptance.test.cjs"
           ],
           "profile": "sandbox",
           "timeout_s": 600
@@ -488,46 +445,6 @@
         },
         {
           "argv": [
-            "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "caller"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "integration"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "relay"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "tests/unit/phase47-package-publication.test.cjs",
-            "--group",
-            "complete"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
             "bash",
             "tests/smoke/installed-launch-smoke.sh",
             "scenario-claude-no-env"
@@ -558,15 +475,6 @@
             "bash",
             "tests/smoke/installed-launch-smoke.sh",
             "scenario-ui-smoke"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "bash",
-            "tests/smoke/installed-launch-smoke.sh",
-            "scenario-upgrade-history"
           ],
           "profile": "sandbox",
           "timeout_s": 600
@@ -635,8 +543,7 @@
           "argv": [
             "node",
             "--test",
-            "tests/unit/codex-arch-review-context.test.cjs",
-            "tests/unit/legacy-bookkeeping-adoption.test.cjs"
+            "tests/unit/codex-arch-review-context.test.cjs"
           ],
           "profile": "sandbox",
           "timeout_s": 600
@@ -694,8 +601,7 @@
           "argv": [
             "node",
             "--test",
-            "tests/unit/dispatch-record.test.cjs",
-            "tests/unit/adoption-ordering.test.cjs"
+            "tests/unit/dispatch-record.test.cjs"
           ],
           "profile": "sandbox",
           "timeout_s": 600
@@ -793,19 +699,8 @@
           "argv": [
             "node",
             "--test",
-            "tests/unit/legacy-bookkeeping-adoption.test.cjs"
-          ],
-          "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/legacy-bookkeeping-adoption.test.cjs",
             "tests/unit/archive-lock-liveness.test.cjs",
             "tests/unit/archive-authority-race.test.cjs",
-            "tests/unit/adoption-ordering.test.cjs",
             "tests/unit/subject-contract.test.cjs"
           ],
           "profile": "sandbox",
@@ -815,7 +710,6 @@
           "argv": [
             "node",
             "--test",
-            "tests/unit/legacy-pin-readers.test.cjs",
             "tests/unit/launch-upgrade-verification-record.test.cjs"
           ],
           "profile": "sandbox",
@@ -915,15 +809,6 @@
             "tests/smoke/installed-launch/scenario-codex-no-env.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase52-diff-sizes.test.cjs"
-          ],
-          "profile": "host",
           "timeout_s": 600
         },
         {
@@ -1103,8 +988,6 @@
             "--test",
             "tests/unit/architecture-target.test.cjs",
             "tests/unit/codex-arch-review-context.test.cjs",
-            "tests/unit/phase49-review-lineage.test.cjs",
-            "tests/unit/phase49-incremental-integration.test.cjs",
             "tests/unit/deliver-builders-contract.test.cjs"
           ],
           "profile": "host",

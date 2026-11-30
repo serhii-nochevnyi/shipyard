@@ -9,6 +9,7 @@ const {
   EFFORTS,
   createClaudeCliLauncher,
   createClaudeRuntimeHost,
+  launchSummary,
   observedSelection,
   parseClaudeStream,
   probeClaudeRuntime,
@@ -148,6 +149,12 @@ test('stream identifies the process session but does not establish model or effo
   assert.deepEqual(parsed.efforts, []);
 });
 
+test('a second session identity in the stream is refused', () => {
+  const foreign = JSON.stringify({ type: 'system', session_id: 'foreign' });
+  assert.throws(() => parseClaudeStream([...capturedLines(EXECUTOR_STREAM), foreign].join('\n')),
+    (error) => error.code === 'RUNTIME_EVIDENCE_INVALID' && /conflicting session identities/.test(error.message));
+});
+
 test('the captured result record carries the schema-bound structured_output', () => {
   for (const rel of [EXECUTOR_STREAM, RESEARCH_STREAM]) {
     const parsed = parseClaudeStream(capturedLines(rel).join('\n'));
@@ -209,6 +216,42 @@ test('does not accept an older Opus ID from an assistant record', () => {
   );
 });
 
+test('executor sandbox extensions widen writes and network only for writable launches', async () => {
+  for (const readOnly of [false, true]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-claude-runtime-'));
+    const projects = path.join(root, 'claude', 'projects');
+    const transcript = writeSession(projects, fixtureRecords());
+    const calls = [];
+    try {
+      const launch = createClaudeCliLauncher({
+        scope: { ...SCOPE, worktree: root },
+        transcriptDir: path.join(root, 'stream-transcripts'),
+        transcriptPollMs: 5,
+        uuid: () => SESSION,
+        env: { CLAUDE_CONFIG_DIR: path.join(root, 'claude'), ANTHROPIC_API_KEY: 'test-key' },
+        sandboxExtensions: { allowWrite: ['/opt/shipyard-cache'], allowedDomains: ['registry.npmjs.org'] },
+        spawn: (executable, args, options) => {
+          calls.push({ executable, args, options });
+          captureConfiguredSessionStart(args, transcript);
+          return childFor();
+        },
+        runtime_version: '2.1.280',
+      });
+      await launch('run the scoped task', { model: 'claude-opus-5-5', effort: 'low', ...(readOnly ? { readOnly } : {}) });
+      const args = calls[0].args;
+      const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+      assert.deepEqual(settings.sandbox.filesystem.allowWrite, readOnly ? [root] : [root, '/opt/shipyard-cache']);
+      if (readOnly) assert.equal(settings.sandbox.network, undefined);
+      else assert.deepEqual(settings.sandbox.network, { allowedDomains: ['registry.npmjs.org'] });
+      assert.ok(settings.sandbox.filesystem.denyWrite.length >= 2);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+  assert.throws(() => createClaudeCliLauncher({ scope: SCOPE, sandboxExtensions: { allowWrite: ['relative/path'] } }),
+    (error) => error.code === 'INVALID_INPUT');
+  assert.throws(() => createClaudeCliLauncher({ scope: SCOPE, sandboxExtensions: { allowedDomains: [7] } }),
+    (error) => error.code === 'INVALID_INPUT');
+});
+
 test('native launcher ignores conflicting stdout model and effort and records transcript proof', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-claude-runtime-'));
   const projects = path.join(root, 'claude', 'projects');
@@ -228,6 +271,7 @@ test('native launcher ignores conflicting stdout model and effort and records tr
         CODEX_API_KEY: 'test-codex-key',
         GITHUB_TOKEN: 'test-token',
         CLAUDE_CODE_OAUTH_TOKEN: 'test-oauth-token',
+        SHIPYARD_ROLE_CHILD: '0',
       },
       spawn: (executable, args, options) => {
         calls.push({ executable, args, options });
@@ -259,12 +303,18 @@ test('native launcher ignores conflicting stdout model and effort and records tr
     for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep']) {
       assert.ok(settings.permissions.deny.includes(`${tool}(${evidenceGlob})`));
     }
+    const publications = path.join(fs.realpathSync(os.homedir()), '.local/state/shipyard/code-review-publications');
+    const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
+    assert.ok(settings.sandbox.filesystem.denyWrite.includes(publications));
+    assert.ok(!settings.sandbox.filesystem.denyRead.includes(publications), 'a child may read the extension records, since gate verification reads them');
+    for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep']) assert.equal(settings.permissions.deny.includes(`${tool}(${publicationsGlob})`), ['Edit', 'Write'].includes(tool));
     assert.deepEqual(settings.sandbox.filesystem.allowWrite[0], root);
     assert.equal(settings.sandbox.filesystem.allowWrite.length, 1);
     assert.ok(settings.sandbox.credentials.envVars.some((item) => item.name === 'GITHUB_TOKEN' && item.mode === 'deny'));
     assert.ok(settings.sandbox.credentials.envVars.some((item) => item.name === 'CLAUDE_CODE_OAUTH_TOKEN' && item.mode === 'deny'));
     assert.equal(calls[0].options.env.CLAUDE_CONFIG_DIR, path.join(root, 'claude'));
     assert.equal(calls[0].options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
+    assert.equal(calls[0].options.env.SHIPYARD_ROLE_CHILD, '1');
     assert.equal(calls[0].options.env.ANTHROPIC_API_KEY, 'test-key');
     assert.equal(calls[0].options.env.ANTHROPIC_BASE_URL, 'https://provider.invalid');
     assert.equal(calls[0].options.env.OPENAI_API_KEY, undefined);
@@ -811,6 +861,18 @@ test('config roots come from resolveClaudeHome, never a private expression, and 
   assert.equal(resolveClaudeHome({ env: { HOME: '/fixture/home', CLAUDE_CONFIG_DIR: '/fixture/cfg' } }), '/fixture/cfg');
   assert.equal(resolveClaudeHome({ env: { HOME: '/fixture/home', CLAUDE_HOME: '/fixture/other' } }),
     path.join('/fixture/home', '.claude'));
+});
+
+test('a long launch summary is cut on code points, ends with an ellipsis and never exceeds the shared 500-character bound', () => {
+  const cyrillic = launchSummary('я'.repeat(600));
+  assert.equal(Array.from(cyrillic).length, 500);
+  assert.equal(cyrillic.endsWith('\u2026'), true);
+  const emoji = launchSummary('\u{1F600}'.repeat(600));
+  assert.equal(Array.from(emoji).length, 500);
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])/.test(emoji), false);
+  assert.equal(launchSummary('exactly\nshort'), 'exactly short');
+  assert.equal(launchSummary('x'.repeat(500)), 'x'.repeat(500));
+  assert.equal(launchSummary(''), '');
 });
 
 done();

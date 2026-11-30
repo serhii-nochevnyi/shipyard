@@ -133,11 +133,11 @@ suite('strict Codex adapter — canonical launches and application evidence');
 test('all base roles receive explicit ADR-014 selections', () => {
   const f = setup();
   const expected = {
-    research: ['gpt-6.1-sol', 'high'], decomposition: ['gpt-6.1-sol', 'high'],
-    executor: ['gpt-6.1-sol', 'low'], 'pr-sentinel': ['gpt-6-luna', 'medium'],
-    integrator: ['gpt-6.1-sol', 'high'], 'drift-check': ['gpt-6.1-sol', 'low'],
-    'arch-review': ['gpt-6.1-sol', 'high'], 'code-review': ['gpt-6.1-sol', 'high'],
-    'ci-fix': ['gpt-6.1-sol', 'low'], 'review-fix': ['gpt-6.1-sol', 'low'],
+    research: ['gpt-6.2-sol', 'high'], decomposition: ['gpt-6.2-sol', 'high'],
+    executor: ['gpt-6.2-sol', 'low'], 'pr-sentinel': ['gpt-6-luna', 'medium'],
+    integrator: ['gpt-6.2-sol', 'high'], 'drift-check': ['gpt-6.2-sol', 'low'],
+    'arch-review': ['gpt-6.2-sol', 'high'], 'code-review': ['gpt-6.2-sol', 'high'],
+    'ci-fix': ['gpt-6.2-sol', 'low'], 'review-fix': ['gpt-6.2-sol', 'low'],
   };
   try {
     for (const [role, [model, effort]] of Object.entries(expected)) {
@@ -164,12 +164,12 @@ test('research, dynamic and judgement escalation use exact canonical files/argum
   const f = setup();
   try {
     for (const [role, signals, model, effort, suffix] of [
-      ['research', { type: 'alternatives' }, 'gpt-6.1-sol', 'high', '.toml'],
-      ['research', { complexity: 'very-complex' }, 'gpt-6.1-sol', 'xhigh', '-critical.toml'],
-      ['executor', { critical: true }, 'gpt-6.1-sol', 'high', null],
-      ['decomposition', { checkpoint: true }, 'gpt-6.1-sol', 'xhigh', null],
-      ['integrator', { contested: true }, 'gpt-6.1-sol', 'xhigh', '-critical.toml'],
-      ['arch-review', { inputTokens: 250001 }, 'gpt-6.1-sol', 'xhigh', '-critical.toml'],
+      ['research', { type: 'alternatives' }, 'gpt-6.2-sol', 'high', '.toml'],
+      ['research', { complexity: 'very-complex' }, 'gpt-6.2-sol', 'xhigh', '-critical.toml'],
+      ['executor', { critical: true }, 'gpt-6.2-sol', 'high', null],
+      ['decomposition', { checkpoint: true }, 'gpt-6.2-sol', 'xhigh', null],
+      ['integrator', { contested: true }, 'gpt-6.2-sol', 'xhigh', '-critical.toml'],
+      ['arch-review', { inputTokens: 250001 }, 'gpt-6.2-sol', 'xhigh', '-critical.toml'],
     ]) {
       const result = f.boundary.dispatch({ runtime: 'codex', role, signals });
       assert.equal(result.applied_model, model);
@@ -186,9 +186,9 @@ test('repair escalation consumes boundary-verified predecessor receipts through 
       const base = f.boundary.dispatch({ runtime: 'codex', role });
       const repeat = f.boundary.dispatch({ runtime: 'codex', role, previous_dispatch_id: base.dispatch_id, signals: { signatureState: 'repeat', priorApplied: base.receipt } });
       const deep = f.boundary.dispatch({ runtime: 'codex', role, previous_dispatch_id: repeat.dispatch_id, signals: { signatureState: 'repeat_exhausted', priorApplied: repeat.receipt } });
-      assert.equal(repeat.applied_model, 'gpt-6.1-sol');
+      assert.equal(repeat.applied_model, 'gpt-6.2-sol');
       assert.equal(repeat.applied_effort, 'high');
-      assert.equal(deep.applied_model, 'gpt-6.1-sol');
+      assert.equal(deep.applied_model, 'gpt-6.2-sol');
       assert.equal(deep.applied_effort, 'xhigh');
     }
   } finally { clean(f); }
@@ -221,7 +221,7 @@ for (const [name, mutate] of [
 for (const [name, change] of [
   ['duplicate model', (text) => text.replace('developer_instructions', 'model = "gpt-6-luna"\ndeveloper_instructions')],
   ['nested model table', (text) => text.replace('model = ', '[other]\nmodel = ')],
-  ['model only inside instructions', (text) => text.replace('model = "gpt-6.1-sol"\n', '').replace('Run the exact role.', 'model = "gpt-6-luna"')],
+  ['model only inside instructions', (text) => text.replace('model = "gpt-6.2-sol"\n', '').replace('Run the exact role.', 'model = "gpt-6-luna"')],
   ['policy only inside instructions', (text) => text.replace('# shipyard-policy-role = "arch-review"\n', '').replace('Run the exact role.', '# shipyard-policy-role = "arch-review"')],
   ['duplicate policy comment', (text) => '# shipyard-policy-role = "arch-review"\n' + text],
   ['configuration after instructions', (text) => text + 'model = "gpt-6-luna"\n'],
@@ -330,31 +330,31 @@ test('default sandbox per role: researchers write, the plan-checker stays read-o
   }
 });
 
-test('static judgment receipts accept only their named evidence file write grant', () => {
-  for (const [role, evidenceName] of [
-    ['drift-check', '.shipyard-drift-evidence.md'],
-    ['arch-review', '.shipyard-arch-review-evidence.md'],
-    ['code-review', '.shipyard-code-review-evidence.md'],
+test('only drift-check keeps an evidence write grant; the review roles accept none', () => {
+  for (const [role, grant, accepted] of [
+    ['drift-check', '.shipyard-drift-evidence.md', true], ['drift-check', 'unrelated.md', false],
+    ['arch-review', null, true], ['arch-review', '.shipyard-arch-review-evidence.md', false], ['arch-review', 'unrelated.md', false],
+    ['code-review', null, true], ['code-review', '.shipyard-code-review-evidence.md', false], ['code-review', 'unrelated.md', false],
   ]) {
-    for (const [grant, accepted] of [[evidenceName, true], ['unrelated.md', false]]) {
-      const f = setup({ host: {
-        requireRuntimeEvidence: true,
-        launchStatic: (selection, context) => {
-          const evidence = runtimeEvidence(selection, context);
+    const f = setup({ host: {
+      requireRuntimeEvidence: true,
+      launchStatic: (selection, context) => {
+        const evidence = runtimeEvidence(selection, context);
+        if (grant) {
           const file = path.join(evidence.worktree, grant);
           evidence.sandbox_evidence.evidence_write_path = file;
           const index = evidence.command.args.findIndex((arg) => arg.startsWith('permissions.shipyard-runtime.filesystem='));
           evidence.command.args[index] = evidence.command.args[index].replace(/}$/, ',' + JSON.stringify(file) + '=\"write\"}');
-          return { ...applied(selection), observed_model: selection.model,
-            observed_effort: selection.reasoning_effort, runtime_evidence: evidence };
-        },
-      } });
-      try {
-        const run = () => f.boundary.dispatch({ runtime: 'codex', role }, subjectContext(role));
-        if (accepted) assert.equal(run().receipt.compliance, 'verified');
-        else assert.throws(run, (error) => error.code === 'MISSING_RECEIPT');
-      } finally { clean(f); }
-    }
+        }
+        return { ...applied(selection), observed_model: selection.model,
+          observed_effort: selection.reasoning_effort, runtime_evidence: evidence };
+      },
+    } });
+    try {
+      const run = () => f.boundary.dispatch({ runtime: 'codex', role }, subjectContext(role));
+      if (accepted) assert.equal(run().receipt.compliance, 'verified');
+      else assert.throws(run, (error) => error.code === 'MISSING_RECEIPT');
+    } finally { clean(f); }
   }
 });
 

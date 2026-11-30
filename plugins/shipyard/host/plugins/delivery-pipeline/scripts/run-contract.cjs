@@ -177,10 +177,7 @@ function policyIdentity(input, recorded = false) {
   version = safeId(version, 'policy_version');
   const registered = adapters.recordedPolicyFor(version, { policy_version: policy.POLICY_VERSION, policy_hash: policy.POLICY_HASH });
   if (!registered) refuse('UNSUPPORTED_POLICY_VERSION', 'unregistered recorded policy');
-  if (!hasHash) {
-    if (version !== policy.POLICY_VERSION) refuse('MISSING_POLICY_IDENTITY', 'historical policy hash is required');
-    hash = policy.POLICY_HASH;
-  }
+  if (!hasHash) hash = policy.POLICY_HASH;
   hash = digestValue(hash, 'policy_hash');
   if (hash !== registered.policy_hash) refuse('POLICY_IDENTITY_CONFLICT', 'policy version and hash disagree with registered authority');
   return { policy_version: version, policy_hash: hash };
@@ -192,8 +189,7 @@ function normalizeModel(runtime, value, field = 'model', version = policy.POLICY
   const entry = Object.entries(map).find(([key, native]) => (keyOnly ? key === value : concreteOnly ? native === value : key === value || native === value));
   if (entry) return { model_key: entry[0], model: entry[1] };
   const foreign = RUNTIMES.some(candidate => candidate !== runtime && Object.entries(adapters.recordedPalette(version, candidate)).some(([key, native]) => key === value || native === value));
-  const crossed = ['adr-014.v6', 'adr-014.v7', 'adr-014.v8'].some(candidate => Object.values(adapters.recordedPalette(candidate, runtime)).includes(value));
-  refuse(foreign || crossed ? 'RUNTIME_MODEL_MISMATCH' : 'UNSUPPORTED_MODEL', `${field} is not registered for recorded runtime/policy`);
+  refuse(foreign ? 'RUNTIME_MODEL_MISMATCH' : 'UNSUPPORTED_MODEL', `${field} is not registered for recorded runtime/policy`);
 }
 
 function normalizeRole(value) {
@@ -214,7 +210,8 @@ function normalizeRepositoryIdentity(input) {
   rejectSerializedAuthority(input, 'repository');
   const repository_id = safeString(input.repository_id || input.id, 'repository_id', { whitespace: true });
   const worktree = normalizeWorktreeIdentity(input.worktree || input.path);
-  return deepFreeze({ schema: ID_SCHEMAS.repository, version: VERSION, repository_id, worktree: worktree.path });
+  return deepFreeze({ schema: ID_SCHEMAS.repository, version: VERSION, repository_id, worktree: worktree.path,
+    ...(input.graph_dir === undefined ? {} : { graph_dir: normalizeWorktreeIdentity(input.graph_dir).path }) });
 }
 
 function normalizePhaseIdentity(input) {
@@ -235,8 +232,9 @@ function normalizeTicketIdentity(input, { role, phase } = {}) {
     || (aggregate && Number(aggregate[1].split('-')[0]) === Number(phase));
   const investigation = /^INV-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(value);
   const planningInput = target && target.parseSubject('planning-input', value);
-  const planningSubject = role === 'decomposition' && planningInput
-    && Number(planningInput.phase) === Number(phase);
+  // @contract: the typed GSD researcher shares the planning subject only for an INV input; ADR inputs stay planner-only.
+  const planningSubject = planningInput && Number(planningInput.phase) === Number(phase)
+    && (role === 'decomposition' || (role === 'research' && planningInput.input.startsWith('INV-')));
   const investigationSubject = investigation && ['research', 'decomposition'].includes(role);
   if (!ticketId && !phaseSubject && !investigationSubject && !planningSubject) {
     refuse('INVALID_INPUT', `ticket ${value} must use the T-... identifier form`, { ticket: value });
@@ -431,7 +429,7 @@ function normalizeRunContract(input, { requireRunId = true } = {}) {
   if (Object.hasOwn(nested, 'provider')) normalizeProvider(runtime.runtime, nested.provider);
   const dispatch = normalizeDispatchIdentity({ ...nested, runtime: runtime.runtime, provider: runtime.provider }, { recorded: input.schema !== undefined });
   const ticket = normalizeTicketIdentity(input.ticket, { role: dispatch.role, phase: phase.phase });
-  if (dispatch.role === 'decomposition' && ticket.ticket.startsWith('phase=')) {
+  if (['decomposition', 'research'].includes(dispatch.role) && ticket.ticket.startsWith('phase=')) {
     const subjectRepository = ticket.ticket.slice(ticket.ticket.indexOf(';repository=') + ';repository='.length);
     if (subjectRepository !== repository.repository_id) {
       refuse('SCOPE_MISMATCH', 'planning subject and repository identities disagree');

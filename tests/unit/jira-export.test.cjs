@@ -55,7 +55,7 @@ function project(tickets) {
     const planRel = path.join('.planning', 'phases', phaseDir, `${id.slice(2)}-PLAN.md`);
     const planAbs = path.join(dir, planRel);
     fs.mkdirSync(path.dirname(planAbs), { recursive: true });
-    fs.writeFileSync(planAbs, planFrontmatter(id, spec) + planBody(spec));
+    fs.writeFileSync(planAbs, planFrontmatter(id, spec) + (spec.body ?? planBody(spec)));
     view.tickets[id] = {
       title: spec.title || id,
       plan: planRel,
@@ -190,6 +190,18 @@ test('description carries the Goal, Scope and Acceptance criteria sections read 
   assert.ok(issue.description.includes('Widget exists.'));
 });
 
+test('a GSD plan projects its <success_criteria> list as the Acceptance criteria', () => {
+  const p = project({
+    'T-05-01': { phase: 5, title: 'Widget', depends_on: [],
+      body: '<objective>\nShip the widget.\n</objective>\n<success_criteria>\n- Widget exists.\n- Widget is signed.\n</success_criteria>\n' },
+    'T-05-02': { phase: 5, title: 'Heading', depends_on: [], ac: '- Heading criterion.' },
+  });
+  const out = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' });
+  const [gsd, heading] = ['T-05-01', 'T-05-02'].map(id => out.steps.find((s) => s.step === 'issue' && s.ticket === id));
+  assert.ok(gsd.description.includes('Acceptance criteria:\n- Widget exists.\n- Widget is signed.\n'), gsd.description);
+  assert.ok(heading.description.includes('Acceptance criteria:\n- Heading criterion.\n'), heading.description);
+});
+
 test('the issue lookup is ordered primary, ADR-004 spelling, then bare legacy', () => {
   const p = diamondAndChain();
   const out = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' });
@@ -312,7 +324,7 @@ test('resolveLookup updates a namespaced hit', () => {
   const primary = issue.lookup.find((e) => e.kind === 'primary');
   const legacy = issue.lookup.find((e) => e.kind === 'legacy');
   const hits = {
-    [primary.order]: [{ key: 'MYD-3', description: 'anything' }],
+    [primary.order]: [{ key: 'MYD-3', description: `Source of truth: ${primary.requires_source_of_truth} (this issue is a generated projection)` }],
     [legacy.order]: [{ key: 'MYD-4', description: `Source of truth: ${legacy.accepts_unprefixed} (this issue is a generated projection)` }],
   };
   assert.deepEqual(mod.resolveLookup(issue, hits), { action: 'update', key: 'MYD-3' });
@@ -470,6 +482,144 @@ test('no client, no socket, no subprocess anywhere in jira-export.cjs', () => {
     /require\(['"](https?|net|tls|dgram)['"]\)/]) {
     assert.ok(!token.test(src), `jira-export.cjs must not contain ${token}`);
   }
+});
+
+test('rc55 ticket projection includes only its transitive dependencies and required epics', () => {
+  const p = diamondAndChain();
+  try {
+    const out = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD', ticket: 'T-01-04' });
+    assert.deepStrictEqual(out.steps.filter(x => x.step === 'issue').map(x => x.ticket),
+      ['T-01-01', 'T-01-02', 'T-01-03', 'T-01-04']);
+    assert.strictEqual(out.steps.filter(x => x.step === 'epic').length, 1);
+    const cli = run(p.graph, ['plan', '--repo', 'acme/demo', '--project', 'MYD', '--ticket', 'T-01-04', '--json']);
+    assert.strictEqual(cli.status, 0, cli.stderr);
+    assert.deepStrictEqual(cli.json, out);
+    assert.throws(() => mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD', ticket: 'T-99-99' }), /unknown ticket/);
+  } finally { fs.rmSync(p.dir, { recursive: true, force: true }); }
+});
+
+test('rc55 description remains bounded with a complete source pointer', () => {
+  const p = project({ 'T-01-01': { phase: 1, goal: 'Goal. ' + 'Long details. '.repeat(3000) } });
+  try {
+    const out = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD', ticket: 'T-01-01' });
+    const description = out.steps.find(x => x.step === 'issue').description;
+    assert.ok(Buffer.byteLength(description) <= 12000);
+    assert.ok(description.includes('Source of truth: acme/demo:.planning/phases/'));
+    assert.ok(description.includes('Goal.'));
+  } finally { fs.rmSync(p.dir, { recursive: true, force: true }); }
+});
+
+test('long Jira scope preserves complete short acceptance criteria', () => {
+  const p = project({ 'T-01-01': { phase: 1, goal: 'Repair.', scope: 'Long scope. '.repeat(2000), ac: 'MUST_RETAIN_ACCEPTANCE: all regressions pass.' } });
+  try {
+    const issue = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD', ticket: 'T-01-01' }).steps.find(x => x.step === 'issue');
+    assert.ok(issue.description.includes('MUST_RETAIN_ACCEPTANCE: all regressions pass.'));
+    assert.ok(Buffer.byteLength(issue.description) <= 12000);
+  } finally { fs.rmSync(p.dir, { recursive: true, force: true }); }
+});
+
+suite('primary-label hits are checked against the Source of truth path');
+
+function primaryFixture() {
+  const issue = issueStepFor('T-01-01');
+  const primary = issue.lookup.find((e) => e.kind === 'primary');
+  return { issue, primary, expected: primary.requires_source_of_truth };
+}
+
+test('the primary lookup entry carries the exact source it will accept', () => {
+  const { primary, expected } = primaryFixture();
+  assert.equal(primary.requires_source_of_truth, expected);
+  assert.match(expected, /^acme\/demo:\.planning\/phases\/1-a-phase-title\/01-01-PLAN\.md$/);
+  assert.equal(primary.accepts_unprefixed, expected.slice('acme/demo:'.length));
+  assert.equal(primary.on_foreign, 'refuse');
+  assert.equal(primary.on_absent, 'update');
+});
+
+test('a primary hit whose Source of truth is this exact path updates', () => {
+  const { issue, primary, expected } = primaryFixture();
+  const description = `Goal:\nx\n\nSource of truth: ${expected} (this issue is a generated projection)`;
+  assert.deepEqual(mod.resolveLookup(issue, { [primary.order]: [{ key: 'MYD-3', description }] }), { action: 'update', key: 'MYD-3' });
+});
+
+test('a primary hit pointing at another path in this repo is refused naming both paths and the remedy', () => {
+  const { issue, primary, expected } = primaryFixture();
+  const other = 'acme/demo:.planning/phases/1-another-epic/01-01-PLAN.md';
+  const result = mod.resolveLookup(issue, { [primary.order]: [{ key: 'MYD-3', description: `Source of truth: ${other} (this issue is a generated projection)` }] });
+  assert.equal(result.action, 'refuse');
+  assert.equal(result.key, 'MYD-3');
+  assert.ok(result.reason.includes(other), result.reason);
+  assert.ok(result.reason.includes(expected), result.reason);
+  assert.match(result.reason, /delivery\.jira/);
+  assert.match(result.reason, /export the other graph separately/);
+});
+
+test('a primary hit pointing at a foreign repository is refused', () => {
+  const { issue, primary, expected } = primaryFixture();
+  const foreign = `other/repo:${expected.slice('acme/demo:'.length)}`;
+  const result = mod.resolveLookup(issue, { [primary.order]: [{ key: 'MYD-3', description: `Source of truth: ${foreign} (this issue is a generated projection)` }] });
+  assert.equal(result.action, 'refuse');
+  assert.ok(result.reason.includes(foreign), result.reason);
+});
+
+test('a path that only starts with this step path is not a match', () => {
+  const { issue, primary, expected } = primaryFixture();
+  const result = mod.resolveLookup(issue, { [primary.order]: [{ key: 'MYD-3', description: `Source of truth: ${expected}.bak (this issue is a generated projection)` }] });
+  assert.equal(result.action, 'refuse');
+});
+
+test('a primary hit with no Source of truth line still updates and carries a warning', () => {
+  const { issue, primary } = primaryFixture();
+  const result = mod.resolveLookup(issue, { [primary.order]: [{ key: 'MYD-3', description: 'edited by a human' }] });
+  assert.equal(result.action, 'update');
+  assert.equal(result.key, 'MYD-3');
+  assert.match(result.warning, /no Source of truth line/);
+});
+
+test('an epic primary hit for another phase directory is refused with the epic_jira remedy', () => {
+  const p = project({ 'T-01-01': { phase: 1, title: 'Root' } });
+  const epic = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' }).steps.find((s) => s.step === 'epic');
+  const primary = epic.lookup[0];
+  assert.equal(primary.requires_source_of_truth, 'acme/demo:.planning/phases/1-a-phase-title');
+  const same = `Source of truth: ${primary.requires_source_of_truth} (this issue is a generated projection)`;
+  assert.equal(mod.resolveLookup(epic, { 1: [{ key: 'MYD-1', description: same }] }).action, 'update');
+  const other = mod.resolveLookup(epic, { 1: [{ key: 'MYD-1', description: 'Source of truth: acme/demo:.planning/phases/1-other (this issue is a generated projection)' }] });
+  assert.equal(other.action, 'refuse');
+  assert.match(other.reason, /delivery_pipeline\.epic_jira/);
+});
+
+suite('delivery_pipeline.epic_jira routes the epic step through a key lookup');
+
+test('a configured epic key becomes an authoritative key lookup and never creates', () => {
+  const p = project({ 'T-01-01': { phase: 1, title: 'Root', jira: 'MYD-42' }, 'T-02-01': { phase: 2, title: 'Other' } });
+  fs.writeFileSync(path.join(p.dir, '.planning', 'config.json'), JSON.stringify({ delivery_pipeline: { epic_jira: { '01': 'MYD-100' } } }));
+  const epics = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' }).steps.filter((s) => s.step === 'epic');
+  const first = epics.find((s) => s.phase === '1');
+  assert.deepEqual(first.lookup, [{ kind: 'key', key: 'MYD-100' }]);
+  assert.equal(first.on_no_match, 'refuse');
+  assert.deepEqual(first.labelled_only_fields, ['summary', 'description']);
+  assert.equal(first.unlabelled, 'transition-and-comment-only');
+  assert.deepEqual(mod.resolveLookup(first, []), { action: 'refuse', reason: 'unknown key MYD-100' });
+  const second = epics.find((s) => s.phase === '2');
+  assert.deepEqual(second.lookup.map((e) => e.kind), ['primary', 'legacy']);
+  assert.equal(second.on_no_match, 'create');
+});
+
+test('the epic key can be configured by phase directory name', () => {
+  const p = project({ 'T-01-01': { phase: 1, title: 'Root' } });
+  fs.writeFileSync(path.join(p.dir, '.planning', 'config.json'), JSON.stringify({ delivery_pipeline: { epic_jira: { '1-a-phase-title': 'MYD-7' } } }));
+  const epic = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' }).steps.find((s) => s.step === 'epic');
+  assert.deepEqual(epic.lookup, [{ kind: 'key', key: 'MYD-7' }]);
+});
+
+test('without epic_jira the epic lookup is unchanged', () => {
+  const p = project({ 'T-01-01': { phase: 1, title: 'Root' } });
+  const epic = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' }).steps.find((s) => s.step === 'epic');
+  assert.deepEqual(epic.lookup.map((e) => e.kind), ['primary', 'legacy']);
+  assert.equal(epic.on_no_match, 'create');
+});
+
+test('the Jira key pattern matches the one pipeline-config validates epic_jira with', () => {
+  assert.equal(mod.JIRA_KEY_RE.source, require(path.join(path.dirname(SCRIPT), 'pipeline-config.cjs')).EPIC_JIRA_KEY_RE.source);
 });
 
 done();

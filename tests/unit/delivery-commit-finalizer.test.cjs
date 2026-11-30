@@ -1,16 +1,13 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { before, after, test } = require('node:test');
 const os = require('node:os');
-const { finalizeDeliveryCommit, scopedTree } = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs');
+const { finalizeDeliveryCommit, scopedTree, caseCollisions, scopeMatcher } = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs');
 const { SCRATCH_FILES } = require('../../plugins/delivery-pipeline/scripts/conveyor-scratch.cjs');
-const { createDurableRecorder } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
-const { stableStringify } = require('../../plugins/delivery-pipeline/scripts/model-policy-internal.cjs');
 
 let temporary;
 let signer;
@@ -27,24 +24,6 @@ function command(program, args, options = {}) {
 
 function git(repo, ...args) {
   return command('git', ['-C', repo, ...args]);
-}
-
-function testReceipt(ticket, role = 'executor') {
-  const dispatch_id = `dispatch-finalizer-${++sequence}`;
-  const store = path.join(temporary, `${dispatch_id}-receipts`);
-  createDurableRecorder(store);
-  const keyPath = path.join(path.dirname(store), `.shipyard-dispatch-authority-${crypto.createHash('sha256')
-    .update(path.resolve(store)).digest('hex')}.key`);
-  const key = fs.readFileSync(keyPath);
-  const receipt = { dispatch_id, compliance: 'verified', runtime: 'codex', role };
-  const payload = { dispatch_id, ticket, runtime: receipt.runtime, role, receipt };
-  const raw = { format: 'adr-014.durable-boundary.v1', payload,
-    integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key)
-      .update(stableStringify(payload)).digest('hex') } };
-  fs.writeFileSync(path.join(store, `record-${crypto.createHash('sha256').update(dispatch_id).digest('hex')}.json`),
-    JSON.stringify(raw), { mode: 0o600 });
-  return { dispatch_id, receipt_digest: crypto.createHash('sha256').update(stableStringify(receipt)).digest('hex'),
-    receipt_store: store };
 }
 
 function writeShipyardManifest(repo) {
@@ -78,10 +57,7 @@ function makeRepo(fixtureOptions = {}) {
     files_modified: ['src/*.txt'],
   };
   const verificationEvidenceDigest = 'a'.repeat(64);
-  const receipt = testReceipt(options.ticket);
   options.verificationEvidenceDigest = verificationEvidenceDigest;
-  options.coverage = { ...receipt, kind: 'executor', repo: `owner/${path.basename(repo)}`,
-    verification_digest: verificationEvidenceDigest };
   const row = fixtureOptions.graphRow;
   fs.writeFileSync(path.join(process.env.SHIPYARD_GRAPH_DIR, 'tickets.json'),
     JSON.stringify({ tickets: row ? { 'T-38-03': row } : {} }));
@@ -102,14 +78,12 @@ before(() => {
     GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
     GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
     SHIPYARD_GRAPH_DIR: process.env.SHIPYARD_GRAPH_DIR,
-    SHIPYARD_COVERAGE_ROOT: process.env.SHIPYARD_COVERAGE_ROOT,
   };
   process.env.SHIPYARD_GRAPH_DIR = path.join(temporary, 'graph');
   fs.mkdirSync(process.env.SHIPYARD_GRAPH_DIR);
   process.env.GNUPGHOME = gnupgHome;
   process.env.GIT_CONFIG_GLOBAL = path.join(temporary, 'empty-gitconfig');
   process.env.GIT_CONFIG_NOSYSTEM = '1';
-  process.env.SHIPYARD_COVERAGE_ROOT = path.join(temporary, 'coverage');
   command('gpg', ['--batch', '--pinentry-mode', 'loopback', '--passphrase', '', '--quick-generate-key',
     'Delivery Test <delivery@example.test>', 'ed25519', 'sign', '0']);
   const keys = command('gpg', ['--batch', '--with-colons', '--list-secret-keys']);
@@ -149,51 +123,13 @@ test('creates a verified signed commit and refreshes the ordinary index to a cle
   assert.equal(git(repo, 'show', 'HEAD:outside.txt'), 'base');
 });
 
-test('successful trusted finalization records its exact commit once', () => {
+test('failed update-ref leaves HEAD unchanged', () => {
   const { repo, head, options } = makeRepo();
-  const root = path.join(temporary, `coverage-${++sequence}`);
-  const prior = process.env.SHIPYARD_COVERAGE_ROOT;
-  process.env.SHIPYARD_COVERAGE_ROOT = root;
-  try {
-    fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'covered\n');
-    const verificationDigest = 'b'.repeat(64);
-    const receipt = testReceipt(options.ticket);
-    const result = finalizeDeliveryCommit({ ...options, coverage: {
-      ...receipt, kind: 'executor', verification_digest: verificationDigest,
-    }, verificationEvidenceDigest: verificationDigest });
-    assert.equal(result.previousHead, head);
-    const records = fs.readdirSync(path.join(root, 'coverage'));
-    assert.equal(records.length, 1);
-    const file = path.join(root, 'coverage', records[0], `${result.commit}.json`);
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).payload.commit, result.commit);
-    assert.equal(fs.readdirSync(path.dirname(file)).length, 1);
-    assert.equal(fs.readdirSync(path.join(root, 'rollout-markers')).length, 1);
-  } finally {
-    if (prior === undefined) delete process.env.SHIPYARD_COVERAGE_ROOT;
-    else process.env.SHIPYARD_COVERAGE_ROOT = prior;
-  }
-});
-
-test('failed update-ref leaves no coverage record', () => {
-  const { repo, head, options } = makeRepo();
-  const root = path.join(temporary, `failed-coverage-${++sequence}`);
-  const prior = process.env.SHIPYARD_COVERAGE_ROOT;
-  process.env.SHIPYARD_COVERAGE_ROOT = root;
-  try {
-    fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
-    const verificationDigest = 'b'.repeat(64);
-    const receipt = testReceipt(options.ticket);
-    const branch = path.resolve(repo, git(repo, 'rev-parse', '--git-path', 'refs/heads/ticket/T-38-03'));
-    fs.writeFileSync(branch + '.lock', 'busy');
-    assert.throws(() => finalizeDeliveryCommit({ ...options, coverage: {
-      ...receipt, kind: 'executor', verification_digest: verificationDigest,
-    }, verificationEvidenceDigest: verificationDigest }), /update-ref failed/);
-    assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
-    assert.equal(fs.existsSync(path.join(root, 'coverage')), false);
-  } finally {
-    if (prior === undefined) delete process.env.SHIPYARD_COVERAGE_ROOT;
-    else process.env.SHIPYARD_COVERAGE_ROOT = prior;
-  }
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+  const branch = path.resolve(repo, git(repo, 'rev-parse', '--git-path', 'refs/heads/ticket/T-38-03'));
+  fs.writeFileSync(branch + '.lock', 'busy');
+  assert.throws(() => finalizeDeliveryCommit(options), /update-ref failed/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
 });
 
 test('binds the sealed verification digest into the signed finalization commit', () => {
@@ -201,9 +137,7 @@ test('binds the sealed verification digest into the signed finalization commit',
   const digest = 'a'.repeat(64);
   fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'verified\n');
 
-  const receipt = testReceipt(options.ticket);
-  const result = finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: digest,
-    coverage: { ...receipt, kind: 'executor', verification_digest: digest } });
+  const result = finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: digest });
 
   assert.equal(result.verificationEvidenceDigest, digest);
   assert.equal(git(repo, 'show', '-s', '--format=%B', result.commit).trim().split('\n').at(-1),
@@ -211,33 +145,11 @@ test('binds the sealed verification digest into the signed finalization commit',
   assert.equal(git(repo, 'show', '-s', '--format=%G?%x00%GF', result.commit), `G\0${signer}`);
 });
 
-test('verified finalization refuses missing receipt-store evidence before moving HEAD', () => {
-  const { repo, head, options } = makeRepo();
-  const digest = 'c'.repeat(64);
-  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'verified but receipt missing\n');
-  assert.throws(() => finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: digest,
-    coverage: { kind: 'executor', dispatch_id: 'missing-dispatch', receipt_digest: 'd'.repeat(64),
-      verification_digest: digest, receipt_store: path.join(temporary, 'missing-receipts') } }),
-  (error) => error.code === 'COVERAGE_EVIDENCE_INVALID');
-  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
-});
-
-test('trusted finalization refuses to move HEAD without coverage and signed verification evidence', () => {
+test('trusted finalization refuses to move HEAD without signed verification evidence', () => {
   const { repo, head, options } = makeRepo();
   fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'missing finalization evidence\n');
-  assert.throws(() => finalizeDeliveryCommit({ ...options, coverage: undefined,
-    verificationEvidenceDigest: undefined }), (error) => error.code === 'COVERAGE_EVIDENCE_REQUIRED');
-  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
-});
-
-test('verified finalization refuses a digest different from the signed evidence before moving HEAD', () => {
-  const { repo, head, options } = makeRepo();
-  const signedDigest = 'e'.repeat(64);
-  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'verification digest mismatch\n');
-  const receipt = testReceipt(options.ticket);
-  assert.throws(() => finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: signedDigest,
-    coverage: { ...receipt, kind: 'executor', verification_digest: 'f'.repeat(64) } }),
-  (error) => error.code === 'COVERAGE_EVIDENCE_INVALID');
+  assert.throws(() => finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: undefined }),
+    /requires the signed verification evidence digest/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
 });
 
@@ -245,7 +157,7 @@ test('rejects a malformed verification evidence digest before finalizing', () =>
   const { repo, head, options } = makeRepo();
   fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
   assert.throws(() => finalizeDeliveryCommit({ ...options, verificationEvidenceDigest: 'not-a-digest' }),
-    /verificationEvidenceDigest must be a SHA-256 digest/);
+    /requires the signed verification evidence digest/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
 });
 
@@ -304,6 +216,56 @@ test('fails closed when signer configuration or signer verification is missing',
   assert.throws(() => finalizeDeliveryCommit(options), /signer|git config failed/);
   git(repo, 'config', 'user.signingkey', signer);
   assert.throws(() => finalizeDeliveryCommit({ ...options, expectedSigner: 'wrong signer' }), /does not match expectedSigner/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+});
+
+const hasSshKeygen = !require('node:child_process').spawnSync('ssh-keygen', ['-?'], { stdio: 'ignore' }).error;
+
+function sshSigner() {
+  const key = path.join(temporary, `ssh-key-${++sequence}`);
+  command('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+  const fingerprint = command('ssh-keygen', ['-E', 'sha256', '-lf', `${key}.pub`]).split(/\s+/)[1];
+  return { key, fingerprint };
+}
+
+test('finalizes a verified commit under gpg.format=ssh without any allowed-signers configuration', { skip: !hasSshKeygen }, () => {
+  const { repo, options } = makeRepo();
+  const ssh = sshSigner();
+  git(repo, 'config', 'gpg.format', 'ssh');
+  git(repo, 'config', 'user.signingkey', `${ssh.key}.pub`);
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+
+  const result = finalizeDeliveryCommit({ ...options, expectedSigner: ssh.fingerprint });
+
+  assert.equal(result.signer, ssh.fingerprint);
+  assert.equal(result.commit, git(repo, 'rev-parse', 'HEAD'));
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});
+
+test('finalizes under gpg.format=ssh with a private-key signingkey and its sibling .pub', { skip: !hasSshKeygen }, () => {
+  const { repo, options } = makeRepo();
+  const ssh = sshSigner();
+  git(repo, 'config', 'gpg.format', 'ssh');
+  git(repo, 'config', 'user.signingkey', ssh.key);
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+  assert.equal(finalizeDeliveryCommit({ ...options, expectedSigner: ssh.fingerprint }).signer, ssh.fingerprint);
+});
+
+test('refuses an ssh signer that differs from expectedSigner and leaves HEAD unchanged', { skip: !hasSshKeygen }, () => {
+  const { repo, head, options } = makeRepo();
+  const ssh = sshSigner();
+  git(repo, 'config', 'gpg.format', 'ssh');
+  git(repo, 'config', 'user.signingkey', `${ssh.key}.pub`);
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+  assert.throws(() => finalizeDeliveryCommit(options), /does not match expectedSigner/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+});
+
+test('refuses gpg.format=x509 before signing anything', () => {
+  const { repo, head, options } = makeRepo();
+  git(repo, 'config', 'gpg.format', 'x509');
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+  assert.throws(() => finalizeDeliveryCommit(options), /gpg\.format=x509 is not supported/);
   assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
 });
 
@@ -476,4 +438,93 @@ test('a target project refuses a graph title that leaks the ticket id into the s
   assert.throws(() => finalizeDeliveryCommit(options), (error) => error.code === 'COMMIT_SUBJECT_LEAK'
     && /finalized commit subject failed pr-hygiene/.test(error.message));
   assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+});
+
+test('caseCollisions names a new path that differs only in letter case from a tracked directory or file', () => {
+  assert.deepEqual(caseCollisions(['tests/main_unit/package/a.ts', 'x/y.ts'], ['tests/main_unit/Package/b.ts', 'x/z.ts', 'New/q.ts']),
+    [{ path: 'tests/main_unit/Package/b.ts', existing: 'tests/main_unit/package' }]);
+  assert.deepEqual(caseCollisions(['x/Y.ts'], ['x/y.ts']), [{ path: 'x/y.ts', existing: 'x/Y.ts' }]);
+  assert.deepEqual(caseCollisions(['x/y.ts'], ['x/y.ts', 'x/other.ts']), []);
+});
+
+test('finalization refuses a new directory that differs only in case from a tracked one before signing', (t) => {
+  const { repo, options } = makeRepo();
+  if (fs.existsSync(path.join(repo, 'SRC'))) { t.skip('the filesystem is case-insensitive, so the collision cannot be staged here'); return; }
+  fs.mkdirSync(path.join(repo, 'SRC'));
+  fs.writeFileSync(path.join(repo, 'SRC', 'new.txt'), 'new\n');
+  assert.throws(() => finalizeDeliveryCommit({ ...options, files_modified: ['src/*.txt', 'SRC/*.txt'] }),
+    /case-colliding paths: SRC\/new\.txt differs only in letter case from tracked src$/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), options.expectedHead);
+});
+
+test('caseCollisions does not refuse a spelling that is itself tracked beside its case twin', () => {
+  assert.deepEqual(caseCollisions(['t/Package/a.ts', 't/package/b.ts'], ['t/Package/x.ts', 't/package/y.ts']), []);
+  assert.deepEqual(caseCollisions(['t/package/b.ts'], ['t/Package/x.ts']), [{ path: 't/Package/x.ts', existing: 't/package' }]);
+});
+
+test('scopeMatcher compares without letter case only when the repository ignores case', () => {
+  assert.equal(scopeMatcher(['tests/main_unit/Package/**'], true).covered('tests/main_unit/package/a.ts'), true);
+  assert.equal(scopeMatcher(['tests/main_unit/Package/**'], false).covered('tests/main_unit/package/a.ts'), false);
+  assert.equal(scopeMatcher(['tests/*.ts'], true).covered('other/a.ts'), false);
+});
+
+test('on a case-insensitive checkout one spelling in files_modified covers both the status and the index path', (t) => {
+  const { repo, options } = makeRepo();
+  fs.renameSync(path.join(repo, 'src'), path.join(repo, 'Src'));
+  if (!fs.existsSync(path.join(repo, 'src'))) {
+    fs.renameSync(path.join(repo, 'Src'), path.join(repo, 'src'));
+    t.skip('the filesystem is case-sensitive, so the disk and index spellings cannot diverge here');
+    return;
+  }
+  git(repo, 'config', 'core.ignorecase', 'true');
+  fs.writeFileSync(path.join(repo, 'Src', 'new.txt'), 'new\n');
+  const scoped = { ...options, files_modified: ['Src/*.txt'] };
+  assert.ok(scopedTree(scoped).tree);
+  const result = finalizeDeliveryCommit(scoped);
+  assert.ok(result);
+});
+
+
+test('rc55 clean committed candidate is attested without rewriting its original commit', () => {
+  const { repo, options } = makeRepo();
+  fs.writeFileSync(path.join(repo, 'src/owned.txt'), 'already committed\n');
+  git(repo, 'add', '.');
+  git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'executor work');
+  const original = git(repo, 'rev-parse', 'HEAD');
+  const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
+  const result = finalizeDeliveryCommit({ ...options, expectedHead: original,
+    expectedTree: tree, resumeCommitted: true });
+  assert.equal(git(repo, 'rev-parse', 'HEAD^'), original);
+  assert.equal(result.tree, tree);
+  assert.deepEqual(result.changed, ['src/owned.txt']);
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+  git(repo, 'verify-commit', result.commit);
+});
+
+test('rc55 clean resume refuses absent work or absent exact verified tree', () => {
+  const { repo, options } = makeRepo();
+  assert.throws(() => finalizeDeliveryCommit({ ...options, resumeCommitted: true }), /no worktree changes|no committed changes|expectedTree/);
+  fs.writeFileSync(path.join(repo, 'src/owned.txt'), 'committed\n');
+  git(repo, 'add', '.');
+  git(repo, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'executor work');
+  const head = git(repo, 'rev-parse', 'HEAD');
+  const index = indexBytes(repo);
+  assert.throws(() => finalizeDeliveryCommit({ ...options, expectedHead: head, resumeCommitted: true }), /expectedTree/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+  assert.deepEqual(indexBytes(repo), index);
+});
+
+
+test('rc55 reviewed exact case-only rename finalizes and an unapproved pair preserves HEAD', () => {
+  const { repo, options, head } = makeRepo();
+  git(repo, 'mv', 'src/owned.txt', 'src/temporary.txt');
+  git(repo, 'mv', 'src/temporary.txt', 'src/Owned.txt');
+  const index = indexBytes(repo);
+  assert.throws(() => finalizeDeliveryCommit(options), /case-colliding|no staged changes/);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+  assert.deepEqual(indexBytes(repo), index);
+  const result = finalizeDeliveryCommit({ ...options, caseOnlyRenames: [{ from: 'src/owned.txt', to: 'src/Owned.txt' }] });
+  assert.equal(git(repo, 'ls-tree', '--name-only', 'HEAD', 'src/owned.txt'), '');
+  assert.equal(git(repo, 'ls-tree', '--name-only', 'HEAD', 'src/Owned.txt'), 'src/Owned.txt');
+  assert.equal(result.previousHead, head);
 });

@@ -24,6 +24,13 @@
      reviewer comments;
    - after each push **re-initializes the reviewers**: CodeRabbit
      (`@coderabbitai full review`) and Copilot (re-request review via API).
+   - with `delivery_pipeline.cross_phase_contention: merge-on-land`, lets two
+     phases touch the same path: Gate 2 warns with a landing order, and when the
+     earlier epic lands, `epic-branch.sh refresh` merges it into the later epic,
+     whose PRs, CI and phase reviews then run on the merged head; a merge
+     conflict still stops for a person;
+   - never runs pdf-review without the user's explicit permission; every PR
+     into an epic or onto a ticket branch is labeled `pdf-review:skip`.
 
 ---
 
@@ -143,6 +150,21 @@ Does not conflict with the native GSD layout (`STATE.md`, `ROADMAP.md`,
 Every script reads the `.json` files; the `.yaml` mirrors exist for reading and are
 regenerated on each run. All four are generated — never hand-edited.
 
+**Where the graph is found.** An explicit `--graph`/`--graph-dir` or
+`SHIPYARD_GRAPH_DIR` wins. Otherwise a script uses the graph of the main checkout
+of the repository that owns its worktree. The one exception is a linked *project
+worktree*. It is checked out on its own named branch, not a `ticket/*` or
+`epic/*` branch, not detached, and not a branch the graph names. It holds its
+own untracked `.planning/` with tickets the main checkout's graph does not hold.
+Standing in such a worktree, scripts use its own `.planning/graph`. A graph-less
+planning build there also uses its own `.planning/`. A ticket worktree of that
+graph still defaults to the main checkout's graph. Name the project worktree's
+graph with `--graph-dir <project worktree>/.planning/graph` or
+`SHIPYARD_GRAPH_DIR`. `deliver-dispatch launch` forwards the graph it resolved to
+the host as `SHIPYARD_GRAPH_DIR`. An untracked graph copy inside a ticket, epic
+or detached worktree is still refused with `GRAPH_NOT_CANONICAL`. A copy whose
+tickets the main checkout already holds is refused too.
+
 ---
 
 ## 4. Loop 1 — Deep Investigation
@@ -250,7 +272,7 @@ The interface is the `/decompose` skill (no parameters). It itself:
 2. clarifies the mode: --tdd? --mvp? (with a recommendation based on the type of work)
 3. runs a chain of GSD commands under the hood:
    /gsd-plan-phase N --ingest <adr> [--tdd|--mvp]
-   /gsd-plan-review-convergence N --all --max-cycles 3
+   planner revision loop: read-only checker -> on issues, planner re-dispatch -> fresh checker (<= 3 cycles)
    scripts/validate-graph          # Gate 2 + generation of tickets.yaml
 4. shows a summary: tickets, DAG, waves, high-risk → you approve
    or say "break down T-03" — and the chain repeats pointwise
@@ -276,8 +298,8 @@ delivery:
 
 Each ticket must contain: **Goal, Context (list of files to read),
 Scope, Out of scope, Acceptance criteria, Test strategy, Verification commands.**
-This already almost matches the GSD plan format; we use `plan-review-convergence`
-as the mechanism to bring tickets up to this standard.
+This already almost matches the GSD plan format; the read-only plan checker plus the
+planner revision loop bring tickets up to this standard.
 
 Verification commands are **scoped to `files_modified`** — the test files/filters
 covering the change plus typecheck and lint over the touched paths, runnable in a
@@ -423,7 +445,9 @@ for each ticket T from the selected scope in topological order:
      (claude -p with the ticket body + Context reads; TDD per the contract)
   4. local check: verification commands from the ticket
   5. commit → push → gh pr create --base <base> --draft (first line of the body:
-     machine-readable "Ticket: <T>")
+     machine-readable "Ticket: <T>"); a PR into its epic branch or onto a
+     same-epic parent's branch carries the pdf-review:skip label, and
+     pdf-review runs only with the user's consent
   6. babysit loop (6.2) until green — owned by the PR sentinel (6.2a), which runs
      alongside the main loop rather than in front of it
   7. green → the sentinel merges it into ITS OWN base (epic/the parent's branch)
@@ -614,6 +638,22 @@ criteria. The verdict `passed | needs-fix | human-review-required` goes into
 `INTEGRATION.md`; `needs-fix` spawns fix tickets that go through the same
 delivery loop (section 6.1) — this is the feedback cycle.
 
+On both runtimes the integrator packet carries the changed-path inventory and the merged
+ticket set, not the diff; the reviewer reads the epic diff with read-only `git` in
+its own worktree sandbox (Claude's tool profile, Codex's `:read-only` sandbox). The host
+checks that every merged ticket PR is included in the epic head, splits a large inventory into path-group parts (each product path in
+exactly one part), reviews every part in its own session and then runs an independent
+fresh final that owns the verdict. A part blocker needs a justified disposition from the
+final, and the final cannot pass over an incomplete part. A phase with no product change
+against the default branch is refused as `INTEGRATION_EMPTY`.
+
+The review roles (`arch-review`, `code-review`, `integrator`) take their verdict only
+from the final message and write no file: Claude gets `Bash`, `Read`, `Glob` and `Grep`
+with no write into the worktree or common directory, Codex a `:read-only` profile with
+no write rule. The host writes the complete `evidence_markdown` to the evidence file as
+the seal source, and an architecture or code review that created that file itself is
+refused as `WORKTREE_MUTATED`.
+
 #### Phase code review before the finale
 
 The phase epic PR runs code review, then the integrator, then phase `arch-review`,
@@ -631,11 +671,18 @@ plain epic branches and Jira-named epic branches.
 `delivery_pipeline.code_review` in the project root's `.planning/config.json`
 selects `hold` (the shipped default) or `report`. Report mode observes without
 holding and shows proposed fix tickets without injecting them; hold feeds them
-to decompose Step 4 only in rounds 1 and 2. Round 3 requires an operator for
-remaining blockers. Incomplete reviews retry after the cause is fixed; the three-round cap permits no further
-review after limit. Hold stops with the printed reason and the single exit:
-set `delivery_pipeline.code_review` to `report` for this PR; there is no override
-flag or waiver record. The prelaunch gate and architecture builder require a
+to decompose Step 4 only in rounds 1 and 2. Three rounds are counted by default;
+an operator can grant up to two more, one per record written by
+`phase-code-review.cjs extend` (five rounds in total at most). Each extended
+round is bound to the head and base commit of its record and is always a delta
+from the last counted review, and repair tickets are proposed only in rounds 1
+and 2. Incomplete
+reviews retry after the cause is fixed. Hold stops with the printed reason and
+two exits: at the round limit, after the fixes are pushed and while the ceiling
+is not reached, run `extend` for one more round, or set
+`delivery_pipeline.code_review` to `report`. `report` applies to the
+whole project until it is set back to `hold`; restore `hold` once the PR
+merges. The prelaunch gate and architecture builder require a
 current complete pass with no blocking finding on the exact head in hold mode.
 Readiness and hand-off wait too. Both modes publish the status, and a human can
 still merge. A push re-owes code review before the later reviews.
@@ -738,7 +785,7 @@ scope is driven to green or blocked:
 1. reads graph/tickets.yaml + graph/delivery-state.yaml (just resynced)
 2. advances states within the scope: launches ready tickets, runs the babysit loop
    for open PRs
-3. after each state change — commits delivery-state.yaml (audit trail in git)
+3. after each state change — rewrites delivery-state.yaml (local runtime state, not committed)
 4. blocks only on human gates (human_checkpoint, attempts escalations,
    needs-replan after the drift gate)
 5. when the entire scope is green/merged — if this was the last batch of the phase,
@@ -763,84 +810,16 @@ launch selection, policy fingerprinting, and receipt requirements; Codex and
 Claude resolve those facts through their own adapters. ADR-005 and ADR-012 are
 historical records and are superseded for current model and effort selection.
 
-The following blocks are retained only as the compatibility projection of the
-legacy `pipeline-config.cjs model <role> --json` reader. They are not launch
-authority and must not be used to choose a routed model. The first block records
-the reader's default role rows, including the reason for each below-floor
-exemption. `tests/smoke/docs-smoke.sh` compares it with that compatibility
-reader so the diagnostic surface cannot drift silently:
-
-```text
-role          tier     effort   why this row
-integrator    opus     high     the last mechanical judgment before a person merges,
-                                so its effort never drops; its measured run is a
-                                dispatch-specific fact, not a standing exception
-arch-review   opus     high     reads a whole diff against every ADR; its effort is
-                                fixed by the compatibility reader, not by a runtime
-                                model preference
-code-review   opus     high     a balanced general review of the whole epic diff; its
-                                effort is fixed by the compatibility reader, not by a
-                                runtime model preference
-executor      opus     high     it implements a contract; falsifying that contract
-                                belongs upstream of it
-ci-fix        opus     high     diagnosing a failing pipeline
-review-fix    opus     high     diagnosing review threads
-research      opus     high     gathering facts
-drift-check   sonnet   high     EXEMPT: it returns a file list and reuse pointers;
-                                its plan-defect burden is bought with effort, not
-                                with a tier, while the gate remains mechanical
-pr-sentinel   sonnet   high     EXEMPT: the merge decision is enforced by
-                                sentinel.cjs against live GitHub, not by the model;
-                                the script decides what lands
-```
-
-The compatibility reader also has signal-specific diagnostics. This second
-block is exhaustive for that legacy surface and is deliberately separate from
-the authoritative ADR-014 table below; it exists so old non-routed callers and
-their documentation cannot silently disagree about what the compatibility CLI
-reports:
-
-```text
-role          tier     effort   the dispatch signal that reaches it
-drift-check   opus     high     --input-tokens over pipeline.fable_window_tokens
-pr-sentinel   sonnet   max      --signature-state repeat
-pr-sentinel   opus     high     --signature-state repeat_exhausted
-pr-sentinel   opus     high     --input-tokens over pipeline.fable_window_tokens
-```
-
-The compatibility reader caps Opus at `high` (`--signature-state xhigh`/`max`
-are clamped down, never launched): every row that would otherwise have escalated
-an already-Opus role to `xhigh` or `max` — `integrator`/`--contested`,
-`arch-review`/`--contested`, `executor`/`--risk high` or `--checkpoint`,
-`ci-fix` and `review-fix`/`--signature-state repeat` or `repeat_exhausted`,
-`research`/`--type alternatives`, and the measured-window row for each of those
-roles — now resolves to that role's own baseline `opus`/`high` and is not a
-distinct row here any more. What survives is only what still changes the
-resolved *tier*: `drift-check` and `pr-sentinel` are `sonnet` at baseline, so a
-route that reaches them still moves the pair; `pr-sentinel --signature-state
-repeat` also survives because it deepens effort without a cap (the exempt role
-is never routed through `opus`).
-
-For the compatibility reader, `repeat` deepens only the effort route and does
-not enter `fableRoute`; therefore `pr-sentinel --signature-state repeat` retains
-its `sonnet` exemption at `max`. `repeat_exhausted` is the distinct ceiling
-signal, so it is the first repair state that resolves to `opus`/`high` when the
-legacy Fable consent is closed. These rows describe the current
-`pipeline-config.cjs` compatibility branch only; ADR-014 does not promote the
-fixed routed `pr-sentinel` role for either signal.
-
 ### 7.5.1. Runtime-native model grids
 
-The compatibility examples above describe current legacy compatibility-only
-reader behavior, not routed launch authority. This section is the current
-ADR-024 routed grid. Codex uses its own logical keys and resolves
+This section is the current ADR-024 routed grid. Codex uses its own logical keys and resolves
 them to concrete IDs in the Codex adapter; Claude uses native Claude selections
 and never translates Luna or Sol into a Claude model.
 
 | Logical key | Codex concrete model | Claude Code selection |
 |---|---|---|
 | Luna | `gpt-6-luna` | — |
-| Sol | `gpt-6.1-sol` | — |
+| Sol | `gpt-6.2-sol` | — |
 | Sonnet | — | `claude-sonnet-5-5` |
 | Opus | — | `claude-opus-5-5` |
 | Fable | — | `fable` |
@@ -861,13 +840,11 @@ The canonical role/rung/signal ladder is:
 | `review-fix` | Sol/low → Sol/high on verified `signatureState: repeat` → Sol/xhigh on verified `signatureState: repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `signatureState: repeat` → Opus/high on verified `signatureState: repeat_exhausted` |
 
 **Canonical-table assertion.** This table is a normative transcription of
-`plugins/delivery-pipeline/scripts/model-policy.cjs`, not of the compatibility
-reader above: for every listed runtime/role pair, its base model/effort and each
+`plugins/delivery-pipeline/scripts/model-policy.cjs`: for every listed runtime/role pair, its base model/effort and each
 named escalation signal must equal the result of `model-policy.cjs resolve`.
 `node plugins/delivery-pipeline/scripts/model-policy.cjs fingerprint` identifies
 the policy revision being asserted. A change to either runtime grid, a role, or
-an escalation signal requires changing this table in the same review; the
-compatibility `pipeline-config.cjs model` rows cannot validate or override it.
+an escalation signal requires changing this table in the same review.
 
 The canonical signal vocabulary is `type`, `complexity`, `risk`, `critical`,
 `checkpoint`, `contested`, measured `inputTokens`, `signatureState`, and the
@@ -897,6 +874,47 @@ announcement establishes discoverability only. Application is proven by the
 same-session native dispatch receipt, with distinct requested, applied, and
 observed model/effort values and its application evidence. A claimed request or
 a process exit is not proof that the runtime applied it.
+
+Signed `review-fix` publication is confirmed against the live PR after the push.
+A mismatch names each differing field (`headRefOid`, `baseRefOid`,
+`headRefName`, `state`, `number`, `baseRef`) with its expected and observed value
+and the stage that read it. Only one case is reread, a bounded number of times:
+the sole difference is `headRefOid` still showing the pre-push head. A different
+head, a changed base, branch, PR number or a closed PR refuses at once, and
+exhausting the rereads leaves the pending publication in place as
+`REPAIR_PUBLICATION_PENDING`. Recover with
+`--resume-finalization <candidate-id> --scope-file <scope>` and a fresh `run_id`
+(the persisted run scope cannot be reused). It confirms the remote head without a
+second push, then applies the original review dispositions once, and repeats
+idempotently. `--resume-repair-actions` refuses with `REPAIR_PUBLICATION_PENDING`
+while the dispatch has a signed publication and names the candidate: a pending
+one is reconciled first, a confirmed one is already published and is continued
+with `--resume-finalization`, which applies the review dispositions. A confirmed
+publication whose head is still not visible at the `recheck` stage fails the same
+way and says it is already confirmed rather than pending.
+Recovery accepts a verification allow-list that differs from the original (which
+the candidate digest authenticates) only when the PLAN's assigned commands
+resolve identically; outside recovery any difference refuses. Journal rows
+appended after the attempt are accepted only if they are one of two kinds: an
+unrelated row, meaning a row for another ticket or without a `ticket`, whose `pr`
+is not this PR, with a non-empty `event` and a canonical millisecond ISO `ts`; or
+the host's own `escalation-record` declaration for the repaired ticket and this
+PR. Everything else refuses: any other row for the repaired ticket, any row
+naming this PR (even without a `ticket`), a non-string `ticket`, and a row that
+is not an object.
+
+After a signed publication the live review-feedback inventory may differ from
+the sealed one only in these ways, each re-read from GitHub: the `line` of a
+thread on a file the signed commit changed (a published fix outdates it); the
+body of a top-level comment whose author is a `Bot`; the PR description edited
+by a `Bot` or by the host's own authenticated actor; a thread resolved by that
+actor; and new reviews, comments and thread comments authored by a `Bot` or
+that actor (for example a review bot re-reviewing the new head). New feedback is
+not covered by the original dispositions and stays for the next repair round.
+Everything else must match: sealed items may not disappear, and ids, authors,
+`path`, `original_line`, resolution by anyone else, an edited human comment and
+feedback added by another person are feedback changes and refuse. The same
+tolerance applies in the normal post-push check and in recovery.
 
 ### 7.5.2. Adapters, boundary, and receipts
 
@@ -995,49 +1013,6 @@ dispatches are not relabeled as having used ADR-014. The task-level experiment
 in ADR-012 may remain historical context or telemetry, but it is not a second
 launch authority.
 
-## Autonomous controller rollout
-
-The `run-rollout.cjs` autonomous controller is disabled by default. Version `v2`
-opts each provider in independently:
-
-```json
-{
-  "delivery_pipeline": {
-    "autonomous_control_plane": {
-      "version": "v2",
-      "runtimes": { "claude": true, "codex": false }
-    }
-  }
-}
-```
-
-An opted-in runtime launches only after its own live capability evidence passes
-the shared run contract. These flags gate autonomous controller launches only;
-they do not disable explicit user-issued command runs or change runtime
-selection. `run-rollout.cjs status --json` reports each runtime's
-opt-in, credential status, capability status, and launch decision separately;
-an unavailable peer does not block a healthy provider. Claude credentials are
-read from `claude auth status --json`, and Codex credentials from `codex login
-status`. The status reader retains only sanitized status fields and never logs
-the CLI's raw output. API-key environment variables are not required for
-authenticated subscription sessions. Claude remains Anthropic-backed and
-Codex remains OpenAI-backed; models, credentials, receipts, and usage evidence
-stay runtime-specific. Technical waits are `ci`, `review`, `quota`, `lease`,
-and `host`.
-
-Legacy `v1` configuration is read as a two-provider opt-in when its old global
-flag and both runtime flags are true; it is otherwise read as disabled. Reading
-does not rewrite project configuration. `run-rollout.cjs rollback --runtime
-claude|codex` migrates the selected flag to `v2` and disables only that runtime,
-preserving the peer's setting and all historical receipts and usage. Missing
-hosts or credentials are `unavailable`; stale agents, wrong runtime/provider,
-inherited models, wrong scope, stale bases, or incomplete usage are `refused`.
-Synthetic evidence and a successful process exit cannot enable a runtime.
-Capability-only probes check installed hosts and native authentication status
-without making model calls. Run state, receipts, usage facts, and technical
-waits are projected into GSD; heartbeat, lease expiry, store generation, event
-timestamps, and wake due times are excluded from semantic fingerprints.
-
 ## 8. Gates (summary table)
 
 ```text
@@ -1049,7 +1024,7 @@ Gate 5: Release ready               — rollout/rollback described, evidence in 
 ```
 
 Compared to v1, gates 4–8 are collapsed: plan quality is ensured by
-`plan-review-convergence`, mechanical verification lives in the CI babysit cycle,
+the checker/planner revision loop, mechanical verification lives in the CI babysit cycle,
 and "a quality PR body" is a Gate 3 requirement (PR body template: Problem, Scope, Ticket,
 Dependency slice, Test evidence, Rollout/Rollback).
 
@@ -1075,7 +1050,7 @@ Dependency slice, Test evidence, Rollout/Rollback).
 # 2. Decomposition (loop 2)
 /decompose
 #    finds undecomposed ADRs itself, clarifies the mode, under the hood:
-#    plan-phase --ingest + plan-review-convergence + validate-graph
+#    plan-phase --ingest + checker/planner revision loop + validate-graph
 #    → graph/tickets.yaml, you approve the set of tickets              [Gate 2: auto]
 
 # --- a gap is possible here ---
@@ -1179,8 +1154,6 @@ human's, so GSD's "no auto-merge" boundary is preserved where it matters.
   call GitHub/Jira or remove worktrees.
 - **`ship.pr_body_sections`** seeded into the recommended decompose config
   (Acceptance Criteria + Risks & Dependencies from PLAN.md).
-- **Pre-push review** — an optional step 4b in deliver
-  (`/gsd-code-review --fix` / `/gsd-review --coderabbit --opencode`).
 - validate-graph is deliberately NOT slimmed down to a delta over plan-checker:
   the import flow (Jira → PLAN.md in deliver) does not go through plan-checker,
   so a standalone full DAG check remains necessary.

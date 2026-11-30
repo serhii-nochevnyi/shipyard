@@ -556,6 +556,33 @@ plan crossphase '01-a/01-PLAN.md' T-01-01 '' 'src/shared/hot.ts' REQ-1
 plan crossphase '02-b/01-PLAN.md' T-02-01 '' 'src/shared/hot.ts' REQ-2
 rejects crossphase 'RE-SLICE' "a cross-phase contested path demands a re-slice"
 rejects crossphase 'cannot cascade' "and says why a dependency would not work"
+rejects crossphase 'cross_phase_contention to merge-on-land' "the block refusal names the merge-on-land mode"
+
+mkproj landorder
+plan landorder '02-b/01-PLAN.md' T-02-01 '' 'src/shared/hot.ts' REQ-2
+plan landorder '10-c/01-PLAN.md' T-10-01 '' 'src/shared/hot.ts' REQ-3
+echo '{"delivery_pipeline":{"cross_phase_contention":"merge-on-land"}}' > "$WORK/landorder/.planning/config.json"
+if out="$(run_validator landorder)"; then
+  grep -q 'merge-on-land: phase 2 lands first, and each later phase (10) adapts' <<<"$out" \
+    && ok "merge-on-land turns a cross-phase clash into a warning with a numeric landing order" \
+    || bad "merge-on-land warning names the landing order" "$out"
+  grep -q 'a conflict in that merge stops for a person' <<<"$out" \
+    && ok "the warning says a landing conflict still stops for a person" \
+    || bad "the warning says a landing conflict still stops for a person" "$out"
+else
+  bad "merge-on-land accepts a cross-phase clash" "$out"
+fi
+mkproj landsame
+plan landsame '01-a/01-PLAN.md' T-01-01 '' 'src/shared/hot.ts' REQ-1
+plan landsame '01-a/02-PLAN.md' T-01-02 '' 'src/shared/hot.ts' REQ-2
+plan landsame '02-b/01-PLAN.md' T-02-01 '' 'src/shared/hot.ts' REQ-3
+echo '{"delivery_pipeline":{"cross_phase_contention":"merge-on-land"}}' > "$WORK/landsame/.planning/config.json"
+rejects landsame 'contested path "src/shared/hot.ts"' "merge-on-land keeps an unordered same-phase pair an error"
+mkproj landtypo
+plan landtypo '01-a/01-PLAN.md' T-01-01 '' 'src/shared/hot.ts' REQ-1
+plan landtypo '02-b/01-PLAN.md' T-02-01 '' 'src/shared/hot.ts' REQ-2
+echo '{"delivery_pipeline":{"cross_phase_contention":"rebase-on-land"}}' > "$WORK/landtypo/.planning/config.json"
+rejects landtypo 'RE-SLICE' "an unknown contention mode falls back to block"
 
 # A DELIVERED phase must not own its files forever. Same clash as `crossphase`
 # above, except phase 01 is already merged: its diff has landed, so there is
@@ -958,6 +985,53 @@ echo '{"delivery_pipeline":{"graph_gate":true},"pipeline":{"graph_gate":false}}'
 run_gate optout >/dev/null 2>&1 \
   && bad "delivery_pipeline.graph_gate:true overrides the legacy opt-out" \
   || ok "delivery_pipeline.graph_gate:true overrides the legacy opt-out"
+
+mkproj verif
+plan verif "01-x/01-PLAN.md" T-01-01 "" "a.txt" "R1"
+printf '%s\n' '## Verification commands' '- `node -e "const c=1;process.exit(0)"`' \
+  '- `node --test tests/unit/a.test.cjs`' >> "$WORK/verif/.planning/phases/01-x/01-PLAN.md"
+if out="$(run_validator verif)"; then ok "quoted inline JavaScript passes Gate 2 without approval"; else bad "quoted inline JavaScript passes Gate 2 without approval" "$out"; fi
+if out="$(run_gate verif)"; then ok "the staged plan:post gate admits quoted inline code"; else bad "the staged plan:post gate admits quoted inline code" "$out"; fi
+printf '%s\n' '- `node --test a.cjs && node --test b.cjs`' >> "$WORK/verif/.planning/phases/01-x/01-PLAN.md"
+rejects verif '"&" is unquoted' "implicit shell composition fails instead of silently skipping the second check"
+python3 - "$WORK/verif/.planning/phases/01-x/01-PLAN.md" <<'PYFIX'
+import sys
+path = sys.argv[1]
+text = open(path).read().replace('- `node --test a.cjs && node --test b.cjs`\n', '')
+text += '- `bash -c "true && false"`\n'
+open(path, 'w').write(text)
+PYFIX
+if out="$(run_validator verif)"; then ok "an explicit shell is admitted without host authority"; else bad "an explicit shell is admitted without host authority" "$out"; fi
+echo '{"pipeline":{"verification_commands":{"default":[{"argv":["node","--test"]}]}}}' > "$WORK/verif/.planning/config.json"
+if out="$(run_validator verif)"; then ok "an approved command passes Gate 2"; else bad "an approved command passes Gate 2" "$out"; fi
+echo '{"pipeline":{"verification_commands":{"default":[{"argv":["make","check"]}]}}}' > "$WORK/verif/.planning/config.json"
+if out="$(run_validator verif)"; then ok "unlisted commands pass in sandbox"; else bad "unlisted commands pass in sandbox" "$out"; fi
+echo '{broken' > "$WORK/verif/.planning/config.json"
+rejects verif '.planning/config.json is invalid' "invalid config cannot pass through automatic sandbox admission"
+
+mkproj verifrepo
+plan verifrepo "01-x/01-PLAN.md" T-01-01 "" "a.txt" "R1" low false "" "repo: acme/web"
+printf '%s\n' '## Verification commands' '- `node --test tests/unit/a.test.cjs`' >> "$WORK/verifrepo/.planning/phases/01-x/01-PLAN.md"
+echo '{"pipeline":{"verification_commands":{"default":[{"argv":["node","--test"]}],"acme/web":[{"argv":["make","check"]}]}}}' > "$WORK/verifrepo/.planning/config.json"
+if out="$(run_validator verifrepo)"; then ok "repository commands need no new approval"; else bad "repository commands need no new approval" "$out"; fi
+echo '{"pipeline":{"verification_commands":{"default":[{"argv":["make","check"]}],"acme/web":[{"argv":["node","--test"]}]}}}' > "$WORK/verifrepo/.planning/config.json"
+if out="$(run_validator verifrepo)"; then ok "the repository's own allow-list entry admits the command"; else bad "the repository's own allow-list entry admits the command" "$out"; fi
+
+mkproj casetwin
+plan casetwin "01-x/01-PLAN.md" T-01-01 "" "tests/main_unit/package/**" "R1"
+git -C "$WORK/casetwin" init -q
+twin_blob="$(echo a | git -C "$WORK/casetwin" hash-object -w --stdin)"
+git -C "$WORK/casetwin" update-index --add --cacheinfo "100644,$twin_blob,tests/main_unit/Package/a.ts"
+git -C "$WORK/casetwin" update-index --add --cacheinfo "100644,$twin_blob,tests/main_unit/package/b.ts"
+out="$(run_validator casetwin)" || true
+grep -q 'tests/main_unit/Package and tests/main_unit/package, tracked side by side' <<<"$out" \
+  && ok "two tracked directories that differ only in case are warned about when a plan touches them" \
+  || bad "two tracked directories that differ only in case are warned about when a plan touches them" "$out"
+plan casetwin "01-x/01-PLAN.md" T-01-01 "" "src/other.ts" "R1"
+out="$(run_validator casetwin)" || true
+grep -q 'differing only in letter case' <<<"$out" \
+  && bad "a plan that does not touch the twins gets no case warning" "$out" \
+  || ok "a plan that does not touch the twins gets no case warning"
 
 echo
 echo "$pass passed, $fail failed"

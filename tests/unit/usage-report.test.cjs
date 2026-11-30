@@ -487,19 +487,6 @@ test('unassigned overhead is bucketed by reason and runtime', () => {
  assert.equal(r.efficiency.input_per_verified_completion.unassigned_total, null);
 });
 
-test('runtime-incompatible requested tiers are skipped from in-memory attributions', () => {
- const r = report(files(claude({input_tokens:5,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:2}, {stop_reason:'end_turn'})), {
-   attributions: [{
-     observation_id:'bad-runtime-tier', dispatch_id:'dispatch-1', runtime:'codex', provider:'openai', kind:'ordinary',
-     source:'fixture', session_id:'s1', request_id:'r1', message_id:'m1', ticket:'T-01-01',
-     role:'executor', task_level:'routine', backend:'workflow', model:'fable', effort:'high',
-     observed_model:'gpt-5.6-luna', observed_effort:'high',
-   }],
- });
- assert.ok(r.warnings.some((w) => w.includes('not available on runtime codex')));
- assert.equal(r.observations[0].attribution_status, 'unattributed');
-});
-
 test('malformed observed_model values are skipped instead of entering efficiency rows', () => {
  const r = report(files(claude({input_tokens:5,cache_read_input_tokens:0,cache_creation_input_tokens:0,output_tokens:2}, {stop_reason:'end_turn'})), {
    attributions: [{
@@ -854,24 +841,9 @@ test('usage-report.cjs requires none of the network or process-spawning core mod
   }
 });
 
-test('real waiter and authenticated child reports keep actors separate and unknown counters out of sums', async () => {
+test('authenticated original child transcript reports under one provider', async () => {
   const { measuredPlanningFixture } = require('./codex-decompose-host.test.cjs');
-  const overhead = require('../../plugins/delivery-pipeline/scripts/orchestration-overhead.cjs');
   const measured = await measuredPlanningFixture({ timeout: true });
-  const r = overhead.report({ rows: measured.rows });
-  const actors = new Map(r.by_actor.map(entry => [entry.actor, entry.metrics]));
-  const parents = measured.rows.filter(row => row.actor === 'parent');
-  assert.equal(actors.get('parent').wait_polls.sum, parents.length);
-  assert.equal(actors.get('child').wait_polls.sum, null);
-  for (const key of ['model_turns', 'tool_calls', 'retries', 'provider_tokens']) {
-    assert.equal(actors.get('child')[key].sum, null);
-    assert.equal(actors.get('child')[key].count, 0);
-  }
-  assert.equal(r.metrics.model_turns.sum, null);
-  assert.equal(r.verdict, 'inconclusive');
-  assert.equal(r.status.efficiency_measured, false);
-  assert.ok(r.verdict_reasons.some(reason => /no savings/.test(reason)));
-  assert.equal(Object.keys(r).some(key => /percent/i.test(key)), false);
   const transcript = measured.childTranscript.split('\n').filter(Boolean).map(line => JSON.parse(line));
   const usage = report([{ source: 'authenticated-original-child', rows: transcript }]);
   assert.ok(usage.groups.every(group => group.provider === 'openai'));

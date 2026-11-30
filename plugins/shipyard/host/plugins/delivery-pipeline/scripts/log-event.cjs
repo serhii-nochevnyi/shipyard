@@ -62,7 +62,7 @@ function resolveGraphDir(argv) {
   }
   const explicit = flagAt !== -1 ? argv[flagAt + 1] : process.env.SHIPYARD_GRAPH_DIR;
   if (explicit) return { dir: path.resolve(explicit), explicit: true };
-  return { dir: path.join(process.cwd(), '.planning', 'graph'), explicit: false };
+  return { dir: require('./graph-dir.cjs').resolveGraphDir().dir, explicit: false };
 }
 
 const argvAll = process.argv.slice(2);
@@ -169,7 +169,7 @@ const OWNED_BY_SCRIPTS = {
     by: 'dispatch-record.cjs mark', kind: 'dispatch', why: halfAct,
     otherHalf: 'MARKING the ticket as held',
     lost: 'record',
-    fix: 'dispatch-record.cjs mark <ticket> <role> --model <alias> --effort <level>',
+    fix: 'dispatch-record.cjs mark <ticket> <role> --boundary-store <receipt store> --dispatch-id <id>',
   },
   // `jira_transition` is the same half-act, one store further out, and the half
   // it skips is the one that makes the projection exactly-once. A hand-written
@@ -300,8 +300,6 @@ const DECLARED_FIELDS = {
 };
 // @contract: a ci_rerun row names the rerun it records; without every field it is refused, not logged.
 const REQUIRED_FIELDS = {
-  merge_gate_legacy: ['ticket', 'pr', 'head'],
-  merge_gate_uncovered: ['ticket', 'pr', 'head', 'commit'],
   remedy_dispatch: ['ticket', 'pr', 'repo', 'entry_index', 'signature', 'workflow', 'ref', 'bot', 'inputs_digest', 'head'],
   ci_rerun: ['ticket', 'pr', 'head', 'run_id'],
   // @contract: a review request can be retried only against the head recorded with it.

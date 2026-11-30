@@ -31,8 +31,8 @@ phase, omit `--repo` and invoke from its epic worktree as above.
 Both hosts derive the aggregate subject from actual phase graph membership,
 repository, PR, exact live head and base. The context includes the entire aggregate
 PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Repeat the complete ticket set
-and digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
+available authenticated retained ticket artifacts. Judge the complete ticket set; the host
+binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
 or dispatch a provider/model replacement. The native boundary and durable receipt
 validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
 
@@ -79,6 +79,15 @@ action must name the exact command that checked it and the relevant path,
 output, or exit status. If a claim cannot be checked by a command, label it as
 an assumption or unknown and state the next check. A claim without
 command-backed evidence is not verification.
+
+## Reviews and pdf-review
+
+Never run pdf-review (`/pdf-review:run` or any pdf-review skill or command)
+without the user's explicit permission. Shipyard labels every PR into an epic
+branch, or onto a parent ticket's branch in the same epic, `pdf-review:skip`;
+do not remove the label.
+Review with shipyard's own review roles and your runtime's review tools, plus
+GitHub's reviewers (CodeRabbit, Copilot).
 
 ## Code comments
 
@@ -144,7 +153,11 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    "dependency-unordered tickets never collide" checkable, and it is the
    executor's scope). Dependency-unordered plans with overlapping paths also
    fail Gate 2; resolve with a dependency or a re-slice, never by widening
-   globs (a bare glob that matches everything is flagged).
+   globs (a bare glob that matches everything is flagged). Across phases a
+   project may instead set `delivery_pipeline.cross_phase_contention:
+   merge-on-land`: the clash becomes a warning, the lower phase lands first,
+   and the later epic adapts when it lands. An unordered pair inside one phase
+   still fails.
 5. **Name what already does this, before planning to write it.** Every plan's
    Context reads must either point at the existing implementation the ticket
    extends (`path:line` — the transformer, sorter, middleware, helper, endpoint
@@ -172,10 +185,16 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    mistakes. A command that cannot be scoped (a suite that needs a live
    database, a browser, a deployed environment) is a CI-only check — say so
    under Test strategy and leave it out of Verification commands rather than
-   handing the executor something it cannot run. Each command starts with
-   `node`, `bash` or `make` (or an absolute executable path): trusted host
-   verification runs PLAN commands through a fixed allowlist and refuses
-   anything else, such as `git`, `npm` or a shell pipeline.
+   handing the executor something it cannot run. Commands are parsed as argument
+   arrays, never shell pipelines. The trusted verifier runs PLAN commands in the OS sandbox by default, without per-ticket
+   allowlist approval. Repository `verification_commands` entries can set sandbox
+   timeouts or explicitly select `host` execution for an exact argv. A sandbox
+   failure never falls back to host execution or requests blanket approval.
+   Only bullets under `## Verification commands` run; `<verify><automated>`
+   blocks are never executed. Quoted inline code and explicit `bash -c` / `sh -c`
+   commands are allowed in the sandbox. An unquoted pipeline or command separator
+   needs an explicit shell; argv commands perform no shell expansion. Gate 2 uses
+   the same admission rules without per-command approval.
 7. **`depends_on` drives the cascade, not just ordering.** Under epic-stacked
    delivery (the default), a root ticket (empty `depends_on`) PRs into the
    phase epic branch; a dependent ticket cascades — it PRs into its primary
@@ -234,6 +253,11 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    every other executor sharing the machine. If the plan's commands are broken
    or plainly do not cover the change, fix or narrow them in the plan and say so
    in your evidence; substituting `npm test` silently is not a fix.
+   Create new files with the exact letter case of the directories already in
+   the repository (check `git ls-files`): a path that differs only in case from a
+   tracked one is refused at commit, because macOS and Windows checkouts cannot
+   hold both. The conveyor installs locked dependencies into the worktree before
+   you start; if `node_modules` is missing, report that instead of working around it.
 5. Worktree and branch come from the conveyor (`tickets.json`) — do not
    create branches or worktrees ad hoc. Your PR base is likewise resolved by
    the conveyor (`delivery-state.json` → `base`: the epic branch for a root

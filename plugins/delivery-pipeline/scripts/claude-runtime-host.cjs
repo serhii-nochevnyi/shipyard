@@ -81,8 +81,15 @@ function bounded(value, max = 4096) {
   return result.length > max ? result.slice(0, max) : result;
 }
 
+function launchSummary(text, max = 500) {
+  const clean = String(text || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  const points = Array.from(clean);
+  if (points.length <= max) return clean;
+  return points.slice(0, max - 1).join('').trimEnd() + '\u2026';
+}
+
 function claudeEnvironment(source = process.env) {
-  const environment = { ...source, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' };
+  const environment = { ...source, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', SHIPYARD_ROLE_CHILD: '1' };
   for (const name of CROSS_PROVIDER_CREDENTIAL_ENV) delete environment[name];
   return environment;
 }
@@ -651,7 +658,7 @@ async function verifyCompletedClaudeLaunch({ session_id: sessionId, start_eviden
   }
   const result = {
     status: 'completed',
-    summary: bounded(streamText(parsed), 500) || 'Claude Code completed the scoped launch',
+    summary: launchSummary(streamText(parsed)) || 'Claude Code completed the scoped launch',
     output: parsed.result.structured_output !== undefined ? parsed.result.structured_output : streamText(parsed),
   };
   return Object.freeze({ result, applicationEvidence: Object.freeze({
@@ -690,6 +697,22 @@ function streamText(parsed) {
   return candidates.at(-1) || '';
 }
 
+function sandboxExtensions(value) {
+  if (value === undefined || value === null) return { allowWrite: [], allowedDomains: [] };
+  const list = (field) => {
+    const items = object(value) ? value[field] : undefined;
+    if (items === undefined) return [];
+    if (!Array.isArray(items) || items.some((item) => typeof item !== 'string' || !item)) {
+      fail('INVALID_INPUT', `sandboxExtensions.${field} must be an array of strings`);
+    }
+    return items.slice();
+  };
+  if (!object(value)) fail('INVALID_INPUT', 'sandboxExtensions must be an object');
+  const allowWrite = list('allowWrite');
+  if (allowWrite.some((item) => !path.isAbsolute(item))) fail('INVALID_INPUT', 'sandboxExtensions.allowWrite must hold absolute paths');
+  return { allowWrite, allowedDomains: list('allowedDomains') };
+}
+
 function createClaudeCliLauncher(options = {}) {
   const scope = normalizeScope(options.scope || {});
   const executable = typeof options.executable === 'string' && options.executable.trim()
@@ -701,6 +724,8 @@ function createClaudeCliLauncher(options = {}) {
   const childEnvironment = claudeEnvironment({ ...process.env, ...environment });
   const uuid = typeof options.uuid === 'function' ? options.uuid : crypto.randomUUID;
   const archiveAuthority = require('./role-artifact.cjs').archiveAuthorityNamespace(true);
+  const publications = require('./phase-code-review.cjs').publicationsRoot();
+  const extensions = sandboxExtensions(options.sandboxExtensions);
 
   return async function launch(prompt, launchOptions = {}) {
     if (typeof prompt !== 'string' || prompt.trim() === '') fail('INVALID_INPUT', 'Claude prompt must be non-empty text');
@@ -747,19 +772,23 @@ function createClaudeCliLauncher(options = {}) {
     try {
       const evidenceGlob = `//${evidenceDirectory.split(path.sep).filter(Boolean).join('/')}/**`;
       const archiveGlob = `//${archiveAuthority.split(path.sep).filter(Boolean).join('/')}/**`;
+      const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
       const settings = JSON.stringify({
         sandbox: {
           enabled: true,
           failIfUnavailable: true,
           allowUnsandboxedCommands: false,
           autoAllowBashIfSandboxed: true,
-          filesystem: { allowWrite: [path.resolve(scope.worktree)], denyRead: [archiveAuthority], denyWrite: [archiveAuthority] },
+          filesystem: { allowWrite: [path.resolve(scope.worktree), ...(launchOptions.readOnly === true ? [] : extensions.allowWrite)],
+            denyRead: [archiveAuthority], denyWrite: [archiveAuthority, publications] },
+          ...(launchOptions.readOnly !== true && extensions.allowedDomains.length
+            ? { network: { allowedDomains: extensions.allowedDomains } } : {}),
           credentials: { envVars: SENSITIVE_SUBPROCESS_ENV.map((name) => ({ name, mode: 'deny' })) },
         },
         permissions: {
           blockReadsOutsideWorkingDirectories: true,
           deny: ['Read', 'Edit', 'Write', 'Glob', 'Grep'].flatMap((tool) =>
-            [evidenceGlob, archiveGlob].map(glob => `${tool}(${glob})`)),
+            [evidenceGlob, archiveGlob, ...(['Edit', 'Write'].includes(tool) ? [publicationsGlob] : [])].map(glob => `${tool}(${glob})`)),
         },
         hooks: {
           SessionStart: [{
@@ -863,7 +892,7 @@ function createClaudeCliLauncher(options = {}) {
       const transcript = writeTranscript(transcriptDir, scope, parsed.session_id, rawStdout);
       const result = {
         status: 'completed',
-        summary: bounded(streamText(parsed), 500) || 'Claude Code completed the scoped launch',
+        summary: launchSummary(streamText(parsed)) || 'Claude Code completed the scoped launch',
         output: parsed.result && parsed.result.structured_output !== undefined
           ? parsed.result.structured_output : streamText(parsed),
       };
@@ -958,6 +987,7 @@ function createClaudeRuntimeHost(options = {}) {
     onCompleted: options.onCompleted,
     sessionTranscriptRoot: options.sessionTranscriptRoot,
     gsdAgentRoot: options.gsdAgentRoot,
+    sandboxExtensions: options.sandboxExtensions,
     transcriptTimeoutMs: options.transcriptTimeoutMs,
     transcriptPollMs: options.transcriptPollMs,
     now: options.now,
@@ -1037,6 +1067,7 @@ if (require.main === module) {
 }
 
 module.exports = Object.freeze({
+  launchSummary,
   SCHEMA,
   VERSION,
   STREAM_FORMAT,

@@ -9,7 +9,6 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { withLock, lockDirFor, writeAtomic } = require(path.join(__dirname, 'lock.cjs'));
-const { normalizeTreatment, recordMeasurement } = require(path.join(__dirname, 'orchestration-overhead.cjs'));
 
 const SCHEMA_VERSION = 1;
 const STORE_NAME = 'wait-events.json';
@@ -20,11 +19,36 @@ const DEFAULT_INTERVAL_MS = 30 * 1000;
 const DEFAULT_DEADLINE_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_BACKOFF_MS = 15 * 60 * 1000;
 const ACTION_PREFIX = 'wait-event-';
+const TREATMENT_VALUES = Object.freeze({
+  wait_events: ['baseline', 'opt-06'],
+  bounded_context: ['baseline', 'opt-07'],
+});
+const TREATMENT_ALIASES = {
+  wait: 'wait_events', waitEvents: 'wait_events', 'opt-06': 'wait_events',
+  context: 'bounded_context', boundedContext: 'bounded_context', 'opt-07': 'bounded_context',
+};
 
 const TIME_KEYS = new Set([
   'at', 'created_at', 'updated_at', 'observed_at', 'generated_at', 'timestamp',
   'submitted_at', 'started_at', 'completed_at', 'next_wake_at', 'deadline',
 ]);
+
+function normalizeTreatment(value) {
+  const raw = value === undefined || value === null ? {} : value;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new Error('treatment must be an object');
+  const out = { wait_events: 'baseline', bounded_context: 'baseline' };
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    const key = TREATMENT_ALIASES[rawKey] || rawKey;
+    if (!Object.hasOwn(TREATMENT_VALUES, key)) throw new Error(`unknown treatment dimension ${rawKey}`);
+    if (typeof rawValue !== 'string' || !rawValue.trim() || rawValue.length > 512 || /[\u0000-\u001f\u007f]/.test(rawValue)) {
+      throw new Error(`treatment.${key} must be non-empty text`);
+    }
+    const canonical = rawValue === 'on' ? TREATMENT_VALUES[key][1] : rawValue === 'off' ? 'baseline' : rawValue;
+    if (!TREATMENT_VALUES[key].includes(canonical)) throw new Error(`unsupported ${key} treatment ${rawValue}`);
+    out[key] = canonical;
+  }
+  return out;
+}
 
 function clone(value) {
   return value === undefined ? value : JSON.parse(JSON.stringify(value));
@@ -71,7 +95,7 @@ function iso(ms) {
 
 function graphDirOf(input = {}, io = {}) {
   const value = io.graphDir || io.graph || input.graphDir || input.graph
-    || process.env.SHIPYARD_GRAPH_DIR || path.join(process.cwd(), '.planning', 'graph');
+    || process.env.SHIPYARD_GRAPH_DIR || require('./graph-dir.cjs').resolveGraphDir().dir;
   return path.resolve(String(value));
 }
 
@@ -460,52 +484,6 @@ function treatmentInput(input) {
   catch (error) { return { error }; }
 }
 
-function waitMeasurement(input, result, recorder) {
-  if (!recorder || !result || !result.ok) return { recorded: false, skipped: 'no-recorder-or-result' };
-  const record = result.record || {};
-  const pollId = input.measurement_id || input.measurementId
-    || `wait-poll:${record.run_id || input.run_id}:${record.ticket || input.ticket}:${record.window_id || 'default'}:${record.observed_at || result.observation_digest}`;
-  return recordMeasurement(recorder, {
-    observation_id: pollId,
-    run_id: record.run_id || input.run_id,
-    dispatch_id: input.dispatch_id || input.dispatchId || null,
-    role: input.role || 'waiter',
-    runtime: input.runtime || 'controller',
-    backend: input.backend || 'controller',
-    policy_hash: input.policy_hash || input.policyHash || null,
-    treatment: result.treatments || input.treatments || input.treatment,
-    stage: 'wait_poll',
-    source: 'wait-events',
-    bytes: 0,
-    estimated_tokens: null,
-    provider_tokens: null,
-    evidence: 'wait-event',
-    counts: { polls: 1, model_turns: null, tool_calls: null },
-  });
-}
-
-function deliveredActionMeasurement(input, result, recorder) {
-  if (!recorder || !result || !result.action_id) return { recorded: false, skipped: 'no-recorder-or-action' };
-  const record = result.record || {};
-  return recordMeasurement(recorder, {
-    observation_id: `delivery-action:${result.action_id}`,
-    run_id: record.run_id || input.run_id,
-    dispatch_id: result.dispatch_id || result.action_id,
-    role: input.role || 'waiter',
-    runtime: input.runtime || 'controller',
-    backend: input.backend || 'controller',
-    policy_hash: input.policy_hash || input.policyHash || null,
-    treatment: record.treatments || input.treatments || input.treatment,
-    stage: 'ordinary_input',
-    source: 'wait-events',
-    bytes: 0,
-    estimated_tokens: null,
-    provider_tokens: null,
-    evidence: 'controller',
-    counts: { polls: null, model_turns: null, tool_calls: null },
-  });
-}
-
 function observe(input = {}, io = {}) {
   const identity = identityOf(input, io);
   if (!validIdentity(identity)) return refusal('INVALID_IDENTITY', 'run_id, ticket and PR are required; no event was written');
@@ -641,13 +619,6 @@ function observe(input = {}, io = {}) {
         record: clone(record),
       };
     });
-    if (result && result.ok) {
-      try {
-        result.measurement = waitMeasurement(input, result, input.overheadRecorder || input.overhead && input.overhead.recorder);
-      } catch (error) {
-        return refusal('MEASUREMENT_WRITE_FAILED', `could not persist wait measurement: ${error.message}`);
-      }
-    }
     return result;
   } catch (error) {
     return refusal('STORE_WRITE_FAILED', `could not persist wait event: ${error.message}`);
@@ -692,13 +663,6 @@ function pending(input = {}, io = {}) {
         record: clone(record),
       };
     });
-    if (result && result.action_id) {
-      try {
-        result.measurement = deliveredActionMeasurement(input, result, input.overheadRecorder || input.overhead && input.overhead.recorder);
-      } catch (error) {
-        return refusal('MEASUREMENT_WRITE_FAILED', `could not persist delivered-action measurement: ${error.message}`);
-      }
-    }
     return result;
   } catch (error) {
     return refusal('STORE_READ_FAILED', `could not consume pending wait event: ${error.message}`);
@@ -865,7 +829,6 @@ function observePublished(input = {}, io = {}) {
         eligibility: published.front,
         ...(input.treatments === undefined && input.treatment === undefined
           ? {} : { treatments: input.treatments === undefined ? input.treatment : input.treatments }),
-        ...(input.overheadRecorder ? { overheadRecorder: input.overheadRecorder } : {}),
       };
       return observe(merged, io);
     });
@@ -883,7 +846,7 @@ function cli() {
   const argv = process.argv.slice(2);
   const command = argv[0] && !argv[0].startsWith('--') ? argv[0] : 'pending';
   const graphDir = cliValue(argv, '--graph', process.env.SHIPYARD_GRAPH_DIR);
-  const resolvedGraphDir = path.resolve(graphDir || path.join(process.cwd(), '.planning', 'graph'));
+  const resolvedGraphDir = path.resolve(graphDir || require('./graph-dir.cjs').resolveGraphDir().dir);
   const input = {
     graphDir: resolvedGraphDir,
     run_id: cliValue(argv, '--run-id', process.env.SHIPYARD_RUN_ID || `ci-wait:${resolvedGraphDir}`),
@@ -938,8 +901,6 @@ module.exports = Object.freeze({
   canonicalObservation,
   digest,
   observe,
-  waitMeasurement,
-  deliveredActionMeasurement,
   pending,
   acknowledge,
   readPublished,

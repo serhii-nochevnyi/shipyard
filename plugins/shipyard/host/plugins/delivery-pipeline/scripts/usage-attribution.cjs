@@ -22,7 +22,6 @@ const crypto = require('node:crypto');
 const { withLock } = require('./lock.cjs');
 const pipeline = require('./pipeline-config.cjs');
 const policy = require('./model-policy.cjs');
-const runTelemetry = require('./run-telemetry.cjs');
 
 const LEDGER_NAME = 'usage-attribution.jsonl';
 const MAX_TEXT = 1000;
@@ -273,7 +272,7 @@ function graphFromArgs(argv) {
   if (process.env.SHIPYARD_GRAPH_DIR) {
     return { args, dir: path.resolve(process.env.SHIPYARD_GRAPH_DIR), explicit: true };
   }
-  return { args, dir: path.join(process.cwd(), '.planning', 'graph'), explicit: false };
+  return { args, dir: require('./graph-dir.cjs').resolveGraphDir().dir, explicit: false };
 }
 
 function graphGuard(dir, explicit) {
@@ -425,13 +424,6 @@ function normalizeRecord(raw, now = new Date().toISOString()) {
       && !pipeline.TASK_LEVELS.includes(record.task_level)) {
     fail(`task_level "${record.task_level}" is not a Shipyard task level`);
   }
-  if (record.model !== undefined && Array.isArray(pipeline.TIERS) && !pipeline.TIERS.includes(record.model)) {
-    fail(`model "${record.model}" is not a requested tier alias — concrete ids belong in observed_model`);
-  }
-  if (record.model !== undefined && typeof pipeline.tierAllowedForRuntime === 'function'
-      && !pipeline.tierAllowedForRuntime(runtime, record.model)) {
-    fail(`model "${record.model}" is not available on runtime "${runtime}"`);
-  }
   for (const key of ['effort', 'effort_applied', 'observed_effort']) {
     if (record[key] === undefined) continue;
     if (!EFFORT_STATES.has(record[key])) {
@@ -469,7 +461,6 @@ function normalizeRecord(raw, now = new Date().toISOString()) {
     if (!Number.isSafeInteger(raw.revision) || raw.revision < 1) fail('revision must be a positive safe integer');
     record.revision = raw.revision;
   }
-  runTelemetry.normalizeEnvelope({ ...record, event: 'usage', phase: 'usage' });
   return record;
 }
 
@@ -1766,10 +1757,7 @@ module.exports = {
   graphGuard,
   normalizeRecord,
   reconcileTelemetry,
-  reconcileRecord: reconcileTelemetry,
-  reconcileAttribution: reconcileTelemetry,
   summarizeTelemetry,
-  aggregateTelemetry: summarizeTelemetry,
   parseLedger,
   readLedger,
   latestRecords,

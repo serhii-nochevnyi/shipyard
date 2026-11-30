@@ -177,7 +177,15 @@ test('rounds count only complete full-scope lineage, independently of ticket set
   assert.equal(core.nextRound({priorVerdicts:incomplete,head:'current',isAncestor:()=>true}).round,1);
   assert.equal(core.lineageComplete({verdict:priorVerdicts[1],priorVerdicts:incomplete}),false);
   assert.equal(core.nextRound({priorVerdicts,head:'current',isAncestor:()=>false}).round,1);
-  assert.deepEqual([1,2,3].map(core.repairAllowed),[true,true,false]);
+  assert.deepEqual([1,2,3,4,5].map(core.repairAllowed),[true,true,false,false,false]);
+});
+
+test('normalization accepts rounds up to the absolute ceiling and refuses the next', () => {
+  const extension = { operator: 'operator', reason: 'one more round', at: '2026-11-02T10:00:00.000Z' };
+  for (const round of [1, 2, 3]) assert.equal(review(raw(), { round }).findings.length, 2);
+  for (const round of [4, 5]) assert.equal(review(raw(), { round, extension }).findings.length, 2);
+  assert.throws(() => review(raw(), { round: 6, extension }), code('INVALID_RESULT'));
+  assert.throws(() => review(raw(), { round: 6 }), code('INVALID_RESULT'));
 });
 
 test('packet hides host digests, binds subject identity and refuses missing vocabulary', () => {
@@ -373,4 +381,230 @@ test('coverage and permanent round costs stay independent across expanding and n
   assert.equal(core.coverageComplete({ verdict: { ...full, coverage_range: null }, priorVerdicts: [], mergeBase: 'B', isAncestor }), false);
   assert.throws(() => core.coverageComplete({ verdict: full, priorVerdicts: [], mergeBase: 'B',
     isAncestor() { throw Error('Git unavailable'); } }), /Git unavailable/);
+});
+
+test('roundLookup equals the countable verdicts joined with the next round for every history', () => {
+  const verdict = n => ({ head: 'h' + n, sealed_at: '2026-01-0' + n, review_completeness: 'complete',
+    review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : 'h' + (n - 1), answer_authenticated: true });
+  const all = [1, 2, 3].map(verdict), isAncestor = () => true, readRecords = () => [];
+  const histories = [];
+  for (const mergeBase of [undefined, 'm'])
+    for (let used = 0; used <= 3; used++) histories.push({ priorVerdicts: all.slice(0, used), head: 'current', isAncestor, mergeBase, readRecords });
+  histories.push({ priorVerdicts: [{ ...all[0], review_completeness: 'incomplete' }, all[1]], head: 'current', isAncestor, readRecords });
+  histories.push({ priorVerdicts: all.slice(0, 2), head: 'current', readRecords, isAncestor: head => head !== 'h2' });
+  histories.push({ priorVerdicts: [all[0], { ...all[1], answer_authenticated: false }], head: 'current', isAncestor, readRecords });
+  histories.push({ priorVerdicts: [all[0], { ...all[1], answer_authenticated: false }], head: 'current', isAncestor, readRecords, mergeBase: 'm' });
+  for (const history of histories)
+    assert.deepEqual(core.roundLookup(history), { countable: core.countableVerdicts(history), ...core.nextRound(history),
+      limit: 3, extension: null });
+  assert.equal(core.roundLookup(histories[3]).state, 'limit');
+  assert.equal(core.roundLookup(histories[1]).countable.length, 1);
+  assert.equal(core.roundLookup(histories.at(-3)).countable.length, 1);
+});
+
+test('the limit is the cap plus the valid records, clamped to the ceiling, and consumption comes from the sealed history', () => {
+  const heads = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'], isAncestor = (a, b) => heads.indexOf(a) <= heads.indexOf(b);
+  const verdict = n => ({ head: heads[n - 1], sealed_at: `2026-02-0${n}`, review_completeness: 'complete',
+    review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : heads[n - 2], answer_authenticated: true });
+  const rec = (head, extra = {}) => ({ head, base_commit: 'B', operator: 'Ada', created_at: '2026-02-03T12:00:00.000Z', reason: 'why', ...extra });
+  const look = (sealed, records, head, baseCommit = 'B') => {
+    const { limit, state, round, extension } = core.roundLookup({ priorVerdicts: [1, 2, 3, 4, 5].slice(0, sealed).map(verdict),
+      head, baseCommit, isAncestor, readRecords: () => records });
+    return { limit, state, round, extension };
+  };
+  const owed = (limit, round) => ({ limit, state: 'ready', round, extension: null });
+  const limited = limit => ({ limit, state: 'limit', round: null, extension: null });
+  const grant = { operator: 'Ada', at: '2026-02-03T12:00:00.000Z', reason: 'why' };
+  assert.deepEqual(look(3, [], 'H4'), limited(3));
+  assert.deepEqual(look(3, [rec('H4')], 'H4'), { ...owed(4, 4), extension: grant });
+  assert.deepEqual(look(4, [rec('H4')], 'H5'), limited(4));
+  assert.deepEqual(look(4, [rec('H4'), rec('H5')], 'H5'), { ...owed(5, 5), extension: grant });
+  assert.deepEqual(look(5, [rec('H4'), rec('H5'), rec('H6')], 'H6'), { ...limited(5), extension: grant });
+  assert.deepEqual(look(3, [rec('H4'), rec('H4', { base_commit: 'C' })], 'H4'), { ...owed(4, 4), extension: grant });
+  for (const [name, records, head, base, sealed = 3] of [['head moved with no verdict for it', [rec('H4')], 'H5'],
+    ['base differs', [rec('H4')], 'H4', 'C'], ['verdict sealed before the record', [rec('H3')], 'H4'],
+    ['record head not in the history', [rec('X')], 'H4'],
+    ['a later verdict for another head', [rec('X')], 'H5', 'B', 4],
+    ['verdict sealed in the same instant as the record', [rec('H3', { created_at: '2026-02-03' })], 'H4']])
+    assert.deepEqual(look(sealed, records, head, base), limited(3), name);
+  assert.equal(core.ROUND_CEILING, 5);
+  assert.deepEqual([3, 4, 5].map(limit => core.limitMessage({ limit })), ['three', 'four', 'five'].map(word =>
+    `${word} rounds are spent; no further review can launch`));
+  for (const sealed of [0, 2]) assert.deepEqual(core.roundLookup({ priorVerdicts: [1, 2].slice(0, sealed).map(verdict), head: 'H3',
+    isAncestor, readRecords() { throw Error('read below the cap'); } }).limit, 3);
+});
+
+test('an extended round is owed only as a delta with a record for the current head, never as a full review', () => {
+  const order = ['B0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'], isAncestor = (a, b) => order.indexOf(a) <= order.indexOf(b);
+  const verdict = n => ({ head: 'H' + n, sealed_at: '2026-03-0' + n, review_completeness: 'complete', answer_authenticated: true,
+    review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : 'H' + (n - 1),
+    coverage_range: { from: n === 1 ? 'B0' : 'H' + (n - 1), to: 'H' + n, merge_base: 'B0' } });
+  const rec = (head, created_at = '2026-03-03T12:00:00.000Z') => ({ head, base_commit: 'B', operator: 'Ada', created_at, reason: 'why' });
+  const look = (sealed, head, records, mergeBase = 'B0') => core.roundLookup({ priorVerdicts: [1, 2, 3, 4].slice(0, sealed).map(verdict),
+    head, baseCommit: 'B', mergeBase, isAncestor, readRecords: () => records });
+  const grant = { operator: 'Ada', at: '2026-03-03T12:00:00.000Z', reason: 'why' };
+  const ready = look(3, 'H4', [rec('H4')]);
+  assert.deepEqual([ready.state, ready.round, ready.scope, ready.deltaBase, ready.limit], ['ready', 4, 'delta', 'H3', 4]);
+  const { countable, ...refused } = look(3, 'H4', [rec('H4')], 'H4');
+  assert.equal(countable.length, 3);
+  assert.deepEqual(refused, { round: null, state: 'limit', rounds_used: 3, limit: 4, extension: grant, reason: 'no-delta' });
+  const { countable: fifth, ...refusedFifth } = look(4, 'H5', [rec('H4'), rec('H5')], 'H5');
+  assert.equal(fifth.length, 4);
+  assert.deepEqual(refusedFifth, { round: null, state: 'limit', rounds_used: 4, limit: 5, extension: grant, reason: 'no-delta' });
+  const early = rec('H3', '2026-03-02T12:00:00.000Z');
+  for (const [sealed, head, records, limit] of [[3, 'H4', [early], 4], [4, 'H5', [early, rec('H4', '2026-03-02T12:00:00.000Z')], 5]]) {
+    const { countable: used, ...result } = look(sealed, head, records);
+    assert.equal(used.length, sealed);
+    assert.deepEqual(result, { round: null, state: 'limit', rounds_used: sealed, limit, extension: null, reason: 'no-record' });
+  }
+  assert.equal(look(3, 'H4', []).reason, 'spent');
+  assert.deepEqual(['spent', 'no-record', 'no-delta'].map(reason => core.limitMessage({ limit: 4, reason })), [
+    'four rounds are spent; no further review can launch',
+    'no extension record bound to this head exists; no further review can launch',
+    'the extended round must be a delta from the last counted review; the coverage chain does not allow one, so no full review will run']);
+});
+
+test('the part budget is one weight bound per runtime', () => {
+  assert.deepEqual({ ...core.PART_BUDGET }, { claude: 40000, codex: 10000 });
+  assert.ok(Object.isFrozen(core.PART_BUDGET));
+});
+
+function referenceCitation({ path: file, line, quotedText, readSource }) {
+  const missing = { citation: 'missing', identity: null, line_text: null, occurrence: null, occurrences: null };
+  const normalized = core.normalizeCitedPath(file);
+  if (!normalized || !Number.isSafeInteger(line) || line <= 0 || typeof readSource !== 'function') return missing;
+  let source;
+  try { source = readSource(normalized); } catch { return missing; }
+  if (Buffer.isBuffer(source)) source = source.toString('utf8');
+  if (typeof source !== 'string' || Buffer.byteLength(source) > core.SOURCE_MAX_BYTES || source.includes('\0')) return missing;
+  const lines = source.split('\n');
+  if (source.endsWith('\n')) lines.pop();
+  if (line > lines.length) return missing;
+  const text = core.normalizeSourceLine(lines[line - 1]);
+  if (!text || Buffer.byteLength(text) > 1024) return missing;
+  if (typeof quotedText === 'string' && quotedText.length > 0 && core.normalizeSourceLine(quotedText) !== text)
+    return { ...missing, citation: 'unmatched' };
+  let ordinal = 0, count = 0;
+  for (let index = 0; index < lines.length; index++) {
+    if (core.normalizeSourceLine(lines[index]) !== text) continue;
+    count++;
+    if (index < line) ordinal++;
+  }
+  return { citation: 'resolved', line_text: text, occurrence: ordinal, occurrences: count,
+    identity: core.lineIdentity({ path: normalized, lineText: text, ordinal }) };
+}
+
+test('resolveCitation matches the line-by-line reference on random and adversarial sources', () => {
+  let seed = 20260501;
+  const random = limit => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % limit; };
+  const pick = list => list[random(list.length)];
+  const pool = ['', ' ', '\t\t', 'a', ' a ', 'a\u00a0b', 'a  b', 'e\u0301', '\u00e9', 'x\r', '\r', '\u{1F600} x', 'lone\ud800',
+    '\u2028', '\ufeff', '\u200b', '}', 'x'.repeat(1100), '\u00e9'.repeat(600), ' '.repeat(2000) + 'z', 'a\0b', 'a\u0001'];
+  const paths = [...Array(12).fill('a.js'), './a.js', 'dir//a.js', 'a\\b', '../a.js', '/a.js', 'C:x', '', 'a\0'];
+  const sources = () => {
+    const lines = Array.from({ length: random(40) }, () => pick(pool));
+    const joined = lines.map(text => text + pick(['\n', '\n', '\r\n'])).join('');
+    const body = random(2) ? joined.slice(0, joined.length - 1) : joined;
+    return pick([...Array(12).fill(body), Buffer.from(body), Buffer.from(body), null, 7, undefined]);
+  };
+  let resolved = 0, other = 0;
+  for (let round = 0; round < 1500; round++) {
+    const source = sources();
+    const readSource = random(20) === 0 ? () => { throw Error('unreadable'); } : () => source;
+    const length = typeof source === 'string' ? source.split('\n').length : 3;
+    for (let line = -1; line <= length + 1; line++) {
+      const cited = typeof source === 'string' ? source.split('\n')[line - 1] : '';
+      const quotedText = pick([undefined, undefined, undefined, '', null, 7, cited, cited, ' ' + cited + ' \t', ' ' + cited + ' \t', cited + 'x', ' ']);
+      const args = { path: pick(paths), line: pick([...Array(20).fill(line), 1.5, NaN, '1', Number.MAX_SAFE_INTEGER + 1]), quotedText, readSource };
+      const expected = referenceCitation(args);
+      assert.deepEqual(core.resolveCitation(args), expected);
+      if (expected.citation === 'resolved') resolved++; else other++;
+    }
+  }
+  assert.ok(resolved > 1000 && other > 1000, `resolved=${resolved} other=${other}`);
+  const lineCount = Math.ceil(core.SOURCE_MAX_BYTES / 3);
+  for (const text of ['x'.repeat(core.SOURCE_MAX_BYTES), 'x'.repeat(core.SOURCE_MAX_BYTES + 1), 'ab\n'.repeat(lineCount - 1), 'ab\n'.repeat(lineCount)]) {
+    const args = { path: 'a.js', line: 1, readSource: () => text };
+    assert.deepEqual(core.resolveCitation(args), referenceCitation(args));
+  }
+});
+
+test('resolveCitation follows a reader whose answer changes between calls', () => {
+  const answers = ['x\ny\nx\n', 'y\nx\nx\n', 'x\ny\nx\n', 'a\0\n', 'x\nx\nx\n', new Error('unreadable'), 'x\ny\nx\n'];
+  let calls = 0;
+  const readSource = () => { const answer = answers[calls++ % answers.length]; if (answer instanceof Error) throw answer; return answer; };
+  const replay = Array.from({ length: answers.length }, () => ({ path: 'a.js', line: 3, readSource }));
+  const seen = replay.map(args => core.resolveCitation(args));
+  calls = 0;
+  assert.deepEqual(seen, replay.map(args => referenceCitation(args)));
+  assert.deepEqual(seen.map(result => [result.citation, result.occurrence, result.occurrences]),
+    [['resolved', 2, 2], ['resolved', 2, 2], ['resolved', 2, 2], ['missing', null, null], ['resolved', 3, 3], ['missing', null, null], ['resolved', 2, 2]]);
+});
+
+test('resolveCitation normalizes each source line once per source, not once per citation', () => {
+  const lines = Array.from({ length: 3000 }, (_, index) => `const value${index % 700} = ${index};  `);
+  const source = lines.join('\n') + '\n', citations = 300;
+  const readSource = () => source;
+  const original = String.prototype.normalize;
+  let normalizations = 0;
+  String.prototype.normalize = function (...args) { normalizations++; return original.apply(this, args); };
+  try {
+    for (let index = 1; index <= citations; index++)
+      assert.equal(core.resolveCitation({ path: 'big.js', line: index * 10, readSource }).citation, 'resolved');
+  } finally { String.prototype.normalize = original; }
+  assert.ok(normalizations <= lines.length + citations * 3, `normalizations=${normalizations}`);
+});
+
+const GRANT = { operator: 'operator', at: '2026-11-02T10:00:00.000Z', reason: 'one more round' };
+
+test('validateReviewExtension accepts a well-formed value only above the per-PR cap', () => {
+  for (const round of [4, 5]) assert.doesNotThrow(() => core.validateReviewExtension(GRANT, round));
+  for (const round of [1, 2, 3]) {
+    assert.doesNotThrow(() => core.validateReviewExtension(null, round));
+    assert.doesNotThrow(() => core.validateReviewExtension(undefined, round));
+    assert.throws(() => core.validateReviewExtension(GRANT, round), code('INVALID_RESULT'));
+  }
+  for (const round of [4, 5]) for (const missing of [null, undefined])
+    assert.throws(() => core.validateReviewExtension(missing, round), code('INVALID_RESULT'));
+});
+
+test('validateReviewExtension refuses missing and extra keys, bad strings and an unparsable time', () => {
+  const bad = [
+    ...['operator', 'at', 'reason'].map(key => Object.fromEntries(Object.entries(GRANT).filter(([name]) => name !== key))),
+    { ...GRANT, extra: 'x' }, [], 'text', 7,
+    { ...GRANT, operator: '' }, { ...GRANT, operator: '   ' }, { ...GRANT, operator: 'o'.repeat(129) },
+    { ...GRANT, reason: '' }, { ...GRANT, reason: 'r'.repeat(201) }, { ...GRANT, reason: 7 },
+    { ...GRANT, operator: 'op\nerator' }, { ...GRANT, reason: 'one\u0000more' }, { ...GRANT, reason: 'one\u007fmore' },
+    { ...GRANT, at: 'not a time' }, { ...GRANT, at: '2026-11-02T10:00:00Z' }, { ...GRANT, at: '2026-11-02T10:00:00.000+02:00' },
+    { ...GRANT, at: '2026-13-45T10:00:00.000Z' }, { ...GRANT, at: '2026-02-30T10:00:00.000Z' }, { ...GRANT, at: '2026-11-02T24:00:00.000Z' }, { ...GRANT, at: 7 },
+  ];
+  for (const value of bad) assert.throws(() => core.validateReviewExtension(value, 4),
+    error => error.code === 'INVALID_RESULT' && error.message === 'invalid review extension', JSON.stringify(value));
+  assert.doesNotThrow(() => core.validateReviewExtension({ ...GRANT, operator: 'o'.repeat(128), reason: 'r'.repeat(200) }, 5));
+});
+
+test('normalizeResult echoes the extension of an extended round and adds no key to rounds 1 to 3', () => {
+  for (const round of [4, 5]) assert.deepEqual(review(raw(), { round, scope: 'delta', extension: GRANT }).review_extension, GRANT);
+  for (const round of [1, 2, 3]) {
+    for (const extension of [undefined, null])
+      assert.equal(Object.hasOwn(review(raw(), { round, scope: round === 1 ? 'full' : 'delta', extension }), 'review_extension'), false);
+    assert.throws(() => review(raw(), { round, scope: round === 1 ? 'full' : 'delta', extension: GRANT }), code('INVALID_RESULT'));
+  }
+  for (const round of [4, 5]) for (const extension of [undefined, null, { ...GRANT, extra: 1 }])
+    assert.throws(() => review(raw(), { round, scope: 'delta', extension }), code('INVALID_RESULT'));
+  const model = { ...GRANT, operator: 'model-operator', reason: 'supplied by the model' };
+  assert.deepEqual(review({ ...raw(), review_extension: model }, { round: 4, scope: 'delta', extension: GRANT }).review_extension, GRANT);
+  assert.throws(() => review({ ...raw(), review_extension: model }, { round: 4, scope: 'delta' }), code('INVALID_RESULT'));
+});
+
+test('assemblePacket adds review_extension only for a non-null round extension', () => {
+  const identity = { id: 'subject', repository: '/repo', pr: 1, head: 'h', base_commit: 'b', merge_base: 'm', base_tree: 't', ticket_set_digest: 'd' };
+  const options = { subject: 'subject', identity, exactDiff: '', integrationBase: 'main', ticketSet: [], planAcceptance: [], priorFindings: [],
+    round: { round: 1, scope: 'full' }, changeMetadata: {}, referenceDigest: 'a'.repeat(64) };
+  const plain = core.assemblePacket(options);
+  assert.equal(Object.hasOwn(plain, 'review_extension'), false);
+  assert.deepEqual(core.assemblePacket({ ...options, round: { ...options.round, extension: null } }), plain);
+  const extended = core.assemblePacket({ ...options, round: { round: 4, scope: 'delta', priorHead: 'p', extension: GRANT } });
+  assert.deepEqual(extended.review_extension, GRANT);
+  assert.deepEqual(Object.keys(extended).filter(key => !Object.hasOwn(plain, key)), ['review_extension']);
 });

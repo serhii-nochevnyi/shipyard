@@ -147,12 +147,16 @@ for (const [name, result, code] of [
   ['blocked', { status: 'blocked', summary: 'primary refusal' }, 'PLANNING_REFUSED'],
   ['verification_failed', { status: 'verification_failed' }, 'PLANNING_REFUSED'],
   ['missing receipt', { status: 'completed' }, 'UNVERIFIED_RECEIPT'],
+  ['checker missing verdict', { gsd_role: 'gsd-plan-checker' }, 'CHECKER_VERDICT_UNVERIFIED'],
+  ['checker receipt alone', { gsd_role: 'gsd-plan-checker', status: 'completed' }, 'CHECKER_VERDICT_UNVERIFIED'],
+  ['checker issues', { gsd_role: 'gsd-plan-checker', status: 'issues_found', verdict: 'issues_found' }, 'PLANNING_REFUSED'],
+  ['checker blocked', { gsd_role: 'gsd-plan-checker', status: 'blocked', verdict: 'blocked' }, 'PLANNING_REFUSED'],
   ['foreign receipt', { status: 'completed', receipt: { dispatch_id: 'foreign', compliance: 'verified' } }, 'UNVERIFIED_RECEIPT'],
   ['forged receipt', { status: 'completed', receipt: { compliance: 'verified', gsd_role: 'gsd-planner', policy_hash: policy.POLICY_HASH } }, 'UNVERIFIED_RECEIPT'],
 ]) test(`readable terminal ${name} refuses and repeat consumption does not launch`, async () => {
   const f = fixture();
   try {
-    const request = { ...requestFor(f.root), dispatch_id: 'original-dispatch' };
+    const request = { ...requestFor(f.root), ...(result.gsd_role ? { gsd_role: result.gsd_role } : {}), dispatch_id: 'original-dispatch' };
     const file = argsFile(f.root, request);
     const stateDir = path.join(f.root, 'dispatch');
     let launches = 0;
@@ -213,113 +217,6 @@ test('timeout and lost recovery retain the original dispatch and copied private 
   } finally { f.clean(); }
 });
 
-test('supported caller retains genuine blocking parent polls outside its writer tree and reads without writes', async () => {
-  const f = fixture();
-  const external = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'planning-external-')));
-  let child;
-  try {
-    assert.equal(typeof planningHost.readWaitAccounting, 'function');
-    const request = { ...requestFor(f.root), dispatch_id: 'original-external-wait' };
-    const file = argsFile(f.root, request);
-    const options = { stateDir: path.join(external, 'dispatch'), testStateRoot: external,
-      env: { SHIPYARD_GRAPH_DIR: path.join(f.root, '.planning/graph') },
-      waitOptions: { timeoutMs: 80, intervalMs: 20, recordWakeEvent() {} },
-      runHost: async (argv, stdout, hostOptions) => {
-        await require('../../plugins/delivery-pipeline/scripts/codex-decompose-host.cjs').runCli(argv, stdout, {
-          ...hostOptions, spawn() {
-            child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)']);
-            return child;
-          },
-        });
-      },
-    };
-    let diagnostic;
-    await assert.rejects(runCli(['--args-file', file], { write() {} }, {
-      ...options, onWaitAccounting(value) { diagnostic = value; },
-    }), error => error.code === 'DISPATCH_TIMEOUT');
-    assert.ok(diagnostic.parent_rows.length > 0);
-    assert.ok(!diagnostic.sink.startsWith(f.root + path.sep));
-    for (const row of diagnostic.parent_rows) {
-      assert.equal(row.dispatch_id, request.dispatch_id);
-      assert.equal(row.run_id, request.scope.run_id);
-      assert.equal(row.actor, 'parent');
-      assert.equal(row.stage, 'wait_poll');
-      assert.equal(row.evidence, 'wait-event');
-      assert.equal(row.counts.model_turns, null);
-      assert.equal(row.provider_tokens, null);
-    }
-    const stream = path.join(diagnostic.sink, 'orchestration-overhead.jsonl');
-    const before = fs.readFileSync(stream);
-    const read = planningHost.readWaitAccounting({ scope: request.scope, dispatchId: request.dispatch_id,
-      graphDir: path.join(f.root, '.planning/graph') }, options);
-    assert.deepEqual(read.parent_rows, diagnostic.parent_rows);
-    assert.deepEqual(fs.readFileSync(stream), before);
-    assert.equal(fs.existsSync(path.join(f.root, '.planning/graph/orchestration-overhead.jsonl')), false);
-  } finally {
-    child?.kill();
-    f.clean(); fs.rmSync(external, { recursive: true, force: true });
-  }
-});
-
-for (const kind of ['inside', 'symlink', 'public']) test('caller refuses ' + kind + ' recorder destinations before waiting', async () => {
-  const f = fixture();
-  const external = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'planning-recorder-')));
-  try {
-    const directory = kind === 'inside' ? path.join(f.root, 'telemetry') : path.join(external, 'telemetry');
-    fs.mkdirSync(directory, { mode: kind === 'public' ? 0o755 : 0o700 });
-    let sink = directory;
-    if (kind === 'symlink') { sink = path.join(external, 'alias'); fs.symlinkSync(directory, sink); }
-    const recorder = require('../../plugins/delivery-pipeline/scripts/orchestration-overhead.cjs').createRecorder(sink);
-    assert.throws(() => planningHost.readWaitAccounting({ scope: requestFor(f.root).scope,
-      dispatchId: 'unsafe', graphDir: path.join(f.root, '.planning/graph') }, {
-      testStateRoot: external, waitOptions: { overheadRecorder: recorder },
-    }), error => error.code === 'INVALID_WAIT_RECORDER');
-    assert.equal(fs.existsSync(path.join(directory, 'orchestration-overhead.jsonl')), false);
-  } finally { f.clean(); fs.rmSync(external, { recursive: true, force: true }); }
-});
-
-for (const failure of [false, true, 'stream-alias', 'lock-alias']) test('trusted external recorder ' + (failure ? 'failure preserves the timeout and bounded diagnostic' : 'deduplicates repeat observations'), async () => {
-  const f = fixture();
-  const external = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'planning-injection-')));
-  try {
-    const sink = path.join(external, 'telemetry'); fs.mkdirSync(sink, { mode: 0o700 });
-    const durable = require('../../plugins/delivery-pipeline/scripts/orchestration-overhead.cjs').createRecorder(sink);
-    if (failure === 'stream-alias') fs.symlinkSync(path.join(f.root, 'source.md'), path.join(sink, 'orchestration-overhead.jsonl'));
-    if (failure === 'lock-alias') fs.symlinkSync(f.root, path.join(sink, '.locks'));
-    const originalSource = fs.readFileSync(path.join(f.root, 'source.md'));
-    const recorder = failure === true ? { ...durable, record() { throw new Error('missing telemetry ' + 'x'.repeat(2000)); } } : durable;
-    const request = { ...requestFor(f.root), dispatch_id: 'original-injected-wait' };
-    const file = argsFile(f.root, request);
-    const options = { stateDir: path.join(external, 'dispatch'), testStateRoot: external,
-      env: { SHIPYARD_GRAPH_DIR: path.join(f.root, '.planning/graph') },
-      runHost: async (argv, stdout, hostOptions) => require('../../plugins/delivery-pipeline/scripts/codex-decompose-host.cjs').runCli(argv, stdout, {
-        ...hostOptions, spawn: () => ({ pid: 999999, on() {}, unref() {} }),
-      }),
-    };
-    const readings = [];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let tick = 1000;
-      await assert.rejects(runCli(['--args-file', file], { write() {} }, { ...options,
-        onWaitAccounting: value => readings.push(value), waitOptions: { overheadRecorder: recorder,
-          pidLive: () => true, timeoutMs: 10, intervalMs: 10, clock: () => tick,
-          sleep: async ms => { tick += ms; }, recordWakeEvent() {} },
-      }), error => error.code === 'DISPATCH_TIMEOUT' && error.dispatch_id === request.dispatch_id);
-    }
-    if (failure) {
-      assert.equal(readings[0].parent_rows.length, 0);
-      assert.ok(readings[0].missing_evidence.length < 600);
-      assert.match(readings[0].missing_evidence, failure === true ? /missing telemetry/ : /physically trusted|bounded regular files/);
-      assert.deepEqual(fs.readFileSync(path.join(f.root, 'source.md')), originalSource);
-      assert.equal(fs.existsSync(path.join(f.root, 'orchestration-overhead.lock')), false);
-    } else {
-      assert.equal(durable.latest().length, 1);
-      assert.deepEqual(readings[0].parent_rows, readings[1].parent_rows);
-      assert.equal(readings[0].parent_rows[0].observed_at, new Date(1000).toISOString());
-    }
-    assert.equal(fs.existsSync(path.join(f.root, '.planning/graph/orchestration-overhead.jsonl')), false);
-  } finally { f.clean(); fs.rmSync(external, { recursive: true, force: true }); }
-});
-
 function captured() {
   const chunks = [];
   return { write(chunk) { chunks.push(String(chunk)); }, text: () => chunks.join('') };
@@ -346,34 +243,6 @@ test('a broken environment refuses in the caller process with hints before any d
     assert.equal(launched, false);
     assert.match(stderr.text(), /hint\[RUNTIME_UNAVAILABLE\]/);
     assert.equal(snapshotTree(stateDir), null);
-  } finally { f.clean(); }
-});
-
-test('legacy writer state refuses in the caller process before any detached child, and --preflight names it', async () => {
-  const f = fixture();
-  try {
-    const { defaultRunStoreDir } = require('../../plugins/delivery-pipeline/scripts/codex-decompose-host.cjs');
-    const { createPlanningWriterLease } = require('../../plugins/delivery-pipeline/scripts/planning-writer-lease.cjs');
-    const phaseDir = path.join(f.root, '.planning', 'phases', '43-planning');
-    fs.mkdirSync(phaseDir, { recursive: true });
-    const request = requestFor(f.root);
-    const testStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'planning-context-state-'));
-    const hostState = path.dirname(defaultRunStoreDir(request.scope, testStateRoot));
-    const lease = createPlanningWriterLease({ stateRoot: path.join(hostState, 'writer'), worktree: f.root, phaseDir });
-    lease.acquire({ owner: 'private-legacy', base_revision: git(f.root, 'rev-parse', 'HEAD') });
-    fs.writeFileSync(lease.file, '{invalid', { mode: 0o600 });
-    const file = argsFile(f.root, request);
-    let launched = false;
-    const stderr = captured();
-    await assert.rejects(() => runCli(['--args-file', file], captured(), {
-      stateDir: path.join(f.root, 'dispatch'), stderr, testStateRoot, runHost: async () => { launched = true; },
-    }), (error) => error.code === 'LEGACY_WRITER_STATE');
-    assert.equal(launched, false);
-    assert.match(stderr.text(), /hint\[LEGACY_WRITER_STATE\]/);
-    const check = await runCli(['--preflight', '--args-file', file], captured(), {
-      stateDir: path.join(f.root, 'dispatch'), stderr: captured(), testStateRoot, runHost: async () => { launched = true; } });
-    assert.ok(check.findings.some((finding) => finding.code === 'LEGACY_WRITER_STATE'));
-    fs.rmSync(testStateRoot, { recursive: true, force: true });
   } finally { f.clean(); }
 });
 
@@ -419,21 +288,4 @@ test('--preflight --args-file checks the request worktree and starts nothing', a
     assert.equal(snapshotTree(stateDir), null);
     await assert.rejects(() => runCli(['--preflight', '--detach'], captured()), (error) => error.code === 'INVALID_INPUT');
   } finally { f.clean(); }
-});
-
-test('the wait recorder repository identity is the git common directory, including for a path with a space', () => {
-  const { repositoryIdentity } = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'planning identity ')));
-  try {
-    const root = path.join(base, 'work tree');
-    fs.mkdirSync(root);
-    git(root, 'init', '-q');
-    const external = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'planning-identity-state-')));
-    try {
-      const read = planningHost.readWaitAccounting({ scope: { worktree: root, run_id: 'r', ticket: 't', runtime: 'codex' },
-        dispatchId: 'd', graphDir: path.join(root, '.planning/graph') }, { testStateRoot: external });
-      assert.equal(read.repository, repositoryIdentity(root));
-      assert.ok(read.repository.includes('work tree'));
-    } finally { fs.rmSync(external, { recursive: true, force: true }); }
-  } finally { fs.rmSync(base, { recursive: true, force: true }); }
 });

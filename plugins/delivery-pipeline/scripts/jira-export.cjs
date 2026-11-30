@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { withLock, lockDirFor, writeAtomic } = require(path.join(__dirname, 'lock.cjs'));
-const { parseFrontmatter } = require(path.join(__dirname, 'frontmatter.cjs'));
+const { parseFrontmatter, planAcceptanceCriteria } = require(path.join(__dirname, 'frontmatter.cjs'));
 const { resolveGraphDir } = require(path.join(__dirname, 'graph-dir.cjs'));
 
 const TICKET_ID_RE = /^T-\d{2}-\d{2}$/;
@@ -15,6 +15,13 @@ const PROJECT_RE = /^[A-Z][A-Z0-9]*$/;
 function fail(message) {
   process.stderr.write(`jira-export: ${message}\n`);
   process.exit(1);
+}
+
+function configuredEpicJira(root) {
+  const { loadConfig, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
+  const loaded = loadConfig(root);
+  const map = loaded.valid === false ? {} : loaded.config.epic_jira;
+  return (phase, phaseDir) => epicJiraFor(map, phase, phaseDir);
 }
 
 function hasGraph(dir) {
@@ -106,7 +113,11 @@ function buildLookup(project, primaryLabel, repoSlug, sourcePath, pointer, fallb
     kind: 'primary',
     label: primaryLabel,
     jql: jqlFor(primaryLabel),
+    requires_source_of_truth: `${repoSlug}:${sourcePath}`,
+    accepts_unprefixed: sourcePath,
     on_match: { action: 'update' },
+    on_foreign: 'refuse',
+    on_absent: 'update',
   }];
   fallbacks.forEach((fb, i) => {
     lookup.push({
@@ -134,7 +145,35 @@ function classifySourceOfTruth(description, repo, planPath) {
   return 'foreign';
 }
 
-// @contract: recorded keys never create; unknown keys refuse; unlabelled issues only transition and comment.
+const GENERATED_PROJECTION_SUFFIX_RE = /\s*\(this issue is a generated projection\)\s*$/;
+
+function readSourceOfTruth(description) {
+  const line = String(description == null ? '' : description).split(/\r\n|\r|\n/).find((l) => l.startsWith('Source of truth:'));
+  if (!line) return null;
+  const value = line.slice('Source of truth:'.length).replace(GENERATED_PROJECTION_SUFFIX_RE, '').trim();
+  const prefixed = SOURCE_OF_TRUTH_PREFIX_RE.exec(value);
+  if (!prefixed) return { repo: null, path: value, text: value };
+  return { repo: prefixed[0].slice(0, -1), path: value.slice(prefixed[0].length), text: value };
+}
+
+function primaryOwnership(step, entry, hit) {
+  if (!entry.requires_source_of_truth || !entry.accepts_unprefixed) return { owned: true };
+  const found = readSourceOfTruth(hit.description);
+  if (!found) return { owned: true, warning: `${hit.key} has no Source of truth line; updated on the label alone` };
+  const expectedPath = entry.accepts_unprefixed;
+  const expectedRepo = entry.requires_source_of_truth.slice(0, -(expectedPath.length + 1));
+  const sameRepo = found.repo === null || found.repo.toLowerCase() === expectedRepo.toLowerCase();
+  if (sameRepo && found.path === expectedPath) return { owned: true };
+  const remedy = step.step === 'epic'
+    ? 'set delivery_pipeline.epic_jira for this phase in .planning/config.json to the intended key, or export the other graph separately'
+    : 'record the intended key in this plan\'s delivery.jira field (jira-export.cjs record), or export the other graph separately';
+  return {
+    owned: false,
+    reason: `${hit.key} carries label ${entry.label} but its Source of truth is ${found.text}, not ${entry.requires_source_of_truth}; ${remedy}`,
+  };
+}
+
+// @contract: recorded keys never create; unknown keys refuse; a primary hit updates only on an exact source path.
 function resolveLookup(step, hits) {
   for (const entry of step.lookup) {
     let result = hits && hits[entry.order];
@@ -168,7 +207,9 @@ function resolveLookup(step, hits) {
     if (list.length !== 1) continue;
     const hit = list[0];
     if (entry.kind === 'primary') {
-      return { action: 'update', key: hit.key };
+      const ownership = primaryOwnership(step, entry, hit);
+      if (!ownership.owned) return { action: 'refuse', key: hit.key, reason: ownership.reason };
+      return ownership.warning ? { action: 'update', key: hit.key, warning: ownership.warning } : { action: 'update', key: hit.key };
     }
     const repo = entry.requires_source_of_truth.slice(0, -(entry.accepts_unprefixed.length + 1));
     const cls = classifySourceOfTruth(hit.description, repo, entry.accepts_unprefixed);
@@ -183,6 +224,33 @@ function resolveLookup(step, hits) {
     }
   }
   return { action: 'create' };
+}
+
+function truncateUtf8(text, budget) {
+  let result = '';
+  let size = 0;
+  for (const character of text) {
+    const bytes = Buffer.byteLength(character, 'utf8');
+    if (size + bytes > budget) break;
+    result += character; size += bytes;
+  }
+  return result.trimEnd();
+}
+
+function compactDescription(sections, pointer) {
+  const goal = sections.Goal || '';
+  const scope = sections.Scope || '';
+  const criteria = sections['Acceptance criteria'] || '';
+  const render = (g, s, ac) => ['Goal:', g, '', 'Scope:', s, '', 'Acceptance criteria:', ac, '', pointer].join('\n');
+  const complete = render(goal, scope, criteria);
+  if (Buffer.byteLength(complete, 'utf8') <= 12000) return complete;
+  const note = '\n\n[Details truncated; open the source plan.]';
+  const budget = 12000 - Buffer.byteLength(render('', '', '') + note, 'utf8');
+  const criteriaBudget = Math.min(Buffer.byteLength(criteria), Math.floor(budget * 0.6));
+  const goalBudget = Math.min(Buffer.byteLength(goal), 2000);
+  const scopeBudget = budget - criteriaBudget - goalBudget;
+  return render(truncateUtf8(goal, goalBudget), truncateUtf8(scope, scopeBudget),
+    truncateUtf8(criteria, criteriaBudget)) + note;
 }
 
 function planExport(graphDir, opts = {}) {
@@ -207,7 +275,17 @@ function planExport(graphDir, opts = {}) {
   const raw = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json'), 'utf8'));
   const tickets = raw.tickets || {};
   const root = path.resolve(graphDir, '..', '..');
-  const order = topoOrder(tickets);
+  let order = topoOrder(tickets);
+  if (opts.ticket) {
+    if (!TICKET_ID_RE.test(opts.ticket) || !tickets[opts.ticket]) throw new Error('unknown ticket: ' + opts.ticket);
+    const selected = new Set();
+    const visit = id => { if (selected.has(id)) return; selected.add(id); for (const dep of tickets[id].depends_on || []) {
+      if (!tickets[dep]) throw new Error('unknown ticket dependency: ' + dep);
+      visit(dep);
+    } };
+    visit(opts.ticket);
+    order = order.filter(id => selected.has(id));
+  }
 
   const steps = [];
 
@@ -228,11 +306,13 @@ function planExport(graphDir, opts = {}) {
       if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
       return a < b ? -1 : a > b ? 1 : 0;
     });
+    const epicKeyFor = configuredEpicJira(root);
     for (const phase of phaseIds) {
       const info = phases.get(phase);
       const title = titleFromSlug(info.phaseDir);
       const labels = epicLabels(owner, repo, phase);
       const sourcePath = `.planning/phases/${info.phaseDir}`;
+      const epicKey = epicKeyFor(phase, info.phaseDir);
       const pointer = `Source of truth: ${owner}/${repo}:${sourcePath} (this issue is a generated projection)`;
       steps.push({
         step: 'epic',
@@ -241,10 +321,16 @@ function planExport(graphDir, opts = {}) {
         summary: `[${phase}] ${title}`,
         description: `Epic for phase ${phase}: ${title}.\nBranch: ${info.branch}\n${pointer}`,
         labels: [labels.primary],
-        lookup: buildLookup(project, labels.primary, `${owner}/${repo}`, sourcePath, pointer, [
-          { kind: 'legacy', label: labels.legacy },
-        ]),
-        on_no_match: 'create',
+        lookup: epicKey ? [{ kind: 'key', key: epicKey }] : buildLookup(
+          project, labels.primary, `${owner}/${repo}`, sourcePath, pointer, [
+            { kind: 'legacy', label: labels.legacy },
+          ],
+        ),
+        on_no_match: epicKey ? 'refuse' : 'create',
+        ...(epicKey ? {
+          labelled_only_fields: ['summary', 'description'],
+          unlabelled: 'transition-and-comment-only',
+        } : {}),
       });
     }
   }
@@ -253,14 +339,10 @@ function planExport(graphDir, opts = {}) {
     const t = tickets[id];
     const body = bodyAfterFrontmatter(fs.readFileSync(path.join(root, t.plan), 'utf8'));
     const secs = sectionsOf(body);
+    if (!secs['Acceptance criteria']) secs['Acceptance criteria'] = planAcceptanceCriteria(body).join('\n');
     const labels = issueLabels(owner, repo, id);
     const pointer = `Source of truth: ${owner}/${repo}:${t.plan} (this issue is a generated projection)`;
-    const description = [
-      'Goal:', secs.Goal || '', '',
-      'Scope:', secs.Scope || '', '',
-      'Acceptance criteria:', secs['Acceptance criteria'] || '', '',
-      pointer,
-    ].join('\n');
+    const description = compactDescription(secs, pointer);
     const hasRecordedKey = t.jira !== null && t.jira !== undefined && t.jira !== '';
     if (hasRecordedKey && (typeof t.jira !== 'string' || !JIRA_KEY_RE.test(t.jira))) {
       throw new Error(`${id} has invalid recorded Jira key "${String(t.jira)}" — refusing Jira export`);
@@ -399,7 +481,7 @@ function stripFlag(argv, name) {
 }
 
 function parsePlanArgs(argv) {
-  const VALUED = ['--repo', '--project', '--issue-type', '--epic-issue-type'];
+  const VALUED = ['--repo', '--project', '--issue-type', '--epic-issue-type', '--ticket'];
   const BOOLEAN = ['--json'];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -429,6 +511,7 @@ function cli() {
     try {
       const out = planExport(graphDir, {
         repo: flags['--repo'],
+        ticket: flags['--ticket'],
         project: flags['--project'],
         issueType: flags['--issue-type'],
         epicIssueType: flags['--epic-issue-type'],
@@ -451,7 +534,7 @@ function cli() {
       console.log('Re-run validate-graph.cjs so tickets.json picks up the change.');
     } catch (e) { fail(e.message); }
   } else {
-    fail('usage: jira-export.cjs plan --repo <owner/repo> --project <KEY> [--issue-type <t>] [--epic-issue-type <t|none>] [--graph <dir>] [--json]\n' +
+    fail('usage: jira-export.cjs plan --repo <owner/repo> --project <KEY> [--ticket <T-NN-MM>] [--issue-type <t>] [--epic-issue-type <t|none>] [--graph <dir>] [--json]\n' +
       '  jira-export.cjs record <T-NN-MM> <KEY> [--graph <dir>]');
   }
 }
@@ -459,7 +542,7 @@ function cli() {
 module.exports = {
   planExport, recordKey, upsertJiraKey, topoOrder, sanitizeSlug, titleFromSlug,
   bodyAfterFrontmatter, sectionsOf, issueLabels, epicLabels,
-  classifySourceOfTruth, resolveLookup,
+  classifySourceOfTruth, readSourceOfTruth, resolveLookup,
   TICKET_ID_RE, JIRA_KEY_RE, REPO_RE, PROJECT_RE, hasGraph,
 };
 

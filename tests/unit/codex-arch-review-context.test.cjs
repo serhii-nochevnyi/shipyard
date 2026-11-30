@@ -94,15 +94,23 @@ test('Codex arch-review builds and binds a complete graph- and PR-authenticated 
     assert.equal(result.evidence.head, f.head);
     assert.ok(result.evidence.packet_bytes > 0);
     assert.equal(result.evidence.input_tokens, result.launch.signals.inputTokens);
+    assert.ok(result.prepared.diffBytes > 0);
     assert.equal(result.evidence.input_tokens,
-      Math.ceil(Buffer.byteLength(result.launch.context.prompt, 'utf8') / 4));
+      Math.ceil((Buffer.byteLength(result.launch.context.prompt, 'utf8') + result.prepared.diffBytes) / 4),
+      'routing counts the diff the reviewer reads through git');
     assert.ok(result.evidence.input_tokens > 0);
     assert.deepEqual(result.launch.signals, {
       risk: 'high', critical: false, checkpoint: true, contested: true,
       inputTokens: result.evidence.input_tokens,
     });
-    assert.match(result.launch.context.prompt, /reviewed implementation change/);
+    assert.doesNotMatch(result.launch.context.prompt, /reviewed implementation change/, 'the diff is not in the prompt');
+    assert.equal(result.prepared.packet.diff.content, undefined);
+    assert.ok(result.launch.context.prompt.includes('"new_path":"src/reviewed.txt"'), 'the changed-path inventory is in the packet');
+    assert.ok(result.launch.context.prompt.includes('git diff ' + result.prepared.packet.diff.merge_base + '...' + f.head + ' -- <path>'),
+      'the prompt tells the reviewer to read git');
     assert.match(result.launch.context.prompt, /The judge must review the exact live PR diff and this decision/);
+    assert.match(result.launch.context.prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0], /Boundaries of this read-only role are not limitations: say in summary that the review was static/);
+    assert.ok(result.launch.context.prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0].includes('Return the whole JSON object within 131072 UTF-8 bytes (128 KiB); evidence_markdown is at most 98304 UTF-8 bytes (96 KiB) of it.'));
     assert.equal(result.prepared.packet.review_contract, contextBuilder.FOCUSED_CONTRACT);
     assert(!result.evidence.selected_refs.some((ref) => ref.path === planPath()));
     assert(result.evidence.selected_refs.some((ref) => ref.path === '.planning/architecture/ADR-014-host-bound-review.md'));
@@ -115,7 +123,7 @@ test('Codex arch-review builds and binds a complete graph- and PR-authenticated 
 });
 
 
-test('architecture collector and authenticated reader retain every duplicate governing obligation', () => {
+test('architecture collector retains every duplicate governing obligation', () => {
   const f = fixture();
   const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unique-reader-')));
   const api = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
@@ -132,20 +140,9 @@ test('architecture collector and authenticated reader retain every duplicate gov
     assert.equal(original.content, duplicate.content);
     assert.equal(encoded.dictionary.filter(entry => entry.sha256 === original.sha256).length, 1);
     assert.equal(encoded.obligations.filter(ref => ref.content_sha256 === original.sha256).length, 2);
-    const input = contextBuilder.prepareFileInput({ worktree: f.root, ticket: TICKET, phase: 38 },
-      JSON.stringify(encoded), { role: 'arch-review', dispatchId: 'unique-content-reader', storageRoot: storage,
-        binding: { packet_digest: result.prepared.packet.digest } });
-    const checked = contextBuilder.verifyFileInput(input);
-    assert.deepEqual(api.decodeUniqueContent(JSON.parse(Buffer.concat(checked.material).toString())),
-      api.decodeUniqueContent(encoded));
-    assert(checked.chunk_reads > 0);
     assert.equal(fs.readFileSync(path.join(f.root, originalPath), 'utf8'), original.content);
     const broken = JSON.parse(JSON.stringify(encoded)); broken.obligations.pop();
-    assert.throws(() => contextBuilder.prepareFileInput({ worktree: f.root, ticket: TICKET, phase: 38 },
-      JSON.stringify(broken), { role: 'arch-review', dispatchId: 'missing-obligation', storageRoot: storage,
-        binding: { packet_digest: result.prepared.packet.digest } }));
-    write(f.root, duplicatePath, 'changed after collection');
-    assert.throws(() => contextBuilder.verifyFileInput(input));
+    assert.throws(() => api.decodeUniqueContent(broken));
   } finally { cleanupJudgment(f); fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
@@ -270,43 +267,6 @@ test('document-relative decision links are collected completely and missing auth
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-function guardExcludedArchives(foreignPaths) {
-  const fs = require('node:fs');
-  const crypto = require('node:crypto');
-  const previous = { openSync: fs.openSync, readFileSync: fs.readFileSync, realpathSync: fs.realpathSync };
-  const authority = foreignPaths.map(root => crypto.createHash('sha256').update(root).digest('hex'));
-  let deniedReads = 0;
-  const check = (file, physical) => {
-    if (typeof file !== 'string') return;
-    if ((physical && foreignPaths.some(root => file === root || file.startsWith(root + '/')))
-        || authority.some(id => file.includes('/role-artifact-authority/' + id))
-        || foreignPaths.some(root => file.startsWith(root + '/') && /(?:evidence\.md|findings\.json)$/.test(file))) {
-      deniedReads++; throw new Error('Excluded foreign archive was accessed: ' + file);
-    }
-  };
-  fs.openSync = function(file, ...args) { check(file, false); return previous.openSync.call(this, file, ...args); };
-  fs.readFileSync = function(file, ...args) { check(file, false); return previous.readFileSync.call(this, file, ...args); };
-  fs.realpathSync = function(file, ...args) { check(file, true); return previous.realpathSync.call(this, file, ...args); };
-  return () => { Object.assign(fs, previous); return deniedReads; };
-}
-
-function registerAggregateRoster(f, original, graphDir, storage) {
-  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-  const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
-  const raw = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json')));
-  const binding = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs').phaseBinding({ graph,
-    state: raw.tickets || raw, phase: 38, repository: git(f.root, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
-    branch: f.pr.headRefName, pr: f.pr.number, head: f.head, base: f.base });
-  const pins = role.authenticatedArchivePins(f.root);
-  const inventory = { rows: [{ worktree: f.root, ticket: f.ticket || TICKET,
-    dispatch_id: original.result.receipt.dispatch_id, receipt: original.result.receipt,
-    receipt_store: path.join(f.storage, 'receipts'), pins }] };
-  const inventoryPath = path.join(storage, 'phase-inventory.json');
-  fs.writeFileSync(inventoryPath, JSON.stringify(inventory), { mode: 0o600 });
-  return role.registerPhaseArchiveRoster({ worktreePath: f.root, binding, graphDir, inventoryPath,
-    expectedInventoryDigest: require('node:crypto').createHash('sha256').update(fs.readFileSync(inventoryPath)).digest('hex') });
-}
-
 function canonicalReviewMember(f, aggregate = false) {
   const ticket = 'T-38-01';
   const branch = 'ticket/' + ticket;
@@ -334,72 +294,22 @@ function canonicalReviewMember(f, aggregate = false) {
   return ticket;
 }
 
-function assertArchitectureIdentity(input, value) {
-  const identity = contextBuilder.reviewProgressIdentity(input);
-  const prepared = value.prepared;
-  const members = prepared.binding ? prepared.binding.ticketSet.map(record => record.id) : [prepared.ticket];
-  const membership = prepared.binding?.membership
-    || require('node:crypto').createHash('sha256').update(JSON.stringify(members)).digest('hex');
-  assert.equal(input.manifest.role, 'arch-review');
-  assert.equal(input.manifest.binding.packet_digest, prepared.packet.digest);
-  assert.equal(identity.role, 'arch-review');
-  assert.equal(identity.head, prepared.canonical.head);
-  assert.equal(input.manifest.snapshot.head, prepared.packet.pr.head);
-  assert.equal(identity.base, prepared.baseCommit);
-  assert.equal(identity.base_ref, prepared.base);
-  assert.equal(identity.merge_base, prepared.packet.diff.merge_base);
-  assert.equal(input.manifest.binding.merge_base_tree, prepared.mergeBaseTree);
-  assert.deepEqual(input.manifest.binding.retained_evidence, prepared.packet.retained_evidence || []);
-  assert.deepEqual(identity.ticket_set, members);
-  assert.equal(identity.ticket_set_digest, membership);
-  assert.deepEqual(input.manifest.binding.ticket_set, members);
-  assert.equal(input.manifest.binding.ticket_set_digest, membership);
-  const content = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
-  const encoded = content.encodeUniqueContent(prepared.packet);
-  const checked = contextBuilder.verifyFileInput(input);
-  const bytes = (contextBuilder.isFocusedContext(value) ? checked.material[0] : Buffer.concat(checked.material)).toString('utf8');
-  assert.equal(bytes, JSON.stringify(encoded));
-  const actual = JSON.parse(bytes);
-  assert.equal(actual.dictionary_sha256, encoded.dictionary_sha256);
-  assert.equal(actual.obligations_sha256, encoded.obligations_sha256);
-  assert.deepEqual(actual.dictionary, JSON.parse(JSON.stringify(encoded.dictionary)));
-  assert.deepEqual(actual.obligations, JSON.parse(JSON.stringify(encoded.obligations)));
-  assert.deepEqual(actual.accounting, encoded.accounting);
-  assert.deepEqual(content.decodeUniqueContent(actual), content.decodeUniqueContent(encoded));
-  return identity;
-}
-
 for (const scenario of [
   { productBytes: 0, name: 'small packet' },
-  { productBytes: 2600000, name: 'large packet' },
-  { instructionBytes: 900000, contextBytes: 250000, name: 'instruction-promoted aggregate packet' },
-  { scoped: true, mutation: 'foreign', name: '1001 foreign families per worktree preserve current evidence' },
-  { scoped: true, mutation: 'bytes', name: 'selected bytes refuse' },
-  { scoped: true, mutation: 'membership', name: 'selected membership refuses' },
-  { scoped: true, mutation: 'omission', name: 'relabelled current manifest and removed authority refuse before discovery' },
-  { scoped: true, mutation: 'family', name: 'removed current family refuses before discovery' },
-  { scoped: true, mutation: 'roster', name: 'missing protected roster refuses public aggregate preparation' },
-]) test((scenario.scoped ? 'phase-local archive scope: ' : 'fixture: ') +
-    'public Codex host seals and consumes a complete aggregate phase architecture verdict (' + scenario.name + ')', async () => {
-  const { scoped = false, productBytes = 0, instructionBytes = 0, contextBytes = 0, mutation } = scenario;
-  const fileReview = Boolean(productBytes || instructionBytes);
-  let restoreForeignGuard;
+  { productBytes: 2600000, name: 'large diff stays out of the packet' },
+]) test('fixture: public Codex host seals and consumes a complete aggregate phase architecture verdict (' + scenario.name + ')', async () => {
+  const { productBytes = 0 } = scenario;
   const f = fixture();
   const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase-architecture-host-')));
   try {
-    const member = fileReview ? canonicalReviewMember(f, true) : TICKET;
-    if (contextBytes) {
-      write(f.root, '.planning/architecture/ADR-014-host-bound-review.md', ADR + 'a'.repeat(contextBytes));
-      git(f.root, ['add', '.planning']); git(f.root, ['commit', '-m', 'fixture: complete promotion context']);
-      f.head = git(f.root, ['rev-parse', 'HEAD']); f.pr.headRefOid = f.head;
-    }
+    const member = productBytes ? canonicalReviewMember(f, true) : TICKET;
     const originalTicketReview = await unitJudgment(f);
     assert.equal(originalTicketReview.result.subject, member);
     assert.equal(originalTicketReview.result.receipt.runtime_evidence.ticket, member);
     const graphDir = path.join(f.root, '.planning/graph');
     const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
     graph.tickets[member].epic = 'epic/38-codex-arch-review';
-    if (fileReview) assert.deepEqual(Object.keys(graph.tickets).sort(), [member, 'T-38-02']);
+    if (productBytes) assert.deepEqual(Object.keys(graph.tickets).sort(), [member, 'T-38-02']);
     write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
     write(f.root, '.planning/phases/38-codex-arch-review/SUMMARY.md', 'Original native obligations remain HOLD.');
     git(f.root, ['switch', '-c', graph.tickets[member].epic]);
@@ -417,60 +327,14 @@ for (const scenario of [
     fs.writeFileSync(requestPath, JSON.stringify(request));
     const hostModule = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
     const parsed = hostModule.readRequestFile(requestPath);
-    const options = { graphDir, refreshGit: false, getPullRequest: () => f.pr,
-      ...(instructionBytes ? { inflightDispatchId: 'aggregate-instruction-fallback' } : {}) };
-    const roster = registerAggregateRoster(f, originalTicketReview, graphDir, storage);
-    assert.equal(roster.records[0].ticket, member);
-    if (mutation === 'roster') {
-      fs.unlinkSync(roster.record_path);
-      assert.throws(() => contextBuilder.prepare(parsed.scope, parsed.launch, options),
-        { code: 'ARCHIVE_AUTHORITY_REQUIRED', message: /independently retained current phase roster is missing/ });
-      return;
-    }
-    const foreignPaths = [];
-    if (scoped) {
-      write(f.root, '.shipyard-role-artifacts/foreign-history/.shipyard-role-artifact.json', JSON.stringify({ ticket: 'T-37-01', boundary_subject: 'T-37-01' }));
-      write(f.root, '.shipyard-role-artifacts/foreign-history/evidence.md', 'Foreign evidence');
-      write(f.root, '.shipyard-role-artifacts/foreign-history/findings.json', 'Foreign findings');
-      const foreignRoot = path.join(fs.realpathSync(storage), 'foreign-worktree');
-      git(f.root, ['worktree', 'add', '--detach', foreignRoot, 'HEAD']);
-      write(foreignRoot, '.shipyard-role-artifacts/foreign-history/.shipyard-role-artifact.json', JSON.stringify({ ticket: 'T-37-01' }));
-      write(foreignRoot, '.shipyard-role-artifacts/foreign-history/evidence.md', 'Foreign evidence');
-      write(foreignRoot, '.shipyard-role-artifacts/foreign-history/findings.json', 'Foreign findings');
-      foreignPaths.push(path.join(f.root, '.shipyard-role-artifacts/foreign-history'), foreignRoot);
-      if (mutation === 'foreign') for (const root of [f.root, foreignRoot]) {
-        for (let index = 0; index < 1001; index++) {
-          const family = '.shipyard-role-artifacts/foreign-volume-' + String(index).padStart(4, '0');
-          write(root, family + '/.shipyard-role-artifact.json', JSON.stringify({
-            ticket: 'T-37-01', boundary_subject: 'T-37-01' }));
-          write(root, family + '/evidence.md', 'Foreign evidence');
-          write(root, family + '/findings.json', 'Foreign findings');
-          if (root === f.root) foreignPaths.push(path.join(root, family));
-        }
-      }
-      restoreForeignGuard = guardExcludedArchives(foreignPaths);
-    }
-    if (mutation === 'omission' || mutation === 'family') {
-      const manifestPin = roster.records[0].pins.find(pin => pin.path.endsWith('/.shipyard-role-artifact.json'));
-      if (mutation === 'omission') {
-        write(f.root, manifestPin.path, JSON.stringify({ ticket: 'T-37-01', boundary_subject: 'T-37-01' }));
-        fs.unlinkSync(path.join(require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs').archiveAuthorityDirectory(f.root), 'catalogue.json'));
-      } else fs.rmSync(path.dirname(path.join(f.root, manifestPin.path)), { recursive: true });
-      assert.throws(() => contextBuilder.prepare(parsed.scope, parsed.launch, options), /selected|catalogue|archive|family|ENOENT/i);
-      return;
-    }
+    const options = { graphDir, refreshGit: false, getPullRequest: () => f.pr };
     let value;
     assert.doesNotThrow(() => { value = contextBuilder.prepare(parsed.scope, parsed.launch, options); });
     const originalPacket = JSON.stringify(value.prepared.packet);
-    const preparedInput = productBytes ? contextBuilder.admittedFileInput(value) : null;
-    if (preparedInput) {
-      assertFiniteFileSchedule(preparedInput, JSON.stringify(require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').encodeUniqueContent(value.prepared.packet)));
-      assertArchitectureIdentity(preparedInput, value);
+    if (productBytes) {
+      assert.ok(!value.launch.context.prompt.includes('COMPLETE PRODUCT HUNK'), 'the diff is read through git, not embedded');
+      assert.equal(value.prepared.packet.diff.content, undefined);
       assert.deepEqual(value.prepared.binding.ticketSet.map(record => record.id), [member, 'T-38-02']);
-    }
-    if (instructionBytes) {
-      assert.ok(Buffer.byteLength(value.launch.context.prompt) < 1048576);
-      assert.equal(contextBuilder.admittedFileInput(value), null);
     }
     const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
     const selected = policy.resolveDispatch({ runtime: 'codex', role: 'arch-review', signals: value.launch.signals });
@@ -482,7 +346,7 @@ for (const scenario of [
       '# shipyard-policy-rung = "' + selected.rung + '"',
       'name = "' + selected.agent_file.replace(/\.toml$/, '') + '"',
       'model = "' + selected.model + '"', 'model_reasoning_effort = "' + selected.effort + '"',
-      'sandbox_mode = "read-only"', "developer_instructions = '''", 'Judge the complete authenticated phase.' + 'a'.repeat(instructionBytes), "'''", ''].join('\n');
+      'sandbox_mode = "read-only"', "developer_instructions = '''", 'Judge the complete authenticated phase.', "'''", ''].join('\n');
     const digest = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
     fs.writeFileSync(path.join(agentDir, selected.agent_file), text);
     const agentManifest = path.join(agentDir, '.shipyard-manifest.json');
@@ -490,44 +354,15 @@ for (const scenario of [
       policy_version: selected.policy_version, policy_hash: selected.policy_hash,
       agent_files: [selected.agent_file], agent_digests: { [selected.agent_file]: digest(text) } }));
     const capabilities = { supportedModels: [selected.model], supportedEfforts: [selected.effort] };
-    if (fileReview) {
-      const installation = contextBuilder.admitInstalledLaunch(value, { agentDir, agentFile: selected.agent_file, agentManifest, capabilities });
-      const installedInput = contextBuilder.admittedFileInput(value);
-      assertFiniteFileSchedule(installedInput, JSON.stringify(require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').encodeUniqueContent(value.prepared.packet)));
-      const installedIdentity = assertArchitectureIdentity(installedInput, value);
-      assert.equal(JSON.stringify(value.prepared.packet), originalPacket);
-      assert.ok(installedInput.manifest.binding.installed_files.some(pin => pin.path === selected.agent_file));
-      assert.equal(installedInput.manifest.binding.agent_sha256, digest(text));
-      assert.equal(installedInput.manifest.binding.capabilities_sha256, digest(JSON.stringify(capabilities)));
-      assert.deepEqual(value.prepared.binding.ticketSet.map(record => record.id), [member, 'T-38-02']);
-      assert.deepEqual(value.prepared.packet.ticket_set, value.prepared.binding.ticketSet);
-      assert.notEqual(installedIdentity.ticket_set_digest, digest(JSON.stringify(installedIdentity.ticket_set)));
-      if (preparedInput) {
-        const initialIdentity = assertArchitectureIdentity(preparedInput, value);
-        for (const field of ['repository', 'worktree', 'role', 'policy_hash', 'contract', 'head', 'head_tree',
-          'base', 'base_ref', 'merge_base', 'ticket_set', 'ticket_set_digest', 'dispatch_id', 'run_id', 'ticket', 'phase'])
-          assert.deepEqual(installedIdentity[field], initialIdentity[field]);
-        assert.deepEqual(contextBuilder.verifyFileInput(installedInput).material, contextBuilder.verifyFileInput(preparedInput).material);
-      } else {
-        assert.ok(installedInput.manifest.accounting.generated_instruction_bytes >= instructionBytes);
-        assert.ok(installedInput.input_bytes > 1048576);
-      }
-      assert.notStrictEqual(installedInput, preparedInput);
-      assert.deepEqual(installation.capacity.accounting, installedInput.manifest.accounting);
-    }
     const recorder = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs').createDurableRecorder(path.join(storage, 'receipts'));
     let host = { scope: parsed.scope, capabilities, recorder,
       launchStatic(selection, context) {
         const session = require('node:crypto').randomUUID();
-        const checked = context.input_bundle ? contextBuilder.verifyFileInput(context.input_bundle, { sealed: true }) : null;
         const judgment = { id: request.scope.ticket, pr: f.pr.number, head: f.head,
-          ...(checked ? { input_manifest_sha256: context.input_bundle.manifest_sha256, input_material_bytes: context.input_bundle.total_bytes,
-            input_asset_count: context.input_bundle.asset_count, input_chunk_reads: checked.chunk_reads } : {}),
           base_tree: value.prepared.mergeBaseTree, verdict: 'conform', summary: 'Unit aggregate judgment.',
           findings: [], blocking_count: 0, ticket_set: value.prepared.binding.ticketSet,
           ticket_set_digest: value.prepared.binding.membership, context_digest: value.prepared.packet.digest,
           launch_digest: context.prompt.match(/launch_digest=([a-f0-9]{64})/)[1], evidence_markdown: 'Complete unit aggregate review.' };
-        write(f.root, '.shipyard-arch-review-evidence.md', judgment.evidence_markdown);
         const records = fs.readFileSync(path.join(__dirname, '../fixtures/captured/codex-agent-stream-exec.jsonl'), 'utf8')
           .trim().split('\n').map(line => JSON.parse(line));
         const streamRecords = ['thread.started', 'turn.started', 'item.completed', 'turn.completed'].map(type => structuredClone(records.find(record => record.type === type)));
@@ -540,230 +375,47 @@ for (const scenario of [
             session_id: session, worktree: f.root, ticket: request.scope.ticket, phase: 38,
             transcript: { path: transcript, bytes: Buffer.byteLength(stream), sha256: digest(stream) } } };
       } };
-    let launchedInput;
     host = aggregateRuntimeFixture({ host, parsed, storage, capabilities, recorder, selected, text, agentDir, agentManifest,
-      inspect(envelope, input) {
-        launchedInput = input;
-        assert.equal(input.manifest.role, 'arch-review');
-        assert.equal(input.manifest.snapshot.head, value.prepared.canonical.head);
-        assert.equal(input.manifest.binding.base, value.prepared.baseCommit);
-        assert.equal(input.manifest.binding.base_ref, value.prepared.base);
-        assert.equal(input.manifest.binding.merge_base, value.prepared.packet.diff.merge_base);
+      inspect(envelope) {
         assert.equal(envelope.schema, 'shipyard.semantic-content.v1');
         const content = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
         assert.deepEqual(envelope, JSON.parse(JSON.stringify(content.encodeUniqueContent(value.prepared.packet))));
         const packet = content.decodeUniqueContent(envelope);
         const expectedPacket = content.decodeUniqueContent(content.encodeUniqueContent(value.prepared.packet));
-        if (productBytes) assert.ok(Buffer.byteLength(packet.diff.content) > 2553952);
-        assert.deepEqual(packet.ticket_set.map(record => record.id), [member, 'T-38-02']);
+        assert.equal(packet.diff.content, undefined);
         assert.deepEqual(packet.ticket_set, value.prepared.packet.ticket_set);
-        assert.equal(packet.ticket_set.length, 2);
+        assert.equal(packet.ticket_set.length, productBytes ? 2 : 1);
         assert.deepEqual(packet.acceptance.map(item => item.path),
           value.prepared.rows.map(item => item.row.plan));
         assert.ok(packet.refs.some(ref => ref.path.endsWith('ADR-014-host-bound-review.md')));
         assert.deepEqual(packet.refs, expectedPacket.refs);
-        assert.deepEqual(packet.retained_evidence, value.prepared.packet.retained_evidence);
       } });
     let output = '';
     await hostModule.runCli(['--args-file', requestPath], { write: text => { output += text; } },
       { ...options, host, capabilities, recorder, agentDir, agentManifest, storageRoot: storage });
     const result = JSON.parse(output);
     assert.equal(result.subject, request.scope.ticket);
-    assert(value.prepared.packet.retained_evidence.some(item => item.dispatch_id === originalTicketReview.result.receipt.dispatch_id));
     assert.notEqual(result.receipt.dispatch_id, originalTicketReview.result.receipt.dispatch_id);
-    if (contextBuilder.isFocusedContext(value)) {
-      assert.equal(result.receipt.runtime_evidence.focused_review.review_contract, contextBuilder.FOCUSED_CONTRACT);
-      assert.equal(result.result.review_completeness, 'complete');
-      assert.equal(result.receipt.runtime_evidence.input_consumption, undefined);
-      assert.equal(result.receipt.runtime_evidence.completed_source, undefined);
-      if (fileReview) {
-        assert.equal(launchedInput.manifest.binding.packet_digest, value.prepared.packet.digest);
-        assert.equal(result.receipt.runtime_evidence.input_bundle.manifest_sha256, digest(launchedInput.manifest_bytes));
-      }
-    } else if (fileReview) {
-      const launchedBundle = result.receipt.runtime_evidence.input_bundle;
-      const source = result.receipt.runtime_evidence.completed_source;
-      assert.ok(source, 'automatic aggregate final requires original completed-source custody');
-      assert.equal(source.new_physical_calls, 0);
-      assert.equal(source.semantic_credit, false);
-      assert.notEqual(source.original_dispatch_id, result.receipt.dispatch_id);
-      const probe = recorder.getVerifiedRecord(source.original_dispatch_id);
-      assert.equal(probe.subject_kind, 'phase');
-      assert.equal(probe.receipt.runtime_evidence.session_id, result.receipt.runtime_evidence.session_id);
-      assert.equal(probe.receipt.runtime_evidence.reader_capacity_probe.review_dispatch_id, result.receipt.dispatch_id);
-      assert.equal(probe.receipt.agent_file, selected.agent_file);
-      assert.equal(result.receipt.agent_file, selected.agent_file);
-      assert.equal(probe.receipt.agent_file_digest, digest(text));
-      assert.equal(result.receipt.agent_file_digest, digest(text));
-      const probeText = fs.readFileSync(probe.receipt.runtime_evidence.transcript.path, 'utf8').trim().split('\n')
-        .map(JSON.parse).find(record => record.item?.type === 'agent_message').item.text;
-      assert.equal(JSON.parse(probeText).probe_only, true);
-      assert.equal(Object.hasOwn(JSON.parse(probeText), 'verdict'), false);
-      assert.equal(launchedInput.manifest.snapshot.head, f.head);
-      assert.equal(launchedInput.manifest.binding.packet_digest, value.prepared.packet.digest);
-      assert.deepEqual(launchedInput.manifest.binding.ticket_set, [member, 'T-38-02']);
-      assert.equal(launchedInput.manifest.binding.ticket_set_digest, value.prepared.binding.membership);
-      assert.equal(result.receipt.runtime_evidence.input_consumption.manifest_sha256, launchedBundle.manifest_sha256);
-      assert.notEqual(result.receipt.runtime_evidence.session_id, originalTicketReview.result.receipt.runtime_evidence.session_id);
-      assert.equal(result.receipt.runtime_evidence.input_consumption.chunk_reads,
-        launchedInput.chunk_reads);
-    }
+    assert.equal(result.receipt.runtime_evidence.focused_review.review_contract, contextBuilder.FOCUSED_CONTRACT);
+    assert.equal(result.result.review_completeness, 'complete');
+    assert.equal(result.receipt.runtime_evidence.input_consumption, undefined);
+    assert.equal(result.receipt.runtime_evidence.completed_source, undefined);
     const artifacts = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
     const current = { worktreePath: f.root, pr: f.pr.number, head: f.head, headBranch: f.pr.headRefName,
       baseName: 'main', baseCommit: f.base, graphDir };
     assert.equal(artifacts.currentArchitectureVerdict(current).subject, request.scope.ticket);
-    if (scoped) {
-      assert.equal(value.prepared.packet.retained_evidence.length, 1);
-      assert.equal(value.prepared.packet.retained_evidence[0].files.length, 3);
-      const retained = value.prepared.packet.retained_evidence[0];
-      assert.deepEqual(retained.files, roster.records[0].pins);
-      assert.equal(Object.hasOwn(retained, 'receipt'), false);
-      assert.ok(retained.files.every(pin => !Object.hasOwn(pin, 'content')));
-      assert.deepEqual(originalTicketReview.recorder.getVerifiedRecord(retained.dispatch_id).receipt, originalTicketReview.result.receipt);
-      const manifestPin = retained.files.find(pin => pin.path.endsWith(artifacts.MANIFEST_NAME));
-      assert.notEqual(JSON.parse(fs.readFileSync(path.join(retained.worktree, manifestPin.path))).head, f.head);
-      const input = { worktreePath: f.root, role: 'arch-review', ticket: request.scope.ticket, pr: f.pr.number,
-        base: 'refs/remotes/origin/main', ticketSet: value.prepared.binding.ticketSet,
-        ticketSetDigest: value.prepared.binding.membership, boundaryStore: path.join(storage, 'receipts'),
-        dispatchId: result.receipt.dispatch_id, artifactPath: result.artifact.ref, artifactDigest: result.artifact.digest };
-      const consumer = `const fs=require('node:fs'), cp=require('node:child_process');
-        const x=JSON.parse(fs.readFileSync(0,'utf8'));
-        const restore=(${guardExcludedArchives.toString()})(x.foreignPaths);
-        x.input.io={execFileSync(exe,args,opts){if(exe==='gh')return JSON.stringify(x.pr);
-          if(exe==='git'&&args.includes('fetch'))return '';return cp.execFileSync(exe,args,opts);}};
-        const role=require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/role-artifact.cjs'))});
-        if(x.verdict) {
-          const refusals=[]; x.current.onCandidateRefusal=e=>refusals.push(e);
-          const result=role.currentArchitectureVerdict(x.current);
-          if(x.refused) { require('node:assert/strict').equal(result,null);
-            require('node:assert/strict').ok(refusals.some(e=>/selected|archive|family|pin|membership/i.test(e.message))); }
-          else require('node:assert/strict').equal(result.subject,x.input.ticket);
-        }
-        else role.validateJudgmentManifest(x.input);
-        require('node:assert/strict').equal(restore(),0);`;
-      const fresh = (verdict, refused = false) => execFileSync(process.execPath, [...testAuthorityArgs, '-e', consumer], {
-        input: JSON.stringify({ input, current, pr: f.pr, verdict, refused, foreignPaths }), stdio: ['pipe', 'pipe', 'pipe'] });
-      fresh(false); fresh(true);
-      const selectedDigest = value.prepared.packet.retained_history_digest;
-      if (mutation === 'foreign') {
-        for (const root of [f.root, foreignPaths[1]]) {
-          for (const name of fs.readdirSync(path.join(root, '.shipyard-role-artifacts')).filter(name => name.startsWith('foreign-'))) {
-            const family = path.join(root, '.shipyard-role-artifacts', name);
-            fs.appendFileSync(path.join(family, 'evidence.md'), 'changed foreign body');
-            fs.appendFileSync(path.join(family, 'findings.json'), 'changed foreign body');
-          }
-        }
-        assert.equal(artifacts.phaseArchitectureEvidenceDigest(artifacts.phaseArchitectureEvidence(f.root, value.prepared.binding,
-          { graphDir, phaseArchiveSelection: value.prepared.packet.phase_archive_selection })), selectedDigest);
-        fresh(false); fresh(true);
-      } else {
-        const pin = roster.records[0].pins.find(pin => pin.path.endsWith('/findings.json'));
-        if (mutation === 'bytes') fs.appendFileSync(path.join(f.root, pin.path), 'changed selected bytes');
-        else fs.writeFileSync(path.join(path.dirname(path.join(f.root, pin.path)), 'unexpected-member'), 'changed selected membership');
-        assert.throws(() => fresh(false), /selected|archive|family|pin|membership/i);
-        fresh(true, true);
-        const refusals = [];
-        assert.equal(artifacts.currentArchitectureVerdict({ ...current, onCandidateRefusal: error => refusals.push(error) }), null);
-        assert.ok(refusals.some(error => /selected|archive|family|pin|membership/i.test(error.message)));
-        return;
-      }
-    }
-
-    if (fileReview) {
-      const program = `const assert=require('node:assert/strict'); const c=require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/role-artifact.cjs'))});
-        assert.equal(c.currentArchitectureVerdict(JSON.parse(process.argv[1])).subject,${JSON.stringify(request.scope.ticket)});`;
-      execFileSync(process.execPath, [...testAuthorityArgs, '-e', program, JSON.stringify(current)]);
-      const manifest = JSON.parse(fs.readFileSync(result.receipt.runtime_evidence.input_bundle.manifest_path));
-      fs.chmodSync(manifest.assets[0].path, 0o600); fs.appendFileSync(manifest.assets[0].path, 'changed');
-      assert.equal(artifacts.currentArchitectureVerdict(current), null);
-    }
 
     assert.equal(artifacts.currentArchitectureVerdict({ ...current, head: 'f'.repeat(40) }), null);
     fs.appendFileSync(path.join(f.root, '.planning/architecture/ADR-014-host-bound-review.md'), '\nChanged governing decision.');
     assert.equal(artifacts.currentArchitectureVerdict(current), null);
   } finally {
-    if (restoreForeignGuard) assert.equal(restoreForeignGuard(), 0);
     cleanupJudgment(f); fs.rmSync(storage, { recursive: true, force: true });
   }
 });
 
 
-test('finite batch candidates reject serialized profiles and keep capacity separate from estimates', () => {
-  const reader = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-  assert.equal(typeof reader.createReaderBatchProfile, 'function');
-  assert.throws(() => reader.createReaderBatchProfile({ chunk_bytes: 0, ranges_per_batch: 2 }),
-    error => error.code === 'READER_CAPACITY_UNSUPPORTED');
-  assert.throws(() => reader.readBatchCli(['--read-batch', '/tmp/absent', '01', 'a'.repeat(64)]));
-  assert.throws(() => reader.readBatchCli(['--read-batch', '/tmp/absent', '0', 'a'.repeat(64), '--eval']));
-});
-
-
-test('finite batch CLI returns only its exact scheduled frames and enforces private immutable files', () => {
-  const f = fixture();
-  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "finite batch ' custody-")));
-  const sha = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-  try {
-    const parameters = { chunk_bytes: 8192, ranges_per_batch: 3,
-      candidate: { source_sha256: sha(fs.readFileSync(require.resolve('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))),
-        instructions_sha256: sha('fixture instructions'), model: 'gpt-6.1-sol', effort: 'high', provider: 'openai' } };
-    const profile = contextBuilder.createReaderBatchProfile(parameters);
-    const scope = { worktree: f.root, ticket: TICKET, phase: 38 };
-    const options = { role: 'arch-review', dispatchId: 'finite-batch', storageRoot: storage, readerProfile: profile };
-    assert.throws(() => contextBuilder.prepareFileInput(scope, 'exact bytes', { ...options, readerProfile: {} }),
-      error => error.code === 'READER_CAPACITY_UNSUPPORTED');
-    const foreignSource = contextBuilder.createReaderBatchProfile({ ...parameters,
-      candidate: { ...parameters.candidate, source_sha256: '0'.repeat(64) } });
-    assert.throws(() => contextBuilder.prepareFileInput(scope, 'complete', { ...options, readerProfile: foreignSource }),
-      error => error.code === 'READER_CAPACITY_UNSUPPORTED');
-    assert.throws(() => contextBuilder.prepareFileInput(scope, Buffer.alloc(contextBuilder.FILE_LIMITS.material + 1), options),
-      error => error.code === 'CONTEXT_OVER_BOUND');
-    const tooManyRanges = contextBuilder.createReaderBatchProfile({ ...parameters, chunk_bytes: 1 });
-    assert.throws(() => contextBuilder.prepareFileInput(scope, 'x'.repeat(contextBuilder.FILE_LIMITS.reads + 1),
-      { ...options, readerProfile: tooManyRanges }), error => error.code === 'CONTEXT_OVER_BOUND');
-    for (const role of ['integrator', 'arch-review']) {
-      assert.throws(() => contextBuilder.prepareFileInput(scope, 'complete bounded bytes', {
-        ...options, role, binding: { review_contract: 'shipyard.integration-review.v2' },
-        integrationProducer: { canonical: { worktree: f.root }, role: 'integrator' },
-      }), /original.*(producer|integrator)|private producer/);
-    }
-    assert.equal(contextBuilder.FILE_LIMITS.material, 16777216);
-    assert.equal(contextBuilder.FILE_LIMITS.reads, 2064);
-    const input = contextBuilder.prepareFileInput(scope, ['x'.repeat(8191) + '€' + 'é'.repeat(6000), 'short terminal €'], options);
-    const checked = contextBuilder.verifyFileInput(input);
-    assert.equal(input.manifest.schema, 'shipyard.host-file-input.v3');
-    assert.equal(input.input_bundle.transport.output_tokens, 10000);
-    assert.equal(checked.schedule.range_count, checked.chunk_reads);
-    assert.equal(checked.schedule.batch_count, input.manifest.batches.length);
-    assert.ok(checked.chunk_reads > checked.schedule.batch_count);
-    assert.throws(() => contextBuilder.requireReaderBatchCapacity(input), error => error.code === 'READER_CAPACITY_UNSUPPORTED');
-    const frames = [];
-    for (const batch of input.manifest.batches) {
-      const output = execFileSync('node', [input.manifest.transport.module_path, '--read-batch', input.input_bundle.manifest_path,
-        String(batch.index), input.manifest.transport.profile_sha256], { encoding: 'utf8' });
-      assert.equal(output, contextBuilder.batchOutput(input.manifest, checked.manifest_bytes, checked.material, batch.index));
-      const records = output.trim().split('\n').map(JSON.parse);
-      assert.equal(records[0].type, 'batch');
-      assert.equal(records.at(-1).type, 'terminal');
-      assert.equal(records[0].frame_count, batch.count);
-      assert.equal(records.length, batch.count + 2);
-      frames.push(...records.slice(1, -1));
-      assert.ok(contextBuilder.batchCommand(input.input_bundle, batch.index).includes("'\\''"));
-    }
-    assert.deepEqual(Buffer.concat(frames.map(frame => Buffer.from(frame.base64, 'base64'))),
-      Buffer.concat([checked.manifest_bytes, ...checked.material]));
-    for (const index of ['01', '-1', '1.0', String(Number.MAX_SAFE_INTEGER + 1), String(input.manifest.batches.length)])
-      assert.throws(() => contextBuilder.readBatchCli(['--read-batch', input.input_bundle.manifest_path, index, input.manifest.transport.profile_sha256]));
-    assert.throws(() => contextBuilder.readBatchCli(['--read-batch', input.input_bundle.manifest_path, '0', '0'.repeat(64)]));
-    const asset = input.manifest.assets[0];
-    fs.chmodSync(asset.path, 0o600);
-    assert.throws(() => contextBuilder.readBatchCli(['--read-batch', input.input_bundle.manifest_path,
-      String(input.manifest.batches.find(batch => input.manifest.ranges.slice(batch.start, batch.start + batch.count).some(range => range.ordinal === 0)).index),
-      input.manifest.transport.profile_sha256]));
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(storage, { recursive: true, force: true }); }
-});
-
 module.exports = { fixture, unitJudgment, cleanupJudgment, registerTests, registerCases, testAuthorityArgs,
-  canonicalReviewMember, registerAggregateRoster, aggregateRuntimeFixture };
+  canonicalReviewMember, aggregateRuntimeFixture };
 
 test('large complete architecture context is included once within final prompt capacity', () => {
   const f = fixture();
@@ -864,13 +516,22 @@ test('evidence replacement between result validation and sealing refuses before 
         if (!changed && fd === descriptor) { changed = true; fs.writeFileSync(path.join(f.root, '.shipyard-arch-review-evidence.md'), 'Unauthenticated replacement evidence.'); }
         return bytes;
       };
-    }), /evidence changed before authenticated archival|changed while|grew beyond|changed before/);
+    }), /evidence changed before authenticated archival|changed while|grew beyond|changed before|changed during bounded reading/);
     assert(changed);
     const archive = path.join(f.root, '.shipyard-role-artifacts');
     function manifests(root) { return fs.readdirSync(root, { withFileTypes: true }).flatMap(entry =>
       entry.isDirectory() ? manifests(path.join(root, entry.name)) : [path.join(root, entry.name)]); }
     if (fs.existsSync(archive)) assert(!manifests(archive).some(file => file.endsWith('manifest.json')));
   } finally { fs.readSync = original; fs.openSync = originalOpen; cleanupJudgment(f); }
+});
+
+test('a reviewer-created evidence file is refused before sealing', async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(() => unitJudgment(f, () => write(f.root, '.shipyard-arch-review-evidence.md', 'role wrote this')),
+      { code: 'WORKTREE_MUTATED' });
+    assert.deepEqual(require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs').authenticatedArchivePins(f.root), []);
+  } finally { cleanupJudgment(f); }
 });
 
 test('unit adapter judgment seals through the actual authenticated recorder and artifact consumer', async () => {
@@ -969,6 +630,27 @@ test('fresh process rejects review decision drift after artifact sealing', async
       stdio: ['pipe', 'pipe', 'pipe'],
     }), /sealed architecture context changed/);
     assert.equal(result.artifact.outcome, 'conform');
+  } finally { cleanupJudgment(f); }
+});
+
+test('the sealed host context must reproduce the launch attestation of the original receipt', async () => {
+  const f = fixture();
+  try {
+    const { result, validationInput } = await unitJudgment(f);
+    const validated = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs').validateJudgmentManifest(validationInput);
+    const input = { receipt: result.receipt, dispatchId: result.receipt.dispatch_id,
+      evidence: Buffer.from(validated.evidence), worktree: f.root };
+    const sealed = validated.findings, context = sealed.host_context;
+    assert.equal(contextBuilder.validateHistoricalContext({ ...input, result: sealed }), true);
+    for (const edit of [{ graph_dir: path.join(f.root, 'elsewhere') }, { bookkeeping: [] },
+      { historical_archives: [{ path: 'forged', sha256: 'a'.repeat(64), bytes: 1 }] },
+      { historical_bookkeeping: [{ path: 'forged', sha256: 'a'.repeat(64) }] },
+      { installation: { ...context.installation, script_root: path.join(f.root, 'elsewhere') } }])
+      assert.throws(() => contextBuilder.validateHistoricalContext({ ...input,
+        result: { ...sealed, host_context: { ...context, ...edit } } }), { code: 'STALE_CONTEXT' }, Object.keys(edit)[0]);
+    const { focused, ...unfocused } = context;
+    assert.throws(() => contextBuilder.validateHistoricalContext({ ...input, result: { ...sealed, host_context: unfocused } }),
+      { code: 'ARCH_REVIEW_CONTEXT_REQUIRED' });
   } finally { cleanupJudgment(f); }
 });
 
@@ -1205,18 +887,22 @@ test('a genuine prior Codex repair archive cannot supply host bookkeeping and re
           runtime_evidence: runtimeEvidence };
       },
     };
-    const delivery = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
     const repairScope = { ...first.scope, run_id: 'repair-' + crypto.randomUUID() };
     nativeHost.scope = repairScope;
-    const requestFile = path.join(f.storage, 'repair-request.json');
-    fs.writeFileSync(requestFile, JSON.stringify({ scope: repairScope,
-      role, signals: {}, context: { prompt: 'Evaluate the existing repair.' } }));
-    let relay = '';
-    await delivery.runCli(['--args-file', requestFile], { write: text => { relay += text; } }, {
-      host: nativeHost, capabilities: nativeHost.capabilities, recorder: first.recorder,
-      agentDir: agents, agentManifest: manifestFile, storageRoot: f.storage, graphDir: path.join(f.root, '.planning/graph'),
-    });
-    const dispatch = JSON.parse(relay);
+    const dispatchId = 'archive-repair-' + crypto.randomUUID();
+    const inflight = { graphDir: path.join(f.root, '.planning/graph'), worktree: f.root,
+      ticket: TICKET, role, dispatch_id: dispatchId, pid: process.pid, host: 'codex', refreshBoard: false };
+    const bookkeeping = require('../../plugins/delivery-pipeline/scripts/dispatch-record.cjs');
+    bookkeeping.recordInflight(inflight);
+    let dispatch;
+    try {
+      dispatch = await require('../../plugins/delivery-pipeline/scripts/codex-agent.cjs').launchAgent(role, {
+        host: nativeHost, capabilities: nativeHost.capabilities, recorder: first.recorder,
+        agentDir: agents, agentManifest: manifestFile, cwd: f.root, dispatch_id: dispatchId,
+        context: { prompt: 'Evaluate the existing repair.', run_id: repairScope.run_id,
+          ticket: TICKET, phase: repairScope.phase, worktreePath: f.root, runtime: 'codex', provider: 'openai' },
+      });
+    } finally { bookkeeping.clearInflight(inflight); }
     const provenance = path.join(f.root, '.planning/graph/provenance/' + dispatch.dispatch_id + '.json');
     assert(fs.existsSync(provenance));
     assert(artifacts.historicalBookkeepingPins(f.root).some(pin => pin.path.endsWith(dispatch.dispatch_id + '.json')));
@@ -1238,11 +924,12 @@ test('both native profiles deny the entire trusted archive namespace across work
   try {
     const artifacts = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
     const namespace = artifacts.archiveAuthorityNamespace();
+    const publications = require('../../plugins/delivery-pipeline/scripts/phase-code-review.cjs').publicationsRoot();
     assert(artifacts.archiveAuthorityDirectory(first.root).startsWith(namespace + path.sep));
     assert(artifacts.archiveAuthorityDirectory(second.root).startsWith(namespace + path.sep));
     const cases = [
       ['codex', require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').createCodexCliLauncher,
-        { model: 'gpt-6.1-sol', effort: 'low', sandbox_mode: 'read-only' }],
+        { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'read-only' }],
       ['claude', require('../../plugins/delivery-pipeline/scripts/claude-runtime-host.cjs').createClaudeCliLauncher,
         { model: 'claude-opus-5-5', effort: 'low' }],
     ];
@@ -1258,17 +945,21 @@ test('both native profiles deny the entire trusted archive namespace across work
       if (runtime === 'codex') {
         const filesystem = args.find(arg => arg.startsWith('permissions.shipyard-runtime.filesystem='));
         assert(filesystem.includes(JSON.stringify(namespace) + '="deny"'));
+        assert(!filesystem.includes(JSON.stringify(publications)));
         assert(filesystem.includes('.gnupg'));
       } else {
         const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
         assert.equal(args[args.indexOf('--setting-sources') + 1], '');
         assert.deepEqual(settings.sandbox.filesystem.denyRead, [namespace]);
-        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace]);
+        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace, publications]);
         assert.deepEqual(settings.sandbox.filesystem.allowWrite, [second.root]);
         assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
         const glob = '//' + namespace.split(path.sep).filter(Boolean).join('/') + '/**';
         for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep'])
           assert(settings.permissions.deny.includes(tool + '(' + glob + ')'));
+        const publicationsGlob = '//' + publications.split(path.sep).filter(Boolean).join('/') + '/**';
+        for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep'])
+          assert.equal(settings.permissions.deny.includes(tool + '(' + publicationsGlob + ')'), ['Edit', 'Write'].includes(tool));
         assert(settings.permissions.deny.some(rule => rule.includes('shipyard-claude-session-start-')));
       }
       for (const key of ['archiveAuthorityPath', 'archiveCataloguePath', 'archive_authority_path', 'archive_catalogue_path'])
@@ -1317,62 +1008,6 @@ test('a linked canonical graph preserves default board refresh during architectu
   }
 });
 
-function stableReceiptDigest(receipt) {
-  const canonical = value => Array.isArray(value) ? value.map(canonical)
-    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
-  return require('node:crypto').createHash('sha256').update(JSON.stringify(canonical(receipt))).digest('hex');
-}
-
-async function legacyAdmissionFixture(f) {
-  const first = await require('./helpers/codex-arch-review-fixtures.cjs').legacyUnitJudgment(f);
-  const artifacts = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-  const admission = { worktreePath: f.root, recorder: first.recorder, dispatchId: first.result.receipt.dispatch_id,
-    expectedManifestDigest: first.result.artifact.digest,
-    expectedReceiptDigest: stableReceiptDigest(first.result.receipt),
-    expectedArchivePins: structuredClone(artifacts.authenticatedArchivePins(f.root)) };
-  const preserved = admission.expectedArchivePins.map(pin => ({ ...pin, content: fs.readFileSync(path.join(f.root, pin.path)) }));
-  fs.rmSync(artifacts.archiveAuthorityDirectory(f.root), { recursive: true, force: true });
-  return { first, artifacts, admission, preserved };
-}
-
-test('explicit trusted legacy admission preserves original complete bytes and receipt while permitting later source review', async () => {
-  const f = fixture(), stores = [];
-  try {
-    const { first, artifacts, admission, preserved } = await legacyAdmissionFixture(f); stores.push(f.storage);
-    assert.throws(() => artifacts.authenticatedArchivePins(f.root), /lack valid host authority/);
-    write(f.root, 'src/reviewed.txt', 'A later source revision requiring a fresh review.');
-    git(f.root, ['add', 'src/reviewed.txt']); git(f.root, ['commit', '-m', 'Advance source after historical review']);
-    f.head = git(f.root, ['rev-parse', 'HEAD']); f.pr.headRefOid = f.head;
-    const admitted = artifacts.admitHistoricalArchive(admission);
-    assert.equal(admitted.manifest_digest, first.result.artifact.digest);
-    for (const pin of preserved) assert.deepEqual(fs.readFileSync(path.join(f.root, pin.path)), pin.content);
-    assert.equal(stableReceiptDigest(first.recorder.getVerifiedRecord(admission.dispatchId).receipt), admission.expectedReceiptDigest);
-    const second = await unitJudgment(f); stores.push(f.storage);
-    assert.equal(second.result.artifact.outcome, 'conform');
-    artifacts.validateJudgmentManifest(second.validationInput);
-  } finally { cleanupJudgment(f); for (const store of stores) fs.rmSync(store, { recursive: true, force: true }); }
-});
-
-for (const [name, mutate] of [
-  ['wrong retained manifest digest', (_, x) => { x.admission.expectedManifestDigest = '0'.repeat(64); }],
-  ['wrong retained receipt digest', (_, x) => { x.admission.expectedReceiptDigest = '0'.repeat(64); }],
-  ['missing original authenticated receipt', (_, x) => { x.admission.dispatchId = 'missing-original-dispatch'; }],
-  ['missing complete pin', (_, x) => { x.admission.expectedArchivePins.pop(); }],
-  ['unknown archive member', f => write(f.root, '.shipyard-role-artifacts/unknown.json', '{}')],
-  ['changed historical complete evidence', (f, x) => {
-    const pin = x.admission.expectedArchivePins.find(pin => pin.path.endsWith('.shipyard-arch-review-evidence.md'));
-    fs.appendFileSync(path.join(f.root, pin.path), 'Changed old complete bytes');
-  }],
-]) test('trusted legacy admission refuses ' + name, async () => {
-  const f = fixture();
-  try {
-    const x = await legacyAdmissionFixture(f); mutate(f, x);
-    assert.throws(() => x.artifacts.admitHistoricalArchive(x.admission), /archive|historical|retained|receipt|record|pin|manifest/i);
-    assert.equal(fs.existsSync(path.join(x.artifacts.archiveAuthorityDirectory(f.root), 'catalogue.json')), false);
-    assert(fs.existsSync(x.first.result.artifact.ref));
-  } finally { cleanupJudgment(f); }
-});
-
 test('historical archive size mismatch refuses before opening or allocating its complete content', async () => {
   const f = fixture();
   const lstat = fs.lstatSync, open = fs.openSync;
@@ -1411,23 +1046,22 @@ test('historical bounded descriptor reads refuse atomic pathname replacement wit
 });
 
 
-function sourceApproval(f, additionalPaths = []) {
-  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
-  const source = role.architectureSourceIdentity(f.root);
-  const paths = fs.readdirSync(path.join(f.root, '.planning/architecture')).filter(name => name.endsWith('.md'))
-    .map(name => '.planning/architecture/' + name).concat(additionalPaths).sort();
-  const pins = paths.map(relative => {
+function untrackPlanning(f) {
+  git(f.root, ['rm', '-r', '--cached', '-q', '.planning']);
+  fs.mkdirSync(path.join(f.root, '.git/info'), { recursive: true });
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), '.planning/\n');
+  git(f.root, ['commit', '-m', 'fixture: planning stays untracked']);
+  f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
+}
+
+function sourcePins(f, relatives) {
+  return relatives.map(relative => {
     const bytes = fs.readFileSync(path.join(f.root, relative));
     return { path: relative, bytes: bytes.length, sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex') };
-  });
-  const approval = { schema: 'shipyard.architecture-source-approval.v1', approval_id: 'independent-fixture-approval', source, pins, exceptional_paths: paths.filter(relative => relative.includes('ADR-025')) };
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-source-approval-'));
-  const approvalTablePath = path.join(directory, 'approval.json');
-  const bytes = Buffer.from(JSON.stringify(approval));
-  fs.writeFileSync(approvalTablePath, bytes, { mode: 0o600 });
-  return { role, approval, directory, input: { worktreePath: f.root, projectPath: f.root, approvalTablePath,
-    expectedApprovalDigest: require('node:crypto').createHash('sha256').update(bytes).digest('hex') } };
+  }).sort((a, b) => a.path.localeCompare(b.path));
 }
+
+const ADR_PATH = '.planning/architecture/ADR-014-host-bound-review.md';
 
 test('linked canonical dirty ADR refuses while an uncommitted protected PLAN remains accepted', () => {
   const f = fixture(); let review;
@@ -1439,78 +1073,136 @@ test('linked canonical dirty ADR refuses while an uncommitted protected PLAN rem
     const launch = { role: 'arch-review', context: {}, signals: {} };
     assert.ok(contextBuilder.prepare(scope, launch, options));
     write(f.root, '.planning/architecture/ADR-014-host-bound-review.md', ADR + 'unapproved bytes\n');
-    assert.throws(() => contextBuilder.prepare(scope, launch, options), /dirty architecture source.*protected approval/);
+    assert.throws(() => contextBuilder.prepare(scope, launch, options), error => error.code === 'SOURCE_AUTHORITY_REQUIRED' && /differs from the canonical head/.test(error.message));
   } finally { if (review) git(f.root, ['worktree', 'remove', '--force', review]); cleanupJudgment(f); }
 });
 
-test('independently approved untracked ADR joins committed corpus and survives fresh collection', async () => {
-  const f = fixture(); let approval;
+test('untracked planning ADRs are pinned from local files without any approval record', () => {
+  const f = fixture();
   try {
-    git(f.root, ['switch', 'main']);
-    write(f.root, '.planning/architecture/ADR-025-bootstrap.md', '# Independently approved bootstrap\n');
-    approval = sourceApproval(f);
-    approval.role.registerArchitectureAuthority(approval.input);
-    git(f.root, ['update-index', '--skip-worktree', '.planning/architecture/ADR-014-host-bound-review.md']);
-    const review = f.root + '-approved'; git(f.root, ['worktree', 'add', review, BRANCH]);
-    try {
-      const scope = { ticket: TICKET, phase: 38, worktree: review };
-      const prepared = contextBuilder.prepare(scope, { role: 'arch-review', context: {}, signals: {} }, { refreshGit: false, graphDir: path.join(f.root, '.planning/graph'), listPullRequests: () => [f.pr], getPullRequest: () => f.pr });
-      assert.equal(prepared.prepared.packet.source_authority.approval_id, 'independent-fixture-approval');
-      const fresh = contextBuilder.prepare(scope, { role: 'arch-review', context: {}, signals: {} }, { refreshGit: false, graphDir: path.join(f.root, '.planning/graph'), listPullRequests: () => [f.pr], getPullRequest: () => f.pr });
-      assert.equal(fresh.prepared.packet.source_authority.approval_digest, approval.input.expectedApprovalDigest);
-    } finally { git(f.root, ['worktree', 'remove', '--force', review]); }
-  } finally { if (approval) fs.rmSync(approval.directory, { recursive: true, force: true }); cleanupJudgment(f); }
+    untrackPlanning(f);
+    write(f.root, '.planning/architecture/ADR-025-local.md', '# Local untracked decision\n');
+    const authority = prepared(f).prepared.packet.source_authority;
+    assert.deepEqual(authority.pins.map(pin => pin.path), [ADR_PATH, '.planning/architecture/ADR-025-local.md']);
+    assert.deepEqual(Object.keys(authority).sort(), ['pins', 'source']);
+  } finally { cleanupJudgment(f); }
 });
 
-for (const [name, change] of [
-  ['wrong independently retained digest', (f, a) => { a.input.expectedApprovalDigest = 'a'.repeat(64); }],
-  ['wrong approved head', (f, a) => { a.approval.source.head = 'a'.repeat(40); }],
-  ['unknown added ADR', (f) => write(f.root, '.planning/architecture/ADR-026-unknown.md', '# unknown\n')],
-  ['deleted member', (f) => fs.unlinkSync(path.join(f.root, '.planning/architecture/ADR-014-host-bound-review.md'))],
-  ['changed member', (f) => write(f.root, '.planning/architecture/ADR-014-host-bound-review.md', ADR + 'changed\n')],
-  ['moved symlink member', (f) => { const original = path.join(f.root, '.planning/architecture/ADR-014-host-bound-review.md'); fs.renameSync(original, original + '.original'); fs.symlinkSync(original + '.original', original); }],
-]) test('independent source admission refuses ' + name, () => {
-  const f = fixture(); const a = sourceApproval(f);
+test('untracked planning sources survive sealing and fresh consumption, and a changed ADR is refused afterwards', async () => {
+  const f = fixture();
   try {
-    change(f, a);
-    if (name === 'wrong approved head') {
-      const bytes = Buffer.from(JSON.stringify(a.approval)); fs.writeFileSync(a.input.approvalTablePath, bytes);
-      a.input.expectedApprovalDigest = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-    }
-    assert.throws(() => a.role.registerArchitectureAuthority(a.input), /source|corpus|approval|symlink|missing|membership|ENOENT/);
-  } finally { fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
-});
-
-
-for (const [name, mutate] of [
-  ['removed protected registry', (f, a) => fs.unlinkSync(a.role.architectureAuthorityPath(f.root, a.approval.source, a.approval.pins))],
-  ['forged protected registry', (f, a) => { const file = a.role.architectureAuthorityPath(f.root, a.approval.source, a.approval.pins); const value = JSON.parse(fs.readFileSync(file)); value.payload.approval_id = 'forged'; fs.writeFileSync(file, JSON.stringify(value)); }],
-  ['canonical head advanced', (f) => { git(f.root, ['commit', '--allow-empty', '-m', 'fixture: advance approved canonical head']); f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']); }],
-]) test('fresh consumer refuses ' + name + ' after sealed source approval', async () => {
-  const f = fixture(), a = sourceApproval(f);
-  try {
-    a.role.registerArchitectureAuthority(a.input);
+    untrackPlanning(f);
     const sealed = await unitJudgment(f);
-    a.role.validateJudgmentManifest(sealed.validationInput);
-    mutate(f, a);
-    assert.throws(() => a.role.validateJudgmentManifest(sealed.validationInput), /source|approval|authentication|changed|stale|head/);
-  } finally { fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
+    const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+    role.validateJudgmentManifest(sealed.validationInput);
+    write(f.root, ADR_PATH, ADR + 'edited after sealing\n');
+    assert.throws(() => role.validateJudgmentManifest(sealed.validationInput), error => error.code === 'ARCHIVE_AUTHORITY_INVALID');
+  } finally { cleanupJudgment(f); }
 });
 
+test('untracked planning sources refuse a changed, added, removed or symlinked ADR between pin and use', () => {
+  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+  const link = ADR_PATH + '.real';
+  for (const [name, change, code] of [
+    ['changed', f => write(f.root, ADR_PATH, ADR + 'edited\n'), 'ARCHIVE_AUTHORITY_INVALID'],
+    ['removed', f => fs.unlinkSync(path.join(f.root, ADR_PATH)), 'ARCHIVE_AUTHORITY_INVALID'],
+    ['added', f => write(f.root, '.planning/architecture/ADR-026-late.md', '# late\n'), 'SOURCE_AUTHORITY_INVALID'],
+    ['symlinked pinned member', f => { const file = path.join(f.root, ADR_PATH); fs.copyFileSync(file, file + '.real'); fs.unlinkSync(file); fs.symlinkSync(path.basename(link), file); }, 'ARCHIVE_AUTHORITY_INVALID'],
+    ['unpinned symlink member', f => fs.symlinkSync(path.basename(ADR_PATH), path.join(f.root, '.planning/architecture/ADR-099-link.md')), 'SOURCE_AUTHORITY_INVALID'],
+  ]) {
+    const f = fixture();
+    try {
+      write(f.root, ADR_PATH, 'x'.repeat(path.basename(link).length));
+      untrackPlanning(f);
+      const pins = sourcePins(f, [ADR_PATH]);
+      assert.deepEqual(role.authenticateArchitectureSources(f.root, f.root, pins).pins, pins);
+      change(f);
+      assert.throws(() => role.authenticateArchitectureSources(f.root, f.root, pins), error => error.code === code, name);
+    } finally { cleanupJudgment(f); }
+  }
+});
 
-test('registry-only authority reads without a catalogue and a missing key never recreates authority', () => {
-  const f = fixture(), a = sourceApproval(f);
+test('untracked planning refuses a missing architecture directory with a Shipyard code', () => {
+  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+  const f = fixture(), decision = '.planning/investigations/INV-closure/DECISIONS.md';
   try {
-    a.role.registerArchitectureAuthority(a.input);
-    const directory = a.role.archiveAuthorityDirectory(f.root);
-    assert.equal(fs.existsSync(path.join(directory, 'catalogue.json')), false);
-    assert.equal(prepared(f).prepared.packet.source_authority.approval_id, a.approval.approval_id);
-    fs.unlinkSync(path.join(directory, 'hmac.key'));
-    const before = fs.readdirSync(directory).sort();
-    assert.throws(() => prepared(f), /ENOENT|missing|authority/);
-    assert.equal(fs.existsSync(path.join(directory, 'hmac.key')), false);
-    assert.deepEqual(fs.readdirSync(directory).sort(), before);
-  } finally { fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
+    write(f.root, decision, 'Complete linked decision.');
+    untrackPlanning(f);
+    const pins = sourcePins(f, [decision]);
+    fs.rmSync(path.join(f.root, '.planning/architecture'), { recursive: true });
+    assert.throws(() => role.authenticateArchitectureSources(f.root, f.root, pins), error => error.code === 'ARCHIVE_AUTHORITY_INVALID');
+  } finally { cleanupJudgment(f); }
+});
+
+test('untracked planning member swapped for a symlink between the physical-path check and the open is refused by O_NOFOLLOW', () => {
+  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+  const f = fixture(), open = fs.openSync, file = path.join(f.root, ADR_PATH);
+  try {
+    untrackPlanning(f);
+    const pins = sourcePins(f, [ADR_PATH]);
+    fs.openSync = function(target, ...args) {
+      if (String(target) === file) { fs.copyFileSync(file, file + '.real'); fs.unlinkSync(file); fs.symlinkSync(file + '.real', file); }
+      return open.call(fs, target, ...args);
+    };
+    assert.throws(() => role.authenticateArchitectureSources(f.root, f.root, pins), error => error.code === 'ELOOP');
+  } finally { fs.openSync = open; cleanupJudgment(f); }
+});
+
+test('untracked linked DECISIONS.md is pinned, sealed and re-read by the fresh consumer', async () => {
+  const f = fixture(), decision = '.planning/investigations/INV-closure/DECISIONS.md';
+  try {
+    write(f.root, decision, '# Linked local decision\n');
+    write(f.root, planPath(), fs.readFileSync(path.join(f.root, planPath()), 'utf8') + '\nSee [' + decision + '](' + decision + ')\n');
+    untrackPlanning(f);
+    const sealed = await unitJudgment(f);
+    assert.ok(sealed.value.prepared.packet.source_authority.pins.some(pin => pin.path === decision));
+    const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+    role.validateJudgmentManifest(sealed.validationInput);
+    write(f.root, decision, '# Linked local decision, edited\n');
+    assert.throws(() => role.validateJudgmentManifest(sealed.validationInput), error => error.code === 'ARCHIVE_AUTHORITY_INVALID');
+  } finally { cleanupJudgment(f); }
+});
+
+test('untracked planning in the canonical root is pinned for a ticket worktree that has no planning', () => {
+  const f = fixture(); const review = f.root + '-ticket';
+  try {
+    untrackPlanning(f);
+    git(f.root, ['checkout', '--detach']);
+    git(f.root, ['worktree', 'add', review, BRANCH]);
+    assert.equal(fs.existsSync(path.join(review, '.planning')), false);
+    const scope = { ticket: TICKET, phase: 38, worktree: review };
+    const options = { refreshGit: false, graphDir: path.join(f.root, '.planning/graph'), listPullRequests: () => [f.pr], getPullRequest: () => f.pr };
+    const authority = contextBuilder.prepare(scope, { role: 'arch-review', context: {}, signals: {} }, options).prepared.packet.source_authority;
+    assert.equal(authority.source.root, f.root);
+    assert.deepEqual(authority.pins, sourcePins(f, [ADR_PATH]));
+  } finally { try { git(f.root, ['worktree', 'remove', '--force', review]); } catch {} cleanupJudgment(f); }
+});
+
+test('a repository whose head tracks planning refuses an uncommitted or dirty ADR', () => {
+  const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+  for (const [name, change, relatives] of [
+    ['uncommitted', f => write(f.root, '.planning/architecture/ADR-027-new.md', '# new\n'), [ADR_PATH, '.planning/architecture/ADR-027-new.md']],
+    ['dirty', f => write(f.root, ADR_PATH, ADR + 'edited\n'), [ADR_PATH]],
+  ]) {
+    const f = fixture();
+    try {
+      change(f);
+      const pins = sourcePins(f, relatives);
+      assert.throws(() => role.authenticateArchitectureSources(f.root, f.root, pins), error => error.code === 'SOURCE_AUTHORITY_REQUIRED', name);
+    } finally { cleanupJudgment(f); }
+  }
+});
+
+test('fresh consumer refuses a canonical head that advanced after sealing', async () => {
+  const f = fixture();
+  try {
+    const sealed = await unitJudgment(f);
+    const role = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+    role.validateJudgmentManifest(sealed.validationInput);
+    git(f.root, ['commit', '--allow-empty', '-m', 'fixture: advance canonical head']);
+    f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
+    assert.throws(() => role.validateJudgmentManifest(sealed.validationInput), /source|authentication|changed|stale|head/);
+  } finally { cleanupJudgment(f); }
 });
 
 
@@ -1546,37 +1238,19 @@ test('context fixed-size descriptor read refuses growth without allocating expan
 });
 
 
-test('original approval table growth refuses before allocation and leaves no registered authority', () => {
-  const f = fixture(), a = sourceApproval(f), original = fs.openSync;
-  let changed = false;
+test('original native transcript growth refuses before allocating expanded content', async () => {
+  const f = fixture(), open = fs.openSync; let changed = false;
   try {
-    fs.openSync = function(file, ...args) {
-      const fd = original.call(fs, file, ...args);
-      if (String(file) === a.input.approvalTablePath && !changed) { changed = true; fs.appendFileSync(file, 'unapproved growth'); }
-      return fd;
-    };
-    assert.throws(() => a.role.registerArchitectureAuthority(a.input), /changed before bounded reading/);
+    await assert.rejects(() => unitJudgment(f, () => {
+      fs.openSync = function(file, ...args) {
+        const fd = open.call(fs, file, ...args);
+        if (String(file) === f.transcript && !changed) { changed = true; fs.appendFileSync(file, 'unapproved growth'); }
+        return fd;
+      };
+    }), /changed before reading|recorded bounded|transcript|changed while|grew beyond/);
     assert.equal(changed, true);
-    assert.equal(fs.existsSync(a.role.architectureAuthorityPath(f.root, a.approval.source, a.approval.pins)), false);
-  } finally { fs.openSync = original; fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
+  } finally { fs.openSync = open; cleanupJudgment(f); }
 });
-
-for (const targetKind of ['original native transcript', 'complete reviewer evidence'])
-  test(targetKind + ' growth refuses before allocating expanded content', async () => {
-    const f = fixture(), open = fs.openSync; let changed = false;
-    try {
-      await assert.rejects(() => unitJudgment(f, () => {
-        fs.openSync = function(file, ...args) {
-          const fd = open.call(fs, file, ...args);
-          const target = targetKind === 'original native transcript'
-            ? String(file) === f.transcript : String(file) === path.join(f.root, '.shipyard-arch-review-evidence.md');
-          if (target && !changed) { changed = true; fs.appendFileSync(file, 'unapproved growth'); }
-          return fd;
-        };
-      }), /changed before reading|recorded bounded|transcript|changed while|grew beyond/);
-      assert.equal(changed, true);
-    } finally { fs.openSync = open; cleanupJudgment(f); }
-  });
 
 test('committed-only collection with an absent authority namespace creates no namespace', () => {
   const f = fixture(); const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-absent-authority-'));
@@ -1589,25 +1263,22 @@ test('committed-only collection with an absent authority namespace creates no na
 });
 
 
-for (const targetKind of ['original native transcript', 'complete reviewer evidence'])
-  test(targetKind + ' same-byte replacement between original stat and bounded reader refuses', async () => {
-    const f = fixture(), lstat = fs.lstatSync; let replaced = false;
-    try {
-      await assert.rejects(() => unitJudgment(f, () => {
-        fs.lstatSync = function(file, ...args) {
-          const stat = lstat.call(fs, file, ...args);
-          const target = targetKind === 'original native transcript'
-            ? String(file) === f.transcript : String(file) === path.join(f.root, '.shipyard-arch-review-evidence.md');
-          if (target && !replaced) {
-            replaced = true; const replacement = String(file) + '.replacement';
-            fs.writeFileSync(replacement, fs.readFileSync(file)); fs.renameSync(replacement, file);
-          }
-          return stat;
-        };
-      }), /changed before reading|changed while|transcript/);
-      assert.equal(replaced, true);
-    } finally { fs.lstatSync = lstat; cleanupJudgment(f); }
-  });
+test('original native transcript same-byte replacement between original stat and bounded reader refuses', async () => {
+  const f = fixture(), lstat = fs.lstatSync; let replaced = false;
+  try {
+    await assert.rejects(() => unitJudgment(f, () => {
+      fs.lstatSync = function(file, ...args) {
+        const stat = lstat.call(fs, file, ...args);
+        if (String(file) === f.transcript && !replaced) {
+          replaced = true; const replacement = String(file) + '.replacement';
+          fs.writeFileSync(replacement, fs.readFileSync(file)); fs.renameSync(replacement, file);
+        }
+        return stat;
+      };
+    }), /changed before reading|changed while|transcript/);
+    assert.equal(replaced, true);
+  } finally { fs.lstatSync = lstat; cleanupJudgment(f); }
+});
 
 
 for (const kind of ['current manifest', 'current archive evidence', 'current archive findings', 'current source evidence'])
@@ -1667,87 +1338,6 @@ for (const kind of ['evidence', 'findings', 'manifest'])
     });
 
 
-test('two independently approved linked decision closures coexist across sealed fresh consumers', async () => {
-  const f = fixture(), other = { ...f, ticket: 'T-38-02-role-host' }; let a, b;
-  const reviews = [f.root + '-first-review', f.root + '-second-review'];
-  const decision = '.planning/investigations/INV-closure/DECISIONS.md';
-  try {
-    git(f.root, ['switch', 'main']);
-    const graphPath = '.planning/graph/tickets.json', statePath = '.planning/graph/delivery-state.json';
-    const graph = JSON.parse(fs.readFileSync(path.join(f.root, graphPath))), state = JSON.parse(fs.readFileSync(path.join(f.root, statePath)));
-    const plan = '.planning/phases/38-codex-arch-review/38-02-PLAN.md', branch = 'ticket/' + other.ticket;
-    graph.tickets[other.ticket] = { ...graph.tickets[TICKET], plan, branch };
-    state[other.ticket] = { status: 'pr-open', pr: 302 };
-    write(f.root, graphPath, JSON.stringify(graph)); write(f.root, statePath, JSON.stringify(state));
-    write(f.root, decision, '# Independent linked decision\n');
-    write(f.root, plan, fs.readFileSync(path.join(f.root, planPath()), 'utf8') + '\nSee [' + decision + '](' + decision + ')\n');
-    git(f.root, ['add', '.']); git(f.root, ['commit', '-m', 'fixture: two independent protected planning closures']);
-    write(f.root, '.planning/architecture/ADR-025-bootstrap.md', '# Independently approved bootstrap\n');
-    git(f.root, ['worktree', 'add', reviews[0], BRANCH]);
-    git(f.root, ['worktree', 'add', '-b', branch, reviews[1], f.head]);
-    f.reviewRoot = reviews[0]; other.reviewRoot = reviews[1];
-    other.pr = { ...f.pr, number: 302, headRefName: branch };
-    a = sourceApproval(f); b = sourceApproval(f, [decision]);
-    a.role.registerArchitectureAuthority(a.input);
-    const first = await unitJudgment(f), originalDigest = first.value.prepared.packet.digest;
-    const secondRegistration = b.role.registerArchitectureAuthority(b.input);
-    const second = await unitJudgment(other);
-    assert.notEqual(a.role.architectureAuthorityPath(f.root, a.approval.source, a.approval.pins), secondRegistration.recordPath);
-    assert.deepEqual(a.role.authenticateArchitectureSources(reviews[0], f.root, first.value.prepared.packet.source_authority.pins), first.value.prepared.packet.source_authority);
-    assert.equal(first.value.prepared.packet.digest, originalDigest);
-    for (const [fixture, sealed] of [[f, first], [other, second]]) {
-      const input = { ...sealed.validationInput, recorder: undefined, io: undefined, boundaryStore: path.join(fixture.storage, 'receipts') };
-      const script = `const fs = require('node:fs'), { execFileSync } = require('node:child_process'); const x = JSON.parse(fs.readFileSync(0, 'utf8'));
-        x.input.io = { execFileSync(exe,args,options) { if(exe==='gh')return JSON.stringify(x.pr);if(exe==='git'&&args.includes('fetch'))return '';return execFileSync(exe,args,options); } };
-        require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/role-artifact.cjs'))}).validateJudgmentManifest(x.input);`;
-      execFileSync(process.execPath, [...testAuthorityArgs, '-e', script], { input: JSON.stringify({ input, pr: fixture.pr }), encoding: 'utf8', stdio: ['pipe','pipe','pipe'] });
-    }
-    fs.unlinkSync(secondRegistration.recordPath);
-    assert.throws(() => a.role.validateJudgmentManifest(second.validationInput), /uncommitted architecture source.*protected approval/);
-    a.role.validateJudgmentManifest(first.validationInput);
-  } finally {
-    for (const fixture of [f, other]) {
-      if (fixture.reviewRoot && fs.existsSync(fixture.reviewRoot)) fs.rmSync(require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs').archiveAuthorityDirectory(fixture.reviewRoot), { recursive: true, force: true });
-      if (fixture.storage) fs.rmSync(fixture.storage, { recursive: true, force: true });
-    }
-    for (const review of reviews) { try { git(f.root, ['worktree', 'remove', '--force', review]); } catch {} }
-    for (const approval of [a,b]) if (approval) fs.rmSync(approval.directory, { recursive: true, force: true });
-    cleanupJudgment(f);
-  }
-});
-
-test('same inventory authority publication is idempotent and refuses a changed independently approved payload', () => {
-  const f = fixture(), a = sourceApproval(f);
-  try {
-    const first = a.role.registerArchitectureAuthority(a.input), bytes = fs.readFileSync(first.recordPath);
-    assert.deepEqual(a.role.registerArchitectureAuthority(a.input), first);
-    a.approval.approval_id = 'different-independent-approval';
-    const updated = Buffer.from(JSON.stringify(a.approval)); fs.writeFileSync(a.input.approvalTablePath, updated);
-    a.input.expectedApprovalDigest = require('node:crypto').createHash('sha256').update(updated).digest('hex');
-    assert.throws(() => a.role.registerArchitectureAuthority(a.input), /cannot replace.*original/);
-    assert.deepEqual(fs.readFileSync(first.recordPath), bytes);
-  } finally { fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
-});
-
-
-test('source approval envelope bound refuses before publishing any temporary or final record', () => {
-  const f = fixture(), a = sourceApproval(f), original = fs.writeFileSync; let recordWrites = 0;
-  try {
-    const baseBytes = Buffer.byteLength(JSON.stringify({ ...a.approval, approval_id: '' }));
-    a.approval.approval_id = 'x'.repeat(4 * 1024 * 1024 - baseBytes - 5);
-    const approvedBytes = Buffer.from(JSON.stringify(a.approval));
-    assert(approvedBytes.length < 4 * 1024 * 1024);
-    fs.writeFileSync(a.input.approvalTablePath, approvedBytes);
-    a.input.expectedApprovalDigest = require('node:crypto').createHash('sha256').update(approvedBytes).digest('hex');
-    const recordPath = a.role.architectureAuthorityPath(f.root, a.approval.source, a.approval.pins);
-    fs.writeFileSync = function(file, ...args) { if (String(file) === recordPath || String(file).startsWith(recordPath + '.')) recordWrites++; return original.call(fs, file, ...args); };
-    assert.throws(() => a.role.registerArchitectureAuthority(a.input), /serialized source approval exceeds.*bound/);
-    assert.equal(recordWrites, 0);
-    assert.equal(fs.readdirSync(a.role.archiveAuthorityDirectory(f.root)).some(name => name.startsWith('architecture-sources-')), false);
-  } finally { fs.writeFileSync = original; fs.rmSync(a.directory, { recursive: true, force: true }); cleanupJudgment(f); }
-});
-
-
 test('actual serial registration returns a rejected case and executes the following awaited case', async () => {
   const recorded = []; let completed = false;
   registerCases((name, callback) => recorded.push({ name, promise: callback() }), [
@@ -1803,7 +1393,7 @@ function aggregateRuntimeFixture({ host: fixtureHost, parsed, storage, capabilit
     .createCodexDispatchAdapter({ agentsDir: agentDir, agentManifest, capabilities });
   assert.equal(installedAdapter.validate(selected), true);
   const batchSession = require('node:crypto').randomUUID();
-  let batchLaunches = 0, batchManifest;
+  let batchLaunches = 0;
   return require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').createCodexRuntimeHost({
     scope: parsed.scope, capabilities, recorder, env: { CODEX_HOME: home }, agentDir, agentManifest,
     probe: { status: 'available', executable: 'codex', runtime_version: '0.157.1', capabilities },
@@ -1824,29 +1414,15 @@ function aggregateRuntimeFixture({ host: fixtureHost, parsed, storage, capabilit
           if (focusedFields) {
             assert.equal(++batchLaunches, 1, 'focused architecture has one original launch and no capacity probe');
             const binding = JSON.parse(focusedFields[1]);
-            const manifestMatch = /^INPUT_MANIFEST=(.*)$/m.exec(stdin);
-            let packet;
-            if (manifestMatch) {
-              const manifestPath = manifestMatch[1], raw = fs.readFileSync(manifestPath), manifest = JSON.parse(raw);
-              const stat = fs.statSync(manifestPath);
-              const descriptor = { review_contract: contextBuilder.FOCUSED_CONTRACT, manifest_path: manifestPath, manifest_sha256: require('node:crypto').createHash('sha256').update(raw).digest('hex'),
-                total_bytes: manifest.accounting.material_bytes, asset_count: manifest.assets.length,
-                chunk_bytes: manifest.chunk_bytes, max_chunk_reads: manifest.max_chunk_reads,
-                manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, stat[key]])) };
-              const checked = contextBuilder.verifyFileInput(descriptor, { sealed: true });
-              const envelope = JSON.parse(checked.material[0]); inspect(envelope, checked);
-              packet = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').decodeUniqueContent(envelope);
-            } else {
-              const encoded = stdin.split('<AUTHENTICATED_CONTEXT_PACKET>')[1].split('</AUTHENTICATED_CONTEXT_PACKET>')[0].trim();
-              packet = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').decodeUniqueContent(JSON.parse(encoded));
-            }
+            const envelope = JSON.parse(stdin.split('<AUTHENTICATED_CONTEXT_PACKET>')[1].split('</AUTHENTICATED_CONTEXT_PACKET>')[0].trim());
+            inspect(envelope);
+            const packet = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').decodeUniqueContent(envelope);
             const result = { ...binding, id: parsed.scope.ticket, pr: packet.pr.number, head: packet.pr.head,
               base_tree: packet.diff.merge_base_tree, review_completeness: 'complete', limitations: [], unresolved_sources: [],
               verdict: 'conform', summary: 'Independent fixture focused aggregate judgment.', findings: [], blocking_count: 0,
               ticket_set: packet.ticket_set, ticket_set_digest: packet.ticket_set_digest,
               context_digest: packet.digest, launch_digest: stdin.match(/launch_digest=([a-f0-9]{64})/)[1],
               evidence_markdown: 'Complete unit aggregate review.' };
-            write(parsed.scope.worktree, '.shipyard-arch-review-evidence.md', result.evidence_markdown);
             const resultText = JSON.stringify(result);
             const native = require('./helpers/codex-arch-review-fixtures.cjs').focusedNativeSession({ session: batchSession,
               worktree: parsed.scope.worktree, model: selected.model, effort: selected.effort, text: resultText, prompt: stdin });
@@ -1861,159 +1437,7 @@ function aggregateRuntimeFixture({ host: fixtureHost, parsed, storage, capabilit
             process.nextTick(() => { child.stdout.emit('data', Buffer.from(cli.map(JSON.stringify).join('\n') + '\n')); child.emit('close', 0, null); });
             return;
           }
-          const manifestPath = /^INPUT_MANIFEST=(.*)$/m.exec(stdin)[1];
-          const manifest = JSON.parse(fs.readFileSync(manifestPath)); const stat = fs.statSync(manifestPath);
-          if (manifest.transport?.schema === 'shipyard.native-reader-transport.v3') {
-            const index = ++batchLaunches;
-            assert.ok(index <= 2, 'one original aggregate probe and one fresh final');
-            const instructions = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').generatedInstructions(text);
-            const prompt = index === 1 ? stdin.slice(instructions.length + 2).trim() : stdin.trim();
-            if (index === 1) {
-              assert.ok(stdin.startsWith(instructions + '\n\n'));
-              assert.equal(args.includes('resume'), false);
-              batchManifest = fs.readFileSync(manifestPath);
-            } else {
-              assert.ok(args.includes('resume'));
-              assert.ok(args.includes(batchSession));
-              assert.deepEqual(fs.readFileSync(manifestPath), batchManifest);
-            }
-            const hash = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-            const descriptor = { manifest_path: manifestPath, manifest_sha256: hash(fs.readFileSync(manifestPath)),
-              total_bytes: manifest.accounting.material_bytes, asset_count: manifest.assets.length,
-              chunk_bytes: manifest.chunk_bytes, max_chunk_reads: manifest.max_chunk_reads, transport: manifest.transport,
-              logical_range_count: manifest.ranges.length, physical_batch_count: manifest.batches.length,
-              manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, stat[key]])) };
-            const checked = contextBuilder.verifyFileInput(descriptor, { sealed: true });
-            const envelope = JSON.parse(Buffer.concat(checked.material)); inspect(envelope, checked);
-            const packet = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').decodeUniqueContent(envelope);
-            const echo = { input_manifest_sha256: descriptor.manifest_sha256, input_material_bytes: descriptor.total_bytes,
-              input_asset_count: descriptor.asset_count, input_chunk_reads: checked.chunk_reads,
-              input_batch_reads: manifest.batches.length, input_profile_sha256: manifest.transport.profile_sha256 };
-            const result = index === 1 ? { ...echo, probe_only: true, summary: 'Original capacity observation only.' }
-              : { ...echo, id: parsed.scope.ticket, pr: packet.pr.number, head: manifest.snapshot.head,
-                base_tree: packet.diff.merge_base_tree, verdict: 'conform', summary: 'Fresh unit aggregate judgment.',
-                findings: [], blocking_count: 0, ticket_set: packet.ticket_set,
-                ticket_set_digest: manifest.binding.ticket_set_digest, context_digest: manifest.binding.packet_digest,
-                launch_digest: prompt.match(/launch_digest=([a-f0-9]{64})/)[1], evidence_markdown: 'Complete unit aggregate review.' };
-            const resultText = JSON.stringify(result), turn = 'aggregate-batch-' + index;
-            const captured = name => fs.readFileSync(path.join(__dirname, '../fixtures/captured', name), 'utf8')
-              .split('\n').filter(line => line && !line.startsWith('{"shipyard_fixture"')).map(JSON.parse);
-            const parent = captured('codex-agent-stream-parent.jsonl'), childTemplates = captured('codex-agent-stream-child.jsonl');
-            const clone = (records, predicate) => { const record = records.find(predicate); assert.ok(record); return structuredClone(record); };
-            const response = (type, fields) => {
-              const record = clone(childTemplates, row => row.type === 'response_item' && row.payload?.type === type
-                && (!fields.role || row.payload.role === fields.role)
-                && (!fields.phase || row.payload.phase === fields.phase));
-              Object.assign(record.payload, fields); record.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-              return record;
-            };
-            const message = (role, body) => {
-              const record = response('message', { role, ...(role === 'assistant' ? { phase: 'final_answer' } : {}) });
-              record.payload.content = [{ ...record.payload.content[0], text: body }];
-              return record;
-            };
-            const event = (type, fields = {}) => {
-              const record = clone(parent, row => row.type === 'event_msg' && row.payload?.type === type);
-              Object.assign(record.payload, { turn_id: turn, ...fields }); return record;
-            };
-            const metadata = clone(parent, row => row.type === 'session_meta');
-            Object.assign(metadata.payload, { id: batchSession, session_id: batchSession, cwd: parsed.scope.worktree,
-              runtime_workspace_roots: [parsed.scope.worktree] });
-            const context = clone(childTemplates, row => row.type === 'turn_context');
-            Object.assign(context.payload, { turn_id: turn, root_turn_id: turn, model: selected.model, effort: selected.effort,
-              cwd: parsed.scope.worktree, workspace_roots: [parsed.scope.worktree] });
-            context.payload.sandbox_policy.type = 'read-only';
-            Object.assign(context.payload.collaboration_mode.settings, { model: selected.model, reasoning_effort: selected.effort });
-            const reads = index === 1 ? manifest.batches.flatMap(batch => {
-              const call_id = turn + '-read-' + batch.index;
-              const args = ['--read-batch', manifestPath, String(batch.index), manifest.transport.profile_sha256];
-              const output = contextBuilder.readBatchCli(args);
-              assert.ok(Buffer.byteLength(output) <= 252 * 1024);
-              assert.equal(output, contextBuilder.batchOutput(manifest, checked.manifest_bytes, checked.material, batch.index));
-              if (batch.index === 0 || batch.index === manifest.batches.length - 1)
-                assert.equal(output, execFileSync(process.execPath, [manifest.transport.module_path, ...args],
-                  { encoding: 'utf8', maxBuffer: 252 * 1024 }));
-              return [response('custom_tool_call', { name: 'exec', call_id,
-                input: 'text(await tools.exec_command(' + JSON.stringify({ cmd: contextBuilder.batchCommand(descriptor, batch.index), max_output_tokens: 10000 }) + '));' }),
-              response('custom_tool_call_output', { call_id, output: [
-                { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
-                { type: 'input_text', text: JSON.stringify({ exit_code: 0, output }) }] })];
-            }) : [];
-            const records = [...(index === 1 ? [metadata] : []), context,
-              ...(index === 1 ? [message('developer', instructions)] : []), message('user', prompt), event('task_started'),
-              ...reads, message('assistant', resultText), event('task_complete', { last_agent_message: resultText })];
-            const now = new Date();
-            const directory = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-            fs.mkdirSync(directory, { recursive: true });
-            const nativePath = path.join(directory, batchSession + '.jsonl'), raw = records.map(JSON.stringify).join('\n') + '\n';
-            if (index === 1) fs.writeFileSync(nativePath, raw, { mode: 0o600 }); else fs.appendFileSync(nativePath, raw);
-            const templates = captured('codex-agent-stream-exec.jsonl');
-            const cli = ['thread.started', 'turn.started', 'item.completed', 'turn.completed']
-              .map(type => clone(templates, row => row.type === type));
-            cli[0].thread_id = batchSession; cli[2].item.text = resultText;
-            process.nextTick(() => { child.stdout.emit('data', Buffer.from(cli.map(JSON.stringify).join('\n') + '\n')); child.emit('close', 0, null); });
-            return;
-          }
-          assert.ok(stdin.startsWith(require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').generatedInstructions(text) + '\n\n'));
-          const descriptor = { manifest_path: manifestPath, manifest_sha256: /^INPUT_MANIFEST_SHA256=(.*)$/m.exec(stdin)[1],
-            total_bytes: manifest.accounting.material_bytes, asset_count: manifest.assets.length,
-            chunk_bytes: manifest.chunk_bytes, max_chunk_reads: manifest.max_chunk_reads,
-            manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, stat[key]])) };
-          const checked = contextBuilder.verifyFileInput(descriptor, { sealed: true });
-          inspect(JSON.parse(Buffer.concat(checked.material)), checked);
-          const digest = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-          const produced = fixtureHost.launchStatic({ model: selected.model, reasoning_effort: selected.effort,
-            agent_file_digest: digest(text) }, { prompt: stdin, input_bundle: descriptor });
-          const session = produced.runtime_evidence.session_id;
-          const parent = fs.readFileSync(path.join(__dirname, '../fixtures/captured/codex-agent-stream-parent.jsonl'), 'utf8')
-            .split('\n').filter(line => line && !line.startsWith('{"shipyard_fixture"')).map(line => {
-              const record = JSON.parse(line.replaceAll('<SESSION-2>', session));
-              if (record.type === 'session_meta') Object.assign(record.payload, {
-                session_id: session, cwd: parsed.scope.worktree, runtime_workspace_roots: [parsed.scope.worktree],
-              });
-              if (record.type === 'turn_context') {
-                Object.assign(record.payload, { model: selected.model, effort: selected.effort,
-                  cwd: parsed.scope.worktree, workspace_roots: [parsed.scope.worktree] });
-                record.payload.sandbox_policy.type = 'read-only';
-                Object.assign(record.payload.collaboration_mode.settings, {
-                  model: selected.model, reasoning_effort: selected.effort,
-                });
-              }
-              return record;
-            });
-          const assets = [{ path: manifestPath, bytes: checked.manifest_bytes },
-            ...manifest.assets.map((asset, index) => ({ path: asset.path, bytes: checked.material[index] }))];
-          const childTemplates = fs.readFileSync(path.join(__dirname, '../fixtures/captured/codex-agent-stream-child.jsonl'), 'utf8')
-            .split('\n').filter(Boolean).map(JSON.parse);
-          const turn = parent.find(record => record.payload?.type === 'task_started').payload.turn_id;
-          const wrap = (type, fields) => {
-            const record = structuredClone(childTemplates.find(record => record.type === 'response_item' && record.payload?.type === type));
-            Object.assign(record.payload, fields);
-            record.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-            return record;
-          };
-          const reads = [];
-          let ordinal = 0;
-          for (const asset of assets) for (let index = 0; index < Math.ceil(asset.bytes.length / manifest.chunk_bytes); index++) {
-            const callId = 'fixture-read-' + ordinal++;
-            const cmd = "dd if='" + asset.path + "' bs=" + manifest.chunk_bytes + ' skip=' + index + ' count=1 2>/dev/null | base64';
-            const output = wrap('custom_tool_call_output', { call_id: callId });
-            output.payload.output[0].text = 'Script completed\nWall time 0.1 seconds\nOutput:\n';
-            output.payload.output[1].text = JSON.stringify({ exit_code: 0,
-              output: asset.bytes.subarray(index * manifest.chunk_bytes, (index + 1) * manifest.chunk_bytes).toString('base64') });
-            reads.push(wrap('custom_tool_call', { name: 'exec', call_id: callId,
-              input: 'text(await tools.exec_command(' + JSON.stringify({ cmd, max_output_tokens: 10000 }) + '));' }), output);
-          }
-          const resultText = fs.readFileSync(produced.runtime_evidence.transcript.path, 'utf8').split('\n').filter(Boolean).map(JSON.parse).find(record => record.item?.type === 'agent_message').item.text;
-          for (const record of parent) if (record.payload?.type === 'task_complete') record.payload.last_agent_message = resultText;
-          for (const record of parent) if (record.payload?.type === 'message' && record.payload.phase === 'final_answer') record.payload.content.forEach(block => { block.text = resultText; });
-          parent.splice(parent.findIndex(record => (record.payload?.type === 'message' && record.payload.phase === 'final_answer')
-            || (record.payload?.type === 'item_completed' && record.payload.item?.phase === 'final_answer')), 0, ...reads);
-          const now = new Date();
-          const directory = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0'));
-          fs.mkdirSync(directory, { recursive: true });
-          fs.writeFileSync(path.join(directory, 'rollout-' + session + '.jsonl'), parent.map(record => JSON.stringify(record)).join('\n') + '\n');
-          process.nextTick(() => { child.stdout.emit('data', fs.readFileSync(produced.runtime_evidence.transcript.path)); child.emit('close', 0, null); });
+          assert.fail('focused architecture review has no file-input transport');
         } catch (error) { process.nextTick(() => child.emit('error', error)); }
       } };
       return child;
@@ -2021,489 +1445,7 @@ function aggregateRuntimeFixture({ host: fixtureHost, parsed, storage, capabilit
   });
 }
 
-function assertFiniteFileSchedule(input, material, { requireMultipleManifestChunks = true } = {}) {
-  assert.equal(contextBuilder.isPreparedFileInput(input), true);
-  assert.throws(() => contextBuilder.verifyFileInput({ ...input }), /private producer authority/);
-  const checked = contextBuilder.verifyFileInput(input);
-  const bytes = fs.readFileSync(input.input_bundle.manifest_path);
-  const count = Math.ceil(bytes.length / input.input_bundle.chunk_bytes);
-  assert.ok(count >= 1, 'real producer manifest must contain complete bytes');
-  if (requireMultipleManifestChunks)
-    assert.ok(count > 1, 'large producer manifest must span multiple chunks');
-  assert.ok(bytes.subarray(0, input.input_bundle.chunk_bytes).includes(Buffer.from('"manifest_bytes":' + bytes.length)));
-  assert.equal(checked.manifest.accounting.manifest_bytes, bytes.length);
-  assert.equal(checked.manifest.accounting.relay_bytes, Buffer.byteLength(input.prompt));
-  assert.equal(checked.chunk_reads, count + checked.manifest.assets.reduce((sum, asset) => sum + asset.chunk_count, 0));
-  assert.equal(input.input_bytes, Object.values(checked.manifest.accounting).reduce((sum, value) => sum + value, 0));
-  assert.equal(input.inputTokens, Math.ceil(input.input_bytes / 4));
-  assert.equal((input.manifest.binding.review_contract === contextBuilder.FOCUSED_CONTRACT
-    ? checked.material[0] : Buffer.concat(checked.material)).toString(), material);
-  if (input.manifest.binding.review_contract === contextBuilder.FOCUSED_CONTRACT) {
-    assert.ok(input.manifest.sources.length > 0);
-    assert.ok(input.prompt.includes('Focused pinned input'));
-    return;
-  }
-  assert.ok(input.prompt.includes('Math.ceil(accounting.manifest_bytes / chunk_bytes)'));
-  assert.ok(input.prompt.includes('indices 0 through manifest_chunk_count - 1 before requesting any asset'));
-  assert.ok(input.prompt.includes('indices 0 through asset.chunk_count - 1'));
-  assert.ok(input.prompt.includes('Matching whole-file checksums or hash/count-only outputs confer no native content-read credit'));
-}
-
-function fileInputFixture(material = 'é'.repeat(600000), overrides = {}) {
-  const f = fixture();
-  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'file-input-fixture-')));
-  const scope = { worktree: f.root, ticket: TICKET, phase: 38, run_id: 'file-input-run' };
-  const options = { role: 'integrator', dispatchId: 'original-file-input', storageRoot: storage, ...overrides };
-  return { f, storage, scope, options, create: () => contextBuilder.prepareFileInput(scope, material, options),
-    clean() { cleanupJudgment(f); fs.rmSync(storage, { recursive: true, force: true }); } };
-}
-
-for (const [role, changedPath] of [
-  ['integrator', '.planning/phases/38-codex-arch-review/other.md'],
-  ['integrator', '.planning/phases/38-codex-arch-review/38-01-PLAN.md'],
-  ['integrator', '.planning/architecture/ADR-014-host-bound-review.md'],
-  ['integrator', 'src/reviewed.txt'],
-  ['arch-review', '.planning/phases/38-codex-arch-review/INTEGRATION.md'],
-]) test('integration output authority refuses ' + role + ' mutation of ' + changedPath, () => {
-  const f = fileInputFixture(undefined, { role, outputPath: changedPath });
-  try {
-    const input = f.create();
-    write(f.f.root, changedPath, 'unauthorized mutation');
-    assert.throws(() => contextBuilder.verifyFileInput(input), /current source or policy changed/);
-  } finally { f.clean(); }
-});
-
-for (const options of [
-  { chunkBytes: 128 * 1024 }, { chunkBytes: 256 * 1024 },
-  { readerCapacity: { contract: { chunk_bytes: 128 * 1024, output_budget_bytes: 256 * 1024 } } },
-]) test('larger reader refuses unmeasured size and serialized capacity authority', () => {
-  const f = fileInputFixture('x'.repeat(128 * 1024), options);
-  try {
-    assert.throws(f.create, error => error.code === 'READER_CAPACITY_UNSUPPORTED');
-    assert.deepEqual(fs.readdirSync(f.storage), []);
-  } finally { f.clean(); }
-});
-
-test('bounded file input retains exact multibyte bytes, full accounting and private preparation authority', () => {
-  const f = fileInputFixture();
-  try {
-    const input = f.create();
-    assert.equal(contextBuilder.isPreparedFileInput(input), true);
-    assert.equal(contextBuilder.isPreparedFileInput({ ...input }), false);
-    assert.throws(() => contextBuilder.verifyFileInput({ ...input }), /private producer authority/);
-    const checked = contextBuilder.verifyFileInput(input);
-    assert.equal(Buffer.concat(checked.material).length, 1200000);
-    assert.equal(Buffer.concat(checked.material).toString(), 'é'.repeat(600000));
-    assert.equal(input.inputTokens, Math.ceil(Object.values(checked.manifest.accounting).reduce((sum, bytes) => sum + bytes, 0) / 4));
-    assert.equal(checked.chunk_reads, checked.manifest.assets[0].chunk_count + 1);
-    assert.equal(checked.manifest.dispatch_id, 'original-file-input');
-    assert.ok(checked.manifest.snapshot.sources.some(pin => pin.path === 'development-artifacts.cjs'));
-    assert.equal(checked.manifest.snapshot.policy_hash, require('../../plugins/delivery-pipeline/scripts/model-policy.cjs').POLICY_HASH);
-    assert.ok(input.input_bundle.total_bytes > Buffer.byteLength(input.prompt));
-  } finally { f.clean(); }
-});
-
-for (const [name, material, options] of [
-  ['material maximum plus one', 'x'.repeat(16 * 1024 * 1024 + 1), {}],
-  ['multibyte maximum plus one', 'é'.repeat(8 * 1024 * 1024) + 'x', {}],
-  ['invalid UTF-8', Buffer.from([0xc3, 0x28]), {}],
-  ['unpaired high surrogate', 'x'.repeat(1048576) + '\ud800', {}],
-  ['unpaired low surrogate', '\udc00' + 'x'.repeat(1048576), {}],
-  ['asset maximum plus one', Array(2001).fill('x'), {}],
-  ['relay maximum plus one', 'x', { relayPrefix: 'x'.repeat(64 * 1024 + 1) }],
-]) test('file producer refuses ' + name + ' before publishing a bundle', () => {
-  const f = fileInputFixture(material, options);
-  try {
-    assert.throws(f.create, /bound|UTF-8/);
-    assert.deepEqual(fs.readdirSync(f.storage), []);
-  } finally { f.clean(); }
-});
-
-for (const [name, mutate] of [
-  ['asset growth', value => { fs.chmodSync(value.manifest.assets[0].path, 0o600); fs.appendFileSync(value.manifest.assets[0].path, 'x'); }],
-  ['asset truncation', value => { fs.chmodSync(value.manifest.assets[0].path, 0o600); fs.truncateSync(value.manifest.assets[0].path, 1); }],
-  ['same-byte replacement', value => { const file = value.manifest.assets[0].path; const raw = fs.readFileSync(file); fs.unlinkSync(file); fs.writeFileSync(file, raw, { mode: 0o400 }); }],
-  ['symlink leaf', value => { const file = value.manifest.assets[0].path; fs.renameSync(file, file + '.original'); fs.symlinkSync(file + '.original', file); }],
-  ['public leaf mode', value => fs.chmodSync(value.manifest.assets[0].path, 0o644)],
-  ['public directory mode', value => fs.chmodSync(path.dirname(value.input_bundle.manifest_path), 0o755)],
-  ['missing asset', value => fs.unlinkSync(value.manifest.assets[0].path)],
-  ['manifest replacement', value => { const file = value.input_bundle.manifest_path; const raw = fs.readFileSync(file); fs.unlinkSync(file); fs.writeFileSync(file, raw, { mode: 0o400 }); }],
-]) test('private file admission refuses ' + name, () => {
-  const f = fileInputFixture();
-  try { const value = f.create(); mutate(value); assert.throws(() => contextBuilder.verifyFileInput(value), /changed|private|trusted|ENOENT|symlink|bounded/); }
-  finally { f.clean(); }
-});
-
-for (const [name, mutate] of [
-  ['head', f => git(f.f.root, ['commit', '--allow-empty', '-m', 'moved head'])],
-  ['member inventory', f => write(f.f.root, '.planning/graph/tickets.json', '{}')],
-  ['configuration', f => write(f.f.root, '.planning/config.json', '{"changed":true}')],
-  ['live product', f => write(f.f.root, 'product-new.cjs', 'changed')],
-  ['live plan', f => write(f.f.root, '.planning/phases/new-PLAN.md', 'changed')],
-  ['live architecture', f => write(f.f.root, '.planning/architecture/new.md', 'changed')],
-]) test('fresh file consumer refuses current ' + name + ' drift despite the original immutable manifest', () => {
-  const f = fileInputFixture();
-  try {
-    const value = f.create();
-    const descriptorFile = path.join(f.storage, 'descriptor.json'); fs.writeFileSync(descriptorFile, JSON.stringify(value.input_bundle));
-    mutate(f);
-    const program = `const assert=require('node:assert/strict');const fs=require('node:fs');
-      const c=require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))});
-      assert.throws(()=>c.verifyFileInput(JSON.parse(fs.readFileSync(process.argv[1])),{sealed:true}),/current source or policy changed/);`;
-    execFileSync(process.execPath, ['-e', program, descriptorFile]);
-  } finally { f.clean(); }
-});
-
-test('file bundle binds original run, role, dispatch and installed instructions', () => {
-  const f = fileInputFixture();
-  try {
-    const value = f.create();
-    for (const field of ['run_id', 'role', 'dispatch_id', 'ticket']) assert.throws(() => contextBuilder.verifyFileInput(value, {
-      association: { [field]: 'foreign' },
-    }), /original launch identity/);
-  } finally { f.clean(); }
-});
-
-for (const [name, mutate] of [
-  ['reordered assets', manifest => manifest.assets.reverse()],
-  ['duplicate ordinal', manifest => { manifest.assets[1].ordinal = 0; }],
-  ['missing asset row', manifest => { manifest.assets.pop(); }],
-  ['wrong chunk count', manifest => { manifest.assets[0].chunk_count++; }],
-  ['exhausted budget', manifest => { manifest.max_chunk_reads = 2065; }],
-  ['wrong material accounting', manifest => { manifest.accounting.material_bytes++; }],
-]) test('fresh structural consumer refuses ' + name + ' even with a self-consistent descriptor hash', () => {
-  const f = fileInputFixture(['first', 'second']);
-  try {
-    const value = f.create();
-    const manifest = JSON.parse(fs.readFileSync(value.input_bundle.manifest_path)); mutate(manifest);
-    let raw;
-    for (let i = 0; i < 10; i++) {
-      raw = JSON.stringify(manifest) + '\n';
-      if (manifest.accounting.manifest_bytes === Buffer.byteLength(raw)) break;
-      manifest.accounting.manifest_bytes = Buffer.byteLength(raw);
-    }
-    fs.chmodSync(value.input_bundle.manifest_path, 0o600);
-    fs.writeFileSync(value.input_bundle.manifest_path, raw); fs.chmodSync(value.input_bundle.manifest_path, 0o400);
-    const stat = fs.statSync(value.input_bundle.manifest_path);
-    const descriptor = { ...value.input_bundle,
-      manifest_sha256: require('node:crypto').createHash('sha256').update(raw).digest('hex'),
-      manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, stat[key]])) };
-    assert.throws(() => contextBuilder.verifyFileInput(descriptor, { sealed: true }), /inventory|accounting|reordered|asset|budget/);
-    assert.throws(() => contextBuilder.verifyFileInput(descriptor), /private producer authority/);
-  } finally { f.clean(); }
-});
-
-
-
-test('file snapshot accepts canonical graph bytes above the input manifest limit', () => {
-  const f = fileInputFixture('small');
-  try {
-    write(f.f.root, '.planning/graph/tickets.json', JSON.stringify({ padding: 'x'.repeat(600000) }));
-    assert.doesNotThrow(f.create);
-  } finally { f.clean(); }
-});
-
-
-async function recordedBatchApplication(verified, input, root, cliRaw) {
-  const boundaryModule = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
-  const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-  const sha = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
-  const receiptStore = path.join(root, 'measurement-receipts');
-  const recorder = boundaryModule.createDurableRecorder(receiptStore);
-  const cliFile = path.join(root, 'measurement-cli.jsonl');
-  fs.writeFileSync(cliFile, cliRaw, { mode: 0o600 });
-  const candidate = input.manifest.transport.candidate;
-  const args = ['exec', '--json', '--model', candidate.model,
-    '--config', 'model_reasoning_effort="' + candidate.effort + '"'];
-  const content = "developer_instructions = '''\nReview all required material.\n'''";
-  const evidence = {
-    schema: 'shipyard.codex-runtime-evidence.v1', version: 1, runtime: 'codex', provider: 'openai',
-    run_id: input.manifest.run_id, ticket: input.manifest.ticket, phase: input.manifest.phase,
-    worktree: input.manifest.snapshot.worktree, dispatch_id: input.manifest.dispatch_id,
-    session_id: verified.native_session_evidence.session_id, process_id: process.pid,
-    selection_source: 'codex-native-session-transcript', command: { executable: 'codex', args },
-    command_digest: sha(JSON.stringify(args)), native_session_evidence: verified.native_session_evidence,
-    input_transport: 'host-files', input_bundle: input.input_bundle,
-    input_consumption: { manifest_sha256: input.input_bundle.manifest_sha256 },
-    transcript: { path: cliFile, bytes: Buffer.byteLength(cliRaw), sha256: sha(cliRaw) },
-  };
-  const adapter = {
-    validateGeneratedAgent(resolution) {
-      return { valid: true, exists: true, content_verified: true, policy_hash: resolution.policy_hash,
-        agent_file: resolution.agent_file, agent_file_digest: sha(content), agent_file_content: content };
-    },
-    launchStatic(resolution) {
-      return { receipt_type: 'adr-014.application', runtime: 'codex', role: resolution.role,
-        dispatch_id: resolution.dispatch_id, launch_id: 'codex-' + evidence.session_id,
-        requested_model: resolution.requested_model, requested_effort: resolution.requested_effort,
-        applied_model: candidate.model, applied_effort: candidate.effort,
-        observed_model: candidate.model, observed_effort: candidate.effort, policy_hash: policy.POLICY_HASH,
-        agent_file: resolution.agent_file, agent_file_digest: resolution.agent_file_digest,
-        runtime_evidence: evidence };
-    },
-  };
-  const result = await boundaryModule.createDispatchBoundary({ adapters: { codex: adapter }, recorder })
-    .dispatch({ runtime: 'codex', role: input.manifest.role, signals: {}, dispatch_id: input.manifest.dispatch_id },
-      { ticket: input.manifest.ticket });
-  assert.deepEqual(recorder.getVerifiedRecord(input.manifest.dispatch_id).receipt, result.receipt);
-  return { recorder, receipt: result.receipt };
-}
-
-test('installed v3 admission measures the finalized input and retains its private cached identity', async () => {
-  const f = fixture();
-  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'installed-batch-')));
-  const runtime = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
-  const sha = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-  try {
-    canonicalReviewMember(f);
-    write(f.root, '.planning/architecture/ADR-014-host-bound-review.md', ADR + 'x'.repeat(1100000));
-    git(f.root, ['add', '-A']); git(f.root, ['commit', '-m', 'fixture: complete batch review material']);
-    f.head = git(f.root, ['rev-parse', 'HEAD']); f.pr.headRefOid = f.head;
-    const agents = path.join(storage, 'agents'); fs.mkdirSync(agents);
-    const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-    const selected = policy.resolveDispatch({ runtime: 'codex', role: 'arch-review', signals: {}, dispatch_id: 'installed-batch' });
-    const selection = { model: selected.model, effort: selected.effort, sandbox_mode: 'read-only' };
-    const agentText = [
-      '# shipyard-policy-id = "' + policy.POLICY.id + '"', '# shipyard-policy-version = "' + policy.POLICY_VERSION + '"',
-      '# shipyard-policy-hash = "' + policy.POLICY_HASH + '"', '# shipyard-policy-runtime = "codex"',
-      '# shipyard-policy-role = "arch-review"', '# shipyard-policy-rung = "' + selected.rung + '"',
-      'name = "' + selected.agent_file.replace(/\.toml$/, '') + '"', 'model = "' + selected.model + '"',
-      'model_reasoning_effort = "' + selected.effort + '"', 'sandbox_mode = "read-only"',
-      "developer_instructions = '''", 'Review all required material.', "'''", '',
-    ].join('\n');
-    write(agents, selected.agent_file, agentText);
-    write(agents, 'manifest.json', JSON.stringify({ policy_id: policy.POLICY.id, policy_version: policy.POLICY_VERSION,
-      policy_hash: policy.POLICY_HASH, agent_files: [selected.agent_file], agent_digests: { [selected.agent_file]: sha(agentText) } }));
-    const instructions = runtime.generatedInstructions(agentText);
-    const profile = contextBuilder.createReaderBatchProfile({ chunk_bytes: 8192, ranges_per_batch: 2,
-      candidate: { source_sha256: sha(fs.readFileSync(require.resolve('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))),
-        instructions_sha256: sha(instructions), model: selection.model, effort: selection.effort, provider: 'openai' } });
-    const value = contextBuilder.prepare({ ticket: f.ticket, phase: 38, worktree: f.root, run_id: 'installed-batch-run' },
-      { role: 'arch-review', context: {}, signals: {} }, { refreshGit: false,
-        graphDir: path.join(f.root, '.planning/graph'), getPullRequest: () => f.pr,
-        storageRoot: storage, inflightDispatchId: 'installed-batch', readerProfile: profile,
-        generatedInstructionBytes: Buffer.byteLength(instructions) + 2 });
-    const original = contextBuilder.admittedFileInput(value);
-    assert.equal(original.manifest.schema, 'shipyard.host-file-input.v3');
-    const admission = { agentDir: agents, agentFile: selected.agent_file, agentManifest: path.join(agents, 'manifest.json'),
-      capabilities: { supportedModels: [selection.model], supportedEfforts: [selection.effort] }, selection };
-    contextBuilder.admitInstalledLaunch(value, admission);
-    const candidate = contextBuilder.admittedFileInput(value);
-    assert.notStrictEqual(candidate, original);
-    assertArchitectureIdentity(candidate, value);
-    assert.equal(candidate.manifest.binding.agent_sha256, sha(agentText));
-    assert.equal(candidate.manifest.binding.capabilities_sha256, sha(JSON.stringify(admission.capabilities)));
-    assert.equal(candidate.manifest.accounting.generated_instruction_bytes, Buffer.byteLength(instructions) + 2);
-    assert.ok(candidate.manifest.binding.installed_files.some(pin => pin.path === 'codex-runtime-host.cjs'));
-    assert.throws(() => contextBuilder.requireReaderBatchCapacity(candidate), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    const directories = fs.readdirSync(storage).filter(name => name.startsWith('input-'));
-    const manifestBytes = fs.readFileSync(candidate.input_bundle.manifest_path);
-    contextBuilder.admitInstalledLaunch(value, admission);
-    assert.strictEqual(contextBuilder.admittedFileInput(value), candidate);
-    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), directories);
-
-    const session = '77777777-7777-4777-8777-777777777777', turn = 'installed-capacity';
-    const fixtureRecords = name => fs.readFileSync(path.join(__dirname, '../fixtures/captured', name), 'utf8')
-      .split('\n').filter(line => line && !line.startsWith('{"shipyard_fixture"'))
-      .map(line => JSON.parse(line.replace(/<SESSION-\d+>|<TMP>/g, token => JSON.stringify(
-        token === '<TMP>' ? f.root : ['<SESSION-4>', '<SESSION-7>'].includes(token) ? turn : session).slice(1, -1))));
-    const parent = fixtureRecords('codex-agent-stream-parent.jsonl');
-    const child = fixtureRecords('codex-agent-stream-child.jsonl');
-    const template = (records, match) => {
-      const record = records.find(match); assert.ok(record, 'registered native record template is required');
-      return structuredClone(record);
-    };
-    const message = (role, text) => {
-      const record = template(child, record => record.type === 'response_item' && record.payload.type === 'message'
-        && record.payload.role === role && (role !== 'assistant' || record.payload.phase === 'final_answer'));
-      record.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-      record.payload.content = [{ ...record.payload.content[0], text }];
-      return record;
-    };
-    const event = (type, extra = {}) => {
-      const record = template(child, record => record.type === 'event_msg' && record.payload.type === type);
-      Object.assign(record.payload, { turn_id: turn, ...extra });
-      if (record.payload.root_turn_id) record.payload.root_turn_id = turn;
-      return record;
-    };
-    const response = (type, fields) => {
-      const record = template(child, record => record.type === 'response_item' && record.payload.type === type);
-      Object.assign(record.payload, fields); record.payload.internal_chat_message_metadata_passthrough.turn_id = turn;
-      return record;
-    };
-    const metadata = template(parent, record => record.type === 'session_meta');
-    Object.assign(metadata.payload, { id: session, session_id: session, cwd: f.root, runtime_workspace_roots: [f.root] });
-    const nativeContext = template(child, record => record.type === 'turn_context');
-    Object.assign(nativeContext.payload, { turn_id: turn, root_turn_id: turn, ...selection, cwd: f.root, workspace_roots: [f.root] });
-    nativeContext.payload.sandbox_policy.type = 'read-only';
-    Object.assign(nativeContext.payload.collaboration_mode.settings, { model: selection.model, reasoning_effort: selection.effort });
-    const checked = contextBuilder.verifyFileInput(candidate);
-    const reads = candidate.manifest.batches.flatMap(batch => {
-      const call_id = 'installed-batch-' + batch.index;
-      const args = ['--read-batch', candidate.input_bundle.manifest_path,
-        String(batch.index), candidate.manifest.transport.profile_sha256];
-      const output = contextBuilder.readBatchCli(args);
-      assert.ok(Buffer.byteLength(output) <= 252 * 1024);
-      assert.equal(output, contextBuilder.batchOutput(candidate.manifest, checked.manifest_bytes, checked.material, batch.index));
-      if (batch.index === 0 || batch.index === candidate.manifest.batches.length - 1)
-        assert.equal(output, execFileSync('node', [candidate.manifest.transport.module_path, ...args],
-          { encoding: 'utf8', maxBuffer: 252 * 1024 }));
-      return [response('custom_tool_call', { name: 'exec', call_id,
-        input: 'text(await tools.exec_command(' + JSON.stringify({ cmd: contextBuilder.batchCommand(candidate.input_bundle, batch.index),
-          max_output_tokens: 10000 }) + '));' }),
-      response('custom_tool_call_output', { call_id, output: [
-        { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
-        { type: 'input_text', text: JSON.stringify({ exit_code: 0, output }) }] })];
-    });
-    const resultText = JSON.stringify({ input_manifest_sha256: candidate.input_bundle.manifest_sha256,
-      input_material_bytes: candidate.input_bundle.total_bytes, input_asset_count: candidate.input_bundle.asset_count,
-      input_chunk_reads: contextBuilder.verifyFileInput(candidate).chunk_reads,
-      input_batch_reads: candidate.manifest.batches.length, input_profile_sha256: candidate.manifest.transport.profile_sha256 });
-    const nativeRaw = [metadata, nativeContext, message('developer', instructions), message('user', candidate.prompt),
-      event('task_started'), ...reads, message('assistant', resultText), event('task_complete', { last_agent_message: resultText })]
-      .map(record => JSON.stringify(record) + '\n').join('');
-    const home = path.join(storage, 'native'), date = new Date();
-    const nativeDir = path.join(home, 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),
-      String(date.getDate()).padStart(2, '0'));
-    fs.mkdirSync(nativeDir, { recursive: true });
-    const nativeFile = path.join(nativeDir, session + '.jsonl'); fs.writeFileSync(nativeFile, nativeRaw, { mode: 0o600 });
-    const verified = await runtime.verifyCompletedNativeLaunch({ session_id: session, selection, env: { CODEX_HOME: home }, resultText });
-    assert.throws(() => runtime.measureReaderCapacity(verified, candidate), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    const cli = fixtureRecords('codex-agent-stream-exec.jsonl').filter(record =>
-      ['thread.started', 'turn.started', 'item.completed', 'turn.completed'].includes(record.type));
-    for (const record of cli) if (record.item?.type === 'agent_message') record.item.text = resultText;
-    const boundaryModule = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
-    const recorder = boundaryModule.createDurableRecorder(path.join(storage, 'production-receipts'));
-    let launches = 0, completions = 0, finalResult, finalPrompt, finalRaw;
-    const host = runtime.createCodexRuntimeHost({ scope: { worktree: f.root, phase: 38, ticket: f.ticket,
-      run_id: candidate.manifest.run_id }, recorder, agentDir: agents, agentManifest: path.join(agents, 'manifest.json'),
-      env: { CODEX_HOME: home }, probe: { status: 'available', runtime_version: 'fixture', executable: 'codex', capabilities: admission.capabilities },
-      spawn() {
-        launches++;
-        const activeSession = launches === 1 ? session : '88888888-8888-4888-8888-888888888888';
-        const activeTurn = launches === 1 ? turn : 'installed-final';
-        const activeResult = finalResult || resultText;
-        const activePrompt = finalPrompt || candidate.prompt;
-        const records = JSON.parse(JSON.stringify([metadata, nativeContext, message('developer', instructions),
-          message('user', activePrompt), event('task_started'), ...reads, message('assistant', activeResult),
-          event('task_complete', { last_agent_message: activeResult })]));
-        for (const record of records) {
-          if (record.type === 'session_meta') Object.assign(record.payload, { id: activeSession, session_id: activeSession });
-          if (record.payload?.turn_id) record.payload.turn_id = activeTurn;
-          if (record.payload?.root_turn_id) record.payload.root_turn_id = activeTurn;
-          if (record.payload?.internal_chat_message_metadata_passthrough)
-            record.payload.internal_chat_message_metadata_passthrough.turn_id = activeTurn;
-          if (record.payload?.call_id) record.payload.call_id = activeTurn + '-' + record.payload.call_id;
-        }
-        const raw = records.map(record => JSON.stringify(record) + '\n').join('');
-        if (launches === 2) finalRaw = raw;
-        fs.writeFileSync(path.join(nativeDir, activeSession + '.jsonl'), raw, { mode: 0o600 });
-        const activeCli = structuredClone(cli);
-        activeCli.find(record => record.type === 'thread.started').thread_id = activeSession;
-        activeCli.find(record => record.item?.type === 'agent_message').item.text = activeResult;
-        const { EventEmitter } = require('node:events');
-        const processFixture = new EventEmitter(); processFixture.pid = process.pid;
-        processFixture.stdout = new EventEmitter(); processFixture.stderr = new EventEmitter(); processFixture.kill = () => {};
-        processFixture.stdin = { write() {}, end() { process.nextTick(() => {
-          if (launches === 2) write(f.root, '.shipyard-arch-review-evidence.md', JSON.parse(activeResult).evidence_markdown);
-          processFixture.stdout.emit('data', Buffer.from(activeCli.map(record => JSON.stringify(record) + '\n').join('')));
-          processFixture.emit('close', 0);
-        }); } };
-        return processFixture;
-      },
-    });
-    const capacity = await host.measureBatchReaderCapacity(selection, candidate, { onCompleted(completion) {
-      completions++;
-      assert.equal(recorder.getVerifiedRecord(completion.runtime_evidence.dispatch_id), null);
-      assert.equal(recorder.getVerifiedRecord(candidate.manifest.dispatch_id), null);
-    } });
-    const probeRecord = recorder.getVerifiedRecord(capacity.contract.application_dispatch_id);
-    assert.notEqual(probeRecord.dispatch_id, candidate.manifest.dispatch_id);
-    assert.equal(probeRecord.receipt.runtime_evidence.reader_capacity_probe.review_dispatch_id, candidate.manifest.dispatch_id);
-    assert.equal(fs.existsSync(path.join(f.root, '.shipyard-arch-review-evidence.md')), false);
-    const currentProbeVerified = await runtime.verifyCompletedNativeLaunch({ session_id: session, selection,
-      env: { CODEX_HOME: home }, resultText });
-    assert.throws(() => runtime.measureReaderCapacity(currentProbeVerified, candidate,
-      { recorder: {}, receipt: JSON.parse(JSON.stringify(probeRecord.receipt)) }),
-    { code: 'READER_CAPACITY_UNSUPPORTED' });
-    assert.equal(capacity.contract.semantic_credit, false);
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: JSON.parse(JSON.stringify(capacity)) }),
-      { code: 'READER_CAPACITY_UNSUPPORTED' });
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: capacity,
-      selection: { ...selection, effort: 'low' } }), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: capacity });
-    const admitted = contextBuilder.admittedFileInput(value);
-    assert.notStrictEqual(admitted, candidate);
-    assert.strictEqual(admitted.manifest, candidate.manifest);
-    assert.equal(admitted.prompt, candidate.prompt);
-    assert.deepEqual(admitted.input_bundle, { ...candidate.input_bundle, reader_capacity: capacity.contract });
-    contextBuilder.requireReaderBatchCapacity(admitted); contextBuilder.recheckInstalledLaunch(value);
-    const digest = /launch_digest=([a-f0-9]{64})/.exec(contextBuilder.admittedPrompt(value))[1];
-    assert.notEqual(digest, '0'.repeat(64));
-    finalPrompt = contextBuilder.admittedPrompt(value);
-    assert.ok(finalPrompt.includes('launch_digest=' + digest));
-    finalResult = JSON.stringify({ ...JSON.parse(resultText), id: f.ticket, pr: f.pr.number, head: f.head,
-      base_tree: value.prepared.mergeBaseTree, verdict: 'conform', summary: 'Fresh complete fixture judgment.',
-      findings: [], blocking_count: 0, context_digest: value.prepared.packet.digest,
-      launch_digest: digest, evidence_markdown: 'Complete installed batch fixture review.' });
-    const adapter = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs').createCodexDispatchAdapter({
-      agentsDir: agents, agentManifest: path.join(agents, 'manifest.json'), capabilities: admission.capabilities, host });
-    const finalBoundary = boundaryModule.createDispatchBoundary({ adapters: { codex: adapter }, recorder });
-    const final = await finalBoundary.dispatch({ runtime: 'codex', role: 'arch-review', signals: {}, dispatch_id: candidate.manifest.dispatch_id },
-      { ticket: f.ticket, phase: 38, worktree: f.root, run_id: candidate.manifest.run_id, prompt: finalPrompt,
-        input_transport: 'host-files', input_bundle: admitted.input_bundle, input_prepared: admitted,
-        onCompleted(completion) {
-          completions++;
-          assert.equal(recorder.getVerifiedRecord(candidate.manifest.dispatch_id), null);
-          assert.equal(completion.runtime_evidence.reader_capacity_probe, undefined);
-          assert.equal(fs.readFileSync(path.join(f.root, '.shipyard-arch-review-evidence.md'), 'utf8'),
-            JSON.parse(completion.last_agent_message).evidence_markdown);
-        } });
-    assert.equal(launches, 2); assert.equal(completions, 2);
-    assert.notEqual(final.receipt.runtime_evidence.session_id, capacity.contract.native_session_id);
-    assert.deepEqual(final.receipt.runtime_evidence.input_bundle, admitted.input_bundle);
-    const consumption = runtime.verifyFileConsumption(admitted, finalRaw, 'installed-batch', finalResult);
-    assert.equal(consumption.physical_calls, candidate.manifest.batches.length);
-    assert.equal(consumption.chunk_reads, candidate.manifest.ranges.length);
-    assert.throws(() => contextBuilder.finish(value, { ...final, receipt: probeRecord.receipt }, recorder), { code: 'MISSING_RECEIPT' });
-    assert.deepEqual(recorder.getVerifiedRecord(probeRecord.dispatch_id), probeRecord);
-    for (const repeat of [admission, { ...admission, readerCapacity: capacity }]) {
-      contextBuilder.admitInstalledLaunch(value, repeat);
-      assert.strictEqual(contextBuilder.admittedFileInput(value), admitted);
-    }
-    assert.deepEqual(fs.readFileSync(candidate.input_bundle.manifest_path), manifestBytes);
-    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), directories);
-    assert.throws(() => runtime.readerCapacityContract(capacity, original.manifest), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, capabilities: { changed: true } }),
-      { code: 'READER_CAPACITY_UNSUPPORTED' });
-    write(agents, 'other.toml', agentText);
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, agentFile: 'other.toml' }),
-      { code: 'READER_CAPACITY_UNSUPPORTED' });
-    assert.strictEqual(contextBuilder.admittedFileInput(value), admitted);
-    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), directories);
-    fs.appendFileSync(path.join(agents, selected.agent_file), '\n# changed installed instructions');
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: capacity }),
-      { code: 'STALE_CONTEXT' });
-    fs.writeFileSync(path.join(agents, selected.agent_file), agentText);
-    contextBuilder.recheckInstalledLaunch(value);
-    const originalProbeBytes = fs.readFileSync(nativeFile);
-    try {
-      fs.appendFileSync(nativeFile, '\n');
-      assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: capacity }));
-    } finally { fs.writeFileSync(nativeFile, originalProbeBytes); }
-    assert.strictEqual(contextBuilder.admittedFileInput(value), admitted);
-    contextBuilder.recheckInstalledLaunch(value);
-    const finished = contextBuilder.finish(value, final, recorder);
-    assert.equal(finished.result.launch_digest, digest);
-    assert.equal(finished.subject, f.ticket);
-    assert.equal(finished.result.verdict, 'conform');
-    assert.deepEqual(recorder.getVerifiedRecord(probeRecord.dispatch_id), probeRecord);
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { ...admission, readerCapacity: capacity }),
-      { code: 'ARCHIVE_AUTHORITY_INVALID' });
-  } finally { cleanupJudgment(f); fs.rmSync(storage, { recursive: true, force: true }); }
-});
-
-test('selected instruction bytes upgrade a below-limit architecture prompt to authenticated file input', () => {
+test('focused architecture review never relays files: instruction bytes over the launch bound refuse', () => {
   const f = fixture();
   const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'instruction-fallback-')));
   try {
@@ -2516,82 +1458,29 @@ test('selected instruction bytes upgrade a below-limit architecture prompt to au
         graphDir: path.join(f.root, '.planning/graph'), getPullRequest: () => f.pr,
         storageRoot: storage, inflightDispatchId: 'instruction-fallback' });
     assert.ok(Buffer.byteLength(value.launch.context.prompt) < 1048576);
-    assert.ok(!contextBuilder.admittedFileInput(value));
     const agents = path.join(storage, 'agents'); fs.mkdirSync(agents);
     write(agents, 'review.toml', ["developer_instructions = '''", 'b'.repeat(900000), "'''", ''].join('\n'));
     write(agents, 'manifest.json', '{}');
-    const installation = contextBuilder.admitInstalledLaunch(value, { agentDir: agents, agentFile: 'review.toml',
-      agentManifest: path.join(agents, 'manifest.json'), capabilities: {} });
-    const input = contextBuilder.admittedFileInput(value);
-    assert.ok(input); assert.equal(input.manifest.dispatch_id, 'instruction-fallback');
-    assertArchitectureIdentity(input, value);
-    assert.ok(input.input_bytes > 1048576);
-    assert.equal(installation.capacity.complete_upper_bound_bytes, input.input_bytes);
-    assert.ok(input.manifest.accounting.generated_instruction_bytes >= 900000);
-    const content = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
-    const encoded = content.encodeUniqueContent(value.prepared.packet);
-    const pinned = contextBuilder.verifyFileInput(input);
-    assertFiniteFileSchedule(input, pinned.material[0].toString('utf8'), { requireMultipleManifestChunks: false });
-    assert.equal(pinned.material[0].length, input.manifest.assets[0].bytes);
-    assert.equal(require('node:crypto').createHash('sha256').update(pinned.material[0]).digest('hex'), input.manifest.assets[0].sha256);
-    assert.deepEqual(content.decodeUniqueContent(JSON.parse(contextBuilder.verifyFileInput(input).material[0])),
-      content.decodeUniqueContent(encoded));
-    for (const [name, mutate, code] of [
-      ['missing role', options => { delete options.role; }, 'INVALID_ARCH_REVIEW_CONTEXT'],
-      ['changed role', options => { options.role = 'integrator'; }, 'STALE_CONTEXT'],
-      ['missing base', options => { delete options.binding.base; }, 'REVIEW_RESTART_REQUIRED'],
-      ['missing merge-base', options => { delete options.binding.merge_base; }, 'REVIEW_RESTART_REQUIRED'],
-      ['missing membership', options => { delete options.binding.ticket_set; }, 'REVIEW_RESTART_REQUIRED'],
-      ['missing membership digest', options => { delete options.binding.ticket_set_digest; }, 'REVIEW_RESTART_REQUIRED'],
-      ['suffixed member', options => { options.binding.ticket_set = [TICKET]; }, 'REVIEW_RESTART_REQUIRED'],
-      ['duplicate member', options => { options.binding.ticket_set = [f.ticket, f.ticket]; }, 'REVIEW_RESTART_REQUIRED'],
-      ['missing packet digest', options => { delete options.binding.packet_digest; }, 'STALE_CONTEXT'],
-      ['changed packet digest', options => { options.binding.packet_digest = 'f'.repeat(64); }, 'STALE_CONTEXT'],
-    ]) {
-      const options = { role: input.manifest.role, dispatchId: 'invalid-' + name.replaceAll(' ', '-'),
-        storageRoot: storage, architecturePacket: value.prepared.packet,
-        binding: structuredClone(input.manifest.binding) };
-      mutate(options);
-      assert.throws(() => contextBuilder.reviewProgressIdentity(contextBuilder.prepareFileInput(
-        { ticket: f.ticket, phase: 38, worktree: f.root }, JSON.stringify(encoded), options)), { code }, name);
-    }
-    const changedBase = git(f.root, ['commit-tree', f.base + '^{tree}', '-p', f.base, '-m', 'fixture: changed base']);
-    git(f.root, ['update-ref', 'refs/remotes/origin/main', changedBase]);
-    try { assert.throws(() => contextBuilder.reviewProgressIdentity(input), { code: 'REVIEW_RESTART_REQUIRED' }); }
-    finally { git(f.root, ['update-ref', 'refs/remotes/origin/main', f.base]); }
-    const changedHead = git(f.root, ['commit-tree', f.head + '^{tree}', '-p', f.head, '-m', 'fixture: changed source']);
-    git(f.root, ['update-ref', 'refs/heads/' + f.pr.headRefName, changedHead]);
-    try { assert.throws(() => contextBuilder.reviewProgressIdentity(input), { code: 'STALE_CONTEXT' }); }
-    finally { git(f.root, ['update-ref', 'refs/heads/' + f.pr.headRefName, f.head]); }
-    assertArchitectureIdentity(input, value);
-    const directories = fs.readdirSync(storage).filter(name => name.startsWith('input-'));
-    const rawManifest = fs.readFileSync(input.input_bundle.manifest_path);
-    const admission = { agentDir: agents, agentFile: 'review.toml', agentManifest: path.join(agents, 'manifest.json'), capabilities: {} };
-    contextBuilder.admitInstalledLaunch(value, admission);
-    assert.strictEqual(contextBuilder.admittedFileInput(value), input);
-    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), directories);
-    assert.deepEqual(fs.readFileSync(input.input_bundle.manifest_path), rawManifest);
-    contextBuilder.admitInstalledLaunch(value, { ...admission, capabilities: { changed: true } });
-    const variant = contextBuilder.admittedFileInput(value);
-    assertArchitectureIdentity(variant, value);
-    assert.notStrictEqual(variant, input);
-    assert.notEqual(variant.input_bundle.manifest_path, input.input_bundle.manifest_path);
-    const variantDirectories = fs.readdirSync(storage).filter(name => name.startsWith('input-'));
-    contextBuilder.admitInstalledLaunch(value, admission);
-    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), variantDirectories);
-    assert.strictEqual(contextBuilder.admittedFileInput(value), input);
-    write(agents, 'other.toml', fs.readFileSync(path.join(agents, 'review.toml'), 'utf8') + '\n# alternate installation');
-    contextBuilder.admitInstalledLaunch(value, { ...admission, agentFile: 'other.toml' });
-    assert.notStrictEqual(contextBuilder.admittedFileInput(value), input);
-    contextBuilder.admitInstalledLaunch(value, admission);
-    assert.strictEqual(contextBuilder.admittedFileInput(value), input);
-    fs.appendFileSync(path.join(agents, 'review.toml'), '\n# changed instruction');
-    assert.throws(() => contextBuilder.admitInstalledLaunch(value, admission), /installed launch source changed|instructions changed/);
-
+    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { agentDir: agents, agentFile: 'review.toml',
+      agentManifest: path.join(agents, 'manifest.json'), capabilities: {} }), { code: 'CONTEXT_OVER_BOUND' });
+    assert.deepEqual(fs.readdirSync(storage).filter(name => name.startsWith('input-')), []);
   } finally { cleanupJudgment(f); fs.rmSync(storage, { recursive: true, force: true }); }
 });
 
-
+test('Codex arch-review refuses a head that moves after preparation', () => {
+  const f = fixture();
+  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'moved-head-')));
+  try {
+    const value = prepared(f);
+    write(f.root, 'src/reviewed.txt', 'moved after preparation\n');
+    git(f.root, ['commit', '-am', 'fixture: moved head']);
+    const agents = path.join(storage, 'agents'); fs.mkdirSync(agents);
+    write(agents, 'review.toml', "developer_instructions = '''\nreview\n'''\n");
+    write(agents, 'manifest.json', '{}');
+    assert.throws(() => contextBuilder.admitInstalledLaunch(value, { agentDir: agents, agentFile: 'review.toml',
+      agentManifest: path.join(agents, 'manifest.json'), capabilities: {} }), { code: 'STALE_CONTEXT' });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(storage, { recursive: true, force: true }); }
+});
 
 test('complete development inventory preserves Unicode, quotes, tabs and newlines in Git paths', () => {
   const f = fixture();
@@ -2611,331 +1500,13 @@ test('complete development inventory preserves Unicode, quotes, tabs and newline
     git(f.root, ['commit', '-m', 'unusual development paths']);
     f.head = git(f.root, ['rev-parse', 'HEAD']); f.pr.headRefOid = f.head;
     const value = prepared(f);
-    for (const [index, name] of paths.entries()) {
+    for (const name of paths) {
       assert.ok(value.prepared.packet.development.paths.includes(name));
-      assert.ok(value.prepared.packet.diff.content.includes('development evidence ' + index));
+      assert.ok(value.prepared.packet.change_metadata.changes.some(change => change.new_path === name && change.classification === 'development'));
     }
   } finally { cleanupJudgment(f); }
 });
 
-
-{
-const { EventEmitter } = require('node:events');
-const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-const { EFFORTS, createCodexRuntimeHost } = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
-const SCOPE = {
-  run_id: 'run-37-04',
-  ticket: 'T-37-04',
-  phase: 37,
-  worktree: '/tmp/shipyard-t3704',
-  runtime: 'codex',
-  provider: 'openai',
-};
-
-const capabilities = {
-  supportedModels: ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-astra'],
-  supportedEfforts: EFFORTS,
-  observedModel: true,
-  observedEffort: true,
-};
-
-const EXEC_FIXTURE = 'tests/fixtures/captured/codex-agent-stream-exec.jsonl';
-const PARENT_FIXTURE = 'tests/fixtures/captured/codex-agent-stream-parent.jsonl';
-
-const PARENT_ID = '01a0e224-6642-7f20-b2a3-68b283d429b9';
-const CHILD_ID = '01a0e224-80bb-7d33-b57d-8c44061ac85d';
-const CAPTURED_TASK = 'Reply with the single word OK and take no other action.';
-const CAPTURED_SHA256 = 'de94a486861cedd3587db16ba051e5c5bf80e0ab05fa44ed50ad48688e6f8b4c';
-
-function captured(rel, values = {}) {
-  return fs.readFileSync(path.join(__dirname, '../..', rel), 'utf8').split('\n')
-    .filter((line) => line && !line.startsWith('{"shipyard_fixture"'))
-    .map((line) => line.replace(/<SESSION-\d+>|<TMP>/g,
-      (token) => (values[token] === undefined ? token : JSON.stringify(values[token]).slice(1, -1))))
-    .join('\n') + '\n';
-}
-
-function stream(session = '11111111-1111-4111-8111-111111111111') {
-  return captured(EXEC_FIXTURE, { '<SESSION-1>': session });
-}
-
-function sessionTranscript(session, model = 'gpt-6-luna', effort = 'max', provider = 'openai') {
-  return transformJsonl(captured(PARENT_FIXTURE, { '<SESSION-2>': session }), (record) => {
-    if (record.type === 'session_meta') record.payload.model_provider = provider;
-    if (record.type === 'turn_context') Object.assign(record.payload, { model, effort });
-    return record;
-  });
-}
-
-function writeSession(codeHome, session, model = 'gpt-6-luna', effort = 'max', provider = 'openai') {
-  const date = new Date();
-  const directory = path.join(codeHome, 'sessions', String(date.getFullYear()),
-    String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0'));
-  fs.mkdirSync(directory, { recursive: true });
-  const file = path.join(directory, 'rollout-' + Date.now() + '-' + session + '.jsonl');
-  fs.writeFileSync(file, sessionTranscript(session, model, effort, provider));
-  return file;
-}
-
-function transformJsonl(raw, transform) { return raw.split('\n').filter(Boolean).map(JSON.parse).map(transform).map(JSON.stringify).join('\n') + '\n'; }
-function probe() { return { schema: 'shipyard.codex-runtime-probe.v1', version: 1, status: 'available', executable: 'codex', runtime_version: '0.155.1', capabilities }; }
-for (const transport of ['function'])
-for (const tamper of [null, 'source-drift']) { const materialBytes = 1996419;
-test('fixture: ' + transport + ' ' + (tamper || 'complete') + ' ' + materialBytes + '-byte input traverses delivery, static native relay and fresh consumer', async () => {
-  const { execFileSync } = require('node:child_process');
-  const collector = require('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs');
-  const { createCodexDeliveryHost } = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
-  const { codexStaticVariants } = require('../../plugins/delivery-pipeline/scripts/gsd-tune.cjs');
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'complete-input-fixture-')));
-  const store = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'complete-input-store-')));
-  const scope = { ...SCOPE, worktree: root, run_id: 'complete-input-' + materialBytes };
-  const material = 'BEGIN COMPLETE INPUT\n' + 'é'.repeat(Math.floor((materialBytes - 43) / 2))
-    + 'x'.repeat((materialBytes - 43) % 2) + '\nEND COMPLETE INPUT!!\n';
-  try {
-    assert.equal(Buffer.byteLength(material), materialBytes);
-    fs.mkdirSync(path.join(root, '.planning/phases/37-integrator'), { recursive: true });
-    fs.mkdirSync(path.join(root, '.planning/phases/38-foreign'), { recursive: true });
-    fs.writeFileSync(path.join(root, '.planning/config.json'), '{}');
-    for (const args of [['init', '-q'],
-      ['config', '--local', 'user.name', 'Shipyard Test'],
-      ['config', '--local', 'user.email', 'shipyard-test@example.invalid'],
-      ['add', '-A'], ['commit', '-qm', 'fixture']])
-      execFileSync('git', ['-C', root, '-c', 'commit.gpgsign=false', ...args]);
-    const agents = path.join(store, 'agents'); fs.mkdirSync(agents, { mode: 0o700 });
-    const variants = codexStaticVariants().filter(value => value.role === 'integrator');
-    const agentDigests = {};
-    for (const variant of variants) {
-      const content = ['# shipyard-policy-id = "' + policy.POLICY.id + '"',
-        '# shipyard-policy-version = "' + policy.POLICY_VERSION + '"',
-        '# shipyard-policy-hash = "' + policy.POLICY_HASH + '"',
-        '# shipyard-policy-runtime = "codex"', '# shipyard-policy-role = "integrator"',
-        '# shipyard-policy-rung = "' + variant.rung + '"', 'name = "' + variant.file.replace(/\.toml$/, '') + '"',
-        'model = "' + variant.model + '"', 'model_reasoning_effort = "' + variant.effort + '"',
-        'sandbox_mode = "workspace-write"', "developer_instructions = '''",
-        'GENERATED INTEGRATOR INSTRUCTIONS', "'''", ''].join('\n');
-      fs.writeFileSync(path.join(agents, variant.file), content);
-      agentDigests[variant.file] = require('node:crypto').createHash('sha256').update(content).digest('hex');
-    }
-    const agentManifest = path.join(agents, '.shipyard-manifest.json');
-    fs.writeFileSync(agentManifest, JSON.stringify({ policy_id: policy.POLICY.id, policy_version: policy.POLICY_VERSION,
-      policy_hash: policy.POLICY_HASH, agent_files: Object.keys(agentDigests), agent_digests: agentDigests }));
-    let consumed, stdin, launchedArgs;
-    const home = path.join(store, 'codex-home');
-    const nativeOptions = { scope, capabilities, env: { CODEX_HOME: home },
-      transcriptDir: path.join(store, 'transcripts'), spawn(executable, args) {
-        launchedArgs = args;
-        const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.pid = 24037;
-        child.stdin = { write(text) { stdin = text; }, end() {
-          try {
-            const manifestPath = /^INPUT_MANIFEST=(.*)$/m.exec(stdin)[1];
-            const manifest = JSON.parse(fs.readFileSync(manifestPath));
-            const bundle = { manifest_path: manifestPath, manifest_sha256: /^INPUT_MANIFEST_SHA256=(.*)$/m.exec(stdin)[1],
-              total_bytes: manifest.accounting.material_bytes, asset_count: manifest.assets.length,
-              chunk_bytes: manifest.chunk_bytes, max_chunk_reads: manifest.max_chunk_reads,
-              manifest_identity: Object.fromEntries(['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'mode'].map(key => [key, fs.statSync(manifestPath)[key]])) };
-            consumed = collector.verifyFileInput(bundle, { sealed: true });
-            assert.deepEqual(Buffer.concat(consumed.material), Buffer.from(material));
-            const selectedModel = args[args.indexOf('--model') + 1];
-            const selectedEffort = args.find(value => value.startsWith('model_reasoning_effort=')).split('"')[1];
-            const session = '11111111-1111-4111-8111-111111111111';
-            const native = writeSession(home, session, selectedModel, selectedEffort);
-            const assets = [{ path: manifestPath, bytes: consumed.manifest_bytes },
-              ...manifest.assets.map((asset, index) => ({ path: asset.path, bytes: consumed.material[index] }))];
-            const templates = captured(PARENT_FIXTURE).split('\n').filter(Boolean).map(JSON.parse);
-            const response = templates.find(record => record.type === 'response_item');
-            const wrap = payload => ({ ...structuredClone(response), payload });
-            const records = [];
-            let ordinal = 0;
-            for (const asset of assets) for (let index = 0; index < Math.ceil(asset.bytes.length / manifest.chunk_bytes); index++) {
-              const cmd = "dd if='" + asset.path + "' bs=" + manifest.chunk_bytes + ' skip=' + index + ' count=1 2>/dev/null | base64';
-              const callId = 'fixture-read-' + ordinal++;
-              const encoded = asset.bytes.subarray(index * manifest.chunk_bytes, (index + 1) * manifest.chunk_bytes).toString('base64');
-              if (transport === 'custom') records.push(wrap({
-                type: 'custom_tool_call', name: 'exec', call_id: callId,
-                input: 'text(await tools.exec_command(' + JSON.stringify({ cmd, max_output_tokens: 10000 }) + '));',
-              }), wrap({ type: 'custom_tool_call_output', call_id: callId,
-                output: [{ type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:' },
-                  { type: 'input_text', text: JSON.stringify({ chunk_id: callId, wall_time_seconds: 0.1,
-                    exit_code: 0, output: encoded }) }],
-              }));
-              else records.push(wrap({ type: 'function_call', name: 'exec_command', call_id: callId,
-                arguments: JSON.stringify({ cmd }) }), wrap({ type: 'function_call_output', call_id: callId,
-                output: JSON.stringify({ exit_code: 0, output: encoded }) }));
-            }
-            if (tamper === 'missing-read') records.pop();
-            if (tamper === 'unsafe-wrapper') records[0].payload.input += '\ntext("untrusted extra statement");';
-            if (tamper === 'failed-read' || tamper === 'surplus-output') {
-              if (transport === 'custom') {
-                const block = records.at(-1).payload.output[1];
-                const captured = JSON.parse(block.text);
-                block.text = JSON.stringify(tamper === 'failed-read'
-                  ? { ...captured, exit_code: 1 } : { ...captured, output: captured.output + 'AAAA' });
-              } else records.at(-1).payload.output = JSON.stringify({
-                exit_code: tamper === 'failed-read' ? 1 : 0,
-                output: JSON.parse(records.at(-1).payload.output).output + (tamper === 'surplus-output' ? 'AAAA' : ''),
-              });
-            }
-            if (tamper === 'truncated') {
-              if (transport === 'custom') {
-                const block = records.at(-1).payload.output[1];
-                block.text = JSON.stringify({ ...JSON.parse(block.text), output: 'truncated' });
-              } else records.at(-1).payload.output = records.at(-1).payload.output.slice(0, 8);
-            }
-            fs.writeFileSync(path.join(root, tamper ? '.planning/phases/38-foreign/INTEGRATION.md' : '.planning/phases/37-integrator/INTEGRATION.md'), 'legitimate integration output');
-
-            const output = transformJsonl(stream(session), record => {
-              if (record.type === 'item.completed' && record.item.type === 'agent_message') record.item.text = JSON.stringify({
-                input_manifest_sha256: tamper === 'wrong-echo' ? 'f'.repeat(64) : bundle.manifest_sha256,
-                input_material_bytes: bundle.total_bytes, input_asset_count: bundle.asset_count, input_chunk_reads: consumed.chunk_reads,
-              });
-              return record;
-            });
-            const resultText = output.split('\n').filter(Boolean).map(JSON.parse).find(record => record.item?.type === 'agent_message').item.text;
-            const parentRecords = fs.readFileSync(native, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
-            for (const record of parentRecords) if (record.payload?.type === 'task_complete') record.payload.last_agent_message = tamper === 'foreign-completion' ? 'foreign result' : resultText;
-            for (const record of parentRecords) if (record.payload?.type === 'message' && record.payload.phase === 'final_answer') record.payload.content.forEach(block => { block.text = resultText; });
-            const boundary = parentRecords.findIndex(record => (record.payload?.type === 'message' && record.payload.phase === 'final_answer')
-              || (record.payload?.type === 'item_completed' && record.payload.item?.phase === 'final_answer'));
-            parentRecords.splice(tamper === 'after-complete' ? parentRecords.length : boundary, 0, ...records);
-            fs.writeFileSync(native, parentRecords.map(JSON.stringify).join('\n') + '\n');
-            process.nextTick(() => { child.stdout.emit('data', Buffer.from(output)); child.emit('close', 0, null); });
-          } catch (error) { process.nextTick(() => child.emit('error', error)); }
-        } };
-        return child;
-      } };
-    const host = createCodexRuntimeHost({ ...nativeOptions, probe: probe(),
-      recorderDir: path.join(store, 'receipts') });
-    const run = () => createCodexDeliveryHost({ scope, host, agentDir: agents, agentManifest, storageRoot: store })
-      .run({ role: 'integrator', context: { prompt: material }, dispatch_id: 'complete-input-dispatch' });
-    if (tamper) {
-      await assert.rejects(run, error => tamper === 'source-drift'
-        ? error.code === 'RUNTIME_EVIDENCE_INVALID' && /current source or policy changed/.test(error.message)
-        : ['RUNTIME_EVIDENCE_MISMATCH', 'STALE_CONTEXT'].includes(error.code));
-      assert.equal(host.recorder.getVerifiedRecord('complete-input-dispatch'), null);
-      return;
-    }
-    let result;
-    await assert.doesNotReject(async () => { result = await run(); },
-      'complete input must traverse the supported ' + transport + ' tool ABI');
-    assert.ok(stdin.startsWith('GENERATED INTEGRATOR INSTRUCTIONS\n\n'));
-    assert.ok(Buffer.byteLength(stdin) < collector.FILE_LIMITS.relay + 100);
-    assert.equal(result.receipt.runtime_evidence.input_transport, 'host-files');
-    const accounting = result.receipt.runtime_evidence.input_accounting;
-    assert.equal(accounting.material_bytes, materialBytes);
-    assert.equal(accounting.generated_instruction_bytes, Buffer.byteLength('GENERATED INTEGRATOR INSTRUCTIONS\n\n'));
-    assert.equal(result.signals.inputTokens, Math.ceil(Object.values(accounting).reduce((sum, bytes) => sum + bytes, 0) / 4));
-    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], result.receipt.applied_model);
-    const descriptor = result.receipt.runtime_evidence.input_bundle;
-    const inputFile = path.join(store, 'fresh-input.json'); fs.writeFileSync(inputFile, JSON.stringify(descriptor));
-    const output = execFileSync(process.execPath, ['-e', `const c=require(${JSON.stringify(path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))});
-      const fs=require('node:fs'); const v=c.verifyFileInput(JSON.parse(fs.readFileSync(process.argv[1])),{sealed:true});
-      process.stdout.write(require('node:crypto').createHash('sha256').update(Buffer.concat(v.material)).digest('hex'));`, inputFile], { encoding: 'utf8' });
-    assert.equal(output, require('node:crypto').createHash('sha256').update(material).digest('hex'));
-  } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(store, { recursive: true, force: true }); }
-});
-
-}
-
-}
-
-test('automatic installed candidate retains its exact finite profile and cached manifest before capacity', () => {
-  const f = fixture();
-  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'automatic-installed-candidate-')));
-  const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-  try {
-    const ticket = canonicalReviewMember(f);
-    write(f.root, '.planning/architecture/ADR-014-host-bound-review.md',
-      '# ADR-014\n' + 'Complete bounded authority context.\n'.repeat(40000));
-    git(f.root, ['add', '.planning']); git(f.root, ['commit', '-m', 'fixture: large canonical context']);
-    f.head = git(f.root, ['rev-parse', 'HEAD']); f.pr.headRefOid = f.head;
-    const value = contextBuilder.prepare({ ticket, phase: 38, worktree: f.root, run_id: 'automatic-cache' },
-      { role: 'arch-review', context: {}, signals: {}, dispatch_id: 'automatic-cache-final' },
-      { refreshGit: false, graphDir: path.join(f.root, '.planning/graph'), storageRoot: storage,
-        getPullRequest: () => f.pr, execFileSync,
-        readerProfile: contextBuilder.createReaderBatchProfile({ chunk_bytes: 8192, ranges_per_batch: 3,
-          candidate: { source_sha256: require('node:crypto').createHash('sha256').update(fs.readFileSync(require.resolve('../../plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs'))).digest('hex'),
-            instructions_sha256: '0'.repeat(64), model: 'gpt-6.1-sol', effort: 'low', provider: 'openai' } }) });
-    const selection = policy.resolveDispatch({ runtime: 'codex', role: 'arch-review', signals: value.prepared.signals });
-    const capabilities = { supportedModels: [selection.model], supportedEfforts: [selection.effort] };
-    const agents = path.join(storage, 'agents'); fs.mkdirSync(agents);
-    const content = [
-      '# shipyard-policy-id = "' + policy.POLICY.id + '"', '# shipyard-policy-version = "' + selection.policy_version + '"',
-      '# shipyard-policy-hash = "' + selection.policy_hash + '"', '# shipyard-policy-runtime = "codex"',
-      '# shipyard-policy-role = "arch-review"', '# shipyard-policy-rung = "' + selection.rung + '"',
-      'name = "' + selection.agent_file.replace(/\.toml$/, '') + '"', 'model = "' + selection.model + '"',
-      'model_reasoning_effort = "' + selection.effort + '"', 'sandbox_mode = "read-only"',
-      "developer_instructions = '''", 'Complete installed instructions.', "'''", '',
-    ].join('\n');
-    fs.writeFileSync(path.join(agents, selection.agent_file), content);
-    const agentManifest = path.join(agents, '.shipyard-manifest.json');
-    fs.writeFileSync(agentManifest, JSON.stringify({ policy_id: policy.POLICY.id,
-      policy_version: selection.policy_version, policy_hash: selection.policy_hash,
-      agent_files: [selection.agent_file], agent_digests: {
-        [selection.agent_file]: require('node:crypto').createHash('sha256').update(content).digest('hex') } }));
-    const adapter = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs')
-      .createCodexDispatchAdapter({ agentsDir: agents, agentManifest, capabilities });
-    assert.equal(adapter.validate(selection), true);
-    const admission = { agentDir: agents, agentFile: selection.agent_file, agentManifest,
-      capabilities, automaticReader: true, selection: { model: selection.model, effort: selection.effort } };
-    contextBuilder.admitInstalledLaunch(value, admission);
-    const first = contextBuilder.admittedFileInput(value), bytes = fs.readFileSync(first.input_bundle.manifest_path);
-    assert.equal(first.manifest.transport.schema, 'shipyard.native-reader-transport.v3');
-    assert.equal(first.manifest.transport.chunk_bytes, 8192);
-    assert.equal(first.manifest.transport.ranges_per_batch, 3);
-    const checked = contextBuilder.verifyFileInput(first), frames = [];
-    for (const batch of first.manifest.batches) {
-      const output = execFileSync('node', [first.manifest.transport.module_path, '--read-batch',
-        first.input_bundle.manifest_path, String(batch.index), first.manifest.transport.profile_sha256], { encoding: 'utf8' });
-      assert.equal(output, contextBuilder.batchOutput(first.manifest, checked.manifest_bytes, checked.material, batch.index));
-      const records = output.trim().split('\n').map(JSON.parse);
-      assert.equal(records[0].type, 'batch');
-      assert.equal(records.at(-1).type, 'terminal');
-      assert.equal(records.length, batch.count + 2);
-      frames.push(...records.slice(1, -1));
-    }
-    assert.deepEqual(Buffer.concat(frames.map(frame => Buffer.from(frame.base64, 'base64'))),
-      Buffer.concat([checked.manifest_bytes, ...checked.material]));
-    assert.equal(first.manifest.transport.candidate.effort, selection.effort);
-    assert.equal(first.manifest.dispatch_id, 'automatic-cache-final');
-    assert.throws(() => contextBuilder.requireReaderBatchCapacity(first), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    contextBuilder.admitInstalledLaunch(value, admission);
-    const second = contextBuilder.admittedFileInput(value);
-    assert.equal(second.manifest, first.manifest);
-    assert.deepEqual(fs.readFileSync(second.input_bundle.manifest_path), bytes);
-    contextBuilder.admitInstalledLaunch(value, { ...admission,
-      capabilities: { ...capabilities, candidate_identity: 'changed' } });
-    const foreign = contextBuilder.admittedFileInput(value);
-    assert.notEqual(foreign.manifest, first.manifest);
-    assert.throws(() => contextBuilder.requireReaderBatchCapacity(foreign), { code: 'READER_CAPACITY_UNSUPPORTED' });
-    contextBuilder.admitInstalledLaunch(value, admission);
-    assert.equal(contextBuilder.admittedFileInput(value).manifest, first.manifest);
-    contextBuilder.recheckInstalledLaunch(value);
-    assert.throws(() => contextBuilder.restoreCompletedSourceInput(JSON.parse(JSON.stringify({ input: first }))),
-      { code: 'REVIEW_SOURCE_REQUIRED' });
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(storage, { recursive: true, force: true }); }
-});
-
-for (const cold of [false, true]) for (const mutation of ['source', 'instructions'])
-  test('automatic integration measurement restoration refuses changed ' + mutation + (cold ? ' cold' : ' live'), async () => {
-    const { automaticCompletedReviewFixture } = require('./phase49-review-continuation.test.cjs');
-    let observed;
-    await assert.rejects(() => automaticCompletedReviewFixture('integrator', cold, false, false, 'seal-envelope', state => {
-      observed = state;
-      assert.deepEqual(state.statistics(), { launches: 1, probeCallbacks: 1, finalCallbacks: 0 });
-      if (mutation === 'source') fs.appendFileSync(path.join(state.root, 'src/reviewed.txt'), '\nChanged current source.\n');
-      else for (const name of fs.readdirSync(state.agents).filter(name => name.endsWith('.toml')))
-        fs.appendFileSync(path.join(state.agents, name), '\nChanged installed instructions.\n');
-    }), error => mutation === 'source'
-      ? error.code === 'INVALID_HOST' && error.message === 'claude-role-host: worktree has local changes before role dispatch'
-      : ['STALE_CONTEXT', 'REVIEW_RESTART_REQUIRED', 'UNBOUND_AGENT'].includes(error.code));
-    assert.ok(observed);
-    assert.deepEqual(observed.statistics(), { launches: 1, probeCallbacks: 1, finalCallbacks: 0 });
-  });
-
-test('integration measurement restoration refuses caller-created measurement custody', () => {
-  assert.throws(() => contextBuilder.restoreMeasuredIntegrationInput({ input: {}, identity: {} }, {}),
-    { code: 'REVIEW_SOURCE_REQUIRED' });
-});
 
 async function relocatedAggregate(parentName) {
   const f = fixture();
@@ -2980,7 +1551,6 @@ for (const [label, parentName] of [['plain', 'plain'], ['space', 'with space'], 
       const parsed = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs').readRequestFile(requestPath);
       const calls = [];
       const recorder = (...args) => { calls.push(args); return execFileSync(...args); };
-      registerAggregateRoster(c.f, c.original, c.graphDir, c.storage);
       const value = contextBuilder.prepare(parsed.scope, parsed.launch,
         { graphDir: c.graphDir, refreshGit: false, getPullRequest: () => c.f.pr, execFileSync: recorder });
       const identity = architecture.repositoryIdentity(c.f.root);
@@ -2991,9 +1561,6 @@ for (const [label, parentName] of [['plain', 'plain'], ['space', 'with space'], 
       assert.ok(JSON.stringify(parts).includes(identity));
       const { normalizeTicketIdentity } = require('../../plugins/delivery-pipeline/scripts/run-contract.cjs');
       assert.equal(normalizeTicketIdentity(parsed.scope.ticket, { role: 'arch-review', phase: 38 }).ticket, parsed.scope.ticket);
-      const snapshot = contextBuilder.prepareFileInput({ worktree: c.f.root, ticket: c.member, phase: 38, run_id: 'identity-run' },
-        'x'.repeat(1024), { role: 'integrator', dispatchId: 'identity-file-input', storageRoot: c.storage });
-      assert.equal(snapshot.manifest.snapshot.repository, identity);
     } finally { cleanupRelocated(c); }
   });
 }
@@ -3022,180 +1589,15 @@ test('Codex limits remain INPUT_MAX_BYTES 1048576 bytes and FILE_LIMITS.material
 });
 
 test('exported Codex helpers retain bounded file and receipt behavior', () => {
-  const f = fileInputFixture('small');
-  try {
-    const value = contextBuilder.file(f.f.root, 'src/reviewed.txt');
-    assert.equal(value.content, fs.readFileSync(path.join(f.f.root, value.path), 'utf8'));
-    assert.equal(value.bytes, Buffer.byteLength(value.content), 'file size in bytes');
-    assert.equal(contextBuilder.boundedBytes(fs, path.join(f.f.root, value.path), value.bytes).toString(), value.content);
-    assert.throws(() => contextBuilder.boundedBytes(fs, path.join(f.f.root, value.path), value.bytes - 1), /bound/);
-    assert.throws(() => contextBuilder.codexResultText({}), { code: 'MISSING_RECEIPT' });
-  } finally { f.clean(); }
-});
-
-for (const encoded of [false, true]) test('code-review contract partitions a complete 3 MiB product diff (' + (encoded ? 'dictionary' : 'packet') + ')', () => {
-  const helpers = require('./helpers/codex-arch-review-fixtures.cjs');
-  const f = fileInputFixture('unused');
-  try {
-    const coordinator = path.join(f.options.storageRoot, 'coordinator');
-    git(f.f.root, ['worktree', 'add', '--detach', coordinator, 'HEAD']);
-    const graphDir = path.join(coordinator, '.planning/graph');
-    const packet = helpers.partitionPacket(f.f.root, f.f.head, {
-      references: ['.planning/architecture/ADR-014-host-bound-review.md'] });
-    const material = JSON.stringify(encoded
-      ? require('../../plugins/delivery-pipeline/scripts/context-packet.cjs').encodeUniqueContent(packet) : packet);
-    assert.equal(packet.schema, 'shipyard.context-packet.v1');
-    assert.equal(contextBuilder.CODE_REVIEW_CONTRACT, 'shipyard.phase-code-review.v1');
-    const input = contextBuilder.prepareFileInput(f.scope, material, { ...f.options, graphDir, role: 'code-review',
-      binding: { review_contract: contextBuilder.CODE_REVIEW_CONTRACT } });
-    const checked = contextBuilder.verifyFileInput(input);
-    assert.equal(checked.manifest.snapshot.worktree, f.f.root);
-    assert.equal(checked.manifest.snapshot.planning_reference.root, coordinator);
-    assert.throws(() => contextBuilder.verifyFileInput({ ...input.input_bundle, trustedRoot: coordinator }),
-      /private producer authority/);
-    for (const [index, change] of [
-      value => { value.canonical_root = coordinator; },
-      value => { value.role_context.planning_reference = { ...checked.manifest.snapshot.planning_reference, root: f.f.root }; },
-    ].entries()) {
-      const wrong = structuredClone(packet); change(wrong);
-      assert.throws(() => contextBuilder.prepareFileInput(f.scope, JSON.stringify(wrong), {
-        ...f.options, graphDir, role: 'code-review', dispatchId: f.options.dispatchId + '-wrong-' + index,
-        binding: { review_contract: contextBuilder.CODE_REVIEW_CONTRACT } }),
-      /root|authority|identity/i);
-    }
-
-    assert.equal(input.input_bundle.review_contract, contextBuilder.CODE_REVIEW_CONTRACT);
-    assert.equal(checked.material[0].toString(), material);
-    let ordinal = 1;
-    const inventory = [{ path: 'current-pr.diff', content: packet.role_context.exact_diff.content }, ...packet.required_refs]
-      .map(source => {
-        const bytes = Buffer.from(source.content), partitions = [];
-        let end = 0;
-        while (end < bytes.length) {
-          assert.ok(checked.material[ordinal].equals(bytes.subarray(end, end + checked.material[ordinal].length)));
-          end += checked.material[ordinal].length;
-          partitions.push(ordinal++);
-        }
-        return { path: source.path, sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex'),
-          bytes: bytes.length, start: 0, end: bytes.length, inline_asset: 0, partitions };
-      });
-    assert.deepEqual(checked.manifest.sources, inventory);
-    assert.equal(ordinal, checked.material.length);
-    assert.equal(inventory[0].bytes, 3145728, 'complete product diff bytes');
-    assert.ok(inventory[0].partitions.length > 1);
-    const coverage = inventory.flatMap(source => source.partitions.map(partition => ({ partition, status: 'reviewed' })));
-    assert.deepEqual(contextBuilder.validateCodeReviewCoverage({ review_completeness: 'complete', coverage,
-      limitations: [], unresolved_sources: [] }, checked.manifest).coverage, coverage);
-  } finally { f.clean(); }
-});
-
-for (const [name, mutate] of [
-  ['one-byte partition change', input => {
-    const filename = input.manifest.assets[1].path, bytes = fs.readFileSync(filename);
-    bytes[0] ^= 1;
-    fs.chmodSync(filename, 0o600); fs.writeFileSync(filename, bytes); fs.chmodSync(filename, 0o400);
-    return input.input_bundle;
-  }],
-  ['reordered partition', input => require('./helpers/codex-arch-review-fixtures.cjs').rewriteInputManifest(input, manifest => {
-    [manifest.assets[1], manifest.assets[2]] = [manifest.assets[2], manifest.assets[1]];
-  })],
-  ['missing partition', input => require('./helpers/codex-arch-review-fixtures.cjs').rewriteInputManifest(input, manifest => {
-    manifest.assets.splice(1, 1);
-  })],
-  ['arch-review role identity', input => require('./helpers/codex-arch-review-fixtures.cjs').rewriteInputManifest(input, manifest => {
-    manifest.role = 'arch-review';
-  })],
-  ['source inventory mismatch', input => require('./helpers/codex-arch-review-fixtures.cjs').rewriteInputManifest(input, manifest => {
-    manifest.sources[0].partitions.pop();
-  })],
-  ['reordered source spans', input => require('./helpers/codex-arch-review-fixtures.cjs').rewriteInputManifest(input, manifest => {
-    [manifest.assets[1].source_partition, manifest.assets[2].source_partition]
-      = [manifest.assets[2].source_partition, manifest.assets[1].source_partition];
-  })],
-]) test('code-review partitions refuse ' + name + ' with STALE_CONTEXT', () => {
-  const f = fileInputFixture('unused');
-  try {
-    const packet = require('./helpers/codex-arch-review-fixtures.cjs').partitionPacket(f.f.root, f.f.head);
-    const input = contextBuilder.prepareFileInput(f.scope, JSON.stringify(packet), { ...f.options, role: 'code-review',
-      binding: { review_contract: 'shipyard.phase-code-review.v1' } });
-    assert.throws(() => contextBuilder.verifyFileInput(mutate(input), { sealed: true }), { code: 'STALE_CONTEXT' });
-  } finally { f.clean(); }
-});
-
-const coverageManifest = { assets: [{ ordinal: 0 },
-  { ordinal: 1, source_partition: { partition: 1 } }, { ordinal: 2, source_partition: { partition: 2 } }] };
-const completeCoverage = { review_completeness: 'complete', limitations: [], unresolved_sources: [],
-  coverage: [{ partition: 2, status: 'reviewed' }, { partition: 1, status: 'reviewed' }] };
-
-test('code-review coverage normalizes every partition exactly once without granting an incomplete verdict', () => {
-  const checked = contextBuilder.validateCodeReviewCoverage(completeCoverage, coverageManifest);
-  assert.deepEqual(checked, { ...completeCoverage, coverage: [...completeCoverage.coverage].reverse() });
-  const incomplete = { ...completeCoverage, review_completeness: 'incomplete', verdict: 'pass',
-    limitations: ['Partition 2 could not be reviewed'], unresolved_sources: ['partition:2'],
-    coverage: [{ partition: 1, status: 'reviewed' }, { partition: 2, status: 'not-reviewed' }] };
-  const normalized = contextBuilder.validateCodeReviewCoverage(incomplete, coverageManifest);
-  assert.equal(normalized.review_completeness, 'incomplete');
-  assert.equal(normalized.coverage[1].status, 'not-reviewed');
-  assert.equal(normalized.verdict, undefined);
-  assert.equal(contextBuilder.validateCodeReviewCoverage({ ...completeCoverage, review_completeness: 'incomplete' },
-    coverageManifest).review_completeness, 'incomplete');
-});
-
-for (const [name, change] of [
-  ['missing partition', { coverage: [{ partition: 1, status: 'reviewed' }] }],
-  ['duplicate partition', { coverage: [{ partition: 1, status: 'reviewed' }, { partition: 1, status: 'reviewed' }] }],
-  ['unknown partition', { coverage: [{ partition: 1, status: 'reviewed' }, { partition: 3, status: 'reviewed' }] }],
-  ['noninteger partition', { coverage: [{ partition: '1', status: 'reviewed' }, { partition: 2, status: 'reviewed' }] }],
-  ['invalid status', { coverage: [{ partition: 1, status: 'skipped' }, { partition: 2, status: 'reviewed' }] }],
-  ['complete with not-reviewed', { coverage: [{ partition: 1, status: 'reviewed' }, { partition: 2, status: 'not-reviewed' }] }],
-  ['complete with limitations', { limitations: ['Not every input could be read'] }],
-  ['complete with unresolved sources', { unresolved_sources: ['current-pr.diff'] }],
-  ['missing limitations', { limitations: undefined }],
-  ['malformed limitations', { limitations: [1] }],
-  ['invalid completeness', { review_completeness: 'unknown' }],
-  ['missing coverage', { coverage: undefined }],
-]) test('code-review coverage refuses ' + name, () => {
-  assert.throws(() => contextBuilder.validateCodeReviewCoverage({ ...completeCoverage, ...change }, coverageManifest),
-    { code: 'INVALID_RESULT' });
-});
-
-test('inline code-review coverage must be an empty array', () => {
-  const inline = { ...completeCoverage, coverage: [] };
-  assert.deepEqual(contextBuilder.validateCodeReviewCoverage(inline, null), inline);
-  assert.throws(() => contextBuilder.validateCodeReviewCoverage(completeCoverage, null), { code: 'INVALID_RESULT' });
-  assert.throws(() => contextBuilder.validateCodeReviewCoverage({ ...inline, coverage: undefined }, null), { code: 'INVALID_RESULT' });
-});
-
-
-test('file snapshot pins coordinator graph/config while source HEAD and tree remain epic-bound', () => {
   const f = fixture();
-  const storage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coordinator-relay-')));
   try {
-    const coordinator = path.join(storage, 'coordinator');
-    git(f.root, ['worktree', 'add', '--detach', coordinator, 'HEAD']);
-    git(f.root, ['rm', '-r', '.planning']); git(f.root, ['commit', '-qm', 'coordinator owns references']);
-    const head = git(f.root, ['rev-parse', 'HEAD']);
-    const packets = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
-    const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
-    const packet = packets.buildContextPacket({ root: coordinator, role: 'integrator', subject: 'phase=38',
-      sourceRevision: head, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
-      scope: { files_modified: ['src/reviewed.txt'] }, acceptance: [], verification: [],
-      requiredRefs: [planPath()], roleContext: { phase_contracts: [], combined_diff: { content: 'source diff' } } });
-    const input = contextBuilder.prepareFileInput({ worktree: f.root, ticket: 'phase=38', phase: 38 },
-      JSON.stringify(packets.encodeUniqueContent(packet)), { role: 'integrator', dispatchId: 'coordinator-test',
-        graphDir: path.join(coordinator, '.planning/graph'), storageRoot: storage });
-    for (const value of [input, JSON.parse(JSON.stringify(input.input_bundle))]) {
-      const checked = contextBuilder.verifyFileInput(value, value === input ? {} : { sealed: true });
-      assert.equal(checked.manifest.snapshot.planning_reference.root, coordinator);
-      assert.equal(checked.manifest.snapshot.worktree, f.root);
-      assert.equal(checked.manifest.snapshot.head, head);
-      assert.equal(checked.manifest.snapshot.head_tree, git(f.root, ['rev-parse', 'HEAD^{tree}']));
-    }
-    assert.throws(() => contextBuilder.verifyFileInput({ ...input.input_bundle, trustedRoot: coordinator }),
-      /private producer authority/);
-    write(coordinator, '.planning/config.json', '{"changed":true}');
-    assert.throws(() => contextBuilder.verifyFileInput(input), /changed|stale/i);
-  } finally { fs.rmSync(f.root, { recursive: true, force: true }); fs.rmSync(storage, { recursive: true, force: true }); }
+    const value = contextBuilder.file(f.root, 'src/reviewed.txt');
+    assert.equal(value.content, fs.readFileSync(path.join(f.root, value.path), 'utf8'));
+    assert.equal(value.bytes, Buffer.byteLength(value.content), 'file size in bytes');
+    assert.equal(contextBuilder.boundedBytes(fs, path.join(f.root, value.path), value.bytes).toString(), value.content);
+    assert.throws(() => contextBuilder.boundedBytes(fs, path.join(f.root, value.path), value.bytes - 1), /bound/);
+    assert.throws(() => contextBuilder.codexResultText({}), { code: 'MISSING_RECEIPT' });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 if (require.main === module) registerTests(require('node:test'));

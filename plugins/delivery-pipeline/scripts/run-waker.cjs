@@ -15,10 +15,6 @@ const CLAIMS_FILE = 'wake-claims.json';
 const WAIT_KINDS = new Set(['ci', 'review', 'quota', 'lease', 'host', 'dispatch']);
 const TERMINAL = new Set(['completed', 'failed', 'human_checkpoint']);
 
-function object(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function error(code, message, details = {}) {
   const result = new Error(`run-waker: ${message}`);
   result.code = code;
@@ -44,7 +40,7 @@ function storeDirOf(input = {}) {
   if (value) return path.resolve(safe(String(value), 'store_dir'));
   const graph = input.graph_dir || input.graphDir || process.env.SHIPYARD_GRAPH_DIR;
   if (graph) return path.join(path.resolve(safe(String(graph), 'graph_dir')), 'runs');
-  return path.join(process.cwd(), '.planning', 'graph', 'runs');
+  return path.join(require('./graph-dir.cjs').resolveGraphDir().dir, 'runs');
 }
 
 function graphDirOf(worktree) {
@@ -69,7 +65,7 @@ function readRun(input = {}) {
   const now = Number.isSafeInteger(input.now) ? input.now : Date.now();
   const status = statusFor(record, now);
   const worktree = record.run.worktree.path;
-  const graphDir = graphDirOf(worktree);
+  const graphDir = record.run.repository.graph_dir || graphDirOf(worktree);
   const requestedGraph = input.graph_dir || input.graphDir;
   if (requestedGraph && !samePath(graphDir, requestedGraph)) {
     throw error('SCOPE_MISMATCH', `graph ${path.resolve(String(requestedGraph))} does not belong to run ${runId}`, {

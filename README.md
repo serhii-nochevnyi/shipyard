@@ -16,6 +16,10 @@ Install these on the host before using Shipyard:
 
 - Node.js 24 or newer
 - Git and GitHub CLI (`gh`), authenticated for repositories you deliver
+- A Git commit signing key: OpenPGP (`gpg`, the default) or SSH
+  (`gpg.format=ssh` with `user.signingkey` set to a public key file, a private
+  key with a sibling `.pub`, or a `key::` literal; `ssh-keygen` must be on
+  `PATH`). `gpg.format=x509` is not supported
 - Claude Code with an Anthropic Pro or Max account, or OpenAI Codex CLI through
   ChatGPT
 - GSD Core for the selected runtime; the Shipyard installers refresh it unless
@@ -90,7 +94,10 @@ marketplace catalogs; both identify Shipyard as `shipyard@shipyard`.
 Codex has no documented declarative plugin dependency installer. Its Install
 button installs the package; a trusted `SessionStart` hook or the first Shipyard
 skill then runs the same idempotent host bootstrap, which installs/enables
-`gsd-core@gsd-core`. Review and trust bundled hooks in Codex to enable startup
+`gsd-core@gsd-core`. Codex installs only local marketplace entries, so the
+bootstrap copies GSD's prebuilt `plugin` ref from `open-gsd/gsd-core` into
+`$CODEX_HOME/shipyard-gsd-marketplace` and registers that directory as the
+`gsd-core` marketplace. Review and trust bundled hooks in Codex to enable startup
 setup. The one-command installer above completes setup immediately without
 requiring hook trust. It does not bypass that trust decision. Start a new session
 after setup so Codex loads newly registered native agents.
@@ -191,9 +198,15 @@ needs neither `CODEX_HOME` nor `SHIPYARD_CODEX_CAPABILITIES_FILE` exported.
 - An explicit `CODEX_HOME` or capability path that disagrees with the installed
   bundle is refused with an `ENV_CONFLICT` message naming both values. Either
   unset the variable, or reinstall into the named home so both agree.
-- A source checkout without an installed bundle, and a direct installer run
-  (`scripts/install-shipyard-codex.sh`), still need explicit evidence through
-  `SHIPYARD_CODEX_CAPABILITIES_FILE`. This is the only case that does.
+- A source checkout reads the evidence an install left at
+  `${CODEX_HOME:-~/.codex}/shipyard/codex-capabilities.json`, so it needs no
+  variable, including `codex-agent.cjs select`. The direct installer
+  (`scripts/install-shipyard-codex.sh`, `make install-shipyard-dogfood-codex`)
+  reads that evidence from `codex debug models` itself, as the marketplace
+  bootstrap does. Only a machine with no Codex install and no Codex CLI has
+  none: install first, or set `SHIPYARD_CODEX_CAPABILITIES_FILE`
+  (`--capabilities-file` for `select`) to a host JSON document, which always
+  wins over discovery. Nothing is ever synthesized from the policy.
 - Check a host from the project root before launching. Every host entry takes
   `--preflight`, alone or with the host's usual request argument:
   `node <bundle>/scripts/<host>.cjs --preflight`, for `claude-delivery-host.cjs`,
@@ -207,20 +220,15 @@ needs neither `CODEX_HOME` nor `SHIPYARD_CODEX_CAPABILITIES_FILE` exported.
   in-process and prints the same findings before it spawns anything; it has no
   `--preflight` flag of its own. The Codex capability probe with
   `--capability-only` keeps exiting 0.
-- Old provenance history is adopted once, automatically, as historical and
-  unverified. Files stay in place; nothing is deleted, archived or moved. A
-  `.DS_Store`, a `.gitkeep` and an orphaned `<id>.json.<pid>.<uuid>.tmp` staging
-  file are not records and never block. Adoption and every later mutation are
-  refused when the history is not safe to adopt (`LEGACY_HISTORY_UNSAFE`: a
-  symlink, a directory, an unexpected file name, a file over the byte bound, or a
-  history that would overflow the catalogue bound), when the authority catalogue
-  is malformed or forged (`ARCHIVE_AUTHORITY_INVALID`), when a recorded file
-  differs from what was recorded (`LEGACY_HISTORY_CHANGED`, during adoption and on
-  any later edit) or when a file is neither recorded nor authenticated
-  (`LEGACY_HISTORY_UNKNOWN_MEMBER`). A recorded file that has been removed is
-  allowed. Leave the history as it is; the remedy is to update the host that wrote
-  it (`codex plugin marketplace upgrade shipyard`, then
-  `codex plugin add shipyard@shipyard`) and re-run.
+- A file in `.planning/graph/provenance/` that the host did not record is not
+  adopted and not trusted: admission and preflight refuse it
+  (`LEGACY_HISTORY_UNKNOWN_MEMBER`, naming the path). That includes the files an
+  older release wrote and the history a Shipyard 0.73 launch adopted. Move those
+  files out of the directory (it is untracked runtime state) and re-run; the
+  next launch records its own. A `.DS_Store`, a `.gitkeep` and an orphaned
+  `<id>.json.<pid>.<uuid>.tmp` staging file are not records and never block. A
+  malformed or forged authority catalogue, or a provenance directory that is a
+  symlink, refuses with `ARCHIVE_AUTHORITY_INVALID`.
 - `make test-installed-launch` runs the installed-launch acceptance core. It
   first checks, against a fixture install only, whether a non-interactive driver
   of the GSD UI path is found and prints either a run record or a declared-gap
@@ -317,7 +325,7 @@ palette is:
 
 {
   "delivery_pipeline": {
-    "codex_models": "gpt-6.1-sol:high@0.155.1, gpt-6.1-sol:xhigh@0.155.1"
+    "codex_models": "gpt-6.2-sol:high@0.169.1, gpt-6.2-sol:xhigh@0.169.1"
   }
 }
 
@@ -331,8 +339,7 @@ native model grid instead.
 Inspect the effective policy from the target project:
 
     node plugins/delivery-pipeline/scripts/pipeline-config.cjs resolve
-    node plugins/delivery-pipeline/scripts/pipeline-config.cjs model executor --json
-    node plugins/delivery-pipeline/scripts/pipeline-config.cjs model ci-fix --json --signature-state repeat
+    node plugins/delivery-pipeline/scripts/pipeline-config.cjs dispatch '{"role":"executor","runtime":"claude","signals":{}}'
 
 ## Usage observability
 
@@ -568,6 +575,25 @@ unproven or dirty worktrees.
 project, correct the plan dependency or ownership evidence, and rerun the
 command. Do not edit generated graph files by hand.
 
+**A linked worktree holds the project's graph.** Keep the untracked `.planning/`
+in a linked worktree on its own named branch, not `ticket/*` or `epic/*`. Its
+tickets must not already be in the main checkout's graph. Scripts run from that
+worktree use its graph, and graph-less planning builds there use its `.planning/`.
+Ticket worktrees still default to the main checkout's graph. Run their dispatches
+with `--graph-dir <project worktree>/.planning/graph` or set `SHIPYARD_GRAPH_DIR`.
+`GRAPH_NOT_CANONICAL` means the named graph is a copy in a ticket, epic or detached
+worktree, or a copy of tickets the main checkout already holds.
+
+**Migrating an existing project.** Runtime state under `.planning/graph/`
+(everything except `tickets.json` and `tickets.yaml`) is no longer tracked, and
+pulling the change deletes those files from a checkout that still tracks them.
+Migrate first, then update the plugin, while no delivery session, sentinel or
+`ci-wait` is running. Copy `.planning/graph` aside; run
+`git checkout -- .planning/graph` (local edits to `tickets.json|yaml` are lost,
+the copy keeps them); pull or merge; copy every file back except `tickets.json`
+and `tickets.yaml`; then run `state-sync`. A project that keeps tracking the
+state is refused with `WORKTREE_DIRTY`, which names the untracking command.
+
 ## Repository layout
 
 ```text
@@ -581,3 +607,202 @@ docs/                            Pipeline protocol and measurement reference
 
 The detailed protocol is in
 [`docs/gsd_multilevel_delivery_pipeline.md`](docs/gsd_multilevel_delivery_pipeline.md).
+
+### Bound CI repair requests
+
+Build a CI repair from the ticket worktree with
+`node "$SHIPYARD_ROOT/scripts/deliver-dispatch.cjs" build ci-fix T-01-01 --runtime codex --pr 123 --failure-file "$PWD/dist/.shipyard-ci-failure.log" --graph /path/to/project/.planning/graph`.
+Use `--runtime claude` for Claude Code. The evidence must be a nonempty regular
+file inside the canonical ticket worktree; copy external logs there first. Both
+builder and host refuse symlinks and external paths. Save the resulting JSON outside the worktree.
+Launch Codex with `codex-delivery-host.cjs --args-file <request.json>` or Claude
+with `claude-delivery-host.cjs --workflow fix-round --request-file <request.json>`.
+The request carries the canonical graph selector, PR, HEAD, PLAN digest, and
+CI evidence path and digest. Both hosts recheck the live open PR and original
+inputs immediately before launch. CI repair and base reconciliation run in
+separate rounds: after a base merge, capture current CI evidence and build a new
+request. Agent output cannot substitute an application receipt; the host verifies
+PLAN checks before signing a repair commit.
+
+### Native push checks and review bases
+
+Managed publication installs a real Git `pre-push` hook before pushing. For manual
+pushes, install it once in the target checkout:
+
+```bash
+node "$SHIPYARD_SCRIPTS/install-shipyard-git-hook.cjs" install \
+  --worktree /path/to/checkout --project-root /path/to/planning-project \
+  --graph /path/to/planning-project/.planning/graph
+```
+
+From this source checkout, `make install-shipyard-git-hook WORKTREE=/path/to/checkout`
+installs the same hook. Uninstall with the script's `uninstall --worktree PATH`
+command. Installation preserves existing hooks, `core.hooksPath`, argv and stdin;
+uninstall restores the previous configuration. Conflicting higher-priority Git
+configuration or altered managed files cause a refusal.
+
+The hook checks the actual commit IDs supplied by Git, including non-HEAD and
+multiple branch updates. Deletions have no content to check. Tags and other
+non-branch refs are reported as unmanaged. Working-tree edits do not affect a
+push check. For a fast-forward of an existing destination branch whose open PR
+base or recorded graph/board base resolves to an `origin/` branch, the check
+reviews the PR diff (`merge-base(origin/base, localOid)..localOid`), so comments
+inherited from the base by a base merge are not blamed on the ticket while
+ticket-owned and conflict-resolution comments are still checked. Explicit,
+environment and configured bases never narrow this range, and neither does a base
+that is unrelated to or already contains the pushed commit. Otherwise, including
+force pushes, the check compares the remote commit supplied by Git directly with
+the pushed commit (`remoteOid..localOid`); a remote commit with no shared history
+is refused. If the remote commit is unavailable locally, fetch the destination
+branch and retry.
+For a new destination branch, the review base comes from its open PR, then an explicit
+base, a repository-qualified graph/board branch match, or project `git.base_branch`.
+A conflicting recorded or explicit base is refused with a diagnostic. A source
+branch's own upstream is insufficient. Refusals name `base`, `base_source` and
+`file:line` findings. The old Bash tool hook no longer infers pushes from command
+text; manual pushes require the native Git hook.
+
+Use `comment-policy.cjs check T-01-01 --worktree PATH --base BASE --head COMMIT`
+for a committed snapshot, or `--working-tree` for a consistent disk snapshot.
+These flags are mutually exclusive. Functional repository annotations can be
+preserved with an exact repository rule in `.planning/config.json`:
+
+```json
+{
+  "pipeline": {
+    "comment_docblocks": {
+      "acme/app": {
+        "tags": ["@ai-generated", "@dataProvider", "@var", "@param", "@return", "@throws"],
+        "public_methods": true
+      }
+    }
+  }
+}
+```
+
+Rules are opt-in per repository. They permit bounded functional annotations and,
+with `public_methods`, PHPDoc immediately before public methods. Unknown tags,
+history prose and malformed annotations remain findings; cleanup preserves
+accepted annotations.
+
+### Executor recovery and retained scripts
+
+A trusted executor host can finish clean committed work ahead of the ticket base.
+It authenticates the dispatch and pinned plan, checks scope and ancestry, verifies
+the exact tree again, then adds a signed attestation commit. The original commit
+is retained. HEAD, tree, index or verification changes invalidate finalization.
+An empty base-to-HEAD delta still cannot be published as work.
+
+New executor manifests retain immutable dispatch history and authenticated receipt
+references. The host prepares a successor without deleting the old history. For a
+legacy manifest that predates authenticated history, provide its original digest
+and receipt store before preparing a successor:
+
+```bash
+node "$SHIPYARD_SCRIPTS/role-artifact.cjs" prepare --role executor \
+  --worktree /path/to/checkout --boundary-store /path/to/original/receipts \
+  --artifact-digest ORIGINAL_MANIFEST_SHA256
+```
+
+The digest and original receipt must authenticate the manifest and complete evidence;
+changed or missing historical bytes are refused. Dispatch `launch`, `wait` and
+`status` return `boundary_store`; a pending launch can report its locator before
+an authenticated host dispatch ID is available.
+
+Claude installation retains a content-addressed plugin bundle outside its prunable
+version cache and sets `SHIPYARD_SCRIPTS` in Claude settings. Old bundles are retained
+for running sessions. Claude commands honor an explicit `SHIPYARD_SCRIPTS` override. Codex
+installation keeps its existing stable `$CODEX_HOME/shipyard/scripts` bundle.
+Native Git hooks retain their own immutable payload under the repository's common
+Git directory and survive removal of the original plugin cache.
+
+### Executor sandbox extensions
+
+Executors and repairs run in the runtime's OS sandbox. They can write only to the
+ticket worktree, and network access is off. The host installs locked dependencies
+before launch, so `pnpm install` / `npm ci` are not needed inside the sandbox. When
+a toolchain still needs to write a cache or reach a registry (corepack, fnm
+multishells, a test runner cache), declare it in the project root's
+`.planning/config.json`:
+
+```json
+{
+  "delivery_pipeline": {
+    "executor_sandbox": {
+      "allow_write": ["~/.cache/node/corepack", "~/.local/state/fnm_multishells"],
+      "allowed_domains": ["registry.npmjs.org"]
+    }
+  }
+}
+```
+
+`allow_write` takes absolute or `~/` paths, without globs. The host resolves them
+before launch and refuses `/`, the home directory, any ancestor of the ticket
+worktree, the repository and its Git directory, and paths that overlap host-owned
+state such as `~/.ssh`, `~/.gnupg`, `~/.claude`, `~/.codex`, `~/.config/gh` and
+`~/.local/state/shipyard`. `allowed_domains` takes host names or `*.domain`
+patterns. Claude applies it as `sandbox.network.allowedDomains`. Codex applies
+only `allow_write`, keeps executor network access off, and prints a notice.
+Read-only review roles never receive these extensions. The configuration is
+always read from the project root, never from the ticket worktree.
+
+### Session scope and Jira configuration
+
+Use `front.cjs --run-id RUN --store-dir STORE --graph GRAPH --json` and
+`stop-gate-arm.cjs arm --session-id SESSION --run-id RUN --store-dir STORE --graph-dir GRAPH`
+to bind a session to an authenticated run. Host results expose `run_id` and
+`run_store` for these selectors. The run records its canonical graph,
+which can live outside the target checkout. Its front counts owned ticket work
+while retaining global dependencies and capacity facts. The stop gate recomputes
+that scoped front; unrelated sessions do not hold it open or change its board.
+Scoped stop ledgers are stored per run and session; an unchanged repeated stop
+does not wake the model or overwrite another session's ledger. Disarm an existing
+marker before binding the session to a different run.
+
+`jira-export.cjs plan --ticket T-01-01 --repo acme/app --project APP --json`
+exports that ticket, its transitive dependencies and required epics/links. Omitting
+`--ticket` retains full-graph export. Descriptions are bounded to 12 KB and retain
+the complete source-plan pointer.
+
+Jira transitions are configured by target status **names**, rather than workflow
+transition IDs. Projection remains disabled until a map is configured; its local
+plan prints a configuration hint when the map is empty. For example:
+
+```json
+{
+  "pipeline": {
+    "jira_transitions": {
+      "branched": "In progress",
+      "pr-open": "On review",
+      "merged": "Done"
+    }
+  }
+}
+```
+
+An epic can have its own Jira issue instead of borrowing its first ticket's key.
+Map the phase number (`1` and `01` are the same phase) or the phase directory name
+to a key under `delivery_pipeline.epic_jira`:
+
+```json
+{
+  "delivery_pipeline": {
+    "epic_jira": { "1": "APP-100", "02-billing": "APP-200" }
+  }
+}
+```
+
+A configured key becomes the epic's `jira` in `tickets.json`, its
+`feat/<KEY>-<slug>` branch name and the epic PR title, and `jira-export.cjs plan`
+looks the epic up by that key and never creates it. An invalid key or a phase
+absent from the graph is reported and skipped. Phases without an entry keep the
+key derived from their first ticket.
+
+Export lookups also check the issue's `Source of truth` line: an issue found by
+its shipyard label is updated only when that line names this step's exact plan
+path, and is otherwise refused as another graph's issue. An issue with no such
+line is still updated.
+
+Use names available in the project's Jira workflow and review
+`jira-project.cjs plan --json` before applying a projection. No tracker update is
+performed by planning or exporting.

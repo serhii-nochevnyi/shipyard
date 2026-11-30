@@ -18,7 +18,7 @@ const SYNC_VERSION = '1';
 const ROADMAP_BEGIN = '<!-- shipyard:gsd-sync:begin -->';
 const ROADMAP_END = '<!-- shipyard:gsd-sync:end -->';
 const FILE_MARKER = 'shipyard:gsd-sync generated';
-const GRAPH_DIR = path.join(ROOT, '.planning', 'graph');
+const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
 const PHASES_DIR = path.join(ROOT, '.planning', 'phases');
 const ROADMAP = path.join(ROOT, '.planning', 'ROADMAP.md');
 const PROJECT = path.join(ROOT, '.planning', 'PROJECT.md');
@@ -627,17 +627,6 @@ function makePlanRecords(plans, state) {
       merged_at: entry.mergedAt || entry.merged_at || (entry.status === 'merged' ? entry.since : null),
     };
   });
-}
-
-function generatedPathList(phases, planRecords) {
-  const files = [path.join(ROOT, '.planning', 'STATE.md'), path.join(ROOT, '.planning', 'REQUIREMENTS.md'), ROADMAP];
-  for (const plan of planRecords) files.push(path.join(path.dirname(plan.file), plan.fileName.replace(/-PLAN\.md$/, '-SUMMARY.md')));
-  for (const phase of phases) {
-    const dir = path.join(PHASES_DIR, phase.dirName);
-    files.push(path.join(dir, `${phase.dirName}-UAT.md`));
-    files.push(path.join(dir, `${phase.dirName}-VERIFICATION.md`));
-  }
-  return files;
 }
 
 function phaseNameMap(roadmapInfo, existingDirs) {

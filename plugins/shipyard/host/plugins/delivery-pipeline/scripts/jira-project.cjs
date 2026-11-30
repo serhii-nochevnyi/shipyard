@@ -85,7 +85,7 @@ const GRAPH_DIR = GRAPH_FLAG_AT !== -1
   ? path.resolve(ARGV_ALL[GRAPH_FLAG_AT + 1] || '')
   : (process.env.SHIPYARD_GRAPH_DIR
     ? path.resolve(process.env.SHIPYARD_GRAPH_DIR)
-    : path.join(process.cwd(), '.planning', 'graph'));
+    : require('./graph-dir.cjs').resolveGraphDir().dir);
 // Guarded on the -1 case deliberately: `i !== GRAPH_FLAG_AT + 1` with no flag
 // present reads as `i !== 0` and eats the SUBCOMMAND. That bug is recorded in
 // CLAUDE.md and has been made twice.
@@ -514,6 +514,9 @@ function planItems(dir = GRAPH_DIR) {
   if (!Object.keys(map).length) {
     out.enabled = false;
     out.reason = 'pipeline.jira_transitions is empty, which is the projection switched off (the default)';
+    out.configuration_hint = { file: '.planning/config.json', pipeline: { jira_transitions: {
+      branched: 'In progress', 'pr-open': 'On review', merged: 'Done',
+    } }, note: 'Use status names available in your Jira workflow. Review the local projection plan before applying it.' };
     return out;
   }
 

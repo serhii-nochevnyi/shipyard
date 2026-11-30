@@ -2,18 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
-const integratorCallerOnly = process.argv.includes('--integrator-caller-only');
-if (process.argv.slice(2).some(value => value !== '--integrator-caller-only') || process.argv.slice(2).length > 1)
-  throw new Error('Unknown integrator caller selection');
-let integratorCallerSelected = 0;
-function test(name, callback) {
-  const selected = name === 'both supported integrator callers select v3 before legacy full-inline formatting';
-  if (integratorCallerOnly && !selected) return;
-  if (selected) integratorCallerSelected++;
-  return runTest(name, callback);
-}
-
+const { suite, test, done, assert } = require('./assert-harness.cjs');
 const repositoryRoot = path.resolve(__dirname, '../..');
 const deliverPath = path.join(repositoryRoot, 'plugins/delivery-pipeline/commands/deliver.md');
 const scriptPath = path.join(repositoryRoot, 'plugins/delivery-pipeline/scripts/deliver-dispatch.cjs');
@@ -53,7 +42,7 @@ test('these role instructions no longer hand-build boundary requests', () => {
 
 const step5 = deliver.slice(deliver.indexOf('## Step 5'), deliver.indexOf('## Rules'));
 const pipelineDocs = fs.readFileSync(path.join(repositoryRoot, 'docs/gsd_multilevel_delivery_pipeline.md'), 'utf8');
-const phaseBuilderArgv = source => [...source.replace(/\\\n\s*/g, ' ').matchAll(
+const phaseBuilderArgv = source => [...source.replaceAll('${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}', '${CLAUDE_PLUGIN_ROOT}/scripts').replace(/\\\n\s*/g, ' ').matchAll(
   /^\s*node \$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/deliver-dispatch\.cjs build ((?:code-review|arch-review) <phase-directory>[^\n]*)/gm
 )].map(([, argv]) => argv.replace(/\s+\[--repo owner\/name\]$/, '').trim().split(/\s+/));
 
@@ -79,7 +68,7 @@ test('phase finale orders publication, prelaunch gate, integrator, architecture 
   assert.match(step5, /unmatched[\s\S]*stop in both modes/);
   assert.ok(step5.indexOf('status --porcelain --untracked-files=all') < step5.indexOf('build code-review'));
   assert.ok(deliver.includes('deliver-dispatch.cjs build code-review'));
-  assert.match(deliver.slice(0, deliver.indexOf('## Principle')), /delivery_pipeline.code_review[\s\S]*report/);
+  assert.match(deliver.slice(0, deliver.indexOf('## Principle')), /delivery_pipeline.code_review[\s\S]*report[\s\S]*whole project/);
   assert.ok(!/gsd-code-review[^\n]*--fix/.test(deliver));
   assert.ok(!deliver.includes('builder exits 2'));
 });
@@ -95,29 +84,34 @@ test('review roles use the prepared-context CLI and preserve the integrator in-p
   assert.match(step5, /createCodexDeliveryHost\(\{[\s\S]*?role: 'integrator'/);
 });
 
-test('both supported integrator callers select v3 before legacy full-inline formatting', () => {
-  const start = step5.indexOf('**Fresh final integration contract.**');
-  const end = step5.indexOf('**Phase 41 prelaunch gate', start);
+test('both supported integrator callers use the part runner and no selector, capacity or stage authority', () => {
+  const start = step5.indexOf('**Integrator launch.**');
+  const end = step5.indexOf('**Manual dispatch and sealing.', start);
   assert.ok(start >= 0 && end > start);
   const integration = step5.slice(start, end);
   const caller = integration.match(/```javascript\n([\s\S]*?)\n\s*```/)[1];
-  assert.match(caller, /const current = prepareNativeIntegratorContext\(options, \{\s*worktree, phase: String\(phase\), review_contract: 'shipyard\.integration-review\.v3' \}\)/);
-  assert.ok(!caller.includes('prepareIntegratorContext'));
-  assert.strictEqual((caller.match(/review_contract: 'shipyard\.integration-review\.v3'/g) || []).length, 3);
+  assert.match(caller, /const current = prepareIntegratorContext\(options, \{ worktree, phase: String\(phase\) \}\)/);
   assert.match(caller, /scope: \{[\s\S]*run_id, worktree, repository: current.canonical.commonPath,[\s\S]*phase: current.phaseNumber, ticket: phaseSubject/);
+  assert.match(caller, /\.run\(\{ role: 'integrator', context: \{\} \}\)/);
   assert.match(caller, /schema: 'shipyard.claude-role-request.v1',[\s\S]*role: 'integrator', worktree, phase: String\(phase\)/);
-  for (const field of ['dispatch_id', 'stage', 'unit_id', 'index', 'receipt', 'model', 'capacity', 'input_budget'])
+  for (const field of ['review_contract', 'dispatch_id', 'stage', 'unit_id', 'index', 'receipt', 'model', 'capacity', 'input_budget'])
     assert.ok(!new RegExp('\\b' + field + '\\s*:').test(caller), `caller must not serialize ${field} authority`);
-  assert.match(integration, /Omit `options\.integrationCapacity` entirely for this production observed\s+default on both runtimes/);
-  assert.match(integration, /Supplied strict capacity resources retain their original exact\/certified/);
-  assert.match(integration, /Malformed supplied resources refuse rather than fall back to observed mode/);
-  assert.match(integration, /original receipt-pinned CLI\/session/);
-  assert.match(integration, /actual per-request usage/);
-  assert.match(integration, /overflow, compaction,[\s\S]*truncation and incomplete answers produce HOLD/);
-  assert.match(integration, /same-plan completed-unit reuse/);
-  assert.match(integration, /separate.*Codex.*Claude/s);
+  assert.ok(!/integrationCapacity|selectReviewBaseline|buildReviewImpactPacket|prepareNativeIntegratorContext/.test(integration));
+  assert.match(integration, /git merge-base --is-ancestor/);
+  assert.match(integration, /every part is its own session with its own dispatch\s+and receipt/);
+  assert.match(integration, /fresh final session/);
+  assert.match(integration, /STALE_CONTEXT/);
   assert.match(integration, /R8 INCOMPLETE/);
-  assert.match(integration, /human.*merge/s);
+  assert.match(integration, /human\s+epic-to-main merge/);
+});
+
+test('the manual integrator dispatch passes no output path because the integrator writes no file', () => {
+  const start = step5.indexOf('**Manual dispatch and sealing.');
+  const end = step5.indexOf('After the receipt, seal', start);
+  assert.ok(start >= 0 && end > start);
+  assert.ok(!/outputPath/.test(step5.slice(start, end)));
+  assert.match(step5.slice(start, end), /writes no file/);
+  assert.ok(!/capacity admission/.test(step5), 'the integrator takes no capacity admission');
 });
 
 test('restore runs after live evidence reads and before every integrator outcome branch', () => {
@@ -196,9 +190,10 @@ test('documented review argv selects project hold policy over a linked epic repo
             '<codex|claude>': 'codex', '<project-root>/.planning/graph': graphDir };
           const argv = documented.map(arg => substitutions[arg] || arg);
           const implicit = argv.slice(0, argv.indexOf('--graph'));
-          assert.strictEqual(dispatcher.build(implicit, options).graph_dir, path.join(linked, '.planning/graph'));
-          if (argv[0] === 'code-review') assert.strictEqual(dispatcher.build(argv, options).graph_dir, graphDir);
-          else assert.throws(() => dispatcher.build(argv, options), /phase code review is owed.*delivery_pipeline.code_review.*report/);
+          for (const request of [implicit, argv]) {
+            if (argv[0] === 'code-review') assert.strictEqual(dispatcher.build(request, options).graph_dir, graphDir);
+            else assert.throws(() => dispatcher.build(request, options), /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+          }
         }
       }
     } finally {
@@ -255,5 +250,17 @@ for (const outcome of ['passed', 'needs-fix', 'human-review-required']) {
   });
 }
 
-if (integratorCallerOnly && integratorCallerSelected !== 1) throw new Error('Expected exactly one integrator caller case');
+test('R-14 wording: every text that offers report says it is project-wide and deliver.md names the extend command', () => {
+  const flat = text => text.replace(/\s+/g, ' ');
+  const capability = JSON.parse(fs.readFileSync(path.join(repositoryRoot, 'capabilities/delivery-pipeline/capability.json'), 'utf8'));
+  const wholeProject = /report[`"]? applies to the whole project until it is set back to [`"]?hold|which applies to the whole project until it is set back to [`"]?hold/;
+  const opening = flat(deliver.slice(0, deliver.indexOf('## Principle'))), finale = flat(step5);
+  for (const [name, text] of [['deliver.md opening', opening], ['deliver.md phase finale', finale], ['pipeline doc', flat(pipelineDocs)],
+    ['capability description', capability.config['delivery_pipeline.code_review'].description]]) {
+    assert.match(text, wholeProject, `${name} must say report is project-wide`);
+  }
+  assert.ok((finale.match(/whole project/g) || []).length >= 2, 'the finale says it where report is introduced and where the stop is named');
+  assert.match(finale, /phase-code-review\.cjs extend --phase <N> --pr <integration-pr> --reason "<why>" --confirm extend-review-round/);
+});
+
 done();
