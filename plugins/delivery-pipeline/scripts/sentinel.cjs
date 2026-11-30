@@ -64,6 +64,8 @@ const {
   parentIsMoving: parentIsMovingIn,
   limbBaseOf: limbBaseOfIn,
   limbRemedy: limbRemedyIn,
+  diamondHoldOf: diamondHoldIn,
+  diamondHoldWhy,
 } = require(path.join(__dirname, 'parent-moving.cjs'));
 
 function currentReviewAdmission(input) {
@@ -840,6 +842,7 @@ const heldForNoCi = (checks) => noCiHold(checks, { autoMerge: AUTO_MERGE, mergeW
 // `pr.baseRefName` from the live view.
 const limbBaseOf = (id, base) => limbBaseOfIn(id, base, { tickets, state });
 const limbRemedy = (id, base, limbId) => limbRemedyIn(id, base, limbId, { tickets, state });
+const diamondHold = (id) => diamondHoldIn(id, { tickets, state });
 
 function dutyItems() {
   const items = [];
@@ -1012,6 +1015,9 @@ function dutyItems() {
           + 'Landing now would rewrite the diff that person is reading; it merges once they land theirs.'
         : `green + conform, but its base is ${cpParent} — a pre-authorized human_checkpoint PR still open. `
           + 'Nobody is reading it, but it lands first; this one follows once it does.';
+    } else if (AUTO_MERGE && s.merge_scope === 'stacked' && diamondHold(id)) {
+      item.action = 'wait-parent';
+      item.why = `green + conform, but its ${diamondHoldWhy(diamondHold(id), s.epic || (tickets[id] || {}).epic)}`;
     } else if (AUTO_MERGE && s.merge_scope === 'stacked' && heldForNoCi(c)) {
       // Ready in every other respect, and nothing verified it. `mergeOne` refuses
       // this against LIVE GitHub; the duty says so first, so the guard is not
@@ -1285,6 +1291,9 @@ function mergeOne(id) {
     if (limbId) return block(limbRemedy(id, pr.baseRefName, limbId));
   }
 
+  const hold = diamondHold(id);
+  if (hold) return block(diamondHoldWhy(hold, (state[id] || {}).epic || (tickets[id] || {}).epic));
+
   if (pr.reviewDecision === 'CHANGES_REQUESTED') return block('review decision is CHANGES_REQUESTED');
 
   // The trailer AND the head it names, both from the live view: a verdict is
@@ -1427,6 +1436,8 @@ function mergeOne(id) {
   // MERGE path, not the tick: the conveyor's tick rate is state-sync's, and a
   // merge is rare next to a round of syncing.
   const epic = s.epic || t.epic;
+  // @contract: children follow the merged branch to where it landed: the epic or an open stack branch.
+  const destination = pr.baseRefName || epic;
   if (epic) {
     // Candidates from both directions, so neither a graph without state nor
     // state without a graph edge is missed. The graph half is the fix; the state
@@ -1491,9 +1502,9 @@ function mergeOne(id) {
       }
       for (const row of rows) {
         if (row.baseRefName !== pr.headRefName) continue; // already retargeted, or never based here
-        const out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', epic], { tolerate: true });
+        const out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', destination], { tolerate: true });
         res.retargeted.push({
-          ticket: childId, pr: row.number, base: epic, from: row.from,
+          ticket: childId, pr: row.number, base: destination, from: row.from,
           ok: typeof out === 'string', error: typeof out === 'string' ? null : out.error,
         });
       }

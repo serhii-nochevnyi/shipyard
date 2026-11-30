@@ -1,9 +1,23 @@
 # Tracker projection and eligibility (read by `/shipyard:deliver`)
 
-Used only when the project enables the tracker: `jira_transitions`
-(`delivery_pipeline.jira_transitions`; `pipeline.*` is read too) maps OUR status to
-THEIR target status NAME (`pr-open:In Progress, merged:Done`) and is EMPTY by
-default; `jira_todo_statuses` gates eligibility.
+**Status sync runs only for tickets bound to a Jira issue.** A ticket is bound when
+it carries a `delivery.jira` key: decomposition's Jira export creates the issue, or a
+person links an existing one. With no bound ticket nothing is planned and nothing is
+transitioned. `pipeline.jira.enabled: false` turns the projection off.
+
+`jira_transitions` (`delivery_pipeline.jira_transitions`; `pipeline.*` is read too)
+maps OUR status to THEIR target status NAME, for example
+`pr-open:On Review, merged:Done`. Separate alternative names with `|`; the first
+offered one is used. With no map configured, the shipped map applies:
+
+| Our status | Target status names, in order of preference |
+|---|---|
+| `branched` | `In Progress` |
+| `pr-open` | `On Review`, `In Review`, `Code Review`, `Review` |
+| `merged` | `Done` |
+
+A configured map replaces the shipped one entirely, so a status it leaves out is not
+projected. `jira_todo_statuses` gates eligibility.
 
 **Tracker eligibility is opt-in by status NAME.** `jira_todo_statuses`
 (`delivery_pipeline.jira_todo_statuses`) is a comma-separated allowlist such as
@@ -27,14 +41,31 @@ complete status-plus-assignee observation from the same generation. A missing
 tracker answer is retained as `unknown`, never fabricated into a To Do/unassigned
 pair.
 
-Each emitted item carries `{ticket, key, from, to, target_status, ts}`: `to` is OUR
-status (`pending`, `branched`, `pr-open`, `merged`), `target_status` is THEIR status
-NAME off the map, `ts` is the driving `status_change`'s own timestamp. For EACH item:
+Each emitted item carries `{ticket, key, from, to, target_status, target_statuses, later_statuses, ts}`:
+`to` is OUR status (`pending`, `branched`, `pr-open`, `merged`), `target_statuses` are
+THEIR status NAMES off the map in order of preference (`target_status` is the
+first), and `ts` is the driving `status_change`'s own timestamp. For EACH item:
 
-1. Ask the connected tracker MCP for the issue's available transitions (e.g.
-   `getTransitionsForJiraIssue`); no hand-rolled REST.
-2. **Match on the TARGET STATUS, never on the transition's own name**, then
-   transition **by that ID** (the only argument every MCP variant takes).
+1. Read the issue's current status (`getJiraIssue`, `fields.status.name` and
+   `fields.status.statusCategory.key`).
+   - **Already there.** The current name equals one of `target_statuses`, ignoring
+     case. Record it without a transition and move on:
+
+     ```bash
+     node ${CLAUDE_PLUGIN_ROOT}/scripts/jira-project.cjs record --already <T> <KEY> \
+       --to <the item's "to"> --status "<the current status name>"
+     ```
+   - **The tracker is ahead.** The current name is one of `later_statuses` (the
+     targets of our later statuses), or the current category is `done` and the name
+     is not a target. Never move an issue backwards or out of a finished status.
+     Report it with `--unreachable` and `--current "<the current status name>"`
+     (step 4).
+2. Ask the connected tracker MCP for the issue's available transitions (e.g.
+   `getTransitionsForJiraIssue`); no hand-rolled REST. **Match on the TARGET STATUS
+   NAME, never on the transition's own name and never on a status category**: take
+   the first of `target_statuses` that an offered transition lands on, ignoring
+   case. Then transition **by that ID** (the only argument every MCP variant
+   takes).
 3. **Record it, with the id as the evidence** (use the `to` of the item actually
    performed; this alone advances the watermark and journals `jira_transition`; a
    report with no id is refused and an unrecorded transition is projected again):
@@ -52,7 +83,8 @@ NAME off the map, `ts` is the driving `status_change`'s own timestamp. For EACH 
    ```
 5. Never pass a comment through the transition (it may be dropped silently while
    the transition reports success); comments, worklogs and the phase Epic issue
-   are out of scope. No tracker MCP connected, or the map empty → skip with ONE line.
+   are out of scope. No tracker MCP connected, or no item planned → skip with ONE
+   line.
 
 ## Eligibility read (only when `jira_todo_statuses` is non-empty)
 

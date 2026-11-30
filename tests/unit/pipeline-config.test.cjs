@@ -539,9 +539,9 @@ test('an unknown entry field is dropped rather than carried into the agent file'
   assert.ok(warnings.some((w) => /reasoning/.test(w)), warnings.join('; '));
 });
 
-suite('jira_transitions — the status map, whose empty default means OFF');
+suite('jira_transitions — the status map, whose empty default selects the shipped map');
 
-test('no config → an empty map and NO warning: the projection is off', () => {
+test('no config → an empty map and NO warning: the projection uses the shipped map', () => {
   const { config, warnings } = withConfig(undefined);
   assert.deepStrictEqual(config.jira_transitions, {});
   assert.deepStrictEqual(warnings, []);

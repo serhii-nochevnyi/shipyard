@@ -133,7 +133,10 @@ function limbRemedy(id, base, limbId, ctx = {}) {
   const s = ((state || {})[id]) || {};
   const t = ((tickets || {})[id]) || {};
   const repo = s.repo || null;
-  const epicOf = s.epic || t.epic;
+  const epic = s.epic || t.epic;
+  const { cascadeCarrier } = require('./diamond-parents.cjs');
+  const landing = epic ? cascadeCarrier(limbId, tickets || {}, state || {}, epic) : {};
+  const epicOf = landing.branch || epic;
   return `base "${base}" is ${limbId}, whose ticket is already MERGED — the branch survives the squash but ` +
     `its content is in ${epicOf || 'the epic'}, so landing here would strand this work on a limb nothing merges ` +
     `onward (PR #52). Retarget it${epicOf ? ` onto ${epicOf}` : ''} and bring the base in, then it lands: ` +
@@ -141,4 +144,15 @@ function limbRemedy(id, base, limbId, ctx = {}) {
     `then \`base-merge.cjs ${id} --worktree <p> --base ${epicOf || '<epic>'}\`, push.`;
 }
 
-module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy };
+function diamondHoldOf(id, ctx = {}) {
+  const { diamondHold } = require('./diamond-parents.cjs');
+  return diamondHold(id, ctx.tickets, ctx.state);
+}
+
+function diamondHoldWhy(hold, epic) {
+  const via = hold.via && hold.via !== hold.parent ? ` (carried by ${hold.via})` : '';
+  return `non-primary parent ${hold.parent}${via} is not in ${epic || 'the epic'} yet (${hold.reason}) — `
+    + 'merging now would carry its unreviewed work into this stack. It merges once that parent lands.';
+}
+
+module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy };

@@ -126,19 +126,60 @@ test('pipeline.jira.enabled: false yields nothing, and says so as a REASON not a
   assert.deepEqual(cli.json.items, []);
 });
 
-test('the EMPTY MAP is the default, and the default is off', () => {
+test('an EMPTY MAP applies the default map to tickets bound to a Jira key', () => {
   const p = project({
-    tickets: { 'T-20-01': 'SHIP-1' },
-    journal: [sc('T-20-01', 'pending', 'merged', '2026-09-07T19:35:52.586Z', 44)],
-    config: {},   // no jira_transitions at all
+    tickets: { 'T-20-01': 'SHIP-1', 'T-20-02': 'SHIP-2', 'T-20-03': 'SHIP-3' },
+    journal: [
+      sc('T-20-01', 'pending', 'branched', '2026-09-07T19:35:50.000Z'),
+      sc('T-20-02', 'branched', 'pr-open', '2026-09-07T19:35:51.000Z', 43),
+      sc('T-20-03', 'pr-open', 'merged', '2026-09-07T19:35:52.586Z', 44),
+    ],
+    config: {},
   });
   const out = plan(p);
-  assert.deepEqual(out.items, []);
+  assert.equal(out.enabled, true);
+  assert.equal(out.map_source, 'default');
   assert.deepEqual(out.warnings, [], 'an unconfigured project must not be warned at, once a round, forever');
-  assert.deepEqual(out.configuration_hint.pipeline.jira_transitions, { branched: 'In progress', 'pr-open': 'On review', merged: 'Done' });
+  assert.deepEqual(out.items.map((i) => [i.ticket, i.target_statuses]), [
+    ['T-20-01', ['In Progress']],
+    ['T-20-02', ['On Review', 'In Review', 'Code Review', 'Review']],
+    ['T-20-03', ['Done']],
+  ]);
+  assert.equal(out.items[1].target_status, 'On Review');
+  assert.deepEqual(out.items[0].later_statuses, ['On Review', 'In Review', 'Code Review', 'Review', 'Done'],
+    'an issue a person already moved further must be reported as ahead, never moved back');
+  assert.deepEqual(out.items[2].later_statuses, []);
   const cli = run(graphOf(p), ['plan', '--json']);
   assert.equal(cli.status, 0);
   assert.equal(cli.stderr, '');
+  assert.equal(cli.json.items.length, 3);
+});
+
+test('no ticket bound to a Jira key means nothing is projected, even with the default map', () => {
+  const p = project({
+    tickets: { 'T-20-01': null },
+    journal: [sc('T-20-01', 'pending', 'merged', '2026-09-07T19:35:52.586Z', 44)],
+    config: {},
+  });
+  const out = plan(p);
+  assert.deepEqual(out.items, []);
+  assert.match(out.reason, /no ticket carries a jira key/);
+  assert.deepEqual(out.warnings, []);
+});
+
+test('a configured map replaces the default wholesale', () => {
+  const p = project({
+    tickets: { 'T-20-01': 'SHIP-1', 'T-20-02': 'SHIP-2' },
+    journal: [
+      sc('T-20-01', 'pending', 'branched', '2026-09-07T19:35:50.000Z'),
+      sc('T-20-02', 'pr-open', 'merged', '2026-09-07T19:35:52.586Z', 44),
+    ],
+    config: { jira_transitions: { merged: 'Closed|Done' } },
+  });
+  const out = plan(p);
+  assert.equal(out.map_source, 'configured');
+  assert.deepEqual(out.items.map((i) => [i.ticket, i.target_statuses]), [['T-20-02', ['Closed', 'Done']]],
+    'branched is unmapped in the configured map, so the default must not fill it in');
 });
 
 test('an INVALID config projects nothing and DOES say why (ADR-004 D2)', () => {
@@ -218,7 +259,7 @@ test('the emitted item carries exactly what the acting half needs', () => {
     journal: [sc('T-24-05', 'pr-open', 'merged', '2026-09-07T19:35:52.586Z', 44)],
   });
   const [item] = plan(p).items;
-  assert.deepEqual(Object.keys(item).sort(), ['from', 'key', 'target_status', 'ticket', 'to', 'ts']);
+  assert.deepEqual(Object.keys(item).sort(), ['from', 'key', 'later_statuses', 'target_status', 'target_statuses', 'ticket', 'to', 'ts']);
   assert.deepEqual(
     { ticket: item.ticket, key: item.key, from: item.from, to: item.to, target_status: item.target_status },
     { ticket: 'T-24-05', key: 'SHIP-5', from: 'pr-open', to: 'merged', target_status: 'Done' }
@@ -886,6 +927,61 @@ test('reported target status must agree with the performed pending item', () => 
   assert.match(result.stderr, /target status/);
   assert.equal(raw(g, STORE), null);
   assert.equal(raw(g, JOURNAL), before);
+});
+
+test('a reported status matches any target name, case-insensitively, and is recorded as the target spelling', () => {
+  const p = project({
+    tickets: { 'T-24-06': 'SHIP-6' },
+    journal: [sc('T-24-06', 'branched', 'pr-open', '2026-09-07T19:35:52.586Z', 44)],
+    config: {},
+  });
+  const g = graphOf(p);
+  const result = run(g, ['record', 'T-24-06', 'SHIP-6', '--to', 'pr-open', '--transition-id', '71', '--status', 'code review']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(storeOf(g).tickets['T-24-06'].status, 'Code Review');
+  assert.equal(storeOf(g).tickets['T-24-06'].transition_id, '71');
+});
+
+test('--already advances the watermark on the observed status with no transition id', () => {
+  const g = graphOf(pending({ config: {} }));
+  const result = run(g, ['record', '--already', 'T-24-05', 'SHIP-5', '--to', 'merged', '--status', 'done']);
+  assert.equal(result.status, 0, result.stderr);
+  const rec = storeOf(g).tickets['T-24-05'];
+  assert.deepEqual([rec.projected_to, rec.status, rec.transition_id, rec.already_at_target], ['merged', 'Done', null, true]);
+  const [event] = events(g, 'jira_transition');
+  assert.equal(event.already_at_target, true);
+  assert.equal(event.transition_id, null);
+  assert.deepEqual(plan({ graph: g }).items, [], 'an issue already at its target is not offered again');
+});
+
+test('--already refuses a transition id, a missing status and a status that is not a target', () => {
+  for (const args of [
+    ['--transition-id', '31', '--status', 'Done'],
+    [],
+    ['--status', 'Deployed on RC'],
+  ]) {
+    const g = graphOf(pending({ config: {} }));
+    const before = raw(g, JOURNAL);
+    const result = run(g, ['record', '--already', 'T-24-05', 'SHIP-5', '--to', 'merged', ...args]);
+    assert.notEqual(result.status, 0, `accepted ${args.join(' ')}`);
+    assert.equal(raw(g, STORE), null);
+    assert.equal(raw(g, JOURNAL), before);
+  }
+});
+
+test('--unreachable keeps the tracker-ahead current status and leaves the watermark unmoved', () => {
+  const p = project({
+    tickets: { 'T-24-06': 'SHIP-6' },
+    journal: [sc('T-24-06', 'branched', 'pr-open', '2026-09-07T19:35:52.586Z', 44)],
+    config: {},
+  });
+  const g = graphOf(p);
+  const result = run(g, ['record', '--unreachable', 'T-24-06', 'SHIP-6', '--to', 'pr-open', '--current', 'Done']);
+  assert.equal(result.status, 0, result.stderr);
+  const store = storeOf(g);
+  assert.equal(store.unreachable['T-24-06'].current, 'Done');
+  assert.equal(store.tickets['T-24-06'], undefined);
+  assert.deepEqual(plan({ graph: g }).items, [], 'the report suppresses the item until the board moves');
 });
 
 done();

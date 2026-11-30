@@ -220,11 +220,13 @@ case "$cmd" in
     fi
     diamond_epic=""
     diamond_parents=""
+    diamond_cascade=""
     if [[ -f "$graph_dir/tickets.json" ]] && node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.exit(j.tickets && j.tickets[process.argv[2]] ? 0 : 1)' "$graph_dir/tickets.json" "$ticket" 2>/dev/null; then
       proof_args+=(--ticket "$ticket" --graph "$graph_dir")
       diamond_json="$(node "$diamond_script" non-primary "$ticket" --graph "$graph_dir" --json)"
       diamond_parents="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).non_primary.join(", ")))')"
       diamond_epic="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).epic||""))')"
+      diamond_cascade="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write((JSON.parse(s).cascade||[]).join("\n")))')"
     fi
     diamond_reuse_warning() {
       local ref="$1"
@@ -324,6 +326,22 @@ case "$cmd" in
           exit 13
         fi
         echo "base-merged $diamond_epic (${epic_sha:0:7}) — non-primary parents $diamond_parents are in this tree" >&2
+        while IFS= read -r carrier; do
+          [[ -n "$carrier" ]] || continue
+          if ! carrier_sha="$(git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$carrier^{commit}")"; then
+            discard_fresh
+            echo "diamond child $ticket needs origin/$carrier to cascade from a non-primary parent, and it does not resolve — nothing was created" >&2
+            exit 13
+          fi
+          if ! git -C "$wt_dir" merge --no-ff --no-edit -m "Merge $carrier into $branch" "$carrier_sha" 1>&2 2>/dev/null; then
+            conflicts="$(git -C "$wt_dir" diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
+            git -C "$wt_dir" merge --abort 1>&2 2>/dev/null || true
+            discard_fresh
+            echo "diamond child $ticket: merging origin/$carrier conflicts in ${conflicts:-unknown paths} — nothing was created" >&2
+            exit 13
+          fi
+          echo "cascade-merged $carrier (${carrier_sha:0:7}) — the PR merges only after its non-primary parent lands in $diamond_epic" >&2
+        done <<< "$diamond_cascade"
       fi
     fi
     echo "$wt_dir"

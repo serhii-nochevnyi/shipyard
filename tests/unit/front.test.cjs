@@ -684,6 +684,47 @@ test('a non-checkpoint parent holds the child too — as waiting.parent, not as 
   assert.ok(/\bP\b/.test(f.why.C), f.why.C);
 });
 
+suite('front — a cascaded diamond child merges only after its non-primary parent lands');
+
+const dmTickets = (over = {}) => ({
+  P: { phase: '01', branch: 'ticket/P', epic: 'epic/01-x' },
+  Q: { phase: '01', branch: 'ticket/Q', epic: 'epic/01-x', ...over },
+  C: { phase: '01', branch: 'ticket/C', epic: 'epic/01-x', depends_on: ['P', 'Q'], primary_parent: 'P' },
+});
+const dmState = (q) => ({
+  P: { status: 'merged', pr: 1, merged_into: 'epic/01-x', branch: 'ticket/P' },
+  Q: { pr: 2, branch: 'ticket/Q', checks: checks(), ...q },
+  C: { ...landed, pr: 3, branch: 'ticket/C', epic: 'epic/01-x' },
+});
+
+test('a green child whose non-primary parent is still open waits behind it', () => {
+  const f = computeFront(dmTickets(), dmState({ status: 'pr-open' }), { autoMerge: true });
+  assert.deepStrictEqual(f.actionable.merge, [], 'the front must not offer what the guard refuses');
+  assert.deepStrictEqual(f.waiting.parent, ['C']);
+  assert.strictEqual(f.parent_of.C, 'Q');
+  assert.ok(/non-primary parent Q/.test(f.why.C), f.why.C);
+});
+
+test('a parent carried by an open branch is waited for through that carrier', () => {
+  const t = { ...dmTickets(), R: { phase: '01', branch: 'ticket/R', epic: 'epic/01-x' } };
+  const st = { ...dmState({ status: 'merged', merged_into: 'ticket/R' }), R: { status: 'pr-open', pr: 4, branch: 'ticket/R', checks: checks() } };
+  const f = computeFront(t, st, { autoMerge: true });
+  assert.deepStrictEqual(f.waiting.parent, ['C']);
+  assert.strictEqual(f.parent_of.C, 'R');
+  assert.ok(/carried by R/.test(f.why.C), f.why.C);
+});
+
+test('a non-primary parent behind a person holds the child as waiting.human', () => {
+  const f = computeFront(dmTickets({ human_checkpoint: true }), dmState({ status: 'pr-open' }), { autoMerge: true });
+  assert.deepStrictEqual(f.waiting.parent, []);
+  assert.deepStrictEqual(f.waiting.human, ['C']);
+});
+
+test('once the non-primary parent is in the epic the child is a merge again', () => {
+  const f = computeFront(dmTickets(), dmState({ status: 'merged', merged_into: 'epic/01-x' }), { autoMerge: true });
+  assert.deepStrictEqual(f.actionable.merge, ['C']);
+});
+
 suite('front — a parent that is still moving is a bucket, not work');
 
 // D4. The guard's `wait-parent` had no counterpart on the board, so a held child

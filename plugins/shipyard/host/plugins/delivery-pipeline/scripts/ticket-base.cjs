@@ -58,6 +58,16 @@ function mergedParentBase(row, board, parentState) {
   return !nonEmpty(row.epic) || parentState.merged_into === row.epic ? parentState.merged_into : null;
 }
 
+// @contract: a parent merged into an open stack branch lands where that branch lives.
+function stackLanding(parentId, row, tickets, stateMap) {
+  const into = stateMap[parentId] && stateMap[parentId].merged_into;
+  if (!nonEmpty(into) || into === row.epic) return null;
+  if (!Object.values(tickets).some((o) => object(o) && o.branch === into && repoOf(o) === repoOf(row))) return null;
+  const { cascadeCarrier } = require('./diamond-parents.cjs');
+  const landing = cascadeCarrier(parentId, tickets, stateMap, row.epic);
+  return landing.branch || (landing.landed ? row.epic : null);
+}
+
 function rootTicketBase(row, board) {
   return retiredEpicBase(row, board) || row.pr_base;
 }
@@ -90,14 +100,15 @@ function resolveTicketBase({ ticket, requestedBase, graph, state }) {
 
   const parentId = typeof row.primary_parent === 'string' ? row.primary_parent : null;
   const parent = parentId && graph.tickets[parentId];
-  const parentState = parentId && (object(state) && object(state.tickets) ? state.tickets : state)[parentId];
+  const stateMap = object(state) && object(state.tickets) ? state.tickets : state;
+  const parentState = parentId && stateMap[parentId];
   if (parentId && object(parent) && repoOf(parent) === repoOf(row)) {
     if (parent.branch !== row.pr_base || !object(parentState) || parentState.branch !== parent.branch) {
       throw refusal('BOARD_MISMATCH', `ticket ${ticket} primary parent differs between the graph and delivery board`);
     }
     if (parentState.status === 'merged') {
       if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
-          || board.base !== mergedParentBase(row, board, parentState)) {
+          || board.base !== (stackLanding(parentId, row, graph.tickets, stateMap) || mergedParentBase(row, board, parentState))) {
         throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
       }
     } else if (parentState.status === 'branched' || parentState.status === 'pr-open') {

@@ -1028,6 +1028,33 @@ test('the parent has MERGED → the SAME PR is refused, and the refusal is a com
   assert.ok(!('reachability' in r), `nothing was merged, so nothing is asserted about the epic: ${JSON.stringify(r.reachability)}`);
 });
 
+const dmTickets = {
+  'T-DM-P': { phase: '21', branch: 'ticket/T-DM-P', epic: 'epic/21-x' },
+  'T-DM-Q': { phase: '21', branch: 'ticket/T-DM-Q', epic: 'epic/21-x' },
+  'T-DM-C': { phase: '21', branch: 'ticket/T-DM-C', epic: 'epic/21-x', depends_on: ['T-DM-P', 'T-DM-Q'], primary_parent: 'T-DM-P' },
+};
+const dmState = (qStatus) => ({
+  'T-DM-P': { status: 'merged', pr: 31, merged_into: 'epic/21-x', branch: 'ticket/T-DM-P' },
+  'T-DM-Q': { ...openGreen(32, 'ticket/T-DM-Q', 'epic/21-x'), status: qStatus, ...(qStatus === 'merged' ? { merged_into: 'epic/21-x' } : {}) },
+  'T-DM-C': openGreen(33, 'ticket/T-DM-C', 'epic/21-x'),
+});
+const dmEnv = () => onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-DM-C', STUB_PR: '33' });
+
+test('a cascaded diamond child is refused until its non-primary parent lands, and duty says wait-parent', () => {
+  const root = project({ tickets: dmTickets, state: dmState('pr-open'), config: epicConfig });
+  const r = JSON.parse(run(root, ['merge', 'T-DM-C', '--json'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(r.merged, false);
+  assert.ok(/non-primary parent T-DM-Q/.test(r.blockers.join('; ')), r.blockers.join('; '));
+  const byId = Object.fromEntries(JSON.parse(run(root, ['duty', '--json']).stdout).items.map((i) => [i.ticket, i]));
+  assert.strictEqual(byId['T-DM-C'].action, 'wait-parent', byId['T-DM-C'].why);
+});
+
+test('the same child is mergeable once its non-primary parent is in the epic', () => {
+  const root = project({ tickets: dmTickets, state: dmState('merged'), config: epicConfig });
+  const r = JSON.parse(run(root, ['merge', 'T-DM-C', '--json', '--dry-run'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
+});
+
 test('duty does not hand out a merge the gate above would refuse', () => {
   // Found by arch-review on this same ticket: the gate above refuses a limb
   // base, but `dutyItems()` had no matching arm, so it kept answering `merge`
@@ -1664,6 +1691,30 @@ const cascadeMerge = (root, log, env) => JSON.parse(run(root, ['merge', 'T-P', '
     STUB_BASE: 'epic/24-x', STUB_HEAD: env.STUB_PARENT_HEAD || 'ticket/T-P', STUB_PR: '9', STUB_LOG: log, ...env,
   }),
 }).stdout).results[0];
+
+test('children of a parent merged into an open ticket branch follow it there, not to the epic', () => {
+  const log = logFile('cascade-stack');
+  const root = project({
+    tickets: {
+      'T-D': { phase: 24, branch: 'ticket/T-D', epic: 'epic/24-x' },
+      'T-P': { phase: 24, branch: 'ticket/T-P', epic: 'epic/24-x', primary_parent: 'T-D' },
+      'T-C': { phase: 24, branch: 'ticket/T-C', epic: 'epic/24-x', primary_parent: 'T-P' },
+    },
+    state: {
+      'T-D': inPhase(8, 'ticket/T-D', 'epic/24-x', 'epic/24-x'),
+      'T-P': inPhase(9, 'ticket/T-P', 'ticket/T-D', 'epic/24-x'),
+      'T-C': { status: 'branched', branch: 'ticket/T-C', epic: 'epic/24-x', ready: true },
+    },
+    config: epicConfig,
+  });
+  const r = JSON.parse(run(root, ['merge', 'T-P', '--json'], {
+    env: onPath(stubGh(), { STUB_BASE: 'ticket/T-D', STUB_HEAD: 'ticket/T-P', STUB_PR: '9', STUB_LOG: log,
+      STUB_CHILD_PRS: JSON.stringify([{ number: 78, baseRefName: 'ticket/T-P' }]) }),
+  }).stdout).results[0];
+  assert.strictEqual(r.merged, true, (r.blockers || []).join('; '));
+  assert.deepStrictEqual(r.retargeted.map((x) => [x.ticket, x.pr, x.base]), [['T-C', 78, 'ticket/T-D']]);
+  assert.ok(/pr edit 78 --base ticket\/T-D/.test(callsIn(log).join('\n')), callsIn(log).join('\n'));
+});
 
 test('a child whose PR the board has never seen is retargeted from the live query', () => {
   // As far as the board knows T-C is only branched — its PR is younger than the

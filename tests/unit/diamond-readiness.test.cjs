@@ -97,18 +97,26 @@ function run(fx, prs, branches) {
   return { r, state };
 }
 
-suite('state-sync — a diamond child waits for its non-primary parents to land in the epic');
+suite('state-sync — a diamond child cascades from live non-primary parent branches');
 
-test('(a) both parents branched: blocked on T-90-02 with a reason naming it, T-90-01 and the epic', () => {
-  const { r, state } = run(fixture(), [], [B(1), B(2)]);
+test('(a) both parents branched: ready, and T-90-02\'s branch is cascade-merged in', () => {
+  const { state } = run(fixture(), [], [B(1), B(2)]);
+  const s = state['T-90-03'];
+  assert.equal(s.ready, true, JSON.stringify(s));
+  assert.equal(s.base, B(1));
+  assert.equal(s.base_merge, EPIC);
+  assert.deepEqual(s.cascade_merge, [B(2)]);
+  assert.match(s.base_reason, /cascade: T-90-02 via ticket\/T-90-02-t merged in now/);
+  assert.match(s.base_reason, /merges only after T-90-02 land in epic\/90-diamond/);
+});
+
+test('(a2) a pending non-primary parent still blocks: there is no branch to cascade from', () => {
+  const { state } = run(fixture(), [], [B(1)]);
   const s = state['T-90-03'];
   assert.equal(s.ready, false);
   assert.deepEqual(s.blocked_by, ['T-90-02']);
-  const why = s.blocked_reasons['T-90-02'];
-  assert.match(why, /T-90-02/);
-  assert.match(why, /T-90-01/);
-  assert.ok(why.includes(EPIC), why);
-  assert.ok(r.stdout.includes(`T-90-03 ← awaiting T-90-02 (${why})`), r.stdout);
+  assert.equal(s.blocked_reasons['T-90-02'], 'parent has no branch yet (nothing to cascade from)');
+  assert.equal(s.cascade_merge, undefined);
 });
 
 test('(b) T-90-02 merged into the epic: ready, base is T-90-01\'s branch, base_merge is the epic', () => {
@@ -121,12 +129,21 @@ test('(b) T-90-02 merged into the epic: ready, base is T-90-01\'s branch, base_m
   assert.match(s.base_reason, /merges epic\/90-diamond in for non-primary parent\(s\) T-90-02/);
 });
 
-test('(c) T-90-02 merged into T-90-04\'s open branch waits; ready once T-90-04 lands in the epic', () => {
+test('(c) T-90-02 merged into T-90-04\'s open branch cascades from that carrier; no carrier once T-90-04 lands', () => {
   const open = run(fixture(), [pr(2, 2, 'MERGED', B(4)), pr(4, 4, 'OPEN', EPIC)], [B(1), B(4)]);
-  assert.equal(open.state['T-90-03'].ready, false);
-  assert.deepEqual(open.state['T-90-03'].blocked_by, ['T-90-02']);
+  assert.equal(open.state['T-90-03'].ready, true, JSON.stringify(open.state['T-90-03']));
+  assert.deepEqual(open.state['T-90-03'].cascade_merge, [B(4)]);
   const landed = run(fixture(), [pr(2, 2, 'MERGED', B(4)), pr(4, 4, 'MERGED', EPIC)], [B(1)]);
   assert.equal(landed.state['T-90-03'].ready, true, JSON.stringify(landed.state['T-90-03']));
+  assert.equal(landed.state['T-90-03'].cascade_merge, undefined);
+});
+
+test('(c2) a carrier that merged into an unknown branch is not a cascade source', () => {
+  const { state } = run(fixture(), [pr(2, 2, 'MERGED', 'feature/elsewhere')], [B(1)]);
+  const s = state['T-90-03'];
+  assert.equal(s.ready, false);
+  assert.deepEqual(s.blocked_by, ['T-90-02']);
+  assert.match(s.blocked_reasons['T-90-02'], /neither epic\/90-diamond nor a same-phase ticket branch/);
 });
 
 test('(d) T-90-01 pending keeps the existing no-branch blocker', () => {
@@ -157,6 +174,42 @@ test('(g) a second parent in another repository is not a diamond: the cross-repo
   assert.ok(s.blocked_by.includes('T-90-02'));
   assert.match(s.blocked_reasons['T-90-02'], /^cross-repo parent in other\/repo must be MERGED first/);
   assert.ok(!/non-primary/.test(s.blocked_reasons['T-90-02']));
+});
+
+suite('state-sync — a child of a parent merged into an open ticket branch keeps that branch as its base');
+
+function chain() {
+  return {
+    epics: { 90: { branch: EPIC } },
+    tickets: {
+      'T-90-01': row(1, []),
+      'T-90-04': row(4, []),
+      'T-90-05': row(5, ['T-90-01'], { primary_parent: 'T-90-01' }),
+    },
+    mode: 'epic-stacked',
+  };
+}
+
+test('(g) parent merged into an open ticket branch: the child base is that branch, not the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4)), pr(4, 4, 'OPEN', EPIC)], [B(4)]);
+  const s = state['T-90-05'];
+  assert.equal(state['T-90-01'].merged_into, B(4));
+  assert.equal(s.base, B(4), s.base_reason);
+  assert.match(s.base_reason, /MERGED into ticket\/T-90-04-t, whose ticket T-90-04 is still pr-open/);
+  assert.equal(s.ready, true, JSON.stringify(s));
+});
+
+test('(h) once the destination ticket lands in the epic, the child base is the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4)), pr(4, 4, 'MERGED', EPIC)], []);
+  assert.equal(state['T-90-05'].base, EPIC, state['T-90-05'].base_reason);
+});
+
+test('(i) a destination ticket that cannot be traced blocks instead of guessing the epic', () => {
+  const { state } = run(chain(), [pr(1, 1, 'MERGED', B(4))], []);
+  const s = state['T-90-05'];
+  assert.equal(s.ready, false);
+  assert.ok(s.blocked_by.includes('T-90-01'), JSON.stringify(s));
+  assert.match(s.blocked_reasons['T-90-01'], /cannot be traced/);
 });
 
 done();
