@@ -329,6 +329,28 @@ test('a bot comment older than the head commit is not live feedback', () => {
   assert.strictEqual(out.bot_comments_before_head, 1);
 });
 
+const commandReply = (summary) => '<!-- coderabbit-ai-generated:v1 --> <!-- This is an auto-generated reply by CodeRabbit --> '
+  + '<!-- CodeRabbit review command invocation: v2:3c5dca0faa2ad81e562ee578b26e099bf09aac83d8976dd6bf834866011aaeca --> '
+  + '<details><summary>' + summary + '</summary></details>';
+
+test('CodeRabbit replies to a review command are not feedback, a real CodeRabbit comment still is', () => {
+  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
+    comment('coderabbitai[bot]', AFTER, commandReply('Action performed')),
+    comment('coderabbitai[bot]', AFTER, commandReply('Action not completed')),
+    comment('coderabbitai[bot]', AFTER, '<!-- coderabbit-ai-generated:v1 --> <!-- CodeRabbit review command invocation: v2:1d2373fdfd46b21b8a25c3a0c3ddd3833b3664e258dcee07598ef5c2d6aaf13b --> I received your request.'),
+    comment('coderabbitai[bot]', AFTER, 'round 4: this null check is unreachable'),
+  ]) }));
+  assert.deepStrictEqual(out.bot_comments.map((c) => c.body), ['round 4: this null check is unreachable'],
+    JSON.stringify(out.bot_comments));
+});
+
+test('the review command marker from anyone other than CodeRabbit stays feedback', () => {
+  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
+    comment('copilot-pull-request-reviewer[bot]', AFTER, commandReply('Action performed')),
+  ]) }));
+  assert.strictEqual(out.bot_comment_count, 1);
+});
+
 test('--no-since-head restores the whole history for a human who asks for it', () => {
   const out = json(run(['feedback', '27', '--no-since-head'], twoRounds));
   assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [BEFORE, AFTER]);

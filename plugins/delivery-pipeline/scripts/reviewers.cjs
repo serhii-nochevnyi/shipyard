@@ -110,6 +110,9 @@ const COPILOT_BOT = 'copilot-pull-request-reviewer[bot]';
 const REVIEW_MARKER = '@coderabbitai full review';
 
 const isCodeRabbit = (login) => String(login || '').toLowerCase().startsWith(CODERABBIT);
+const REVIEW_COMMAND_REPLY = /<!--\s*CodeRabbit review command invocation:\s*v\d+:[0-9a-f]+\s*-->/;
+// @contract: CodeRabbit's reply to a review command reports that command; it is never review feedback.
+const isReviewCommandReply = (login, body) => isCodeRabbit(login) && REVIEW_COMMAND_REPLY.test(String(body || ''));
 const isCopilot = (login) => String(login || '').toLowerCase().startsWith('copilot');
 
 // @contract: built-in bot identities remain active even with an explicit empty list.
@@ -569,7 +572,8 @@ const headAt = headCommitAt();
 const allBotComments = issueComments
   .filter((c) => isBot(c.user && c.user.login))
   // our own re-review asks are echoed back by nobody, but keep the filter honest
-  .filter((c) => !String(c.body || '').includes(REVIEW_MARKER));
+  .filter((c) => !String(c.body || '').includes(REVIEW_MARKER))
+  .filter((c) => !isReviewCommandReply(c.user && c.user.login, c.body));
 const liveBotComments = headAt === null
   ? allBotComments
   : allBotComments.filter((c) => at(c.created_at) >= headAt);

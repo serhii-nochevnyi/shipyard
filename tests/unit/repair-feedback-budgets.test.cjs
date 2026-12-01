@@ -2,7 +2,7 @@
 
 const path = require('node:path');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
-const { completeRepairFeedback } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'codex-delivery-host.cjs'));
+const { completeRepairFeedback, normalizedRepairFeedback } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'codex-delivery-host.cjs'));
 
 const PREPARED = { repo: 'fixture/repository', commit: { worktree: '/unused-read-only-fixture' } };
 const author = { login: 'coderabbitai', id: 'BOT_1' };
@@ -122,6 +122,22 @@ test('a duplicated comment identity still refuses', () => {
   };
   const error = overflow(() => completeRepairFeedback(gh, PREPARED, 873));
   assert.equal(error && error.code, 'REPAIR_FEEDBACK_INVALID');
+});
+
+suite('the actionable set — a CodeRabbit reply to a review command needs no disposition');
+
+test('CodeRabbit command replies stay in the complete inventory but leave the actionable set', () => {
+  const marker = '<!-- CodeRabbit review command invocation: v2:3c5dca0faa2ad81e562ee578b26e099bf09aac83d8976dd6bf834866011aaeca -->';
+  const item = (id, kind, author, body) => ({ kind, id, body, body_sha256: 'x', author, author_id: null });
+  const inventory = [
+    item('ack-1', 'comment', 'coderabbitai', '<!-- This is an auto-generated reply by CodeRabbit -->\n' + marker + '\nFull review finished.'),
+    item('ack-2', 'comment', 'coderabbitai', marker + '\nI received your request.'),
+    item('finding', 'comment', 'coderabbitai', 'Actionable comments posted: 2'),
+    item('spoof', 'comment', 'someone', marker + '\nplease fix the race in sync()'),
+    item('thread-reply', 'thread-comment', 'coderabbitai', marker),
+  ];
+  const result = normalizedRepairFeedback({}, { inventory }, { history: [] }, {});
+  assert.deepEqual(result.inventory.map((entry) => entry.id), ['finding', 'spoof', 'thread-reply']);
 });
 
 done();
