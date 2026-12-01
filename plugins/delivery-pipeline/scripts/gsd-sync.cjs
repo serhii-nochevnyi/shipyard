@@ -1011,13 +1011,21 @@ function generatedFileContent(file, expected, { adoptNative = false } = {}) {
   return { file, existing, expected, adopted };
 }
 
-function findObsoleteGeneratedFiles(expected, { prune = true } = {}) {
+function leasedPhaseDirs(dirNames) {
+  const { activePhaseLease, sharedPlanningWriterRoot } = require('./planning-writer-lease.cjs');
+  const stateRoot = sharedPlanningWriterRoot();
+  return new Set(dirNames.filter((dirName) =>
+    activePhaseLease({ worktree: ROOT, phaseDir: path.join(PHASES_DIR, dirName), stateRoot })));
+}
+
+function findObsoleteGeneratedFiles(expected, { prune = true, leased = new Set() } = {}) {
   if (!prune) return [];
   const expectedSet = new Set(expected.map((file) => path.resolve(file)));
   const obsolete = [];
   const candidates = [];
   if (fs.existsSync(PHASES_DIR)) {
     for (const dirName of listPhaseDirs()) {
+      if (leased.has(dirName)) continue;
       const dir = path.join(PHASES_DIR, dirName);
       for (const name of fs.readdirSync(dir)) {
         if (!/-SUMMARY\.md$|-UAT\.md$|-VERIFICATION\.md$/.test(name)) continue;
@@ -1169,15 +1177,20 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
     ['requirements', requirementsFp],
     ['roadmap', roadmapBlockFp],
   ].sort((a, b) => a[0].localeCompare(b[0])));
+  // @invariant: no phase file is written while a planning writer holds that phase; it is projected on a later run.
+  const leased = leasedPhaseDirs(existingDirs);
+  for (const dirName of [...leased].sort()) warnings.push(`phase ${dirName} projection deferred: a planning writer holds that phase`);
   const expected = new Map();
   expected.set(path.join(ROOT, '.planning', 'STATE.md'), renderState({ phases: phaseList, planRecords, evidenceByPhase, fingerprint: stateFp, coreValue, blockers, lastActivity, controller }));
   expected.set(path.join(ROOT, '.planning', 'REQUIREMENTS.md'), projectRequirements(roadmapInfo, phaseList, evidenceByPhase, requirementsFp, coreValue));
   expected.set(ROADMAP, replaceRoadmapBlock(roadmapText || '', renderRoadmapBlock({ phases: phaseList, evidenceByPhase, planRecords, fingerprint: roadmapBlockFp })));
-  for (const plan of planRecords.filter((record) => focusPhase == null || record.phase === Number(focusPhase))) {
+  for (const plan of planRecords.filter((record) => (focusPhase == null || record.phase === Number(focusPhase))
+    && !leased.has(path.basename(path.dirname(record.file))))) {
     expected.set(path.join(path.dirname(plan.file), plan.fileName.replace(/-PLAN\.md$/, '-SUMMARY.md')), renderSummary(plan, ticketFingerprints.get(plan.ticket)));
   }
   for (const phase of phaseList) {
     if (focusPhase != null && phase.number !== Number(focusPhase)) continue;
+    if (leased.has(phase.dirName)) continue;
     const evidence = evidenceByPhase.get(phase.number);
     const dir = path.join(PHASES_DIR, phase.dirName);
     const phaseFp = phaseFingerprints.get(phase.number);
@@ -1185,7 +1198,7 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
     expected.set(path.join(dir, `${phase.dirName}-VERIFICATION.md`), renderVerification(phase, evidence, phaseFp));
   }
   const generated = [...expected.entries()].map(([file, content]) => generatedFileContent(file, content, { adoptNative }));
-  const obsolete = findObsoleteGeneratedFiles([...expected.keys()], { prune: focusPhase == null });
+  const obsolete = findObsoleteGeneratedFiles([...expected.keys()], { prune: focusPhase == null, leased });
   const counts = {
     phases: phaseList.length,
     plans: planRecords.length,

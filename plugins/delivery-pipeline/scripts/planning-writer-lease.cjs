@@ -205,8 +205,21 @@ function digestFile(file) {
 }
 
 function sharedPlanningWriterRoot(testWriterStateRoot) {
-  return realpathClosest(testWriterStateRoot || path.join(os.userInfo().homedir,
+  return realpathClosest(testWriterStateRoot || process.env.SHIPYARD_PLANNING_WRITER_ROOT || path.join(os.userInfo().homedir,
     '.local', 'state', 'shipyard', 'planning-writers', 'shared'));
+}
+
+// @contract: a phase is held while its lease record is active and unexpired; any unreadable record holds nothing.
+function activePhaseLease({ worktree, phaseDir, stateRoot, now = Date.now() } = {}) {
+  let worktreeReal;
+  try { worktreeReal = fs.realpathSync(worktree); } catch { return null; }
+  const phaseDirAbs = realpathClosest(path.isAbsolute(phaseDir) ? phaseDir : path.join(worktreeReal, phaseDir));
+  const key = crypto.createHash('sha256').update(`${worktreeReal}\n${phaseDirAbs}`).digest('hex');
+  let record;
+  try { record = JSON.parse(fs.readFileSync(path.join(realpathClosest(stateRoot), key, 'lease.json'), 'utf8')); }
+  catch { return null; }
+  return object(record) && record.schema === SCHEMA && record.status === 'active' && Number(record.expires_at) > now
+    ? record : null;
 }
 
 function sealOutputPaths(role, phaseDir) {
@@ -492,5 +505,5 @@ function createPlanningWriterLease(options = {}) {
 module.exports = Object.freeze({ SCHEMA, DEFAULT_TTL_MS, createPlanningWriterLease, pidAlive, phaseDirectory,
   parsePhaseDirectoryName, phaseDirectoryNames, resolvePhaseArtifact, liveLaunchChild,
   writeDurableFile,
-  sharedPlanningWriterRoot,
+  sharedPlanningWriterRoot, activePhaseLease,
   sealOutputPaths, captureSealManifest, assertSealManifest, seedValidationStrategy });
