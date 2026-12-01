@@ -4286,6 +4286,7 @@ function operationalEscalationHistoryRegression(mutation) {
     'marker-extra-fields': { model: 'gpt-6.2-sol', status: 'passed', hypothesis: 'claimed completion',
       artifact_ref: 'claimed-artifact', dispatch_id: 'claimed-dispatch' },
     'foreign-pr': { pr: 471 }, 'foreign-identity': { repository: 'foreign/repository' },
+    'pre-pr': { pr: null }, 'pre-pr-attempt': { pr: null, event: 'attempt' },
   };
   Object.assign(row, variants[mutation] || {});
   const bytes = mutation === 'corrupt-journal' ? JSON.stringify(row) + '\n{broken\n' : JSON.stringify(row) + '\n';
@@ -4298,7 +4299,7 @@ function operationalEscalationHistoryRegression(mutation) {
     (code, message) => { throw Object.assign(new Error(message), { code }); });
   const prepared = { stateRoot: root, graphFile: path.join(root, 'tickets.json'), commit: { ticket: 'T-49-18' } };
   try {
-    if (mutation) assert.throws(() => history(prepared, 470), { code: 'REPAIR_PREDECESSOR_INVALID' });
+    if (mutation && mutation !== 'pre-pr') assert.throws(() => history(prepared, 470), { code: 'REPAIR_PREDECESSOR_INVALID' });
     else {
       const result = history(prepared, 470);
       assert.deepEqual(result.history, []);
@@ -4311,7 +4312,9 @@ function operationalEscalationHistoryRegression(mutation) {
 
 test('49 ordinary operator escalation is nonsemantic context in the complete bound journal',
   () => operationalEscalationHistoryRegression());
-for (const mutation of ['attempt', 'fix-round', 'native-escalation', 'marker-extra-fields', 'foreign-pr', 'foreign-identity', 'corrupt-journal'])
+test('an operator escalation recorded before the ticket had a PR is nonsemantic context, not a foreign PR',
+  () => operationalEscalationHistoryRegression('pre-pr'));
+for (const mutation of ['attempt', 'fix-round', 'native-escalation', 'marker-extra-fields', 'foreign-pr', 'foreign-identity', 'corrupt-journal', 'pre-pr-attempt'])
   test('49 operational escalation classification refuses ' + mutation,
     () => operationalEscalationHistoryRegression(mutation));
 
