@@ -90,6 +90,27 @@ function resolveReviewContext({ worktree, branch, ticket, projectRoot, graphDir,
   return base_commit ? { ...named, base_commit, push_base: pushBase, ...identity } : transport;
 }
 
+function configuredIntegration(projectRoot) {
+  if (!projectRoot) return null;
+  const loaded = loadConfig(projectRoot);
+  if (loaded.valid === false) throw new Error('invalid project config for review context: ' + projectRoot);
+  return loaded.config?.gsd?.base_branch || null;
+}
+
+function originHead(worktree) {
+  try { return branchName(git(worktree, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD'])) || null; }
+  catch { return null; }
+}
+
+// @security: an epic's trusted base is its repository's integration branch from project config or origin HEAD only.
+function epicIntegrationBase({ worktree, branch, repo, ownRepo, projectRoot, graph }) {
+  const own = !ownRepo || ownRepo.toLowerCase() === repo?.toLowerCase();
+  const epic = Object.values(graph?.epics || {}).find(row => row && row.branch === branch && (!Array.isArray(row.repos)
+    || row.repos.some(name => (name ? name.toLowerCase() === repo?.toLowerCase() : own))));
+  if (!epic) return null;
+  return (own && configuredIntegration(projectRoot)) || originHead(worktree);
+}
+
 function resolveNamedBase({ worktree, branch, ticket, repo, ownRepo, projectRoot, graph, state, match, board,
   requestedBase, configuredBase, lookupPr }, trusted) {
   let recorded = board?.base || match?.[1].pr_base || null;
@@ -110,17 +131,17 @@ function resolveNamedBase({ worktree, branch, ticket, repo, ownRepo, projectRoot
     if (!same) throw new Error('explicit base ' + explicit + ' conflicts with open PR base ' + pr.baseRefName);
   }
   if (trusted) {
-    const candidate = pr?.baseRefName || recorded;
+    const integration = pr || recorded ? null : epicIntegrationBase({ worktree, branch, repo, ownRepo, projectRoot, graph });
+    const candidate = pr?.baseRefName || recorded || integration;
     if (!candidate || branchName(candidate) === branch) throw new Error('no trusted review base for ' + branch);
     const base = resolveOriginRef(worktree, candidate);
     if (!base) throw new Error('trusted review base is not an origin branch: ' + candidate);
-    return { base, base_source: pr ? 'pull-request' : 'recorded' };
+    return { base, base_source: pr ? 'pull-request' : recorded ? 'recorded' : 'epic-integration' };
   }
   let configured = configuredBase || null;
   if (projectRoot) {
-    const config = loadConfig(projectRoot);
-    if (config.valid === false) throw new Error('invalid project config for review context: ' + projectRoot);
-    if (!ownRepo || ownRepo.toLowerCase() === repo?.toLowerCase()) configured ||= config.gsd?.base_branch || null;
+    const integration = configuredIntegration(projectRoot);
+    if (!ownRepo || ownRepo.toLowerCase() === repo?.toLowerCase()) configured ||= integration;
   }
   const candidate = pr?.baseRefName || explicit || recorded || configured;
   if (!candidate) throw new Error('cannot resolve review base for ' + branch + '; provide an open PR, recorded ticket base, or configure git.base_branch');
