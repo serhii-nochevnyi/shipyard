@@ -667,4 +667,32 @@ test('publishes under the shared state lock', () => {
   assert.match(sync.run.toString(), /withLock\(lockDirFor\(ROOT\), 'state'/);
 });
 
+test('a phase held by a planning writer gets no phase file until the writer releases it', () => {
+  const { createPlanningWriterLease } = require(path.join(ROOT, 'plugins', 'delivery-pipeline', 'scripts', 'planning-writer-lease.cjs'));
+  const root = project();
+  const realRoot = fs.realpathSync(root);
+  const dir = path.join(realRoot, '.planning', 'phases', '01-foundation');
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gsd-lease-'));
+  const runHeld = () => spawnSync(process.execPath, [SCRIPT, '--json'], {
+    cwd: realRoot, encoding: 'utf8', env: { ...testEnv(root), SHIPYARD_PLANNING_WRITER_ROOT: stateRoot },
+  });
+  write(path.join(dir, '01-foundation-UAT.md'), '# stale\n');
+  const lease = createPlanningWriterLease({ stateRoot, worktree: realRoot, phaseDir: dir });
+  const held = lease.acquire({ owner: 'claude', base_revision: 'rev' });
+  const before = fs.readdirSync(dir).sort();
+  const deferred = runHeld();
+  assert.equal(deferred.status, 0, deferred.stderr);
+  const payload = JSON.parse(deferred.stdout);
+  assert.ok(payload.warnings.some((w) => /phase 01-foundation projection deferred/.test(w)), JSON.stringify(payload.warnings));
+  assert.deepEqual(fs.readdirSync(dir).sort(), before, 'nothing in the held phase directory is created or removed');
+  assert.equal(fs.readFileSync(path.join(dir, '01-foundation-UAT.md'), 'utf8'), '# stale\n');
+  assert.ok(fs.existsSync(path.join(realRoot, '.planning', 'STATE.md')), 'project files outside the phase are still projected');
+  lease.release(held);
+  fs.rmSync(path.join(dir, '01-foundation-UAT.md'));
+  const released = runHeld();
+  assert.equal(released.status, 0, released.stderr);
+  assert.ok(fs.existsSync(path.join(dir, '01-foundation-UAT.md')));
+  assert.ok(fs.existsSync(path.join(dir, '01-foundation-VERIFICATION.md')));
+});
+
 done();
