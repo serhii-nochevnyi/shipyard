@@ -25,7 +25,10 @@ function delegate(config, name, args, input) {
   if (!file) return 0;
   const result = spawnSync(file, args, input === undefined ? { stdio: 'inherit' }
     : { input, stdio: ['pipe', 'inherit', 'inherit'] });
-  if (result.error) throw new Error('prior hook failed: ' + result.error.message);
+  // @contract: a prior hook may exit without reading its ref input; its own exit status is the verdict.
+  if (result.error && !(result.error.code === 'EPIPE' && result.status !== null)) {
+    throw new Error('prior hook failed: ' + result.error.message);
+  }
   return result.status === null ? 1 : result.status;
 }
 
