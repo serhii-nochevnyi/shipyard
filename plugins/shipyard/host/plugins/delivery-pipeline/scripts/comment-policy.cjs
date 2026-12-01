@@ -72,6 +72,39 @@ function markerComment(text, extraMarkers = []) {
   );
 }
 
+const TYPE_OPEN = '<[{(';
+const TYPE_CLOSE = '>]})';
+
+// @contract: a doc type ends at whitespace outside brackets and quotes, unless a union, intersection or colon spans it.
+function docTypeLength(payload) {
+  if (!/^[?\\A-Za-z_$(]/.test(payload)) return 0;
+  const stack = [];
+  let quote = null, i = 0;
+  for (; i < payload.length; i++) {
+    const ch = payload[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    const open = TYPE_OPEN.indexOf(ch);
+    if (open !== -1) { stack.push(TYPE_CLOSE[open]); continue; }
+    if (TYPE_CLOSE.includes(ch)) {
+      if (stack.pop() !== ch) return 0;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (stack.length) continue;
+      const before = payload.slice(0, i).trimEnd().slice(-1);
+      if ('|&:'.includes(before) || /^(?:\||&(?!\$))/.test(payload.slice(i).trimStart())) continue;
+      break;
+    }
+    if (!/[A-Za-z0-9_\\$,:|&?.-]/.test(ch)) return 0;
+  }
+  if (quote || stack.length) return 0;
+  return payload.slice(0, i).trimEnd().length;
+}
+
 function annotationComment(body, rule, docblock = false) {
   if (!rule || body.length > 160) return false;
   const match = /^(@[A-Za-z][A-Za-z0-9_-]*)(?:\s+(.*))?$/.exec(body);
@@ -82,9 +115,9 @@ function annotationComment(body, rule, docblock = false) {
   if (match[1] === '@dataProvider') return docblock && /^[A-Za-z_\\][A-Za-z0-9_\\]*(?:::[A-Za-z_]\w*)?(?:\(\))?$/.test(payload);
   if (['@var', '@return', '@throws', '@param'].includes(match[1])) {
     if (!docblock) return false;
-    const type = /^[?\\A-Za-z_$][A-Za-z0-9_\\$<>\[\]{},:|&?().'"-]*(?:\s|$)/.exec(payload);
-    if (!type) return false;
-    if (match[1] === '@param') return /^\$[A-Za-z_]\w*(?:\s|$)/.test(payload.slice(type[0].length).trimStart());
+    const length = docTypeLength(payload);
+    if (!length) return false;
+    if (match[1] === '@param') return /^(?:\.\.\.)?&?\$[A-Za-z_]\w*(?:\s|$)/.test(payload.slice(length).trimStart());
     return true;
   }
   return Boolean(payload);

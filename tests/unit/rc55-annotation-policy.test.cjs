@@ -78,3 +78,28 @@ test('aligned functional parameter documentation survives analysis and cleanup',
     assert.equal(fs.readFileSync(path.join(f.root, 'Example.php'), 'utf8'), body);
   }
 });
+
+test('generic and shaped PHPDoc types with spaces are functional documentation', t => {
+  const lines = [
+    '@param array<string, int> $map',
+    '@param list<array{id: int, name?: string}> $rows',
+    '@param callable(int, string): bool $callback',
+    '@param array<int, string>|null $labels',
+    '@param string ...$parts',
+    '@param Foo &$target',
+    '@return Collection<int, User> the matching users',
+    '@var array<string, list<int>> $index',
+  ];
+  const body = '<?php\n/**\n' + lines.map(line => ' * ' + line).join('\n') + '\n */\nfunction sample(array $map) {}\n';
+  const f = configured(t, 'acme/app', { tags: ['@param', '@return', '@var'], public_methods: false }, body);
+  const report = policy.analyze(f.root, 'main', { projectRoot: f.root });
+  assert.equal(report.ok, true, JSON.stringify(report.violations));
+});
+
+test('a generic type with no parameter name or an unclosed bracket remains a finding', t => {
+  for (const line of ['@param array<string, int>', '@param array<string, int $broken', '@param list<int>> $extra']) {
+    const body = '<?php\n/** ' + line + ' */\nfunction sample($value) {}\n';
+    const f = configured(t, 'acme/app', { tags: ['@param'], public_methods: false }, body);
+    assert.equal(policy.analyze(f.root, 'main', { projectRoot: f.root }).ok, false, line);
+  }
+});
