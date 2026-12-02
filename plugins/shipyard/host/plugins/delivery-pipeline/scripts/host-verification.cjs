@@ -206,10 +206,28 @@ function executable(program, worktree) {
   return program;
 }
 
+const TOOL_SCRATCH = Object.freeze(['node_modules/.vite-temp']);
+
+// @contract: tool scratch sits in ignored node_modules, which the scoped tree digest never reads.
+function toolScratchPaths(worktree) {
+  const scratch = [];
+  for (const rel of TOOL_SCRATCH) {
+    const parent = path.join(worktree, path.dirname(rel));
+    let stat;
+    try { stat = fs.lstatSync(parent); } catch (_) { continue; }
+    if (!stat.isDirectory()) continue;
+    const dir = path.join(worktree, rel);
+    try { fs.mkdirSync(dir); } catch (error) { if (error.code !== 'EEXIST') continue; }
+    if (fs.lstatSync(dir).isDirectory()) scratch.push(dir);
+  }
+  return scratch;
+}
+
 function defaultSandboxRunner(worktree, stateRoot, program) {
   const commonDir = execFileSync('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
     { encoding: 'utf8', timeout: 10000 }).trim();
   return createVerificationRunner({ readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
+    scratchPaths: toolScratchPaths(worktree),
     deniedPaths: [stateRoot, path.join(os.homedir(), '.gnupg'), path.join(os.homedir(), '.ssh'),
       ...(process.env.GNUPGHOME ? [process.env.GNUPGHOME] : []),
       ...(process.env.SSH_AUTH_SOCK ? [process.env.SSH_AUTH_SOCK] : [])],
@@ -395,4 +413,4 @@ function failureReason(failure) {
 
 module.exports = Object.freeze({ planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan,
-  retryableFailure, failureContext, scheduleRetry, failureReason });
+  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths });
