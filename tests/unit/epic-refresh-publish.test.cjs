@@ -131,3 +131,18 @@ test('an epic listed only for another repository gets no integration trust', (t)
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /lib\.js:2/);
 });
+
+test('the first push of a new epic resolves git.base_branch without an environment base', (t) => {
+  const NEW = 'feat/PDF-2-new-epic';
+  const f = epicFixture(t, { epics: { 29: { branch: EPIC, repos: [null], base: null }, 30: { branch: NEW, repos: [null], base: null } } });
+  f.git('checkout', '-q', '-b', NEW, 'origin/main');
+  f.write('new.js', 'const fresh = 1;\n');
+  f.commit('new epic work');
+  const clean = f.push('push', 'origin', NEW);
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  f.write('new.js', 'const fresh = 2;\n// new epic commentary\n');
+  f.commit('new epic comment');
+  const blocked = f.push('push', 'origin', 'HEAD:refs/heads/feat/PDF-2-second');
+  assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stderr, /new\.js:2/);
+});
