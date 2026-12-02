@@ -544,4 +544,14 @@ test('internalLeakViolations exports every leak rule name for comment checks', (
   assert.deepStrictEqual(internalLeakViolations('comment', 'Review complete, 2 notes'), []);
 });
 
+test('a key-shaped tail of a numbered token is not a tracker key, a real key still is', () => {
+  const body = (text) => require('../../plugins/delivery-pipeline/scripts/pr-hygiene.cjs').check({ body: text }).violations
+    .filter((violation) => violation.field === 'body').map((violation) => violation.excerpt);
+  assert.deepEqual(body('The release gate G-25-DEV-1 stays closed.'), []);
+  assert.deepEqual(body('Gates X-12-ABC-3 and Y-7-QA-10 are listed.'), []);
+  assert.deepEqual(body('Fixes PDF-16472.'), ['PDF-16472']);
+  assert.deepEqual(body('See X-PDF-123 and (MYD-9).'), ['PDF-123', 'MYD-9']);
+  assert.deepEqual(body('Gate G-25-DEV-1 for PDF-3.'), ['PDF-3']);
+});
+
 done();

@@ -478,7 +478,8 @@ function assertPrBody(content, ticket, hygiene) {
   }
   const violations = prHygiene.check({ body }).violations.filter((violation) => violation.field === 'body');
   if (violations.length) {
-    fail('PR_BODY_LEAK', 'PR body must not contain internal identifiers in a target project', { violations });
+    fail('PR_BODY_LEAK', 'PR body must not contain internal identifiers in a target project: '
+      + violations.map((violation) => `${violation.rule} "${violation.excerpt}"`).join(', '), { violations });
   }
 }
 
