@@ -191,3 +191,49 @@ test('macOS sandbox permits mktemp and Bash here-doc while denying worktree and 
     assert.equal(fs.existsSync(path.join(state, 'no')), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('a scratch directory inside a read-only root is writable, its siblings and a symlinked scratch are not', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-scratch-')));
+  try {
+    const repo = path.join(root, 'repo');
+    const scratch = path.join(repo, 'node_modules', '.vite-temp');
+    const protectedDir = path.join(repo, 'src');
+    fs.mkdirSync(scratch, { recursive: true });
+    fs.mkdirSync(protectedDir);
+    fs.symlinkSync(protectedDir, path.join(repo, 'node_modules', '.linked'));
+    fs.writeFileSync(path.join(repo, 'probe.cjs'), [
+      "const fs = require('node:fs');",
+      'const out = {};',
+      "for (const [key, file] of Object.entries(JSON.parse(process.argv[2]))) {",
+      "  try { fs.writeFileSync(file, 'x'); out[key] = 'written'; } catch (e) { out[key] = 'denied:' + e.code; }",
+      '}',
+      'process.stdout.write(JSON.stringify(out));',
+    ].join('\n'));
+    const runner = usableRunner({
+      readOnlyPaths: [repo, path.dirname(process.execPath)], tempRoot: root,
+      scratchPaths: [scratch, path.join(repo, 'node_modules', '.linked'), path.join(root, 'outside-every-root')],
+    });
+    if (runner.unavailable) {
+      t.skip(`no usable OS sandbox on this host (${runner.unavailable}); CI must set SHIPYARD_REQUIRE_OS_SANDBOX=1`);
+      return;
+    }
+    const targets = {
+      scratch: path.join(scratch, 'vitest.config.ts.timestamp-1.mjs'),
+      sibling: path.join(repo, 'node_modules', 'sibling.txt'),
+      source: path.join(repo, 'source.txt'),
+      linked: path.join(repo, 'node_modules', '.linked', 'through-link.txt'),
+      protected: path.join(protectedDir, 'direct.txt'),
+    };
+    const result = runner.run({ id: 'scratch', executable: process.execPath,
+      argv: [path.join(repo, 'probe.cjs'), JSON.stringify(targets)], cwd: repo, timeoutMs: 20_000, maxOutputBytes: 4096 });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout);
+    assert.equal(out.scratch, 'written');
+    assert.match(out.sibling, /^denied:/);
+    assert.match(out.source, /^denied:/);
+    assert.match(out.linked, /^denied:/);
+    assert.match(out.protected, /^denied:/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -383,3 +383,28 @@ test('explicit shells are sandboxed by default and retain exact host admission',
   assert.equal(assignPlan(plan, [{ argv, profile: 'host' }])[0].profile, 'host');
   assert.equal(assignPlan(plan, [{ argv: ['bash', '-c', 'true'], profile: 'host' }])[0].profile, 'sandbox');
 });
+
+test('tool scratch is a real directory under a real node_modules and nowhere else', () => {
+  const { toolScratchPaths } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-tool-scratch-')));
+  try {
+    const plain = path.join(root, 'plain');
+    fs.mkdirSync(plain);
+    assert.deepEqual(toolScratchPaths(plain), [], 'no node_modules, no scratch');
+    const real = path.join(root, 'real');
+    fs.mkdirSync(path.join(real, 'node_modules'), { recursive: true });
+    assert.deepEqual(toolScratchPaths(real), [path.join(real, 'node_modules', '.vite-temp')]);
+    assert.ok(fs.statSync(path.join(real, 'node_modules', '.vite-temp')).isDirectory());
+    const linked = path.join(root, 'linked');
+    fs.mkdirSync(linked);
+    fs.symlinkSync(path.join(real, 'node_modules'), path.join(linked, 'node_modules'));
+    assert.deepEqual(toolScratchPaths(linked), [], 'a symlinked node_modules gets no scratch');
+    const hijacked = path.join(root, 'hijacked');
+    fs.mkdirSync(path.join(hijacked, 'node_modules'), { recursive: true });
+    fs.mkdirSync(path.join(hijacked, 'src'));
+    fs.symlinkSync(path.join(hijacked, 'src'), path.join(hijacked, 'node_modules', '.vite-temp'));
+    assert.deepEqual(toolScratchPaths(hijacked), [], 'a symlinked .vite-temp is not scratch');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

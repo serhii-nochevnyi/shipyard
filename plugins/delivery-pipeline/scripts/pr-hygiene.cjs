@@ -233,7 +233,8 @@ function internalLeakViolations(field, text) {
 
 function jiraViolations(field, text, jiraKeys, jiraSpan) {
   const allowed = new Set((jiraKeys || []).map(String));
-  const scan = new RegExp(JIRA_RE_SOURCE, 'g');
+  // @contract: a key that is the tail of a numbered token such as G-25-DEV-1 is part of that token, not a tracker key.
+  const scan = new RegExp(`(?<![A-Za-z0-9])(?<!\\d-)${JIRA_RE_SOURCE}`, 'g');
   const value = String(text || '');
   const violations = [];
   let match;
