@@ -139,7 +139,7 @@ function sbplString(value) {
   return JSON.stringify(value);
 }
 
-function darwinProfile({ writable, denied, readOnly, temporary }) {
+function darwinProfile({ writable, denied, readOnly, temporary, scratch = [] }) {
   const temporaryPaths = [...new Set([temporary, '/private/tmp', '/tmp'])];
   return [
     '(version 1)',
@@ -148,13 +148,14 @@ function darwinProfile({ writable, denied, readOnly, temporary }) {
     '(allow file-read*)',
     `(allow file-write* ${[writable, ...temporaryPaths].map((entry) => `(subpath ${sbplString(entry)})`).join(' ')} (literal "/dev/null"))`,
     ...readOnly.map((entry) => `(deny file-write* (subpath ${sbplString(entry)}))`),
+    ...scratch.map((entry) => `(allow file-write* (subpath ${sbplString(entry)}))`),
     ...denied.map((entry) => `(deny file-read* file-write* (subpath ${sbplString(entry)}))`),
     '(allow file-ioctl (literal "/dev/null"))',
     '',
   ].join('\n');
 }
 
-function linuxArguments({ readOnly, writable, denied, cwd, env }) {
+function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [] }) {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv'];
   const mounted = [];
   for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly]) {
@@ -163,6 +164,7 @@ function linuxArguments({ readOnly, writable, denied, cwd, env }) {
     args.push('--ro-bind', entry, entry);
   }
   args.push('--dev', '/dev', '--proc', '/proc', '--bind', writable, writable);
+  for (const entry of scratch) args.push('--bind', entry, entry);
   for (const entry of denied) {
     if (!mounted.some((root) => entry === root || entry.startsWith(root + path.sep))) continue;
     let stat;
@@ -204,6 +206,13 @@ function createVerificationRunner(options = {}) {
   const allow = new Set(options.envAllowlist || ['PATH', 'LANG', 'LC_ALL']);
   const sourceEnv = options.env || process.env;
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
+  // @security: scratch is a real directory inside a read-only root and outside every denied path.
+  const scratch = [...new Set((options.scratchPaths || []).map((entry) => path.resolve(entry)))].filter((entry) => {
+    let real;
+    try { real = fs.realpathSync(entry); } catch (_) { return false; }
+    return real === entry && fs.lstatSync(entry).isDirectory() && readOnly.some((root) => entry.startsWith(root + path.sep))
+      && !denied.some((root) => entry === root || entry.startsWith(root + path.sep) || root.startsWith(entry + path.sep));
+  });
 
   function run(rawSpec) {
     const spec = verificationSpec(rawSpec);
@@ -221,11 +230,11 @@ function createVerificationRunner(options = {}) {
       let args;
       let profile;
       if (backend.kind === 'sandbox-exec') {
-        profile = darwinProfile({ writable, denied, readOnly, temporary: tempRoot });
+        profile = darwinProfile({ writable, denied, readOnly, temporary: tempRoot, scratch });
         file = backend.path;
         args = ['-p', profile, spec.executable, ...spec.argv];
       } else {
-        const prefix = linuxArguments({ readOnly, writable, denied, cwd, env });
+        const prefix = linuxArguments({ readOnly, writable, denied, cwd, env, scratch });
         profile = prefix.join('\0');
         file = backend.path;
         args = [...prefix, spec.executable, ...spec.argv];
