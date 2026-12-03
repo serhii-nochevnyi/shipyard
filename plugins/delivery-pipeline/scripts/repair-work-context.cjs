@@ -33,10 +33,14 @@ function repairWorkContext(subject, history = null) {
   const prior_attempts = [];
   for (const attempt of subject.prior_attempts) {
     if (history) {
-      const original = history.find(item => item.attempt.dispatch_id === attempt.dispatch_id)?.attempt.subject;
+      const previous = history.find(item => item.attempt.dispatch_id === attempt.dispatch_id)?.attempt;
+      const original = previous?.subject;
       const priorIds = original?.actionable_feedback?.inventory_ids
-        || original?.actionable_feedback?.inventory?.map(item => item.id) || [];
-      if (!priorIds.some(id => ids.has(id)) && original?.signature !== subject.signature) continue;
+        || original?.actionable_feedback?.inventory?.map(item => item.id)
+        || (original && !original.actionable_feedback ? original.feedback?.inventory?.map(item => item.id) : undefined)
+        || previous?.feedback_ids || [];
+      const sameSignature = typeof original?.signature === 'string' && original.signature === subject.signature;
+      if (!priorIds.some(id => ids.has(id)) && !sameSignature) continue;
     }
     if (!attempt.hypothesis || hypotheses.has(attempt.hypothesis)) continue;
     hypotheses.add(attempt.hypothesis);

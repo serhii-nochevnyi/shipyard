@@ -2497,7 +2497,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation) || publishedMove) {
     for (const disposition of output.review_dispositions) disposition.action = disposition.id === threadId ? 'reply-and-resolve' : 'reply';
   }
-  const replies = [], prReplies = [], external = [], reviews = [];
+  const replies = [], prReplies = [], external = [], reviews = [], journalPrompts = [];
   const actor = legacyActions ? { __typename: 'User', id: 'U_kgDOBacXqA', login: 'serhii-nochevnyi' }
     : { __typename: 'User', id: 'authenticated-host-user', login: 'delivery-host' };
   const originalComments = legacyActions ? Array.from({ length: 3 }, (_, index) =>
@@ -2811,6 +2811,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           else if (ci) assert.ok(String(prompt).includes('authenticated log'));
           else {
           assert.ok(String(prompt).includes('full feedback') || String(prompt).includes('complete feedback'));
+          if (mutation === 'journal-only-context') journalPrompts.push(String(prompt));
           if (mutation === 'compact-archive') {
             assert.ok(Buffer.byteLength(prompt) < 32768, 'the real native input fits without raising its 1 MiB guard');
             assert.ok(!String(prompt).includes('ARCHIVED-CLOSED-FINDING:'));
@@ -3881,7 +3882,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.equal(git(f.root, 'rev-parse', 'HEAD'), historicalRecovery === 'direct' ? second.artifact.commit : currentHead);
       return;
     }
-    if (mutation && !['stale-read-recovers', 'recheck-stale-recovers', 'compact-archive'].includes(mutation)) {
+    if (mutation && !['stale-read-recovers', 'recheck-stale-recovers', 'compact-archive', 'journal-only-context'].includes(mutation)) {
       const expectedCode = {
         'foreign-pr': 'REPAIR_SUBJECT_CHANGED', 'closed-pr': 'REPAIR_SUBJECT_CHANGED',
         'stale-head': 'REPAIR_SUBJECT_CHANGED', 'stale-base': 'REPAIR_SUBJECT_CHANGED',
@@ -3917,6 +3918,24 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       return;
     }
     const result = await run();
+    if (mutation === 'journal-only-context') {
+      const priorHypothesis = output.hypothesis;
+      const tipFile = path.join(stateRoot(f), 'repair-attempts', crypto.createHash('sha256').update(f.scope.ticket + ':501').digest('hex') + '.json');
+      const reference = JSON.parse(fs.readFileSync(tipFile)).payload.reference;
+      const originalAttempt = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-attempts', reference + '.json'))).payload;
+      const receiptStore = path.join(f.storageRoot, crypto.createHash('sha256').update(f.scope.run_id + '\0' + f.root).digest('hex'), 'receipts');
+      fs.writeFileSync(journalFile, JSON.stringify({ event: 'attempt', ticket: f.scope.ticket, pr: 501,
+        artifact_role: 'review-fix', dispatch_id: result.dispatch_id, artifact_base: originalAttempt.base,
+        artifact_ref: result.repair.artifact_ref, artifact_digest: result.repair.artifact_digest, boundary_store: receiptStore }) + '\n');
+      fs.unlinkSync(tipFile);
+      output.hypothesis = 'A different current approach';
+      const second = await run();
+      assert.equal(launches, 2);
+      assert.ok(journalPrompts[1].includes(priorHypothesis));
+      assert.equal(second.resolution.signals.signatureState, 'first');
+      assert.equal(second.receipt.applied_effort, 'low');
+      return;
+    }
     assert.equal(launches, 1);
     assert.equal(result.receipt.role, 'review-fix');
     assert.equal(result.receipt.compliance, 'verified');
@@ -4007,6 +4026,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     clean(f); fs.rmSync(home, { recursive: true, force: true });
   }
 }
+
+test('a journal-only authenticated repair retains its relevant failed hypothesis without retry credit',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('escalate', 'journal-only-context')));
 
 test('canonical builder sends only current problems from a review archive over 1 MiB to the original native fixer',
   () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', 'compact-archive')));

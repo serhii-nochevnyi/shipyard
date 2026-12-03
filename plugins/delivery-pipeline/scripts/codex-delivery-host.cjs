@@ -1431,6 +1431,9 @@ function repairHistory(prepared, pr) {
       if (!original) history.push({ attempt: {
         dispatch_id: row.dispatch_id, hypothesis: artifact.findings.hypothesis, notes: artifact.findings.notes,
         base: artifact.base, receipt_store: boundaryStore, feedback_digest: null,
+        feedback_ids: Array.isArray(artifact.findings.review_dispositions)
+          ? artifact.findings.review_dispositions.map(item => item.id || item.thread_id).filter(id => typeof id === 'string') : [],
+        outcome: artifact.findings.status || null,
         artifact_ref: row.artifact_ref, artifact_digest: row.artifact_digest }, receipt: null, recorder: null });
     }
   }
@@ -2307,7 +2310,7 @@ function prepareRepair(options, scope, context) {
     prior_attempts: history.history.map(({ attempt }) => ({ dispatch_id: attempt.dispatch_id,
       feedback_digest: attempt.feedback_digest, receipt_sha256: attempt.receipt_sha256 || null,
       artifact_ref: attempt.artifact_ref, artifact_digest: attempt.artifact_digest,
-      notes: attempt.notes, hypothesis: attempt.hypothesis, outcome: attempt.result?.status || null,
+      notes: attempt.notes, hypothesis: attempt.hypothesis, outcome: attempt.result?.status || attempt.outcome || null,
       complete_result_sha256: attempt.result ? sha256(canonical(attempt.result)) : null })), journal: history.journal,
     hypotheses: history.history.map(item => item.attempt.hypothesis) });
   roleArtifact.prepareRoleArtifact({ role: 'review-fix', worktreePath: prepared.commit.worktree });

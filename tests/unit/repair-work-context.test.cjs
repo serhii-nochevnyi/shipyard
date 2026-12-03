@@ -86,4 +86,20 @@ test('equal submission timestamps cannot suppress a changes-requested verdict by
   assert.deepEqual(currentRepairInventory(inventory, { activity: { A: '2026-01-01', B: '2026-01-01' } }).map(item => item.id), ['B']);
 });
 
+test('authenticated journal and legacy finding IDs retain only relevant failed approaches without retry credit', () => {
+  const subject = { pr: 390, signature: 'current', live: { headRefOid: 'head' },
+    feedback: { inventory: [{ kind: 'thread', id: 'open', resolved: false, body: '' }] },
+    actionable_feedback: { inventory_ids: ['open'] }, prior_attempts: [
+      { dispatch_id: 'journal', hypothesis: 'Prior journal hypothesis', outcome: 'escalate' },
+      { dispatch_id: 'legacy', hypothesis: 'Prior legacy hypothesis', outcome: 'fixed' },
+      { dispatch_id: 'other', hypothesis: 'Unrelated approach', outcome: 'fixed' },
+    ] };
+  const history = [{ attempt: { dispatch_id: 'journal', feedback_ids: ['open'] } },
+    { attempt: { dispatch_id: 'legacy', subject: { feedback: { inventory: [{ id: 'open' }] } } } },
+    { attempt: { dispatch_id: 'other', feedback_ids: ['other'] } }];
+  const work = repairWorkContext(subject, history);
+  assert.deepEqual(work.prior_attempts.map(item => item.hypothesis), ['Prior journal hypothesis', 'Prior legacy hypothesis']);
+  assert.ok(!JSON.stringify(work).includes('receipt'));
+});
+
 done();
