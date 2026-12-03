@@ -1432,7 +1432,7 @@ function repairHistory(prepared, pr) {
         dispatch_id: row.dispatch_id, hypothesis: artifact.findings.hypothesis, notes: artifact.findings.notes,
         base: artifact.base, receipt_store: boundaryStore, feedback_digest: null,
         feedback_ids: Array.isArray(artifact.findings.review_dispositions)
-          ? artifact.findings.review_dispositions.map(item => item.id || item.thread_id).filter(id => typeof id === 'string') : [],
+          ? artifact.findings.review_dispositions.map(item => item?.id || item?.thread_id).filter(id => typeof id === 'string') : [],
         outcome: artifact.findings.status || null,
         artifact_ref: row.artifact_ref, artifact_digest: row.artifact_digest }, receipt: null, recorder: null });
     }
