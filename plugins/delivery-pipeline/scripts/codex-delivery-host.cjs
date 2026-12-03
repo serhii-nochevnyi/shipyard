@@ -13,6 +13,7 @@ const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
 const codeReviewContext = require('./codex-code-review-context.cjs');
 const core = require('./code-review-core.cjs');
+const { currentRepairInventory, repairWorkContext } = require('./repair-work-context.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { recordedPolicyFor } = require('./runtime-adapters.cjs');
 const { sealResearch, researchLineFailure, verifySealedLine, assertContained, captureContainmentBaseline } = require('./planning-result-sealer.cjs');
@@ -1119,7 +1120,7 @@ const MAX_REPAIR_REQUESTS = 1000;
 const MAX_REPAIR_CONNECTION_PAGES = 100;
 const MAX_REPAIR_ITEMS = 4096;
 const MAX_REPAIR_SUBJECT_BYTES = 1536 * 1024;
-const MAX_REPAIR_PROMPT_BYTES = 2 * 1024 * 1024;
+const MAX_REPAIR_PROMPT_BYTES = 1024 * 1024;
 
 function repairCommand(options, worktree, argv, snapshot = false) {
   let raw;
@@ -1225,7 +1226,7 @@ function completeRepairFeedback(options, prepared, pr) {
   if (typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))
     fail('REPAIR_SUBJECT_CHANGED', 'actual repository identity is unavailable');
   const [owner, name] = repo.split('/');
-  const inventory = [], seen = new Set(), pages = [];
+  const inventory = [], seen = new Set(), pages = [], activity = {};
   let requests = 0, archiveBytes = 2;
   const exhausted = (budget, limit) => fail('REPAIR_FEEDBACK_OVERFLOW', budget + ' budget exhausted (limit ' + limit
     + '); observed ' + inventory.length + ' items, ' + requests + ' requests, ' + archiveBytes + ' archive bytes');
@@ -1239,6 +1240,8 @@ function completeRepairFeedback(options, prepared, pr) {
     const entry = { kind, id: node.id, body: node.body, body_sha256: sha256(node.body),
       author: node.author?.login || null, author_id: node.author?.id || null, ...extra };
     inventory.push(entry);
+    const at = kind === 'review' ? node.submittedAt : node.updatedAt || node.createdAt;
+    if (typeof at === 'string' && Number.isFinite(Date.parse(at))) activity[node.id] = at;
     archiveBytes += Buffer.byteLength(canonical(entry)) + 1;
     if (archiveBytes > MAX_REPAIR_ARCHIVE_BYTES) exhausted('archive', MAX_REPAIR_ARCHIVE_BYTES);
   };
@@ -1297,13 +1300,13 @@ function completeRepairFeedback(options, prepared, pr) {
   add('pr-body', originalPr, { title: originalPr.title });
   for (const [field, nativeField, nodeFields] of [['threads', 'reviewThreads',
     'id isResolved path line originalLine comments(first:20){nodes{id body author{login ... on Node{id}}} pageInfo{hasNextPage endCursor}}'],
-    ['comment', 'comments', 'id body author{login ... on Node{id}}'], ['review', 'reviews', 'id body state author{login ... on Node{id}}']]) {
+    ['comment', 'comments', 'id body createdAt updatedAt author{login ... on Node{id}}'], ['review', 'reviews', 'id body state submittedAt updatedAt author{login ... on Node{id}}']]) {
     paginate(field, 'query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){'
       + nativeField + '(first:' + (field === 'threads' ? 50 : 100) + ',after:$cursor){nodes{' + nodeFields + '} pageInfo{hasNextPage endCursor}}}}}',
       value => value.data?.repository?.pullRequest?.[nativeField]);
   }
   const sorted = inventory.sort((a, b) => a.id.localeCompare(b.id));
-  return Object.freeze({ repo, inventory: sorted, digest: sha256(canonical(sorted)), pages });
+  return Object.freeze({ repo, inventory: sorted, digest: sha256(canonical(sorted)), pages, ...(Object.keys(activity).length ? { activity } : {}) });
 }
 
 const repairPredecessors = new WeakMap();
@@ -1414,12 +1417,21 @@ function repairHistory(prepared, pr) {
       if (row.pr !== undefined && row.pr !== pr) fail('REPAIR_PREDECESSOR_INVALID', 'journal predecessor belongs to a foreign PR');
       if (!row.artifact_ref || !row.artifact_digest || !row.dispatch_id || !(row.boundary_store || row.boundary_store_path))
         fail('REPAIR_PREDECESSOR_INVALID', 'unsigned repair carry cannot authorize another attempt');
-      const artifact = roleArtifact.read({ role: 'review-fix', ticket: prepared.commit.ticket, pr, base: prepared.baseRef,
-        worktreePath: prepared.commit.worktree, boundaryStore: row.boundary_store || row.boundary_store_path,
+      const original = history.find(item => item.attempt.dispatch_id === row.dispatch_id)?.attempt;
+      const journalBase = row.artifact_base || row.base || row.baseRef;
+      const base = original?.base || journalBase;
+      const boundaryStore = row.boundary_store || row.boundary_store_path;
+      if (typeof base !== 'string' || !base.trim() || (original && (row.artifact_ref !== original.artifact_ref
+          || row.artifact_digest !== original.artifact_digest || boundaryStore !== original.receipt_store
+          || (journalBase && journalBase !== base && `origin/${journalBase}` !== base))))
+        fail('REPAIR_PREDECESSOR_INVALID', 'journal predecessor lacks its original artifact identity');
+      const artifact = roleArtifact.read({ role: 'review-fix', ticket: prepared.commit.ticket, pr, base,
+        worktreePath: prepared.commit.worktree, boundaryStore,
         dispatchId: row.dispatch_id, artifactPath: row.artifact_ref, artifactDigest: row.artifact_digest, historical: true });
-      if (!history.some(item => item.attempt.dispatch_id === row.dispatch_id)) history.push({ attempt: {
+      if (!original) history.push({ attempt: {
         dispatch_id: row.dispatch_id, hypothesis: artifact.findings.hypothesis, notes: artifact.findings.notes,
-        feedback_digest: null, artifact_ref: row.artifact_ref, artifact_digest: row.artifact_digest }, receipt: null, recorder: null });
+        base: artifact.base, receipt_store: boundaryStore, feedback_digest: null,
+        artifact_ref: row.artifact_ref, artifact_digest: row.artifact_digest }, receipt: null, recorder: null });
     }
   }
   return { history, journal, tipFile, reference: tip?.reference || null };
@@ -1643,32 +1655,36 @@ function repairSourceCommits(prepared) {
     const finalized = finalizations.get(commit);
     if (!finalized) return null;
     const candidate = readSealed(candidateFile(prepared.stateRoot, finalized.candidate_id), prepared.key);
-    if (!candidate || candidate.schema !== CANDIDATE_SCHEMA || candidate.candidate_id !== finalized.candidate_id
+    const { candidate_id: candidateId, ...body } = candidate || {};
+    if (!candidate || candidate.schema !== CANDIDATE_SCHEMA || candidateId !== finalized.candidate_id
+        || sha256(canonical(body)) !== candidateId
         || finalized.parent !== sourceParent || candidate.expected_head !== sourceParent
+        || finalized.tree !== candidate.scoped_tree || finalized.signer !== candidate.signer
         || candidate.ticket !== prepared.commit.ticket || candidate.repository !== prepared.repository
+        || candidate.repo !== prepared.repo || candidate.worktree !== prepared.commit.worktree
+        || candidate.branch !== prepared.commit.expectedBranch || candidate.signer !== prepared.commit.expectedSigner
         || typeof candidate.receipt_store !== 'string')
       throw new Error('source transition changed its exact finalized producer record');
     verifySignedCommit(prepared.commit.worktree, candidate, commit);
     const original = authenticatedReceipt(createDurableRecorder(candidate.receipt_store), candidate.dispatch_id,
       candidate.expected_role || 'executor');
-    if (original.digest !== candidate.receipt_sha256) throw new Error('source transition receipt changed');
+    candidatePolicy(candidate, original);
     return { commit, candidate_id: candidate.candidate_id };
   };
 }
 
-function repairBaseMerge(root, commit, sourceParent, currentBase, squash = null) {
+function repairBaseMerge(root, commit, sourceParent, currentBase, squash = null, dependencyFor = null) {
   const [parentText, tree] = git(root, ['show', '-s', '--format=%P%x00%T', commit]).split('\0');
   const parents = parentText.split(' ');
   if (parents.length !== 2 || parents[0] !== sourceParent) throw new Error('base import changed its source parent');
-  let inBase = true;
-  try { git(root, ['merge-base', '--is-ancestor', parents[1], currentBase]); } catch { inBase = false; }
-  // @security: without base ancestry, only the squash-proven parent head (or its ancestor) may be merged in.
-  if (!inBase && !(squash && connectsToParentHead(root, parents[1], squash.head)))
-    throw new Error('base import merges a commit that is neither in the current base nor the proven parent head');
+  const trusted = connectsToParentHead(root, parents[1], currentBase)
+    || (squash && connectsToParentHead(root, parents[1], squash.head));
   const expected = git(root, ['merge-tree', '--write-tree', parents[0], parents[1]]);
   if (!/^[a-f0-9]{40,64}$/.test(expected) || tree !== expected)
     throw new Error('base import differs from the exact conflict-free merge tree');
-  return { parents, tree };
+  const dependency = trusted ? null : dependencyFor?.(parents[1], commit);
+  if (!trusted && !dependency) throw new Error('base import merges a commit outside the authenticated base and dependency heads');
+  return { parents, tree, ...(dependency ? { dependency } : {}) };
 }
 
 function repairScopeIdentity(value) {
@@ -1717,6 +1733,7 @@ function repairHistoricalEndpoint(prepared) {
 }
 
 const MERGE_COMMIT = /^[a-f0-9]{40}$/;
+const MAX_REPAIR_DEPENDENCIES = 32;
 
 function connectsToParentHead(root, base, head) {
   if (base === head) return true;
@@ -1730,26 +1747,29 @@ function repairSquashedParentBase(options, prepared, feedback, priorScope, curre
   const graph = JSON.parse(fs.readFileSync(prepared.graphFile, 'utf8'));
   const board = JSON.parse(fs.readFileSync(path.join(path.dirname(prepared.graphFile), 'delivery-state.json'), 'utf8'));
   const row = object(graph.tickets) ? graph.tickets[prepared.commit.ticket] : null;
-  const parentId = object(row) ? row.primary_parent : null;
-  const parent = typeof parentId === 'string' ? graph.tickets[parentId] : null;
-  const state = object(board) && typeof parentId === 'string' ? board[parentId] : null;
+  let parentId = object(row) ? row.primary_parent : null;
+  let parent = typeof parentId === 'string' ? graph.tickets[parentId] : null;
+  let state = object(board) && typeof parentId === 'string' ? board[parentId] : null;
+  let epic = null;
+  const childState = board[prepared.commit.ticket];
+  const retirement = childState?.epic_retired;
+  const destination = parent ? mergedParentBase(row, childState || {}, state || {}) : rootTicketBase(row || {}, childState || {});
+  if (row?.epic && branch(priorScope.base_ref) === row.epic && retirement?.branch === row.epic
+      && retirement.state === 'MERGED' && destination === retirement.base
+      && branch(currentScope.base_ref) === destination) {
+    epic = row.epic; parentId = null; parent = { branch: epic };
+    state = { status: 'merged', pr: retirement.number, merged_into: retirement.base, merge_sha: retirement.merge_sha };
+  }
   if (!object(parent) || !object(state) || state.status !== 'merged' || !Number.isSafeInteger(state.pr) || state.pr <= 0
       || typeof state.merged_into !== 'string' || branch(priorScope.base_ref) !== parent.branch
       || branch(currentScope.base_ref) !== state.merged_into)
     throw new Error('the base move is not the primary parent landing on its merged destination');
-  const [owner, name] = String(feedback.repo || '').split('/');
-  const pr = repairCommand(options, root, ['api', 'graphql', '-f',
-    'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state headRefName headRefOid baseRefName mergeCommit{oid}}}}',
-    '-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + state.pr]).data?.repository?.pullRequest;
-  const mergeCommit = object(pr) && object(pr.mergeCommit) ? pr.mergeCommit.oid : null;
-  if (!object(pr) || pr.state !== 'MERGED' || pr.headRefName !== parent.branch || pr.baseRefName !== state.merged_into
-      || typeof mergeCommit !== 'string' || !MERGE_COMMIT.test(mergeCommit)
-      || (state.merge_sha !== undefined && state.merge_sha !== mergeCommit))
-    throw new Error('primary parent PR #' + state.pr + ' is not a merged landing on ' + state.merged_into);
-  if (typeof pr.headRefOid !== 'string' || !connectsToParentHead(root, priorScope.base, pr.headRefOid))
+  const landing = repairMergedPullRequest(options, root, feedback.repo, parent.branch, state);
+  if (!landing) throw new Error('primary parent PR #' + state.pr + ' is not a merged landing on ' + state.merged_into);
+  if (!connectsToParentHead(root, priorScope.base, landing.head))
     throw new Error('prior base is not the merged primary parent head or its ancestor');
-  git(root, ['merge-base', '--is-ancestor', mergeCommit, currentScope.base]);
-  return { parent: parentId, pr: state.pr, head: pr.headRefOid, merge_commit: mergeCommit, into: state.merged_into };
+  git(root, ['merge-base', '--is-ancestor', landing.merge_commit, currentScope.base]);
+  return { ...(epic ? { epic } : { parent: parentId }), ...landing };
 }
 
 function squashedParentCommits(root, priorBase, parentHead) {
@@ -1779,6 +1799,183 @@ function repairSourceWalk(root, from, to, baseTransition, currentBase, sourceCom
     sourceParent = commit;
     return { commit, signer, base_merge: merge, semantic_credit: false };
   });
+  if (sourceParent !== to) throw new Error('source transition lacks a current authenticated tip');
+  return records;
+}
+
+function repairDependencyGraph(prepared) {
+  const { row, tickets } = graphSnapshot(prepared.graphFile, prepared.commit.ticket);
+  const { nonPrimaryParents } = require('./diamond-parents.cjs');
+  const secondary = new Set(nonPrimaryParents(prepared.commit.ticket, tickets));
+  const ids = [...secondary];
+  if (row.primary_parent && tickets[row.primary_parent]?.branch === row.pr_base
+      && (tickets[row.primary_parent].repo || null) === (row.repo || null)) ids.unshift(row.primary_parent);
+  if (ids.length > MAX_REPAIR_DEPENDENCIES) throw new Error('dependency import proof exceeds its finite bound');
+  const stack = new Map();
+  for (const [id, ticket] of Object.entries(tickets)) {
+    if (!object(ticket) || typeof ticket.branch !== 'string' || !ticket.branch
+        || String(ticket.phase) !== String(row.phase) || (ticket.repo || null) !== (row.repo || null)) continue;
+    stack.set(ticket.branch, id === prepared.commit.ticket || stack.has(ticket.branch) ? null : id);
+  }
+  return { rows: new Map(ids.map(id => [id, tickets[id].branch])), secondary, stack, epic: row.epic };
+}
+
+function repairMergedPullRequest(options, root, repo, branch, state) {
+  if (state.status !== 'merged' || !Number.isSafeInteger(state.pr) || state.pr <= 0
+      || typeof state.merged_into !== 'string' || !state.merged_into) return null;
+  const [owner, name] = repo.split('/');
+  const pr = repairCommand(options, root, ['api', 'graphql', '-f',
+    'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state headRefName headRefOid headRepository{nameWithOwner} baseRefName mergeCommit{oid}}}}',
+    '-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + state.pr]).data?.repository?.pullRequest;
+  const mergeCommit = pr?.mergeCommit?.oid;
+  if (pr?.state !== 'MERGED' || pr.headRefName !== branch || pr.baseRefName !== state.merged_into
+      || typeof pr.headRepository?.nameWithOwner !== 'string' || pr.headRepository.nameWithOwner.toLowerCase() !== repo.toLowerCase()
+      || !MERGE_COMMIT.test(pr.headRefOid || '') || !MERGE_COMMIT.test(mergeCommit || '')
+      || (state.merge_sha !== undefined && state.merge_sha !== mergeCommit)) return null;
+  return { pr: state.pr, head: pr.headRefOid, merge_commit: mergeCommit, into: pr.baseRefName };
+}
+
+function repairCascadeAuthority(graph, ticket, branch, board, readLanding, readHead) {
+  const landings = [], visited = new Set();
+  let current = ticket, currentBranch = branch;
+  while (current && !visited.has(current) && landings.length <= MAX_REPAIR_DEPENDENCIES) {
+    visited.add(current);
+    const state = board[current];
+    if (!object(state) || state.branch !== currentBranch || graph.stack.get(currentBranch) !== current) return null;
+    if (['pr-open', 'branched'].includes(state.status)) {
+      const head = readHead(currentBranch);
+      if (head) return { landings, destination: { ticket: current, branch: currentBranch, head } };
+      return null;
+    }
+    if (landings.length === MAX_REPAIR_DEPENDENCIES || !MERGE_COMMIT.test(state.merge_sha || '')) return null;
+    const landing = readLanding(current, currentBranch, state);
+    if (!landing) return null;
+    landings.push({ ticket: current, ...landing });
+    currentBranch = landing.into;
+    if (currentBranch === graph.epic) {
+      const head = readHead(currentBranch);
+      if (head) return { landings, destination: { ticket: null, branch: currentBranch, head } };
+      return null;
+    }
+    current = graph.stack.get(currentBranch);
+  }
+  return null;
+}
+
+// @security: every squash is bound to the next PR's original head before admitting a same-stack carrier.
+function repairDependencyMatches(root, parent, dependency, repo, graph, currentBase) {
+  if (!object(dependency) || dependency.repo !== repo || !MERGE_COMMIT.test(dependency.head || '')
+      || !connectsToParentHead(root, parent, dependency.head)) return false;
+  if (Object.hasOwn(dependency, 'epic'))
+    return graph.secondary.size > 0 && !!graph.epic && dependency.epic === graph.epic;
+  if (graph.rows.get(dependency.ticket) !== dependency.branch || !dependency.branch) return false;
+  if (!Object.hasOwn(dependency, 'cascade'))
+    return !dependency.landing || (MERGE_COMMIT.test(dependency.landing.merge_commit || '')
+      && connectsToParentHead(root, dependency.landing.merge_commit, currentBase));
+
+  const { landings, destination } = dependency.cascade || {};
+  if (!graph.secondary.has(dependency.ticket) || !Array.isArray(landings) || !landings.length
+      || landings.length > MAX_REPAIR_DEPENDENCIES || !object(destination)
+      || !MERGE_COMMIT.test(destination.head || '')) return false;
+  const visited = new Set();
+  let ticket = dependency.ticket, branch = dependency.branch, priorMerge;
+  for (const landing of landings) {
+    if (!object(landing) || ticket !== landing.ticket || graph.stack.get(branch) !== ticket || visited.has(ticket)
+        || !Number.isSafeInteger(landing.pr) || landing.pr <= 0 || !MERGE_COMMIT.test(landing.head || '')
+        || typeof landing.into !== 'string' || !landing.into || !MERGE_COMMIT.test(landing.merge_commit || '')
+        || (priorMerge && !connectsToParentHead(root, priorMerge, landing.head))) return false;
+    visited.add(ticket);
+    priorMerge = landing.merge_commit;
+    branch = landing.into;
+    ticket = branch === graph.epic ? null : graph.stack.get(branch);
+  }
+  if (ticket === undefined || visited.has(ticket) || destination.ticket !== ticket || destination.branch !== branch
+      || !connectsToParentHead(root, priorMerge, destination.head)) return false;
+  const original = landings.findIndex(landing => landing.head === dependency.head);
+  if (original >= 0) return original === 0 || connectsToParentHead(root, landings[original - 1].merge_commit, parent);
+  return ticket !== null && dependency.head === destination.head && connectsToParentHead(root, priorMerge, parent);
+}
+
+function repairDependencyAuthority(options, prepared, repo, currentBase) {
+  const root = prepared.commit.worktree;
+  const refs = new Map(), landings = new Map();
+  const [owner, name] = repo.split('/');
+  const readHead = branch => {
+    if (!refs.has(branch)) {
+      const head = repairCommand(options, root, ['api', 'graphql', '-f',
+        'query=query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}',
+        '-f', 'owner=' + owner, '-f', 'name=' + name, '-f', 'ref=refs/heads/' + branch]).data?.repository?.ref?.target?.oid;
+      refs.set(branch, MERGE_COMMIT.test(head || '') ? head : null);
+    }
+    return refs.get(branch);
+  };
+  const readLanding = (ticket, branch, state) => {
+    if (!landings.has(ticket)) landings.set(ticket, repairMergedPullRequest(options, root, repo, branch, state));
+    return landings.get(ticket);
+  };
+  let graph, anchors;
+  return parent => {
+    if (!anchors) {
+      graph = repairDependencyGraph(prepared);
+      const file = path.join(path.dirname(prepared.graphFile), 'delivery-state.json');
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_GRAPH_BYTES)
+        throw new Error('dependency import lacks a canonical delivery board');
+      const board = JSON.parse(fs.readFileSync(file, 'utf8'));
+      anchors = [];
+      for (const [ticket, branch] of graph.rows) {
+        const state = board[ticket];
+        if (!object(state) || state.branch !== branch) continue;
+        const identity = { ticket, branch, repo };
+        if (['pr-open', 'branched'].includes(state.status)) {
+          const head = readHead(branch);
+          if (head) anchors.push({ ...identity, head });
+        } else if (state.status === 'merged') {
+          if (!graph.secondary.has(ticket)) {
+            const landing = readLanding(ticket, branch, state);
+            if (landing && connectsToParentHead(root, landing.merge_commit, currentBase)) {
+              const { head, ...proof } = landing;
+              anchors.push({ ...identity, head, landing: proof });
+            }
+            continue;
+          }
+          const cascade = repairCascadeAuthority(graph, ticket, branch, board, readLanding, readHead);
+          if (!cascade) continue;
+          for (const landing of cascade.landings) anchors.push({ ...identity, head: landing.head, cascade });
+          if (cascade.destination.ticket) anchors.push({ ...identity, head: cascade.destination.head, cascade });
+        }
+      }
+    }
+    const matches = dependency => repairDependencyMatches(root, parent, dependency, repo, graph, currentBase);
+    const direct = anchors.find(matches);
+    if (direct) return direct;
+    if (!graph.secondary.size || typeof graph.epic !== 'string' || !graph.epic) return null;
+    const epic = { epic: graph.epic, repo, head: readHead(graph.epic) };
+    return matches(epic) ? epic : null;
+  };
+}
+
+function repairOrderedSourceWalk(root, from, to, baseTransition, currentBase, sourceCommit, expectedSigner, dependencyFor) {
+  const chain = git(root, ['rev-list', '--first-parent', '--reverse', '--max-count=501', from + '..' + to]).split('\n').filter(Boolean);
+  if (!chain.length || chain.length > 500) throw new Error('source transition exceeds its finite bound');
+  const records = [];
+  let sourceParent = from;
+  for (const commit of chain) {
+    const source = sourceCommit(commit, sourceParent);
+    if (source) records.push(source);
+    else {
+      const signer = repairRevisionSigner(root, commit, expectedSigner);
+      const merge = repairBaseMerge(root, commit, sourceParent, currentBase, baseTransition?.squash, dependencyFor);
+      const imported = git(root, ['rev-list', '--topo-order', '--reverse', '--max-count=501',
+        sourceParent + '..' + merge.parents[1]]).split('\n').filter(Boolean);
+      if (records.length + imported.length >= 500) throw new Error('source transition exceeds its finite bound');
+      for (const revision of imported)
+        records.push({ commit: revision, signer: repairRevisionSigner(root, revision), base_import: true, semantic_credit: false });
+      records.push({ commit, signer, base_merge: merge, semantic_credit: false });
+    }
+    if (records.length > 500) throw new Error('source transition exceeds its finite bound');
+    sourceParent = commit;
+  }
   if (sourceParent !== to) throw new Error('source transition lacks a current authenticated tip');
   return records;
 }
@@ -1829,28 +2026,24 @@ function recheckHistoricalRepair(prepared, prior, originalHead, endpoint = prepa
     if (transition.from !== originalHead || transition.to !== endpoint
         || !Array.isArray(transition.records) || !transition.records.length || transition.records.length > 500)
       throw new Error('historical source no longer binds the current head');
-    git(root, ['merge-base', '--is-ancestor', transition.from, transition.to]);
-    const commits = git(root, ['rev-list', '--reverse', '--max-count=501', transition.from + '..' + transition.to]).split('\n').filter(Boolean);
-    if (canonical(commits) !== canonical(transition.records.map(pin => pin.commit))) throw new Error('historical source ancestry changed');
-    const imported = repairImportedCommits(base), sourceCommit = repairSourceCommits(prepared);
-    let sourceParent = transition.from;
-    for (const pin of transition.records) {
-      if (pin.base_import) {
-        if (canonical(pin) !== canonical({ ...imported.get(pin.commit), base_import: true, semantic_credit: false }))
-          throw new Error('historical base import changed');
-      } else if (pin.base_merge) {
-        if (!base || pin.semantic_credit !== false
-            || pin.signer !== repairRevisionSigner(root, pin.commit, prepared.commit.expectedSigner)
-            || canonical(pin.base_merge) !== canonical(repairBaseMerge(root, pin.commit, sourceParent, base.to, base.squash || null)))
-          throw new Error('historical base merge changed');
-        sourceParent = pin.commit;
-      } else {
-        if (canonical(sourceCommit(pin.commit, sourceParent)) !== canonical(pin))
-          throw new Error('historical action source changed');
-        sourceParent = pin.commit;
-      }
+    if (transition.order === 'first-parent') {
+      const deps = new Map(transition.records.filter(pin => pin.base_merge?.dependency)
+        .map(pin => [pin.commit, pin.base_merge.dependency]));
+      const graph = deps.size ? repairDependencyGraph(prepared) : null;
+      const currentBase = prepared.commit.expectedBase;
+      const records = repairOrderedSourceWalk(root, transition.from, transition.to, base, currentBase,
+        repairSourceCommits(prepared), prepared.commit.expectedSigner, (parent, commit) => {
+          const dependency = deps.get(commit);
+          return repairDependencyMatches(root, parent, dependency, prepared.repair.feedback.repo, graph, currentBase)
+            ? dependency : null;
+        });
+      if (canonical(records) !== canonical(transition.records)) throw new Error('historical source import proof changed');
+      return;
     }
-    if (sourceParent !== transition.to) throw new Error('historical source lacks its authenticated current tip');
+    if (transition.order !== undefined) throw new Error('historical source transition order is unsupported');
+    const records = repairSourceWalk(root, transition.from, transition.to, base, base?.to,
+      repairSourceCommits(prepared), prepared.commit.expectedSigner);
+    if (canonical(records) !== canonical(transition.records)) throw new Error('historical source records changed');
   } catch (error) { fail('REPAIR_PREDECESSOR_INVALID', 'historical action provenance changed: ' + error.message); }
 }
 
@@ -1947,9 +2140,10 @@ function normalizedRepairFeedback(prepared, feedback, history, options) {
     let sourceTransition;
     if (expectedHead !== prepared.commit.expectedHead) {
       try {
-        const records = repairSourceWalk(prepared.commit.worktree, expectedHead, prepared.commit.expectedHead, baseTransition,
-          currentScope.base, repairSourceCommits(prepared), prepared.commit.expectedSigner);
-        sourceTransition = { from: expectedHead, to: prepared.commit.expectedHead, records };
+        const records = repairOrderedSourceWalk(prepared.commit.worktree, expectedHead, prepared.commit.expectedHead, baseTransition,
+          currentScope.base, repairSourceCommits(prepared), prepared.commit.expectedSigner,
+          repairDependencyAuthority(options, prepared, feedback.repo, currentScope.base));
+        sourceTransition = { from: expectedHead, to: prepared.commit.expectedHead, order: 'first-parent', records };
       } catch (error) {
         fail('REPAIR_SUBJECT_CHANGED', 'confirmed host output lacks an authenticated covered source transition: ' + error.message);
       }
@@ -2018,7 +2212,8 @@ function normalizedRepairFeedback(prepared, feedback, history, options) {
     if (sha256(fs.readFileSync(file)) !== actionsSha256)
       fail('REPAIR_ACTION_PENDING', 'original host actions changed during complete feedback normalization');
   }
-  const inventory = feedback.inventory.filter(item => !excluded.has(item.id) && !reviewCommandReply(item));
+  const inventory = currentRepairInventory(feedback.inventory.filter(item => !excluded.has(item.id) && !reviewCommandReply(item)),
+    { activity: feedback.activity });
   const normalized = inventory.map(item => resolutions.get(item.id) || item);
   return Object.freeze({ inventory, digest: sha256(canonical(normalized)), ...shareRepairTransitions(coverage), historical_dispatch_ids: historicalDispatches });
 }
@@ -2116,22 +2311,20 @@ function prepareRepair(options, scope, context) {
       complete_result_sha256: attempt.result ? sha256(canonical(attempt.result)) : null })), journal: history.journal,
     hypotheses: history.history.map(item => item.attempt.hypothesis) });
   roleArtifact.prepareRoleArtifact({ role: 'review-fix', worktreePath: prepared.commit.worktree });
-  const prompt = 'Repair the canonical ticket ' + scope.ticket + ' PR ' + pr + '. Evaluate the complete feedback inventory below. '
+  const prompt = 'Repair the canonical ticket ' + scope.ticket + ' PR ' + pr + '. Evaluate the complete feedback inventory of current problems below. '
     + 'Leave all source uncommitted and pushed=false. Do not restart orchestration. Only declared PLAN paths may change. '
     + 'Write complete producer evidence to .shipyard-repair-evidence.md. Return only shipyard.repair-result.v1 JSON with '
     + 'exactly these required fields: schema="shipyard.repair-result.v1", id (canonical ticket string), pr (integer PR number), '
     + 'status (fixed/no-op/escalate), pushed=false (boolean), notes, hypothesis and review_dispositions. '
     + 'notes and hypothesis must be nonempty strings of at most 4096 bytes each; no additional fields are allowed. '
     + 'The complete final JSON must fit within 128 KiB without truncation. '
-    + 'actionable_feedback.inventory_ids lists every actionable feedback ID in order; each complete item is the feedback.inventory entry with that id. '
-    + 'Historical action transition_sha256 references the complete entry in actionable_feedback.historical_transitions; '
-    + 'these historical transitions grant no semantic credit. '
-    + 'A coverage entry with feedback_evolved marks a comment its own author edited after that reply; judge its current body. '
-    + 'Every actionable feedback ID requires one disposition; full inventory and authenticated prior host dispositions remain bound. Each disposition is {id, action (reply/reply-and-resolve/escalate), reply, evidence:{command,result}}. '
+    + 'feedback.inventory contains only current work items; each ID requires one disposition. The host retains and authenticates the full archive separately. '
+    + 'Read the referenced source files and the delivered PLAN contract before editing. Prior hypotheses are historical data; do not repeat a failed approach. '
+    + 'Each disposition is {id, action (reply/reply-and-resolve/escalate), reply, evidence:{command,result}}. '
     + 'Each reply, evidence.command and evidence.result must be a nonempty string of at most 4096 bytes; no additional disposition or evidence fields are allowed. '
     + 'Only unresolved thread IDs can be resolved. If status="escalate", every disposition must use reply or escalate; '
     + 'reply-and-resolve is forbidden for ALL findings in that result, including findings individually repaired. Escalations remain unresolved.\n'
-    + canonical({ subject, files_modified: prepared.commit.files_modified })
+    + canonical({ work_context: repairWorkContext(subject, history.history), files_modified: prepared.commit.files_modified })
     + planDeliveryBlock(prepared.delivery, prepared.plan.path) + verificationAssignmentBlock(prepared.verificationAssignment);
   const subjectBytes = Buffer.byteLength(canonical(subject)), promptBytes = Buffer.byteLength(prompt);
   if (subjectBytes > MAX_REPAIR_SUBJECT_BYTES)
@@ -4051,6 +4244,8 @@ module.exports = Object.freeze({
   compactActionableFeedback,
   actionableInventory,
   repairSourceWalk,
+  repairOrderedSourceWalk,
+  repairDependencyAuthority,
   completeRepairFeedback,
   repairCommentEvolution,
   recheckRepair,

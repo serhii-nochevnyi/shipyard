@@ -343,10 +343,10 @@ test('sealDecomposition rejects a symlinked plan file', () => {
   } finally { fixture.clean(); }
 });
 
-test('sealDecomposition rejects an oversized plan file', () => {
+for (const bytes of [65537, 97410, 98960, 1024 * 1024 + 1]) test('sealDecomposition rejects an undeliverable ' + bytes + '-byte plan before admission', () => {
   const fixture = decompositionFixture(1);
   try {
-    fs.writeFileSync(fixture.files[1], Buffer.alloc(1024 * 1024 + 1, 'a'));
+    fs.writeFileSync(fixture.files[1], Buffer.alloc(bytes, 'a'));
     assert.throws(
       () => sealDecomposition({ root: fixture.archiveRoot, scope: fixture.scope, plans: fixture.files, adr: fixture.adr }),
       (error) => error.code === 'DECOMPOSITION_PLAN_TOO_LARGE',

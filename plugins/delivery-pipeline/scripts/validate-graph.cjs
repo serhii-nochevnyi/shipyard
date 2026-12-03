@@ -35,6 +35,7 @@ const { parseFrontmatter } = require(path.join(__dirname, 'frontmatter.cjs'));
 const { parse: parseDecl, mayIntersect, literalPrefix, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
 const { applies, conventionalType, CONVENTIONAL_TYPES } = require(path.join(__dirname, 'pr-hygiene.cjs'));
 const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
+const { deliverPlan } = require('./plan-delivery.cjs');
 const { loadConfig, repoValue, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
 
 const ROOT = process.cwd();
@@ -168,7 +169,13 @@ const warnings = [];
 
 for (const file of planFiles.sort()) {
   const rel = path.relative(ROOT, file);
-  const { data: fm, errors: fmErrors } = parseFrontmatter(fs.readFileSync(file, 'utf8'));
+  let deliveryInput;
+  try { deliveryInput = deliverPlan({ graphDir: GRAPH_DIR, row: { plan: rel } }); }
+  catch (error) {
+    errors.push(`${rel}: ${error.code}: ${error.message}; prepare a concise self-contained PLAN within 65536 UTF-8 bytes before admission`);
+    continue;
+  }
+  const { data: fm, errors: fmErrors } = parseFrontmatter(deliveryInput.plan.content);
   for (const e of fmErrors) errors.push(`${rel}:${e.line}: ${e.message}`);
   if (!fm) { errors.push(`${rel}: missing frontmatter`); continue; }
   const delivery = fm.delivery && typeof fm.delivery === 'object' && !Array.isArray(fm.delivery) ? fm.delivery : {};

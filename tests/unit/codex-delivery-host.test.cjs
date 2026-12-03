@@ -10,8 +10,10 @@ const { EventEmitter } = require('node:events');
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
 let entrySelected = 0, entryVariants = 0;
 function test(name, callback) {
+  const filter = process.argv.find(arg => arg.startsWith('--name='))?.slice(7);
   if (/^(?:code review |padded code review )/.test(name)) entrySelected++;
   if (name.startsWith('code review CLI seals one static phase verdict: ')) entryVariants++;
+  if (filter && !name.includes(filter)) return;
   if (process.argv.includes('--rc55-resume-only') && !name.startsWith('rc55 executor') && name !== 'executor leaves every shared scratch file outside the signed tree') return;
   if (process.argv.includes('--rc55-repair-regression-only') && !['canonical builder through original static fixer seals source', 'signed fixer publication ', 'authenticated confirmed replies retain repeat policy through the original signed fixer source transition', 'historical signed source publication preserves original custody through'].some(prefix => name.startsWith(prefix))) return;
   if (process.argv.includes('--ci-fix-only') && !name.startsWith('bound CI native launch:')) return;
@@ -39,6 +41,8 @@ const {
   compactActionableFeedback,
   actionableInventory,
   repairSourceWalk,
+  repairOrderedSourceWalk,
+  repairDependencyAuthority,
   runCli,
   validateArgs,
   verificationFailureContext,
@@ -2436,6 +2440,19 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   fs.writeFileSync(boardFile, JSON.stringify(board));
   const graphFile = path.join(f.graphDir, 'tickets.json');
   const graph = JSON.parse(fs.readFileSync(graphFile)); graph.tickets[f.scope.ticket].phase = '38';
+  const parentBranch = 'ticket/T-38-03';
+  const secondaryBranch = 'ticket/T-38-02';
+  if (evolution === 'diamond-retarget') {
+    graph.tickets['T-38-03'] = { branch: parentBranch, phase: '38', pr_base: 'main' };
+    graph.tickets['T-38-02'] = { branch: secondaryBranch, phase: '38', pr_base: 'main' };
+    Object.assign(graph.tickets[f.scope.ticket], { pr_base: parentBranch, epic: 'main',
+      primary_parent: 'T-38-03', depends_on: ['T-38-03', 'T-38-02'] });
+    board['T-38-03'] = { branch: parentBranch, status: 'pr-open', pr: 502 };
+    board['T-38-02'] = { branch: secondaryBranch, status: 'branched' };
+    board[f.scope.ticket].base = parentBranch;
+    git(f.root, 'update-ref', 'refs/remotes/origin/' + parentBranch, f.base);
+    fs.writeFileSync(boardFile, JSON.stringify(board));
+  }
   fs.writeFileSync(graphFile, JSON.stringify(graph));
   const journalFile = path.join(f.graphDir, 'delivery-log.jsonl');
   if (mutation === 'stale-read-exhausted') fs.writeFileSync(journalFile, JSON.stringify({ ts: '2026-11-03T10:00:00.000Z',
@@ -2452,6 +2469,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const feedback = [{ id: threadId, isResolved: false,
     ...((locationMutation || mutation?.startsWith('issue-')) ? { path: 'src/owned.txt', originalLine: 1616, line: 1653 } : {}),
     ...(publishedMove ? { path: mutation.endsWith('-foreign-path') ? 'src/other.txt' : 'src/owned.txt', originalLine: 944, line: 944 } : {}) }];
+  if (mutation === 'compact-archive') feedback.push(...Array.from({ length: 6 }, (_, index) => ({ id: 'closed-' + index, isResolved: true })));
   const originalThreadComment = { id: commentId, body: mutation?.startsWith('issue-') ? '[rule-a] Full original thread comment' : 'Full original thread comment' };
   const reviewBot = { __typename: 'Bot', id: 'BOT_kgDOCCSy2w', login: 'coderabbitai' };
   const maintainer = { __typename: 'User', id: 'U_maintainer', login: 'maintainer' };
@@ -2468,10 +2486,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     hypothesis: 'The source condition explains the original finding.', review_dispositions: [
       { id: threadId, action: outcome === 'no-op' ? 'reply-and-resolve' : 'escalate', reply: 'Retain pending current review.', evidence: { command: 'inspect', result: 'complete source reviewed' } },
       { id: commentId, action: outcome === 'no-op' ? 'reply' : 'escalate', reply: 'Retain this obligation.', evidence: { command: 'inspect', result: 'complete comment reviewed' } },
-      { id: 'pr-body-501', action: outcome === 'no-op' ? 'reply' : 'escalate', reply: 'Complete PR body reasoning.', evidence: { command: 'inspect PR', result: 'complete original body evaluated' } },
+      { id: 'current-pr-finding', action: outcome === 'no-op' ? 'reply' : 'escalate', reply: 'Complete PR body reasoning.', evidence: { command: 'inspect PR', result: 'complete original body evaluated' } },
     ] };
   if (outcome === 'escalate') output.review_dispositions[1].action = 'reply';
-  if (mutation?.startsWith('issue-')) for (const item of output.review_dispositions) item.action = 'escalate';
+  if (mutation?.startsWith('issue-')) {
+    output.review_dispositions = output.review_dispositions.filter(item => item.id !== 'current-pr-finding');
+    for (const item of output.review_dispositions) item.action = 'escalate';
+  }
+  if (!evolution && ['normalized-repeat', 'normalized-default-missing-manifest', 'normalized-default-stale-manifest'].includes(mutation)) output.review_dispositions[0].action = 'reply';
   if (['normalized-source-repeat', 'normalized-cli-source-repeat'].includes(mutation) || publishedMove) {
     for (const disposition of output.review_dispositions) disposition.action = disposition.id === threadId ? 'reply-and-resolve' : 'reply';
   }
@@ -2511,7 +2533,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         : mutation === 'ci-foreign-publication' && pushes > 0 ? '3'.repeat(40)
         : mutation === 'stale-head' ? '1'.repeat(40)
         : pushes > 0 && mutation === 'post-push-foreign-head' ? '3'.repeat(40) : stale ? f.base : publishedHead,
-      baseRefName: 'main', baseRefOid: mutation === 'stale-base'
+      baseRefName: board[f.scope.ticket].base, baseRefOid: mutation === 'stale-base'
         || (pushes > 0 && ['post-push-base-change', 'post-push-stale-head-and-base'].includes(mutation)) ? '2'.repeat(40) : f.base };
   };
   const gh = (_program, args) => {
@@ -2528,6 +2550,19 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     const query = args.find(arg => arg.startsWith('query='));
     if (args[0] === 'pr') return JSON.stringify({ id: 'pr-body-501' });
     const value = key => args.find(arg => arg.startsWith(key + '='))?.slice(key.length + 1);
+    if (evolution === 'diamond-retarget' && query.includes('headRepository{nameWithOwner}')) {
+      assert.equal(value('number'), '502');
+      const head = board['T-38-03'].merge_sha;
+      return JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED', headRefName: parentBranch,
+        headRefOid: head, headRepository: { nameWithOwner: 'fixture/repository' }, baseRefName: 'main',
+        mergeCommit: { oid: head } } } } });
+    }
+    if (evolution === 'diamond-retarget' && query.includes('ref(qualifiedName:')) {
+      assert.equal(value('ref'), 'refs/heads/' + secondaryBranch);
+      assert.equal(value('owner'), 'fixture'); assert.equal(value('name'), 'repository');
+      const oid = git(f.root, 'rev-parse', 'refs/heads/' + secondaryBranch);
+      return JSON.stringify({ data: { repository: { ref: { target: { oid } } } } });
+    }
     const project = ({ editors: _editors, ...comment }) => ({ ...comment, author: repairAuthorFromQuery(query, comment.author) });
     if (query.includes('viewer{id login}')) return JSON.stringify({ data: { viewer: actor } });
     if (query.includes('addPullRequestReviewThreadReply')) {
@@ -2560,7 +2595,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     }
     if (query.includes('addComment(input:')) {
       const comment = { id: 'pr-reply-' + (prReplies.length + 1), body: value('body'), author: actor }; prReplies.push(comment);
-      if (mutation === 'comment-response-loss' && prReplies.length === 1) throw new Error('Original accepted PR reply response lost');
+      if ((mutation === 'comment-response-loss' && prReplies.length === 1)
+          || (historicalRecovery === 'action' && launches > 1 && prReplies.length === 2))
+        throw new Error('Original accepted PR reply response lost');
       return JSON.stringify({ data: { addComment: { commentEdge: { node: comment } } } });
     }
     if (query.includes('resolveReviewThread(input:')) { feedback[0].isResolved = true;
@@ -2601,6 +2638,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     }
     if (query.includes('node(id:')) {
       if (mutation === 'failed-page') throw new Error('original page unavailable');
+      if (mutation === 'compact-archive' && value('id').startsWith('closed-')) return JSON.stringify({ data: { node: { comments: {
+        nodes: [{ id: value('id') + '-comment', body: 'ARCHIVED-CLOSED-FINDING:' + 'x'.repeat(180000) }],
+        pageInfo: { hasNextPage: false, endCursor: null } } } } });
       if (mutation === 'disposition-budget') {
         const offset = Number(value('cursor') || 0);
         return JSON.stringify({ data: { node: { comments: {
@@ -2624,7 +2664,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         reviews.push({ ...reviews[0], id: 'unknown-later-review' });
       if (mutation === 'companion-reuse-review-body' && replies.length === 2) reviews[0].body = 'New external finding';
     }
-    return JSON.stringify({ data: { repository: { pullRequest: { [field]: connection(field === 'reviewThreads' ? feedback : field === 'comments' ? [...originalComments, ...prReplies, ...(swapReplyTarget ? replies : [])].map(project) : reviews.map(project)) } } } });
+    return JSON.stringify({ data: { repository: { pullRequest: { [field]: connection(field === 'reviewThreads' ? feedback : field === 'comments' ? [...(mutation?.startsWith('issue-') ? [] : [{ id: 'current-pr-finding', body: 'Current standalone review finding' }]), ...originalComments, ...prReplies, ...(swapReplyTarget ? replies : [])].map(project) : reviews.map(project)) } } } });
   };
   const transport = (program, args, ...rest) => {
     const response = gh(program, args, ...rest);
@@ -2771,6 +2811,12 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           else if (ci) assert.ok(String(prompt).includes('authenticated log'));
           else {
           assert.ok(String(prompt).includes('full feedback') || String(prompt).includes('complete feedback'));
+          if (mutation === 'compact-archive') {
+            assert.ok(Buffer.byteLength(prompt) < 32768, 'the real native input fits without raising its 1 MiB guard');
+            assert.ok(!String(prompt).includes('ARCHIVED-CLOSED-FINDING:'));
+            assert.ok(!String(prompt).includes('Original complete PR body'));
+            assert.ok(String(prompt).includes('Full original thread comment'));
+          }
           const required = String(prompt).split('exactly these required fields: ')[1]?.split('. ')[0];
           assert.ok(required, 'the actual generated native prompt must enumerate the complete producer schema');
           for (const field of ['schema', 'id', 'pr', 'status', 'pushed', 'notes', 'hypothesis', 'review_dispositions'])
@@ -3332,7 +3378,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       const firstReceipt = first.receipt;
       const firstHead = git(f.root, 'rev-parse', 'HEAD');
       const coveredSource = mutation.startsWith('normalized-covered-source');
-      let sourceResult;
+      let sourceResult, secondaryHead, epicMerge, originalJournal;
       let currentHead = firstHead;
       const retainedFiles = fs.readdirSync(path.join(stateRoot(f), 'repair-actions')).map(file => ({
         file: path.join(stateRoot(f), 'repair-actions', file), bytes: fs.readFileSync(path.join(stateRoot(f), 'repair-actions', file)) }));
@@ -3352,6 +3398,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         retainedFiles.push({ file: nativeFiles[0], bytes: fs.readFileSync(nativeFiles[0]) });
       }
       if (coveredSource) {
+        const originalBranch = graph.tickets[f.scope.ticket].branch;
+        if (mutation.endsWith('-foreign-branch')) {
+          git(f.root, 'checkout', '-qb', 'ticket/foreign-producer');
+          graph.tickets[f.scope.ticket].branch = 'ticket/foreign-producer';
+          board[f.scope.ticket].branch = 'ticket/foreign-producer';
+          fs.writeFileSync(graphFile, JSON.stringify(graph)); fs.writeFileSync(boardFile, JSON.stringify(board));
+        }
         sourceResult = await run({ role: 'executor', context: { prompt: 'Implement the current covered source correction.' } });
         currentHead = git(f.root, 'rev-parse', 'HEAD'); publishedHead = currentHead;
         assert.equal(sourceResult.receipt.role, 'executor'); assert.equal(sourceResult.receipt.compliance, 'verified');
@@ -3366,6 +3419,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         const sealedCandidate = JSON.parse(fs.readFileSync(candidateRecord));
         assert.equal(sealedCandidate.payload.expected_role, 'executor');
         assert.equal(sealedCandidate.payload.dispatch_id, sourceResult.dispatch_id);
+        if (mutation.endsWith('-foreign-branch')) {
+          assert.equal(sealedCandidate.payload.branch, 'ticket/foreign-producer');
+          git(f.root, 'checkout', '-q', originalBranch);
+          git(f.root, 'merge', '--ff-only', 'ticket/foreign-producer');
+          graph.tickets[f.scope.ticket].branch = originalBranch; board[f.scope.ticket].branch = originalBranch;
+          fs.writeFileSync(boardFile, JSON.stringify(board));
+        }
         graph.synchronized_head = currentHead; fs.writeFileSync(graphFile, JSON.stringify(graph));
         if (mutation.endsWith('-forged')) {
           sealedCandidate.payload.ticket = 'T-38-99';
@@ -3388,19 +3448,48 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           f.base = currentHead;
           git(f.root, 'update-ref', 'refs/heads/main', currentHead);
         }
-        if (['base-merge', 'base-merge-extra'].includes(evolution)) {
+        if (evolution === 'diamond-retarget') {
+          const receiptStore = path.join(f.storageRoot, crypto.createHash('sha256')
+            .update(f.scope.run_id + '\0' + f.root).digest('hex'), 'receipts');
+          originalJournal = Buffer.from(JSON.stringify({ event: 'attempt', ticket: f.scope.ticket, pr: 501,
+            artifact_role: 'review-fix', dispatch_id: first.dispatch_id, artifact_base: parentBranch,
+            artifact_ref: first.repair.artifact_ref, artifact_digest: first.repair.artifact_digest,
+            boundary_store: receiptStore }) + '\n');
+          fs.writeFileSync(journalFile, originalJournal);
+          retainedFiles.push({ file: first.repair.artifact_ref, bytes: fs.readFileSync(first.repair.artifact_ref) });
+          git(f.root, 'checkout', '-qb', secondaryBranch, f.base);
+          fs.writeFileSync(path.join(f.root, 'secondary.txt'), 'Signed secondary change.\n');
+          git(f.root, 'add', 'secondary.txt'); git(f.root, 'commit', '-q', '-S', '-m', 'Secondary source');
+          secondaryHead = git(f.root, 'rev-parse', 'HEAD');
+          board['T-38-03'] = { ...board['T-38-03'], status: 'merged', merged_into: 'main', merge_sha: f.base };
+          board[f.scope.ticket].base = 'main';
+          fs.writeFileSync(boardFile, JSON.stringify(board));
+          git(f.root, 'update-ref', '-d', 'refs/remotes/origin/' + parentBranch);
+        }
+        if (['base-merge', 'base-merge-extra', 'diamond-retarget'].includes(evolution)) {
           git(f.root, 'checkout', '-q', 'main');
           fs.writeFileSync(path.join(f.root, 'base-only.txt'), 'Current approved base material.\n');
           git(f.root, 'add', 'base-only.txt'); git(f.root, 'commit', '-q', '-S', '-m', 'Current signed base evolution');
           f.base = git(f.root, 'rev-parse', 'HEAD');
           git(f.root, 'checkout', '-q', graph.tickets[f.scope.ticket].branch);
           git(f.root, 'merge', '--no-ff', '-S', '-m', 'Import current signed base', 'main');
+          if (evolution === 'diamond-retarget') {
+            epicMerge = git(f.root, 'rev-parse', 'HEAD');
+            git(f.root, 'merge', '--no-ff', '-S', '-m', 'Import declared secondary', secondaryHead);
+          }
           if (evolution === 'base-merge-extra') {
             fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'Unverified merge edit.\n');
             git(f.root, 'add', 'src/owned.txt'); git(f.root, 'commit', '--amend', '-q', '-S', '--no-edit');
           }
           currentHead = git(f.root, 'rev-parse', 'HEAD'); publishedHead = currentHead;
-          graph.synchronized_head = currentHead; fs.writeFileSync(graphFile, JSON.stringify(graph));
+          if (mutation.endsWith('-foreign-branch')) {
+          assert.equal(sealedCandidate.payload.branch, 'ticket/foreign-producer');
+          git(f.root, 'checkout', '-q', originalBranch);
+          git(f.root, 'merge', '--ff-only', 'ticket/foreign-producer');
+          graph.tickets[f.scope.ticket].branch = originalBranch; board[f.scope.ticket].branch = originalBranch;
+          fs.writeFileSync(boardFile, JSON.stringify(board));
+        }
+        graph.synchronized_head = currentHead; fs.writeFileSync(graphFile, JSON.stringify(graph));
         }
         if (evolution === 'unsigned-base') {
           f.base = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', git(f.root, 'rev-parse', 'HEAD^{tree}'),
@@ -3481,7 +3570,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         'normalized-covered-source-location-empty': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-covered-source-location-body': 'REPAIR_PREDECESSOR_INVALID',
         'normalized-covered-source-location-author': 'REPAIR_PREDECESSOR_INVALID',
-        'normalized-covered-source-forged': 'REPAIR_SUBJECT_CHANGED', 'normalized-uncovered-source': 'REPAIR_SUBJECT_CHANGED',
+        'normalized-covered-source-forged': 'REPAIR_SUBJECT_CHANGED', 'normalized-covered-source-foreign-branch': 'REPAIR_SUBJECT_CHANGED', 'normalized-uncovered-source': 'REPAIR_SUBJECT_CHANGED',
         'normalized-uncovered-source-signed': 'REPAIR_SUBJECT_CHANGED',
         'normalized-covered-source-plan': 'PLAN_DIGEST_MISMATCH', 'normalized-covered-source-owners': 'REPAIR_SUBJECT_CHANGED',
         'normalized-covered-source-reply-body': 'REPAIR_PREDECESSOR_INVALID',
@@ -3506,13 +3595,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         return;
       }
       if (mutation === 'normalized-missing-actions') {
-        for (const reply of [...replies, ...prReplies, ...reviews]) output.review_dispositions.push({
+        for (const reply of prReplies) output.review_dispositions.push({
           ...structuredClone(output.review_dispositions[1]), id: reply.id });
       }
       if (mutation === 'normalized-external') {
-        external.push({ id: 'external-identical-body', body: replies[0].body, author: actor });
-        output.review_dispositions.push({ ...structuredClone(output.review_dispositions[1]), id: external[0].id });
+        originalComments.push({ id: 'external-identical-body', body: replies[0].body, author: actor });
+        output.review_dispositions.push({ ...structuredClone(output.review_dispositions[1]), id: 'external-identical-body' });
       }
+      if (feedback[0].isResolved) output.review_dispositions = output.review_dispositions.filter(item => item.id !== threadId && item.id !== commentId);
       for (const disposition of output.review_dispositions) disposition.action = 'reply';
       const repeatFile = selected.agent_file.replace('.toml', '-repeat.toml');
       const originalAgent = fs.readFileSync(path.join(f.agentDir, selected.agent_file), 'utf8');
@@ -3688,7 +3778,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           return;
         }
       } else second = await run();
-      const unknown = !!evolution || coveredSource || ['normalized-external', 'normalized-missing-actions', 'normalized-evolved-body'].includes(mutation);
+      const unknown = feedback[0].isResolved || !!evolution || coveredSource || ['normalized-external', 'normalized-missing-actions', 'normalized-evolved-body'].includes(mutation);
       assert.equal(second.resolution.signals.signatureState, unknown ? 'first' : 'repeat');
       assert.equal(second.receipt.applied_effort, unknown ? 'low' : 'high');
       assert.equal(second.receipt.agent_file_digest, crypto.createHash('sha256').update(unknown ? originalAgent : repeatAgent).digest('hex'));
@@ -3697,19 +3787,19 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.notEqual(second.receipt.launch_id, firstReceipt.launch_id);
       assert.notEqual(second.receipt.runtime_evidence.transcript.sha256, firstReceipt.runtime_evidence.transcript.sha256);
       assert.notEqual(second.receipt.runtime_evidence.native_session_evidence.sha256, firstReceipt.runtime_evidence.native_session_evidence.sha256);
-      assert.equal(second.repair_result.review_dispositions.length, mutation === 'normalized-missing-actions' ? 7 : mutation === 'normalized-external' ? 4 : 3);
+      assert.equal(second.repair_result.review_dispositions.length, mutation === 'normalized-missing-actions' ? 2 : mutation === 'normalized-external' ? 2 : feedback[0].isResolved ? 1 : 3);
       if (mutation !== 'normalized-missing-actions') assert.ok(second.repair_result.review_dispositions.every(item => !/^reply-|^pr-reply-/.test(item.id)));
       const attempts = fs.readdirSync(path.join(stateRoot(f), 'repair-attempts')).map(file =>
         JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'repair-attempts', file))).payload).filter(item => item.dispatch_id);
       const originalSecond = attempts.find(item => item.dispatch_id === second.dispatch_id);
-      assert.equal(originalSecond.subject.feedback.inventory.length, mutation === 'normalized-external' ? 8 : 7);
+      assert.equal(originalSecond.subject.feedback.inventory.length, mutation === 'normalized-external' ? 9 : 8);
       assert.equal(originalSecond.subject.actionable_feedback.coverage.length, mutation === 'normalized-missing-actions' ? 0 : 3);
       if (mutation === 'normalized-evolved-body') {
         const evolvedRows = originalSecond.subject.actionable_feedback.coverage.filter(item => item.feedback_evolved);
         assert.deepEqual(evolvedRows.map(item => item.feedback_id), [commentId]);
         assert.equal(evolvedRows[0].feedback_evolved.author, 'coderabbitai');
         assert.equal(evolvedRows[0].feedback_evolved.edits, 3);
-        const current = actionableInventory(originalSecond.subject).find(item => item.id === commentId);
+        const current = originalSecond.subject.feedback.inventory.find(item => item.id === commentId);
         assert.match(current.body, /Confirmed as addressed/);
         assert.equal(evolvedRows[0].feedback_evolved.to_sha256, current.body_sha256);
       }
@@ -3719,7 +3809,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         assert.deepEqual(originalSecond.subject.actionable_feedback.historical_dispatch_ids, [first.dispatch_id]);
         assert.ok(historicalCoverage.every(item => item.historical && item.semantic_credit === false
           && (!coveredSource || (item.source_transition.from === firstHead && item.source_transition.to === currentHead))));
-        assert.equal(actionableInventory(originalSecond.subject).find(item => item.id === threadId).resolved, true);
+        assert.equal(originalSecond.subject.feedback.inventory.find(item => item.id === threadId).resolved, true);
         if (evolution) {
           assert.ok(historicalCoverage.every(item => item.scope_transition
             && item.scope_transition.from.plan.sha256 !== item.scope_transition.to.plan.sha256));
@@ -3729,6 +3819,22 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           assert.equal(originalSecond.preparation.commit.expectedBase, f.base);
           if (!coveredSource) assert.ok(historicalCoverage.every(item =>
             !Object.hasOwn(item, 'source_transition')), 'PLAN-only provenance must not invent a source transition');
+          if (evolution === 'diamond-retarget') {
+            const firstAttempt = attempts.find(item => item.dispatch_id === first.dispatch_id);
+            assert.equal(firstAttempt.base, 'origin/' + parentBranch);
+            assert.equal(originalSecond.base, 'main');
+            assert.deepEqual(fs.readFileSync(journalFile), originalJournal);
+            for (const item of historicalCoverage) {
+              assert.equal(item.source_transition.order, 'first-parent');
+              const records = item.source_transition.records;
+              assert.deepEqual(records.map(pin => pin.commit), [sourceResult.artifact.commit, f.base, epicMerge, secondaryHead, currentHead]);
+              assert.ok(records.slice(1).every(pin => pin.semantic_credit === false));
+              assert.deepEqual(records.at(-1).base_merge.dependency, {
+                ticket: 'T-38-02', branch: secondaryBranch, repo: 'fixture/repository', head: secondaryHead,
+              });
+              assert.deepEqual(records.at(-1).base_merge.parents, [epicMerge, secondaryHead]);
+            }
+          }
           if (evolution === 'base-merge') {
             for (const item of historicalCoverage) {
               const records = item.source_transition.records;
@@ -3743,7 +3849,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         }
         if (locationMutation) {
           const originalThread = JSON.parse(retainedFiles[0].bytes).payload.feedback.inventory.find(item => item.id === threadId);
-          const currentThread = actionableInventory(originalSecond.subject).find(item => item.id === threadId);
+          const currentThread = originalSecond.subject.feedback.inventory.find(item => item.id === threadId);
           assert.equal(originalThread.line, 1653);
           assert.deepEqual(currentThread, { ...originalThread, line: feedback[0].line });
           const receiptDir = path.join(f.storageRoot, crypto.createHash('sha256').update(f.scope.run_id + '\0' + f.root).digest('hex'), 'receipts');
@@ -3754,7 +3860,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       }
       assert.equal(originalSecond.subject.actionable_feedback.digest === attempts.find(item => item.dispatch_id === first.dispatch_id).normalized_feedback_digest,
         !unknown);
-      assert.equal(replies.length + prReplies.length, mutation === 'normalized-missing-actions' ? 10 : mutation === 'normalized-external' ? 7 : 6);
+      assert.equal(replies.length + prReplies.length, mutation === 'normalized-missing-actions' ? 5 : mutation === 'normalized-external' ? 5 : feedback[0].isResolved ? 4 : 6);
       if (mutation === 'normalized-repeat' && !evolution) {
         const deepFile = selected.agent_file.replace('.toml', '-deep.toml');
         const deepAgent = repeatAgent.replace('shipyard-policy-rung = "repeat"', 'shipyard-policy-rung = "repeat_exhausted"')
@@ -3775,7 +3881,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       assert.equal(git(f.root, 'rev-parse', 'HEAD'), historicalRecovery === 'direct' ? second.artifact.commit : currentHead);
       return;
     }
-    if (mutation && !['stale-read-recovers', 'recheck-stale-recovers'].includes(mutation)) {
+    if (mutation && !['stale-read-recovers', 'recheck-stale-recovers', 'compact-archive'].includes(mutation)) {
       const expectedCode = {
         'foreign-pr': 'REPAIR_SUBJECT_CHANGED', 'closed-pr': 'REPAIR_SUBJECT_CHANGED',
         'stale-head': 'REPAIR_SUBJECT_CHANGED', 'stale-base': 'REPAIR_SUBJECT_CHANGED',
@@ -3902,6 +4008,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   }
 }
 
+test('canonical builder sends only current problems from a review archive over 1 MiB to the original native fixer',
+  () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', 'compact-archive')));
+
 for (const outcome of ['source', 'no-op', 'escalate']) test('canonical builder through original static fixer seals ' + outcome + ' with host custody with four original native progress messages',
   () => withGraphDirEnv(undefined, () => originalFixerFixture(outcome)));
 for (const mutation of ['missing-schema', 'foreign-schema', 'extra-result-field', 'extra-disposition-field', 'escalate-resolve'])
@@ -3960,7 +4069,7 @@ for (const mutation of ['normalized-source-repeat-moved', 'normalized-source-rep
   test('fix, push, resolve, next fix: the first fix\'s own push may move only its thread line in a file it changed ' + mutation,
     () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
-for (const mutation of ['normalized-covered-source', 'normalized-covered-source-forged', 'normalized-covered-source-plan',
+for (const mutation of ['normalized-covered-source', 'normalized-covered-source-foreign-branch', 'normalized-covered-source-forged', 'normalized-covered-source-plan',
   'normalized-covered-source-owners', 'normalized-uncovered-source', 'normalized-uncovered-source-signed', 'normalized-covered-source-reply-body',
   'normalized-covered-source-reply-author', 'normalized-covered-source-reply-id', 'normalized-covered-source-reply-target',
   'normalized-covered-source-companion-link', 'normalized-covered-source-location-shift', 'normalized-covered-source-location-null',
@@ -3973,7 +4082,7 @@ for (const mutation of ['normalized-covered-source', 'normalized-covered-source-
   test('confirmed no-op feedback authenticates subsequent native executor source coverage ' + mutation,
     () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', mutation)));
 
-for (const evolution of ['plan', 'owners', 'allowlist', 'base', 'all', 'stale-plan', 'unsigned-base', 'base-merge', 'base-merge-extra'])
+for (const evolution of ['plan', 'owners', 'allowlist', 'base', 'all', 'stale-plan', 'unsigned-base', 'base-merge', 'base-merge-extra', 'diamond-retarget'])
   test('historical confirmed action provenance permits a fresh current signed scope ' + evolution,
     () => withGraphDirEnv(undefined, () => originalFixerFixture('no-op', 'normalized-covered-source', evolution)));
 test('historical scope alone starts a fresh current round without prior semantic approval',
@@ -4105,7 +4214,8 @@ test('a squash-merged primary parent moves the repair base only with a live merg
   writeBoard(board);
   const prepared = { commit: { worktree: root, ticket: 'T-38-04' }, graphFile: path.join(graphDir, 'tickets.json') };
   const feedback = { repo: 'acme/app' };
-  const merged = { state: 'MERGED', headRefName: 'ticket/T-38-03', headRefOid: parentHead, baseRefName: 'main', mergeCommit: { oid: squash } };
+  const merged = { state: 'MERGED', headRefName: 'ticket/T-38-03', headRefOid: parentHead,
+    headRepository: { nameWithOwner: 'Acme/App' }, baseRefName: 'main', mergeCommit: { oid: squash } };
   const calls = [];
   const optionsFor = pr => ({ execFileSync(program, argv) {
     calls.push(argv); assert.equal(program, 'gh'); assert.ok(argv.includes('number=871'));
@@ -4142,6 +4252,7 @@ test('a squash-merged primary parent moves the repair base only with a live merg
     () => repairBaseEvolution(options, prepared, feedback, priorScope, currentScope),
     error => error.code === 'REPAIR_SUBJECT_CHANGED' && message.test(error.message));
   refuse(optionsFor({ ...merged, state: 'OPEN' }), prior, current, /primary parent PR #871 is not a merged landing on main/);
+  refuse(optionsFor({ ...merged, headRepository: { nameWithOwner: 'fork/app' } }), prior, current, /is not a merged landing/);
   refuse(optionsFor({ ...merged, baseRefName: 'release' }), prior, current, /is not a merged landing/);
   refuse(optionsFor({ ...merged, headRefOid: unrelated }), prior, current, /prior base is not the merged primary parent head or its ancestor/);
   refuse(optionsFor(merged), prior, { base: unrelated, base_ref: 'origin/main' }, /lacks authenticated base evolution/);
@@ -4190,7 +4301,8 @@ test('child merges the updated parent, the parent is squash-merged, the child im
   const prepared = { commit: { worktree: root, ticket: 'T-38-04', expectedSigner: signer }, graphFile: path.join(graphDir, 'tickets.json'),
     stateRoot, key: crypto.randomBytes(32) };
   const options = { execFileSync: () => JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
-    headRefName: 'ticket/T-38-03', headRefOid: parentHead, baseRefName: 'main', mergeCommit: { oid: squash } } } } }) };
+    headRefName: 'ticket/T-38-03', headRefOid: parentHead, headRepository: { nameWithOwner: 'acme/app' },
+    baseRefName: 'main', mergeCommit: { oid: squash } } } } }) };
   const priorScope = { base: priorBase, base_ref: 'origin/ticket/T-38-03' }, currentScope = { base: squash, base_ref: 'origin/main' };
   const base = repairBaseEvolution(options, prepared, { repo: 'acme/app' }, priorScope, currentScope);
   assert.deepEqual(base.squash.parent_commits.map(item => item.commit), [parentHead]);
@@ -4236,8 +4348,190 @@ test('child merges the updated parent, the parent is squash-merged, the child im
   fs.writeFileSync(path.join(root, 'parent.txt'), 'parent first\nparent update\nunsigned\n'); git(root, 'add', 'parent.txt');
   git(root, '-c', 'commit.gpgsign=false', 'commit', '-q', '--no-gpg-sign', '-m', 'unsigned parent commit');
   assert.throws(() => repairBaseEvolution({ execFileSync: () => JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
-    headRefName: 'ticket/T-38-03', headRefOid: head(), baseRefName: 'main', mergeCommit: { oid: squash } } } } }) },
+    headRefName: 'ticket/T-38-03', headRefOid: head(), headRepository: { nameWithOwner: 'acme/app' },
+    baseRefName: 'main', mergeCommit: { oid: squash } } } } }) },
   prepared, { repo: 'acme/app' }, priorScope, currentScope), { code: 'REPAIR_SUBJECT_CHANGED' });
+});
+
+test('a retired epic squash preserves its historical base and authenticates the live same-repository landing', () => {
+  const f = fixture({ physicalPaths: true });
+  try {
+    const graphFile = path.join(f.graphDir, 'tickets.json');
+    const graph = JSON.parse(fs.readFileSync(graphFile));
+    const epic = 'epic/38-retired';
+    graph.tickets['T-38-03'] = { branch: 'ticket/T-38-03', phase: '38', pr_base: epic };
+    Object.assign(graph.tickets[f.scope.ticket], { primary_parent: 'T-38-03', pr_base: 'ticket/T-38-03', epic });
+    fs.writeFileSync(graphFile, JSON.stringify(graph));
+    git(f.root, 'checkout', '-qb', epic, f.base);
+    fs.writeFileSync(path.join(f.root, 'epic.txt'), 'epic source\n'); git(f.root, 'add', 'epic.txt');
+    git(f.root, 'commit', '-q', '-S', '-m', 'Epic source');
+    const priorBase = git(f.root, 'rev-parse', 'HEAD');
+    git(f.root, 'checkout', '-q', 'main');
+    git(f.root, 'merge', '-q', '--squash', epic); git(f.root, 'commit', '-q', '-S', '-m', 'Squash retired epic');
+    const landing = git(f.root, 'rev-parse', 'HEAD');
+    const proof = { number: 900, branch: epic, state: 'MERGED', base: 'main', merge_sha: landing };
+    const boardFile = path.join(f.graphDir, 'delivery-state.json');
+    const board = JSON.parse(fs.readFileSync(boardFile));
+    board[f.scope.ticket] = { ...board[f.scope.ticket], status: 'pr-open', base: 'main', pr_base: 'main', integration_branch: 'main', epic_retired: proof };
+    board['T-38-03'] = { branch: 'ticket/T-38-03', status: 'merged', merged_into: epic, epic_pr: proof };
+    fs.writeFileSync(boardFile, JSON.stringify(board));
+    const prepared = { graphFile, commit: { worktree: f.root, ticket: f.scope.ticket } };
+    const prior = { base: priorBase, base_ref: 'origin/' + epic }, current = { base: landing, base_ref: 'origin/main' };
+    const options = repository => ({ execFileSync(_program, args) {
+      assert.ok(args.includes('number=900'));
+      return JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED', headRefName: epic,
+        headRefOid: priorBase, headRepository: { nameWithOwner: repository }, baseRefName: 'main', mergeCommit: { oid: landing } } } } });
+    } });
+    const result = repairBaseEvolution(options('acme/app'), prepared, { repo: 'acme/app' }, prior, current);
+    assert.equal(result.from, priorBase); assert.equal(result.to, landing); assert.equal(result.squash.epic, epic);
+    assert.throws(() => repairBaseEvolution(options('foreign/repo'), prepared, { repo: 'acme/app' }, prior, current), { code: 'REPAIR_SUBJECT_CHANGED' });
+    delete board[f.scope.ticket].epic_retired; fs.writeFileSync(boardFile, JSON.stringify(board));
+    assert.throws(() => repairBaseEvolution(options('acme/app'), prepared, { repo: 'acme/app' }, prior, current), { code: 'REPAIR_SUBJECT_CHANGED' });
+  } finally { clean(f); }
+});
+
+test('ordered repair provenance admits only a live declared dependency and its exact signed import', () => {
+  const f = fixture({ physicalPaths: true });
+  const { root, graphDir } = f;
+  const graphFile = path.join(graphDir, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(graphFile));
+  const boardFile = path.join(graphDir, 'delivery-state.json');
+  const board = JSON.parse(fs.readFileSync(boardFile));
+  const branch = 'ticket/T-38-02';
+  const declared = { branch, phase: '38', pr_base: 'main' };
+  graph.tickets['T-38-02'] = declared;
+  Object.assign(graph.tickets[f.scope.ticket], { phase: '38', epic: 'main', depends_on: ['T-38-02'] });
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  board['T-38-02'] = { branch, status: 'branched' };
+  fs.writeFileSync(boardFile, JSON.stringify(board));
+  const writeCommit = (file, signed = true) => {
+    fs.writeFileSync(path.join(root, file), 'fixture\n'); git(root, 'add', file);
+    git(root, 'commit', '-q', signed ? '-S' : '--no-gpg-sign', '-m', file);
+    return git(root, 'rev-parse', 'HEAD');
+  };
+  const subject = writeCommit('from.txt');
+  git(root, 'checkout', '-qb', branch, f.base);
+  const dependency = writeCommit('dependency.txt');
+  const unsigned = writeCommit('unsigned.txt', false);
+  git(root, 'checkout', '-q', 'ticket/T-38-04');
+  git(root, 'merge', '-q', '--no-ff', '-S', '-m', 'Import dependency', dependency);
+  const merge = git(root, 'rev-parse', 'HEAD');
+  const prepared = { graphFile, commit: { worktree: root, ticket: f.scope.ticket } };
+  const lookup = (head, expectedBranch = branch) => ({ execFileSync(program, args) {
+    assert.equal(program, 'gh');
+    const ref = args.includes('ref=refs/heads/' + expectedBranch) ? { target: { oid: head } } : null;
+    return JSON.stringify({ data: { repository: { ref } } });
+  } });
+  const walk = (tip, anchor) => repairOrderedSourceWalk(root, subject, tip, null, f.base, () => null, signer,
+    repairDependencyAuthority(lookup(anchor), prepared, 'acme/app', f.base));
+  assert.deepEqual(walk(merge, dependency).map(pin => pin.commit), [dependency, merge]);
+  assert.throws(() => walk(merge, subject), /outside the authenticated base and dependency heads/);
+  git(root, 'checkout', '-qb', 'foreign', f.base);
+  const foreign = writeCommit('foreign.txt');
+  git(root, 'checkout', '-q', 'ticket/T-38-04');
+  git(root, 'merge', '-q', '--no-ff', '-S', '-m', 'Import foreign', foreign);
+  assert.throws(() => walk(git(root, 'rev-parse', 'HEAD'), dependency), /outside the authenticated base and dependency heads/);
+  git(root, 'checkout', '-qB', 'unsigned-import', subject);
+  git(root, 'merge', '-q', '--no-ff', '-S', '-m', 'Import unsigned source', unsigned);
+  assert.throws(() => walk(git(root, 'rev-parse', 'HEAD'), unsigned), /verify-commit failed|lacks its authenticated signer/);
+  git(root, 'checkout', '-qB', 'wrong-first-parent', dependency);
+  git(root, 'merge', '-q', '--no-ff', '-S', '-m', 'Mis-parented source', subject);
+  assert.throws(() => walk(git(root, 'rev-parse', 'HEAD'), dependency), /base import changed its source parent/);
+});
+
+test('ordered repair provenance admits the canonical epic and a declared secondary through two exact squash landings', () => {
+  const { root, graphDir, base, scope } = fixture({ physicalPaths: true });
+  const graphFile = path.join(graphDir, 'tickets.json'), boardFile = path.join(graphDir, 'delivery-state.json');
+  const graph = JSON.parse(fs.readFileSync(graphFile)), board = JSON.parse(fs.readFileSync(boardFile));
+  const a = 'T-38-01', middle = 'T-38-02', carrier = 'T-38-03', primary = 'T-38-05';
+  const branch = id => 'ticket/' + id;
+  for (const id of [a, middle, carrier, primary]) graph.tickets[id] = { phase: '38', branch: branch(id) };
+  Object.assign(graph.tickets[scope.ticket], { phase: '38', epic: 'main', pr_base: branch(primary), primary_parent: primary,
+    depends_on: [primary, a] });
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  const head = () => git(root, 'rev-parse', 'HEAD');
+  const checkout = (name, start) => git(root, 'checkout', '-qB', name, start);
+  const commit = (file, message) => {
+    fs.writeFileSync(path.join(root, file), 'fixture\n');
+    git(root, 'add', file); git(root, 'commit', '-q', '-S', '-m', message || file);
+    return head();
+  };
+  const merge = (parent, message) => {
+    git(root, 'merge', '-q', '--no-ff', '-S', '-m', message, parent);
+    return head();
+  };
+  checkout(branch(a), base);
+  const aHead = commit('a.txt');
+  checkout(branch(middle), base);
+  const aLanding = commit('a.txt', 'squash A into intermediate ticket');
+  const middleHead = commit('middle.txt');
+  checkout(branch(carrier), base);
+  const beforeLanding = commit('carrier.txt');
+  fs.writeFileSync(path.join(root, 'a.txt'), 'fixture\n'); git(root, 'add', 'a.txt');
+  const middleLanding = commit('middle.txt', 'squash intermediate ticket into carrier');
+  const carrierHead = commit('after.txt');
+  checkout('main', base);
+  const epicHead = commit('epic.txt');
+  checkout(branch(primary), base);
+  const primaryHead = commit('primary.txt');
+  checkout(branch(scope.ticket), primaryHead);
+  const from = commit('from.txt');
+  const epicImport = merge(epicHead, 'Import epic');
+  const carrierImport = merge(middleLanding, 'Import live carrier');
+  checkout('predates-cascade', epicImport);
+  const earlyImport = merge(beforeLanding, 'Import carrier before landing');
+  const landingState = (id, pr, into, mergeSha) => ({ branch: branch(id), pr, status: 'merged',
+    merged_into: branch(into), merge_sha: mergeSha });
+  board[a] = landingState(a, 810, middle, aLanding);
+  board[middle] = landingState(middle, 811, carrier, middleLanding);
+  board[carrier] = { branch: branch(carrier), status: 'pr-open' };
+  board[primary] = { branch: branch(primary), status: 'pr-open' };
+  const writeBoard = value => fs.writeFileSync(boardFile, JSON.stringify(value));
+  writeBoard(board);
+  const pr = (id, headRefOid, into, oid) => ({ state: 'MERGED', headRefName: branch(id), headRefOid,
+    headRepository: { nameWithOwner: 'ACME/App' }, baseRefName: branch(into), mergeCommit: { oid } });
+  const prs = { 810: pr(a, aHead, middle, aLanding), 811: pr(middle, middleHead, carrier, middleLanding) };
+  const refs = { main: epicHead, [branch(primary)]: primaryHead, [branch(carrier)]: carrierHead };
+  const lookup = (observedPrs = prs, observedRefs = refs) => ({ execFileSync(program, args) {
+    assert.equal(program, 'gh'); assert.ok(args.includes('owner=acme') && args.includes('name=app'));
+    const number = args.find(arg => arg.startsWith('number='))?.slice(7);
+    const ref = args.find(arg => arg.startsWith('ref=refs/heads/'))?.slice(15);
+    const repository = number ? { pullRequest: observedPrs[number] } : { ref: { target: { oid: observedRefs[ref] } } };
+    return JSON.stringify({ data: { repository } });
+  } });
+  const prepared = { graphFile, commit: { worktree: root, ticket: scope.ticket, expectedSigner: signer,
+    expectedBase: primaryHead, expectedHead: carrierImport }, repair: { feedback: { repo: 'acme/app' } },
+    stateRoot: fs.mkdtempSync(path.join(temporary, 'cascade-custody-')), key: crypto.randomBytes(32) };
+  const walk = (tip, options = lookup()) => repairOrderedSourceWalk(root, from, tip, null, primaryHead,
+    () => null, signer, repairDependencyAuthority(options, prepared, 'acme/app', primaryHead));
+  const records = walk(carrierImport);
+  assert.deepEqual(records.map(item => item.commit), [epicHead, epicImport, beforeLanding, middleLanding, carrierImport]);
+  assert.ok(records.every(item => item.semantic_credit === false && item.signer));
+  assert.deepEqual(records.find(item => item.commit === epicImport).base_merge.dependency, { epic: 'main', repo: 'acme/app', head: epicHead });
+  const proof = records.at(-1).base_merge.dependency;
+  assert.deepEqual(proof.cascade.landings.map(landing => [landing.ticket, landing.merge_commit, landing.head]),
+    [[a, aLanding, aHead], [middle, middleLanding, middleHead]]);
+  assert.deepEqual(proof.cascade.destination, { ticket: carrier, branch: branch(carrier), head: carrierHead });
+  assert.throws(() => git(root, 'merge-base', '--is-ancestor', aLanding, carrierHead), 'the second squash drops ancestry');
+  const historical = values => ({ semantic_credit: false,
+    source_transition: { from, to: carrierImport, order: 'first-parent', records: values } });
+  recheckHistoricalRepair(prepared, historical(records), from);
+  const tampered = structuredClone(records);
+  tampered.at(-1).base_merge.dependency.cascade.landings[0].merge_commit = epicHead;
+  assert.throws(() => recheckHistoricalRepair(prepared, historical(tampered), from), { code: 'REPAIR_PREDECESSOR_INVALID' });
+  const refuse = (tip, options) => assert.throws(() => walk(tip, options), /outside the authenticated base and dependency heads/);
+  refuse(earlyImport);
+  refuse(carrierImport, lookup({ ...prs, 810: { ...prs[810], headRepository: { nameWithOwner: 'fork/app' } } }));
+  refuse(carrierImport, lookup({ ...prs, 811: { ...prs[811], headRefOid: aHead } }));
+  refuse(carrierImport, lookup(prs, { ...refs, [branch(carrier)]: beforeLanding }));
+  refuse(carrierImport, lookup(prs, { ...refs, main: primaryHead }));
+  writeBoard({ ...board, [a]: { ...board[a], merge_sha: beforeLanding } });
+  refuse(carrierImport);
+  writeBoard(board);
+  graph.tickets[carrier].phase = '39';
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  refuse(carrierImport);
+  assert.throws(() => recheckHistoricalRepair(prepared, historical(records), from), { code: 'REPAIR_PREDECESSOR_INVALID' });
 });
 
 test('the repair subject records the actionable inventory once by ordered IDs, and the reader fails closed on any mismatch', () => {

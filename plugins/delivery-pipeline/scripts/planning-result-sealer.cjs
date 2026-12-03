@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { SUMMARY_MAX_CHARS, registerPlanningContainmentBaseline, readPlanningContainmentBaseline } = require('./role-artifact.cjs');
+const { deliverPlan, MAX_REFERENCE_BYTES } = require('./plan-delivery.cjs');
 
 const RESEARCH_ARTIFACT_MAX_BYTES = 1024 * 1024;
 const DECOMPOSITION_PLAN_MAX_BYTES = 1024 * 1024;
@@ -278,13 +279,16 @@ function planEntry(worktree, file, maxBytes) {
   }
   if (stat.isSymbolicLink()) refuse('DECOMPOSITION_PLAN_SYMLINK', `plan file may not be a symlink: ${relative}`);
   if (!stat.isFile()) refuse('DECOMPOSITION_PLAN_NOT_REGULAR', `plan file must be a regular file: ${relative}`);
-  if (stat.size > maxBytes) refuse('DECOMPOSITION_PLAN_TOO_LARGE', `plan file exceeds the bounded size cap: ${relative}`);
+  const isPlan = /-PLAN\.md$/.test(relative);
+  const limit = isPlan ? Math.min(maxBytes, MAX_REFERENCE_BYTES) : maxBytes;
+  if (stat.size > limit) refuse('DECOMPOSITION_PLAN_TOO_LARGE', `plan file exceeds the ${limit}-byte delivery cap: ${relative}; narrow the task and recheck all requirements before admission`);
   const bytes = fs.readFileSync(resolved);
   const after = fs.lstatSync(resolved);
   if (bytes.length !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
     refuse('DECOMPOSITION_PLAN_MUTATED', `plan file changed while it was being sealed: ${relative}`);
   }
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (isPlan) deliverPlan({ graphDir: path.join(worktree, '.planning', 'graph'), row: { plan: relative }, expectedSha256: sha256 });
   return Object.freeze({ path: resolved, bytes: bytes.length, content_bytes: bytes.length, sha256, digest: sha256 });
 }
 

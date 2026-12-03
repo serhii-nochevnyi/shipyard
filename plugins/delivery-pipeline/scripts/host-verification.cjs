@@ -350,7 +350,10 @@ function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha2
     configured: admitted.configured });
   if (admitted.configured && (!results.length || sealed.outcome !== 'passed')) {
     const failure = results.find((result) => result.outcome !== 'passed');
-    const error = refusal(failure ? `${failure.argv.join(' ')}: ${failure.outcome}${failure.tree_before !== failure.tree_after
+    const environmentFailure = failure?.error_code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE';
+    const error = refusal(environmentFailure
+      ? `${failure.argv.join(' ')}: verification environment preparation failed (VERIFICATION_ENVIRONMENT_UNAVAILABLE); prepare the exact pinned package manager in the host cache before retrying`
+      : failure ? `${failure.argv.join(' ')}: ${failure.outcome}${failure.tree_before !== failure.tree_after
       ? ' (changed scoped tree)' : ''}` : 'PLAN has no verification commands');
     error.status = 'verification_failed';
     error.command = failure?.argv || null;

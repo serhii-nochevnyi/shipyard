@@ -1990,14 +1990,16 @@ function boundReviewFixture(config = {}) {
   return { ...fixture, reviewPath };
 }
 
-test('bound review repair delivers the authenticated evidence and the host-fetched threads to the fixer', async () => {
+test('bound review repair delivers current threads and a pinned evidence reference instead of repeating the archive', async () => {
   const f = boundReviewFixture();
   try {
     const [result] = await f.host.run('fix-round', f.args);
     assert.equal(result.status, 'escalate');
     assert.equal(f.launches(), 1);
     assert.match(f.prompts[0], /Host-authenticated review evidence/);
-    assert.match(f.prompts[0], /Reviewer asks for a guard in owned\.txt/);
+    assert.ok(!f.prompts[0].includes('Reviewer asks for a guard in owned.txt'));
+    assert.ok(f.prompts[0].includes(f.reviewPath));
+    assert.ok(f.prompts[0].includes(f.args.prs[0].reviewEvidence.sha256));
     assert.match(f.prompts[0], /thread-1/);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

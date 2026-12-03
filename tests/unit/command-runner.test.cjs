@@ -237,3 +237,79 @@ test('a scratch directory inside a read-only root is writable, its siblings and 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('pinned pnpm uses only its prepared read-only Corepack version with an empty HOME and no network', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-pnpm-offline-')));
+  try {
+    const repo = path.join(root, 'repo');
+    const corepack = path.join(root, 'corepack');
+    const cache = path.join(root, 'host-cache');
+    const selected = path.join(cache, 'v1/pnpm/12.14.0');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(corepack);
+    fs.mkdirSync(selected, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ packageManager: 'pnpm@12.14.0' }));
+    fs.writeFileSync(path.join(selected, '.corepack'), JSON.stringify({ locator: { name: 'pnpm', reference: '12.14.0' } }));
+    fs.writeFileSync(path.join(selected, 'pnpm.cjs'), [
+      "const fs = require('node:fs');",
+      "if (process.env.pnpm_config_pm_on_fail !== 'ignore') process.exit(14);",
+      "if (process.argv.includes('--version')) { console.log('12.14.0'); process.exit(0); }",
+      "if (process.env.COREPACK_ENABLE_NETWORK !== '0' || process.env.COREPACK_ENV_FILE !== '0') process.exit(11);",
+      "if (fs.readdirSync(process.env.HOME).length) process.exit(12);",
+      "try { fs.writeFileSync(__dirname + '/injected', 'x'); process.exit(13); } catch {}",
+      "console.log('typecheck:external ran offline with prepared pnpm');",
+    ].join('\n'));
+    const shim = path.join(corepack, 'pnpm.js');
+    fs.writeFileSync(shim, '#!' + process.execPath + '\n'
+      + "require(process.env.COREPACK_HOME + '/v1/pnpm/12.14.0/pnpm.cjs');\n", { mode: 0o755 });
+    const runner = usableRunner({ readOnlyPaths: [repo, corepack, path.dirname(process.execPath)], tempRoot: root,
+      env: { PATH: process.env.PATH, COREPACK_HOME: cache }, envAllowlist: ['PATH'] });
+    if (runner.unavailable) { t.skip(runner.unavailable); return; }
+    const spec = { id: 'pnpm-offline', executable: shim, argv: ['run', 'typecheck:external'],
+      cwd: repo, timeoutMs: 10000, maxOutputBytes: 4096 };
+    const result = runner.run(spec);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /ran offline with prepared pnpm/);
+    assert.equal(fs.existsSync(path.join(selected, 'injected')), false);
+    fs.writeFileSync(path.join(selected, 'pnpm.cjs'), "console.log('12.13.0');\n");
+    assert.throws(() => runner.run(spec), error => error.code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE');
+    fs.rmSync(selected, { recursive: true });
+    assert.throws(() => runner.run(spec), error => error.code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE'
+      && /pinned pnpm 12.14.0 is not prepared/.test(error.message));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('package-manager preparation refuses worktree manifest symlinks and FIFOs without blocking the host', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-pnpm-manifest-')));
+  try {
+    const repo = path.join(root, 'repo'); fs.mkdirSync(repo);
+    const outside = path.join(root, 'outside.json');
+    fs.writeFileSync(outside, JSON.stringify({ packageManager: 'pnpm@12.14.0' }));
+    const manifest = path.join(repo, 'package.json');
+    const { preparePackageManager } = require('../../plugins/delivery-pipeline/scripts/verification-package-manager.cjs');
+    const spec = { executable: '/host/corepack/pnpm.js', argv: ['run', 'check'], cwd: repo };
+    fs.symlinkSync(outside, manifest);
+    assert.throws(() => preparePackageManager(spec, {}, [repo]), error => error.code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE');
+    fs.unlinkSync(manifest);
+    const fifo = path.join(root, 'fifo');
+    const { spawnSync } = require('node:child_process');
+    const made = spawnSync('mkfifo', [fifo]);
+    if (made.status !== 0) { t.skip('mkfifo unavailable'); return; }
+    fs.symlinkSync(fifo, manifest);
+    const script = 'const {preparePackageManager}=require(process.argv[1]);'
+      + 'try{preparePackageManager(JSON.parse(process.argv[2]),{},[process.argv[3]]);process.exit(2)}'
+      + 'catch(e){if(e.code!=="VERIFICATION_ENVIRONMENT_UNAVAILABLE")throw e}';
+    const child = spawnSync(process.execPath, ['-e', script,
+      require.resolve('../../plugins/delivery-pipeline/scripts/verification-package-manager.cjs'), JSON.stringify(spec), repo],
+    { timeout: 1000, encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.error, undefined);
+    fs.unlinkSync(manifest);
+    fs.renameSync(fifo, manifest);
+    const direct = spawnSync(process.execPath, ['-e', script,
+      require.resolve('../../plugins/delivery-pipeline/scripts/verification-package-manager.cjs'), JSON.stringify(spec), repo],
+    { timeout: 1000, encoding: 'utf8' });
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.equal(direct.error, undefined);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
