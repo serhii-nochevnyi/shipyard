@@ -1085,10 +1085,15 @@ loop:
        file before launch and again before the agent starts and before the result is
        sealed, takes model and effort from the native policy (a different value is
        refused), and runs a bound review repair as a dedicated round (no base merge, no CI
-       fix beside it). It still fetches the complete review feedback itself; the file is
-       delivered to the fixer as diagnostic data. The Codex review-fix host
-       builds its prompt from the canonical graph, PLAN, ownership, live OPEN PR and complete paginated feedback,
-       and authenticates the review evidence file by its original path and SHA-256
+       fix beside it). It retains the full evidence and delivers a pinned reference
+       only for clarification of current findings. The Codex review-fix host
+       retains complete paginated feedback and authenticated history for custody,
+       while its prompt contains current unresolved findings, their source locations,
+       the admitted PLAN and ownership, and distinct relevant prior hypotheses.
+       Resolved threads, PR prose and host provenance chains stay out of that prompt.
+       Unanswered standalone findings and standing change requests remain work;
+       a newer commit alone never settles them. It
+       authenticates the review evidence file by its original path and SHA-256
        immediately before static launch; the producer leaves source uncommitted
        (pushed=false). Exactly one original native completion and its durable
        current-policy receipt are required for the sealed repair result and complete

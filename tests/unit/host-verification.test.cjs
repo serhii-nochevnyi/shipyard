@@ -408,3 +408,17 @@ test('tool scratch is a real directory under a real node_modules and nowhere els
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+
+test('missing prepared package manager is reported as environment preparation, not a typecheck failure', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'host-verification-preparation-'));
+  try {
+    assert.throws(() => verifyPlan({
+      planText: '## Verification commands\n- `node check.cjs`', worktree: root,
+      stateRoot: path.join(root, 'state'), ticket: 'T-43-16', treeDigest: () => 'same',
+      sandboxRunner: { run() { throw Object.assign(new Error('pinned pnpm is absent'),
+        { code: 'VERIFICATION_ENVIRONMENT_UNAVAILABLE' }); } },
+    }), error => error.status === 'verification_failed' && !error.retryable
+      && /verification environment preparation failed.*VERIFICATION_ENVIRONMENT_UNAVAILABLE/.test(error.message));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

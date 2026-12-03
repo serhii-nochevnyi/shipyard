@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createClaudeRuntimeHost, probeClaudeRuntime } = require('./claude-runtime-host.cjs');
 const { registerClaudeWorkflowHost } = require('./claude-workflow-host.cjs');
+const { claudeRepairFeedback } = require('./repair-work-context.cjs');
 const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs');
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
@@ -30,7 +31,7 @@ const { assertCanonicalGraph, deliverPlan } = require('./plan-delivery.cjs');
 const WORKFLOWS = Object.freeze(['executors', 'fix-round', 'drift-gate', 'investigation-research']);
 const REQUEST_SCHEMA = 'shipyard.claude-delivery-request.v1';
 const REQUEST_MAX_BYTES = 1024 * 1024;
-const REVIEW_FEEDBACK_MAX_BYTES = 32768;
+const REVIEW_FEEDBACK_MAX_BYTES = 1536 * 1024;
 const REVIEW_DISPOSITIONS_MAX_BYTES = 65536;
 
 function object(value) {
@@ -98,7 +99,7 @@ function prepareArgs(name, args, reviewFeedback, scope) {
       ...args,
       ciFixRefContent: loadClaudeReferenceContent('ci-fix'),
       reviewFixRefContent: loadClaudeReferenceContent('review-fix'),
-      reviewFeedback,
+      reviewFeedback: claudeRepairFeedback(reviewFeedback),
       hostFinalizesCommit: true,
     };
   }
@@ -988,7 +989,9 @@ function createClaudeDeliveryHost(options = {}) {
         repairs.set(repair.ticket, repair);
         reviewFeedbacks.set(repair.ticket, feedback);
         deliveredArgs = { ...args, prs: [{ ...args.prs[0], planDelivery: repair.planDelivery,
-          ...(ciCustody ? { [ciCustody.role === 'ci-fix' ? 'failureLog' : 'reviewLog']: ciCustody.prepared.evidence.text,
+          ...(ciCustody ? { ...(ciCustody.role === 'ci-fix'
+            ? { failureLog: ciCustody.prepared.evidence.text }
+            : { reviewEvidence: { path: ciCustody.prepared.evidence.path, sha256: ciCustody.prepared.evidence.sha256 } }),
             ...ciLaunchSelection(args.prs[0], repair.worktree, ciCustody.role) } : {}) }] };
       }
       const verificationResult = (error) => {

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { preparePackageManager } = require('./verification-package-manager.cjs');
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
@@ -220,24 +221,35 @@ function createVerificationRunner(options = {}) {
     if (!readOnly.some((root) => cwd === root || cwd.startsWith(root + path.sep))) {
       throw sandboxError('VERIFICATION_SPEC_UNSUPPORTED', 'verification cwd must be inside a read-only mounted path');
     }
+    const manager = preparePackageManager(spec, sourceEnv, readOnly);
+    const commandReadOnly = [...readOnly, ...(manager?.readOnly || [])];
     const writable = fs.realpathSync(fs.mkdtempSync(path.join(tempRoot, 'shipyard-verify-')));
     try {
       const env = {};
       for (const key of allow) if (typeof sourceEnv[key] === 'string') env[key] = sourceEnv[key];
       env.TMPDIR = writable;
       env.HOME = writable;
+      if (manager) Object.assign(env, manager.env);
       let file;
       let args;
       let profile;
       if (backend.kind === 'sandbox-exec') {
-        profile = darwinProfile({ writable, denied, readOnly, temporary: tempRoot, scratch });
+        profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch });
         file = backend.path;
         args = ['-p', profile, spec.executable, ...spec.argv];
       } else {
-        const prefix = linuxArguments({ readOnly, writable, denied, cwd, env, scratch });
+        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch });
         profile = prefix.join('\0');
         file = backend.path;
         args = [...prefix, spec.executable, ...spec.argv];
+      }
+      if (manager) {
+        const probeArgs = [...args.slice(0, args.length - spec.argv.length), ...manager.probeArgv];
+        const probe = runBounded(file, probeArgs, { cwd, env: backend.kind === 'sandbox-exec' ? env : {},
+          timeoutMs: 10000, maxBuffer: 4096 });
+        if (probe.status !== 0 || probe.error || probe.stdout.trim() !== manager.version)
+          throw sandboxError('VERIFICATION_ENVIRONMENT_UNAVAILABLE', 'pinned pnpm ' + manager.version
+            + ' cannot start offline in the verification sandbox: ' + diagnostic(probe));
       }
       const result = runBounded(file, args, {
         cwd, env: backend.kind === 'sandbox-exec' ? env : {}, timeoutMs: spec.timeoutMs,

@@ -621,6 +621,16 @@ freshly written. Do not report decomposition success without this.
    pipelines and compound commands inside an explicit shell command. Do not ask
    the user to approve new sandbox commands or widen host permissions to make a
    failing check pass. Do not export to Jira until Gate 2 passes.
+   The same delivery preflight runs when decomposition is sealed and at Gate 2:
+   each executable PLAN must fit 64 KiB of UTF-8 and be deliverable with its
+   verified digest. Do not admit a plan that executor delivery will reject.
+   For a repair, write a short self-contained PLAN covering current PR findings,
+   exact permitted files/functions, preserved requirements, relevant failed
+   approaches, verification and completion criteria. Keep planning history and
+   future-task specifications in a separate reference. Deliver only the required
+   contract excerpts with their source and SHA-256; automatically including the
+   full reference beside a shortened PLAN does not narrow the task. Independently
+   check finding coverage and retained requirements, then rerun normal admission.
 3. OK → show the user a summary for approval:
    - the phase epic branch (`tickets.json.epics`) — where the whole phase integrates;
    - a table of tickets: id / title / wave / depends_on / pr_base (epic or parent

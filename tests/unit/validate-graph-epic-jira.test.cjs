@@ -75,3 +75,24 @@ test('an epic_jira entry matching no phase is reported', t => {
   assert.equal(result.status, 0, output);
   assert.match(output, /epic_jira\."9" matches no phase in the graph/);
 });
+
+for (const bytes of [65536, 65537, 97410, 98960]) test('Gate 2 checks executor delivery before accepting a ' + bytes + '-byte PLAN', t => {
+  const f = fixture(t);
+  plan(f, '26-repair', 'T-26-28', null);
+  const rel = '.planning/phases/26-repair/26-28-PLAN.md';
+  const file = path.join(f.root, rel);
+  const original = fs.readFileSync(file);
+  fs.appendFileSync(file, 'x'.repeat(bytes - original.length));
+  const { result, graph, output } = validate(f);
+  if (bytes <= 65536) {
+    assert.equal(result.status, 0, output);
+    const { deliverPlan } = require('../../plugins/delivery-pipeline/scripts/plan-delivery.cjs');
+    const delivered = deliverPlan({ graphDir: path.join(f.root, '.planning/graph'), row: graph.tickets['T-26-28'] });
+    assert.equal(Buffer.byteLength(delivered.plan.content), bytes);
+    assert.match(delivered.plan.sha256, /^[a-f0-9]{64}$/);
+  } else {
+    assert.notEqual(result.status, 0);
+    assert.match(output, /PLAN_UNDELIVERABLE.*too-large/);
+    assert.equal(fs.existsSync(path.join(f.root, '.planning/graph/tickets.json')), false);
+  }
+});
