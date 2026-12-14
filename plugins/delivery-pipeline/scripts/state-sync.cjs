@@ -41,7 +41,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const {
-  diagnostic, runBounded, timeoutFromEnv,
+  deadlineError, diagnostic, isScopedChild, remainingDeadlineMs, runBounded, runScoped,
+  timeoutFromEnv, withDeadlineLock,
 } = require(path.join(__dirname, 'command-runner.cjs'));
 const {
   matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber,
@@ -68,12 +69,12 @@ const { activeDispatches } = require(path.join(__dirname, 'dispatch-record.cjs')
 const {
   activeTrackersForPublishLocked, metadataIdentity,
 } = require(path.join(__dirname, 'tracker-record.cjs'));
-const { withLock, writeAtomic, lockDirFor } = require(path.join(__dirname, 'lock.cjs'));
+const { writeAtomic, lockDirFor } = require(path.join(__dirname, 'lock.cjs'));
 const { classify, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
 const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resolve.cjs'));
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
 // verdict the board and the guard must agree on cannot be held by three copies.
-const { readGate } = require(path.join(__dirname, 'gate-trailer.cjs'));
+const { readGate, parseGate, gateFromStatus, STATUS_CONTEXT } = require(path.join(__dirname, 'gate-trailer.cjs'));
 const { nonPrimaryParents, cascadeCarrier } = require(path.join(__dirname, 'diamond-parents.cjs'));
 const { retiredEpicProof, retiredEpicBase } = require(path.join(__dirname, 'ticket-base.cjs'));
 const { readCapacitySnapshot } = require(path.join(__dirname, 'capacity-lease.cjs'));
@@ -82,14 +83,72 @@ function currentReviewAdmission(input) {
   return require('./gate-trailer.cjs').verifyCurrentReviews(input);
 }
 
-module.exports = Object.freeze({ currentReviewAdmission });
+const SYNC_DEADLINE_ENV = 'SHIPYARD_STATE_SYNC_DEADLINE_MS';
 
-if (require.main === module) {
-const argv = process.argv.slice(2);
-const graphSelection = (() => {
-  try { return require('./gsd-sync.cjs').resolveSyncGraph(argv); }
-  catch (error) { fail(error.message); }
-})();
+async function runScopedStateSync(graphDir, argv, deadline) {
+  const cwd = path.resolve(graphDir, '..', '..');
+  const result = await runScoped(process.execPath, [__filename, ...argv], {
+    cwd,
+    deadline,
+    guardDir: lockDirFor(cwd),
+    captureProgress: true,
+    env: { ...process.env, [SYNC_DEADLINE_ENV]: String(deadline) },
+  });
+  let stage = 'refresh';
+  let publication = null;
+  let timedOut = result.timedOut;
+  const metrics = {};
+  for (const line of result.progress.split('\n').slice(0, -1)) {
+    const progress = JSON.parse(line);
+    stage = progress.stage;
+    publication = progress.publication ?? publication;
+    timedOut ||= progress.timed_out === true;
+    Object.assign(metrics, progress.metrics);
+  }
+  const ok = result.quiescent && !result.error && result.status === 0;
+  if (!ok && !publication && stage === 'publication' && result.quiescent && result.group && Date.now() < deadline) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state-meta.json'), 'utf8'));
+      if (meta.pid === result.group && meta.by === 'state-sync') publication = 'committed';
+    } catch { publication = null; }
+  }
+  return { ...result, ok, timedOut, stage, publication, metrics,
+    projectionLag: !ok && (stage === 'projection' || publication === 'committed' && stage === 'publication') };
+}
+
+module.exports = Object.freeze({ currentReviewAdmission, runScopedStateSync });
+
+function syncState(argv, graphSelection, wallDeadline) {
+const workDeadline = wallDeadline - 125;
+let stage = 'refresh';
+let remoteCalls = 0;
+let overrun;
+function progress(nextStage, fields = {}) {
+  stage = nextStage;
+  if (Number.isFinite(wallDeadline)) {
+    fs.writeSync(3, JSON.stringify({ stage, ...fields }) + '\n');
+  }
+}
+
+function requireBudget(limit = Infinity) {
+  const remaining = remainingDeadlineMs(workDeadline, limit);
+  if (overrun || !remaining) {
+    progress(overrun || stage, { timed_out: true });
+    throw deadlineError(overrun || stage);
+  }
+  return remaining;
+}
+
+function stateLock(dir, name, fn, options) {
+  try {
+    requireBudget();
+    return withDeadlineLock(dir, name, workDeadline, fn, options);
+  } catch (error) {
+    if (error.code === 'ETIMEDOUT') progress(stage, { timed_out: true });
+    throw error;
+  }
+}
+
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const PROJECTION_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GSD_SYNC_TIMEOUT_MS', 120_000, 10 * 60_000);
 const GRAPH_DIR = graphSelection.dir;
@@ -251,8 +310,24 @@ function mergeShaOf(pr) {
 const REVIEW_FIELDS = 'number,reviewDecision,body,mergeStateStatus,author';
 
 function fail(msg) {
-  console.error(`state-sync: ${msg}`);
-  process.exit(1);
+  throw new Error(msg);
+}
+
+function runGh(args) {
+  const timeoutMs = requireBudget(GH_TIMEOUT_MS);
+  remoteCalls += 1;
+  const result = runBounded('gh', args, {
+    cwd: GH_CWD,
+    timeoutMs,
+    ...(Number.isFinite(wallDeadline) ? { killSignal: 'SIGKILL' } : {}),
+  });
+  if (Number.isFinite(wallDeadline) && result.timedOut) {
+    overrun = stage;
+    progress(stage, { timed_out: true, metrics: { refresh_remote_calls: remoteCalls } });
+    throw deadlineError(stage);
+  }
+  requireBudget();
+  return result;
 }
 
 // SHIPYARD_TIME=1 prints how long each gh call took. state-sync runs on every
@@ -264,7 +339,7 @@ function gh(args, { tolerate = false } = {}) {
   const done = () => {
     if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   };
-  const result = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
+  const result = runGh(args);
   if (!result.error && result.status === 0) {
     done();
     return result.stdout;
@@ -283,7 +358,7 @@ function gh(args, { tolerate = false } = {}) {
 // conveyor's tick rate is untouched.
 function ghTry(args) {
   const t0 = TIME ? process.hrtime.bigint() : null;
-  const r = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
+  const r = runGh(args);
   if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   const why = (r.error || r.status !== 0) ? diagnostic(r) : '';
   return { status: r.error ? null : r.status, stdout: (r.stdout || '').trim(), stderr: why };
@@ -336,10 +411,10 @@ function ghTry(args) {
 function ghChecks(prNumber, repo) {
   const args = ['pr', 'checks', String(prNumber), '--json', CHECK_FIELDS];
   if (repo) args.push('--repo', repo);
-  const r = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
+  const r = runGh(args);
   const stdout = (r.stdout || '').trim();
   let rows = null;
-  if (stdout) {
+  if (!r.error && stdout) {
     try {
       const parsed = JSON.parse(stdout);
       if (Array.isArray(parsed)) rows = parsed;
@@ -447,18 +522,27 @@ const notices = [];
 // invokes, and it releases the state lock before gsd-sync takes it.
 function publishGsdProjection() {
   if (cfg.gsd_sync === false) return { skipped: true };
+  progress('projection');
+  const timeoutMs = requireBudget(PROJECTION_TIMEOUT_MS);
   const result = runBounded(process.execPath, [GSD_SYNC, '--json', '--graph', GRAPH_DIR], {
     cwd: ROOT,
-    env: { ...process.env, SHIPYARD_GRAPH_DIR: GRAPH_DIR },
-    timeoutMs: PROJECTION_TIMEOUT_MS,
+    env: { ...process.env, SHIPYARD_GRAPH_DIR: GRAPH_DIR,
+      ...(Number.isFinite(wallDeadline) ? { [SYNC_DEADLINE_ENV]: String(wallDeadline) } : {}) },
+    timeoutMs,
+    ...(Number.isFinite(wallDeadline) ? { killSignal: 'SIGKILL' } : {}),
   });
-  if (result.error) fail(`could not run gsd-sync.cjs: ${diagnostic(result)}`);
+  if (result.error) {
+    progress('projection', { timed_out: result.timedOut });
+    fail(`could not run gsd-sync.cjs: ${diagnostic(result)}`);
+  }
   let payload;
   try {
     payload = JSON.parse((result.stdout || '').trim());
   } catch {
     fail(`gsd-sync.cjs returned non-JSON output: ${diagnostic(result)}`);
   }
+  progress('projection', { metrics: payload.metrics, timed_out: payload.timed_out });
+  requireBudget();
   if (result.status !== 0 || payload.ok !== true) {
     const blockers = payload.applicable === false
       ? 'gsd-sync reported that the delivery project is not applicable'
@@ -515,6 +599,15 @@ if (!REPO_IDS.includes(null)) REPO_IDS.unshift(null); // the project's own repo 
 
 const repoArg = (repo) => (repo ? ['--repo', repo] : []);
 const apiBase = (repo) => (repo ? `repos/${repo}` : 'repos/{owner}/{repo}');
+function readArchitectureGate(repo, sha, body) {
+  if (!Number.isFinite(wallDeadline)) return readGate({ repo, sha, body, cwd: GH_CWD });
+  if (!validMergeSha(sha)) return parseGate(body);
+  const raw = gh(['api', `${apiBase(repo)}/commits/${sha.toLowerCase()}/statuses`], { tolerate: true });
+  let rows;
+  try { rows = JSON.parse(raw); } catch { return parseGate(body); }
+  const newest = Array.isArray(rows) && rows.find(row => row?.context === STATUS_CONTEXT);
+  return newest ? gateFromStatus(newest, sha.toLowerCase()) : parseGate(body);
+}
 let ownRepositorySlug;
 function repositorySlug(repo) {
   if (repo) return repo;
@@ -640,6 +733,7 @@ function loadRepo(repo) {
   return { repo, available: true, openListAvailable, prs, branches, branchesAvailable, truncated, defaultBranch };
 }
 
+progress('github');
 const repoData = new Map();
 for (const r of REPO_IDS) repoData.set(r, loadRepo(r));
 
@@ -650,6 +744,7 @@ for (const r of REPO_IDS) repoData.set(r, loadRepo(r));
 // not a reason to abort the project's board.
 const localResolutions = new Map();
 for (const repo of REPO_IDS) {
+  requireBudget();
   if (!repo) continue;
   try {
     localResolutions.set(repo, resolveAndPersistRepository({
@@ -753,6 +848,7 @@ const recoveredBindings = new Map();
 const state = {};
 const skippedLanded = new Set();
 for (const [id, t] of Object.entries(tickets)) {
+  requireBudget();
   const repo = repoOf(t);
   const rd = repoData.get(repo);
   const prs = rd.prs;
@@ -926,7 +1022,7 @@ for (const [id, t] of Object.entries(tickets)) {
         const behind = typeof cmp === 'string' && /^\d+$/.test(cmp.trim()) ? parseInt(cmp.trim(), 10) : null;
         if (behind !== null) entry.behind_by = behind;
       }
-      const gate = entry.architecture.required ? readGate({ repo, sha: entry.head_sha, body: pr.body, cwd: GH_CWD }) : require('./gate-trailer.cjs').parseGate(pr.body);
+      const gate = entry.architecture.required ? readArchitectureGate(repo, entry.head_sha, pr.body) : parseGate(pr.body);
       if (gate) entry.gate = gate;
       const { rows, note } = ghChecks(pr.number, repo);
       // check-state.cjs classifies; this file only records. The KEYS are the
@@ -1466,7 +1562,21 @@ for (const id of controllerTickets) {
 // observation in between. The tracker lock is outermost because tracker writers
 // also acquire `state` after it; keeping the shared tracker-record -> state order
 // avoids a deadlock.
-const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lockDirFor(ROOT), 'state', () => {
+const lockDir = lockDirFor(ROOT);
+progress('tracker-lock', { metrics: { refresh_remote_calls: remoteCalls } });
+const published = stateLock(lockDir, 'tracker-record', () => {
+  progress('state-lock');
+  return stateLock(lockDir, 'state', () => {
+    const lockedAt = process.hrtime.bigint();
+    try { return publishState(); }
+    finally {
+      progress('publication', { metrics: { publication_state_lock_ms: Number(process.hrtime.bigint() - lockedAt) / 1e6 } });
+    }
+  }, { label: 'state-sync' });
+}, { label: 'state-sync tracker snapshot' });
+
+function publishState() {
+  progress('publication');
   // FIRST inside the lock, ahead of the journal append and every write. Nothing
   // this run holds was read under the lock — `prev`, the timestamps and every
   // `gh` observation were gathered minutes ago, because they have to be — so a
@@ -1488,7 +1598,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     return { stale: onDisk };
   }
   if (recoveredBindings.size) {
-    withLock(lockDirFor(ROOT), 'pr-ledger', () => {
+    stateLock(lockDir, 'pr-ledger', () => {
       const ledger = readLedger(GRAPH_DIR);
       let changed = false;
       for (const [id, binding] of recoveredBindings) {
@@ -1502,6 +1612,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
         ledger.entries[id] = binding;
         changed = true;
       }
+      requireBudget();
       if (changed) writeAtomic(path.join(GRAPH_DIR, PR_LEDGER_STORE), JSON.stringify(ledger, null, 2) + '\n');
     }, { label: 'state-sync PR ledger recovery' });
   }
@@ -1525,11 +1636,12 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     ? activeTrackersForPublishLocked(GRAPH_DIR, TRACKER_STATUSES)
     : {};
 
+  const dispatchedNow = activeDispatches(ROOT, state);
+  const sharedCapacity = sharedCapacityFor(dispatchedNow);
+  requireBudget();
   if (transitions.length) {
     fs.appendFileSync(JOURNAL, transitions.map((t) => JSON.stringify(t)).join('\n') + '\n');
   }
-  const dispatchedNow = activeDispatches(ROOT, state);
-  const sharedCapacity = sharedCapacityFor(dispatchedNow);
   // Computed AFTER the append, in the SAME locked section, so THIS run's own
   // newly observed status_change events (a ticket that just reached `merged`,
   // say) feed ciEstimates immediately. Reading the journal before the append
@@ -1594,10 +1706,13 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   const statePayload = JSON.stringify(state, null, 2) + '\n';
   const projectedObservation = observationProjection(state);
   if (publicationOwners.length) projectedObservation.scheduling = scheduling;
-  const observationDigest = sha256(canonicalJson(projectedObservation));
+  const observationBody = canonicalJson(projectedObservation);
+  const observationDigest = sha256(observationBody);
+  requireBudget();
   writeAtomic(STATE, statePayload);
   failAfterPublish('state');
   // @invariant: no `#` line — generation rides delivery-state-meta.json and the stdout line below instead
+  requireBudget();
   writeAtomic(path.join(GRAPH_DIR, 'delivery-state.yaml'), yaml.join('\n') + '\n');
   failAfterPublish('yaml');
   // `dispatches_applied_at` is stamped the way `refreshFront` stamps it, and
@@ -1614,6 +1729,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
   const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: RUN_PARKED, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
   // Written LAST, and that ordering is the publish itself: the generation on disk
@@ -1640,27 +1756,37 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
       observation_generation: generation,
     },
   };
-  writeAtomic(META, JSON.stringify(metadata, null, 2) + '\n');
-  if (epicBinding) {
-    const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding, published: {
-      ok: true, state, metadata, observation: projectedObservation,
-    } });
-    if (!view.ok) throw new Error(view.reason);
-    return { front: view.front, generation };
-  }
-  return { front, generation };
-}, { label: 'state-sync' }), { label: 'state-sync tracker snapshot' });
+  const metadataBody = JSON.stringify(metadata, null, 2) + '\n';
+  requireBudget();
+  writeAtomic(META, metadataBody);
+  progress('publication', { publication: 'committed', metrics: {
+    publication_observation_rows: Object.keys(state).length,
+    publication_observation_bytes: Buffer.byteLength(observationBody),
+  } });
+  if (!epicBinding) return { front, generation };
+  requireBudget();
+  const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding, published: {
+    ok: true, state, metadata, observation: projectedObservation,
+  } });
+  if (!view.ok) throw new Error(view.reason);
+  requireBudget();
+  return { front: view.front, generation };
+}
 
 for (const w of cfgWarnings) console.log(`⚠ config: ${w}`);
 const gsdSyncDeprecation = cfgWarnings.find((warning) => warning.startsWith('pipeline.gsd_sync is deprecated'));
 const gsdSyncSummary = gsdSyncDeprecation ? ` — ${gsdSyncDeprecation}` : '';
+
+if (published.stale) progress('publication', { publication: 'retained' });
+publishGsdProjection();
+progress('finalization');
+requireBudget();
 
 // A refusal is an OUTCOME, not a failure: the board on disk is the better of the
 // two snapshots and the run that has it is the one driving. Exit 0 before any
 // board line — printing a summary built from facts we just declined to publish is
 // how a run acts on a rollback it decided against.
 if (published.stale) {
-  publishGsdProjection();
   const m = published.stale;
   console.log(
     `state-sync: a newer snapshot (generation ${Number.isInteger(m.generation) ? m.generation : '?'}, ` +
@@ -1670,14 +1796,13 @@ if (published.stale) {
     `  this run observed ${OBSERVED_AT} and wrote nothing. Nothing is lost: the newer board already ` +
     `reflects GitHub more recently than this read does. Re-run state-sync for the current front.${gsdSyncSummary}`
   );
-  process.exit(0);
+  return;
 }
 const front = published.front;
-publishGsdProjection();
 if (epicBinding) {
   for (const line of formatFront(front)) console.log(line);
   console.log(`state-sync: published generation ${published.generation} for epic phase ${epicBinding.phase}`);
-  process.exit(0);
+  return;
 }
 
 // ── board summary on stdout for the /shipyard:deliver skill ──
@@ -1811,3 +1936,21 @@ console.log(
 );
 
 }
+
+async function main(argv) {
+  const graphSelection = require('./gsd-sync.cjs').resolveSyncGraph(argv);
+  const scoped = argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING;
+  const inherited = Number(process.env[SYNC_DEADLINE_ENV]);
+  const guard = lockDirFor(path.resolve(graphSelection.dir, '..', '..'));
+  if (!scoped) return syncState(argv, graphSelection, Infinity);
+  if (Number.isFinite(inherited) && isScopedChild(guard)) return syncState(argv, graphSelection, inherited);
+  if (!argv.includes('--graph')) argv = [...argv, '--graph', graphSelection.dir];
+  const result = await runScopedStateSync(graphSelection.dir, argv, Date.now() + 10 * 60_000);
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (!result.ok) throw new Error(`${result.stage}: ${diagnostic(result)}`);
+}
+
+if (require.main === module) main(process.argv.slice(2)).catch(error => {
+  console.error(`state-sync: ${error.message}`);
+  process.exitCode = 1;
+});
