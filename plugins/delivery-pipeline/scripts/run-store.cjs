@@ -659,8 +659,6 @@ function createGraphRunStore(graphDir, options = {}) {
     },
   });
 
-  // The publisher holds tracker-record and state while replacing metadata and
-  // advancing the head. The digest covers the metadata file's physical identity.
   function compareAndSetPublicationHead(expected, next) {
     const predecessor = expected === null ? null : normalizePublicationHead(expected);
     const head = normalizePublicationHead(next);
@@ -713,8 +711,6 @@ function normalizeEffects(state) {
 }
 
 function createRepositoryEffectStore({ now, lockWaitMs = 5000 } = {}) {
-  // The native executor sandbox protects this host state root. Request, runtime
-  // and graph settings cannot select an alternative repository authority.
   const home = fs.realpathSync(os.userInfo().homedir);
   const directories = ['.local', 'state', 'shipyard', 'delivery-effects']
     .map((_, index, parts) => path.join(home, ...parts.slice(0, index + 1)));

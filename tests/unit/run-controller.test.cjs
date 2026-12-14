@@ -250,7 +250,6 @@ async function raceEpicProcesses(t, root, entries, worker) {
   await Promise.race([ready(), ...children.map(result => result.then(outcome => {
     assert.fail('racer exited before the barrier: ' + outcome.stderr);
   }))]).catch(error => {
-    // Release a surviving child even if its peer failed before the barrier.
     aborted = true;
     fs.writeFileSync(path.join(root, 'go'), '');
     throw error;

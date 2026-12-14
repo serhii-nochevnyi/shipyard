@@ -270,7 +270,6 @@ function resumeEvidence(checkpoint, input) {
 function gitFact(cwd, args) {
   const env = { ...process.env };
   for (const key of GIT_SCOPE_KEYS) delete env[key];
-  // Configuration injected for a caller cannot stand in for the repository's origin.
   delete env.GIT_CONFIG_COUNT;
   delete env.GIT_CONFIG_PARAMETERS;
   delete env.GIT_CONFIG;
@@ -315,7 +314,9 @@ function canonicalTicket(value) {
 }
 
 function canonicalRef(value, field) {
-  const ref = safeId(value, field).replace(/^(?:refs\/remotes\/)?origin\//, 'refs/heads/');
+  const input = safeId(value, field);
+  const originPrefix = ['refs/remotes/origin/', 'origin/'].find(prefix => input.startsWith(prefix));
+  const ref = originPrefix ? `refs/heads/${input.slice(originPrefix.length)}` : input;
   if (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.startsWith('-') || ref.includes('..')
       || ref.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))) {
     refuse('INVALID_INPUT', `${field} is not a valid Git ref`);
@@ -337,8 +338,6 @@ function intersects(left, right) {
   return right.some(entry => keys.has(resourceKey(entry)));
 }
 
-// Host entry points only. Serialized selectors and existing ticket receipts
-// cannot be used in place of these process-local bindings.
 function bindEpic({ graphDir, phase: inputPhase, membership } = {}) {
   const graph = fs.realpathSync(safeString(graphDir, 'graphDir', { whitespace: true, max: 2048 }));
   assertCanonicalGraph({ graphDir: graph, source: 'flag' });
@@ -378,8 +377,6 @@ function bindEpic({ graphDir, phase: inputPhase, membership } = {}) {
 }
 
 function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, managedWorktree } = {}) {
-  // PR numbers and renamed-head associations come from the host's live
-  // observation. This binder checks their shape and the actual Git checkout.
   const checkout = fs.realpathSync(safeString(worktree, 'worktree', { whitespace: true, max: 2048 }));
   const repository = executionRepository(checkout);
   const resources = [];
@@ -441,8 +438,6 @@ function membershipTargets(members) {
 }
 
 function checkpointData(value) {
-  // Check before cloning so an unsupported value cannot turn into a different
-  // persisted value (for example undefined in an array or a Date in a park).
   const seen = new Set();
   function visit(item) {
     if (item === null || typeof item === 'string' || typeof item === 'boolean' || Number.isFinite(item)) return;
@@ -589,8 +584,6 @@ function createRunController(options = {}) {
   }
 
   function checkReconciliation(scope, record, reason) {
-    // The host observes process lifetime, children and effect receipts outside
-    // the locks. The transaction below compares the exact observed record.
     const proof = typeof options.reconcileEpic === 'function'
       ? options.reconcileEpic({ ...viewEpic(scope, record), reason }) : null;
     if (!object(proof) || proof.owner_quiescent !== true || proof.local_effects_accounted !== true
@@ -633,7 +626,6 @@ function createRunController(options = {}) {
         refuse('EPIC_MEMBERSHIP_MISMATCH', 'target cannot be associated with an approved epic member');
       }
       next.targets = distinctResources([...next.targets, ...observed.flatMap(target => target.resources)]);
-      // Persist the lease and requested activation before changing admission.
       state.epics ??= {};
       state.epics[scope.key] = next;
       return next;
@@ -657,7 +649,6 @@ function createRunController(options = {}) {
   }
 
   function updateEpic(binding, update) {
-    // The mutator only edits checkpoint data. Observe live facts before entry.
     if (typeof update !== 'function' || update.constructor.name === 'AsyncFunction') {
       refuse('INVALID_INPUT', 'epic update must be a synchronous callback');
     }
@@ -703,8 +694,6 @@ function createRunController(options = {}) {
           if (existing && (existing.epoch !== record.owner.epoch || existing.lease_id !== record.owner.lease_id)) {
             refuse('SESSION_FENCED', 'rollback protection belongs to another owner or epoch');
           }
-          // A crash before local publication leaves rollback mode, which
-          // cannot issue effects. The reconciled marker removal is retryable.
           delete shared.protections[scope.key];
         } else {
           writeProtection(shared, scope, { ...record, mode }, { allowLegacyEffects: mode !== 'active' });
@@ -828,8 +817,6 @@ function createRunController(options = {}) {
   }
 
   function linkEffect(binding, id) {
-    // Only the reserving owner can issue the initial grant. Reopened claims
-    // are observable and can be settled, including when the local link is absent.
     const result = withEpicOwner(binding, (record, scope) => {
       const key = intentKey(scope.identity, id);
       const local = record.checkpoint.intents[key];
