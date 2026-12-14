@@ -44,6 +44,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { fork, spawn, spawnSync } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
+const { constants: { signals } } = require('node:os');
 
 const DEFAULT_TTL_MS = 120_000;   // a holder older than this is presumed dead
 const DEFAULT_WAIT_MS = 60_000;   // how long we queue before giving up
@@ -432,11 +435,401 @@ function writeAtomic(file, data) {
   }
 }
 
-module.exports = { withLock, acquire, writeAtomic, lockDirFor, sleepSync, DEFAULT_TTL_MS, OWNERLESS_GRACE_MS };
+const GIT_HOLD = 75;
+const GIT_PROTOCOL = 'shipyard.git-guard.v1';
+const LEGACY_COMPATIBILITY = 'shipyard.git-legacy-supervision.v1';
+const GIT_OVERRIDES = ['maintenance.auto=false', 'gc.auto=0'];
+const FETCH_OVERRIDES = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
+const LOCAL_UPLOAD_PACK = '--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack';
+const LOCAL_RECEIVE_PACK = '--receive-pack=git -c maintenance.auto=false -c gc.auto=0 -c receive.autogc=false receive-pack';
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const nonce = () => crypto.randomBytes(24).toString('hex');
+const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const gitHold = (message, code) => Object.assign(new Error(message), { status: GIT_HOLD, code });
+const statusForSignal = signal => 128 + (signals[signal] || 0);
+
+function gitResult(repo, args, { env = process.env, fetch = false } = {}) {
+  const config = fetch ? [...GIT_OVERRIDES, ...FETCH_OVERRIDES] : GIT_OVERRIDES;
+  const result = spawnSync('git', ['-C', repo, ...config.flatMap(value => ['-c', value]), ...args], {
+    env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error) throw result.error;
+  return result;
+}
+
+function gitValue(repo, args, options) {
+  const result = gitResult(repo, args, options);
+  if (result.status !== 0) throw gitHold(`git ${args[0]} failed: ${result.stderr.trim()}`);
+  return result.stdout.trim();
+}
+
+function commonGitDirectory(repo) {
+  return fs.realpathSync(gitValue(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
+}
+
+function gitPaths(repo) {
+  const common = commonGitDirectory(repo);
+  return {
+    common,
+    lock: path.join(common, 'shipyard-git.lock'),
+    latch: path.join(common, 'shipyard-git.control'),
+    generation: path.join(common, 'shipyard-git.generation.json'),
+  };
+}
+
+function waitMs() {
+  const value = Number(process.env.SHIPYARD_LOCK_WAIT_MS);
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, DEFAULT_WAIT_MS) : DEFAULT_WAIT_MS;
+}
+
+function withGitLatch(paths, callback) {
+  try { fs.mkdirSync(paths.latch, { mode: 0o700 }); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw gitHold('Git guard control is busy or its last transaction is unproven', 'GIT_CONTROL_BUSY');
+    throw error;
+  }
+  try {
+    return callback();
+  } finally {
+    fs.rmdirSync(paths.latch);
+  }
+}
+
+function readGitGeneration(paths) {
+  let marker;
+  try {
+    const stat = fs.lstatSync(paths.generation);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384) throw gitHold('Git guard generation is ambiguous');
+    marker = JSON.parse(fs.readFileSync(paths.generation, { encoding: 'utf8', flag: fs.constants.O_NOFOLLOW }));
+  } catch (error) {
+    if (error.code === 'ENOENT') return { mode: 'legacy', generation: null };
+    throw gitHold('Git guard generation is unreadable or ambiguous');
+  }
+  if (marker.protocol !== GIT_PROTOCOL || marker.common !== paths.common
+      || !/^[0-9a-f]{48}$/.test(marker.generation || '')
+      || !['active', 'migrating'].includes(marker.mode)
+      || (marker.mode === 'active' && !/^[0-9a-f]{64}$/.test(marker.verification || ''))) {
+    throw gitHold('Git guard generation is ambiguous');
+  }
+  return marker;
+}
+
+function supervisedGitOwner(owner) {
+  return owner?.protocol === GIT_PROTOCOL || owner?.protocol === LEGACY_COMPATIBILITY;
+}
+
+function gitLockSnapshot(paths) {
+  let stat;
+  try { stat = fs.lstatSync(paths.lock); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  const record = ownerRecord(paths.lock);
+  if (record.retryable) throw gitHold('Git lock changed while reading its owner');
+  return {
+    identity: hash(JSON.stringify([stat.dev, stat.ino, stat.ctimeMs, stat.mtimeMs, record.raw])),
+    owner: record.owner,
+  };
+}
+
+function removeGitOwner(paths) {
+  const retired = path.join(paths.common, `shipyard-git.retired-${nonce()}`);
+  fs.renameSync(paths.lock, retired);
+  fs.rmSync(retired, { recursive: true });
+}
+
+function processAbsent(id) {
+  if (!Number.isSafeInteger(id) || id === 0 || id === -1) return false;
+  try { process.kill(id, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+function gitGuardStatus(repo) {
+  const paths = gitPaths(repo);
+  return withGitLatch(paths, () => ({
+    common: paths.common, ...readGitGeneration(paths), lock: gitLockSnapshot(paths),
+  }));
+}
+
+function transitionGitGuard(repo, verify) {
+  const paths = gitPaths(repo);
+  return withGitLatch(paths, () => {
+    const current = readGitGeneration(paths);
+    if (current.mode === 'active') return current;
+    const generation = current.generation || nonce();
+    const marker = { protocol: GIT_PROTOCOL, common: paths.common, generation, mode: 'migrating' };
+    writeAtomic(paths.generation, JSON.stringify(marker));
+    const lock = gitLockSnapshot(paths);
+    const hold = reason => {
+      const held = { ...marker, reason };
+      writeAtomic(paths.generation, JSON.stringify(held));
+      return held;
+    };
+    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true) {
+      return hold('a guarded command has no quiescence receipt');
+    }
+    let observed;
+    try {
+      observed = typeof verify === 'function'
+        ? verify(Object.freeze({ common: paths.common, generation, legacyLock: lock?.identity ?? null }))
+        : null;
+    } catch {
+      return hold('repository-wide intake or legacy quiescence verification failed');
+    }
+    if (observed?.common !== paths.common || observed?.generation !== generation || observed?.intakeClosed !== true
+        || observed?.inventoryComplete !== true || observed?.legacyLock !== (lock?.identity ?? null)
+        || !Array.isArray(observed?.processes)) {
+      return hold('repository-wide intake fence or legacy inventory is unverified');
+    }
+    if (!observed.processes.every(entry =>
+      Number.isSafeInteger(entry?.pid) && entry.pid > 1 && Number.isSafeInteger(entry?.pgid) && entry.pgid > 1
+        && processAbsent(entry.pid) && processAbsent(-entry.pgid))
+        || (lock?.owner && !supervisedGitOwner(lock.owner)
+            && (!Number.isSafeInteger(lock.owner.pid) || !processAbsent(lock.owner.pid)))) {
+      return hold('a legacy writer or descendant may still act');
+    }
+    if ((gitLockSnapshot(paths)?.identity ?? null) !== (lock?.identity ?? null)) {
+      return hold('the legacy lock changed during verification');
+    }
+    if (lock) removeGitOwner(paths);
+    const verification = hash(JSON.stringify({
+      lock: observed.legacyLock, processes: observed.processes.map(({ pid, pgid }) => ({ pid, pgid })),
+    }));
+    const active = { ...marker, mode: 'active', verification };
+    writeAtomic(paths.generation, JSON.stringify(active));
+    return active;
+  });
+}
+
+// @invariant: only the supervisor observing process exit, closed output and an empty group may record quiescence.
+async function acquireGitOwner(paths, owner, cancelled) {
+  const deadline = Date.now() + waitMs();
+  do {
+    if (cancelled()) return false;
+    try {
+      const acquired = withGitLatch(paths, () => {
+        const generation = readGitGeneration(paths);
+        if (generation.mode === 'migrating') throw gitHold('Git guard cutover is on hold');
+        if (owner.reservation && generation.mode !== 'active') {
+          throw gitHold('an authenticated Git effect requires the active repository guard generation');
+        }
+        const current = gitLockSnapshot(paths);
+        if (current) {
+          if (generation.mode !== 'active' || current.owner?.protocol !== GIT_PROTOCOL || current.owner.quiescent !== true
+              || current.owner.generation !== generation.generation) return false;
+          removeGitOwner(paths);
+        }
+        owner.protocol = generation.mode === 'active' ? GIT_PROTOCOL : LEGACY_COMPATIBILITY;
+        owner.generation = generation.generation;
+        fs.mkdirSync(paths.lock, { mode: 0o700 });
+        writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
+        return true;
+      });
+      if (acquired) return true;
+    } catch (error) {
+      if (error.code !== 'GIT_CONTROL_BUSY') throw error;
+    }
+    await delay(35);
+  } while (Date.now() < deadline);
+  throw gitHold('shared Git lock is held or its owner has no quiescence receipt');
+}
+
+async function updateGitOwner(paths, owner, release = false) {
+  const end = Date.now() + waitMs();
+  for (;;) {
+    try {
+      return withGitLatch(paths, () => {
+        const current = gitLockSnapshot(paths)?.owner;
+        if (current?.protocol !== owner.protocol || current.token !== owner.token || current.generation !== owner.generation) {
+          throw gitHold('Git guard ownership changed before updating the lifetime record');
+        }
+        writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
+        if (release) removeGitOwner(paths);
+      });
+    } catch (error) {
+      if (error.code !== 'GIT_CONTROL_BUSY' || Date.now() >= end) throw error;
+      await delay(35);
+    }
+  }
+}
+
+function readGitOwner(repo, shellPid) {
+  const paths = gitPaths(repo);
+  const owner = ownerRecord(paths.lock).owner;
+  const key = process.env.SHIPYARD_GIT_GUARD_KEY;
+  const generation = readGitGeneration(paths);
+  const legacyDraining = generation.mode === 'migrating' && owner?.protocol === LEGACY_COMPATIBILITY;
+  if (!key || !supervisedGitOwner(owner) || owner.token !== hash(key) || owner.quiescent
+      || owner.group !== Number(shellPid) || (!legacyDraining && owner.generation !== generation.generation)) {
+    throw gitHold('Git effect is outside its supervised command');
+  }
+  return owner;
+}
+
+function environmentForGit(parentEnv) {
+  const env = { ...parentEnv, GIT_OPTIONAL_LOCKS: '0' };
+  const indirect = ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH',
+    'GIT_CONFIG', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE', 'GIT_REPLACE_REF_BASE'];
+  if (indirect.some(key => env[key])) throw gitHold('Git environment redirects repository metadata');
+  const controls = [...GIT_OVERRIDES, ...FETCH_OVERRIDES, 'submodule.recurse=false', 'rerere.enabled=false', 'core.fsmonitor=false'];
+  env.GIT_NO_REPLACE_OBJECTS = '1';
+  env.GIT_CONFIG_PARAMETERS = [env.GIT_CONFIG_PARAMETERS, ...controls.map(value => `'${value}'`)]
+    .filter(Boolean).join(' ');
+  delete env.SHIPYARD_GIT_GUARD_KEY;
+  return env;
+}
+
+function assertGitControls(repo, env) {
+  const version = gitValue(repo, ['version'], { env });
+  const match = /^git version 2\.(\d+)\./.exec(version);
+  const supported = match && Number(match[1]) >= 43;
+  const settings = [['fetch.bundleURI', ''], ['fetch.writeCommitGraph', 'false', '--bool'],
+    ['maintenance.auto', 'false', '--bool'], ['gc.auto', '0', '--int']];
+  const verified = supported && settings.every(([name, expected, type]) => {
+    const result = gitResult(repo, ['config', '--null', ...(type ? [type] : []), '--get', name], { env, fetch: true });
+    return result.status === 0 && result.stdout === expected + '\0';
+  });
+  if (!verified) {
+    throw gitHold('cannot verify Git maintenance, bundle or commit-graph suppression. Inspect git config --show-origin --get-all fetch.bundleURI and fetch.writeCommitGraph, then retry with supported Git through the guarded entrypoint');
+  }
+}
+
+// @contract: Only a fresh process-local controller grant can authorize a protected shell operation.
+async function runReservedGit(repo, script, args, { controller, owner, intentId, env = process.env }) {
+  validateGitCommand(script, args);
+  if (args[0] === 'create' && ((!args.includes('--graph') && !args.includes('--graph-dir'))
+      || !args.includes('--base-ref') || !args.includes('--base-oid'))) {
+    throw gitHold('host-authorized create requires the graph, base ref and base OID');
+  }
+  const grant = controller.linkEffect(owner, intentId);
+  if (!grant.granted) throw gitHold('the Git effect needs a fresh authenticated reservation');
+  const state = {};
+  const onInt = () => { state.signal ||= 'SIGINT'; };
+  const onTerm = () => { state.signal ||= 'SIGTERM'; };
+  process.on('SIGINT', onInt);
+  process.on('SIGTERM', onTerm);
+  try {
+    return await superviseGit({ repo, script, args, reservation: grant.claim, env }, state);
+  } finally {
+    process.off('SIGINT', onInt);
+    process.off('SIGTERM', onTerm);
+  }
+}
+
+function launchGitSupervisor(repo, script, args) {
+  validateGitCommand(script, args);
+  return new Promise((resolve, reject) => {
+    const child = fork(__filename, ['git-supervise'], { detached: true, cwd: repo, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const forward = signal => { if (child.connected) child.send({ signal }, () => {}); };
+    const onInt = () => forward('SIGINT');
+    const onTerm = () => forward('SIGTERM');
+    process.on('SIGINT', onInt);
+    process.on('SIGTERM', onTerm);
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+      process.off('SIGINT', onInt);
+      process.off('SIGTERM', onTerm);
+      resolve(code ?? statusForSignal(signal));
+    });
+    child.send({ repo, script, args }, error => { if (error) reject(error); });
+  });
+}
+
+function validateGitCommand(script, args) {
+  const commands = { 'ticket-worktree': ['create', 'remove', 'cleanup', 'gc'], 'epic-branch': ['ensure', 'refresh'] };
+  if (!Object.hasOwn(commands, script) || !Array.isArray(args) || !commands[script].includes(args[0])) {
+    throw gitHold('invalid guarded Git command');
+  }
+}
+
+async function superviseGit({ repo, script, args, reservation, env: parentEnv = process.env }, state) {
+  validateGitCommand(script, args);
+  const env = environmentForGit(parentEnv);
+  const paths = gitPaths(repo);
+  const secret = nonce();
+  const owner = { token: hash(secret), pid: process.pid,
+    requester: process.ppid, group: null, operation: args[0], reservation, quiescent: false };
+  const acquired = await acquireGitOwner(paths, owner, () => state.signal);
+  if (!acquired) return statusForSignal(state.signal);
+  let worker;
+  let exited = false;
+  let closed = false;
+  let result = GIT_HOLD;
+  let provedQuiescent = false;
+  let deadline = Infinity;
+  const ignoreBrokenPipe = () => {};
+  try {
+    assertGitControls(repo, env);
+    if (state.signal) return statusForSignal(state.signal);
+    worker = spawn('bash', ['-c', 'IFS= read -r SHIPYARD_GIT_GUARD_KEY || exit 75; export SHIPYARD_GIT_GUARD_KEY; exec bash "$@"',
+      'shipyard-git', path.join(__dirname, `${script}.sh`), ...args],
+    { cwd: repo, detached: true, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    worker.stdin.on('error', () => {});
+    process.stdout.on('error', ignoreBrokenPipe);
+    process.stderr.on('error', ignoreBrokenPipe);
+    worker.stdout.pipe(process.stdout, { end: false });
+    worker.stderr.pipe(process.stderr, { end: false });
+    worker.once('error', () => { exited = true; });
+    worker.once('exit', (code, signal) => {
+      exited = true;
+      result = code ?? statusForSignal(signal);
+    });
+    worker.once('close', () => { closed = true; });
+    owner.group = worker.pid;
+    if (!owner.group) throw gitHold('could not register the guarded process group');
+    await updateGitOwner(paths, owner);
+    worker.stdin.end(secret + '\n');
+
+    let forwarded = false;
+    for (;;) {
+      if (exited && closed && processAbsent(-owner.group)) {
+        provedQuiescent = true;
+        return state.signal ? statusForSignal(state.signal) : result;
+      }
+      if ((state.signal || exited) && deadline === Infinity) deadline = Date.now() + DEFAULT_WAIT_MS;
+      if (state.signal && !exited && !forwarded) {
+        worker.kill(state.signal);
+        forwarded = true;
+      }
+      if (Date.now() >= deadline) {
+        throw gitHold('guarded process group or inherited output is still live; retaining the Git lock');
+      }
+      await delay(25);
+    }
+  } finally {
+    process.stdout.off('error', ignoreBrokenPipe);
+    process.stderr.off('error', ignoreBrokenPipe);
+    if (!worker || provedQuiescent) {
+      owner.quiescent = true;
+      await updateGitOwner(paths, owner, true);
+    } else {
+      worker.stdin.destroy();
+      worker.stdout.destroy();
+      worker.stderr.destroy();
+      worker.unref();
+    }
+  }
+}
+
+function startGitSupervisor() {
+  const state = {};
+  if (!process.connected) throw gitHold('Git supervisor requires a parent channel');
+  process.on('SIGINT', () => { state.signal ||= 'SIGINT'; });
+  process.on('SIGTERM', () => { state.signal ||= 'SIGTERM'; });
+  process.once('message', ({ repo, script, args }) => {
+    process.on('message', ({ signal }) => {
+      if (signal === 'SIGINT' || signal === 'SIGTERM') state.signal ||= signal;
+    });
+    superviseGit({ repo, script, args, reservation: null }, state).then(
+      status => { process.exitCode = status; },
+      error => { process.exitCode = gitFailure(error); },
+    ).finally(() => { if (process.connected) process.disconnect(); });
+  });
+}
 
 // ── CLI: the shell scripts take the same locks (git worktree/branch surgery) ──
 //   lock.cjs run <dir> <name> -- <command> [args...]
-if (require.main === module) {
+function originalCli() {
   const argv = process.argv.slice(2);
   const sep = argv.indexOf('--');
   if (argv[0] !== 'run' || sep === -1 || sep < 3) {
@@ -445,7 +838,6 @@ if (require.main === module) {
   }
   const [, dir, name] = argv;
   const cmd = argv.slice(sep + 1);
-  const { spawnSync } = require('child_process');
   // SHIPYARD_LOCK_WAIT_MS shortens the queue wait — a caller that would rather
   // retry itself (a script loop, a test) should not sit in the default minute.
   const envWait = Number(process.env.SHIPYARD_LOCK_WAIT_MS);
@@ -460,4 +852,294 @@ if (require.main === module) {
     process.exit(75); // EX_TEMPFAIL — the caller may retry
   }
   process.exit(status);
+}
+function gitBranch(repo, value) {
+  if (!value || value.startsWith('-') || !/^[A-Za-z0-9._/-]+$/.test(value) || value.startsWith('refs/')
+      || gitResult(repo, ['check-ref-format', `refs/heads/${value}`]).status !== 0) {
+    throw gitHold('an exact Git branch name is required');
+  }
+  return value;
+}
+
+function originIdentity(repo, url) {
+  const { normalizeOrigin } = require('./repo-resolve.cjs');
+  const slug = normalizeOrigin(url);
+  if (slug) return `github:${slug.toLowerCase()}`;
+  if (url.startsWith('file://') || url && !url.includes(':')) {
+    const { fileURLToPath } = require('node:url');
+    const remote = url.startsWith('file://') ? fileURLToPath(url) : path.resolve(repo, url);
+    return `git:${commonGitDirectory(remote)}`;
+  }
+  throw gitHold('origin repository is unsupported or ambiguous');
+}
+
+function origin(repo) {
+  const args = ['remote', 'get-url', '--all', 'origin'];
+  const pushArgs = ['remote', 'get-url', '--push', '--all', 'origin'];
+  const env = { ...process.env };
+  delete env.GIT_CONFIG_PARAMETERS;
+  delete env.GIT_CONFIG_COUNT;
+  const fetchUrl = gitValue(repo, args);
+  const pushUrl = gitValue(repo, pushArgs);
+  const declared = gitValue(repo, ['config', '--local', '--get-all', 'remote.origin.url'], { env });
+  if (['remotes.origin', 'remote.origin.vcs'].some(key => gitResult(repo, ['config', '--get-all', key]).status !== 1)) {
+    throw gitHold('origin can resolve through an alternate remote group or helper');
+  }
+  if ([fetchUrl, pushUrl, declared].some(url => !url || url.includes('\n') || url.startsWith('-'))
+      || fetchUrl !== gitValue(repo, args, { env }) || pushUrl !== gitValue(repo, pushArgs, { env })) {
+    throw gitHold('origin URL is ambiguous or overridden by command configuration');
+  }
+  const repository = originIdentity(repo, declared);
+  if (originIdentity(repo, fetchUrl) !== repository || originIdentity(repo, pushUrl) !== repository) {
+    throw gitHold('declared, fetch and push origins resolve to different repositories');
+  }
+  return { repository, pushUrl };
+}
+
+function currentGitClaim(shared, reservation, operation, supervisorPid) {
+  const { createGraphRunStore, digest, epicKey, intentKey } = require('./run-store.cjs');
+  const key = intentKey(reservation.identity, reservation.intent_id);
+  const epic = epicKey(reservation.identity);
+  const claim = shared.intents[key];
+  const marker = shared.protections[epic];
+  const record = createGraphRunStore(reservation.identity.graph_dir).read().epics[epic];
+  const local = record?.checkpoint.intents[key];
+  if (claim?.status !== 'linked' || digest(claim) !== digest(reservation) || local?.status !== 'linked'
+      || local.fingerprint !== claim.fingerprint || local.epoch !== claim.epoch || local.lease_id !== claim.lease_id
+      || local.owner_id !== claim.owner_id || marker?.mode !== 'active' || record?.mode !== 'active'
+      || marker?.epoch !== claim.epoch || marker.lease_id !== claim.lease_id
+      || record.owner.epoch !== claim.epoch || record.owner.lease_id !== claim.lease_id
+      || record.owner.owner_id !== claim.owner_id || record.owner.pid !== supervisorPid || record.owner.expires_at <= Date.now()
+      || claim.operation.action !== operation) {
+    throw gitHold('the Git effect reservation is missing, stale or not bound to this action');
+  }
+  return claim;
+}
+
+function authorizeGitTarget(repo, owner, branch, ticket = null, worktree = null) {
+  const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
+  const repository = origin(repo).repository;
+  const shared = createRepositoryEffectStore().read();
+  const matches = resource => resource.repository === repository && (
+    resource.kind === 'ref' && branch && resource.value === `refs/heads/${branch}`
+    || resource.kind === 'ticket' && ticket && resource.value === ticket
+    || resource.kind === 'worktree' && worktree && resource.value === worktree
+  );
+  const protections = Object.values(shared.protections).filter(entry => entry.targets.some(matches));
+  const pending = Object.values(shared.intents).filter(entry => entry.status !== 'settled' && entry.resources.some(matches));
+  if (!protections.length && !pending.length) return;
+  if (!owner.reservation || protections.length !== 1) throw gitHold('Git target requires an authenticated reservation');
+  const claim = currentGitClaim(shared, owner.reservation, owner.operation, owner.pid);
+  const covers = (kind, value) => claim.resources.some(resource =>
+    resource.repository === repository && resource.kind === kind && resource.value === value);
+  if (epicKey(claim.identity) !== epicKey(protections[0].identity)
+      || pending.some(entry => entry.intent_id !== claim.intent_id || epicKey(entry.identity) !== epicKey(claim.identity))
+      || branch && !covers('ref', `refs/heads/${branch}`) || ticket && !covers('ticket', ticket)
+      || worktree && (fs.existsSync(worktree) || owner.operation === 'cleanup') && !covers('worktree', worktree)) {
+    throw gitHold('the authenticated reservation does not cover the actual Git target');
+  }
+  if (branch && !ticket && claim.operation.branch !== `refs/heads/${branch}`
+      && claim.operation.canonical_branch !== `refs/heads/${branch}`) {
+    throw gitHold('the reservation has a different Git branch');
+  }
+}
+
+function boundGraph(repo, graph, ticket, branch) {
+  if (!path.isAbsolute(graph)) throw gitHold('an absolute planning graph path is required');
+  graph = fs.realpathSync(graph);
+  require('./plan-delivery.cjs').assertCanonicalGraph({ graphDir: graph, source: 'flag' });
+  const file = path.join(graph, 'tickets.json');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024) throw gitHold('planning graph must be a bounded regular file');
+  const { tickets } = JSON.parse(fs.readFileSync(file, { encoding: 'utf8', flag: fs.constants.O_NOFOLLOW }));
+  const row = tickets && Object.hasOwn(tickets, ticket) ? tickets[ticket] : null;
+  if (!row || row.branch !== branch) throw gitHold('the selected graph does not bind the exact ticket and branch');
+  const expected = row.repo == null ? origin(gitValue(graph, ['rev-parse', '--show-toplevel'])).repository
+    : `github:${String(row.repo).toLowerCase()}`;
+  if (origin(repo).repository !== expected) throw gitHold('the execution repository differs from the bound ticket repository');
+  return graph;
+}
+
+function canonicalWorktreePath(target) {
+  const absolute = path.resolve(target);
+  try { return fs.realpathSync(absolute); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return path.join(canonicalWorktreePath(path.dirname(absolute)), path.basename(absolute));
+  }
+}
+
+function worktreeRows(repo) {
+  return gitValue(repo, ['worktree', 'list', '--porcelain', '-z']).split('\0\0').map(row => row.split('\0'));
+}
+
+function registeredGitWorktree(repo, target) {
+  const absolute = path.resolve(target);
+  const parent = fs.realpathSync(path.dirname(absolute));
+  const canonical = path.join(parent, path.basename(absolute));
+  const rows = worktreeRows(repo);
+  const entry = rows.find(row => row[0] === `worktree ${canonical}`);
+  if (!entry || entry === rows[0] || entry.includes('bare')) throw gitHold('target is not a registered linked worktree');
+  const branch = entry.find(line => line.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length);
+  if (!branch) throw gitHold('registered worktree has no verifiable branch');
+  if (fs.existsSync(canonical) && (fs.realpathSync(absolute) !== canonical || commonGitDirectory(canonical) !== commonGitDirectory(repo)
+      || gitValue(canonical, ['rev-parse', '--show-toplevel']) !== canonical
+      || gitValue(canonical, ['symbolic-ref', 'HEAD']) !== `refs/heads/${branch}`)) {
+    throw gitHold('worktree path, live branch or repository changed');
+  }
+  return { branch, path: canonical };
+}
+
+function checkoutHolding(repo, owner, branch) {
+  gitBranch(repo, branch);
+  const rows = worktreeRows(repo).filter(row => row.includes(`branch refs/heads/${branch}`));
+  if (rows.length === 0) return '';
+  if (rows.length !== 1) throw gitHold('more than one worktree claims the affected branch');
+  const checkout = rows[0][0].slice('worktree '.length);
+  if (fs.realpathSync(checkout) !== checkout || commonGitDirectory(checkout) !== commonGitDirectory(repo)
+      || gitValue(checkout, ['symbolic-ref', 'HEAD']) !== `refs/heads/${branch}`) {
+    throw gitHold('checkout holding the affected branch is ambiguous');
+  }
+  authorizeGitTarget(repo, owner, branch, null, checkout);
+  return checkout;
+}
+
+function remoteBranch(repo, branch) {
+  gitBranch(repo, branch);
+  const { repository } = origin(repo);
+  const localTransport = repository.startsWith('git:') ? [LOCAL_UPLOAD_PACK] : [];
+  const ref = `refs/heads/${branch}`;
+  const result = gitResult(repo, ['ls-remote', '--exit-code', '--refs', ...localTransport, 'origin', ref]);
+  if (result.status === 2 && !result.stdout && !result.stderr) return null;
+  const [oid, observed] = result.stdout.trimEnd().split('\t');
+  if (result.status !== 0 || !OID.test(oid) || observed !== ref) {
+    throw gitHold(`could not verify origin/${branch}: ${result.stderr.trim()}`);
+  }
+  return oid;
+}
+
+function fetchGitBranch(repo, owner, branch) {
+  gitBranch(repo, branch);
+  authorizeGitTarget(repo, owner, branch);
+  const oid = remoteBranch(repo, branch);
+  if (!oid) return 3;
+  const destination = `refs/remotes/origin/${branch}`;
+  const localTransport = origin(repo).repository.startsWith('git:') ? [LOCAL_UPLOAD_PACK] : [];
+  const result = gitResult(repo, ['fetch', '--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
+    '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', ...localTransport, 'origin', `refs/heads/${branch}:${destination}`],
+  { fetch: true });
+  process.stderr.write(result.stdout + result.stderr);
+  if (result.status !== 0 || gitValue(repo, ['rev-parse', '--verify', `${destination}^{commit}`]) !== oid) {
+    throw gitHold(`origin/${branch} changed or could not be fetched; retry the guarded operation`);
+  }
+  process.stdout.write(oid + '\n');
+  return 0;
+}
+
+function pushGitBranch(repo, owner, branch, oid, previous) {
+  gitBranch(repo, branch);
+  if (!OID.test(oid) || (previous !== '' && !OID.test(previous))) throw gitHold('push requires pinned Git object IDs');
+  authorizeGitTarget(repo, owner, branch);
+  if (previous) {
+    gitValue(repo, ['merge-base', '--is-ancestor', previous, oid]);
+    if (remoteBranch(repo, branch) !== previous) throw gitHold('the epic moved after its guarded fetch');
+  }
+  const { repository, pushUrl } = origin(repo);
+  const localTransport = repository.startsWith('git:') ? [LOCAL_RECEIVE_PACK] : [];
+  const url = pushUrl.includes(':') ? pushUrl : path.resolve(repo, pushUrl);
+  const ref = `refs/heads/${branch}`;
+  const creation = previous ? [] : [`--force-with-lease=${ref}:`];
+  const result = gitResult(repo, ['push', '--no-follow-tags', '--recurse-submodules=no',
+    ...creation, ...localTransport, '--', url, `${oid}:${ref}`]);
+  process.stderr.write(result.stdout + result.stderr);
+  if (result.status !== 0) return 1;
+  gitValue(repo, ['update-ref', `refs/remotes/origin/${branch}`, oid]);
+  return 0;
+}
+
+function guardedGitStep(command, repo, pid, args) {
+  const owner = readGitOwner(repo, pid);
+  const [branch, ticket, target] = args;
+  switch (command) {
+    case 'git-enter': {
+      if (owner.reservation) currentGitClaim(require('./run-store.cjs').createRepositoryEffectStore().read(), owner.reservation, owner.operation, owner.pid);
+      if (owner.operation === 'cleanup' && !owner.reservation) throw gitHold('explicit cleanup requires an authenticated reservation');
+      return 0;
+    }
+    case 'git-branch': gitBranch(repo, branch); return 0;
+    case 'git-target': {
+      gitBranch(repo, branch);
+      if (target && fs.existsSync(target)) {
+        const observed = registeredGitWorktree(repo, target);
+        if (observed.branch !== branch) throw gitHold('registered branch differs from the requested target');
+        authorizeGitTarget(repo, owner, branch, ticket || null, observed.path);
+      } else {
+        authorizeGitTarget(repo, owner, branch, ticket || null, target ? canonicalWorktreePath(target) : null);
+      }
+      return 0;
+    }
+    case 'git-worktree': {
+      if (owner.operation === 'cleanup' && owner.reservation.operation.head !== args[3]) {
+        throw gitHold('cleanup head differs from the authenticated reservation');
+      }
+      const observed = registeredGitWorktree(repo, target);
+      authorizeGitTarget(repo, owner, observed.branch, ticket || null, observed.path);
+      process.stdout.write(observed.branch + '\n');
+      return 0;
+    }
+    case 'git-graph': {
+      const graph = boundGraph(repo, ...args);
+      if (owner.reservation && owner.reservation.identity.graph_dir !== graph) {
+        throw gitHold('planning graph differs from the authenticated reservation');
+      }
+      process.stdout.write(graph + '\n');
+      return 0;
+    }
+    case 'git-fetch': return fetchGitBranch(repo, owner, branch);
+    case 'git-probe': {
+      const observed = registeredGitWorktree(repo, target);
+      if (observed.branch !== branch) throw gitHold('registered branch changed before the remote probe');
+      const graph = JSON.parse(fs.readFileSync(path.join(repo, '.planning', 'graph', 'tickets.json'), 'utf8'));
+      if (!/^T-[0-9]+-[0-9]+$/.test(ticket) || graph.tickets?.[ticket]?.branch !== branch) {
+        throw gitHold('worktree branch is not attributed to this ticket');
+      }
+      authorizeGitTarget(repo, owner, branch, ticket, observed.path);
+      return remoteBranch(repo, branch) ? 0 : 3;
+    }
+    case 'git-checkout': process.stdout.write(checkoutHolding(repo, owner, branch) + '\n'); return 0;
+    case 'git-push': return pushGitBranch(repo, owner, ...args);
+    default: throw gitHold('unknown Git guard operation');
+  }
+}
+
+function gitFailure(error) {
+  process.stderr.write(`lock: ${error.message}\n`);
+  return error.status || GIT_HOLD;
+}
+
+module.exports = {
+  withLock, acquire, writeAtomic, lockDirFor, sleepSync, DEFAULT_TTL_MS, OWNERLESS_GRACE_MS,
+  gitGuardStatus, transitionGitGuard, runReservedGit,
+};
+
+if (require.main === module) {
+  const [command, repo, argument, ...args] = process.argv.slice(2);
+  if (!command?.startsWith('git-')) originalCli();
+  else {
+    try {
+      if (command === 'git-supervise') startGitSupervisor();
+      else if (command === 'git-run') {
+        launchGitSupervisor(repo, argument, args).then(
+          status => { process.exitCode = status; },
+          error => { process.exitCode = gitFailure(error); },
+        );
+      } else if (command === 'git-status') {
+        process.stdout.write(JSON.stringify(gitGuardStatus(repo)) + '\n');
+      } else {
+        process.exitCode = guardedGitStep(command, repo, argument, args);
+      }
+    } catch (error) {
+      process.exitCode = gitFailure(error);
+    }
+  }
 }

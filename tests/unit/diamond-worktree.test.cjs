@@ -14,6 +14,7 @@ const EPIC = 'epic/90-diamond';
 const B = (n) => `ticket/T-90-0${n}-t`;
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-diamond-wt-'));
+process.on('exit', () => fs.rmSync(workspace, { recursive: true, force: true }));
 const gitconfig = path.join(workspace, 'gitconfig');
 fs.writeFileSync(gitconfig, '[user]\n\tname = Diamond Test\n\temail = diamond@example.test\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
 for (const key of Object.keys(process.env)) {
@@ -21,10 +22,6 @@ for (const key of Object.keys(process.env)) {
 }
 process.env.GIT_CONFIG_GLOBAL = gitconfig;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
-try { process.env.GNUPGHOME = fs.mkdtempSync(path.join('/tmp', 'dgpg-')); }
-catch { process.env.GNUPGHOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dgpg-')); }
-fs.chmodSync(process.env.GNUPGHOME, 0o700);
-
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const write = (dir, file, text) => fs.writeFileSync(path.join(dir, file), text);
 const commitAll = (dir, msg) => { git(dir, 'add', '-A'); git(dir, 'commit', '-qm', msg); };
@@ -74,11 +71,11 @@ function project({ conflict = false, carrier = false } = {}) {
     }));
   }
   fs.appendFileSync(path.join(clone, '.git', 'info', 'exclude'), '.planning/\n');
-  return { dir, clone, graph, wtRoot: path.join(dir, 'wt') };
+  return { dir, seed, clone, graph, origin, wtRoot: path.join(dir, 'wt') };
 }
 
-function create(p, ticket, branch, base) {
-  return spawnSync('bash', [WORKTREE, 'create', ticket, branch, base], {
+function create(p, ticket, branch, base, ...options) {
+  return spawnSync('bash', [WORKTREE, 'create', ticket, branch, base, ...options], {
     cwd: p.clone, encoding: 'utf8', env: { ...process.env, SHIPYARD_WORKTREE_ROOT: p.wtRoot },
   });
 }
@@ -89,30 +86,15 @@ function scopeGate(p, wt, ticket, base) {
   });
 }
 
-let signer = null;
-function signerKey() {
-  if (signer) return signer;
-  try {
-    execFileSync('gpg', ['--batch', '--pinentry-mode', 'loopback', '--passphrase', '', '--quick-generate-key',
-      'Diamond Test <diamond@example.test>', 'ed25519', 'sign', '0'], { stdio: 'ignore' });
-    const keys = execFileSync('gpg', ['--batch', '--with-colons', '--list-secret-keys'], { encoding: 'utf8' });
-    signer = keys.split('\n').find((line) => line.startsWith('fpr:')).split(':')[9];
-  } catch {
-    signer = 'D1A40D00000000000000000000000000DEADBEEF';
-  }
-  return signer;
-}
-
 function finalize(p, wt, ticket, baseRef) {
   const { finalizeDeliveryCommit } = require(path.join(SCRIPTS, 'delivery-commit-finalizer.cjs'));
-  git(wt, 'config', 'user.signingkey', signerKey());
   const previous = process.cwd();
   process.chdir(p.dir);
   try {
     finalizeDeliveryCommit({
       ticket, worktree: wt, expectedBranch: TICKETS[ticket].branch,
       expectedBase: git(wt, 'rev-parse', `${baseRef}^{commit}`), expectedHead: git(wt, 'rev-parse', 'HEAD'),
-      expectedSigner: signerKey(), files_modified: TICKETS[ticket].files,
+      expectedSigner: 'D1A40D00000000000000000000000000DEADBEEF', files_modified: TICKETS[ticket].files,
       ticketTitle: 'Diamond child work', ticketType: 'implementation',
     });
     return null;
@@ -180,6 +162,67 @@ test('a cascaded child also merges the live branch carrying its non-primary pare
   git(wt, 'reset', '-q', '--soft', 'HEAD~1');
   const message = finalize(p, wt, 'T-90-03', `origin/${B(1)}`);
   assert.ok(!/out-of-scope|diamond scope base/.test(String(message || '')), String(message));
+});
+
+for (const competing of [false, true]) {
+  test(`bound create uses both parents in a foreign checkout (competing graph: ${competing})`, () => {
+    const p = project({ carrier: true });
+    const planning = JSON.parse(fs.readFileSync(path.join(p.graph, 'tickets.json')));
+    planning.tickets['T-90-03'].pr_base = B(1);
+    write(p.graph, 'tickets.json', JSON.stringify(planning));
+    const boardPath = path.join(p.graph, 'delivery-state.json');
+    const board = JSON.parse(fs.readFileSync(boardPath));
+    board['T-90-01'] = { branch: B(1), status: 'pr-open' };
+    board['T-90-03'].branch = B(3);
+    write(p.graph, 'delivery-state.json', JSON.stringify(board));
+    const foreign = path.join(p.dir, 'execution');
+    git(p.dir, 'clone', '-q', p.origin, foreign);
+    if (competing) {
+      const wrong = path.join(foreign, '.planning', 'graph');
+      fs.mkdirSync(wrong, { recursive: true });
+      write(wrong, 'tickets.json', JSON.stringify({
+        epics: {}, tickets: { 'T-90-03': { ...TICKETS['T-90-03'], pr_base: EPIC, depends_on: [], files: ['shared.txt'] } },
+      }));
+    }
+    const pin = git(foreign, 'rev-parse', `origin/${B(1)}`);
+    const result = create({ ...p, clone: foreign }, 'T-90-03', B(3), B(1),
+      '--graph', p.graph, '--base-ref', `refs/remotes/origin/${B(1)}`, '--base-oid', pin);
+    assert.equal(result.status, 0, result.stderr);
+    const { worktree, proof } = JSON.parse(result.stdout);
+    assert.equal(proof.ticket, 'T-90-03');
+    assert.equal(proof.origin.sha, pin);
+    assert.deepEqual(proof.declared.declarations, ['c.txt']);
+    for (const [ref, file] of [[B(1), 'a.txt'], [B(2), 'b.txt']]) {
+      assert.ok(fs.existsSync(path.join(worktree, file)));
+      git(worktree, 'merge-base', '--is-ancestor', `origin/${ref}`, 'HEAD');
+    }
+    assert.ok(fs.existsSync(path.join(worktree, 'epic.txt')));
+  });
+}
+
+test('create refuses an invalid graph, mismatched ticket or incorrect pin before setup', () => {
+  const p = project();
+  const baseRef = `refs/remotes/origin/${B(1)}`;
+  const pin = git(p.clone, 'rev-parse', baseRef);
+  write(p.seed, 'advanced.txt', 'advanced primary parent\n');
+  commitAll(p.seed, 'advance the requested origin branch');
+  git(p.seed, 'push', '-q', 'origin', B(1));
+  const refs = git(p.clone, 'for-each-ref');
+  const other = project();
+  for (const options of [
+    ['--base-ref', baseRef, '--base-oid', pin],
+    ['--graph', path.join(p.dir, 'missing')],
+    ['--graph', other.graph],
+    ['--graph', p.graph, '--base-ref', baseRef, '--base-oid', git(p.clone, 'rev-parse', 'main')],
+    ['--graph', p.graph, '--base-ref', 'main', '--base-oid', pin],
+  ]) {
+    const result = create(p, 'T-90-03', B(3), B(1), ...options);
+    assert.notEqual(result.status, 0);
+    assert.ok(!fs.existsSync(p.wtRoot));
+  }
+  assert.notEqual(create(p, 'T-90-04', B(3), B(1), '--graph', p.graph).status, 0);
+  assert.notEqual(create(p, 'T-90-03', B(2), B(1), '--graph', p.graph).status, 0);
+  assert.equal(git(p.clone, 'for-each-ref'), refs);
 });
 
 suite('scope-gate.cjs and the finalizer measure a diamond child against base ⊕ epic');
