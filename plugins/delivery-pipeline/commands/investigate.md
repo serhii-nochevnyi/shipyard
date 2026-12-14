@@ -275,3 +275,9 @@ When no `- [ ]` remains in OPEN-QUESTIONS.md — propose closing yourself:
 - Do not write code. Investigation is read-only with respect to the codebase (except the artifacts).
 - Do not make decisions for the user. Agents prepare options — the human chooses.
 - Every statement about the codebase — with a file path.
+- When work in independent delivery may affect another phase, record the
+  intersecting paths or scope declarations, the affected tickets and phases,
+  and any uncertainty. Use the overlap as investigation evidence. The live
+  delivery workflow determines launch and merge order. The later merger
+  refreshes against the current integration branch, stops for conflicts to be
+  resolved, and reruns checks and reviews on the combined head.
