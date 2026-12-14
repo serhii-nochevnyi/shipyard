@@ -1585,7 +1585,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
   };
-  const front = computeFront(tickets, state, { ...scheduling, parked: RUN_PARKED,
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: RUN_PARKED,
     ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
