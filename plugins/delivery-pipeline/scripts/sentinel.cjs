@@ -1714,7 +1714,6 @@ function mergeTicket(id, reconcileOnly) {
   res.base = pr.baseRefName;
   if (s.head_sha && s.head_sha !== pr.headRefOid) return block('live PR head differs from the current delivery snapshot; sync again');
   if (pr.state !== 'OPEN') return block(`PR is ${pr.state}, not OPEN`);
-  if (!owner && !epicBinding && !dryRun) assertLegacyPr({ ...pr, repo: repositorySlug(repo) }, t.branch || s.branch);
   if (pr.isDraft) return block('PR is still a draft — the conform gate has not been passed');
   if (t.checkpoint === 'review') {
     if (!reviewCheckpointApproval(pr, repo)) return block('awaiting human review');
@@ -1758,6 +1757,7 @@ function mergeTicket(id, reconcileOnly) {
       `${myPhase ? ` (${myPhase})` : ''} in this repo — refusing to merge outside the stack`
     );
   }
+  if (!owner && !epicBinding && !dryRun) assertLegacyPr({ ...pr, repo: repositorySlug(repo) }, t.branch || s.branch);
 
   // The base may be inside the stack and STILL be a branch nobody may land on
   // yet: a parent whose ticket is a human_checkpoint and whose PR is still open.
