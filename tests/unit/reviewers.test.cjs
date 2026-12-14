@@ -412,6 +412,111 @@ test('status prints the raw history AND the reduced verdicts, so the difference 
   assert.ok(/APPROVED/.test(lines), lines);
 });
 
+test('epic duty selectors are required to authorize the matching reviewer action', () => {
+  const log = logFile('epic-duty');
+  const result = run(['reinit', '27', '--repo', 'acme/demo', '--effect', 'publish-foreign'], { STUB_LOG: log });
+  assert.notStrictEqual(result.status, 0);
+  assert.match(result.stderr, /binding|graph|effect|owner/i);
+  assert.deepStrictEqual(callsIn(log), []);
+});
+
+test('epic duty CLI fences alternate graphs, stale selectors and renamed protected PRs while allowing verified disjoint legacy PRs', () => {
+  const { bindEpic, bindRemotePrTarget, createRunController } = require(path.join(path.dirname(REVIEWERS), 'run-controller.cjs'));
+  const { createGraphRunStore, epicKey } = require(path.join(path.dirname(REVIEWERS), 'run-store.cjs'));
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'reviewer-duty-boundary-')));
+  dirs.push(area);
+  const root = path.join(area, 'project');
+  const graph = path.join(root, '.planning', 'graph');
+  const realUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  const a = 'acme/demo', b = 'foreign/demo', canonical = 'ticket/T-01-01-a', renamed = 'ticket/renamed';
+  const baseOid = 'a'.repeat(40);
+  const ticket = 'T-01-01';
+  const runGit = args => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+  try {
+    fs.mkdirSync(graph, { recursive: true });
+    runGit(['init', '-qb', 'main']);
+    runGit(['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+    fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+      [ticket]: { phase: 1, repo: a, branch: canonical, epic: 'epic/demo' },
+    } }));
+    fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({ [ticket]: { pr: 27, pr_branch: renamed } }));
+    const controller = createRunController();
+    const scope = bindEpic({ graphDir: graph, phase: 1 });
+    const owner = controller.beginEpic(scope).binding;
+    const id = 'duty-00000000-0000-4000-8000-000000000001';
+    const target = bindRemotePrTarget({ repo: a, number: 27, ticket, branch: renamed, canonicalBranch: canonical });
+    const reservation = controller.reserveEffect(owner, { intentId: id, target, action: 'finalize', head: HEAD_OID, base: 'main' });
+    assert.equal(controller.linkEffect(owner, id).granted, true);
+    controller.updateEpic(owner, checkpoint => {
+      checkpoint.recovery.admission = { attempts: { [id]: {
+        kind: 'duty', action: 'finalize', status: 'registered', epoch: owner.epoch, ticket,
+        fingerprint: reservation.claim.fingerprint, member: { ticket, repository: 'github:' + a, pr: 27,
+          canonical_branch: canonical, head: renamed, head_oid: HEAD_OID, base: 'main', base_oid: baseOid },
+      } } };
+    });
+    const preload = path.join(area, 'authority.cjs');
+    fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });\n`);
+    const effects = path.join(area, 'effects.log'), requested = path.join(area, 'requested');
+    const bin = path.join(area, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs'), args = process.argv.slice(2);
+const endpoint = args.find(arg => arg.startsWith('repos/')) || '';
+const repo = endpoint.match(/^repos\\/([^/]+\\/[^/]+)/)?.[1] || args[args.indexOf('--repo') + 1];
+const reply = value => process.stdout.write(JSON.stringify(value));
+if (args[0] === 'repo') return reply({ owner: { login: 'acme' }, name: 'demo' });
+if (endpoint.endsWith('/pulls/27')) return reply({ number: 27, state: 'open', draft: true,
+  title: 'Reviewed change', body: 'PR body', html_url: 'https://github.com/' + repo + '/pull/27',
+  head: { ref: repo === 'acme/demo' ? 'ticket/renamed' : 'ticket/foreign', sha: process.env.REVIEWER_HEAD, repo: {full_name: repo} },
+  base: { ref: 'main', sha: ${JSON.stringify(baseOid)}, repo: {full_name: repo} } });
+if (endpoint.endsWith('/requested_reviewers') && !args.includes('POST')) {
+  return reply({ users: fs.existsSync(process.env.REVIEWER_REQUESTED) ? [{login: 'person'}] : [] });
+}
+if (args.includes('POST') || ['comment', 'ready'].includes(args[1])) {
+  fs.appendFileSync(process.env.REVIEWER_EFFECTS, repo + ' ' + (endpoint ? 'request' : 'comment') + '\\n');
+  if (repo === 'acme/demo') fs.writeFileSync(process.env.REVIEWER_REQUESTED, '');
+  if (process.env.REVIEWER_LOST) process.exit(61);
+  return reply({});
+}
+if (args[0] === 'pr' && args[1] === 'view') return reply({ files: [{ path: 'src/thing.js' }] });
+if (args.includes('--paginate')) return reply(args.includes('--slurp') ? [[]] : []);
+process.exit(8);
+`, { mode: 0o755 });
+    const call = (args, reference, extra = {}) => spawnSync(process.execPath, [REVIEWERS, ...args], { cwd: root, encoding: 'utf8',
+      env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+        SHIPYARD_EPIC_BINDING: reference ? JSON.stringify(reference) : '', REVIEWER_HEAD: HEAD_OID,
+        REVIEWER_EFFECTS: effects, REVIEWER_REQUESTED: requested, ...extra }, timeout: 10000 });
+    const checked = ['request', '27', '--repo', a, '--duty', id, '--graph', graph, '--reviewer', 'person'];
+    const alias = path.join(area, 'alien-graph');
+    fs.mkdirSync(alias);
+    for (const [command, binding, env] of [
+      [['reinit', '27'], null],
+      [['reinit', '27', '--repo', a], owner],
+      [checked, { ...owner, epoch: owner.epoch + 1 }],
+      [checked.map(value => value === graph ? alias : value), owner],
+      [checked, owner, { REVIEWER_HEAD: 'b'.repeat(40) }],
+      [checked.map(value => value === id ? 'duty-00000000-0000-4000-8000-000000000002' : value), owner],
+    ]) assert.notEqual(call(command, binding, env).status, 0);
+    assert.deepEqual(callsIn(effects), []);
+    assert.notEqual(call(checked, owner, { REVIEWER_LOST: 'true' }).status, 0);
+    const allowed = call(checked, owner);
+    assert.equal(allowed.status, 0, allowed.stderr);
+    assert.equal(call(checked, owner).status, 0);
+    assert.notEqual(call(checked.map(value => value === 'person' ? 'someone' : value), owner).status, 0);
+    const legacy = call(['reinit', '27', '--repo', b, '--json']);
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.deepEqual(callsIn(effects), [`${a} request`, `${b} comment`, `${b} request`]);
+    createGraphRunStore(graph).transact(state => {
+      const current = state.epics[epicKey(owner)].owner;
+      current.expires_at = Date.now() - 1;
+      current.acquired_at = current.heartbeat_at = current.expires_at - 1;
+    });
+    assert.notEqual(call(checked, owner).status, 0);
+    assert.equal(callsIn(effects).length, 3);
+  } finally { os.userInfo = realUserInfo; }
+});
+
 for (const d of dirs) {
   try { execFileSync('rm', ['-rf', d]); } catch { /* best effort */ }
 }
