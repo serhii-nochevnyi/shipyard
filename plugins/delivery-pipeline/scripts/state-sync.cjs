@@ -188,7 +188,7 @@ const RUN_PARKED = parkedArg === -1
 // 7s without — and it is only ever read for OPEN PRs. So the bulk window skips
 // it and a second, open-only pass fills it in (a handful of rows, ~1s). state-sync
 // runs on every babysit round, so its wall time is the conveyor's tick rate.
-const PR_FIELDS = 'number,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title';
+const PR_FIELDS = 'number,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title,isCrossRepository';
 const FULL_PR_FIELDS = `${PR_FIELDS},mergeCommit`;
 const PR_LOOKUP_FIELDS = `${PR_FIELDS},mergeCommit,reviewDecision,body,mergeStateStatus`;
 

@@ -3,7 +3,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { sameRepo, unverifiedPrNumber, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 
 const MAX_BYTES = 8 * 1024 * 1024;
 
@@ -22,6 +21,7 @@ function repoOf(row) {
 }
 
 const MERGE_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+const validOid = (value) => typeof value === 'string' && MERGE_SHA.test(value);
 const UNDELIVERED = new Set(['pending', 'branched']);
 
 function nonEmpty(value) {
@@ -32,7 +32,7 @@ function nonEmpty(value) {
 function retiredEpicProof(proof, epic) {
   return object(proof) && nonEmpty(epic) && Number.isSafeInteger(proof.number) && proof.number > 0
     && proof.state === 'MERGED' && proof.branch === epic && nonEmpty(proof.base) && proof.base !== epic
-    && typeof proof.merge_sha === 'string' && MERGE_SHA.test(proof.merge_sha);
+    && validOid(proof.merge_sha);
 }
 
 // @contract: leave the epic only for a proven retired epic; an open PR must already target its integration branch.
@@ -60,6 +60,7 @@ function mergedParentBase(row, board, parentState) {
 }
 
 function stackLanding(parentId, row, tickets, stateMap, repository) {
+  const { sameRepo, verifiesPrBinding } = require('./ticket-pr-match.cjs');
   const into = stateMap[parentId] && stateMap[parentId].merged_into;
   if (!nonEmpty(into) || into === row.epic) return null;
   const stack = {};
@@ -88,12 +89,14 @@ function rootTicketBase(row, board) {
 }
 
 function markerOnly(row) {
+  const { unverifiedPrNumber } = require('./ticket-pr-match.cjs');
   const unverified = unverifiedPrNumber(row);
   return row.matched_by === 'marker' || row.matched_by === 'legacy-marker'
     || (unverified !== null && unverified === row.pr);
 }
 
 function requireAuthority(ticket, graphDir, row, board, authority) {
+  const { sameRepo } = require('./ticket-pr-match.cjs');
   if (!nonEmpty(graphDir) || !nonEmpty(authority?.graphDir) || authority.graphDir !== graphDir
       || authority.ticket !== ticket || !/^[\w.-]+\/[\w.-]+$/.test(authority.repo || '')
       || !sameRepo(repoOf(board), repoOf(row)) || (repoOf(row) && !sameRepo(repoOf(row), authority.repo))) {
@@ -114,6 +117,7 @@ function pinnedRef(ticket, base, git, expected = null) {
 }
 
 function boundPr(ticket, id, canonical, board, repo) {
+  const { sameRepo, verifiesPrBinding } = require('./ticket-pr-match.cjs');
   if (!object(board) || board.branch !== canonical.branch || !sameRepo(repoOf(board), repoOf(canonical))
       || !verifiesPrBinding(board, id, repo)) {
     throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no positive PR identity for ${id}`);
@@ -326,6 +330,7 @@ function cli() {
       const projectOrigin = row && !repoOf(row)
         ? runGit(['-C', path.resolve(graphDir, '..', '..'), 'remote', 'get-url', 'origin']) : null;
       const repo = origin.status === 0 ? normalizeOrigin(origin.stdout) : null;
+      const { sameRepo } = require('./ticket-pr-match.cjs');
       const expectedRepo = row && repoOf(row)
         || (projectOrigin?.status === 0 ? normalizeOrigin(projectOrigin.stdout) : null);
       if (!repo || !sameRepo(repo, expectedRepo)) {
