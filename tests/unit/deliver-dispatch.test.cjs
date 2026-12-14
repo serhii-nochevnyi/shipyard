@@ -2538,17 +2538,19 @@ epicDispatchTest('publish holds a fallback when the repair helper cannot prove i
   }
 });
 
-function aggregateFixture(area, tracked) {
+function aggregateFixture(area, tracked, { branch, meta, config, targetProject } = {}) {
   const root = initRepo(path.join(area, 'project'));
   const graphDir = path.join(root, '.planning', 'graph');
   const repo = 'acme/demo';
-  const epicA = 'epic/demo';
+  const epicA = branch || 'epic/demo';
   const epicB = 'epic/disjoint';
-  writeShipyardManifest(root);
-  writeJson(path.join(root, '.planning', 'config.json'), { git: { base_branch: 'main' } });
+  if (!targetProject) writeShipyardManifest(root);
+  writeJson(path.join(root, '.planning', 'config.json'), { git: { base_branch: 'main' }, ...config });
   writeJson(path.join(graphDir, 'tickets.json'), {
+    ...(meta && { epics: { 1: { branch: epicA, base: null, repos: [null], ...meta } } }),
     tickets: {
-      'T-01-01': ticketRow({ title: 'Aggregate A', epic: epicA }),
+      'T-01-01': ticketRow({ title: meta ? 'Add search filters' : 'Aggregate A', epic: epicA }),
+      ...(meta && { 'T-01-02': ticketRow({ title: 'Patch a crash on load', epic: epicA, branch: 'ticket/T-01-02-fix' }) }),
       'T-02-01': ticketRow({ title: 'Aggregate B', phase: 2, epic: epicB, branch: 'ticket/T-02-01-demo' }),
     },
   });
@@ -2642,6 +2644,66 @@ if (path.basename(process.argv[1]) === 'git') {
     AGGREGATE_SCRIPTS: scripts, AGGREGATE_MODEL: model, AGGREGATE_EFFECTS: effects,
   };
   return { root, graphDir, repo, epicA, epicB, env, head, headB, effects };
+}
+
+for (const fixture of [
+  {
+    name: 'neutral',
+    branch: 'feat/sample-phase',
+    meta: { phaseDir: '01-sample-phase' },
+    title: 'feat: sample phase',
+  },
+  {
+    name: 'configured',
+    branch: 'feat/second-phase',
+    meta: { phaseDir: '01-second-phase', jira: 'MYD-9' },
+    config: { pipeline: { pr_title_format: '[{jira}] {type}: {subject}' } },
+    title: '[MYD-9] feat: second phase',
+  },
+  {
+    name: 'keyed target project',
+    branch: 'feat/MYD-12-keyed-phase',
+    meta: { phaseDir: '01-keyed-phase', jira: 'MYD-12' },
+    targetProject: true,
+    title: 'feat: keyed phase',
+  },
+  {
+    name: 'legacy',
+    branch: 'epic/03-legacy-phase',
+    title: 'epic: 03-legacy-phase integration',
+    legacy: true,
+  },
+]) {
+  epicDispatchTest(`aggregate epic PR shell preserves the ${fixture.name} title and body with an owner binding`, () => {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-format-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const f = aggregateFixture(area, true, fixture);
+      const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+      const { binding } = createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+      const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+        '--graph', f.graphDir, '--phase', '1', '--binding', binding.lease_id, '--repo', f.repo], {
+        cwd: f.root, encoding: 'utf8', timeout: 10000,
+        env: { ...f.env, AGGREGATE_SCRIPTS: undefined, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+      const [pr] = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+      assert.equal(pr.title, fixture.title);
+      if (fixture.legacy) {
+        assert.match(pr.body, /^Integration branch for the 03-legacy-phase epic\./);
+        assert.match(pr.body, /^Epic: epic\/03-legacy-phase$/m);
+      } else {
+        assert.match(pr.body, /^- Add search filters\n- Patch a crash on load$/m);
+        assert.doesNotMatch(pr.body, /T-\d{2}-\d{2}|phase \d|shipyard|gsd|conveyor/i);
+      }
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  });
 }
 
 async function waitForEffect(predicate, duration = 10000) {
