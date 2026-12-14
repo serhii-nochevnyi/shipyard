@@ -201,7 +201,7 @@ git -C "$GCWT/T-05-01" push -q -u origin ticket/T-05-01-live >/dev/null 2>&1
 # scratch.txt here would pin the old conflation instead of the rule.
 echo 'uncommitted' > "$GCWT/T-05-04/file.txt"
 mkdir -p "$W/gcrepo/.planning/graph"
-echo '{"tickets":{"T-05-02":{},"T-05-04":{},"T-05-05":{}}}' \
+echo '{"tickets":{"T-05-01":{"branch":"ticket/T-05-01-live"},"T-05-02":{},"T-05-04":{},"T-05-05":{}}}' \
   > "$W/gcrepo/.planning/graph/tickets.json"
 # delivery-state is the positive evidence. Only T-05-05 is merged; T-05-02 is
 # present and NOT merged, which is the whole distinction being pinned here.
@@ -302,89 +302,55 @@ else
 fi
 mv "$W/gcrepo/.planning/graph/tickets.json.bak" "$W/gcrepo/.planning/graph/tickets.json"
 
-# ── cleanliness is re-checked under the lock, immediately before --force ────
-# The classification is a snapshot taken BEFORE the git lock is held, and
-# `worktree remove --force` discards whatever it finds. Deterministic here: the
-# test holds the lock itself, so gc classifies T-05-05 as landed, blocks, and
-# only then does the file appear.
-gc_git_dir="$(git -C "$W/gcrepo" rev-parse --git-common-dir)"
-[[ "$gc_git_dir" = /* ]] || gc_git_dir="$W/gcrepo/$gc_git_dir"
-gc_lock="$gc_git_dir/shipyard-git.lock"
-mkdir -p "$gc_lock"
-( run_gc gc --prune --json >"$W/race.json" 2>"$W/race.err" || true ) &
-racer=$!
-waited=0
-while [[ ! -s "$W/race.json" ]] && (( waited < 150 )); do sleep 0.2; waited=$((waited + 1)); done
-if (( waited >= 150 )); then
-  bad "gc --prune classifies before it takes the git lock" "no report after 30s"
+# Inject changes on the second status call for this worktree, after the
+# report is emitted. Both the classification and recheck use the shared guard.
+status_stub="$W/status-stub"
+mkdir -p "$status_stub"
+export GC_STATUS_TARGET="$(cd "$GCWT/T-05-05" && pwd -P)"
+export GC_STATUS_COUNT="$W/gc-status-count"
+export GC_REAL_GIT="$(command -v git)"
+cat > "$status_stub/git" <<'STUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" -C $GC_STATUS_TARGET status --porcelain --untracked-files=no "* ]]; then
+  if [[ "${GC_STATUS_FAULT:-}" == "all" ]]; then exit 1; fi
+  if [[ -f "$GC_STATUS_COUNT" ]]; then
+    case "${GC_STATUS_FAULT:-}" in
+      dirty) echo 'a colleague was mid-edit' > "$GC_STATUS_TARGET/file.txt" ;;
+      failed) exit 1 ;;
+    esac
+  else
+    : > "$GC_STATUS_COUNT"
+  fi
 fi
-# A TRACKED modification, for the same reason as T-05-04 above: the re-check
-# asks `--untracked-files=no`, so an untracked late.txt would prove nothing.
-echo 'a colleague was mid-edit' > "$GCWT/T-05-05/file.txt"
-rm -rf "$gc_lock"
-wait "$racer" || true
-if [[ -d "$GCWT/T-05-05" ]]; then
-  ok "gc --prune skips a worktree that went dirty after it was classified landed"
-else
-  bad "gc --prune re-checks cleanliness under the lock" "T-05-05 was force-removed with an uncommitted file in it"
-fi
+exec "$GC_REAL_GIT" "$@"
+STUB
+chmod +x "$status_stub/git"
+
+GC_STATUS_FAULT=dirty PATH="$status_stub:$PATH" run_gc gc --prune --json >"$W/race.json" 2>"$W/race.err"
+[[ "$(verdict_of "$(cat "$W/race.json")" T-05-05)" == "landed" && -d "$GCWT/T-05-05" ]] \
+  && ok "gc --prune skips a worktree that went dirty after it was classified landed" \
+  || bad "gc --prune re-checks cleanliness under the lock" "$(cat "$W/race.err")"
 grep -q 'became dirty' "$W/race.err" \
   && ok "…and reports the skip with a reason" \
   || bad "gc reports what it skipped" "$(cat "$W/race.err")"
 git -C "$GCWT/T-05-05" checkout -q -- file.txt
 
-# ── a status check that FAILS is a different skip from a dirty tree ─────────
-# Same lock trick, different injection: the worktree's gitdir link is pointed at
-# nothing while gc waits, so the re-check cannot answer at all. Silence is not
-# cleanliness — it must still refuse to remove — and it must say WHY, since
-# "became dirty" sends a reader hunting for edits nobody made.
-mkdir -p "$gc_lock"
-rm -f "$W/race2.json" "$W/race2.err"
-( run_gc gc --prune --json >"$W/race2.json" 2>"$W/race2.err" || true ) &
-racer=$!
-waited=0
-while [[ ! -s "$W/race2.json" ]] && (( waited < 150 )); do sleep 0.2; waited=$((waited + 1)); done
-if (( waited >= 150 )); then
-  bad "gc --prune classifies before it takes the git lock" "no second report after 30s"
-fi
-cp "$GCWT/T-05-05/.git" "$W/t0505-gitlink"
-printf 'gitdir: %s\n' "$W/no-such-gitdir" > "$GCWT/T-05-05/.git"
-rm -rf "$gc_lock"
-wait "$racer" || true
-if [[ -d "$GCWT/T-05-05" ]]; then
-  ok "gc --prune skips a landed worktree whose cleanliness it cannot re-check"
-else
-  bad "gc --prune fails closed when git status fails" "T-05-05 was removed on an unanswered check"
-fi
+rm -f "$GC_STATUS_COUNT"
+GC_STATUS_FAULT=failed PATH="$status_stub:$PATH" run_gc gc --prune --json >"$W/race2.json" 2>"$W/race2.err"
+[[ "$(verdict_of "$(cat "$W/race2.json")" T-05-05)" == "landed" && -d "$GCWT/T-05-05" ]] \
+  && ok "gc --prune skips a landed worktree whose cleanliness it cannot re-check" \
+  || bad "gc --prune fails closed when git status fails" "$(cat "$W/race2.err")"
 grep -q 'cannot confirm the tree is clean' "$W/race2.err" \
   && ok "…and names the check that failed instead of claiming it went dirty" \
   || bad "gc tells a failed status from a dirty tree" "$(cat "$W/race2.err")"
-cp "$W/t0505-gitlink" "$GCWT/T-05-05/.git"
 
-# ── the CLASSIFICATION fails closed on an unanswered status too ─────────────
-# The re-check above is the last line of defence; this is the first one. Same
-# injection, no lock held, so it is gc's own classification pass that cannot
-# read the porcelain — and `[[ -n "$(git … status --porcelain)" ]]` read that
-# silence as a CLEAN tree, so a ticket delivery-state calls merged came out
-# `landed`, reason "tree clean", counted as removable. A check that could not
-# answer must earn nothing: `review` (kept, reported), and the reason has to
-# name the failed check, because "clean" about an unreadable tree is a lie a
-# reader has no way to catch.
-printf 'gitdir: %s\n' "$W/no-such-gitdir" > "$GCWT/T-05-05/.git"
-blind="$(run_gc gc --json 2>/dev/null || echo '{"worktrees":[]}')"
-[[ "$(verdict_of "$blind" T-05-05)" == "review" ]] \
-  && ok "gc: a worktree whose git status fails is review, not landed" \
-  || bad "gc: an unanswered status check must not read as clean" "$blind"
+blind="$(GC_STATUS_FAULT=all PATH="$status_stub:$PATH" run_gc gc --prune --json 2>/dev/null)"
+[[ "$(verdict_of "$blind" T-05-05)" == "review" && -d "$GCWT/T-05-05" ]] \
+  && ok "gc --prune leaves a worktree whose classification could not verify cleanliness" \
+  || bad "gc --prune fails closed on a failed status" "$blind"
 grep -q 'cannot confirm the tree is clean' <<<"$(reason_of "$blind" T-05-05)" \
-  && ok "…and the reason names the check that failed, not a clean tree" \
+  && ok "gc: classification names the failed status" \
   || bad "gc: classification names the failed status" "$(reason_of "$blind" T-05-05)"
-run_gc gc --prune >/dev/null 2>&1 || true
-if [[ -d "$GCWT/T-05-05" ]]; then
-  ok "gc --prune removes nothing whose cleanliness classification never established"
-else
-  bad "gc --prune fails closed on a failed status" "T-05-05 was removed on an unanswered check"
-fi
-cp "$W/t0505-gitlink" "$GCWT/T-05-05/.git"
 
 # ── --prune removes exactly the landed one ──────────────────────────────────
 run_gc gc --prune >/dev/null 2>&1 || true
@@ -397,7 +363,14 @@ else
   bad "gc --prune leaves live/review/dirty alone" "$(ls "$GCWT")"
 fi
 
-# ── a registration whose directory vanished is always safe to drop ──────────
+# ── a known registration whose directory vanished can be reported gone ─────
+node -e '
+  const fs = require("node:fs");
+  const file = process.argv[1];
+  const graph = JSON.parse(fs.readFileSync(file, "utf8"));
+  graph.tickets["T-05-03"] = { branch: "ticket/T-05-03-alien" };
+  fs.writeFileSync(file, JSON.stringify(graph));
+' "$W/gcrepo/.planning/graph/tickets.json"
 rm -rf "$GCWT/T-05-03"
 gone="$(run_gc gc --json 2>/dev/null || echo '{"worktrees":[]}')"
 [[ "$(verdict_of "$gone" T-05-03)" == "gone" ]] \
@@ -405,19 +378,8 @@ gone="$(run_gc gc --json 2>/dev/null || echo '{"worktrees":[]}')"
   || bad "gc reports a missing directory as gone" "$gone"
 
 # ── a removal that FAILED is not a removal ──────────────────────────────────
-# Both halves of the removal can fail — `worktree remove --force` on a
-# registration git will not let go of, the `rm -rf` fallback on a non-writable
-# parent, a read-only mount, or a mount point inside the tree — and the outcome
-# was never looked at: `removed` was incremented and "removed <ticket>" printed
-# one line later, under a summary that promises to report what actually
-# happened. Worse, the failing `rm` was the last command of a `||` list, so
-# `set -e` killed the run mid-loop and took the remaining landed worktrees,
-# every skip reason and the summary with it.
-#
-# Injected with PATH stubs, not file permissions: a chmod proves nothing when
-# the suite runs as root, and stubs reproduce identically on macOS and Linux.
-# Both stubs are narrowed to the ONE stuck path — a blanket `rm` stub would
-# also break the lock's EXIT trap and wedge every later gc.
+# Refuse the removal of one registered path through a Git stub so the
+# next candidate still exercises the real worktree removal.
 run_gc create T-05-06 ticket/T-05-06-stuck main >/dev/null 2>&1
 run_gc create T-05-07 ticket/T-05-07-next  main >/dev/null 2>&1
 echo '{"tickets":{"T-05-02":{},"T-05-04":{},"T-05-06":{},"T-05-07":{}}}' \
@@ -430,10 +392,10 @@ cat > "$W/gcrepo/.planning/graph/delivery-state.json" <<'STATE'
 }
 STATE
 # the script sees the RESOLVED path (git worktree list --porcelain prints those),
-# so the stubs have to match on that spelling, not on $GCWT/T-05-06
+# so the stub has to match that spelling.
 STUCK="$(cd "$GCWT/T-05-06" && pwd -P)"
 STUB="$W/stub"; mkdir -p "$STUB"
-REAL_GIT="$(command -v git)"; REAL_RM="$(command -v rm)"
+REAL_GIT="$(command -v git)"
 cat > "$STUB/git" <<EOF
 #!/usr/bin/env bash
 if [[ "\$*" == *"worktree remove"* && "\$*" == *"$STUCK"* ]]; then
@@ -442,14 +404,7 @@ if [[ "\$*" == *"worktree remove"* && "\$*" == *"$STUCK"* ]]; then
 fi
 exec "$REAL_GIT" "\$@"
 EOF
-cat > "$STUB/rm" <<EOF
-#!/usr/bin/env bash
-for a in "\$@"; do
-  [[ "\$a" == "$STUCK" ]] && { echo "stub: rm: Permission denied" >&2; exit 1; }
-done
-exec "$REAL_RM" "\$@"
-EOF
-chmod +x "$STUB/git" "$STUB/rm"
+chmod +x "$STUB/git"
 ( cd "$W/gcrepo" && PATH="$STUB:$PATH" SHIPYARD_WORKTREE_ROOT="$GCWT" \
     bash "$SCRIPTS/ticket-worktree.sh" gc --prune ) \
   >"$W/stuck.out" 2>"$W/stuck.err" || true
@@ -458,7 +413,7 @@ if [[ -d "$STUCK" ]]; then
 else
   bad "gc --prune leaves behind what it could not remove" "$(cat "$W/stuck.err")"
 fi
-grep -q 'still present' "$W/stuck.err" \
+grep -q 'FAILED to remove T-05-06' "$W/stuck.err" \
   && ok "…and reports the failed removal instead of announcing it as removed" \
   || bad "gc reports a removal that failed" "$(cat "$W/stuck.err")"
 [[ ! -d "$GCWT/T-05-07" ]] \

@@ -42,104 +42,46 @@ default_branch() {
   echo "${d:-main}"
 }
 
-# `ensure` creates a branch and pushes it — a write to the SHARED .git, which the
-# PR sentinel can be touching at the same time from another worktree. Same lock as
-# ticket-worktree.sh, deliberately the same path so the two serialize against each
-# other and not just against themselves.
-git_dir="$(git -C "$repo_root" rev-parse --git-common-dir)"
-[[ "$git_dir" = /* ]] || git_dir="$repo_root/$git_dir"
-git_lock="$git_dir/shipyard-git.lock"
+guard_script="$scripts_dir/lock.cjs"
+git_guard() { node "$guard_script" "$1" "$repo_root" "$$" "${@:2}"; }
 
-# `stat` disagrees about `-f` across platforms, and the disagreement is NOT a
-# clean failure: BSD/macOS reads it as the FORMAT flag, GNU reads it as
-# --file-system, so on Linux `stat -f %m <dir>` fails on the operand `%m` and
-# STILL prints the filesystem report for <dir> — to STDOUT. Chaining the two
-# spellings with `||` therefore concatenates that report onto the real answer,
-# and the caller's arithmetic then evaluates the word `File` from `File: "<dir>"`
-# as a variable. So each spelling is tried in isolation (GNU first, same order as
-# ticket-worktree.sh) and only an all-digits answer is accepted; an unreadable
-# mtime is reported as such (non-zero) rather than smuggled through as 0.
-lock_mtime() {
-  local out
-  if out="$(stat -c %Y "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    printf '%s' "$out"; return 0
-  fi
-  if out="$(stat -f %m "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    printf '%s' "$out"; return 0
-  fi
-  return 1
-}
+case "$cmd" in
+  ensure|refresh)
+    if [[ -z "${SHIPYARD_GIT_GUARD_KEY:-}" ]]; then
+      exec node "$guard_script" git-run "$repo_root" epic-branch "$@"
+    fi
+    git_guard git-enter
+    git() { command git -c maintenance.auto=false -c gc.auto=0 "$@"; }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ;;
+esac
 
-# ONE exit handler for both things this script has to give back: the git lock and
-# the temporary worktree `refresh` merges in. Two `trap … EXIT` installations do
-# not compose — the second silently replaces the first — so a `refresh` that
-# installed its own would have leaked the lock on every conflict.
-lock_held=false
 refresh_tmp_parent=""
 pr_body_tmp=""
-# `set -e` is LIVE inside an EXIT trap (`bash -ec 'trap "false; echo reached" EXIT;
-# true'` prints nothing and exits 1), so a handler whose job is to GIVE RESOURCES
-# BACK must not be interruptible by it: one failing step would skip every step
-# after it — leaking the git lock — and would also turn a refresh that succeeded
-# into a non-zero exit. Hence `set +e` here, and `return $st` so the status that
-# triggered the trap is the status that survives it.
 cleanup() {
   local st=$?
   set +e
   if [[ -n "$refresh_tmp_parent" ]]; then
-    if [[ -d "$refresh_tmp_parent/epic-refresh" ]]; then
-      git -C "$repo_root" worktree remove --force "$refresh_tmp_parent/epic-refresh" >/dev/null 2>&1
+    if [[ -e "$refresh_tmp_parent/epic-refresh/.git" ]]; then
+      git -C "$repo_root" worktree remove --force -- "$refresh_tmp_parent/epic-refresh" >&2
     fi
-    rm -rf "$refresh_tmp_parent"
-    git -C "$repo_root" worktree prune >/dev/null 2>&1
+    rmdir "$refresh_tmp_parent" 2>/dev/null
   fi
   [[ -n "$pr_body_tmp" ]] && rm -f "$pr_body_tmp"
-  $lock_held && rm -rf "$git_lock"
-  return $st
+  return "$st"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
 
-acquire_git_lock() {
-  local ttl=120 waited=0 mtime
-  while ! mkdir "$git_lock" 2>/dev/null; do
-    # Stealing the lock is a mutation (`rm -rf`) on another process's state, so it
-    # needs positive evidence the holder is gone: an mtime we could actually READ,
-    # older than the TTL. Unknown means keep waiting; the 60s ceiling below is the
-    # bounded way out.
-    if [[ -d "$git_lock" ]] && mtime="$(lock_mtime "$git_lock")" \
-       && (( $(date +%s) - mtime > ttl )); then
-      rm -rf "$git_lock"
-      continue
-    fi
-    sleep 0.2
-    waited=$((waited + 1))
-    if (( waited > 300 )); then
-      echo "could not acquire $git_lock after 60s — another shipyard process (the PR sentinel?) is mid-operation" >&2
-      return 1
-    fi
-  done
-  lock_held=true
+validate_epic_targets() {
+  [[ "$epic" != "$base" ]] || { echo "epic and integration branches must be distinct" >&2; return 2; }
+  git_guard git-branch "$base"
+  git_guard git-target "$epic"
 }
 
 ahead_by() { # commits on <epic> not yet in <base>, from the remote's view
   local epic="$1" base="$2"
   gh api "repos/{owner}/{repo}/compare/${base}...${epic}" --jq '.ahead_by' 2>/dev/null || echo 0
-}
-
-# Which worktree, if any, has <branch> checked out. A ref that is checked out
-# somewhere must NOT be moved with `update-ref`: the ref moves, the index and the
-# working tree do not, and that checkout then shows every incoming change as a
-# phantom diff in the opposite direction. `merge --ff-only` inside that worktree
-# moves all three, and is refused only when the incoming changes would overwrite
-# local edits — so it is ATTEMPTED rather than pre-screened for cleanliness.
-# The listing is captured before the pipe: awk's `exit` would SIGPIPE git, and
-# pipefail reports the LEFT side's status.
-worktree_holding() {
-  local list
-  list="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null || true)"
-  printf '%s\n' "$list" | awk -v b="refs/heads/$1" '
-    /^worktree /{ p = substr($0, 10) }
-    $0 == "branch " b { print p; exit }' || true
 }
 
 # The record of which local refs actually moved. `refs_moved` is on stdout for a
@@ -163,11 +105,12 @@ append_moved() { # <branch> <from-sha|""> <to-sha>
 # pushed correctly must not exit non-zero because one local ref could not follow.
 collect_ref_move() { # <branch> <target-sha>
   local branch="$1" target="$2" cur wt
+  git_guard git-target "$branch" || return 0
   cur="$(git -C "$repo_root" rev-parse --verify --quiet "refs/heads/$branch^{commit}" 2>/dev/null || true)"
   if [[ -z "$cur" ]]; then
     git -C "$repo_root" branch --no-track "$branch" "$target" 1>&2 || {
       echo "could not create the local ref $branch at ${target:0:7}" >&2; return 0; }
-    git -C "$repo_root" branch --set-upstream-to="origin/$branch" "$branch" 1>&2 2>/dev/null || true
+    git -C "$repo_root" branch --set-upstream-to="refs/remotes/origin/$branch" -- "$branch" 1>&2 2>/dev/null || true
     echo "local ref $branch created at ${target:0:7}" >&2
     append_moved "$branch" "" "$target"
     return 0
@@ -177,9 +120,12 @@ collect_ref_move() { # <branch> <target-sha>
     echo "local $branch (${cur:0:7}) is not an ancestor of ${target:0:7} — leaving it alone; it carries commits origin does not have" >&2
     return 0
   fi
-  wt="$(worktree_holding "$branch")"
+  if ! wt="$(git_guard git-checkout "$branch")"; then
+    echo "could not verify the checkout holding $branch; leaving the local ref in place" >&2
+    return 0
+  fi
   if [[ -n "$wt" ]]; then
-    if ! git -C "$wt" merge --ff-only "$target" 1>&2; then
+    if ! git -C "$wt" merge --ff-only --no-autostash "$target" 1>&2; then
       echo "local $branch is checked out at $wt and could not be fast-forwarded — run: git -C $wt merge --ff-only ${target:0:7}" >&2
       return 0
     fi
@@ -195,44 +141,45 @@ collect_ref_move() { # <branch> <target-sha>
 # follows: `epic_before` is the BACKOUT TARGET for a refresh that should not have
 # happened, and a reader cannot lengthen an abbreviation.
 emit_refresh_json() { # <merged> <pushed> [conflicts-json]
-  local before='null' after='null'
+  local before='null' after='null' integration='null'
   if [[ -n "$epic_sha" ]]; then before="\"$epic_sha\""; after="$before"; fi
   if [[ -n "${new_sha:-}" ]]; then after="\"$new_sha\""; fi
-  printf '{"branch":"%s","base":"%s","behind_by":%s,"merged":%s,"pushed":%s,"epic_before":%s,"epic_after":%s,"conflicts":%s,"refs_moved":[%s]}\n' \
-    "$epic" "$base" "$behind" "$1" "$2" "$before" "$after" "${3:-[]}" "$moved_json"
+  if [[ -n "${base_sha:-}" ]]; then integration="\"$base_sha\""; fi
+  printf '{"branch":"%s","base":"%s","integration_oid":%s,"behind_by":%s,"merged":%s,"pushed":%s,"epic_before":%s,"epic_after":%s,"conflicts":%s,"refs_moved":[%s]}\n' \
+    "$epic" "$base" "$integration" "$behind" "$1" "$2" "$before" "$after" "${3:-[]}" "$moved_json"
 }
 
 case "$cmd" in
   ensure)
     epic="${2:-}"; base="${3:-$(default_branch)}"
     [[ -n "$epic" ]] || { echo "usage: epic-branch.sh ensure <epic-branch> [base-ref]" >&2; exit 2; }
-    acquire_git_lock
-    git -C "$repo_root" fetch origin --prune 1>&2
+    validate_epic_targets
     # `ensure` guarantees BOTH refs: the remote epic and a LOCAL branch tracking
     # it. Ticket worktrees are cut off this name, and a bare branch name that
     # exists only on the remote does not resolve through `git rev-parse` — so
     # short-circuiting on the remote ref alone broke every later
     # `ticket-worktree.sh create <T> <branch> <epic>` with "base ref not found".
-    if git -C "$repo_root" show-ref --verify --quiet "refs/remotes/origin/$epic"; then
+    if epic_sha="$(git_guard git-fetch "$epic")"; then
       if ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$epic"; then
-        git -C "$repo_root" branch --track "$epic" "origin/$epic" 1>&2 || {
+        git -C "$repo_root" branch --track -- "$epic" "refs/remotes/origin/$epic" 1>&2 || {
           echo "could not create a local branch for existing origin/$epic" >&2; exit 1; }
       fi
       echo "$epic"; exit 0
+    elif [[ "$?" != 3 ]]; then
+      exit 75
     fi
-    git -C "$repo_root" rev-parse --verify --quiet "origin/$base^{commit}" >/dev/null || {
-      echo "base ref not found: origin/$base" >&2; exit 1; }
+    base_sha="$(git_guard git-fetch "$base")"
     # create the ref without disturbing the current checkout, then publish it.
     # A pre-existing LOCAL branch of the same name is reused, but only after we
     # confirm it descends from the base — silently pushing an unrelated local
     # branch as the phase epic would poison the whole integration.
     if git -C "$repo_root" show-ref --verify --quiet "refs/heads/$epic"; then
-      git -C "$repo_root" merge-base --is-ancestor "origin/$base" "$epic" || {
+      git -C "$repo_root" merge-base --is-ancestor "$base_sha" "refs/heads/$epic" || {
         echo "local branch $epic exists but does not contain origin/$base — refusing to publish it as the phase epic; delete or rename it first" >&2
         exit 1; }
       echo "reusing existing local branch $epic" >&2
     else
-      git -C "$repo_root" branch --no-track "$epic" "origin/$base" 1>&2
+      git -C "$repo_root" branch --no-track -- "$epic" "$base_sha" 1>&2
     fi
     if proof_json="$(node "$reachability_script" prove --repo "$repo_root" --base "$base" --branch "$epic" --json 2>/dev/null)"; then
       echo "reachability proven for $epic from origin/$base" >&2
@@ -241,7 +188,9 @@ case "$cmd" in
       printf '%s\n' "$proof_json" >&2
       exit "$proof_status"
     fi
-    git -C "$repo_root" push -u origin "$epic" 1>&2
+    new_sha="$(git -C "$repo_root" rev-parse --verify "refs/heads/$epic^{commit}")"
+    git_guard git-push "$epic" "$new_sha" ""
+    git -C "$repo_root" branch --set-upstream-to="refs/remotes/origin/$epic" -- "$epic" >&2
     echo "$epic"
     ;;
   refresh)
@@ -256,10 +205,13 @@ case "$cmd" in
     # it names the paths and refuses, leaving the epic exactly as it found it.
     epic="${2:-}"; base="${3:-$(default_branch)}"
     [[ -n "$epic" ]] || { echo "usage: epic-branch.sh refresh <epic-branch> [base-ref]" >&2; exit 2; }
-    acquire_git_lock
-    git -C "$repo_root" fetch origin --prune 1>&2
-
-    if ! git -C "$repo_root" show-ref --verify --quiet "refs/remotes/origin/$epic"; then
+    validate_epic_targets
+    git_guard git-target "$base"
+    if epic_sha="$(git_guard git-fetch "$epic")"; then
+      base_sha="$(git_guard git-fetch "$base")"
+    elif [[ "$?" != 3 ]]; then
+      exit 75
+    else
       # ROUTINE, and it fires on most cold starts: Step 0 refreshes every epic the
       # GRAPH knows, which includes every phase that has not started yet (Step 3.0
       # creates that branch later, with `ensure`) and every phase that shipped and
@@ -273,9 +225,6 @@ case "$cmd" in
       emit_refresh_json false false
       exit 0
     fi
-    base_sha="$(git -C "$repo_root" rev-parse --verify --quiet "refs/remotes/origin/$base^{commit}" 2>/dev/null)" || {
-      echo "base ref not found: origin/$base" >&2; exit 1; }
-    epic_sha="$(git -C "$repo_root" rev-parse --verify "refs/remotes/origin/$epic^{commit}")"
     # Measured on ORIGIN's edition of both, never on the local names: after the
     # sentinel squash-merges through the GitHub API the local refs do not move,
     # so a local measurement is a snapshot of whenever this checkout last looked.
@@ -306,7 +255,7 @@ case "$cmd" in
     refresh_tmp_parent="$(mktemp -d)"
     wt="$refresh_tmp_parent/epic-refresh"
     git -C "$repo_root" worktree add --detach "$wt" "$epic_sha" 1>&2
-    if ! git -C "$wt" merge --no-edit -m "Merge origin/$base into $epic" "$base_sha" 1>&2; then
+    if ! git -C "$wt" merge --no-edit --no-autostash -m "Merge origin/$base into $epic" "$base_sha" 1>&2; then
       conflicts="$(git -C "$wt" diff --name-only --diff-filter=U 2>/dev/null || true)"
       git -C "$wt" merge --abort >/dev/null 2>&1 || true
       if [[ -z "$conflicts" ]]; then
@@ -331,7 +280,11 @@ case "$cmd" in
       exit 1
     fi
     new_sha="$(git -C "$wt" rev-parse HEAD)"
-    git -C "$wt" push origin "HEAD:refs/heads/$epic" 1>&2 || {
+    git -C "$wt" merge-base --is-ancestor "$base_sha" "$new_sha" || {
+      echo "refreshed epic does not contain the pinned integration tip" >&2
+      exit 1
+    }
+    git_guard git-push "$epic" "$new_sha" "$epic_sha" || {
       echo "push to origin/$epic was rejected — it moved while this refresh was running; re-run refresh" >&2
       exit 1; }
     collect_ref_move "$epic" "$new_sha"
