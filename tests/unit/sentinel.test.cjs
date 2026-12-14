@@ -41,7 +41,8 @@ function project({ tickets, state, config, configRaw }) {
 }
 
 function run(root, args, opts = {}) {
-  const r = spawnSync(process.execPath, [SENTINEL, ...args], {
+  const graph = args.includes('--graph') ? [] : ['--graph', path.join(root, '.planning', 'graph')];
+  const r = spawnSync(process.execPath, [SENTINEL, ...args, ...graph], {
     cwd: root,
     encoding: 'utf8',
     // The merge path re-reads the PR from LIVE GitHub by design, so every case
@@ -399,6 +400,9 @@ function stubGh() {
     '  "api graphql"*) echo \'{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}\' ;;',
     '  "api repos/"*"/issues/"*"/comments"*) echo "${STUB_COMMENTS:-[]}" ;;',
     '  "api repos/"*"/pulls/"*"/reviews"*) echo "${STUB_REVIEWS:-[]}" ;;',
+    '  "api repos/"*"/pulls/"*)',
+    '    number="${2##*/}"; repo="${2%/pulls/*}"; repo="${repo#repos/}"',
+    '    printf \'{"number":%s,"state":"open","head":{"ref":"%s","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"%s"}},"base":{"ref":"%s","repo":{"full_name":"%s"}}}\\n\' "$number" "${STUB_CHILD_ONLY_HEAD:-ticket/T-C}" "$repo" "$STUB_HEAD" "$repo" ;;',
     '  "api repos/"*"/rules/branches/"*)',
     '    if [ -n "${STUB_RULES_FAIL:-}" ]; then echo "HTTP 403" >&2; exit 1; fi',
     '    echo "${STUB_RULES:-[]}" ;;',
@@ -2382,7 +2386,7 @@ test('a rejected re-request is recorded once and the next tick escalates', () =>
   const rows = fs.readFileSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl'), 'utf8')
     .split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.strictEqual(rows.filter((row) => row.event === 'review_rerequest').length, 1);
-  assert.deepStrictEqual(rows[0].reviewers, []);
+  assert.deepStrictEqual(rows.find(row => row.event === 'review_rerequest').reviewers, []);
   assert.strictEqual(callsIn(log).filter((line) => line.startsWith('pr comment ')).length, 1);
 });
 
@@ -2392,6 +2396,297 @@ test('GitHub BLOCKED still refuses when stale bot evidence is ignorable', () => 
   assert.match(result.blockers.join('; '), /BLOCKED/);
   assert.strictEqual(result.merged, false);
   assert.strictEqual(fs.existsSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl')), false);
+});
+
+suite('independent merge handoff');
+
+const handoffParent = 'T-55-01';
+const handoffChild = 'T-55-02';
+const handoffCarrier = 'T-55-04';
+const handoffEpic = 'epic/55-handoff';
+const handoffRepo = 'acme/demo';
+const handoffHead = 'a'.repeat(40);
+const handoffLanding = 'b'.repeat(40);
+const handoffTargetHead = 'c'.repeat(40);
+
+function handoffRemote() {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const args = process.argv.slice(2);
+  const file = process.env.HANDOFF_REMOTE;
+  const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const save = () => fs.writeFileSync(file, JSON.stringify(remote));
+  const answer = value => process.stdout.write(JSON.stringify(value));
+  const endpoint = args[1] || '';
+  const number = Number(args[2]);
+  const operation = args.slice(0, 2).join(' ');
+  const exact = /^repos\/acme\/demo\/pulls\/(\d+)$/.exec(endpoint);
+  if (args[0] === 'api' && exact) {
+    const row = remote.prs[exact[1]];
+    if (!row) process.exit(1);
+    answer(row);
+  } else if (args[0] === 'api' && endpoint.startsWith('repos/acme/demo/pulls?')) {
+    const query = new URLSearchParams(endpoint.split('?')[1]);
+    const head = query.get('head')?.split(':').at(-1);
+    if (query.get('state') === 'open' && remote.discoveryUnavailable) process.exit(1);
+    answer([Object.values(remote.prs).filter(pr => (!head || pr.head.ref === head)
+      && (query.get('state') === 'all' || pr.state === 'open'))]);
+  } else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
+    answer({ ref: 'refs/heads/' + decodeURIComponent(endpoint.split('/').at(-1)),
+      object: { type: 'commit', sha: remote.targetHead } });
+  } else if (args[0] === 'api' && endpoint.includes('/compare/')) {
+    answer({ status: remote.unreachable ? 'diverged' : 'ahead',
+      merge_base_commit: { sha: remote.landing } });
+  } else if (operation === 'pr view' && remote.prs[number]) {
+    const pr = remote.prs[number];
+    answer({ number, state: pr.state.toUpperCase(), headRefName: pr.head.ref, headRefOid: pr.head.sha,
+      baseRefName: pr.base.ref, mergeStateStatus: 'CLEAN' });
+  } else if (operation === 'pr merge') {
+    remote.calls.push(args);
+    if (remote.mergeMode !== 'queued') {
+      const pr = remote.prs[number];
+      Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: remote.landing });
+    }
+    save();
+    if (remote.mergeMode === 'crash') process.kill(process.ppid, 'SIGKILL');
+    if (remote.mergeMode === 'lost') process.exit(1);
+  } else if (operation === 'pr edit') {
+    remote.calls.push(args);
+    remote.prs[number].base.ref = args[args.indexOf('--base') + 1];
+    const mode = remote.editMode;
+    delete remote.editMode;
+    save();
+    if (mode === 'crash') process.kill(process.ppid, 'SIGKILL');
+    if (mode === 'lost') process.exit(1);
+  } else {
+    const r = spawnSync(process.env.HANDOFF_GATE_STUB, args, { stdio: 'inherit' });
+    process.exitCode = r.status ?? 1;
+  }
+}
+
+function handoffFixture({ historical = false, carrier = false, childCount = 1, membership, authorityHome, sharedRemote } = {}) {
+  const scripts = path.dirname(SENTINEL);
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
+  const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+  const { SCHEMA_VERSION, digest } = require(path.join(scripts, 'wait-events.cjs'));
+  const canonical = 'ticket/parent';
+  const branch = historical ? 'ticket/old-parent' : canonical;
+  const carrierBranch = 'ticket/carrier';
+  const target = carrier ? carrierBranch : handoffEpic;
+  const makeTicket = (branch, depends_on = []) => ({ phase: 55, branch, epic: handoffEpic, repo: handoffRepo, depends_on });
+  const tickets = { [handoffParent]: makeTicket(canonical, carrier ? [handoffCarrier] : []) };
+  const state = {};
+  const root = fs.realpathSync(project({ tickets, state, config: epicConfig }));
+  const graphDir = path.join(root, '.planning', 'graph');
+  gitIn(root, ['init', '-q']);
+  gitIn(root, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+  const pr = (number, ref, sha, base) => ({
+    number, state: 'open', merged: false, head: { ref, sha, repo: { full_name: handoffRepo } },
+    base: { ref: base, repo: { full_name: handoffRepo } },
+  });
+  const prs = { 9: pr(9, branch, handoffHead, target) };
+  state[handoffParent] = { pr: 9, head_sha: handoffHead, pr_base: target };
+  if (historical) state[handoffParent].pr_branch = branch;
+  for (let i = 0; i < childCount; i++) {
+    const id = `T-55-0${i + 2}`;
+    const childBranch = `ticket/child-${i}`;
+    tickets[id] = makeTicket(childBranch, [handoffParent]);
+    prs[10 + i] = pr(10 + i, childBranch, 'd'.repeat(40), branch);
+    state[id] = { pr: null, status: 'branched', base: canonical };
+  }
+  if (carrier) {
+    tickets[handoffCarrier] = makeTicket(carrierBranch);
+    prs[8] = pr(8, carrierBranch, handoffTargetHead, handoffEpic);
+    state[handoffCarrier] = { pr: 8, head_sha: handoffTargetHead, pr_base: handoffEpic, base: handoffEpic };
+  }
+  writeIn(root, '.planning/graph/tickets.json', JSON.stringify({ tickets }));
+  if (historical) require(path.join(scripts, 'pr-ledger.cjs')).recordPr({
+    graphDir, ticket: handoffParent, number: 9, head: branch, repo: handoffRepo,
+  });
+  const scoped = fn => {
+    const original = os.userInfo;
+    os.userInfo = () => ({ homedir: authorityHome || root });
+    try { return fn(); } finally { os.userInfo = original; }
+  };
+  const controller = scoped(() => createRunController());
+  const scope = bindEpic({ graphDir, phase: 55, membership });
+  const epic = scoped(() => controller.beginEpic(scope));
+  const projection = projectPhaseDependencies(tickets, new Set([epic])).tickets;
+  for (const [id, row] of Object.entries(state)) {
+    Object.assign(row, { branch: tickets[id].branch, epic: handoffEpic, repo: handoffRepo,
+      status: row.status || 'pr-open', dependency_mode: 'independent', dependency_epoch: epic.owner.epoch,
+      dependency_digest: dependencyDigest(projection[id]), checks: checks() });
+    if (row.pr && !(historical && id === handoffParent)) {
+      row.matched_by = 'head';
+      row.pr_binding = { ticket: id, number: row.pr, branch: row.branch, repo: handoffRepo };
+    }
+  }
+  const publish = () => {
+    const stateBody = JSON.stringify(state);
+    const front = JSON.stringify({ actionable: {}, waiting: {} });
+    const observation = { scheduling: { maxConcurrentAgents: 1 }, tickets: Object.fromEntries(
+      Object.entries(state).map(([id, row]) => [id, { status: row.status, pr: row.pr, head: row.head_sha ?? null }])) };
+    writeIn(root, '.planning/graph/delivery-state.json', stateBody);
+    writeIn(root, '.planning/graph/delivery-front.json', front);
+    writeIn(root, '.planning/graph/delivery-state-meta.json', JSON.stringify({
+      schema_version: SCHEMA_VERSION, generation: 1, observation_generation: 1, generated_at: new Date().toISOString(),
+      observation_projection: observation, binding: { schema_version: SCHEMA_VERSION, observation_generation: 1,
+        state_digest: digest(stateBody), front_digest: digest(front), observation_digest: digest(observation) },
+    }));
+  };
+  publish();
+  const file = sharedRemote || path.join(root, 'remote.json');
+  if (!sharedRemote) fs.writeFileSync(file, JSON.stringify({ prs, calls: [], landing: handoffLanding, targetHead: handoffTargetHead }));
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin);
+  const preload = path.join(bin, 'authority.cjs');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome || root)} });`);
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node\n(${handoffRemote.toString()})();\n`, { mode: 0o755 });
+  const env = onPath(bin, { HANDOFF_REMOTE: file, HANDOFF_GATE_STUB: path.join(stubGh(), 'gh'),
+    NODE_OPTIONS: `--require=${preload}` });
+  const flags = ['--graph', graphDir, '--epic-binding', JSON.stringify(epic.binding)];
+  const remote = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const change = callback => {
+    const current = remote();
+    callback(current);
+    fs.writeFileSync(file, JSON.stringify(current));
+  };
+  const invoke = (args = ['merge', handoffParent]) => run(root, [...args, ...flags, '--json'], { env });
+  const result = () => {
+    const response = invoke();
+    assert.strictEqual(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout).results[0];
+  };
+  const checkpoint = () => scoped(() => controller.readEpic(scope)).checkpoint.handoff[handoffParent];
+  return { root, state, tickets, graphDir, env, flags, file, remote, change, invoke, checkpoint, result, publish, target, branch,
+    proof: child => scoped(() => controller.readMergeHandoff(epic.binding, handoffParent, child)) };
+}
+
+test('merge handoff records a queued submission and releases only after the actual squash is reachable', () => {
+  const f = handoffFixture();
+  f.change(remote => { remote.mergeMode = 'queued'; });
+  assert.strictEqual(f.result().merged, false);
+  const submitted = f.checkpoint();
+  assert.strictEqual(submitted.status, 'submitted');
+  assert.strictEqual(submitted.submission, 'queued');
+  assert.strictEqual(submitted.parent.headOid, handoffHead);
+  assert.strictEqual(f.proof(handoffChild), null);
+  const report = JSON.parse(f.invoke(['report']).stdout);
+  assert.strictEqual(report.items.find(item => item.ticket === handoffParent).action, 'merge');
+  assert.strictEqual(report.handoffs[handoffParent].submission, 'queued');
+  assert.strictEqual(report.clear, false);
+  assert.strictEqual(f.result().merged, false);
+  f.change(remote => {
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding });
+    remote.unreachable = true;
+  });
+  assert.match(f.result().blockers.join(' '), /not proven/);
+  assert.strictEqual(f.remote().calls.length, 1);
+  f.change(remote => { remote.unreachable = false; });
+  const landed = f.result();
+  assert.strictEqual(landed.merged, true, landed.blockers.join(' '));
+  assert.strictEqual(f.proof(handoffChild).landingOid, handoffLanding);
+  assert.strictEqual(f.proof(handoffChild).childBases[handoffChild], handoffEpic);
+  assert.strictEqual(JSON.parse(f.invoke(['report']).stdout).merged[0].intent_id, submitted.intentId);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge', 'edit']);
+  assert.ok(f.remote().calls[0].includes(handoffHead));
+});
+
+test('merge handoff reopens after squash and after editing the first of two children', () => {
+  const f = handoffFixture({ childCount: 2 });
+  f.change(remote => { remote.mergeMode = remote.editMode = 'crash'; });
+  assert.strictEqual(f.invoke().status, null);
+  assert.strictEqual(f.checkpoint().status, 'pending');
+  assert.strictEqual(f.remote().prs[9].merge_commit_sha, handoffLanding);
+  assert.strictEqual(f.invoke().status, null);
+  assert.strictEqual(f.checkpoint().children[handoffChild].status, 'pending');
+  assert.strictEqual(f.remote().prs[10].base.ref, handoffEpic);
+  const recovered = f.result();
+  assert.strictEqual(recovered.merged, true, recovered.blockers.join(' '));
+  assert.deepStrictEqual(f.remote().calls.map(call => [call[1], call[2]]), [['merge', '9'], ['edit', '10'], ['edit', '11']]);
+});
+
+test('historical parent PR from the exact ledger keeps its open carrier and repairs a lost edit acknowledgement', () => {
+  const f = handoffFixture({ historical: true, carrier: true });
+  f.change(remote => {
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding });
+    remote.editMode = 'lost';
+  });
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join(' '));
+  const proof = f.proof(handoffChild);
+  assert.strictEqual(proof.outcome, 'external');
+  assert.strictEqual(proof.parent.branch, 'ticket/old-parent');
+  assert.strictEqual(proof.targetRef, 'refs/remotes/origin/ticket/carrier');
+  assert.deepStrictEqual(proof.carrier, { ticket: handoffCarrier, number: 8, branch: 'ticket/carrier', headOid: handoffTargetHead, base: handoffEpic });
+  assert.strictEqual(proof.childBases[handoffChild], 'ticket/carrier');
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['edit']);
+  const { resolveTicketBase } = require(path.join(path.dirname(SENTINEL), 'ticket-base.cjs'));
+  f.tickets[handoffChild].primary_parent = handoffParent;
+  f.tickets[handoffChild].pr_base = 'ticket/parent';
+  Object.assign(f.state[handoffChild], { base: proof.target, pr_base: proof.target, pr: 10, status: 'pr-open' });
+  Object.assign(f.state[handoffParent], {
+    status: 'merged', merge_sha: proof.landingOid, merged_into: proof.target, matched_by: 'recorded',
+    pr_binding: { ticket: handoffParent, number: 9, branch: proof.parent.branch, repo: handoffRepo },
+  });
+  const base = resolveTicketBase({ ticket: handoffChild, requestedBase: 'ticket/parent', graph: { tickets: f.tickets },
+    state: f.state, graphDir: f.graphDir, authority: { ticket: handoffChild, repo: handoffRepo, graphDir: f.graphDir, handoff: proof },
+    git: { resolveRef: ref => ref === proof.targetRef ? handoffTargetHead : null,
+      isAncestor: (landing, head) => landing === handoffLanding && head === handoffTargetHead }, strict: true });
+  assert.strictEqual(base.ref, proof.targetRef);
+  assert.strictEqual(base.oid, handoffTargetHead);
+  assert.strictEqual(base.proof.landingOid, handoffLanding);
+});
+
+test('merge handoff refuses changed head, repository and target before accepting an external last ticket', () => {
+  const f = handoffFixture({ childCount: 0 });
+  f.change(remote => { Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding }); });
+  for (const [part, field, wrong] of [
+    ['head', 'sha', 'f'.repeat(40)], ['head', 'repo', { full_name: 'acme/fork' }], ['base', 'ref', 'epic/other'],
+  ]) {
+    const before = f.remote().prs[9][part][field];
+    f.change(remote => { remote.prs[9][part][field] = wrong; });
+    assert.strictEqual(f.result().merged, false);
+    assert.strictEqual(f.proof(), null);
+    f.change(remote => { remote.prs[9][part][field] = before; });
+  }
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join(' '));
+  assert.strictEqual(f.proof().outcome, 'external');
+  assert.deepStrictEqual(f.proof().children, {});
+  assert.deepStrictEqual(f.remote().calls, []);
+});
+
+test('merge handoff holds when discovery fails or a live child is outside approved membership', () => {
+  const f = handoffFixture({ membership: [handoffParent] });
+  f.change(remote => { remote.discoveryUnavailable = true; remote.mergeMode = 'lost'; });
+  assert.match(f.result().blockers.join(' '), /evidence unavailable/);
+  assert.strictEqual(f.checkpoint().status, 'uncertain');
+  f.change(remote => { remote.discoveryUnavailable = false; });
+  assert.match(f.result().blockers.join(' '), /outside the approved child retarget scope/);
+  assert.strictEqual(f.proof(), null);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge']);
+});
+
+test('merge handoff protects the live PR from another graph and refuses raw independent retarget', () => {
+  const f = handoffFixture();
+  f.change(remote => { remote.mergeMode = 'queued'; });
+  assert.strictEqual(f.result().merged, false);
+  const other = project({ tickets: f.tickets, state: f.state, config: epicConfig });
+  const legacy = run(other, ['merge', handoffParent, '--json'], { env: f.env });
+  assert.match(JSON.parse(legacy.stdout).results[0].blockers.join(' '), /protected/);
+  const helper = path.join(path.dirname(SENTINEL), 'epic-branch.sh');
+  const raw = spawnSync('bash', [helper, 'retarget', '10', handoffEpic, ...f.flags], {
+    cwd: f.root, env: { ...process.env, ...f.env }, encoding: 'utf8',
+  });
+  assert.notStrictEqual(raw.status, 0);
+  assert.match(raw.stderr, /sentinel\.cjs merge/);
+  const rawLegacy = spawnSync('bash', [helper, 'retarget', '10', handoffEpic, '--graph', path.join(other, '.planning', 'graph')],
+    { cwd: f.root, env: { ...process.env, ...f.env }, encoding: 'utf8' });
+  assert.notStrictEqual(rawLegacy.status, 0);
+  assert.match(rawLegacy.stderr, /protected/);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge']);
 });
 
 for (const r of roots) {

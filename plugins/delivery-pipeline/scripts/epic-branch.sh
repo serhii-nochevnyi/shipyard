@@ -363,8 +363,7 @@ case "$cmd" in
   retarget)
     pr="${2:-}"; newbase="${3:-}"
     [[ -n "$pr" && -n "$newbase" ]] || { echo "usage: epic-branch.sh retarget <pr-number> <new-base>" >&2; exit 2; }
-    gh pr edit "$pr" --base "$newbase" 1>&2
-    echo "retargeted PR #$pr onto $newbase"
+    exec node "$scripts_dir/sentinel.cjs" legacy-retarget "$pr" "$newbase" "${@:4}"
     ;;
   *)
     echo "usage: epic-branch.sh <ensure|refresh|pr|status|retarget> ..." >&2

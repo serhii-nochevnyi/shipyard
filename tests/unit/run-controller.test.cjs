@@ -209,6 +209,21 @@ function epicProof({ owner }) {
     epoch: owner.epoch, evidence: { supervised_process_and_children: 'quiescent' } };
 }
 
+test('merge handoff read requires the current epic owner and a verified checkpoint', (t) => {
+  const { dirs } = epicFixture(t, [[['T-55-01', 'ticket/one']]]);
+  const scope = bindEpic({ graphDir: dirs[0], phase: 55 });
+  let now = 100;
+  const controller = createRunController({ now: () => now, leaseTtlMs: 10 });
+  const epic = controller.beginEpic(scope);
+  assert.equal(controller.readMergeHandoff(epic.binding, 'T-55-01'), null);
+  controller.updateEpic(epic.binding, cp => {
+    cp.handoff['T-55-01'] = { status: 'pending', target: 'epic/55' };
+  });
+  assert.equal(controller.readMergeHandoff(epic.binding, 'T-55-01'), null);
+  now += 11;
+  assert.throws(() => controller.readMergeHandoff(epic.binding, 'T-55-01'), { code: 'LEASE_EXPIRED' });
+});
+
 async function raceEpicProcesses(t, root, entries, worker) {
   const { spawn } = require('node:child_process');
   const script = `
@@ -259,6 +274,32 @@ async function raceEpicProcesses(t, root, entries, worker) {
   for (const result of results) assert.equal(result.code, 0, result.stderr);
   return results.map(result => result.stdout);
 }
+
+test('merge handoff admits one child retarget across roots and reopens its unlinked reservation', { timeout: 15000 }, async t => {
+  const { root, dirs, worktree } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
+  const entries = dirs.map((graphDir, index) => ({ graphDir, worktree, ticket: `T-55-0${index + 1}`,
+    branch: index ? 'ticket/two' : 'ticket/one', intentId: `retarget-${index}` }));
+  const outcomes = (await raceEpicProcesses(t, root, entries, ({ bindEpic, bindEffectTarget, createRunController }, entry, barrier) => {
+    const ctl = createRunController();
+    const epic = ctl.beginEpic(bindEpic({ graphDir: entry.graphDir, phase: 55 }));
+    const target = bindEffectTarget({ worktree: entry.worktree, ticket: entry.ticket, branch: entry.branch, pr: 91 });
+    barrier();
+    try {
+      ctl.reserveEffect(epic.binding, { intentId: entry.intentId, target, action: 'retarget', head: 'head', base: 'former' });
+      console.log(JSON.stringify({ binding: epic.binding, intentId: entry.intentId }));
+    } catch (error) {
+      if (error.code !== 'EFFECT_HELD') throw error;
+      console.log('null');
+    }
+  })).map(JSON.parse);
+  assert.equal(outcomes.filter(Boolean).length, 1);
+  const winner = outcomes.find(Boolean);
+  const reopened = createRunController();
+  const binding = reopened.attachEpic(winner.binding.graph_dir, winner.binding);
+  assert.equal(reopened.readEffect(binding, winner.intentId).claim.status, 'reserved');
+  assert.equal(reopened.linkEffect(binding, winner.intentId, { resumeReserved: true }).granted, true);
+  assert.equal(reopened.linkEffect(binding, winner.intentId, { resumeReserved: true }).granted, false);
+});
 
 test('epic owner race through graph aliases has one real process winner', { timeout: 15000 }, async (t) => {
   const { root, dirs } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
@@ -405,7 +446,7 @@ test('draining and rollback serialize legacy target admission and preserve disjo
   assert.equal(ctl.reserveEffect(legacy, request('after-rollback', legacyAlias)).created, true);
 });
 
-test('different checkouts and origin spellings cannot split a remote effect reservation', { timeout: 15000 }, async (t) => {
+test('merge handoff deduplicates PR mutations across checkouts and origin spellings', { timeout: 15000 }, async (t) => {
   const { execFileSync } = require('node:child_process');
   const { root, dirs, worktree } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
   const other = path.join(root, 'other');
@@ -420,27 +461,30 @@ test('different checkouts and origin spellings cannot split a remote effect rese
   ];
   const results = await raceEpicProcesses(t, root, entries,
     ({ bindEpic, bindEffectTarget, createRunController }, { graphDir, intentId, ...facts }, barrier) => {
-      const ctl = createRunController({ now: () => 1000 });
+      const ctl = createRunController();
       const epic = ctl.beginEpic(bindEpic({ graphDir, phase: 55 }));
       const target = bindEffectTarget({ ...facts, pr: 99 });
       barrier();
       try {
         const reservation = ctl.reserveEffect(epic.binding, { intentId, target, action: 'merge', head: 'head', base: 'base' });
         if (!reservation.created) throw new Error('expected a fresh shared reservation');
-        console.log('reserved');
+        console.log(JSON.stringify(epic.binding));
       } catch (error) {
         if (error.code !== 'EFFECT_HELD') throw error;
         console.log(error.code);
       }
     });
-  assert.deepEqual([...results].sort(), ['EFFECT_HELD', 'reserved']);
-  const ctl = createRunController({ now: () => 1000 });
+  assert.equal(results.filter(result => result === 'EFFECT_HELD').length, 1);
+  const ctl = createRunController();
   const scopes = entries.map(({ graphDir }) => bindEpic({ graphDir, phase: 55 }));
   assert.notEqual(ctl.readEpic(scopes[0]).identity.repository, ctl.readEpic(scopes[1]).identity.repository);
-  const winner = results.indexOf('reserved');
+  const winner = results.findIndex(result => result !== 'EFFECT_HELD');
   const interrupted = ctl.readEffect(scopes[winner], entries[winner].intentId);
   assert.equal(interrupted.local.status, 'prepared');
   assert.equal(interrupted.claim.status, 'reserved');
+  const reopened = ctl.attachEpic(entries[winner].graphDir, JSON.parse(results[winner]));
+  assert.equal(ctl.linkEffect(reopened, entries[winner].intentId, { resumeReserved: true }).granted, true);
+  assert.equal(ctl.linkEffect(reopened, entries[winner].intentId, { resumeReserved: true }).granted, false);
   assert.throws(() => bindEffectTarget({ worktree, ticket: 'T-55-01', branch: 'ticket/one', ref: 'refs/heads/other' }),
     { code: 'EFFECT_TARGET_UNKNOWN' });
 });
