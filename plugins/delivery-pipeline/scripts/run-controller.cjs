@@ -2,8 +2,17 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { fileURLToPath } = require('node:url');
+const { execFileSync } = require('node:child_process');
 const contract = require('./run-contract.cjs');
-const { createRunStore } = require('./run-store.cjs');
+const { createPhaseIdentity, createTicketIdentity } = require('./run-scope.cjs');
+const { GIT_SCOPE_KEYS, repositoryIdentity } = require('./architecture-target.cjs');
+const { normalizeOrigin, REPO_SLUG } = require('./repo-resolve.cjs');
+const { assertCanonicalGraph } = require('./plan-delivery.cjs');
+const { createRunStore, createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, resourceKey,
+  EPIC_SCHEMA, EPIC_CHECKPOINT_SCHEMA, CHECKPOINT_FIELDS } = require('./run-store.cjs');
 
 const SCHEMA = 'shipyard.run-controller.v1';
 const VERSION = 1;
@@ -13,6 +22,9 @@ const DEFAULT_RETRY_BACKOFF_MS = 1000;
 const MAX_REASON_LENGTH = 2048;
 const SAFE_STATES = new Set(['waiting', 'runtime_unavailable', 'retryable']);
 const TERMINAL_STATES = new Set(['completed', 'failed']);
+const EPIC_TRANSITIONS = Object.freeze({ legacy: 'draining', draining: 'active', active: 'rollback', rollback: 'legacy' });
+const epicScopes = new WeakMap();
+const effectTargets = new WeakMap();
 
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -255,6 +267,253 @@ function resumeEvidence(checkpoint, input) {
   return clone(source);
 }
 
+function gitFact(cwd, args) {
+  const env = { ...process.env };
+  for (const key of GIT_SCOPE_KEYS) delete env[key];
+  delete env.GIT_CONFIG_COUNT;
+  delete env.GIT_CONFIG_PARAMETERS;
+  delete env.GIT_CONFIG;
+  return execFileSync('git', ['-C', cwd, ...args], {
+    env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000,
+  }).trim();
+}
+
+function executionRepository(worktree) {
+  const common = repositoryIdentity(worktree);
+  let declared;
+  try { declared = gitFact(worktree, ['config', '--local', '--get-all', 'remote.origin.url']); }
+  catch (error) {
+    if (error.status !== 1) throw error;
+    if (gitFact(worktree, ['remote']).split('\n').includes('origin')) {
+      refuse('EPIC_REPOSITORY_UNKNOWN', 'origin is not declared in the execution repository');
+    }
+    return `git:${common}`;
+  }
+  const origins = new Set([
+    ...declared.split('\n'),
+    ...gitFact(worktree, ['remote', 'get-url', '--all', 'origin']).split('\n'),
+    ...gitFact(worktree, ['remote', 'get-url', '--push', '--all', 'origin']).split('\n'),
+  ].map(origin => originIdentity(worktree, origin)));
+  if (origins.size !== 1) refuse('EPIC_REPOSITORY_UNKNOWN', 'declared, fetch and push origins resolve to different repositories');
+  return origins.values().next().value;
+}
+
+function originIdentity(worktree, origin) {
+  const slug = normalizeOrigin(origin);
+  if (slug) return `github:${slug}`;
+  if (origin.startsWith('file://') || origin && !origin.includes(':')) {
+    const root = gitFact(worktree, ['rev-parse', '--show-toplevel']);
+    const remote = origin.startsWith('file://') ? fileURLToPath(origin) : path.resolve(root, origin);
+    return `git:${repositoryIdentity(remote)}`;
+  }
+  refuse('EPIC_REPOSITORY_UNKNOWN', 'the execution repository origin is unsupported or ambiguous');
+}
+
+function canonicalTicket(value) {
+  return createTicketIdentity(value).ticket.toUpperCase();
+}
+
+function canonicalRef(value, field) {
+  const input = safeId(value, field);
+  const originPrefix = ['refs/remotes/origin/', 'origin/'].find(prefix => input.startsWith(prefix));
+  const ref = originPrefix ? `refs/heads/${input.slice(originPrefix.length)}` : input;
+  if (!/^[A-Za-z0-9._/-]+$/.test(ref) || ref.startsWith('-') || ref.includes('..')
+      || ref.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.') || part.endsWith('.lock'))) {
+    refuse('INVALID_INPUT', `${field} is not a valid Git ref`);
+  }
+  return ref.startsWith('refs/') ? ref : `refs/heads/${ref}`;
+}
+
+function resource(repository, kind, value) {
+  return { repository, kind, value };
+}
+
+function distinctResources(resources) {
+  return [...new Map(resources.map(entry => [resourceKey(entry), entry])).values()]
+    .sort((left, right) => resourceKey(left).localeCompare(resourceKey(right)));
+}
+
+function intersects(left, right) {
+  const keys = new Set(left.map(resourceKey));
+  return right.some(entry => keys.has(resourceKey(entry)));
+}
+
+function bindEpic({ graphDir, phase: inputPhase, membership } = {}) {
+  const graph = fs.realpathSync(safeString(graphDir, 'graphDir', { whitespace: true, max: 2048 }));
+  assertCanonicalGraph({ graphDir: graph, source: 'flag' });
+  const phase = createPhaseIdentity(inputPhase).phase;
+  const identity = { repository: repositoryIdentity(graph), graph_dir: graph, phase };
+  const graphPath = path.join(graph, 'tickets.json');
+  const stat = fs.lstatSync(graphPath);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024) {
+    refuse('GRAPH_NOT_CANONICAL', 'graph tickets must be a bounded regular file');
+  }
+  const board = JSON.parse(fs.readFileSync(graphPath, { encoding: 'utf8', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }));
+  if (!object(board?.tickets)) refuse('GRAPH_NOT_CANONICAL', 'graph tickets are unavailable');
+  const available = new Map();
+  for (const [id, row] of Object.entries(board.tickets)) {
+    if (!object(row) || !/^\d+$/.test(String(row.phase)) || Number(row.phase) !== phase) continue;
+    const ticket = canonicalTicket(id);
+    if (available.has(ticket)) refuse('EPIC_MEMBERSHIP_MISMATCH', 'graph has duplicate canonical ticket IDs');
+    available.set(ticket, row);
+  }
+  if (membership !== undefined && !Array.isArray(membership)) refuse('INVALID_INPUT', 'approved membership must be an array');
+  const approved = (membership === undefined ? [...available.keys()] : membership.map(canonicalTicket)).sort();
+  if (!approved.length || new Set(approved).size !== approved.length || approved.some(id => !available.has(id))) {
+    refuse('EPIC_MEMBERSHIP_MISMATCH', 'approved tickets must be unique members of the graph phase');
+  }
+  let defaultRepo;
+  const members = approved.map(ticket => {
+    const row = available.get(ticket);
+    if (row.repo != null && !REPO_SLUG.test(row.repo)) refuse('EPIC_REPOSITORY_UNKNOWN', 'graph member repository is invalid');
+    const repository = row.repo == null ? (defaultRepo ??= executionRepository(graph)) : `github:${row.repo.toLowerCase()}`;
+    const branch = canonicalRef(row.branch, 'ticket branch');
+    const epic = row.epic == null ? null : canonicalRef(row.epic, 'epic branch');
+    return { ticket, repository, branch, epic };
+  });
+  const binding = Object.freeze({});
+  epicScopes.set(binding, { identity, key: epicKey(identity), members, graphDir });
+  return binding;
+}
+
+function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, managedWorktree } = {}) {
+  const checkout = fs.realpathSync(safeString(worktree, 'worktree', { whitespace: true, max: 2048 }));
+  const repository = executionRepository(checkout);
+  const resources = [];
+  const ticketId = ticket === undefined ? null : canonicalTicket(ticket);
+  const branchRef = branch === undefined ? null : canonicalRef(branch, 'branch');
+  if (canonicalBranch !== undefined && !branchRef) refuse('INVALID_INPUT', 'branch alias needs its observed branch');
+  const affectedRef = ref === undefined ? null : canonicalRef(ref, 'ref');
+  const graphBranch = canonicalBranch === undefined ? branchRef || affectedRef : canonicalRef(canonicalBranch, 'canonical branch');
+  if (ticketId) resources.push(resource(repository, 'ticket', ticketId));
+  if (branchRef) resources.push(resource(repository, 'ref', branchRef), resource(repository, 'ref', graphBranch));
+  if (affectedRef) {
+    if (typeof ref === 'string' && ref.startsWith('origin/')) refuse('INVALID_INPUT', 'use an exact ref for target ownership');
+    if (branchRef && affectedRef !== branchRef && affectedRef !== graphBranch) {
+      refuse('EFFECT_TARGET_UNKNOWN', 'the affected ref differs from the verified branch and its alias');
+    }
+    resources.push(resource(repository, 'ref', affectedRef));
+  }
+  if (pr !== undefined) {
+    const number = typeof pr === 'string' && /^\d+$/.test(pr) ? Number(pr) : pr;
+    resources.push(resource(repository, 'pr', integer(number, 'pull request')));
+  }
+  if (managedWorktree !== undefined) {
+    const managed = fs.realpathSync(managedWorktree);
+    if (gitFact(managed, ['rev-parse', '--show-toplevel']) !== managed
+      || repositoryIdentity(managed) !== repositoryIdentity(checkout)
+      || canonicalRef(gitFact(managed, ['symbolic-ref', 'HEAD']), 'managed branch') !== branchRef) {
+      refuse('EFFECT_TARGET_UNKNOWN', 'managed worktree does not match the execution checkout and live branch');
+    }
+    resources.push(resource(repository, 'worktree', managed));
+  }
+  if (!resources.length) refuse('EFFECT_TARGET_UNKNOWN', 'the effect has no verified mutation target');
+  const binding = Object.freeze({});
+  effectTargets.set(binding, { repository, ticket: ticketId, graphBranch, branch: branchRef,
+    resources: distinctResources(resources) });
+  return binding;
+}
+
+function verifiedTarget(binding) {
+  const target = effectTargets.get(binding);
+  if (!target) refuse('EFFECT_TARGET_UNKNOWN', 'the effect requires a verified live target binding');
+  return target;
+}
+
+function memberAllowsTarget(members, target) {
+  return members.some(member => {
+    if (member.repository !== target.repository) return false;
+    if (target.ticket) {
+      return member.ticket === target.ticket && member.branch === target.graphBranch;
+    }
+    return member.epic !== null && member.epic === target.graphBranch;
+  });
+}
+
+function membershipTargets(members) {
+  return distinctResources(members.flatMap(({ ticket, repository, branch, epic }) => [
+    resource(repository, 'ticket', ticket), resource(repository, 'ref', branch),
+    ...(epic ? [resource(repository, 'ref', epic)] : []),
+  ]));
+}
+
+function checkpointData(value) {
+  const seen = new Set();
+  function visit(item) {
+    if (item === null || typeof item === 'string' || typeof item === 'boolean' || Number.isFinite(item)) return;
+    if ((!Array.isArray(item) && (!object(item) || ![Object.prototype, null].includes(Object.getPrototypeOf(item))))
+        || seen.has(item)) refuse('INVALID_INPUT', 'epic data must be plain, acyclic JSON');
+    seen.add(item);
+    for (const child of Array.isArray(item) ? item : Object.values(item)) visit(child);
+    seen.delete(item);
+  }
+  visit(value);
+  rejectAuthority(value, 'epic data');
+  return clone(value);
+}
+
+function viewEpic(scope, record) {
+  return {
+    identity: clone(scope.identity), mode: record?.mode || 'legacy',
+    membership: record ? record.membership.slice() : [],
+    owner: record ? clone(record.owner) : null,
+    checkpoint: record ? clone(record.checkpoint) : null,
+  };
+}
+
+function outstandingEffects(shared, targets, exceptKey = null) {
+  return Object.values(shared.intents).filter(entry => entry.status !== 'settled'
+    && (entry.epoch === null || epicKey(entry.identity) !== exceptKey) && intersects(entry.resources, targets));
+}
+
+function targetProtection(shared, target) {
+  const entries = Object.values(shared.protections);
+  const known = new Map();
+  for (const entry of entries) {
+    for (const owned of entry.targets) {
+      if (owned.repository !== target.repository) continue;
+      const key = resourceKey(owned);
+      if (!known.has(key)) known.set(key, []);
+      known.get(key).push(entry);
+    }
+  }
+  const matches = new Set(target.resources.flatMap(entry => known.get(resourceKey(entry)) || []));
+  if (matches.size === 1) return { status: 'protected', protection: clone(matches.values().next().value) };
+  const ambiguous = !target.graphBranch;
+  if (matches.size > 1 || ambiguous && known.size) return { status: 'hold' };
+  return { status: 'legacy' };
+}
+
+function sameIntent(left, right) {
+  return left && right && left.fingerprint === right.fingerprint && left.epoch === right.epoch
+    && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
+}
+
+function assertNoOrphanEpic(shared, scope) {
+  if (shared.protections[scope.key] || Object.values(shared.intents).some(entry =>
+    entry.epoch !== null && epicKey(entry.identity) === scope.key)) {
+    refuse('EPIC_RECONCILIATION_REQUIRED', 'repository authority contains an epic whose graph record is missing');
+  }
+}
+
+function writeProtection(shared, scope, record, { allowLegacyEffects = false } = {}) {
+  const existing = shared.protections[scope.key];
+  if (existing && (existing.epoch > record.owner.epoch
+    || existing.epoch === record.owner.epoch && existing.lease_id !== record.owner.lease_id)) {
+    refuse('SESSION_FENCED', 'repository protection names a different owner at this or a later epoch');
+  }
+  const targets = distinctResources([...record.targets, ...(existing?.targets || [])]);
+  if (Object.entries(shared.protections).some(([key, entry]) => key !== scope.key && intersects(entry.targets, targets))) {
+    refuse('EFFECT_HELD', 'another epic protects a target in the approved membership');
+  }
+  const pending = outstandingEffects(shared, targets, scope.key);
+  if (pending.some(entry => !(allowLegacyEffects && entry.epoch === null))) {
+    refuse('EFFECT_HELD', 'an outstanding repository effect intersects the approved membership');
+  }
+  shared.protections[scope.key] = { identity: record.identity, mode: record.mode, targets,
+    epoch: record.owner.epoch, lease_id: record.owner.lease_id };
+}
+
 function createRunController(options = {}) {
   if (!object(options)) refuse('INVALID_INPUT', 'controller options must be an object');
   const clock = options.now || options.clock || (() => Date.now());
@@ -264,6 +523,363 @@ function createRunController(options = {}) {
   const retryLimit = Number.isSafeInteger(options.retryLimit) && options.retryLimit > 0 ? options.retryLimit : DEFAULT_RETRY_LIMIT;
   const retryBackoffMs = Number.isSafeInteger(options.retryBackoffMs) && options.retryBackoffMs >= 0 ? options.retryBackoffMs : DEFAULT_RETRY_BACKOFF_MS;
   const authorities = new Map();
+  const graphStores = new Map();
+  const epicOwners = new WeakMap();
+  const newReservations = new Set();
+  let effectStore;
+
+  function scopeFor(binding) {
+    const scope = epicScopes.get(binding);
+    if (!scope) refuse('EPIC_BINDING_REQUIRED', 'a verified graph and phase binding is required');
+    return scope;
+  }
+
+  function graphStore(scope) {
+    if (!graphStores.has(scope.identity.graph_dir)) {
+      if (fs.realpathSync(scope.graphDir) !== scope.identity.graph_dir) refuse('SCOPE_MISMATCH', 'the verified graph alias moved');
+      graphStores.set(scope.identity.graph_dir, createGraphRunStore(scope.graphDir, { ...options, now: clock }));
+    }
+    return graphStores.get(scope.identity.graph_dir);
+  }
+
+  function effects() {
+    effectStore ??= createRepositoryEffectStore({ now: clock, lockWaitMs: options.lockWaitMs });
+    return effectStore;
+  }
+
+  function epicRecord(state, scope) {
+    const entries = Object.values(state.epics || {});
+    if (entries.some(({ identity }) => identity.repository !== scope.identity.repository)) {
+      refuse('SCOPE_MISMATCH', 'the run store belongs to a different canonical repository');
+    }
+    return state.epics?.[scope.key] || null;
+  }
+
+  function readEpic(binding) {
+    const scope = scopeFor(binding);
+    const record = epicRecord(graphStore(scope).read(), scope);
+    if (!record) assertNoOrphanEpic(effects().read(), scope);
+    return viewEpic(scope, record);
+  }
+
+  function ownerBinding(binding) {
+    const session = epicOwners.get(binding);
+    if (!session) refuse('EPIC_OWNER_REQUIRED', 'a process-local epic owner binding is required');
+    return session;
+  }
+
+  function currentEpic(state, session, now) {
+    const record = epicRecord(state, session.scope);
+    if (!record || record.owner.owner_id !== ownerId || record.owner.lease_id !== session.lease_id
+        || record.owner.epoch !== session.epoch) {
+      refuse('SESSION_FENCED', 'the epic lease belongs to another owner or epoch');
+    }
+    if (record.owner.expires_at <= now) refuse('LEASE_EXPIRED', 'the epic lease has expired');
+    return record;
+  }
+
+  function withEpicOwner(binding, fn) {
+    const session = ownerBinding(binding);
+    return graphStore(session.scope).transact((state, now) => fn(currentEpic(state, session, now), session.scope, now));
+  }
+
+  function checkReconciliation(scope, record, reason) {
+    const proof = typeof options.reconcileEpic === 'function'
+      ? options.reconcileEpic({ ...viewEpic(scope, record), reason }) : null;
+    if (!object(proof) || proof.owner_quiescent !== true || proof.local_effects_accounted !== true
+        || proof.lease_id !== record.owner.lease_id || proof.epoch !== record.owner.epoch
+        || !object(proof.evidence) || !Object.keys(proof.evidence).length || typeof proof.then === 'function') {
+      refuse('EPIC_RECONCILIATION_REQUIRED', 'the host must establish previous owner and local effect quiescence');
+    }
+    return { lease_id: proof.lease_id, epoch: proof.epoch, evidence: checkpointData(proof.evidence) };
+  }
+
+  function beginEpic(binding, { mode = 'active', targets = [] } = {}) {
+    const scope = scopeFor(binding);
+    const graph = graphStore(scope);
+    if (!['active', 'draining'].includes(mode)) refuse('INVALID_INPUT', 'an epic starts active or draining');
+    if (!Array.isArray(targets)) refuse('INVALID_INPUT', 'verified targets must be an array');
+    const observed = targets.map(verifiedTarget);
+    const before = epicRecord(graph.read(), scope);
+    let reconciliation;
+    if (before) {
+      if (before.owner.expires_at > nowValue(clock)) refuse('EPIC_LEASE_HELD', 'the epic has a live controller');
+      reconciliation = checkReconciliation(scope, before, 'takeover');
+    }
+    const record = graph.transact((state, now) => {
+      const current = epicRecord(state, scope);
+      if (current && current.owner.expires_at > now) refuse('EPIC_LEASE_HELD', 'the epic has a live controller');
+      if (stable(current) !== stable(before)) refuse('EPIC_RECONCILIATION_REQUIRED', 'the epic changed during owner reconciliation');
+      if (!current) assertNoOrphanEpic(effects().read(), scope);
+      const owner = { owner_id: ownerId, lease_id: leaseId(), epoch: current ? current.owner.epoch + 1 : 0,
+        pid: process.pid, acquired_at: now, heartbeat_at: now, expires_at: now + leaseTtlMs,
+        ...(reconciliation ? { reconciliation } : {}) };
+      const next = current ? { ...current, owner } : {
+        schema: EPIC_SCHEMA, version: VERSION, identity: scope.identity, owner,
+        mode: 'legacy', requested_mode: mode,
+        members: scope.members, membership: scope.members.map(({ ticket }) => ticket),
+        targets: membershipTargets(scope.members),
+        checkpoint: { schema: EPIC_CHECKPOINT_SCHEMA, version: VERSION,
+          ...Object.fromEntries(CHECKPOINT_FIELDS.map(field => [field, {}])) },
+      };
+      if (observed.some(target => !memberAllowsTarget(next.members, target))) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'target cannot be associated with an approved epic member');
+      }
+      next.targets = distinctResources([...next.targets, ...observed.flatMap(target => target.resources)]);
+      state.epics ??= {};
+      state.epics[scope.key] = next;
+      return next;
+    });
+    const owner = Object.freeze({ ...clone(scope.identity), lease_id: record.owner.lease_id, epoch: record.owner.epoch });
+    epicOwners.set(owner, { scope, lease_id: owner.lease_id, epoch: owner.epoch });
+    return withEpicOwner(owner, (current) => {
+      if (current.requested_mode || current.mode !== 'legacy') {
+        effects().transact(shared => {
+          if (current.requested_mode) {
+            const targets = [...current.targets, ...(shared.protections[scope.key]?.targets || [])];
+            const draining = outstandingEffects(shared, targets, scope.key).some(entry => entry.epoch === null);
+            current.mode = draining ? 'draining' : current.requested_mode;
+            delete current.requested_mode;
+          }
+          writeProtection(shared, scope, current, { allowLegacyEffects: current.mode !== 'active' });
+        });
+      }
+      return { ...viewEpic(scope, current), binding: owner };
+    });
+  }
+
+  function updateEpic(binding, update) {
+    if (typeof update !== 'function' || update.constructor.name === 'AsyncFunction') {
+      refuse('INVALID_INPUT', 'epic update must be a synchronous callback');
+    }
+    return withEpicOwner(binding, (record, scope, now) => {
+      const checkpoint = clone(record.checkpoint);
+      const outcome = update(checkpoint, viewEpic(scope, record));
+      if (outcome && typeof outcome.then === 'function') refuse('INVALID_INPUT', 'epic updates must be synchronous');
+      if (stable(checkpoint.intents) !== stable(record.checkpoint.intents)) {
+        refuse('INVALID_INPUT', 'effect intents can only change through the fenced effect operations');
+      }
+      record.checkpoint = checkpointData(checkpoint);
+      record.owner.heartbeat_at = Math.max(record.owner.heartbeat_at, now);
+      record.owner.expires_at = Math.max(record.owner.expires_at, now + leaseTtlMs);
+      return viewEpic(scope, record);
+    });
+  }
+
+  function checkProtection(shared, scope, record) {
+    const marker = shared.protections[scope.key];
+    if (!marker || marker.epoch !== record.owner.epoch || marker.lease_id !== record.owner.lease_id
+        || marker.mode !== record.mode) refuse('EFFECT_HELD', 'repository protection has not been reconciled with the current epic owner');
+    return marker;
+  }
+
+  function setEpicMode(binding, mode) {
+    const { scope } = ownerBinding(binding);
+    const before = withEpicOwner(binding, clone);
+    if (mode !== before.mode && mode !== EPIC_TRANSITIONS[before.mode]) {
+      refuse('INVALID_INPUT', 'epic mode transition is unavailable');
+    }
+    if (mode === before.mode) return viewEpic(scope, before);
+    if (mode === 'active' || mode === 'legacy') checkReconciliation(scope, before, mode === 'active' ? 'activate' : 'rollback-complete');
+    return withEpicOwner(binding, (record) => {
+      if (stable(record) !== stable(before)) refuse('EPIC_RECONCILIATION_REQUIRED', 'the epic changed during mode reconciliation');
+      effects().transact(shared => {
+        if (mode === 'legacy') {
+          const existing = shared.protections[scope.key];
+          const pending = Object.values(shared.intents).some(entry => entry.status !== 'settled'
+            && (epicKey(entry.identity) === scope.key || intersects(entry.resources, existing?.targets || record.targets)));
+          if (pending || Object.values(record.checkpoint.intents).some(entry => entry.status !== 'settled')) {
+            refuse('EFFECT_HELD', 'rollback still has effects to reconcile');
+          }
+          if (existing && (existing.epoch !== record.owner.epoch || existing.lease_id !== record.owner.lease_id)) {
+            refuse('SESSION_FENCED', 'rollback protection belongs to another owner or epoch');
+          }
+          delete shared.protections[scope.key];
+        } else {
+          writeProtection(shared, scope, { ...record, mode }, { allowLegacyEffects: mode !== 'active' });
+        }
+      });
+      record.mode = mode;
+      return viewEpic(scope, record);
+    });
+  }
+
+  function protectEpicTargets(binding, bindings) {
+    if (!Array.isArray(bindings) || !bindings.length) refuse('INVALID_INPUT', 'verified targets are required');
+    const targets = bindings.map(verifiedTarget);
+    return withEpicOwner(binding, (record, scope) => {
+      if (record.mode === 'legacy' || targets.some(target => !memberAllowsTarget(record.members, target))) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'target cannot be associated with an approved epic member');
+      }
+      record.targets = distinctResources([...record.targets, ...targets.flatMap(target => target.resources)]);
+      effects().transact(shared => writeProtection(shared, scope, record, { allowLegacyEffects: record.mode !== 'active' }));
+      return viewEpic(scope, record);
+    });
+  }
+
+  function lookupProtectedTarget(binding) {
+    return targetProtection(effects().read(), verifiedTarget(binding));
+  }
+
+  function effectScope(binding) {
+    const session = epicOwners.get(binding);
+    return { session, scope: session?.scope || scopeFor(binding) };
+  }
+
+  function withEffectOwner(binding, fn) {
+    const { session, scope } = effectScope(binding);
+    return graphStore(scope).transact((state, now) => {
+      const record = session ? currentEpic(state, session, now) : epicRecord(state, scope);
+      return fn(scope, session ? record : null, record);
+    });
+  }
+
+  function readEffect(binding, intentId) {
+    const { scope } = effectScope(binding);
+    const key = intentKey(scope.identity, intentId);
+    const record = epicRecord(graphStore(scope).read(), scope);
+    return { local: clone(record?.checkpoint.intents[key] || null), claim: clone(effects().read().intents[key] || null) };
+  }
+
+  function reserveEffect(binding, { intentId, target: targetBinding, action, head, base, details = {} } = {}) {
+    const { session, scope } = effectScope(binding);
+    const target = verifiedTarget(targetBinding);
+    const kind = safeId(action, 'effect action');
+    if (kind === 'dispatch' && (!target.ticket || !target.branch)) refuse('EFFECT_TARGET_UNKNOWN', 'dispatch requires a ticket and target branch');
+    if (['merge', 'retarget'].includes(kind) && !target.resources.some(({ kind }) => kind === 'pr')) {
+      refuse('EFFECT_TARGET_UNKNOWN', 'the PR mutation requires a verified PR number');
+    }
+    if (['merge', 'retarget'].includes(kind) && (head == null || base == null)) {
+      refuse('EFFECT_TARGET_UNKNOWN', 'the PR mutation requires its observed head and base');
+    }
+    if (!target.resources.some(({ kind }) => ['ref', 'pr', 'worktree'].includes(kind))) {
+      refuse('EFFECT_TARGET_UNKNOWN', 'the mutation requires an affected remote or local target');
+    }
+    const id = safeId(intentId, 'intent_id');
+    const key = intentKey(scope.identity, id);
+    const operation = { action: kind, head: head == null ? null : safeId(head, 'observed head'),
+      base: base == null ? null : safeId(base, 'observed base'),
+      branch: target.branch, canonical_branch: target.graphBranch, details: checkpointData(details) };
+    const entry = {
+      identity: scope.identity, intent_id: id, operation, resources: target.resources,
+      fingerprint: digest({ operation, resources: target.resources }), owner_id: ownerId,
+      lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
+    };
+    function checkAdmission(record, current) {
+      if (record ? record.mode !== 'active' : current && current.mode !== 'legacy') {
+        refuse('EFFECT_HELD', 'the graph mode does not admit new effects through this binding');
+      }
+      if (!memberAllowsTarget(record?.members || scope.members, target)) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'verified target is outside the approved ticket or epic branch');
+      }
+    }
+    if (session) {
+      withEffectOwner(binding, (_scope, record, current) => {
+        checkAdmission(record, current);
+        const existing = record.checkpoint.intents[key];
+        if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
+        record.checkpoint.intents[key] ??= { ...entry, status: 'prepared' };
+      });
+    }
+    const result = withEffectOwner(binding, (_scope, record, current) => {
+      checkAdmission(record, current);
+      const local = record?.checkpoint.intents[key];
+      return effects().transact(shared => {
+        const marker = record ? checkProtection(shared, scope, record) : null;
+        if (!current) assertNoOrphanEpic(shared, scope);
+        if (!record && shared.protections[scope.key]) {
+          refuse('EFFECT_HELD', 'repository protection has already closed legacy intake for this epic');
+        }
+        const existing = shared.intents[key];
+        if (existing) {
+          if (existing.fingerprint !== entry.fingerprint || record && !sameIntent(local, existing) || !record && existing.epoch !== null) {
+            refuse('EFFECT_HELD', 'intent ID was already used for a different request or owner');
+          }
+          return { created: false, claim: clone(existing) };
+        }
+        if (record && (!local || local.status !== 'prepared' || local.epoch !== entry.epoch || local.lease_id !== entry.lease_id)) {
+          refuse('EFFECT_HELD', 'a prior epic intent needs reconciliation before it can be retried');
+        }
+        const protection = targetProtection(shared, target);
+        if (protection.status === 'hold'
+            || protection.status === 'protected' && (!marker || epicKey(protection.protection.identity) !== scope.key)
+            || outstandingEffects(shared, target.resources).length) {
+          refuse('EFFECT_HELD', 'the repository target is protected or held by another intent');
+        }
+        const claim = { ...entry, status: record ? 'reserved' : 'linked' };
+        shared.intents[key] = claim;
+        if (marker) marker.targets = distinctResources([...marker.targets, ...target.resources]);
+        return { created: true, claim: clone(claim) };
+      });
+    });
+    if (session && result.created) newReservations.add(key);
+    return result;
+  }
+
+  function linkEffect(binding, id) {
+    const result = withEpicOwner(binding, (record, scope) => {
+      const key = intentKey(scope.identity, id);
+      const local = record.checkpoint.intents[key];
+      if (!local) refuse('EFFECT_NOT_FOUND', 'the epic has no prepared effect for this intent');
+      return effects().transact(shared => {
+        checkProtection(shared, scope, record);
+        const claim = shared.intents[key];
+        if (!sameIntent(local, claim)) refuse('EFFECT_HELD', 'the shared reservation is missing or inconsistent');
+        if (claim.status === 'settled') return { granted: false, claim: clone(claim) };
+        const granted = claim.status === 'reserved' && local.status === 'prepared' && newReservations.has(key)
+          && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id && record.mode === 'active';
+        if (granted || claim.status === 'linked') {
+          claim.status = 'linked';
+          local.status = 'linked';
+          record.targets = distinctResources([...record.targets, ...claim.resources]);
+        }
+        return { granted, claim: clone(claim) };
+      });
+    });
+    newReservations.delete(intentKey(ownerBinding(binding).scope.identity, id));
+    return result;
+  }
+
+  function settleEffect(binding, id) {
+    function reconcile(commit) {
+      return withEffectOwner(binding, (scope, record) => {
+        const key = intentKey(scope.identity, id);
+        return effects().transact(shared => {
+          if (record) checkProtection(shared, scope, record);
+          const local = record?.checkpoint.intents[key] || null;
+          const claim = shared.intents[key] || null;
+          if (!local && !claim) refuse('EFFECT_NOT_FOUND', 'no prepared intent or shared reservation exists');
+          if (Boolean(record) !== Boolean(local) || claim && (Boolean(record) !== (claim.epoch !== null)
+            || local && (!sameIntent(local, claim) || local.status === 'settled' && claim.status !== 'settled'))) {
+            refuse('EFFECT_HELD', 'shared reservation does not match local intent authority');
+          }
+          return commit({ local, claim });
+        });
+      });
+    }
+    const before = reconcile(clone);
+    let settlement = before.claim?.settlement || before.local?.settlement;
+    if (!settlement) {
+      const observation = typeof options.observeEffect === 'function' ? options.observeEffect(clone(before)) : null;
+      if (!object(observation) || observation.owner_quiescent !== true || !object(observation.evidence)
+        || !Object.keys(observation.evidence).length || typeof observation.then === 'function'
+        || !['applied', 'not_applied'].includes(observation.disposition) || !before.claim && observation.disposition !== 'not_applied') {
+        refuse('EFFECT_RECONCILIATION_REQUIRED', 'the host must establish effect quiescence and authoritative disposition');
+      }
+      settlement = { disposition: observation.disposition, evidence: checkpointData(observation.evidence) };
+    }
+    const result = reconcile(current => {
+      if (stable(current) !== stable(before)) refuse('EFFECT_HELD', 'the reservation changed while its disposition was observed');
+      for (const entry of [current.local, current.claim]) {
+        if (!entry) continue;
+        entry.settlement = settlement;
+        entry.status = 'settled';
+      }
+      return clone(current);
+    });
+    newReservations.delete(intentKey(effectScope(binding).scope.identity, id));
+    return result;
+  }
 
   function authorityFor(runId) {
     const value = authorities.get(runId);
@@ -799,6 +1415,16 @@ function createRunController(options = {}) {
     version: VERSION,
     owner_id: ownerId,
     store,
+    readEpic,
+    beginEpic,
+    updateEpic,
+    setEpicMode,
+    protectEpicTargets,
+    lookupProtectedTarget,
+    readEffect,
+    reserveEffect,
+    linkEffect,
+    settleEffect,
     begin,
     start,
     heartbeat,
@@ -828,6 +1454,8 @@ module.exports = Object.freeze({
   DEFAULT_RETRY_LIMIT,
   DEFAULT_RETRY_BACKOFF_MS,
   createRunController,
+  bindEpic,
+  bindEffectTarget,
   statusFor,
   resumeEvidence,
   digest,
