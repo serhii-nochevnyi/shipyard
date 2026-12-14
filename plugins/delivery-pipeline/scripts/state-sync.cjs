@@ -53,13 +53,15 @@ const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
   authenticateEpicBinding, dependencyDigest, readEpicView } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
-const { digest } = require('./run-store.cjs');
+const { createGraphRunStore, digest } = require('./run-store.cjs');
+const { readPublishedUnlocked, candidateRevisions, publicationHead,
+  matchesPublicationHead } = require('./wait-events.cjs');
 const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
 // The park RECORDS, never the flat `activeEscalations` view: the board's lifting
 // sentence is chosen from the park's KIND, and the flat map keeps the kind only
 // as a text prefix. front.cjs's CLI and dispatch-record's refreshFront already
 // read it this way; this file was the last caller that did not.
-const { activeParks } = require(path.join(__dirname, 'escalation-record.cjs'));
+const { activeParks, fingerprint: escalationFingerprint } = require(path.join(__dirname, 'escalation-record.cjs'));
 // "An agent is holding this one" — the third durable fact GitHub cannot know, and
 // the one this writer used to drop. See the comment at DISPATCHED below.
 const { activeDispatches } = require(path.join(__dirname, 'dispatch-record.cjs'));
@@ -109,7 +111,12 @@ async function runScopedStateSync(graphDir, argv, deadline) {
   if (!ok && !publication && stage === 'publication' && result.quiescent && result.group && Date.now() < deadline) {
     try {
       const meta = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state-meta.json'), 'utf8'));
-      if (meta.pid === result.group && meta.by === 'state-sync') publication = 'committed';
+      const canonical = fs.realpathSync(graphDir);
+      const needsAnchor = Boolean(meta.observation_projection?.admission) || fs.existsSync(path.join(canonical, 'runs'));
+      const anchored = !needsAnchor || matchesPublicationHead(canonical, createGraphRunStore(canonical).readPublicationHead());
+      if (meta.pid === result.group && meta.by === 'state-sync' && anchored) {
+        publication = 'committed';
+      }
     } catch { publication = null; }
   }
   return { ...result, ok, timedOut, stage, publication, metrics,
@@ -151,7 +158,7 @@ function stateLock(dir, name, fn, options) {
 
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const PROJECTION_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GSD_SYNC_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = graphSelection.dir;
+const GRAPH_DIR = fs.realpathSync(graphSelection.dir);
 const ROOT = path.resolve(GRAPH_DIR, '..', '..');
 const GH_CWD = graphSelection.how === 'flag' ? ROOT : process.cwd();
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
@@ -722,15 +729,17 @@ function loadRepo(repo) {
       }
     }
   }
-  const branchesRaw = gh(['api', `${apiBase(repo)}/branches`, '--paginate', '--jq', '.[].name'], { tolerate: !!repo });
+  const branchesRaw = gh(['api', `${apiBase(repo)}/branches`, '--paginate', '--jq',
+    publicationOwners.length ? '.[] | [.name, .commit.sha] | @tsv' : '.[].name'], { tolerate: !!repo });
   const branchesAvailable = typeof branchesRaw === 'string';
-  const branches = new Set((branchesAvailable ? branchesRaw : '').split('\n').filter(Boolean));
+  const branchHeads = new Map((branchesAvailable ? branchesRaw : '').split('\n').filter(Boolean).map(line => line.split('\t')));
+  const branches = new Set(branchHeads.keys());
   // git.base_branch is the PROJECT's integration branch, so it only applies to
   // the project's own repo; a sibling repo keeps its own default.
   const defaultBranch = repo
     ? resolveIntegrationBranch({ projectRoot: ROOT, repo, config: cfg, exec: (_exe, args) => gh(args, { tolerate: true }) })
     : DEFAULT_BRANCH;
-  return { repo, available: true, openListAvailable, prs, branches, branchesAvailable, truncated, defaultBranch };
+  return { repo, available: true, openListAvailable, prs, branches, branchHeads, branchesAvailable, truncated, defaultBranch };
 }
 
 progress('github');
@@ -1554,6 +1563,8 @@ for (const id of controllerTickets) {
   state[id].dependency_mode = ticket.dependency_mode ?? 'legacy';
   state[id].dependency_epoch = ticket.dependency_epoch ?? null;
   state[id].dependency_digest = dependencyDigest(ticket);
+  const oid = repoData.get(repoOf(ticket))?.branchHeads?.get(state[id].base);
+  if (validMergeSha(oid)) state[id].base_oid = oid;
 }
 
 // Hold the tracker-record lock for the complete snapshot publish. Tracker
@@ -1568,14 +1579,18 @@ const published = stateLock(lockDir, 'tracker-record', () => {
   progress('state-lock');
   return stateLock(lockDir, 'state', () => {
     const lockedAt = process.hrtime.bigint();
-    try { return publishState(); }
+    try {
+      if (!publicationOwners.length && !fs.existsSync(path.join(GRAPH_DIR, 'runs'))) return publishState();
+      const store = createGraphRunStore(GRAPH_DIR);
+      return store.transact(facts => publishState(facts));
+    }
     finally {
       progress('publication', { metrics: { publication_state_lock_ms: Number(process.hrtime.bigint() - lockedAt) / 1e6 } });
     }
   }, { label: 'state-sync' });
 }, { label: 'state-sync tracker snapshot' });
 
-function publishState() {
+function publishState(runFacts) {
   progress('publication');
   // FIRST inside the lock, ahead of the journal append and every write. Nothing
   // this run holds was read under the lock — `prev`, the timestamps and every
@@ -1592,9 +1607,15 @@ function publishState() {
   }
   if (epicBinding) authenticateEpicBinding(GRAPH_DIR, epicBinding);
   const onDisk = readMeta();
+  const anchored = runFacts && matchesPublicationHead(GRAPH_DIR, runFacts.publication_head);
+  const previous = anchored ? readPublishedUnlocked(GRAPH_DIR) : null;
   const diskObserved = onDisk && onDisk.observed_at ? Date.parse(onDisk.observed_at) : NaN;
   const ourObserved = Date.parse(OBSERVED_AT);
-  if (Number.isFinite(diskObserved) && Number.isFinite(ourObserved) && diskObserved > ourObserved) {
+  const coherentPredecessor = previous?.ok && Number.isFinite(diskObserved)
+    && Number.isFinite(Date.parse(previous.metadata.generated_at))
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$|^[a-f0-9]{32}$/.test(previous.metadata.generation_identity || '');
+  if ((!runFacts || coherentPredecessor) && Number.isFinite(diskObserved)
+      && Number.isFinite(ourObserved) && diskObserved > ourObserved) {
     return { stale: onDisk };
   }
   if (recoveredBindings.size) {
@@ -1619,11 +1640,13 @@ function publishState() {
   // One counter for the whole trio, bumped once per PUBLISHED snapshot — so
   // "state, yaml and front were written together" is a fact a reader can check
   // rather than a property of this file it has to trust.
-  const generation = (onDisk && Number.isInteger(onDisk.generation) ? onDisk.generation : 0) + 1;
+  const generation = (onDisk && Number.isSafeInteger(onDisk.generation) && onDisk.generation > 0
+    ? onDisk.generation : 0) + 1;
   // A refused publication must break the predecessor bridge. If the config is
   // repaired before the next sync, the invalid snapshot is still the current
   // boundary and must not resurrect an observation from before it.
-  const previousGenerationIdentity = onDisk && CFG_VALID ? metadataIdentity(GRAPH_DIR) : null;
+  const previousGenerationIdentity = onDisk && CFG_VALID && (!runFacts || coherentPredecessor)
+    ? metadataIdentity(GRAPH_DIR) : null;
   const generationIdentity = typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : crypto.randomBytes(16).toString('hex');
@@ -1705,7 +1728,30 @@ function publishState() {
   }
   const statePayload = JSON.stringify(state, null, 2) + '\n';
   const projectedObservation = observationProjection(state);
-  if (publicationOwners.length) projectedObservation.scheduling = scheduling;
+  if (publicationOwners.length) {
+    const { candidateDigests, policyFingerprint } = require('./epic-admission.cjs');
+    scheduling.admission_policy = policyFingerprint(cfg);
+    scheduling.admission_eligibility = {};
+    for (const owner of Object.values(runFacts?.epics || {})) {
+      for (const id of owner.membership) {
+        const row = state[id];
+        const park = owner.checkpoint.parks[id];
+        const parent = tickets[id]?.primary_parent;
+        const handoff = owner.checkpoint.handoff[parent];
+        const parked = Boolean(row && park && row.status !== 'merged' && (!park.head_sha || park.head_sha === row.head_sha)
+          && (!park.fingerprint || park.fingerprint === escalationFingerprint(row)));
+        if (parked || handoff) {
+          scheduling.admission_eligibility[id] = { parked, handoff: handoff ? digest(handoff) : null };
+        }
+      }
+    }
+    projectedObservation.scheduling = scheduling;
+    projectedObservation.admission = candidateRevisions(CFG_VALID && coherentPredecessor && Number.isFinite(ourObserved)
+      && !previous.observation.scheduling?.configInvalid ? previous.observation.admission : null,
+    CFG_VALID ? candidateDigests({
+      graphDir: GRAPH_DIR, tickets, state, observation: projectedObservation, ids: controllerTickets,
+    }) : {});
+  }
   const observationBody = canonicalJson(projectedObservation);
   const observationDigest = sha256(observationBody);
   requireBudget();
@@ -1759,18 +1805,20 @@ function publishState() {
   const metadataBody = JSON.stringify(metadata, null, 2) + '\n';
   requireBudget();
   writeAtomic(META, metadataBody);
-  progress('publication', { publication: 'committed', metrics: {
+  failAfterPublish('anchor');
+  if (runFacts) runFacts.publication_head = publicationHead(GRAPH_DIR);
+  return { front, generation, metrics: {
     publication_observation_rows: Object.keys(state).length,
     publication_observation_bytes: Buffer.byteLength(observationBody),
-  } });
-  if (!epicBinding) return { front, generation };
+  } };
+}
+
+if (!published.stale) progress('publication', { publication: 'committed', metrics: published.metrics });
+if (epicBinding && !published.stale) {
   requireBudget();
-  const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding, published: {
-    ok: true, state, metadata, observation: projectedObservation,
-  } });
+  const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding });
   if (!view.ok) throw new Error(view.reason);
-  requireBudget();
-  return { front: view.front, generation };
+  published.front = view.front;
 }
 
 for (const w of cfgWarnings) console.log(`⚠ config: ${w}`);
@@ -1800,9 +1848,31 @@ if (published.stale) {
 }
 const front = published.front;
 if (epicBinding) {
+  for (const info of Object.values(epicInfo)) {
+    if (Number(/^\d+/.exec(info.phase)?.[0]) === epicBinding.phase) printMissingEpicPr(info);
+  }
   for (const line of formatFront(front)) console.log(line);
   console.log(`state-sync: published generation ${published.generation} for epic phase ${epicBinding.phase}`);
   return;
+}
+
+function printMissingEpicPr(info) {
+  if (!info.exists || info.ahead === null || info.ahead <= 0 || info.pr) return;
+  const { shellQuote } = require('./epic-admission.cjs');
+  const phase = Number(/^\d+/.exec(info.phase)?.[0]);
+  const protectedEpic = publicationOwners.some(record => record.identity.phase === phase);
+  const where = info.repo ? ` [${info.repo}]` : '';
+  let remedy;
+  if (protectedEpic || epicBinding?.phase === phase) {
+    const directory = info.repo ? localResolutions.get(info.repo)?.repository_root : ROOT;
+    const selector = '"${SHIPYARD_EPIC_BINDING:?current epic owner binding required}"';
+    remedy = epicBinding?.phase === phase && directory
+      ? `from ${shellQuote(directory)} run epic-branch.sh pr ${shellQuote(info.branch)} ${shellQuote(info.base)} --graph ${shellQuote(GRAPH_DIR)} --phase ${phase} --binding ${selector}${info.repo ? ` --repo ${shellQuote(info.repo)}` : ''}`
+      : 'recover the current epic owner and its repository checkout before retrying';
+  } else {
+    remedy = `open it: epic-branch.sh pr ${info.branch}${info.repo ? ` (run it inside the ${info.repo} checkout)` : ''}`;
+  }
+  console.log(`⚠ epic ${info.branch}${where} has ${info.ahead} commit(s) but no PR into ${info.base} — ${remedy}`);
 }
 
 // ── board summary on stdout for the /shipyard:deliver skill ──
@@ -1868,9 +1938,7 @@ if (mode === 'epic-stacked') {
         ? `integration state unknown (${info.landed_reason}) — cross-phase dependents parked, retried next sync`
         : `${info.ahead} ahead of ${info.base}`);
     console.log(`epic phase ${info.phase}${where}: ${info.branch} — ${aheadPart}, ${prPart}${info.pr?.state === 'OPEN' ? `, architecture=${info.architecture.status}${info.architecture.required ? (info.authenticated_architecture ? ' (authenticated)' : ' (review owed)') : ''}` : ''}`);
-    if (info.exists && info.ahead !== null && info.ahead > 0 && !info.pr) {
-      console.log(`⚠ epic ${info.branch}${where} has ${info.ahead} commit(s) but no PR into ${info.base} — open it: epic-branch.sh pr ${info.branch}${info.repo ? ` (run it inside the ${info.repo} checkout)` : ''}`);
-    }
+    printMissingEpicPr(info);
   }
 }
 
