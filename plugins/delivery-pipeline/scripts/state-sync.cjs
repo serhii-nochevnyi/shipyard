@@ -49,7 +49,10 @@ const {
 const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
 const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
-const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight } = require(path.join(__dirname, 'front.cjs'));
+const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
+  authenticateEpicBinding, dependencyDigest, readEpicView } = require('./front.cjs');
+const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
+const { digest } = require('./run-store.cjs');
 const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
 // The park RECORDS, never the flat `activeEscalations` view: the board's lifting
 // sentence is chosen from the park's KIND, and the flat map keeps the kind only
@@ -179,7 +182,7 @@ function observationProjection(state) {
 // infinite babysit loop — so the caller passes them in.
 const FULL_SYNC = argv.includes('--full');
 const parkedArg = argv.indexOf('--parked');
-const RUN_PARKED = parkedArg === -1
+const requestedParks = parkedArg === -1
   ? []
   : String(argv[parkedArg + 1] || '').split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -379,7 +382,24 @@ try {
 } catch (e) {
   fail(`.planning/graph/tickets.json is not valid JSON (${e.message}) — re-run validate-graph`);
 }
-const tickets = graph.tickets || {};
+const bindingAt = argv.indexOf('--epic-binding');
+const bindingReference = bindingAt === -1 ? process.env.SHIPYARD_EPIC_BINDING : argv[bindingAt + 1];
+function publicationEpics() {
+  const local = graphEpicRecords(GRAPH_DIR);
+  return local.filter(record => record.requested_mode || record.mode !== 'legacy');
+}
+function dependencyOwners(records) {
+  return digest(records.map(({ identity, membership, mode, owner, requested_mode }) =>
+    [identity, membership, mode, owner.epoch, owner.lease_id, requested_mode ?? null]));
+}
+const publicationOwners = publicationEpics();
+const epicBinding = bindingReference || bindingAt !== -1 ? authenticateEpicBinding(GRAPH_DIR, bindingReference) : null;
+const independent = new Set(publicationOwners.filter(record => record.mode === 'active'));
+const projection = independent.size ? projectPhaseDependencies(graph.tickets || {}, independent) : null;
+if (projection?.errors.length) fail(projection.errors.join('; '));
+const tickets = projection?.tickets || graph.tickets || {};
+const controllerTickets = new Set(publicationOwners.flatMap(record => record.membership.map(id => normalizeTicketId(id))));
+const RUN_PARKED = requestedParks.filter(id => !controllerTickets.has(normalizeTicketId(id)));
 const epics = graph.epics || {};
 if (!Object.keys(tickets).length) fail('tickets.json contains no tickets — re-run validate-graph');
 
@@ -906,7 +926,7 @@ for (const [id, t] of Object.entries(tickets)) {
         const behind = typeof cmp === 'string' && /^\d+$/.test(cmp.trim()) ? parseInt(cmp.trim(), 10) : null;
         if (behind !== null) entry.behind_by = behind;
       }
-      const gate = entry.architecture.required ? readGate({ repo, sha: entry.head_sha, body: pr.body }) : require('./gate-trailer.cjs').parseGate(pr.body);
+      const gate = entry.architecture.required ? readGate({ repo, sha: entry.head_sha, body: pr.body, cwd: GH_CWD }) : require('./gate-trailer.cjs').parseGate(pr.body);
       if (gate) entry.gate = gate;
       const { rows, note } = ghChecks(pr.number, repo);
       // check-state.cjs classifies; this file only records. The KEYS are the
@@ -1140,7 +1160,7 @@ for (const [id, t] of Object.entries(tickets)) {
     for (const d of deps) {
       if (!state[d]) continue;
       const sameRepo = repoOf(tickets[d]) === repoOf(t);
-      const samePhase = tickets[d] && tickets[d].phase === t.phase;
+      const sameTicketPhase = tickets[d] && samePhase(tickets[d], t);
       if (!sameRepo) {
         // A branch in another repository cannot be cascaded from at all, so the
         // parent has to be MERGED there (its contract is then in that repo's
@@ -1150,7 +1170,7 @@ for (const [id, t] of Object.entries(tickets)) {
           blockers.push(d);
           reasons[d] = `cross-repo parent in ${repoOf(tickets[d]) || 'this repo'} must be MERGED first (branches do not cascade across repos)`;
         }
-      } else if (samePhase) {
+      } else if (sameTicketPhase) {
         // cascade: a parent only needs a BRANCH to stack off — no merge wait
         if (state[d].status === 'pending') {
           blockers.push(d);
@@ -1430,7 +1450,15 @@ const DRIFTED = activeDrift(ROOT);
 // hash: pushing to the PR lifts nothing, and the human told otherwise waits for an
 // event that cannot come. escalation-record says the bare string must not be
 // rendered; this was the one caller that still did.
-const ESCALATED = activeParks(ROOT, state);
+const ESCALATED = Object.fromEntries(Object.entries(activeParks(ROOT, state))
+  .filter(([id]) => !controllerTickets.has(id)));
+for (const id of controllerTickets) {
+  if (!state[id]) continue;
+  const ticket = tickets[id];
+  state[id].dependency_mode = ticket.dependency_mode ?? 'legacy';
+  state[id].dependency_epoch = ticket.dependency_epoch ?? null;
+  state[id].dependency_digest = dependencyDigest(ticket);
+}
 
 // Hold the tracker-record lock for the complete snapshot publish. Tracker
 // writers commit their cache under that lock, so this prevents state-sync from
@@ -1449,6 +1477,10 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // were computed against a `prev` that is now the snapshot before last, so
   // appending them would journal changes that either already landed or never
   // happened.
+  if (dependencyOwners(publicationEpics()) !== dependencyOwners(publicationOwners)) {
+    throw new Error('epic ownership or dependency mode changed during synchronization; retry with the current owner');
+  }
+  if (epicBinding) authenticateEpicBinding(GRAPH_DIR, epicBinding);
   const onDisk = readMeta();
   const diskObserved = onDisk && onDisk.observed_at ? Date.parse(onDisk.observed_at) : NaN;
   const ourObserved = Date.parse(OBSERVED_AT);
@@ -1506,9 +1538,11 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // state, yaml and front still land in one locked section, so a concurrent
   // reader still never catches the trio half-updated. Found by Copilot's
   // review of this PR.
-  const front = computeFront(tickets, state, {
-    parked: RUN_PARKED, autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
+  const scheduling = {
+    autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
     configInvalid: !CFG_VALID,
+    mergeWithoutCi: CFG_VALID && cfg.merge_without_ci === true,
+    maxConcurrentAgents: CFG_VALID ? cfg.max_concurrent_agents : 0,
     trackerStatuses: TRACKER_STATUSES,
     trackerRecords,
     // The dispatches still in force — the tickets an agent is holding RIGHT NOW.
@@ -1550,13 +1584,16 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     // is the only one that has asked GitHub, so it is the only one that can
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
-  });
+  };
+  const front = computeFront(tickets, state, { ...scheduling, parked: RUN_PARKED,
+    ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
     front.fixpoint = false;
   }
   const statePayload = JSON.stringify(state, null, 2) + '\n';
   const projectedObservation = observationProjection(state);
+  if (publicationOwners.length) projectedObservation.scheduling = scheduling;
   const observationDigest = sha256(canonicalJson(projectedObservation));
   writeAtomic(STATE, statePayload);
   failAfterPublish('state');
@@ -1584,7 +1621,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // dies mid-write leaves the previous generation standing and the next run
   // rewrites everything rather than trusting a half-published board.
   failAfterPublish('metadata');
-  writeAtomic(META, JSON.stringify({
+  const metadata = {
     schema_version: PUBLISH_SCHEMA_VERSION,
     generation,
     generation_identity: generationIdentity,
@@ -1602,7 +1639,15 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
       observation_digest: observationDigest,
       observation_generation: generation,
     },
-  }, null, 2) + '\n');
+  };
+  writeAtomic(META, JSON.stringify(metadata, null, 2) + '\n');
+  if (epicBinding) {
+    const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding, published: {
+      ok: true, state, metadata, observation: projectedObservation,
+    } });
+    if (!view.ok) throw new Error(view.reason);
+    return { front: view.front, generation };
+  }
   return { front, generation };
 }, { label: 'state-sync' }), { label: 'state-sync tracker snapshot' });
 
@@ -1629,6 +1674,11 @@ if (published.stale) {
 }
 const front = published.front;
 publishGsdProjection();
+if (epicBinding) {
+  for (const line of formatFront(front)) console.log(line);
+  console.log(`state-sync: published generation ${published.generation} for epic phase ${epicBinding.phase}`);
+  process.exit(0);
+}
 
 // ── board summary on stdout for the /shipyard:deliver skill ──
 function ageH(sinceIso) { return (Date.parse(nowIso) - Date.parse(sinceIso)) / 3_600_000; }
@@ -1659,6 +1709,7 @@ if (cfg.gsd.base_branch) {
 
 const buckets = {};
 for (const [id, s] of Object.entries(state)) {
+  if (controllerTickets.has(id)) continue;
   let b = s.status;
   if (s.status === 'pending') b = s.ready ? 'ready' : 'blocked';
   else if (s.status === 'branched') b = s.ready ? 'branched-needs-pr' : 'blocked';

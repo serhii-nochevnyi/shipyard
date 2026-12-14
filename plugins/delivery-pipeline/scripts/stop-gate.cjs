@@ -202,6 +202,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const runWaker = require('./run-waker.cjs');
 const { readMarker } = require('./stop-gate-arm.cjs');
+const { authenticateEpicBinding, readEpicView, requiresEpicBinding } = require('./front.cjs');
+const { repositoryIdentity } = require('./architecture-target.cjs');
 
 // Older than this and the front no longer describes the board as it stands.
 const FRESH_MS = envMs('SHIPYARD_STOP_GATE_FRESH_MS', 45 * 60 * 1000);
@@ -364,7 +366,8 @@ function movedSince(graphDir, generatedAt, scopeTickets = null) {
 function ledgerFile() {
   if (!scopedMode) return path.join(graphDir, LEDGER_NAME);
   const key = require('node:crypto').createHash('sha256').update(requestedRunId + '\0' + (sessionId || '')).digest('hex');
-  return path.join(scopedRunInfo.store_dir, 'stop-gate-ledgers', key + '.json');
+  const storeDir = epicMarker ? path.join(graphDir, 'runs') : scopedRunInfo.store_dir;
+  return path.join(storeDir, 'stop-gate-ledgers', key + '.json');
 }
 
 function readLedger() {
@@ -504,22 +507,74 @@ function readFront(file) {
 }
 
 const cwd = process.cwd();
-const scopedMarker = sessionId ? readMarker(cwd, sessionId) : null;
-const requestedRunId = typeof payload.run_id === 'string' && payload.run_id.trim()
-  ? payload.run_id.trim() : (process.env.SHIPYARD_RUN_ID || scopedMarker?.run_id || null);
-const scopedMode = Boolean(requestedRunId || String(process.env.SHIPYARD_RUN_CONTROL || '').toLowerCase() === 'scoped'
+let scopedMarker;
+try { scopedMarker = sessionId ? readMarker(cwd, sessionId, { strict: true }) : null; }
+catch (error) {
+  let independent;
+  try { independent = requiresEpicBinding(cwd, { includeWorktrees: true }); }
+  catch (cause) { pendingScope(cause.message); }
+  if (independent || process.env.SHIPYARD_EPIC_BINDING || payload.epic_binding != null) {
+    pendingScope(`the session marker is invalid (${error.message})`);
+  }
+}
+const epicMarker = scopedMarker && Object.hasOwn(scopedMarker, 'epic_binding');
+const requestedRunId = epicMarker ? `epic:${scopedMarker.epic_binding?.phase}:${scopedMarker.epic_binding?.epoch}`
+  : scopedMarker?.run_id || (typeof payload.run_id === 'string' && payload.run_id.trim()) || process.env.SHIPYARD_RUN_ID || null;
+const scopedMode = Boolean(epicMarker || requestedRunId || String(process.env.SHIPYARD_RUN_CONTROL || '').toLowerCase() === 'scoped'
   || process.env.SHIPYARD_RUN_STORE_DIR);
 let candidates = [];
 let scopedRunInfo = null;
+let scopedEpicView = null;
 let legacyMarker = false;
-if (scopedMode) {
+if (epicMarker) {
+  try {
+    if (payload.run_id != null || process.env.SHIPYARD_RUN_ID || process.env.SHIPYARD_RUN_STORE_DIR || scopedMarker.run_id) {
+      throw new Error('a ticket-run selector conflicts with the persisted epic marker');
+    }
+    const board = scopedMarker.board;
+    if (!board || fs.realpathSync(board) !== board || scopedMarker.epic_binding?.graph_dir !== board) {
+      throw new Error('the epic marker does not name its canonical graph');
+    }
+    for (const selector of [payload.graph_dir, payload.graph, process.env.SHIPYARD_GRAPH_DIR]) {
+      if (selector != null && selector !== '' && (typeof selector !== 'string' || fs.realpathSync(selector) !== board)) {
+        throw new Error('a graph selector conflicts with the persisted epic marker');
+      }
+    }
+    const binding = authenticateEpicBinding(board, scopedMarker.epic_binding);
+    if (binding.repository !== repositoryIdentity(cwd)) throw new Error('the epic marker names another repository');
+    for (const selector of [payload.epic_binding, process.env.SHIPYARD_EPIC_BINDING]) {
+      if (selector == null || selector === '') continue;
+      const selected = authenticateEpicBinding(board, selector);
+      if (selected.phase !== binding.phase || selected.lease_id !== binding.lease_id) {
+        throw new Error('an epic selector conflicts with the persisted epic marker');
+      }
+    }
+    scopedEpicView = readEpicView({ graphDir: board, epicBinding: binding });
+    if (!scopedEpicView.ok) throw new Error(scopedEpicView.reason);
+    if (scopedEpicView.outstandingEffects.length) {
+      pendingScope('the bound epic has outstanding effects to reconcile');
+    }
+    candidates = [{ file: path.join(board, 'delivery-front.json'), at: Date.parse(scopedEpicView.generatedAt),
+      front: { ...scopedEpicView.front, scope_tickets: scopedEpicView.observedIds, scope_fingerprint: scopedEpicView.relevantDigest } }];
+  } catch (error) { pendingScope(error.message); }
+} else if (process.env.SHIPYARD_EPIC_BINDING || payload.epic_binding != null) {
+  pendingScope('an authenticated session marker is required for independent epic delivery');
+} else if (scopedMode) {
   if (!requestedRunId) pendingScope('run_id is missing from the stop payload');
   let scoped;
   try {
+    if (scopedMarker?.run_id && [payload.run_id, process.env.SHIPYARD_RUN_ID]
+      .some(id => id && id !== requestedRunId)) throw new Error('a run selector conflicts with the persisted marker');
+    const markerGraph = scopedMarker?.board;
+    for (const selector of [payload.graph_dir, payload.graph, process.env.SHIPYARD_GRAPH_DIR]) {
+      if (selector && markerGraph && fs.realpathSync(selector) !== markerGraph) {
+        throw new Error('a graph selector conflicts with the persisted run marker');
+      }
+    }
     scoped = runWaker.readRun({
       run_id: requestedRunId,
       store_dir: process.env.SHIPYARD_RUN_STORE_DIR || scopedMarker?.store_dir,
-      graph_dir: process.env.SHIPYARD_GRAPH_DIR || scopedMarker?.board,
+      graph_dir: markerGraph || payload.graph_dir || payload.graph || process.env.SHIPYARD_GRAPH_DIR,
       worktree: payload.worktree || process.env.SHIPYARD_RUN_WORKTREE || scopedMarker?.worktree,
     });
   } catch (cause) {
@@ -543,8 +598,15 @@ if (scopedMode) {
   candidates = [scopedFront];
 } else {
   if (!sessionId) allow();
-  const marker = readMarker(cwd, sessionId);
+  const marker = scopedMarker;
   if (!marker) allow();
+  try {
+    const graph = marker.board || path.join(cwd, '.planning', 'graph');
+    if (requiresEpicBinding(graph, { includeWorktrees: true })
+        || graph !== cwd && requiresEpicBinding(cwd, { includeWorktrees: true })) {
+      pendingScope('the session needs an epic binding before the Stop hook can read this board');
+    }
+  } catch (error) { pendingScope(error.message); }
   if (marker.board !== undefined) {
     const board = typeof marker.board === 'string' ? marker.board : '';
     let real = null;
@@ -658,9 +720,10 @@ if (movedAny) {
   );
 }
 
-if (age !== null && age > RESYNC_MS) allow();  // the run ended; nothing to enforce
+if (epicMarker && age !== null && age > FRESH_MS && !front.fixpoint) pendingScope('the bound epic needs a fresh publication');
+if (!epicMarker && age !== null && age > RESYNC_MS) allow();
 
-if (age !== null && age > FRESH_MS) {
+if (!epicMarker && age !== null && age > FRESH_MS) {
   if (!liveWork) allow();
   verdict(
     `shipyard: the delivery board is ${mins} minutes old and the last sync showed live work ` +

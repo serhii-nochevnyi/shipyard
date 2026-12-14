@@ -125,7 +125,11 @@ function run(front, state, args = [], opts = {}) {
   const env = { ...process.env };
   for (const k of ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_CODE_ENTRYPOINT', 'SHIPYARD_GRAPH_DIR']) delete env[k];
   Object.assign(env, opts.env || {});
-  if (opts.bin) env.PATH = `${opts.bin}:${env.PATH}`;
+  if (opts.bin) {
+    env.PATH = `${opts.bin}:${env.PATH}`;
+    const preload = path.join(opts.bin, 'authority.cjs');
+    if (fs.existsSync(preload)) env.NODE_OPTIONS = `--require=${preload}`;
+  }
   const r = spawnSync('node', [SCRIPT, ...args], { cwd: dir, encoding: 'utf8', env, timeout: 60000 });
   return { code: r.status, out: (r.stdout || '') + (r.stderr || ''), dir };
 }
@@ -139,7 +143,11 @@ function runAsync(dir, args = [], opts = {}) {
   const env = { ...process.env };
   for (const k of ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_CODE_ENTRYPOINT', 'SHIPYARD_GRAPH_DIR']) delete env[k];
   Object.assign(env, opts.env || {});
-  if (opts.bin) env.PATH = `${opts.bin}:${env.PATH}`;
+  if (opts.bin) {
+    env.PATH = `${opts.bin}:${env.PATH}`;
+    const preload = path.join(opts.bin, 'authority.cjs');
+    if (fs.existsSync(preload)) env.NODE_OPTIONS = `--require=${preload}`;
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: dir, env });
     let stdout = '';
@@ -875,6 +883,15 @@ function stubGhRerun(dir, options = {}) {
   fs.mkdirSync(bin, { recursive: true });
   const rows = path.join(dir, 'rows.json');
   const log = path.join(dir, 'reruns.log');
+  const head = options.head || HEAD;
+  const runId = options.runId || 777;
+  const authorityHome = options.authorityHome || dir;
+  fs.writeFileSync(path.join(bin, 'authority.cjs'),
+    `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome)} });`);
+  const barrier = options.barrier
+    ? `touch ${JSON.stringify(options.barrier)}/"${'$'}{PWD##*/}"; ` +
+      `for tick in $(seq 1 200); do [ "$(ls -1 ${JSON.stringify(options.barrier)} | wc -l)" -ge 2 ] && break; sleep 0.01; done; `
+    : '';
   const rerunDelay = Number(options.rerunDelaySeconds) > 0
     ? `sleep ${Number(options.rerunDelaySeconds)}; ` : '';
   const journalFailure = options.journalDirectoryAfterRerun
@@ -882,8 +899,11 @@ function stubGhRerun(dir, options = {}) {
   fs.writeFileSync(path.join(bin, 'gh'),
     '#!/bin/sh\n' +
     'case "$1 $2" in\n' +
-    `  "pr checks") cat ${JSON.stringify(rows)}; exit 8 ;;\n` +
-    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${rerunDelay}${journalFailure}exit 0 ;;\n` +
+    `  "pr checks") ${barrier}cat ${JSON.stringify(rows)}; exit 8 ;;\n` +
+    '  "api repos/"*)\n' +
+    `    attempt=1; [ ! -s ${JSON.stringify(log)} ] || attempt=2\n` +
+    `    printf '{"id":${runId},"head_sha":"${head}","repository":{"id":42,"full_name":"acme/widgets"},"run_attempt":%s,"status":"completed","conclusion":"cancelled"}\\n' "$attempt"; exit 0 ;;\n` +
+    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${rerunDelay}${journalFailure}exit ${options.lostAck ? 1 : 0} ;;\n` +
     '  *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;\n' +
     'esac\n', { mode: 0o755 });
   const setRows = (r) => fs.writeFileSync(rows, JSON.stringify(r));
@@ -906,9 +926,9 @@ function stubGhSlowChecks(dir, delayMs) {
   return { bin, called: () => fs.existsSync(called) };
 }
 
-const cancelRow = (startedAt) => ({
+const cancelRow = (startedAt, runId = 777) => ({
   name: 'publish', state: 'CANCELLED', bucket: 'cancel', startedAt,
-  link: 'https://github.com/acme/widgets/actions/runs/777/job/1',
+  link: `https://github.com/acme/widgets/actions/runs/${runId}/job/1`,
 });
 
 test('a lone cancel is rerun once and journalled; a second cancel on the head is failing, no second rerun', () => {
@@ -1347,6 +1367,195 @@ test('a changed head resets accumulated wait time when check tallies are unchang
   assert.equal(rec.empty_windows, 1, 'a new head begins a fresh run of empty windows');
   assert.ok(rec.waited_s < 2, `new-head waited budget should be fresh, got ${rec.waited_s}s`);
   assert.equal(json.escalated.length, 0, 'old-head elapsed time cannot park the new head');
+});
+
+test('a remote rerun claim survives contention and a lost acknowledgement across graph roots', async () => {
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const a = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const b = project(ciOnly(), stateWith({ 'T-01-01': { ...subject, pr: 102, repo: 'ACME/Widgets' } }));
+  const barrier = path.join(a, 'barrier');
+  fs.mkdirSync(barrier);
+  const gh = stubGhRerun(a, { rerunDelaySeconds: 0.3, lostAck: true, barrier });
+  gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+  const args = ['--json', ...shortWait];
+  const options = { bin: gh.bin };
+  try {
+    const results = await Promise.all([runAsync(a, args, options), runAsync(b, args, options)]);
+    for (const result of results) assert.equal(result.code, 0, result.stderr);
+    for (const root of [a, b]) {
+      for (const file of ['ci-waits.json', 'delivery-log.jsonl']) {
+        fs.rmSync(path.join(root, '.planning', 'graph', file), { force: true });
+      }
+    }
+    const replay = asJson(null, null, shortWait, { dir: b, ...options });
+    assert.equal(replay.code, 0);
+    assert.deepEqual(gh.reruns(), ['777']);
+    const result = replay.json.watched[0].checks.rerun;
+    assert.equal(result.awaiting_rerun, '777');
+    assert.equal(result.error, undefined);
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('a remote rerun claim for the previous head leaves a new head eligible', () => {
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const nextHead = 'e'.repeat(40);
+  const a = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const b = project(ciOnly(), stateWith({ 'T-01-01': { ...subject, head_sha: nextHead } }));
+  try {
+    const first = stubGhRerun(a);
+    const second = stubGhRerun(b, { head: nextHead, runId: 778, authorityHome: a });
+    first.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+    second.setRows([cancelRow('2020-01-01T00:00:00Z', 778)]);
+    assert.equal(asJson(null, null, shortWait, { dir: a, bin: first.bin }).code, 0);
+    assert.equal(asJson(null, null, shortWait, { dir: b, bin: second.bin }).code, 0);
+    assert.deepEqual(first.reruns(), ['777']);
+    assert.deepEqual(second.reruns(), ['778']);
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('epic view waiter refreshes its explicit linked graph and ignores foreign publication and parks', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-wait-epic-')));
+  const main = path.join(root, 'main');
+  const linked = path.join(root, 'linked');
+  const graphIn = dir => path.join(dir, '.planning', 'graph');
+  const graph = graphIn(linked);
+  const scripts = path.dirname(SCRIPT);
+  const { execFileSync } = require('node:child_process');
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { authenticateEpicBinding, readEpicView } = require(path.join(scripts, 'front.cjs'));
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' });
+  const a = 'T-55-01';
+  const parked = 'T-55-02';
+  const b = 'T-56-01';
+  const tickets = {
+    [a]: { phase: 55, branch: 'ticket/a', epic: 'epic/a', declared_depends_on: [b] },
+    [parked]: { phase: 55, branch: 'ticket/parked', epic: 'epic/a' },
+    [b]: { phase: 56, branch: 'ticket/b', epic: 'epic/b' },
+  };
+  const foreign = path.join(root, 'foreign-progress');
+  const headRace = path.join(root, 'head-race');
+  const calls = path.join(root, 'gh-cwds');
+  const original = os.userInfo;
+  try {
+    os.userInfo = () => ({ homedir: root });
+    fs.mkdirSync(graphIn(main), { recursive: true });
+    git(main, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(graphIn(main), 'tickets.json'), JSON.stringify({ tickets: { [b]: tickets[b] } }));
+    git(main, 'add', '.planning/graph/tickets.json');
+    git(main, 'commit', '-qm', 'track main graph');
+    git(main, 'worktree', 'add', '-qb', 'linked-board', linked);
+    fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets }));
+    fs.writeFileSync(path.join(linked, '.planning', 'config.json'), JSON.stringify({
+      git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false, integration_mode: 'direct-to-main' },
+    }));
+    const controller = createRunController({ storeDir: path.join(graph, 'runs') });
+    const epic = controller.beginEpic(bindEpic({ graphDir: graph, phase: 55 }));
+    controller.beginEpic(bindEpic({ graphDir: graph, phase: 56 }));
+    controller.updateEpic(epic.binding, cp => { cp.parks[parked] = { reason: 'owned park' }; });
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'authority.cjs'),
+      `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(root)} });`);
+    const pr = { number: 101, state: 'OPEN', title: a, headRefName: 'ticket/a', baseRefName: 'main',
+      headRefOid: HEAD, baseRefOid: 'd'.repeat(40), url: 'https://github.com/acme/widgets/pull/101' };
+    fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { digest } = require(${JSON.stringify(path.join(scripts, 'wait-events.cjs'))});
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify([process.cwd(), args]) + '\\n');
+const write = value => process.stdout.write(value);
+const operation = args.slice(0, 2).join(' ');
+function checks() {
+  const race = ${JSON.stringify(headRace)};
+  if (fs.existsSync(race)) {
+    const stage = fs.readFileSync(race, 'utf8');
+    if (stage === 'settlement-observed') {
+      fs.unlinkSync(race);
+      return write('[{"name":"Tests","state":"SUCCESS","bucket":"pass"}]');
+    }
+    if (stage === 'cancellation-observed') {
+      const stateFile = path.join(${JSON.stringify(graph)}, 'delivery-state.json');
+      const metaFile = path.join(${JSON.stringify(graph)}, 'delivery-state-meta.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      const id = ${JSON.stringify(a)};
+      state[id].head_sha = meta.observation_projection.tickets[id].head = 'e'.repeat(40);
+      const stateBody = JSON.stringify(state);
+      meta.binding.state_digest = digest(stateBody);
+      meta.binding.observation_digest = digest(meta.observation_projection);
+      fs.writeFileSync(stateFile, stateBody);
+      fs.writeFileSync(metaFile, JSON.stringify(meta));
+      fs.unlinkSync(race);
+      return write(${JSON.stringify(JSON.stringify([cancelRow('2020-01-01T00:00:00Z')]))});
+    }
+    fs.writeFileSync(race, stage + '-observed');
+  }
+  write('[{"name":"Tests","state":"IN_PROGRESS","bucket":"pending"}]');
+}
+if (operation === 'pr list') write(JSON.stringify(args.includes('--head') ? [] : [${JSON.stringify(pr)}]));
+else if (operation === 'pr checks') checks();
+else if (operation === 'repo view') write('{"owner":{"login":"acme"},"name":"widgets"}');
+else if (args[1]?.endsWith('/pulls/101')) write(JSON.stringify({ state: 'open', head: { sha: 'e'.repeat(40) } }));
+else if (args[1]?.endsWith('/branches')) write('main\\nticket/a\\n' + (fs.existsSync(${JSON.stringify(foreign)}) ? 'ticket/b\\n' : ''));
+else if (args[1]?.includes('/compare/')) write('0');
+else if (args[1]?.endsWith('/reviews')) write('[]');
+else process.exit(1);
+`, { mode: 0o755 });
+    const opts = { dir: main, bin };
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, NODE_OPTIONS: `--require=${path.join(bin, 'authority.cjs')}` };
+    const args = ['--graph', graph, '--epic-binding', JSON.stringify(epic.binding)];
+    const missingPublication = asJson(null, null, args, opts);
+    assert.equal(missingPublication.code, 3);
+    assert.match(missingPublication.json.refusal, /needs recovery/);
+    const sync = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args, '--parked', `${a},${parked}`],
+      { cwd: main, env, encoding: 'utf8' });
+    assert.equal(sync.status, 0, sync.stderr || sync.stdout);
+    const first = readEpicView({ graphDir: graph, epicBinding: authenticateEpicBinding(graph, epic.binding) });
+    assert.equal(first.ok, true, first.reason);
+    assert.deepEqual(first.front.waiting.ci, [a]);
+    assert.deepEqual(first.front.parked.blocked, [parked]);
+    const noBinding = asJson(null, null, ['--graph', graph], opts);
+    assert.equal(noBinding.code, 3);
+    assert.match(noBinding.json.refusal, /authenticated epic binding/);
+    fs.writeFileSync(foreign, '');
+    const waited = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    assert.equal(waited.code, 0, JSON.stringify(waited.json));
+    assert.equal(waited.json.timed_out, true);
+    assert.deepEqual(waited.json.watched.map(row => row.id), [a]);
+    const checkpoint = controller.readEpic(bindEpic({ graphDir: graph, phase: 55 })).checkpoint;
+    assert.deepEqual(Object.keys(checkpoint.parks), [parked]);
+    assert.equal(checkpoint.wait.ci_window.status, 'timed_out');
+    assert.equal(checkpoint.wait.ci_tickets[a].empty_windows, 1);
+    assert.equal(waits(linked), null);
+    assert.equal(waitEvents(linked), null);
+    const updated = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-state.json'), 'utf8'));
+    assert.equal(updated[b].status, 'branched');
+    assert.equal(fs.existsSync(path.join(graphIn(main), 'delivery-state-meta.json')), false);
+    fs.writeFileSync(headRace, 'cancellation');
+    const changed = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    assert.equal(changed.code, 0, JSON.stringify(changed.json));
+    assert.equal(changed.json.interrupted, true, JSON.stringify(changed.json));
+    const reset = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args],
+      { cwd: main, env, encoding: 'utf8' });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+    fs.writeFileSync(headRace, 'settlement');
+    const stale = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    assert.equal(stale.code, 3, JSON.stringify(stale.json));
+    assert.match(stale.json.refusal, /live pull request differs from the committed wait target/);
+    const requests = fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(requests.every(([cwd]) => cwd === linked), JSON.stringify(requests));
+    assert.ok(requests.every(([, args]) => args[0] !== 'run' || args[1] !== 'rerun'));
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 done();
