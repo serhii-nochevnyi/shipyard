@@ -74,10 +74,13 @@ const OWNER_REPO = REPO || '{owner}/{repo}';
 // a human reading the record rather than a round servicing it.
 const sinceHead = !argv.includes('--no-since-head');
 
-if (require.main === module && (!['reinit', 'unresolved', 'status', 'feedback', 'resolve'].includes(cmd) || !Number.isInteger(pr) || pr <= 0)) {
-  console.error('usage: reviewers.cjs <reinit|unresolved|feedback|status> <pr-number> [--json] [--force] [--repo owner/name]\n' +
-                '                        feedback [--no-since-head]   (default: only what was said since the head commit)\n' +
-                '       reviewers.cjs resolve <pr-number> <threadId> [<threadId> ...] [--repo owner/name]');
+if (require.main === module && (!['reinit', 'request', 'comment', 'reply', 'unresolved', 'status', 'feedback', 'resolve'].includes(cmd) || !Number.isInteger(pr) || pr <= 0)) {
+  console.error('usage: reviewers.cjs <reinit|unresolved|feedback|status> <pr> [--json] [--repo owner/name]\n' +
+                '       reviewers.cjs request <pr> --reviewer <login>\n' +
+                '       reviewers.cjs comment <pr> --body <text>\n' +
+                '       reviewers.cjs reply <pr> --comment <id> --body <text>\n' +
+                '       reviewers.cjs resolve <pr> <threadId> [<threadId> ...]\n' +
+                '       Protected writes require --graph <path> and --duty <selector> or a bound publish reinit.');
   process.exit(2);
 }
 
@@ -320,13 +323,13 @@ if (cmd === 'status') {
   process.exit(0);
 }
 
-if (cmd === 'reinit') {
+function legacyReinit(context) {
   const changedFiles = ghJson(['pr', 'view', String(pr), ...REPO_ARG, '--json', 'files'], null);
   if (changedFiles && Array.isArray(changedFiles.files) && changedFiles.files.length
       && changedFiles.files.every(file => isDevelopmentArtifact(file.path))) {
     report({ pr, coderabbit: { requested: false }, copilot: { requested: false },
       lines: ['Development artifacts are excluded from review requests.'] });
-    process.exit(0);
+    return;
   }
   const a = prActivity();
   const lines = [];
@@ -338,7 +341,7 @@ if (cmd === 'reinit') {
   const shouldAsk = force || a.lastRequest === 0 || a.lastCodeRabbit > a.lastRequest;
   if (shouldAsk) {
     // tolerated: a repo that rejects PR comments must not abort the babysit round
-    const posted = gh(['pr', 'comment', String(pr), ...REPO_ARG, '--body', REVIEW_MARKER], { tolerate: true });
+    const posted = context.write(['pr', 'comment', String(pr), ...REPO_ARG, '--body', REVIEW_MARKER], { tolerate: true });
     if (typeof posted === 'string') {
       result.coderabbit = { requested: true, reason: force ? 'forced' : a.lastRequest === 0 ? 'first request' : 'bot responded to the previous request' };
       lines.push(`PR #${pr}: requested CodeRabbit full review`);
@@ -351,7 +354,7 @@ if (cmd === 'reinit') {
     lines.push(`PR #${pr}: CodeRabbit request skipped — the previous one is still unanswered${a.lastCodeRabbit === 0 ? ' (CodeRabbit has never responded on this PR — is it installed?)' : ''}`);
   }
 
-  const copilot = gh(
+  const copilot = context.write(
     ['api', '-X', 'POST', `repos/${OWNER_REPO}/pulls/${pr}/requested_reviewers`,
      '-f', `reviewers[]=${COPILOT_BOT}`],
     { tolerate: true }
@@ -366,37 +369,312 @@ if (cmd === 'reinit') {
   }
 
   report(result);
-  process.exit(0);
+  return;
 }
 
-// cmd === 'resolve' — mark threads resolved by their GraphQL node id.
-//
-// This exists because "resolve the thread" was an instruction with no tool
-// behind it: the ids were not in the payload, and assembling the mutation by
-// hand is the kind of step that quietly does not happen. A thread answered but
-// left open is indistinguishable, to every counter downstream, from a thread
-// ignored — the merge gate refuses on it and the guard re-serves the same PR.
-if (cmd === 'resolve') {
-  const ids = argv.slice(2).filter((a) => !a.startsWith('--') && a !== String(pr) && argv[argv.indexOf(a) - 1] !== '--repo');
-  if (!ids.length) {
-    console.error('reviewers: resolve needs at least one threadId (get them from `reviewers.cjs unresolved <pr>`)');
-    process.exit(2);
+function mutationOptions() {
+  const values = { threads: [] };
+  const expected = new Set(['--repo', '--graph', '--ticket', '--duty', '--effect', '--reviewer', '--comment', '--body',
+    '--json', '--force', '--observe']);
+  for (let i = 2; i < argv.length; i++) {
+    const key = argv[i];
+    if (cmd === 'resolve' && !key.startsWith('--') && /^[A-Za-z0-9_+/=-]+$/.test(key)) {
+      values.threads.push(key);
+      continue;
+    }
+    if (!expected.delete(key)) throw new Error('an unsupported or repeated reviewer option was supplied');
+    if (['--json', '--force', '--observe'].includes(key)) values[key.slice(2)] = true;
+    else {
+      const value = argv[++i];
+      if (!value || key !== '--body' && value.startsWith('--')) throw new Error(`${key} requires a value`);
+      values[key.slice(2)] = value;
+    }
   }
-  const done = [];
-  const failed = [];
-  for (const id of ids) {
-    const out = gh([
-      'api', 'graphql',
-      '-f', 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}',
-      '-f', `id=${id}`,
-    ], { tolerate: true });
-    if (typeof out === 'string' && /"isResolved"\s*:\s*true/.test(out)) done.push(id);
-    else failed.push({ id, error: typeof out === 'string' ? out.trim().slice(0, 160) : out.error });
+  if (values.effect && values.duty || (values.effect || values.duty) && !values.graph
+      || values.effect && !values.effect.startsWith('publish-')
+      || values.duty && !/^duty-[a-f0-9-]{36}$/.test(values.duty)
+      || values.observe && !values.effect) throw new Error('reviewer effect and duty selectors require their explicit bound graph');
+  if (cmd === 'resolve' && (!values.threads.length || new Set(values.threads).size !== values.threads.length)
+      || cmd === 'request' && !/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(values.reviewer || '')
+      || cmd === 'reply' && !/^[1-9]\d*$/.test(values.comment || '')
+      || ['comment', 'reply'].includes(cmd) && (!values.body?.trim() || Buffer.byteLength(values.body) > 32768
+        || values.body.includes('<!-- shipyard-review:'))) throw new Error('the reviewer action has invalid or incomplete inputs');
+  return values;
+}
+
+function reviewerEffects(options) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { createRunController, runEffectCommand, digest } = require('./run-controller.cjs');
+  const { bindingReference, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
+  const crypto = require('node:crypto');
+  const env = { ...process.env, GH_HOST: 'github.com' };
+  const repo = targetRepository();
+  if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('the reviewer pull request repository is unavailable');
+  delete env.GH_REPO;
+  const repoArgs = ['--repo', repo];
+  const raw = (_file, args) => execFileSync('gh', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 30000, maxBuffer: 16 * 1024 * 1024 }).trim();
+  const api = args => JSON.parse(raw('gh', args));
+  const live = livePullRequest(raw, repo, pr);
+  const subject = { repo, number: pr, branch: live.head.ref, head: live.head.sha, base: live.base.ref, baseOid: live.base.sha };
+  checkPullRequest(live, subject);
+  const controller = createRunController();
+  const lookup = remote => controller.lookupReviewerTarget({ ...subject, title: remote.title, body: remote.body });
+  const selected = lookup(live);
+  const reload = () => checkPullRequest(livePullRequest(raw, repo, pr), subject);
+  let owner, kind, id = options.effect || options.duty, runner, graphDir, reference;
+  if (selected.status !== 'legacy' || id) {
+    if (selected.status !== 'protected') throw new Error('the reviewer effect has no unambiguous protected PR owner');
+    reference = !id && cmd === 'reinit' && !env.SHIPYARD_EPIC_BINDING
+      ? controller.sentinelReviewBinding(subject)
+      : bindingReference({}, env);
+    graphDir = options.graph ? fs.realpathSync(options.graph) : selected.protection.identity.graph_dir;
+    if (graphDir !== selected.protection.identity.graph_dir) throw new Error('the reviewer graph differs from the protected PR owner');
+    owner = controller.attachEpic(graphDir, reference, { publication: true });
+    if (!id && cmd === 'reinit') id = 'review-' + digest([repo.toLowerCase(), pr, subject.head]);
+    if (!id) throw new Error('a protected reviewer mutation requires its current member duty');
+    const reservation = controller.reviewerReservation(owner, { ...subject, id, action: cmd });
+    kind = reservation.kind;
+    if (!options.effect && !options.duty && kind !== 'review-rerequest') {
+      throw new Error('an unbound reviewer command cannot use another protected effect');
+    }
+    if (options.ticket && reservation.claim.operation.details.ticket !== options.ticket) {
+      const state = require('./run-store.cjs').createGraphRunStore(graphDir).read();
+      const epic = state.epics[require('./run-store.cjs').epicKey(reference)];
+      if (epic?.checkpoint.recovery.admission?.attempts[id]?.ticket !== options.ticket) {
+        throw new Error('the requested ticket differs from the reviewer duty');
+      }
+    }
+    if (kind === 'ticket-publish') {
+      const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries[reservation.claim.operation.details.ticket];
+      if (ledger?.number !== pr || ledger.head !== subject.branch || ledger.repo?.toLowerCase() !== repo.toLowerCase()) {
+        throw new Error('reviewer reinit has no exact committed publication ledger');
+      }
+    }
+    env.SHIPYARD_EPIC_BINDING = JSON.stringify(reference);
   }
-  // Report failures loudly: a half-resolved round that reads as success is how
-  // the merge gate ends up refusing on work the run believed it had finished.
-  console.log(JSON.stringify({ pr, resolved: done.length, failed }, null, 2));
-  process.exit(failed.length ? 1 : 0);
+  const actionDigest = digest([cmd, repo.toLowerCase(), pr, subject.head, subject.base, subject.baseOid,
+    options.threads, options.reviewer ?? null, options.comment ?? null, options.body ?? null, force]);
+  let legacy = { digest: actionDigest, steps: {} };
+  const child = kind === 'ticket-publish';
+  const review = (callback, mutate = false) => {
+    if (!owner) {
+      if (mutate && lookup(reload()).status !== 'legacy') {
+        throw new Error('the reviewer pull request now requires its current epic owner');
+      }
+      return callback(legacy, { mode: 'active' });
+    }
+    const change = (claim, context) => {
+      if (claim.epoch !== context.epoch && kind === 'review-rerequest' || mutate && context.mode !== 'active') {
+        throw new Error('the current reviewer authority can only reconcile observations');
+      }
+      if (claim.status !== 'linked' && !claim.progress?.review?.complete) throw new Error('the reviewer effect is no longer linked');
+      claim.progress ??= {};
+      claim.progress.review ??= { digest: actionDigest, steps: {} };
+      const entry = claim.progress.review;
+      if (entry.digest !== actionDigest) throw new Error('the reviewer selector was already bound to another action or input');
+      return callback(entry, context);
+    };
+    if (kind === 'review-rerequest') {
+      return controller.stagedEffect(owner, id, kind, (claim, context) => {
+        if (claim.submitter_pid !== process.ppid) throw new Error('the Sentinel review submitter changed');
+        return change(claim, context);
+      });
+    }
+    if (!child && !runner) {
+      return controller.stagedEffect(owner, id, kind, (claim, context) => {
+        if (claim.status !== 'settled' || !claim.progress?.review?.complete) throw new Error('a reviewer action needs a live effect runner');
+        return change(claim, context);
+      });
+    }
+    return controller.withEffectRunner(owner, id, kind, runner, change, { mutate, child });
+  };
+  const submit = args => {
+    if (!owner || child || kind === 'review-rerequest') {
+      review(() => {}, true);
+      return raw('gh', args);
+    }
+    return runEffectCommand('gh', args, { cwd: process.cwd(), env,
+      grant: { graphDir, reference, id, action: kind, runner },
+      authorize(group) {
+        controller.withEffectRunner(owner, id, kind, runner, claim => { claim.runner.group = group; }, { mutate: true });
+      },
+    });
+  };
+  const pages = endpoint => {
+    const result = api(['api', endpoint, '--paginate', '--slurp']);
+    if (!Array.isArray(result) || !result.length || result.some(page => !Array.isArray(page))) {
+      throw new Error('complete reviewer feedback is unreadable');
+    }
+    return result.flat();
+  };
+  const issueComments = () => pages(`repos/${repo}/issues/${pr}/comments`);
+  const prComments = () => pages(`repos/${repo}/pulls/${pr}/comments`);
+  const prReviews = () => pages(`repos/${repo}/pulls/${pr}/reviews`);
+  const permitted = () => !options.observe && review((_entry, context) => context.mode === 'active');
+  async function stage(key, { baseline = () => null, observe, submitArgs, skip = () => false, optional = false }) {
+    const existing = review(entry => structuredClone(entry.steps[key]));
+    if (existing?.done) return existing.result;
+    let pending = existing;
+    if (!pending) {
+      const initial = baseline();
+      if (skip(initial)) {
+        review(entry => { entry.steps[key] = { done: true, result: false }; });
+        return false;
+      }
+      if (!permitted()) return null;
+      pending = { before: initial, marker: `<!-- shipyard-review:${crypto.randomUUID()} -->` };
+      review(entry => { entry.steps[key] = pending; }, true);
+    }
+    if (!observe(pending)) {
+      if (!permitted()) return null;
+      reload();
+      if (!observe(pending)) {
+        try { await submit(submitArgs(pending)); }
+        catch (error) {
+          const message = error.stderr?.toString().trim() || error.message;
+          if (!optional || !/\(HTTP (?:403|404|422)\)/.test(message)) throw error;
+          if (!observe(pending)) {
+            review(entry => { entry.steps[key] = { ...pending, done: true, result: false, error: message.slice(0, 512) }; });
+            return false;
+          }
+        }
+      }
+      if (!observe(pending)) throw new Error('the reviewer mutation has no verified live result');
+    }
+    review(entry => { entry.steps[key] = { ...pending, done: true, result: true }; });
+    return true;
+  }
+  const targetedComment = (list, parent = null) => record => {
+    const matches = list().filter(comment => typeof comment.body === 'string'
+      && comment.body.split('\n').includes(record.marker));
+    if (matches.length > 1 || matches.some(comment => parent !== null && comment.in_reply_to_id !== parent)) {
+      throw new Error('reviewer comment identity is ambiguous or has the wrong parent');
+    }
+    return matches.length === 1;
+  };
+  async function requestReviewer(login, optional = false) {
+    const isLogin = row => row?.login?.toLowerCase() === login.toLowerCase();
+    const reviewed = () => prReviews().filter(row => isLogin(row.user) && row.commit_id === subject.head).map(row => row.id);
+    return stage('request', {
+      optional,
+      baseline: reviewed,
+      observe: ({ before }) => {
+        const requested = api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]);
+        if (!Array.isArray(requested?.users) || requested.users.some(row => typeof row?.login !== 'string')) {
+          throw new Error('the current requested reviewers are unreadable');
+        }
+        return requested.users.some(isLogin) || reviewed().some(request => request != null && !before.includes(request));
+      },
+      submitArgs: () => ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`, '-f', `reviewers[]=${login}`],
+    });
+  }
+  function loadThread(id) {
+    const [owner, name] = repo.split('/');
+    const query = 'query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number headRefOid repository{nameWithOwner}}}}}';
+    const result = api(['api', 'graphql', '-f', `query=${query}`, '-f', `id=${id}`]);
+    const thread = result?.data?.node;
+    const remote = thread?.pullRequest;
+    if (result?.errors || thread?.id !== id || typeof thread.isResolved !== 'boolean'
+        || remote?.number !== pr || remote.headRefOid !== subject.head || remote.repository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('the review thread is not on the verified pull request and head');
+    }
+    return thread.isResolved;
+  }
+  async function execute() {
+    review(() => {});
+    if (cmd === 'reinit') {
+      const files = pages(`repos/${repo}/pulls/${pr}/files`);
+      if (files.length && files.every(file => typeof file.filename === 'string' && isDevelopmentArtifact(file.filename))) {
+        return { pr, coderabbit: { requested: false }, copilot: { requested: false }, lines: ['Development artifacts are excluded from review requests.'] };
+      }
+      const codeRabbit = await stage('coderabbit', {
+        optional: true,
+        baseline: () => {
+          const comments = issueComments();
+          return {
+            lastRequest: latest(comments.filter(comment => comment.body?.includes(REVIEW_MARKER)), row => row.created_at),
+            lastBot: Math.max(latest(comments.filter(row => isCodeRabbit(row.user?.login)), row => row.created_at),
+              latest(prReviews().filter(row => isCodeRabbit(row.user?.login)), row => row.submitted_at)),
+          };
+        },
+        skip: ({ lastRequest, lastBot }) => !force && lastRequest > 0 && lastBot <= lastRequest,
+        observe: targetedComment(issueComments),
+        submitArgs: ({ marker }) => ['pr', 'comment', String(pr), ...repoArgs, '--body', `${REVIEW_MARKER}\n\n${marker}`],
+      });
+      const copilot = await requestReviewer(COPILOT_BOT, true);
+      const errors = review(entry => ({ coderabbit: entry.steps.coderabbit?.error, copilot: entry.steps.request?.error }));
+      const summary = (name, success, error) => `PR #${pr}: ${name} request ${error || (success ? 'verified' : 'skipped or pending')}`;
+      return { pr, coderabbit: { requested: codeRabbit === true, ...(errors.coderabbit ? { error: errors.coderabbit } : {}) },
+        copilot: { requested: copilot === true, ...(errors.copilot ? { error: errors.copilot } : {}) },
+        pending: codeRabbit === null || copilot === null,
+        lines: [summary('CodeRabbit', codeRabbit, errors.coderabbit), summary('Copilot', copilot, errors.copilot)] };
+    }
+    if (cmd === 'request') return { pr, pending: await requestReviewer(options.reviewer) === null };
+    if (cmd === 'resolve') {
+      for (const id of options.threads) loadThread(id);
+      let resolved = 0;
+      for (const id of options.threads) {
+        const result = await stage(id, {
+          observe: () => loadThread(id),
+          submitArgs: () => ['api', 'graphql', '-f',
+            'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}', '-f', `id=${id}`],
+        });
+        if (result) resolved++;
+      }
+      return { pr, resolved, failed: [], pending: resolved !== options.threads.length };
+    }
+    const parent = cmd === 'reply' ? Number(options.comment) : null;
+    if (parent !== null && !prComments().some(row => row.id === parent && !row.in_reply_to_id)) {
+      throw new Error('the reply parent is not a root comment on the verified PR');
+    }
+    const sent = await stage(cmd, {
+      observe: parent === null ? targetedComment(issueComments) : targetedComment(prComments, parent),
+      submitArgs: ({ marker }) => parent === null
+        ? ['pr', 'comment', String(pr), ...repoArgs, '--body', `${options.body}\n\n${marker}`]
+        : ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/comments/${parent}/replies`, '-f', `body=${options.body}\n\n${marker}`],
+    });
+    return { pr, pending: sent === null };
+  }
+  return async () => {
+    if (owner && !child && kind !== 'review-rerequest') ({ runner } = controller.acquireEffectRunner(owner, id, kind));
+    try {
+      if (!owner && cmd === 'reinit') {
+        legacyReinit({ write(args) {
+          reload();
+          review(() => {}, true);
+          return gh(args.map(value => value.replace('{owner}/{repo}', repo)).concat(
+            args[0] === 'pr' && !args.includes('--repo') ? repoArgs : []), { tolerate: true });
+        } });
+        return null;
+      }
+      const retained = review(entry => entry.complete ? structuredClone(entry.result) : null);
+      if (retained) return retained;
+      const result = await execute();
+      if (!result.pending) {
+        reload();
+        review((entry, context) => {
+          entry.complete = true;
+          entry.result = result;
+          if (owner && !child && kind !== 'review-rerequest') context.settle({ pr, head: subject.head, action: cmd });
+        });
+      }
+      return result;
+    } finally { if (runner) controller.releaseEffectRunner(owner, id, kind, runner); }
+  };
+}
+
+if (['reinit', 'request', 'comment', 'reply', 'resolve'].includes(cmd)) {
+  Promise.resolve().then(() => reviewerEffects(mutationOptions())()).then(result => {
+    if (!result) return;
+    if (cmd === 'reinit') report(result);
+    else console.log(JSON.stringify(result, null, 2));
+  }).catch(error => {
+    console.error(`reviewers: ${error.stderr?.toString().trim() || error.message}`);
+    process.exitCode = 1;
+  });
+  return;
 }
 
 // cmd === 'unresolved' | 'feedback'

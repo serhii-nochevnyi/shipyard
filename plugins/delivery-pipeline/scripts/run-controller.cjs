@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const contract = require('./run-contract.cjs');
 const { createPhaseIdentity, createTicketIdentity } = require('./run-scope.cjs');
 const { GIT_SCOPE_KEYS, repositoryIdentity } = require('./architecture-target.cjs');
@@ -26,6 +26,7 @@ const TERMINAL_STATES = new Set(['completed', 'failed']);
 const EPIC_TRANSITIONS = Object.freeze({ legacy: 'draining', draining: 'active', active: 'rollback', rollback: 'legacy' });
 const epicScopes = new WeakMap();
 const effectTargets = new WeakMap();
+const STAGED_ACTIONS = new Set(['ticket-publish', 'aggregate-create', 'aggregate-ready', 'review-fix', 'finalize', 'review-rerequest']);
 const RECONCILABLE_PR_ACTIONS = new Set(['merge', 'retarget', 'review-rerequest']);
 
 function object(value) {
@@ -378,7 +379,7 @@ function bindEpic({ graphDir, phase: inputPhase, membership } = {}) {
   return binding;
 }
 
-function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, managedWorktree } = {}) {
+function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, managedWorktree, relatedBranches = [] } = {}) {
   const checkout = fs.realpathSync(safeString(worktree, 'worktree', { whitespace: true, max: 2048 }));
   const repository = executionRepository(checkout);
   const resources = [];
@@ -409,6 +410,7 @@ function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, 
     }
     resources.push(resource(repository, 'worktree', managed));
   }
+  resources.push(...relatedBranches.map(value => resource(repository, 'ref', canonicalRef(value, 'related branch'))));
   if (!resources.length) refuse('EFFECT_TARGET_UNKNOWN', 'the effect has no verified mutation target');
   const binding = Object.freeze({});
   effectTargets.set(binding, { repository, ticket: ticketId, graphBranch, branch: branchRef,
@@ -430,6 +432,22 @@ function bindRemotePrTarget({ repo, number, branch, ticket, canonicalBranch = br
   ]);
   const binding = Object.freeze({});
   effectTargets.set(binding, { repository, ticket: ticketId, branch: branchRef, graphBranch, resources });
+  return binding;
+}
+
+function bindRemoteRefTarget({ repo, branch, ticket, relatedBranches = [] }) {
+  if (!REPO_SLUG.test(repo || '')) refuse('EFFECT_TARGET_UNKNOWN', 'the remote repository is unknown');
+  const repository = `github:${repo.toLowerCase()}`;
+  const branchRef = canonicalRef(branch, 'remote branch');
+  const ticketId = ticket === undefined ? null : canonicalTicket(ticket);
+  const binding = Object.freeze({});
+  effectTargets.set(binding, { repository, ticket: ticketId, branch: branchRef, graphBranch: branchRef,
+    resources: distinctResources([
+      resource(repository, 'ref', branchRef),
+      ...relatedBranches.map(ref => resource(repository, 'ref', canonicalRef(ref, 'related branch'))),
+      ...(ticketId ? [resource(repository, 'ticket', ticketId)] : []),
+    ]),
+  });
   return binding;
 }
 
@@ -504,7 +522,9 @@ function targetProtection(shared, target) {
 }
 
 function sameIntent(left, right) {
-  return left && right && left.fingerprint === right.fingerprint && left.epoch === right.epoch
+  return left && right && (left.fingerprint === right.fingerprint
+    || STAGED_ACTIONS.has(left.operation.action) && left.fingerprint === right.original_fingerprint
+      && stable(left.operation) === stable(right.operation)) && left.epoch === right.epoch
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
@@ -597,15 +617,29 @@ function createRunController(options = {}) {
     return record;
   }
 
-  function attachEpic(graphDir, reference) {
-    const verified = require('./front.cjs').authenticateEpicBinding(graphDir, reference);
+  function attachEpic(graphDir, reference, { publication = false } = {}) {
+    let verified;
+    if (publication) {
+      try { verified = typeof reference === 'string' ? JSON.parse(reference) : reference; }
+      catch { refuse('EPIC_OWNER_REQUIRED', 'the publication binding is malformed'); }
+      const graph = fs.realpathSync(graphDir);
+      if (!object(verified) || verified.graph_dir !== graph || verified.repository !== repositoryIdentity(graph)
+          || !Number.isSafeInteger(verified.phase) || !Number.isSafeInteger(verified.epoch)
+          || typeof verified.lease_id !== 'string') {
+        refuse('EPIC_OWNER_REQUIRED', 'the publication binding must name the canonical graph, phase and owner epoch');
+      }
+    } else {
+      verified = require('./front.cjs').authenticateEpicBinding(graphDir, reference);
+    }
     const scope = scopeFor(bindEpic({ graphDir, phase: verified.phase }));
     return graphStore(scope).transact((state, now) => {
       const current = epicRecord(state, scope);
       const session = { scope, owner_id: current?.owner.owner_id, lease_id: verified.lease_id, epoch: verified.epoch };
       const record = currentEpic(state, session, now);
       checkProtection(effects().read(), scope, record);
-      if (record.mode !== 'active') refuse('EFFECT_HELD', 'the epic does not admit Sentinel effects');
+      if (record.owner.heartbeat_at > now || record.requested_mode || (!publication && record.mode !== 'active')) {
+        refuse('EFFECT_HELD', 'the epic does not admit effects through this binding');
+      }
       const owner = Object.freeze({ ...clone(scope.identity), lease_id: verified.lease_id, epoch: verified.epoch });
       epicOwners.set(owner, session);
       return owner;
@@ -707,7 +741,7 @@ function createRunController(options = {}) {
     return marker;
   }
 
-  function readMergeHandoff(binding, parent, child) {
+  function readMergeHandoff(binding, parent, child, { publication = false } = {}) {
     return withEpicOwner(binding, (record, scope) => {
       const shared = effects().read();
       checkProtection(shared, scope, record);
@@ -716,7 +750,7 @@ function createRunController(options = {}) {
       const handoff = record.checkpoint.handoff[id];
       const source = handoff?.parent;
       const member = record.members.find(row => row.ticket === id);
-      if (record.mode !== 'active' || !member || handoff?.status !== 'verified' || source?.ticket !== id
+      if ((!publication && record.mode !== 'active') || !member || handoff?.status !== 'verified' || source?.ticket !== id
           || member.repository !== `github:${handoff.repository}` || member.epic !== `refs/heads/${handoff.epic}`
           || !Number.isSafeInteger(source.number) || source.number < 1 || typeof source.branch !== 'string'
           || !validOid(source.headOid) || !validOid(handoff.landingOid) || !validOid(handoff.targetOid)
@@ -800,6 +834,58 @@ function createRunController(options = {}) {
       ? { status: 'hold' } : protection;
   }
 
+  function lookupReviewerTarget({ repo, number, branch, base, title, body }) {
+    const target = verifiedTarget(bindRemotePrTarget({ repo, number, branch, relatedBranches: [base] }));
+    const shared = effects().read();
+    for (const protection of Object.values(shared.protections)) {
+      const ownedTickets = protection.targets.filter(entry => entry.repository === target.repository && entry.kind === 'ticket');
+      if (!ownedTickets.length) continue;
+      const graphDir = protection.identity.graph_dir;
+      const epic = createGraphRunStore(graphDir).read().epics[epicKey(protection.identity)];
+      if (!epic || epic.owner.epoch !== protection.epoch || epic.owner.lease_id !== protection.lease_id) {
+        return { status: 'hold' };
+      }
+      const stateFile = path.join(graphDir, 'delivery-state.json');
+      let state = {};
+      try {
+        const stat = fs.lstatSync(stateFile);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024) return { status: 'hold' };
+        const data = JSON.parse(fs.readFileSync(stateFile, { encoding: 'utf8', flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }));
+        if (!object(data)) return { status: 'hold' };
+        state = data.tickets || data;
+      } catch (error) {
+        if (error.code !== 'ENOENT') return { status: 'hold' };
+      }
+      const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries;
+      for (const item of ownedTickets) {
+        const ticket = item.value;
+        const row = state[ticket];
+        const entry = ledger[ticket];
+        if (row?.pr === number || row?.pr_binding?.number === number
+            || entry?.number === number && (!entry.repo || entry.repo.toLowerCase() === repo.toLowerCase())
+            || branch.startsWith(`ticket/${ticket}-`) || title?.startsWith(`${ticket}:`)
+            || body?.split('\n', 1)[0] === `Ticket: ${ticket}`) target.resources.push(item);
+      }
+    }
+    const result = targetProtection(shared, target);
+    if (result.status === 'legacy' && outstandingEffects(shared, target.resources).length) return { status: 'hold' };
+    return result;
+  }
+
+  function assertTargetOwner(binding, targetBinding) {
+    const target = verifiedTarget(targetBinding);
+    return withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      const actual = targetProtection(shared, target);
+      if (actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key
+          || !memberAllowsTarget(record.members, target)) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'the verified target is outside the current epic owner');
+      }
+      return viewEpic(scope, record);
+    });
+  }
+
   function effectScope(binding) {
     const session = epicOwners.get(binding);
     return { session, scope: session?.scope || scopeFor(binding) };
@@ -820,7 +906,30 @@ function createRunController(options = {}) {
     return { local: clone(record?.checkpoint.intents[key] || null), claim: clone(effects().read().intents[key] || null) };
   }
 
-  function reserveEffect(binding, { intentId, target: targetBinding, action, head, base, details = {}, resumePrepared = false } = {}) {
+  function assertLegacyEffect(binding, id) {
+    return withEffectOwner(binding, (scope, record, current) => {
+      const shared = effects().read();
+      const claim = shared.intents[intentKey(scope.identity, id)];
+      if (record || current && current.mode !== 'legacy' || !claim || claim.status !== 'linked'
+          || claim.epoch !== null || claim.owner_id !== ownerId
+          || Object.values(shared.protections).some(marker => intersects(marker.targets, claim.resources))) {
+        refuse('EFFECT_HELD', 'the legacy effect is no longer admitted by the repository authority');
+      }
+    });
+  }
+
+  function pendingStagedEffects(binding, targetBinding, actions) {
+    const target = verifiedTarget(targetBinding);
+    return withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      return clone(Object.values(shared.intents).filter(entry => entry.status !== 'settled'
+        && epicKey(entry.identity) === scope.key && actions.includes(entry.operation.action)
+        && intersects(entry.resources, target.resources)));
+    });
+  }
+
+  function reserveEffect(binding, { intentId, target: targetBinding, action, head, base, details = {}, resumePrepared = false, successor } = {}) {
     const { session, scope } = effectScope(binding);
     const target = verifiedTarget(targetBinding);
     const kind = safeId(action, 'effect action');
@@ -834,6 +943,10 @@ function createRunController(options = {}) {
     if (!target.resources.some(({ kind }) => ['ref', 'pr', 'worktree'].includes(kind))) {
       refuse('EFFECT_TARGET_UNKNOWN', 'the mutation requires an affected remote or local target');
     }
+    if (successor && (!session || kind !== 'ticket-publish')) {
+      refuse('INVALID_INPUT', 'only a bound ticket publication can inherit a successor reservation');
+    }
+    const predecessorKey = successor ? intentKey(scope.identity, successor) : null;
     const id = safeId(intentId, 'intent_id');
     const key = intentKey(scope.identity, id);
     const operation = { action: kind, head: head == null ? null : safeId(head, 'observed head'),
@@ -857,7 +970,7 @@ function createRunController(options = {}) {
         checkAdmission(record, current);
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
-        if (resumePrepared && RECONCILABLE_PR_ACTIONS.has(kind) && existing?.status === 'prepared' && existing.epoch !== entry.epoch) {
+        if (resumePrepared && (RECONCILABLE_PR_ACTIONS.has(kind) || STAGED_ACTIONS.has(kind)) && existing?.status === 'prepared' && existing.epoch !== entry.epoch) {
           const shared = effects().read();
           checkProtection(shared, scope, record);
           if (!shared.intents[key]) record.checkpoint.intents[key] = { ...entry, status: 'prepared' };
@@ -876,7 +989,7 @@ function createRunController(options = {}) {
         }
         const existing = shared.intents[key];
         if (existing) {
-          if (existing.fingerprint !== entry.fingerprint || record && !sameIntent(local, existing) || !record && existing.epoch !== null) {
+          if ((existing.original_fingerprint || existing.fingerprint) !== entry.fingerprint || record && !sameIntent(local, existing) || !record && existing.epoch !== null) {
             refuse('EFFECT_HELD', 'intent ID was already used for a different request or owner');
           }
           return { created: false, claim: clone(existing) };
@@ -885,13 +998,26 @@ function createRunController(options = {}) {
           refuse('EFFECT_HELD', 'a prior epic intent needs reconciliation before it can be retried');
         }
         const protection = targetProtection(shared, target);
+        const predecessor = predecessorKey && shared.intents[predecessorKey];
+        if (successor && (!predecessor || !(predecessor.status === 'linked' || predecessor.settlement?.disposition === 'applied')
+            || !sameIntent(record.checkpoint.intents[predecessorKey], predecessor)
+            || predecessor.operation.action !== 'create' || predecessor.operation.branch !== target.branch
+            || predecessor.resources.some(item => !target.resources.some(candidate => resourceKey(candidate) === resourceKey(item))))) {
+          refuse('EFFECT_HELD', 'the publication has no matching successor reservation');
+        }
         if (protection.status === 'hold'
             || protection.status === 'protected' && (!marker || epicKey(protection.protection.identity) !== scope.key)
-            || outstandingEffects(shared, target.resources).length) {
+            || outstandingEffects(shared, target.resources).some(other => other !== predecessor)) {
           refuse('EFFECT_HELD', 'the repository target is protected or held by another intent');
         }
         const claim = { ...entry, status: record ? 'reserved' : 'linked' };
         shared.intents[key] = claim;
+        if (predecessor?.status === 'linked') {
+          const settlement = { disposition: 'applied', evidence: { publication: id, dispatch_id: details.dispatch_id } };
+          for (const effect of [predecessor, record.checkpoint.intents[predecessorKey]]) {
+            Object.assign(effect, { status: 'settled', settlement });
+          }
+        }
         if (marker) marker.targets = distinctResources([...marker.targets, ...target.resources]);
         return { created: true, claim: clone(claim) };
       });
@@ -909,10 +1035,15 @@ function createRunController(options = {}) {
         checkProtection(shared, scope, record);
         const claim = shared.intents[key];
         if (!sameIntent(local, claim)) refuse('EFFECT_HELD', 'the shared reservation is missing or inconsistent');
-        if (claim.status === 'settled') return { granted: false, claim: clone(claim) };
+        if (claim.status === 'settled') {
+          if (STAGED_ACTIONS.has(claim.operation.action)) Object.assign(local, { status: 'settled', settlement: clone(claim.settlement) });
+          return { granted: false, claim: clone(claim) };
+        }
         const fresh = newReservations.has(key) && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id;
         const resumable = resumeReserved && RECONCILABLE_PR_ACTIONS.has(claim.operation.action);
-        const granted = claim.status === 'reserved' && local.status === 'prepared' && record.mode === 'active' && (fresh || resumable);
+        const staged = resumeReserved && STAGED_ACTIONS.has(claim.operation.action);
+        const granted = claim.status === 'reserved' && local.status === 'prepared'
+          && (staged || record.mode === 'active' && (fresh || resumable));
         if (granted && resumable) {
           claim.submitter_pid = process.pid;
           claim.submission_epoch = record.owner.epoch;
@@ -921,12 +1052,204 @@ function createRunController(options = {}) {
           claim.status = 'linked';
           local.status = 'linked';
           record.targets = distinctResources([...record.targets, ...claim.resources]);
+          if (staged && claim.operation.action === 'ticket-publish') {
+            const predecessorKey = intentKey(scope.identity, claim.operation.details.attempt);
+            const predecessor = shared.intents[predecessorKey];
+            const original = record.checkpoint.intents[predecessorKey];
+            if (!sameIntent(original, predecessor) || predecessor.status !== 'settled'
+                || predecessor.settlement.disposition !== 'applied') {
+              refuse('EFFECT_HELD', 'the publication reservation has no completed successor handoff');
+            }
+            Object.assign(original, { status: 'settled', settlement: clone(predecessor.settlement) });
+          }
         }
         return { granted, claim: clone(claim) };
       });
     });
     newReservations.delete(intentKey(ownerBinding(binding).scope.identity, id));
     return result;
+  }
+
+  function stagedEffect(binding, id, action, callback) {
+    return withEpicOwner(binding, (record, scope) => {
+      const key = intentKey(scope.identity, id);
+      return effects().transact(shared => {
+        const marker = checkProtection(shared, scope, record);
+        const claim = shared.intents[key];
+        const local = record.checkpoint.intents[key];
+        if (!claim || !sameIntent(local, claim) || !STAGED_ACTIONS.has(action)
+            || claim.operation.action !== action || !['linked', 'settled'].includes(claim.status)
+            || !['linked', 'settled'].includes(local.status)) {
+          refuse('EFFECT_HELD', 'the typed effect lacks a matching linked reservation');
+        }
+        const update = {
+          mode: record.mode,
+          epoch: record.owner.epoch,
+          bindPr(repository, number) {
+            const item = resource(repository, 'pr', integer(number, 'pull request'));
+            const next = distinctResources([...claim.resources, item]);
+            const otherEpic = Object.entries(shared.protections).some(([key, protection]) =>
+              key !== scope.key && intersects(protection.targets, [item]));
+            if (otherEpic || outstandingEffects(shared, [item]).some(effect => effect !== claim)) {
+              refuse('EFFECT_HELD', 'another owner holds the observed pull request');
+            }
+            marker.targets = distinctResources([...marker.targets, item]);
+            record.targets = distinctResources([...record.targets, item]);
+            if (claim.discovered_pr && claim.discovered_pr !== number) {
+              refuse('EFFECT_HELD', 'the reservation already names a different pull request');
+            }
+            claim.original_fingerprint ??= claim.fingerprint;
+            claim.resources = next;
+            claim.fingerprint = digest({ resources: next, operation: claim.operation });
+            claim.discovered_pr = number;
+          },
+          settle(evidence) {
+            const settlement = { disposition: 'applied', evidence: checkpointData(evidence) };
+            for (const effect of [claim, local]) Object.assign(effect, { status: 'settled', settlement });
+          },
+        };
+        return callback(claim, update);
+      });
+    });
+  }
+
+  function sentinelReviewBinding({ repo, number, branch, head, base }) {
+    const shared = effects().read();
+    const id = 'review-' + digest([repo.toLowerCase(), number, head]);
+    const claims = Object.values(shared.intents).filter(entry => entry.intent_id === id && entry.status === 'linked'
+      && entry.operation.action === 'review-rerequest' && entry.submitter_pid === process.ppid
+      && entry.operation.branch === canonicalRef(branch, 'reviewer branch') && entry.operation.base === base
+      && entry.operation.head === head && entry.epoch !== null
+      && entry.resources.some(item => item.repository === `github:${repo.toLowerCase()}` && item.kind === 'pr' && item.value === number));
+    if (claims.length !== 1) refuse('EFFECT_HELD', 'the reviewer action has no unique inherited Sentinel reservation');
+    const [claim] = claims;
+    return { ...clone(claim.identity), epoch: claim.epoch, lease_id: claim.lease_id };
+  }
+
+  function reviewerReservation(binding, { id, action, repo, number, branch, head, base, baseOid }) {
+    return withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      const repository = `github:${repo.toLowerCase()}`;
+      const target = { repository, graphBranch: canonicalRef(branch, 'live reviewer head'),
+        resources: [resource(repository, 'pr', number), resource(repository, 'ref', canonicalRef(branch, 'live reviewer head'))] };
+      const actual = targetProtection(shared, target);
+      if (actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'the reviewer target does not belong to this epic');
+      }
+      const claim = shared.intents[intentKey(scope.identity, id)];
+      const local = record.checkpoint.intents[intentKey(scope.identity, id)];
+      if (!sameIntent(local, claim) || !claim.resources.some(target => target.kind === 'pr'
+          && target.repository === repository && target.value === number)) {
+        refuse('EFFECT_HELD', 'the reviewer action has no exact pull request reservation');
+      }
+      const kind = claim.operation.action;
+      if (kind === 'ticket-publish') {
+        const { progress, runner, operation } = claim;
+        const details = operation.details;
+        if (action !== 'reinit' || claim.status !== 'linked' || progress?.reinit !== 'running' || progress.pr !== number
+            || progress.ledger !== true || progress.head !== head || details.base !== base || details.base_oid !== baseOid
+            || details.branch !== branch || runner?.group !== process.ppid || runner.epoch !== record.owner.epoch) {
+          refuse('EFFECT_HELD', 'the publish reservation does not grant reviewer reinit on this head');
+        }
+      } else if (kind === 'review-rerequest') {
+        if (action !== 'reinit' || claim.status !== 'linked' || claim.submitter_pid !== process.ppid
+            || claim.epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
+            || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')) {
+          refuse('EFFECT_HELD', 'the Sentinel review reservation does not grant this reinit');
+        }
+      } else {
+        const duty = record.checkpoint.recovery.admission?.attempts[id];
+        const member = duty?.member;
+        const accepts = kind === 'review-fix' || kind === 'finalize' && ['reinit', 'request'].includes(action);
+        if (!accepts || duty?.kind !== 'duty' || duty.action !== kind || !['registered', 'native'].includes(duty.status)
+            || duty.fingerprint !== local.fingerprint || duty.epoch !== record.owner.epoch && !claim.progress?.review
+            || !record.members.some(entry => entry.ticket === member?.ticket && entry.repository === repository
+              && entry.branch === canonicalRef(member.canonical_branch, 'review duty branch'))
+            || member.pr !== number || member.repository !== repository || member.head !== branch || member.head_oid !== head
+            || member.base !== base || member.base_oid !== baseOid) {
+          refuse('EFFECT_HELD', 'the durable member duty does not grant this action on the exact live PR');
+        }
+      }
+      return { kind, mode: record.mode, claim: clone(claim) };
+    });
+  }
+
+  function acquireEffectRunner(binding, id, action) {
+    return stagedEffect(binding, id, action, (claim, context) => {
+      const prior = claim.runner;
+      if (prior && (effectProcessPresent(prior.pid) || prior.group && effectProcessPresent(-prior.group))) {
+        refuse('EFFECT_HELD', 'the prior effect runner or a descendant is still active');
+      }
+      if (claim.status === 'settled') {
+        context.settle(claim.settlement.evidence);
+        return { claim: clone(claim), runner: null };
+      }
+      const runner = { id: crypto.randomUUID(), pid: process.pid, epoch: context.epoch };
+      claim.runner = runner;
+      return { claim: clone(claim), runner: runner.id };
+    });
+  }
+
+  function withEffectRunner(binding, id, action, runner, callback, { mutate = false, child = false } = {}) {
+    return stagedEffect(binding, id, action, (claim, context) => {
+      if (claim.status !== 'linked' || !claim.runner || claim.runner.epoch !== context.epoch
+          || (child ? claim.runner.group !== process.ppid : claim.runner.id !== runner || claim.runner.pid !== process.pid)) {
+        refuse('SESSION_FENCED', 'the effect runner changed or has no child grant');
+      }
+      if (mutate && context.mode !== 'active') refuse('EFFECT_HELD', 'the epic is draining and can only reconcile observations');
+      return callback(claim, context);
+    });
+  }
+
+  function publishRepair(binding, id, { stage, ticket, worktree, base }, result, observed) {
+    return stagedEffect(binding, id, 'ticket-publish', (claim, context) => {
+      const details = claim.operation.details;
+      const repair = claim.progress?.repair;
+      if (claim.status !== 'linked' || !repair || repair.stage !== stage || claim.runner?.epoch !== context.epoch
+          || !['pre-pr-merge', 'pre-pr-reconcile'].includes(stage)
+          || claim.runner.pid !== process.pid && claim.runner.group !== process.ppid
+          || details.ticket !== ticket || details.worktree !== worktree || details.base !== base
+          || stage === 'pre-pr-merge' && context.mode !== 'active') {
+        refuse('EFFECT_HELD', 'the helper has no current publication repair grant for its exact inputs');
+      }
+      if (observed !== undefined) {
+        if (!object(observed) || typeof observed.mutation_started !== 'boolean'
+            || observed.head !== undefined && !validOid(observed.head)
+            || repair.progress?.mutation_started && !observed.mutation_started
+            || observed.mutation_started && stage !== 'pre-pr-merge' && !repair.progress?.mutation_started
+            || repair.result) {
+          refuse('EFFECT_HELD', 'the helper progress contradicts the reserved repair stage');
+        }
+        repair.progress = checkpointData({ mutation_started: observed.mutation_started, head: observed.head ?? null });
+      }
+      if (result !== undefined) {
+        if (repair.result && stable(repair.result) !== stable(result)
+            || !object(result) || !['applied', 'not_applied'].includes(result.disposition)
+            || !validOid(result.head) || result.base !== details.base_oid
+            || result.disposition === 'not_applied' && (stage !== 'pre-pr-reconcile' || result.head !== details.initial_head)) {
+          refuse('EFFECT_HELD', 'the helper result contradicts the reserved repair');
+        }
+        repair.result = checkpointData({ disposition: result.disposition, head: result.head, base: result.base });
+      }
+      return { id, ...clone(details), repair: clone(repair) };
+    });
+  }
+
+  function authorizeEffectCommand(binding, id, action, runner, { observe = false } = {}) {
+    return stagedEffect(binding, id, action, (claim, context) => {
+      if (claim.status !== 'linked' || (!observe && context.mode !== 'active')
+          || claim.runner?.id !== runner || claim.runner.epoch !== context.epoch || claim.runner.group !== process.pid) {
+        refuse('SESSION_FENCED', 'the effect subprocess has no current runner grant');
+      }
+    });
+  }
+
+  function releaseEffectRunner(binding, id, action, runner) {
+    return stagedEffect(binding, id, action, (claim, { epoch }) => {
+      if (claim.runner?.id === runner && claim.runner.pid === process.pid && claim.runner.epoch === epoch
+          && (!claim.runner.group || !effectProcessPresent(-claim.runner.group))) delete claim.runner;
+    });
   }
 
   function settleEffect(binding, id) {
@@ -1513,6 +1836,20 @@ function createRunController(options = {}) {
     setEpicMode,
     protectEpicTargets,
     lookupProtectedTarget,
+    lookupReviewerTarget,
+    assertTargetOwner,
+    assertLegacyEffect,
+    stagedEffect,
+    reviewerReservation,
+    sentinelReviewBinding,
+    pendingStagedEffects,
+    acquireEffectRunner,
+    withEffectRunner,
+    releaseEffectRunner,
+    authorizeEffectCommand,
+    readPublishRepair: publishRepair,
+    recordPublishRepair: publishRepair,
+    recordPublishRepairProgress: (binding, id, subject, progress) => publishRepair(binding, id, subject, undefined, progress),
     readEffect,
     reserveEffect,
     linkEffect,
@@ -1539,6 +1876,72 @@ function createRunController(options = {}) {
   });
 }
 
+function effectProcessPresent(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+function runEffectCommand(file, args, { cwd, env, authorize, grant }) {
+  // @contract: the detached group waits for durable registration and stays observable after the dispatcher exits.
+  const worker = `
+    process.once('disconnect', () => process.exit(1));
+    process.once('message', ({ file, args, grant }) => {
+      if (grant) {
+        try {
+          const controller = require(${JSON.stringify(__filename)}).createRunController();
+          const owner = controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
+          controller.authorizeEffectCommand(owner, grant.id, grant.action, grant.runner, { observe: grant.observe });
+        } catch (error) {
+          console.error(error.message);
+          process.exit(1);
+        }
+      }
+      process.removeAllListeners('disconnect');
+      const result = require('node:child_process').spawnSync(file, args, { stdio: 'inherit' });
+      process.exitCode = result.status ?? 1;
+      if (result.error) console.error(result.error.message);
+      if (process.connected) process.disconnect();
+    });
+  `;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', worker], { detached: true, cwd, env,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const chunks = { stdout: [], stderr: [] };
+    const limit = 16 * 1024 * 1024;
+    let size = 0;
+    let failure;
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream].on('data', chunk => {
+        size += chunk.length;
+        if (size <= limit) chunks[stream].push(chunk);
+        else failure ||= new Error('effect command exceeded its output bound');
+      });
+    }
+    child.on('error', error => { failure ||= error; });
+    child.on('close', (status, signal) => {
+      const stdout = Buffer.concat(chunks.stdout).toString('utf8');
+      const stderr = Buffer.concat(chunks.stderr).toString('utf8');
+      if (failure || status !== 0 || child.pid && effectProcessPresent(-child.pid)) {
+        reject(failure || Object.assign(new Error('effect command did not finish cleanly'), { status, signal, stdout, stderr }));
+      } else {
+        resolve(stdout);
+      }
+    });
+    try {
+      if (!child.pid) throw new Error('effect command supervisor failed to start');
+      authorize(child.pid);
+      child.send({ file, args, grant }, error => { if (error) failure ||= error; });
+    } catch (error) {
+      failure = error;
+      if (child.connected) child.disconnect();
+    }
+  });
+}
+
 module.exports = Object.freeze({
   SCHEMA,
   VERSION,
@@ -1549,6 +1952,10 @@ module.exports = Object.freeze({
   bindEpic,
   bindEffectTarget,
   bindRemotePrTarget,
+  bindRemoteRefTarget,
+  canonicalRef,
+  effectProcessPresent,
+  runEffectCommand,
   statusFor,
   resumeEvidence,
   digest,

@@ -2229,5 +2229,764 @@ test('publish refuses a repository ticket without a resolved checkout, and repor
   } finally { cleanup(p.f.root); }
 });
 
+const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
+
+test('publish old argv cannot publish a protected ticket from another graph', () => {
+  const p = publishFixture();
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-other-graph-'));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ ...originalUserInfo(), homedir: other });
+  try {
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    const graph = path.join(p.f.root, '.planning', 'other');
+    fs.mkdirSync(graph);
+    fs.copyFileSync(path.join(p.f.graphDir, 'tickets.json'), path.join(graph, 'tickets.json'));
+    createRunController().beginEpic(bindEpic({ graphDir: graph, phase: 1 }));
+    assert.throws(() => p.publish(), /owner|protect/i);
+    assert.deepEqual(p.keys(), []);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(other, p.f.root);
+  }
+});
+
+test('aggregate epic PR shell refuses an unbound draft creation', () => {
+  const f = shipyardFixture();
+  const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-gh-'));
+  try {
+    const log = path.join(stub, 'create');
+    fs.writeFileSync(path.join(stub, 'gh'), [
+      '#!/bin/sh', 'case "$1 $2" in',
+      '"pr create") touch "$EFFECT_LOG" ;;',
+      '"pr list") if test -f "$EFFECT_LOG"; then echo 77; fi ;;',
+      '"api "*) echo 1 ;;',
+      'esac', '',
+    ].join('\n'), { mode: 0o755 });
+    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', 'epic/demo', 'main'], {
+      cwd: f.root, encoding: 'utf8',
+      env: { ...process.env, PATH: stub + path.delimiter + process.env.PATH, EFFECT_LOG: log },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /binding|owner/i);
+    assert.equal(fs.existsSync(log), false);
+  } finally { cleanup(f.root, stub); }
+});
+
+function publishFixtureClaim(f, area, mode) {
+  const branch = 'ticket/T-01-01-demo';
+  const epic = 'epic/demo';
+  const parent = 'T-01-02';
+  const child = f.id;
+  const parentBranch = 'ticket/T-01-02-parent';
+  const repository = 'acme/demo';
+  const project = fs.realpathSync(f.root);
+  const graphDir = fs.realpathSync(f.graphDir);
+  git(project, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+  const preparedHead = git(project, 'rev-parse', 'HEAD');
+  git(project, 'branch', epic);
+  const worktree = path.join(area, 'ticket');
+  git(project, 'worktree', 'add', '-qb', branch, worktree);
+  fs.writeFileSync(path.join(worktree, 'src', 'thing.js'), 'module.exports = 3;\n');
+  git(worktree, 'add', 'src/thing.js');
+  git(worktree, 'commit', '-qm', 'ticket change');
+  const initialHead = git(worktree, 'rev-parse', 'HEAD');
+  const baseOid = git(project, 'commit-tree', `${preparedHead}^{tree}`, '-p', preparedHead, '-m', 'parent landing');
+  git(project, 'update-ref', `refs/heads/${epic}`, baseOid);
+  git(project, 'update-ref', `refs/remotes/origin/${epic}`, baseOid);
+  const stacked = mode === 'stack-transition';
+  const originalBase = stacked ? parentBranch : epic;
+  const originalBaseOid = stacked ? preparedHead : baseOid;
+  if (stacked) git(project, 'update-ref', 'refs/remotes/origin/' + parentBranch, preparedHead);
+  const declared = {
+    [child]: ticketRow({ title: 'Demo ticket', branch, epic, pr_base: parentBranch, primary_parent: parent, depends_on: [parent] }),
+    [parent]: ticketRow({ title: 'Parent ticket', branch: parentBranch, epic, pr_base: epic }),
+  };
+  writeJson(path.join(graphDir, 'tickets.json'), { tickets: declared });
+  const { bindEpic, bindEffectTarget, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const scope = bindEpic({ graphDir, phase: 1 });
+  const controller = createRunController({ leaseTtlMs: 120000 });
+  const owner = controller.beginEpic(scope);
+  const claim = 'successor-' + crypto.randomUUID();
+  const launch = 'dd-' + crypto.randomUUID();
+  const stateDir = path.join(area, 'dispatch');
+  const pid = 2147483647;
+  const { createDispatchBoundary, createDurableRecorder } = require(path.join(scripts, 'dispatch-boundary.cjs'));
+  const roleArtifact = require(path.join(scripts, 'role-artifact.cjs'));
+  const recorder = createDurableRecorder(path.join(area, 'receipts'));
+  const boundary = createDispatchBoundary({ recorder, adapters: { claude: {
+    launch(resolution) {
+      const launch_id = 'publish-fixture-launch';
+      const verified = { boundary: 'adr-014.dispatch-boundary', status: 'verified', launch_id,
+        dispatch_id: resolution.dispatch_id, policy_hash: resolution.policy_hash };
+      return { receipt_type: 'adr-014.application', runtime: 'claude', role: 'executor', launch_id,
+        dispatch_id: resolution.dispatch_id, policy_hash: resolution.policy_hash, requested_model: resolution.requested_model,
+        requested_effort: resolution.requested_effort, applied_model: resolution.model, applied_effort: resolution.effort,
+        observed_model: resolution.model, observed_effort: resolution.effort, compliance: 'verified', compliance_proof: verified };
+    },
+  } } });
+  const { receipt } = boundary.dispatch({ runtime: 'claude', role: 'executor', signals: {} }, { ticket: child });
+  fs.writeFileSync(path.join(worktree, roleArtifact.PR_BODY_NAME), `Ticket: ${child}\n\nDemo publish body.\n`);
+  fs.writeFileSync(path.join(worktree, roleArtifact.EVIDENCE_NAME), 'Verification evidence\n');
+  const artifact = roleArtifact.seal({ ticket: child, role: 'executor', worktreePath: worktree, base: originalBase,
+    recorder, dispatchId: receipt.dispatch_id, result: { status: 'committed', id: child, summary: 'Complete', blocking_count: 0 } });
+  const output = path.join(stateDir, launch, 'result.jsonl');
+  writeJson(path.join(stateDir, launch, 'record.json'), { dispatch_id: launch, role: 'executor', ticket: child,
+    attempt: claim, pid, graph_dir: graphDir, boundary_store: recorder.storeDir, result: output });
+  fs.writeFileSync(output, JSON.stringify({ ...artifact, id: child, status: 'committed', dispatch_id: receipt.dispatch_id,
+    boundary_store: recorder.storeDir }) + '\n');
+
+  const handoff = {
+    status: 'verified', outcome: 'external', repository, epic, intentId: 'original-merge',
+    parent: { ticket: parent, number: 30, branch: parentBranch, headOid: preparedHead },
+    landingOid: baseOid, target: epic, targetOid: baseOid, targetRef: 'refs/remotes/origin/' + epic,
+    children: { [child]: { status: 'absent' } }, childBases: { [child]: epic },
+  };
+  const predecessor = controller.reserveEffect(owner.binding, { intentId: claim, action: 'create',
+    target: bindEffectTarget({ worktree, branch, ticket: child, managedWorktree: worktree }), base: originalBaseOid });
+  assert.equal(controller.linkEffect(owner.binding, claim).granted, true);
+  controller.updateEpic(owner.binding, checkpoint => {
+    checkpoint.handoff[parent] = handoff;
+    checkpoint.recovery.admission = { attempts: { [claim]: {
+      kind: 'successor', attempt: claim, status: 'native', epoch: owner.binding.epoch, worktree, repository: 'github:' + repository,
+      checkout: { root: project, common: owner.binding.repository, slug: repository },
+      ticket: child, branch: 'refs/heads/' + branch, head: preparedHead, dispatch_id: launch, detached_pid: pid,
+      dispatched: 'linked', fingerprint: predecessor.claim.fingerprint,
+      plan: crypto.createHash('sha256').update(fs.readFileSync(path.join(project, declared[child].plan))).digest('hex'),
+      base: { base: originalBase, ref: 'refs/remotes/origin/' + originalBase, oid: originalBaseOid,
+        handoff_digest: stacked ? null : require(path.join(scripts, 'run-store.cjs')).digest(handoff), inherited: {},
+        proof: stacked ? { kind: 'open-parent', ticket: parent, number: 30, branch: parentBranch } : null },
+    } } };
+  });
+  const state = {
+    [parent]: { status: 'merged', branch: parentBranch, matched_by: 'head', ready: true, base: epic, base_oid: baseOid,
+      pr: 30, pr_branch: parentBranch, pr_binding: { number: 30, branch: parentBranch, ticket: parent, repo: repository },
+      head_sha: preparedHead, merged_into: epic, merge_sha: baseOid },
+    [child]: { status: 'pending', branch, matched_by: null, ready: true, base: epic, base_oid: baseOid },
+  };
+  publishEpicFixture(project, graphDir, declared, state, createGraphRunStore(graphDir));
+  const remotePr = (number, source, sha, body, state = 'open') => ({
+    number, state, draft: state === 'open', title: number === 30 ? parent : child + ': Demo',
+    html_url: `https://github.com/${repository}/pull/${number}`, body,
+    head: { ref: source, sha, repo: { full_name: repository } },
+    base: { ref: epic, sha: baseOid, repo: { full_name: repository } },
+    ...(number === 30 ? { merged: true, merge_commit_sha: baseOid } : {}),
+  });
+  const pulls = [remotePr(30, parentBranch, preparedHead, `Ticket: ${parent}`, 'closed')];
+  let remoteHead, label, interrupted = false, ledgerFailed = false;
+  const calls = [];
+  const intent = 'publish-' + claim;
+  let binding = owner.binding;
+  const fake = {
+    cwd: worktree, stateDir, get env() { return { SHIPYARD_EPIC_BINDING: JSON.stringify(binding) }; },
+    recordPr(input) {
+      if (mode === 'ledger-failure' && !ledgerFailed) {
+        ledgerFailed = true;
+        throw new Error('injected ledger failure before recordPr');
+      }
+      return require(path.join(scripts, 'pr-ledger.cjs')).recordPr(input);
+    },
+    run(file, args) {
+      if (file === 'git') {
+        if (args[0] === 'ls-remote') {
+          const ref = args.at(-1), oid = ref === `refs/heads/${epic}` ? baseOid : remoteHead;
+          return oid ? `${oid}\t${ref}\n` : '';
+        }
+        if (args[0] === 'push') {
+          calls.push('push');
+          const [oid, ref] = args.at(-1).split(':');
+          assert.equal(ref, 'refs/heads/' + branch);
+          assert.equal(controller.readEffect(controller.attachEpic(graphDir, binding, { publication: true }), intent).claim.progress.head, oid);
+          remoteHead = oid;
+          git(worktree, 'update-ref', 'refs/remotes/origin/' + branch, oid);
+          if (mode === 'lost-push' && !interrupted) {
+            interrupted = true;
+            throw new Error('lost push acknowledgement');
+          }
+          return '';
+        }
+        if (args[0] === 'branch' && args[1] === '--set-upstream-to') {
+          git(worktree, 'config', `branch.${branch}.remote`, 'origin');
+          git(worktree, 'config', `branch.${branch}.merge`, `refs/heads/${branch}`);
+          return '';
+        }
+        return git(worktree, ...args);
+      }
+      const flag = name => args[args.indexOf(name) + 1];
+      if (file === 'gh') {
+        if (args.includes(`repos/${repository}/pulls`)) return JSON.stringify([pulls]);
+        if (args.includes(`repos/${repository}/labels`)) return JSON.stringify([label ? [{ name: label }] : []]);
+        if (args[0] === 'api') return JSON.stringify(pulls.find(pr => args.includes(`repos/${repository}/pulls/${pr.number}`)));
+        if (args[0] === 'label') {
+          calls.push('label');
+          label = args[2];
+          return '';
+        }
+        assert.deepEqual(args.slice(0, 2), ['pr', 'create']);
+        calls.push('create');
+        pulls.push(remotePr(77, flag('--head'), remoteHead, fs.readFileSync(flag('--body-file'), 'utf8')));
+        if (mode === 'lost-create' && !interrupted) {
+          interrupted = true;
+          throw new Error('lost create acknowledgement');
+        }
+        return pulls.at(-1).html_url;
+      }
+      const script = path.basename(args[0]);
+      const current = controller.attachEpic(graphDir, binding, { publication: true });
+      if (script === 'base-merge.cjs') {
+        if (args.includes('--publish-capabilities')) {
+          if (mode === 'unsupported') throw new Error('unsupported flags');
+          return JSON.stringify({ stages: ['pre-pr-merge', 'pre-pr-reconcile'] });
+        }
+        const stage = flag('--stage');
+        calls.push(stage);
+        assert.equal(flag('--publish-intent'), intent);
+        const subject = { stage, ticket: child, worktree, base: epic };
+        const before = controller.readPublishRepair(current, intent, subject);
+        assert.equal(before.initial_head, initialHead);
+        if (stage === 'pre-pr-merge') {
+          git(worktree, 'merge', '-q', '--no-edit', baseOid);
+          if (mode === 'lost-repair' && !interrupted) {
+            interrupted = true;
+            throw new Error('repair changed HEAD before its durable result');
+          }
+          if (mode === 'missing-result') return '';
+        }
+        controller.recordPublishRepair(current, intent, subject, {
+          disposition: 'applied', head: git(worktree, 'rev-parse', 'HEAD'), base: baseOid,
+        });
+        return '';
+      }
+      if (script === 'role-artifact.cjs') {
+        return execFileSync(file, args, { cwd: worktree, encoding: 'utf8' });
+      }
+      if (script === 'reviewers.cjs') {
+        calls.push('reviewers');
+        assert.equal(flag('--effect'), intent);
+        assert.equal(flag('--graph'), graphDir);
+        assert.equal(require(path.join(scripts, 'pr-ledger.cjs')).readLedger(graphDir).entries[child].number, 77);
+        controller.stagedEffect(current, intent, 'ticket-publish', claim => { claim.progress.review = { complete: true }; });
+        return '';
+      }
+      return '';
+    },
+  };
+  const publishArgs = [child, '--graph-dir', graphDir, '--claim', claim, '--boundary-store', recorder.storeDir,
+    '--dispatch-id', receipt.dispatch_id, '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest];
+  return { calls, branch, graphDir, intent, controller, get binding() { return binding; },
+    fixture: { worktree, claim, stateDir, publishArgs, preparedHead },
+    publish: () => deliverDispatch.publish(publishArgs, fake),
+    reconcile: () => deliverDispatch.main(['publish-reconcile', child, '--graph-dir', graphDir, '--claim', claim], { write() {} }, fake),
+    takeover() {
+      const { epicKey } = require(path.join(scripts, 'run-store.cjs'));
+      createGraphRunStore(graphDir).transact(state => {
+        const previous = state.epics[epicKey(binding)].owner;
+        previous.expires_at = Date.now() - 1;
+        previous.acquired_at = previous.heartbeat_at = previous.expires_at - 1;
+      });
+      const successor = createRunController({ reconcileEpic: ({ owner }) => ({
+        lease_id: owner.lease_id, epoch: owner.epoch, owner_quiescent: true, local_effects_accounted: true,
+        evidence: { fixture: 'prior publish runner exited' },
+      }) }).beginEpic(scope);
+      binding = successor.binding;
+    },
+  };
+}
+
+for (const interruption of ['none', 'stack-transition', 'lost-repair', 'missing-result', 'lost-push', 'lost-create', 'ledger-failure']) {
+  epicDispatchTest(`publish fallback recovers one repair, push and draft after ${interruption}`, async () => {
+    const f = shipyardFixture();
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-recovery-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const p = publishFixtureClaim(f, area, interruption);
+      if (!['none', 'stack-transition'].includes(interruption)) {
+        await assert.rejects(() => p.publish(), /acknowledgement|repair changed|ledger failure|did not record/);
+        const old = p.binding;
+        p.takeover();
+        assert.throws(() => p.controller.attachEpic(p.graphDir, old, { publication: true }), { code: 'SESSION_FENCED' });
+        await p.reconcile();
+      }
+      assert.equal((await p.publish()).pr, 77);
+      assert.equal((await p.publish()).pr, 77);
+      const ledger = require(path.join(scripts, 'pr-ledger.cjs')).readLedger(p.graphDir).entries[f.id];
+      assert.deepEqual([ledger.number, ledger.head, ledger.repo], [77, p.branch, 'acme/demo']);
+      assert.deepEqual(p.calls, ['pre-pr-merge', ...(['lost-repair', 'missing-result'].includes(interruption) ? ['pre-pr-reconcile'] : []),
+        'label', 'push', 'create', 'reviewers']);
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(f.root, area);
+    }
+  });
+}
+
+epicDispatchTest('publish holds a fallback when the repair helper cannot prove it supports the reserved stage', async () => {
+  const f = shipyardFixture();
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-unsupported-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const p = publishFixtureClaim(f, area, 'unsupported');
+    await assert.rejects(() => p.publish(), { code: 'REPAIR_UNVERIFIED' });
+    assert.deepEqual(p.calls, []);
+    const current = p.controller.attachEpic(p.graphDir, p.binding, { publication: true });
+    assert.equal(p.controller.readEffect(current, p.intent).claim.status, 'linked');
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(f.root, area);
+  }
+});
+
+function aggregateFixture(area, tracked, { branch, meta, config, targetProject } = {}) {
+  const root = initRepo(path.join(area, 'project'));
+  const graphDir = path.join(root, '.planning', 'graph');
+  const repo = 'acme/demo';
+  const epicA = branch || 'epic/demo';
+  const epicB = 'epic/disjoint';
+  if (!targetProject) writeShipyardManifest(root);
+  writeJson(path.join(root, '.planning', 'config.json'), { git: { base_branch: 'main' }, ...config });
+  writeJson(path.join(graphDir, 'tickets.json'), {
+    ...(meta && { epics: { 1: { branch: epicA, base: null, repos: [null], ...meta } } }),
+    tickets: {
+      'T-01-01': ticketRow({ title: meta ? 'Add search filters' : 'Aggregate A', epic: epicA }),
+      ...(meta && { 'T-01-02': ticketRow({ title: 'Patch a crash on load', epic: epicA, branch: 'ticket/T-01-02-fix' }) }),
+      'T-02-01': ticketRow({ title: 'Aggregate B', phase: 2, epic: epicB, branch: 'ticket/T-02-01-demo' }),
+    },
+  });
+  if (!tracked) fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n.planning/\n');
+  fs.writeFileSync(path.join(root, 'product.txt'), 'base\n');
+  commitAll(root, 'base');
+  const base = git(root, 'rev-parse', 'HEAD');
+  for (const epic of [epicA, epicB]) {
+    git(root, 'checkout', '-qb', epic);
+    fs.appendFileSync(path.join(root, 'product.txt'), epic + '\n');
+    commitAll(root, 'integration change');
+    git(root, 'checkout', '-q', 'main');
+  }
+  const head = git(root, 'rev-parse', epicA);
+  const headB = git(root, 'rev-parse', epicB);
+  git(root, 'remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+  const preload = path.join(area, 'authority.cjs');
+  fs.writeFileSync(preload, `
+    require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });
+    const data = process.env.AGGREGATE_SCRIPTS;
+    if (data) {
+      const review = require.resolve(data + '/phase-code-review.cjs');
+      const archive = require.resolve(data + '/role-artifact.cjs');
+      require(review); require(archive);
+      require.cache[review].exports = { ...require.cache[review].exports,
+        status: () => ({}), evaluateGate: () => ({ ok: true }) };
+      require.cache[archive].exports = { ...require.cache[archive].exports,
+        currentArchitectureVerdict: args => ({ authenticated: true, verdict: 'conform',
+          head: args.head, base_commit: args.baseCommit, pr: args.pr }) };
+    }
+  `);
+  const gitBin = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const model = path.join(area, 'remote.json');
+  const effects = path.join(area, 'effects.log');
+  writeJson(model, { repo, refs: { main: base, [epicA]: head, [epicB]: headB }, pulls: [] });
+  const source = `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const args = process.argv.slice(2);
+const model = process.env.AGGREGATE_MODEL;
+const data = JSON.parse(fs.readFileSync(model, 'utf8'));
+const reply = value => process.stdout.write(JSON.stringify(value));
+if (path.basename(process.argv[1]) === 'git') {
+  if (args.includes('ls-remote')) {
+    const ref = args.at(-1), oid = data.refs[ref.slice(11)];
+    if (oid) process.stdout.write(oid + '\\t' + ref + '\\n');
+  } else process.exit(cp.spawnSync(${JSON.stringify(gitBin)}, args, { stdio: 'inherit' }).status);
+} else {
+  const endpoint = args.find(arg => arg.startsWith('repos/'));
+  const flag = name => args[args.indexOf(name) + 1];
+  if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply([data.pulls]);
+  else if (args[0] === 'api' && endpoint?.includes('/pulls/')) {
+    const pr = data.pulls.find(row => endpoint.endsWith('/' + row.number));
+    if (!pr) process.exit(44);
+    reply(pr);
+  } else if (args[0] === 'api' && endpoint?.includes('/compare/')) {
+    reply({ ahead_by: process.env.AGGREGATE_NO_DIFF ? 0 : 1, base_commit: { sha: data.refs.main } });
+  } else if (args[0] === 'pr' && ['create', 'ready'].includes(args[1])) {
+    if (flag('--repo') !== data.repo) process.exit(9);
+    const kind = args[1];
+    let row;
+    if (kind === 'create') {
+      const head = flag('--head'), base = flag('--base'), number = 77 + data.pulls.length;
+      const ref = branch => ({ ref: branch, sha: data.refs[branch], repo: { full_name: data.repo } });
+      row = { number, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/' + data.repo + '/pull/' + number,
+        body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base) };
+      data.pulls.push(row);
+    } else {
+      row = data.pulls.find(row => row.number === Number(args[2]));
+      if (!row?.draft) process.exit(8);
+      row.draft = false;
+    }
+    fs.writeFileSync(model + '.next', JSON.stringify(data));
+    fs.renameSync(model + '.next', model);
+    fs.appendFileSync(process.env.AGGREGATE_EFFECTS, kind + ' ' + row.number + '\\n');
+    if (process.env.AGGREGATE_BARRIER === kind) {
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      for (let i = 0; i < 1500 && !fs.existsSync(process.env.AGGREGATE_RELEASE); i++) Atomics.wait(wait, 0, 0, 20);
+    }
+    if (process.env.AGGREGATE_LOST === kind) process.exit(65);
+    process.stdout.write(row.html_url);
+  } else process.exit(7);
+}
+`;
+  const bin = path.join(area, 'bin');
+  fs.mkdirSync(bin);
+  for (const name of ['git', 'gh']) fs.writeFileSync(path.join(bin, name), source, { mode: 0o755 });
+  const env = {
+    ...process.env, PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+    AGGREGATE_SCRIPTS: scripts, AGGREGATE_MODEL: model, AGGREGATE_EFFECTS: effects,
+  };
+  return { root, graphDir, repo, epicA, epicB, env, head, headB, effects };
+}
+
+for (const fixture of [
+  {
+    name: 'neutral',
+    branch: 'feat/sample-phase',
+    meta: { phaseDir: '01-sample-phase' },
+    title: 'feat: sample phase',
+  },
+  {
+    name: 'configured',
+    branch: 'feat/second-phase',
+    meta: { phaseDir: '01-second-phase', jira: 'MYD-9' },
+    config: { pipeline: { pr_title_format: '[{jira}] {type}: {subject}' } },
+    title: '[MYD-9] feat: second phase',
+  },
+  {
+    name: 'keyed target project',
+    branch: 'feat/MYD-12-keyed-phase',
+    meta: { phaseDir: '01-keyed-phase', jira: 'MYD-12' },
+    targetProject: true,
+    title: 'feat: keyed phase',
+  },
+  {
+    name: 'legacy',
+    branch: 'epic/03-legacy-phase',
+    title: 'epic: 03-legacy-phase integration',
+    legacy: true,
+  },
+]) {
+  epicDispatchTest(`aggregate epic PR shell preserves the ${fixture.name} title and body with an owner binding`, () => {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-format-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const f = aggregateFixture(area, true, fixture);
+      const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+      const { binding } = createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+      const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+        '--graph', f.graphDir, '--phase', '1', '--binding', binding.lease_id, '--repo', f.repo], {
+        cwd: f.root, encoding: 'utf8', timeout: 10000,
+        env: { ...f.env, AGGREGATE_SCRIPTS: undefined, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+      const [pr] = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+      assert.equal(pr.title, fixture.title);
+      if (fixture.legacy) {
+        assert.match(pr.body, /^Integration branch for the 03-legacy-phase epic\./);
+        assert.match(pr.body, /^Epic: epic\/03-legacy-phase$/m);
+      } else {
+        assert.match(pr.body, /^- Add search filters\n- Patch a crash on load$/m);
+        assert.doesNotMatch(pr.body, /T-\d{2}-\d{2}|phase \d|shipyard|gsd|conveyor/i);
+      }
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  });
+}
+
+async function waitForEffect(predicate, duration = 10000) {
+  const until = Date.now() + duration;
+  do {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } while (Date.now() < until);
+  assert.fail('timed out waiting for fixture remote effect');
+}
+
+for (const tracked of [true, false]) {
+  epicDispatchTest(`aggregate epic PR shell races and recovers create and ready on a ${tracked ? 'tracked' : 'ignored'} graph`, async () => {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-recovery-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const f = aggregateFixture(area, tracked);
+      const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+      const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
+      const scopeA = bindEpic({ graphDir: f.graphDir, phase: 1 });
+      const controller = createRunController();
+      let a = controller.beginEpic(scopeA).binding;
+      const b = controller.beginEpic(bindEpic({ graphDir: f.graphDir, phase: 2 })).binding;
+      const release = path.join(area, 'release');
+      const log = () => fs.existsSync(f.effects) ? fs.readFileSync(f.effects, 'utf8').trim().split('\n') : [];
+      const flags = (binding, graphDir = f.graphDir) =>
+        ['--graph', graphDir, '--phase', String(binding.phase), '--binding', binding.lease_id, '--repo', f.repo];
+      const launchEnv = (binding, options = {}) => ({ ...f.env, ...options, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) });
+      const shell = path.join(scripts, 'epic-branch.sh');
+      const run = (binding, args, extraEnv) => spawnSync('bash', [shell, ...args], {
+        cwd: f.root, env: launchEnv(binding, extraEnv), encoding: 'utf8', timeout: 10000,
+      });
+      const recover = binding => spawnSync(process.execPath, [path.join(scripts, 'deliver-dispatch.cjs'), 'aggregate-pr', 'reconcile',
+        '--graph-dir', f.graphDir, '--phase', String(binding.phase), '--binding', binding.lease_id, '--repo', f.repo], {
+        cwd: f.root, env: launchEnv(binding), encoding: 'utf8', timeout: 10000,
+      });
+      const noDiff = run(a, ['pr', f.epicA, 'main', ...flags(a)], { AGGREGATE_NO_DIFF: 'true' });
+      assert.equal(noDiff.status, 0, noDiff.stderr);
+      assert.equal(noDiff.stdout, '');
+      assert.deepEqual(log(), []);
+      const successor = () => {
+        createGraphRunStore(f.graphDir).transact(state => {
+          const owner = state.epics[epicKey(a)].owner;
+          owner.expires_at = Date.now() - 1;
+          owner.acquired_at = owner.heartbeat_at = owner.expires_at - 1;
+        });
+        return createRunController({ reconcileEpic: ({ owner }) => ({
+          owner_quiescent: true, local_effects_accounted: true, lease_id: owner.lease_id, epoch: owner.epoch,
+          evidence: { fixture: 'the coordinator stopped the original shell' },
+        }) }).beginEpic(scopeA).binding;
+      };
+      for (const kind of ['create', 'ready']) {
+        const args = binding => kind === 'create' ? ['pr', f.epicA, 'main', ...flags(binding)]
+          : ['ready', f.epicA, '--pr', '77', '--head', f.head, ...flags(binding)];
+        const old = a;
+        const interrupt = tracked;
+        const child = require('node:child_process').spawn('bash', [shell, ...args(a)], { cwd: f.root,
+          env: launchEnv(a, { AGGREGATE_BARRIER: kind, AGGREGATE_RELEASE: release,
+            ...(!interrupt ? { AGGREGATE_LOST: kind } : {}) }), stdio: ['ignore', 'pipe', 'pipe'] });
+        const exit = new Promise((resolve, reject) => {
+          child.once('error', reject);
+          child.once('exit', (code, signal) => resolve({ code, signal }));
+        });
+        await waitForEffect(() => log().includes(kind + ' 77'));
+        assert.notEqual(run(a, args(a)).status, 0);
+        if (interrupt) {
+          child.kill('SIGKILL');
+          assert.equal((await exit).signal, 'SIGKILL');
+          a = successor();
+          const held = recover(a);
+          assert.notEqual(held.status, 0);
+          assert.match(held.stderr, /descendant|runner/);
+        }
+        fs.writeFileSync(release, '');
+        if (!interrupt) {
+          assert.notEqual((await exit).code, 0);
+          a = successor();
+        }
+        const { effectProcessPresent } = require(path.join(scripts, 'run-controller.cjs'));
+        const pending = controller.readEpic(scopeA).checkpoint.intents;
+        const local = Object.values(pending).find(entry => entry.operation.action === 'aggregate-' + kind);
+        const store = require(path.join(scripts, 'run-store.cjs')).createRepositoryEffectStore().read();
+        const shared = store.intents[require(path.join(scripts, 'run-store.cjs')).intentKey(a, local.intent_id)];
+        if (shared.runner?.group) await waitForEffect(() => !effectProcessPresent(-shared.runner.group));
+        const recovered = recover(a);
+        assert.equal(recovered.status, 0, recovered.stderr);
+        assert.equal(JSON.parse(recovered.stdout).pr, 77);
+        assert.equal(JSON.parse(recovered.stdout).draft, kind === 'create');
+        const repeated = run(a, args(a));
+        assert.equal(repeated.status, 0, repeated.stderr);
+        assert.equal(repeated.stdout.trim(), '77');
+        assert.notEqual(run(old, args(old)).status, 0);
+        fs.unlinkSync(release);
+      }
+      const wrongGraph = path.join(area, 'wrong');
+      const alias = path.join(area, 'alias');
+      fs.mkdirSync(wrongGraph);
+      fs.copyFileSync(path.join(f.graphDir, 'tickets.json'), path.join(wrongGraph, 'tickets.json'));
+      fs.symlinkSync(wrongGraph, alias);
+      for (const args of [
+        ['pr', f.epicA, 'wrong-base', ...flags(a)],
+        ['pr', f.epicA, 'main', ...flags(a, alias)],
+        ['pr', f.epicB, 'main', ...flags(a)],
+        ['ready', f.epicA, '--pr', '77', '--head', f.headB, ...flags(a)],
+        ['ready', f.epicA, '--pr', '99', '--head', f.head, ...flags(a)],
+        ['pr', f.epicA, 'main', ...flags(a).map(flag => flag === f.repo ? 'other/repo' : flag)],
+      ]) assert.notEqual(run(a, args).status, 0);
+      assert.notEqual(run(b, ['pr', f.epicA, 'main', ...flags(b)]).status, 0);
+      const second = run(b, ['pr', f.epicB, 'main', ...flags(b)]);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), '78');
+      assert.deepEqual(log(), ['create 77', 'ready 77', 'create 78']);
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  });
+}
+
+epicDispatchTest('publish subprocess death after remote creation leaves its exact draft for the successor', async () => {
+  const f = shipyardFixture();
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-subprocess-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const p = publishFixtureClaim(f, area, 'none');
+    const checkout = p.fixture.worktree;
+    const base = 'epic/demo';
+    const baseOid = git(checkout, 'rev-parse', 'refs/remotes/origin/' + base);
+    const parentHead = git(checkout, 'rev-parse', p.fixture.preparedHead);
+    const repo = 'acme/demo';
+    const model = path.join(area, 'remote.json');
+    const effects = path.join(area, 'submit.log');
+    const release = path.join(area, 'release');
+    const refs = { [base]: baseOid };
+    const parent = { number: 30, state: 'closed', draft: false, title: 'Parent', body: 'Ticket: T-01-02',
+      merged: true, merge_commit_sha: baseOid, html_url: 'https://github.com/acme/demo/pull/30',
+      head: { ref: 'ticket/T-01-02-parent', sha: parentHead, repo: { full_name: repo } },
+      base: { ref: base, sha: baseOid, repo: { full_name: repo } } };
+    writeJson(model, { repo, refs, pulls: [parent], labels: [] });
+    const preload = path.join(area, 'publish-preload.cjs');
+    fs.writeFileSync(preload, `
+      const path = require('node:path');
+      const cp = require('node:child_process');
+      require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });
+      const script = path.basename(process.argv[1] || '');
+      if (['scope-gate.cjs', 'comment-policy.cjs', 'publish-gate.cjs', 'install-shipyard-git-hook.cjs'].includes(script)) process.exit(0);
+      if (['base-merge.cjs', 'reviewers.cjs'].includes(script)) {
+        if (script === 'base-merge.cjs' && process.argv.includes('--publish-capabilities')) {
+          process.stdout.write(JSON.stringify({ stages: ['pre-pr-merge', 'pre-pr-reconcile'] }));
+          process.exit(0);
+        }
+        const value = name => process.argv[process.argv.indexOf(name) + 1];
+        const graph = value('--graph');
+        const binding = JSON.parse(process.env.SHIPYARD_EPIC_BINDING);
+        const controller = require(${JSON.stringify(path.join(scripts, 'run-controller.cjs'))}).createRunController();
+        const owner = controller.attachEpic(graph, binding, { publication: true });
+        if (script === 'base-merge.cjs') {
+          const id = value('--publish-intent');
+          const input = { stage: value('--stage'), base: value('--base'), ticket: process.argv[2], worktree: value('--worktree') };
+          const receipt = controller.readPublishRepair(owner, id, input);
+          if (input.stage === 'pre-pr-merge') {
+            cp.execFileSync('git', ['merge', '--no-edit', receipt.base_oid], { cwd: input.worktree });
+            require('node:fs').appendFileSync(process.env.T5512_EFFECTS, 'repair\\n');
+          }
+          const head = cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: input.worktree, encoding: 'utf8' }).trim();
+          controller.recordPublishRepair(owner, id, input, { disposition: 'applied', head, base: receipt.base_oid });
+        } else {
+          controller.stagedEffect(owner, value('--effect'), 'ticket-publish', claim => {
+            if (!claim.progress.ledger || claim.progress.pr !== Number(process.argv[3])) process.exit(3);
+            claim.progress.review = { complete: true };
+            require('node:fs').appendFileSync(process.env.T5512_EFFECTS, 'reviewers\\n');
+          });
+        }
+        process.exit(0);
+      }
+    `);
+    const bin = path.join(area, 'bin');
+    fs.mkdirSync(bin);
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const remote = `#!${process.execPath}
+const fs = require('node:fs'), cp = require('node:child_process'), path = require('node:path');
+const args = process.argv.slice(2), model = process.env.T5512_MODEL;
+const data = JSON.parse(fs.readFileSync(model, 'utf8'));
+const reply = value => process.stdout.write(JSON.stringify(value));
+const flag = name => args[args.indexOf(name) + 1];
+const save = operation => {
+  fs.writeFileSync(model + '.temp', JSON.stringify(data));
+  fs.renameSync(model + '.temp', model);
+  fs.appendFileSync(process.env.T5512_EFFECTS, operation + '\\n');
+};
+if (path.basename(process.argv[1]) === 'git') {
+  if (args.includes('ls-remote')) {
+    const ref = args.at(-1), oid = data.refs[ref.slice(11)];
+    if (oid) process.stdout.write(oid + '\\t' + ref + '\\n');
+  } else if (args[0] === 'push') {
+    const [oid, ref] = args.at(-1).split(':');
+    data.refs[ref.slice(11)] = oid;
+    cp.execFileSync(${JSON.stringify(realGit)}, ['update-ref', 'refs/remotes/origin/' + ref.slice(11), oid]);
+    save('push');
+  } else process.exit(cp.spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' }).status);
+} else {
+  const endpoint = args.find(arg => arg.startsWith('repos/'));
+  if (args[0] === 'label') {
+    data.labels.push({ name: args[2] });
+    save('label');
+  } else if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/labels') reply([data.labels]);
+  else if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply([data.pulls]);
+  else if (args[0] === 'api' && endpoint?.includes('/pulls/')) reply(data.pulls.find(row => endpoint.endsWith('/' + row.number)));
+  else if (args[0] === 'pr' && args[1] === 'create') {
+    if (flag('--repo') !== data.repo) process.exit(4);
+    const ref = name => ({ ref: name, sha: data.refs[name], repo: { full_name: data.repo } });
+    data.pulls.push({ number: 77, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/' + data.repo + '/pull/77',
+      body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(flag('--head')), base: ref(flag('--base')) });
+    save('create');
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 1500 && !fs.existsSync(process.env.T5512_RELEASE); i++) Atomics.wait(wait, 0, 0, 20);
+  } else process.exit(4);
+}
+`;
+    for (const name of ['git', 'gh']) fs.writeFileSync(path.join(bin, name), remote, { mode: 0o755 });
+    const launcher = `require(${JSON.stringify(path.join(scripts, 'deliver-dispatch.cjs'))})
+      .main(process.argv.slice(2), process.stdout, { stateDir: process.argv[1] }).catch(error => {
+        console.error(error.message); process.exitCode = 1;
+      });`;
+    const parameters = (argv, reference) => ({
+      args: ['-e', launcher, p.fixture.stateDir, ...argv],
+      opts: { cwd: checkout, env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+        T5512_MODEL: model, T5512_EFFECTS: effects, T5512_RELEASE: release, SHIPYARD_EPIC_BINDING: JSON.stringify(reference),
+      } },
+    });
+    const readEffects = () => fs.existsSync(effects) ? fs.readFileSync(effects, 'utf8').trim().split('\n') : [];
+    const publish = ['publish', ...p.fixture.publishArgs];
+    const reconcile = ['publish-reconcile', f.id, '--claim', p.fixture.claim, '--graph-dir', p.graphDir];
+    const old = p.binding;
+    const input = parameters(publish, old);
+    const child = require('node:child_process').spawn(process.execPath, input.args, {
+      ...input.opts, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const exit = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (_code, signal) => resolve(signal));
+    });
+    await waitForEffect(() => {
+      if (child.exitCode !== null) assert.fail(stderr || `publication exited ${child.exitCode}`);
+      return readEffects().includes('create');
+    }, 20000);
+    const ledgerFile = path.join(p.graphDir, 'pr-ledger.json');
+    assert.equal(fs.existsSync(ledgerFile), false);
+    child.kill('SIGKILL');
+    assert.equal(await exit, 'SIGKILL');
+    p.takeover();
+    const call = (argv, reference = p.binding) => {
+      const current = parameters(argv, reference);
+      return spawnSync(process.execPath, current.args, { ...current.opts, encoding: 'utf8', timeout: 15000 });
+    };
+    const held = call(reconcile);
+    assert.notEqual(held.status, 0);
+    assert.match(held.stderr, /descendant|runner/);
+    fs.writeFileSync(release, '');
+    const controller = p.controller;
+    const current = controller.attachEpic(p.graphDir, p.binding, { publication: true });
+    const group = controller.readEffect(current, p.intent).claim.runner.group;
+    const { effectProcessPresent } = require(path.join(scripts, 'run-controller.cjs'));
+    await waitForEffect(() => !effectProcessPresent(-group));
+    assert.notEqual(call(publish, old).status, 0);
+    const recovered = call(reconcile);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.equal(JSON.parse(recovered.stdout).pr, 77);
+    const published = call(publish);
+    assert.equal(published.status, 0, published.stderr);
+    assert.equal(JSON.parse(published.stdout).pr, 77);
+    assert.deepEqual(readEffects(), ['repair', 'label', 'push', 'create', 'reviewers']);
+    const exact = JSON.parse(fs.readFileSync(ledgerFile)).entries[f.id];
+    assert.deepEqual([exact.number, exact.head, exact.repo], [77, p.branch, repo]);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(f.root, area);
+  }
+});
+
 assert.equal(d37Selected, 2, 'exact dispatch D37 registration');
 done();
