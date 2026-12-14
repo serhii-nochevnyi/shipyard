@@ -766,7 +766,23 @@ function consumeNative(input, options) {
   return advanceSuccessor(input, 'native', { ...options, native: true }, true);
 }
 
-function targetMode(graphDir, ticket, row, board, executionWorktree) {
+function isGraphOnlyProject(root) {
+  const env = { ...process.env, LC_ALL: 'C' };
+  for (const key of GIT_SCOPE_KEYS) delete env[key];
+  try { git(root, ['rev-parse', '--git-common-dir'], env); }
+  catch (error) {
+    if (error.status !== 128
+        || !/^fatal: not a git repository \(or any of the parent directories\): \.git\s*$/.test(error.stderr)) throw error;
+    for (let dir = fs.realpathSync(root); ; dir = path.dirname(dir)) {
+      try { fs.lstatSync(path.join(dir, '.git')); return false; }
+      catch (statError) { if (statError.code !== 'ENOENT') throw statError; }
+      if (dir === path.dirname(dir)) return true;
+    }
+  }
+  return false;
+}
+
+function targetMode(graphDir, ticket, row, board, executionWorktree, { allowGraphOnly = false } = {}) {
   const id = normalizeTicketId(ticket);
   const records = graphEpicRecords(graphDir);
   const phase = /^0*(\d+)/.exec(String(row.phase))?.[1];
@@ -775,7 +791,9 @@ function targetMode(graphDir, ticket, row, board, executionWorktree) {
   const root = row.repo ? board?.repo_resolution?.repository_root : path.resolve(graphDir, '..', '..');
   if (!root || !row.branch) hold('REPO_UNRESOLVED', 'legacy launch has no verified execution target');
   const controller = createRunController();
-  for (const worktree of new Set([root, executionWorktree].filter(Boolean))) {
+  const repositories = allowGraphOnly && !row.repo && executionWorktree && isGraphOnlyProject(root)
+    ? [executionWorktree] : [root, executionWorktree];
+  for (const worktree of new Set(repositories.filter(Boolean))) {
     const target = bindEffectTarget({ worktree, ticket: id, branch: board?.pr_branch || row.branch,
       canonicalBranch: row.branch, ...(board?.pr ? { pr: board.pr } : {}) });
     const mode = controller.lookupProtectedTarget(target, { includeOutstanding: true }).status;

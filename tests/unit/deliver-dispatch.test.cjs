@@ -637,6 +637,26 @@ test('fix builders emit host-bound requests after checking evidence paths and di
   }
 });
 
+test('CI repair build supports a graph-only project and refuses a broken checkout', () => {
+  const fixture = builderFixture('T-13-13');
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-graph-only-'));
+  try {
+    fs.cpSync(path.join(fixture.root, '.planning'), path.join(project, '.planning'), { recursive: true });
+    const graphDir = path.join(project, '.planning', 'graph');
+    const evidence = path.join(fixture.root, 'failure.log');
+    fs.writeFileSync(evidence, 'failing test output\n');
+    const args = ['ci-fix', fixture.id, '--runtime', 'codex', '--pr', '501', '--failure-file', evidence];
+    const build = () => deliverDispatch.build(args, { cwd: fixture.root, graphDir });
+    assert.equal(build().graph_dir, fs.realpathSync(graphDir));
+    assert.throws(() => deliverDispatch.build([...args, '--graph', graphDir, '--duty', 'forged'],
+      { cwd: fixture.root }), /duty requires its explicit protected graph/);
+    fs.writeFileSync(path.join(project, '.git'), 'gitdir: missing\n');
+    assert.throws(build, /git common directory cannot be resolved|not a git repository/);
+  } finally {
+    cleanup(fixture.root, project);
+  }
+});
+
 test('build exits 2 and names --failure-file when CI evidence is missing', () => {
   const fixture = builderFixture('T-14-14');
   try {

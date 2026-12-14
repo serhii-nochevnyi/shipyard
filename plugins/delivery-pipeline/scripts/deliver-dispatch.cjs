@@ -1411,7 +1411,8 @@ function build(argv, options = {}) {
   if (['arch-review', 'code-review'].includes(args.role) && args.phase) return buildPhaseArchitectureRequest(args, options);
   const input = buildTicketContext(args, options);
   if (['ci-fix', 'review-fix', 'arch-review'].includes(args.role)) {
-    const protectedTarget = epicAdmission.targetMode(input.graphDir, args.ticket, input.row, input.stateRow, input.worktree) !== 'legacy';
+    const protectedTarget = epicAdmission.targetMode(input.graphDir, args.ticket, input.row, input.stateRow,
+      input.worktree, { allowGraphOnly: true }) !== 'legacy';
     if (args.duty) {
       if (!args.graphDir || !protectedTarget) buildFail('--duty', 'a duty requires its explicit protected graph');
       const member = epicAdmission.verifyDuty({ graphDir: input.graphDir, ticket: args.ticket,
