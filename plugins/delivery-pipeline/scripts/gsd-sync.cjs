@@ -12,6 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { parseFrontmatter } = require('./frontmatter.cjs');
 const { withLock, writeAtomic, lockDirFor } = require('./lock.cjs');
+const { deadlineError, withDeadlineLock } = require('./command-runner.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
 
 const SYNC_VERSION = '1';
@@ -320,10 +321,15 @@ function objectOrNull(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readUsageRows(root, file) {
+function readUsageRows(root, file, metrics) {
   const raw = readText(root, file);
   if (raw == null) return [];
-  return raw.split(/\r?\n/).filter(Boolean).map((line, index) => {
+  const rows = raw.split(/\r?\n/).filter(Boolean);
+  if (metrics) {
+    metrics.gsd_usage_rows += rows.length;
+    metrics.gsd_usage_bytes += Buffer.byteLength(raw);
+  }
+  return rows.map((line, index) => {
     try { return JSON.parse(line); } catch (error) {
       throw new Error(`invalid JSON in ${posixRelative(root, file)} at line ${index + 1}: ${error.message}`);
     }
@@ -438,7 +444,8 @@ function phaseDirFor(number, title, existingDirs) {
   return found || `${prefix}${slugify(title) || 'phase'}`;
 }
 
-function collectPlans({ root, phases }, existingDirs) {
+function collectPlans({ root, phases }, existingDirs, deadline, metrics) {
+  if (metrics) metrics.plan_scans += 1;
   const plans = [];
   const errors = [];
   let planFileCount = 0;
@@ -448,6 +455,8 @@ function collectPlans({ root, phases }, existingDirs) {
     const planFiles = fs.readdirSync(dir).filter((name) => /-PLAN\.md$/.test(name)).sort();
     planFileCount += planFiles.length;
     for (const fileName of planFiles) {
+      if (Date.now() >= deadline) throw deadlineError('GSD plan scan');
+      if (metrics) metrics.plan_rows += 1;
       const file = path.join(dir, fileName);
       const raw = readText(root, file, { required: true });
       // Keep malformed Shipyard plans applicable so their parse error blocks
@@ -1153,7 +1162,9 @@ function roadmapBlockFingerprint({ roadmapInfo, phases, evidenceByPhase, planRec
 }
 
 function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
-  project = projectPaths(resolveSyncGraph([]).dir) } = {}) {
+  project = projectPaths(resolveSyncGraph([]).dir), deadline = Infinity, metrics } = {}) {
+  if (Date.now() >= deadline) throw deadlineError('GSD build');
+  if (metrics) metrics.gsd_builds += 1;
   const { root, planning, phases, roadmap, graphDir: GRAPH_DIR } = project;
   const RUN_STORE = path.join(GRAPH_DIR, 'runs', 'runs.json');
   const roadmapText = readText(root, roadmap);
@@ -1162,12 +1173,12 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
   const state = readJson(root, path.join(GRAPH_DIR, 'delivery-state.json'));
   const front = readJson(root, path.join(GRAPH_DIR, 'delivery-front.json'));
   const runStore = readJson(root, RUN_STORE);
-  const usageRows = readUsageRows(root, path.join(GRAPH_DIR, 'usage-attribution.jsonl'));
+  const usageRows = readUsageRows(root, path.join(GRAPH_DIR, 'usage-attribution.jsonl'), metrics);
   const controller = controllerStateProjection(runStore, usageRows);
   const roadmapInfo = parseRoadmap(roadmapText || '');
   const existingDirs = listPhaseDirs(phases);
   const phaseList = phaseNameMap(roadmapInfo, existingDirs);
-  const collected = collectPlans(project, existingDirs);
+  const collected = collectPlans(project, existingDirs, deadline, metrics);
   if (collected.deliveryPlanFileCount === 0) {
     return {
       applicable: false,
@@ -1276,10 +1287,11 @@ function checkSnapshot(snapshot) {
   return drift;
 }
 
-function publishSnapshot(snapshot) {
+function publishSnapshot(snapshot, deadline) {
   const { root } = snapshot;
   if (snapshot.blockers.length) throw new Error(snapshot.blockers.join('; '));
   for (const item of snapshot.generated) {
+    if (Date.now() >= deadline) throw deadlineError('GSD projection writes');
     // state-sync now calls this writer after every delivery round. Avoid
     // replacing identical files so a quiet heartbeat remains a no-op on disk.
     if (isSame(root, item.file, item.expected)) continue;
@@ -1287,6 +1299,7 @@ function publishSnapshot(snapshot) {
     writeAtomic(item.file, item.expected);
   }
   for (const file of snapshot.obsolete) {
+    if (Date.now() >= deadline) throw deadlineError('GSD projection cleanup');
     // Only delete files that were positively identified as ours in the snapshot.
     // No glob or recursive deletion is used here.
     if (hasMarker(readText(root, file) || '', file)) fs.unlinkSync(file);
@@ -1322,38 +1335,54 @@ function help() {
   ].join('\n');
 }
 
-function run(args) {
+function run(args, { deadline = Infinity, metrics } = {}) {
   const project = projectPaths(resolveSyncGraph(args.graph === null || args.graph === undefined ? [] : ['--graph', args.graph]).dir);
   if (args.help) return { help: help(), code: 0 };
   const ROOT = project.root;
-  const snapshot = buildSnapshot({ project, phase: args.phase, adoptNative: args.adoptNative });
-  if (!snapshot.applicable) return { result: { ok: true, applicable: false }, code: 0 };
-  if (args.check) {
-    const drift = checkSnapshot(snapshot);
-    return { result: resultFor(snapshot, args, drift), code: snapshot.blockers.length || drift.length ? 1 : 0 };
+  const build = () => buildSnapshot({ project, phase: args.phase, adoptNative: args.adoptNative, deadline, metrics });
+  if (!Number.isFinite(deadline) || args.check) {
+    const snapshot = build();
+    if (!snapshot.applicable) return { result: { ok: true, applicable: false }, code: 0 };
+    if (args.check) {
+      const drift = checkSnapshot(snapshot);
+      return { result: resultFor(snapshot, args, drift), code: snapshot.blockers.length || drift.length ? 1 : 0 };
+    }
   }
   // Share the state lock with state-sync and dispatch-record's front refresh.
   // The projection reads delivery-state/front while publishing generated
   // artifacts; a private lock would let a board update land between those
   // reads and produce a native projection for a different observation.
-  const published = withLock(lockDirFor(ROOT), 'state', () => {
-    // Rebuild inside the lock. A planning/delivery writer may have changed the
-    // source while the first read was in progress; publishing an old projection
-    // is worse than waiting for the next run.
-    const locked = buildSnapshot({ project, phase: args.phase, adoptNative: args.adoptNative });
-    publishSnapshot(locked);
-    return locked;
-  }, { label: 'gsd-sync' });
+  const buildAndPublish = () => {
+    const lockedAt = process.hrtime.bigint();
+    try {
+      const locked = build();
+      if (locked.applicable) publishSnapshot(locked, deadline);
+      return locked;
+    } finally {
+      if (metrics) metrics.gsd_state_lock_ms += Number(process.hrtime.bigint() - lockedAt) / 1e6;
+    }
+  };
+  const options = { label: 'gsd-sync' };
+  const published = Number.isFinite(deadline)
+    ? withDeadlineLock(lockDirFor(ROOT), 'state', deadline, buildAndPublish, options)
+    : withLock(lockDirFor(ROOT), 'state', buildAndPublish, options);
+  if (Date.now() >= deadline) throw deadlineError('GSD finalization');
+  if (!published.applicable) return { result: { ok: true, applicable: false }, code: 0 };
   return { result: resultFor(published, args), code: published.blockers.length ? 1 : 0 };
 }
 
 function main(argv = process.argv.slice(2)) {
   let args;
+  const inherited = Number(process.env.SHIPYARD_STATE_SYNC_DEADLINE_MS);
+  const deadline = Number.isFinite(inherited) ? inherited - 150 : Infinity;
+  const metrics = Number.isFinite(deadline) ? {
+    gsd_builds: 0, plan_scans: 0, plan_rows: 0, gsd_usage_rows: 0, gsd_usage_bytes: 0, gsd_state_lock_ms: 0,
+  } : undefined;
   try {
     args = parseArgs(argv);
-    const output = run(args);
+    const output = run(args, { deadline, metrics });
     if (output.help) console.log(output.help);
-    else if (args.json) console.log(JSON.stringify(output.result));
+    else if (args.json) console.log(JSON.stringify({ ...output.result, metrics }));
     else if (output.result && output.result.applicable === false) console.log('gsd-sync: not applicable — no Shipyard delivery plans');
     else if (output.result && output.result.ok) {
       for (const warning of output.result.warnings || []) console.error(`gsd-sync: warning: ${warning}`);
@@ -1367,7 +1396,8 @@ function main(argv = process.argv.slice(2)) {
     return output.code;
   } catch (error) {
     const code = error instanceof CliError ? 2 : 1;
-    if (args && args.json) console.log(JSON.stringify({ ok: false, error: error.message }));
+    if (args && args.json) console.log(JSON.stringify({ ok: false, error: error.message, metrics,
+      ...(error.code === 'ETIMEDOUT' ? { timed_out: true } : {}) }));
     else console.error(`gsd-sync: ${error.message}`);
     return code;
   }

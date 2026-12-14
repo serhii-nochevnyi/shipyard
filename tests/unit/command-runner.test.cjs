@@ -6,6 +6,7 @@ const {
   diagnostic,
   redact,
   runBounded,
+  runScoped,
   runChecked,
 } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
 
@@ -44,11 +45,103 @@ test('runChecked exposes a stable failure code', () => {
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const {
   createVerificationRunner,
   createHostProfileRunner,
   selectSandboxBackend,
 } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+test('scoped supervision accepts a closed process group within its deadline', async () => {
+  const result = await runScoped(process.execPath, ['-e', 'process.stdout.write("done")'], {
+    deadline: Date.now() + 2000,
+  });
+  assert.equal(result.quiescent, true);
+  assert.equal(result.status, 0, diagnostic(result));
+  assert.equal(result.stdout, 'done');
+});
+
+test('expired scoped work never starts', async () => {
+  const result = await runScoped(process.execPath, ['-e', 'process.stdout.write("late")'], { deadline: Date.now() - 1 });
+  assert.equal(result.group, null);
+  assert.equal(result.stdout, '');
+  assert.equal(result.timedOut, true);
+  assert.equal(result.quiescent, true);
+});
+
+test('scoped supervision signals a stubborn descendant and retains any unconfirmed group', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-scoped-runner-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const receipt = path.join(root, 'signals');
+  const worker = [
+    'const fs = require("node:fs");',
+    'const file = process.argv[1];',
+    'process.on("SIGTERM", () => fs.appendFileSync(file, "term\\n"));',
+    'fs.writeFileSync(file, "ready\\n");',
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const leader = [
+    'require("node:child_process").spawn(process.execPath, ["-e", process.argv[1], process.argv[2]], { stdio: "inherit" });',
+    'process.on("SIGTERM", () => {});',
+    'setInterval(() => {}, 1000);',
+  ].join('\n');
+  const deadline = Date.now() + 1000;
+  const result = await runScoped(process.execPath, ['-e', leader, worker, receipt], { deadline, guardDir: root });
+  assert.equal(result.timedOut, true, diagnostic(result));
+  assert.ok(result.elapsedMilliseconds < 1500);
+  assert.match(fs.readFileSync(receipt, 'utf8'), /^ready\nterm\n$/);
+  if (result.quiescent) {
+    assert.throws(() => process.kill(-result.group, 0), { code: 'ESRCH' });
+  } else {
+    const guard = JSON.parse(fs.readFileSync(path.join(root, 'scoped-child.json'), 'utf8'));
+    assert.equal(guard.group, result.group);
+  }
+});
+
+test('a live unconfirmed group blocks replacement until that group exits', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-scoped-hold-'));
+  const kill = process.kill;
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let first;
+  try {
+    process.kill = (pid, signal) => {
+      if (pid < 0 && (signal === 'SIGTERM' || signal === 'SIGKILL')) {
+        throw Object.assign(new Error('fixture could not deliver group signal'), { code: 'EPERM' });
+      }
+      return kill(pid, signal);
+    };
+    first = await runScoped(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      deadline: Date.now() + 350, guardDir: root,
+    });
+    assert.equal(first.timedOut, true);
+    assert.equal(first.quiescent, false);
+    const second = await runScoped(process.execPath, ['-e', 'process.stdout.write("duplicate")'], {
+      deadline: Date.now() + 1000, guardDir: root,
+    });
+    assert.equal(second.errorCode, 'CHILD_NON_QUIESCENT');
+    assert.equal(second.group, null);
+    assert.equal(second.stdout, '');
+  } finally {
+    process.kill = kill;
+    if (first?.group) {
+      try { kill(-first.group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  }
+  const reapingDeadline = Date.now() + 1000;
+  for (;;) {
+    try { kill(-first.group, 0); }
+    catch (error) {
+      assert.equal(error.code, 'ESRCH');
+      break;
+    }
+    assert.ok(Date.now() < reapingDeadline, 'fixture child must exit');
+    await delay(10);
+  }
+  const recovered = await runScoped(process.execPath, ['-e', 'process.stdout.write("recovered")'], {
+    deadline: Date.now() + 1000, guardDir: root,
+  });
+  assert.equal(recovered.stdout, 'recovered', diagnostic(recovered));
+});
 
 function usableRunner(options) {
   try {

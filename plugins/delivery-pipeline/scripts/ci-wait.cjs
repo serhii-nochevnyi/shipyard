@@ -79,18 +79,33 @@
 // Never anything else: a waiter that dies noisily teaches the loop to stop
 // calling it, and then the hole is back.
 
+const callStartedAt = Date.now();
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { diagnostic, runBounded, timeoutFromEnv } = require(path.join(__dirname, 'command-runner.cjs'));
+const { setTimeout: delay } = require('node:timers/promises');
+const { deadlineError, diagnostic, runBounded, runScoped, scopedChildActive,
+  timeoutFromEnv, withDeadlineLock } = require(path.join(__dirname, 'command-runner.cjs'));
 let activeSharedLockDeadline = Number.POSITIVE_INFINITY;
+let scopedLockBudget = false;
+let publicationReadLockMs = 0;
 const lockModule = require(path.join(__dirname, 'lock.cjs'));
 const { withLock, lockDirFor, writeAtomic } = lockModule;
 const sharedWithLock = lockModule.withLock;
 lockModule.withLock = (dir, name, fn, options = {}) => {
-  if (!['wait-events', 'state', 'run-waker-events'].includes(name)
-      || !Number.isFinite(activeSharedLockDeadline)) {
+  const waitLock = ['wait-events', 'state', 'run-waker-events'].includes(name);
+  const epicLock = scopedLockBudget && ['runs', 'repository-effects'].includes(name);
+  if ((!waitLock && !epicLock) || !Number.isFinite(activeSharedLockDeadline)) {
     return sharedWithLock(dir, name, fn, options);
+  }
+  if (scopedLockBudget) {
+    return withDeadlineLock(dir, name, activeSharedLockDeadline, () => {
+      const start = process.hrtime.bigint();
+      try { return fn(); }
+      finally {
+        if (name === 'state') publicationReadLockMs += Number(process.hrtime.bigint() - start) / 1e6;
+      }
+    }, options);
   }
   const remaining = remainingTimeoutMs(DEFAULT_LOCK_WAIT_MS, activeSharedLockDeadline, LOCK_TAIL_RESERVE_MS);
   if (remaining <= 0) throw new Error('wait call deadline reached before shared lock');
@@ -108,13 +123,20 @@ const runWaker = require(path.join(__dirname, 'run-waker.cjs'));
 const { authenticateEpicBinding, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
 const { createRepositoryEffectStore, digest } = require('./run-store.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
+const { runScopedStateSync } = require('./state-sync.cjs');
 
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const INTERNAL_COMMAND_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_INTERNAL_COMMAND_TIMEOUT_MS', 30_000, 5 * 60_000);
 const DEFAULT_LOCK_WAIT_MS = 60_000;
 const LOCK_TAIL_RESERVE_MS = 500;
+const RECONCILE_INTERVAL_MS = 60_000;
 
-const callStartedAt = Date.now();
+function remainingTimeoutMs(limit, deadlineAt, marginMs = 25) {
+  const remaining = Math.floor(deadlineAt - Date.now() - marginMs);
+  return remaining > 0 ? Math.min(limit, remaining) : 0;
+}
+
+async function main() {
 const argv = process.argv.slice(2);
 const JSON_OUT = argv.includes('--json');
 
@@ -203,9 +225,9 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 }
 
-function refuse(reason, hint) {
+function refuse(reason, hint, details = {}) {
   if (JSON_OUT) {
-    process.stdout.write(JSON.stringify({ waited: false, refusal: reason, hint }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ waited: false, refusal: reason, hint, ...details }, null, 2) + '\n');
   } else {
     process.stdout.write(`ci-wait: refusing to wait — ${reason}\n  ${hint}\n`);
   }
@@ -213,7 +235,7 @@ function refuse(reason, hint) {
 }
 
 function finish(payload, human) {
-  if (JSON_OUT) process.stdout.write(JSON.stringify({ waited: true, ...payload }, null, 2) + '\n');
+  if (JSON_OUT) process.stdout.write(JSON.stringify({ waited: true, ...payload, ...pollCost() }, null, 2) + '\n');
   else process.stdout.write(human + '\n');
   process.exit(0);
 }
@@ -222,9 +244,21 @@ const epicAt = argv.indexOf('--epic-binding');
 const epicReference = epicAt === -1 ? process.env.SHIPYARD_EPIC_BINDING : argv[epicAt + 1];
 let epicBinding = null;
 let epicView = null;
-function recoverEpic(reason) {
+const cost = {
+  quiet_rounds: 0, active_remote_calls: 0, active_remote_timeouts: 0, quiet_remote_calls: 0, refresh_remote_calls: 0,
+  gsd_builds: 0, plan_scans: 0, plan_rows: 0, gsd_usage_rows: 0, gsd_usage_bytes: 0,
+  publication_observation_rows: 0, publication_observation_bytes: 0,
+  observer_rows_read: 0, observer_rows_written: 0, observer_bytes_read: 0, observer_bytes_written: 0,
+  gsd_state_lock_ms: 0, publication_state_lock_ms: 0, incomplete_refreshes: 0, reconciliations: {},
+};
+function pollCost() {
+  return epicBinding ? { poll_cost: { ...cost, publication_read_lock_ms: publicationReadLockMs } } : {};
+}
+
+function recoverEpic(reason, details = {}) {
   refuse(`epic view needs recovery (${reason})`,
-    'Use the graph and current epic binding from its controller and refresh the committed publication.');
+    'Use the graph and current epic binding from its controller and refresh the committed publication.',
+    { ...details, ...pollCost() });
 }
 
 try {
@@ -232,20 +266,21 @@ try {
     if (SCOPED_RUN || RUN_ID_FLAG || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
     epicBinding = authenticateEpicBinding(GRAPH, epicReference);
     GRAPH = epicBinding.graph_dir;
+    scopedLockBudget = true;
+    if (scopedChildActive(lockDirFor(path.resolve(GRAPH, '..', '..')))) {
+      recoverEpic('a scoped child may still be active', { stage: 'refresh', recovery_hold: true, quiescent: false });
+    }
     if (epicAt !== -1 && process.env.SHIPYARD_EPIC_BINDING) {
       const inherited = authenticateEpicBinding(GRAPH, process.env.SHIPYARD_EPIC_BINDING);
       if (inherited.lease_id !== epicBinding.lease_id) throw new Error('conflicting epic bindings');
     }
-    epicView = readEpicView({ graphDir: GRAPH, epicBinding });
-    if (!epicView.ok) recoverEpic(epicView.reason);
-    if (epicView.pendingReruns.length) {
-      const until = callStartedAt + Math.min(TIMEOUT_S * 1000, INTERNAL_COMMAND_TIMEOUT_MS);
-      for (const [key, entry] of epicView.pendingReruns) {
-        const live = liveWorkflow(entry.repo, entry.run_id, entry.head, remainingTimeoutMs(GH_TIMEOUT_MS, until));
-        recoverRemoteRerun({ key, entry }, live, until);
-      }
-      epicView = withSharedLockDeadline(until, () => readEpicView({ graphDir: GRAPH, epicBinding }));
-      if (!epicView.ok) recoverEpic(epicView.reason);
+    const initialWindow = TIMEOUT_S_EXPLICIT ? TIMEOUT_S : ENV_TIMEOUT_S ?? TIMEOUT_S;
+    const initialDeadline = callStartedAt + (ON_CLAUDE && !TIMEOUT_S_EXPLICIT
+      ? Math.min(initialWindow, CLAUDE_WINDOW_CAP_S) : initialWindow) * 1000;
+    epicView = withSharedLockDeadline(initialDeadline, () => readEpicView({ graphDir: GRAPH, epicBinding }));
+    if (!epicView.ok && (epicView.code !== 'RESYNC_REQUIRED' || !fs.existsSync(path.join(GRAPH, 'delivery-state-meta.json')))) {
+      recoverEpic(epicView.reason, epicView.code === 'STATE_LOCK_FAILED'
+        ? { stage: 'state-lock', timed_out: Date.now() >= initialDeadline } : {});
     }
   } else if (requiresEpicBinding(GRAPH)) {
     recoverEpic('an authenticated epic binding is required');
@@ -285,8 +320,9 @@ function parkLines(parked) {
   }).join('\n');
 }
 
-let front = epicView?.front || readJson(path.join(GRAPH, 'delivery-front.json'));
-let state = epicView?.state || readJson(path.join(GRAPH, 'delivery-state.json'));
+let front = epicBinding ? epicView.front : readJson(path.join(GRAPH, 'delivery-front.json'));
+let state = epicBinding ? epicView.state : readJson(path.join(GRAPH, 'delivery-state.json'));
+function validateWaitBoard() {
 if (!front || !state) {
   refuse(`no board at ${GRAPH}`,
     'Run state-sync.cjs from the project (or pass --graph <project>/.planning/graph).');
@@ -392,11 +428,7 @@ if (orphanHeld.length) {
     'That is a board bug, not a wait: re-run state-sync.cjs.');
 }
 
-function buildWatch() {
-  return epicView?.waitTargets || epicWaitTargets(front, state);
-}
-
-let watch = buildWatch();
+watch = buildWatch();
 if (!watch.length) {
   const named = [
     ...(ciTickets.length ? [`waiting on CI: ${ciTickets.join(', ')}`] : []),
@@ -406,16 +438,26 @@ if (!watch.length) {
     'That is a board bug, not a wait: re-run state-sync.cjs.');
 }
 
+return { actionableCount, capBinds, capMax, capInFlight };
+}
+
+function buildWatch() {
+  return epicView?.waitTargets || epicWaitTargets(front, state);
+}
+
+let watch = epicView?.waitTargets || (front?.waiting && state ? buildWatch() : []);
+
 // `gh pr checks` reports CI state through its EXIT CODE (8 = pending, 1 =
 // failing/no checks) while still printing JSON — so a non-zero exit here is
 // DATA, not an error. state-sync.cjs carries the same note; getting it wrong
 // makes a pending pipeline look like a broken command.
-function checksOf({ pr, repo }) {
+async function checksOf({ pr, repo }) {
   const args = ['pr', 'checks', String(pr), '--json', CHECK_FIELDS];
   if (repo) args.push('--repo', repo);
   const timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline);
   if (timeoutMs <= 0) return null;
-  const r = runBounded('gh', args, { cwd: LOCK_ROOT, timeoutMs });
+  const r = await runWaitGh(args, timeoutMs);
+  if (epicBinding && r.error) return null;
   const stdout = (r.stdout || '').trim();
   let rows;
   if (stdout) {
@@ -521,8 +563,7 @@ function recordOutcome(settledId, watched, goodEver) {
 
 function recordOutcomeInner(settledId, watched, goodEver) {
   const escalations = [];
-  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, waitWallDeadline(), LOCK_TAIL_RESERVE_MS);
-  if (timeoutMs <= 0) throw new Error('wait call deadline reached before wait-record lock');
+  const until = waitWallDeadline();
   function recordTickets(tickets, owned, now, parks) {
     for (const w of owned) {
       if (settledId) {
@@ -561,13 +602,15 @@ function recordOutcomeInner(settledId, watched, goodEver) {
   }
   if (epicBinding) {
     const owned = watched.filter(w => epicView.authorizedIds.includes(w.id));
-    updateEpicWait(epicBinding, owned.map(w => w.id), (checkpoint, now) => {
+    updateBoundWait(owned.map(w => w.id), until, (checkpoint, now) => {
       checkpoint.wait.ci_tickets ??= {};
       recordTickets(checkpoint.wait.ci_tickets, owned, new Date(now).toISOString(), checkpoint.parks);
-    }, timeoutMs);
+    });
     return escalations.map(e => ({ id: e.id, pr: e.pr, empty_windows: e.empties, ok: CONFIG.valid,
       ...(!CONFIG.valid ? { refused: true, error: CONFIG_REASON } : {}) }));
   }
+  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, until, LOCK_TAIL_RESERVE_MS);
+  if (timeoutMs <= 0) throw new Error('wait call deadline reached before wait-record lock');
   withLock(lockDirFor(LOCK_ROOT), 'ci-wait', () => {
     const store = readWaitStore();
     recordTickets(store.tickets, watched, new Date().toISOString());
@@ -780,9 +823,23 @@ function reconcileLocalRerun(w, head, remote) {
   }, { waitMs: timeoutMs });
 }
 
-function readRemoteJson(args, timeoutMs) {
+async function runWaitGh(args, timeoutMs, mutation = false) {
+  const cwd = path.resolve(GRAPH, '..', '..');
+  if (!epicBinding) return runBounded('gh', args, { cwd, timeoutMs });
+  const result = await runScoped('gh', args, { cwd, deadline, timeoutMs,
+    ...(mutation ? { guardDir: lockDirFor(cwd) } : {}) });
+  if (result.group) cost.active_remote_calls += 1;
+  if (result.timedOut) cost.active_remote_timeouts += 1;
+  if (!result.quiescent) {
+    recoverEpic(diagnostic(result), { stage: mutation ? 'rerun' : 'github', recovery_hold: true, quiescent: false });
+  }
+  if (result.errorCode === 'EINTR') recoverEpic(diagnostic(result), { stage: mutation ? 'rerun' : 'github' });
+  return result;
+}
+
+async function readRemoteJson(args, timeoutMs) {
   if (timeoutMs <= 0) throw new Error('wait call deadline reached before the workflow receipt');
-  const result = runBounded('gh', args, { cwd: path.resolve(GRAPH, '..', '..'), timeoutMs });
+  const result = await runWaitGh(args, timeoutMs);
   if (result.status !== 0 || result.error) throw new Error(diagnostic(result));
   return JSON.parse(result.stdout);
 }
@@ -792,11 +849,11 @@ function livePullRequest(repo, pr) {
     remainingTimeoutMs(GH_TIMEOUT_MS, deadline));
 }
 
-function liveWorkflow(repo, runId, head, timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline)) {
+async function liveWorkflow(repo, runId, head, timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline)) {
   if (!REPO_SLUG.test(repo || '') || !/^\d+$/.test(String(runId)) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) {
     throw new Error('the cancelled workflow has no canonical repository, run or head');
   }
-  const run = readRemoteJson(['api', `repos/${repo}/actions/runs/${runId}`, '--hostname', 'github.com'], timeoutMs);
+  const run = await readRemoteJson(['api', `repos/${repo}/actions/runs/${runId}`, '--hostname', 'github.com'], timeoutMs);
   if (String(run?.id) !== String(runId) || run.head_sha?.toLowerCase() !== head.toLowerCase()
       || !Number.isSafeInteger(run.repository?.id) || run.repository.id < 1
       || !REPO_SLUG.test(run.repository?.full_name || '') || !Number.isSafeInteger(run.run_attempt)
@@ -870,12 +927,12 @@ function claimRemoteRerun(w, head, live, local) {
     shared.reruns[key] = entry;
     return { key, claimed: !local, entry };
   });
-  return epicBinding ? updateEpicWait(epicBinding, [w.id], reserve,
-    remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, deadline, LOCK_TAIL_RESERVE_MS)) : reserve();
+  return epicBinding ? updateBoundWait([w.id], deadline, reserve) : reserve();
 }
 
-function markRemoteRerunApplied(claim, receipt, until) {
-  return remoteRerunStore(until).transact((shared, now) => {
+function markRemoteRerunApplied(claim, receipt, until = waitWallDeadline()) {
+  const update = () => remoteRerunStore(until).transact((shared, now) => {
+    if (epicBinding && Date.now() >= until) throw deadlineError('rerun receipt');
     const entry = shared.reruns?.[claim.key];
     if (!entry || entry.at !== claim.entry.at || entry.run_id !== claim.entry.run_id) {
       throw new Error('the repository rerun claim changed before settlement');
@@ -887,12 +944,13 @@ function markRemoteRerunApplied(claim, receipt, until) {
     }
     return entry;
   });
+  return epicBinding ? withSharedLockDeadline(until, update) : update();
 }
 
-function recoverRemoteRerun(claim, live, until = deadline) {
+async function recoverRemoteRerun(claim, live, until = deadline) {
   const entry = claim.entry;
   if (entry.status === 'applied') return entry;
-  const observed = String(live.id) === entry.run_id ? live : liveWorkflow(entry.repo, entry.run_id, entry.head, remainingTimeoutMs(GH_TIMEOUT_MS, until));
+  const observed = String(live.id) === entry.run_id ? live : await liveWorkflow(entry.repo, entry.run_id, entry.head, remainingTimeoutMs(GH_TIMEOUT_MS, until));
   if (observed.repository.id !== entry.repository_id) throw new Error('the workflow receipt names another repository');
   const applied = entry.attempt !== null ? observed.run_attempt > entry.attempt
     : observed.run_attempt > 1 && Date.parse(observed.run_started_at || '') > Date.parse(entry.at);
@@ -952,7 +1010,7 @@ function reconcileRerunJournal(w, head, entry, verifiedApplied = false) {
 }
 
 // @invariant: one rerun per head; only a journalled second cancel on that head is failing.
-function handleCancelled(w, c) {
+async function handleCancelled(w, c) {
   if (!c || !c.cancelled) return null;
   const head = (state[w.id] || {}).head_sha || null;
   const runId = (c.cancelled_runs.find((r) => r.run_id) || {}).run_id || null;
@@ -974,26 +1032,26 @@ function handleCancelled(w, c) {
       }
     }
     const local = reconcileLocalRerun(w, head);
-    const repo = w.repo || readRemoteJson(['repo', 'view', '--json', 'nameWithOwner'],
-      remainingTimeoutMs(GH_TIMEOUT_MS, deadline)).nameWithOwner;
-    live = liveWorkflow(repo, runId, head);
+    const repo = w.repo || (await readRemoteJson(['repo', 'view', '--json', 'nameWithOwner'],
+      remainingTimeoutMs(GH_TIMEOUT_MS, deadline))).nameWithOwner;
+    live = await liveWorkflow(repo, runId, head);
     if (local && String(local.run_id) !== String(runId)) {
-      const previous = liveWorkflow(repo, local.run_id, head);
+      const previous = await liveWorkflow(repo, local.run_id, head);
       if (previous.repository.id !== live.repository.id) throw new Error('local and live workflows name different repositories');
     }
     claim = claimRemoteRerun(w, head, live, local);
     if (!claim.claimed) {
-      const prior = reconcileLocalRerun(w, head, recoverRemoteRerun(claim, live));
+      const prior = reconcileLocalRerun(w, head, await recoverRemoteRerun(claim, live));
       return priorRerunOutcome(c, w, prior, head, runId);
     }
     reconcileLocalRerun(w, head, claim.entry);
     if (epicBinding) {
-      const pr = livePullRequest(claim.entry.repo, w.pr);
+      const pr = await livePullRequest(claim.entry.repo, w.pr);
       if (pr?.state !== 'open' || pr.head?.sha !== head || pr.base?.repo?.id !== claim.entry.repository_id) {
         throw new Error('the live pull request no longer matches the bound head and repository');
       }
     }
-    live = liveWorkflow(claim.entry.repo, runId, head);
+    live = await liveWorkflow(claim.entry.repo, runId, head);
     if (live.repository.id !== claim.entry.repository_id || live.run_attempt !== claim.entry.attempt
         || live.status !== 'completed' || live.conclusion !== 'cancelled') {
       throw new Error('the workflow attempt changed before rerun');
@@ -1015,8 +1073,8 @@ function handleCancelled(w, c) {
       error: 'wait call deadline reached after rerun claim' });
   }
   const args = ['run', 'rerun', String(runId), '--repo', `github.com/${claim.entry.repo}`];
-  const r = runBounded('gh', args, { cwd: LOCK_ROOT, timeoutMs });
-  if (r.status !== 0) {
+  const r = await runWaitGh(args, timeoutMs, true);
+  if (r.error || r.status !== 0) {
     return holdCancelled(c, { rerun: false, run_id: String(runId), awaiting_rerun: String(runId),
       error: diagnostic(r) });
   }
@@ -1098,17 +1156,13 @@ function failCancelled(c, outcome) {
 }
 
 const startedAt = Date.now();
-const callDeadline = TIMEOUT_S_EXPLICIT ? Number.POSITIVE_INFINITY : callStartedAt + TIMEOUT_S * 1000;
-const finalizeReserveMs = TIMEOUT_S_EXPLICIT ? 0 : Math.min(Math.floor(TIMEOUT_S * 1000 / 4),
+const explicitLegacy = TIMEOUT_S_EXPLICIT && !epicBinding;
+const callDeadline = explicitLegacy ? Number.POSITIVE_INFINITY : callStartedAt + TIMEOUT_S * 1000;
+const finalizeReserveMs = explicitLegacy ? 0 : Math.min(Math.floor(TIMEOUT_S * 1000 / 4),
   Math.max(100, Math.min(1000, Math.ceil(TIMEOUT_S * 100))));
-let deadline = TIMEOUT_S_EXPLICIT ? startedAt + TIMEOUT_S * 1000 : callDeadline - finalizeReserveMs;
-function remainingTimeoutMs(limit, deadlineAt, marginMs = 25) {
-  const remaining = Math.floor(deadlineAt - Date.now() - marginMs);
-  return remaining > 0 ? Math.min(limit, remaining) : 0;
-}
-
+let deadline = explicitLegacy ? startedAt + TIMEOUT_S * 1000 : callDeadline - finalizeReserveMs;
 function waitWallDeadline() {
-  return TIMEOUT_S_EXPLICIT
+  return explicitLegacy
     ? startedAt + TIMEOUT_S * 1000 + INTERNAL_COMMAND_TIMEOUT_MS + LOCK_TAIL_RESERVE_MS
     : callDeadline;
 }
@@ -1122,23 +1176,6 @@ let nextWakeAt = null;
 let lastWaitEvent = null;
 const WAIT_WINDOW_ID = process.env.SHIPYARD_WAIT_WINDOW_ID
   || `ci-wait:${RUN_ID}:${process.pid}:${startedAt}`;
-const label = () => watch.map((w) => `${w.id}#${w.pr}${w.via.length ? ` (holding ${w.via.join(', ')})` : ''}`).join(', ');
-// WHY waiting is the move, in the board's own terms. "Nothing but pipelines" is
-// false on a capacity-bound board — there IS other work, and the cap is what
-// makes waiting correct anyway — and a line that misdescribes the board it just
-// read is how a reader learns to stop reading it.
-const offer = capBinds && actionableCount > 0
-  ? `every move on the board is beyond capacity (${capMax ?? '?'} agent(s) allowed, `
-    + `${capInFlight ?? '?'} in flight)`
-  : 'the board offers nothing but pipelines';
-if (!JSON_OUT) {
-  process.stdout.write(
-    `ci-wait: ${offer} — waiting on ${label()}\n` +
-    `  up to ${Math.round(TIMEOUT_S / 60)}m, polling every ${INTERVAL_S}s; returns the moment one settles\n` +
-    `  window: ${Math.round(TIMEOUT_S)}s — ${windowSource}\n`
-    + (CONFIG_REASON ? `  ⚠ ${CONFIG_REASON}\n` : ''));
-}
-
 // Node has no synchronous sleep, and a busy loop would burn a core for fifteen
 // minutes. Sleeping in a child process is the portable version.
 //
@@ -1177,16 +1214,121 @@ const PUBLISH_META = path.join(GRAPH, 'delivery-state-meta.json');
 // publisher from inside this compatibility waiter.
 const publisherEnabled = fs.existsSync(PUBLISH_META);
 let publisherHealthy = !publisherEnabled;
+let lastPublicationStamp;
+let reconcileAt = Infinity;
+const checkDigests = new Map();
+const cancelledChecks = new Map();
 
-function refreshPublishedState() {
-  if (!publisherEnabled) return { enabled: false, ok: true };
-  const args = [STATE_SYNC, '--graph', GRAPH];
-  if (epicBinding) args.push('--epic-binding', JSON.stringify(epicBinding));
-  else {
-    const current = readJson(path.join(GRAPH, 'delivery-front.json')) || {};
-    const parked = Array.isArray(current.parked_by_run) ? current.parked_by_run : [];
-    if (parked.length) args.push('--parked', parked.join(','));
+function publicationStamp() {
+  return ['delivery-state-meta.json', 'delivery-state.json', 'delivery-front.json', 'tickets.json',
+    'runs/runs.json', '../config.json'].map(file => {
+    try {
+      const { dev, ino, mtimeNs, size } = fs.statSync(path.join(GRAPH, file), { bigint: true });
+      return `${dev}:${ino}:${mtimeNs}:${size}`;
+    } catch (error) {
+      if (error.code === 'ENOENT') return 'missing';
+      throw error;
+    }
+  }).join('|');
+}
+
+function observationDigest(observation) {
+  return waitEvents.digest(waitEvents.canonicalObservation({ observation }));
+}
+
+function targetKey(w) {
+  return `${w.repo.toLowerCase()}#${w.pr}:${w.head}`;
+}
+
+async function pollEpicTargets(ordinary) {
+  const readings = new Map();
+  const startCalls = cost.active_remote_calls;
+  let reason;
+  for (const w of watch) {
+    const timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline);
+    if (timeoutMs <= 100) break;
+    const c = await checksOf(w);
+    const row = state[w.id];
+    let pr = null;
+    try {
+      pr = await readRemoteJson(['pr', 'view', String(w.pr), '--repo', w.repo, '--json',
+        'state,headRefOid,baseRefName,baseRefOid,isDraft,reviewDecision,mergeStateStatus'],
+      remainingTimeoutMs(GH_TIMEOUT_MS, deadline));
+    } catch { pr = null; }
+    if (pr?.state === 'MERGED') {
+      reason = 'merge';
+    } else if (pr && reason !== 'merge') {
+      if (pr.state === 'CLOSED' || pr.headRefOid && pr.headRefOid !== w.head) reason = 'target-change';
+      else if (reason !== 'target-change' && (pr.baseRefName && pr.baseRefName !== row.pr_base
+        || pr.baseRefOid && pr.baseRefOid !== row.pr_base_sha)) reason = 'integration-refresh';
+      else if (!reason && (typeof pr.isDraft === 'boolean' && pr.isDraft !== !!row.draft
+        || (pr.reviewDecision || null) !== (row.review_decision || null)
+        || (pr.mergeStateStatus || null) !== (row.merge_state || null))) reason = 'pr-change';
+    }
+    const summary = c ? { total: c.total, pending: c.pending, failing: c.failing, none_reported: c.total === 0 } : null;
+    const key = targetKey(w);
+    const digest = observationDigest({ checks: c?.rows ?? null });
+    const previous = checkDigests.get(key);
+    const changed = previous === undefined
+      ? observationDigest({ checks: summary }) !== observationDigest({ checks: row.checks ?? null })
+      : previous !== digest;
+    if (changed || c?.total > 0 && c.pending === 0) {
+      reason ||= 'checks';
+    }
+    checkDigests.set(key, digest);
+    readings.set(key, { checks: c, digest });
   }
+  if (publicationStamp() !== lastPublicationStamp) {
+    const current = readEpicPublication();
+    const progressed = current.ok && current.relevantDigest !== epicView.relevantDigest;
+    await reconcileEpic(reason || 'publication-change');
+    if (progressed) epicProgress();
+    return new Map();
+  }
+  if (reason) {
+    await reconcileEpic(reason);
+    if (reason === 'merge' || reason === 'target-change') {
+      recoverEpic('the live pull request change was not confirmed by reconciliation', { stage: 'publication' });
+    }
+    if (reason === 'integration-refresh') epicProgress();
+    return readings;
+  }
+  if (ordinary && readings.size === watch.length) {
+    cost.quiet_rounds += 1;
+    cost.quiet_remote_calls += cost.active_remote_calls - startCalls;
+  }
+  return readings;
+}
+
+async function reconcileEpic(reason) {
+  const refreshed = await refreshPublishedState(reason);
+  if (!refreshed.ok) {
+    const { reason: message, ok, ...details } = refreshed;
+    recoverEpic(message, details);
+  }
+  if (refreshed.progressed) epicProgress();
+  reconcileAt = Date.now() + RECONCILE_INTERVAL_MS;
+}
+
+async function refreshPublishedState(reason) {
+  if (!publisherEnabled && !epicBinding) return { enabled: false, ok: true };
+  const args = [STATE_SYNC, '--graph', GRAPH];
+  if (epicBinding) {
+    args.push('--epic-binding', JSON.stringify(epicBinding));
+    cost.reconciliations[reason] = (cost.reconciliations[reason] || 0) + 1;
+    const sync = await runScopedStateSync(GRAPH, args, deadline);
+    for (const [key, count] of Object.entries(sync.metrics)) cost[key] += count;
+    if (!sync.ok) {
+      cost.incomplete_refreshes += 1;
+      return { ok: false, reason: `state-sync ${sync.stage} (${diagnostic(sync)})`,
+        stage: sync.stage, publication: sync.publication, projection_lag: sync.projectionLag,
+        recovery_hold: !sync.quiescent, quiescent: sync.quiescent, timed_out: sync.timedOut };
+    }
+    return acceptEpicPublication();
+  }
+  const current = readJson(path.join(GRAPH, 'delivery-front.json')) || {};
+  const parked = Array.isArray(current.parked_by_run) ? current.parked_by_run : [];
+  if (parked.length) args.push('--parked', parked.join(','));
   const timeoutMs = remainingTimeoutMs(60000, deadline);
   if (timeoutMs <= 0) return { enabled: true, ok: false, reason: 'wait call deadline reached before state refresh' };
   const sync = runBounded(process.execPath, args, {
@@ -1202,7 +1344,6 @@ function refreshPublishedState() {
     publisherHealthy = false;
     return { enabled: true, ok: false, reason: published && published.reason ? published.reason : 'published state binding is unavailable' };
   }
-  if (epicBinding) return acceptEpicPublication(published);
   state = published.state;
   front = readJson(path.join(GRAPH, 'delivery-front.json')) || front;
   const previousWatch = watch;
@@ -1216,29 +1357,41 @@ function refreshPublishedState() {
   return { enabled: true, ok: true };
 }
 
-function readEpicPublication(published, until = deadline) {
-  return withSharedLockDeadline(until, () => readEpicView({ graphDir: GRAPH, epicBinding, published }));
+function readEpicPublication(until = deadline) {
+  return withSharedLockDeadline(until, () => readEpicView({ graphDir: GRAPH, epicBinding }));
 }
 
-function acceptEpicPublication(published, until = deadline) {
-  const view = readEpicPublication(published, until);
+function acceptEpicPublication(until = deadline) {
+  const before = publicationStamp();
+  const view = readEpicPublication(until);
   if (!view.ok) return { ok: false, reason: view.reason };
-  const progressed = view.relevantDigest !== epicView.relevantDigest;
+  if (Date.now() >= until) return { ok: false, reason: 'wait call deadline reached validating the publication' };
+  if (before !== publicationStamp()) return { ok: false, reason: 'publication inputs changed during validation' };
+  const progressed = epicView?.ok && view.relevantDigest !== epicView.relevantDigest;
   epicView = view;
   state = view.state;
   front = view.front;
   watch = view.waitTargets;
+  lastPublicationStamp = before;
   return { ok: true, progressed };
 }
 
+function updateBoundWait(watched, until, update) {
+  const lockDeadline = until - 25;
+  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, lockDeadline, 0);
+  if (timeoutMs <= 0) throw deadlineError('epic checkpoint');
+  return withSharedLockDeadline(lockDeadline, () => updateEpicWait(epicBinding, watched, (checkpoint, now) => {
+    if (Date.now() >= lockDeadline) throw deadlineError('epic checkpoint');
+    return update(checkpoint, now);
+  }, timeoutMs));
+}
+
 function saveEpicWindow(status) {
-  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, waitWallDeadline(), LOCK_TAIL_RESERVE_MS);
-  if (timeoutMs <= 0) throw new Error('wait call deadline reached before the epic checkpoint');
-  updateEpicWait(epicBinding, [], (checkpoint, now) => {
+  updateBoundWait([], waitWallDeadline(), (checkpoint, now) => {
     checkpoint.wait.ci_window = { window_id: WAIT_WINDOW_ID, status, relevant_digest: epicView.relevantDigest,
       observed_at: new Date(now).toISOString(), deadline: new Date(deadline).toISOString(),
       targets: watch.map(({ id, repo, pr, head }) => ({ ticket: id, repo, pr, head })) };
-  }, timeoutMs);
+  });
 }
 
 function epicProgress() {
@@ -1330,6 +1483,44 @@ function frontInterruptsWait() {
   return { interrupted: false };
 }
 
+if (epicBinding) {
+  await reconcileEpic('restart');
+  if (epicView.pendingReruns.length) {
+    try {
+      for (const [key, entry] of epicView.pendingReruns) {
+        const live = await liveWorkflow(entry.repo, entry.run_id, entry.head);
+        await recoverRemoteRerun({ key, entry }, live);
+      }
+      const current = acceptEpicPublication();
+      if (!current.ok) recoverEpic(current.reason);
+      if (current.progressed) epicProgress();
+    } catch (error) { recoverEpic(error.message, { stage: 'rerun' }); }
+  }
+}
+
+const { actionableCount, capBinds, capMax, capInFlight } = validateWaitBoard();
+
+if (epicBinding) {
+  try {
+    if (publicationStamp() !== lastPublicationStamp) await reconcileEpic('publication-change');
+    saveEpicWindow('waiting');
+    lastPublicationStamp = publicationStamp();
+  } catch (error) { recoverEpic(error.message, { stage: 'checkpoint' }); }
+}
+
+const label = () => watch.map((w) => `${w.id}#${w.pr}${w.via.length ? ` (holding ${w.via.join(', ')})` : ''}`).join(', ');
+const offer = capBinds && actionableCount > 0
+  ? `every move on the board is beyond capacity (${capMax ?? '?'} agent(s) allowed, `
+    + `${capInFlight ?? '?'} in flight)`
+  : 'the board offers nothing but pipelines';
+if (!JSON_OUT) {
+  process.stdout.write(
+    `ci-wait: ${offer} — waiting on ${label()}\n` +
+    `  up to ${Math.round(TIMEOUT_S / 60)}m, polling every ${INTERVAL_S}s; returns the moment one settles\n` +
+    `  window: ${Math.round(TIMEOUT_S)}s — ${windowSource}\n`
+    + (CONFIG_REASON ? `  ⚠ ${CONFIG_REASON}\n` : ''));
+}
+
 for (;;) {
   rounds += 1;
   // The persisted wake belongs to this polling round. Do not carry an already
@@ -1337,16 +1528,37 @@ for (;;) {
   nextWakeAt = null;
   const seen = [];
   const poll = !epicBinding || Date.now() < deadline;
-  const refresh = poll ? refreshPublishedState() : null;
-  if (epicBinding && refresh) {
-    if (!refresh.ok) recoverEpic(refresh.reason);
-    if (refresh.progressed) epicProgress();
-    try { saveEpicWindow('waiting'); } catch (error) { recoverEpic(error.message); }
+  let readings;
+  if (poll && epicBinding) {
+    const boundary = Date.now() >= reconcileAt ? 'periodic'
+      : publicationStamp() !== lastPublicationStamp ? 'publication-change' : null;
+    if (boundary) await reconcileEpic(boundary);
+    readings = await pollEpicTargets(!boundary);
+  } else if (poll) {
+    await refreshPublishedState();
   }
   for (const w of poll ? watch : []) {
-    const c = checksOf(w);
+    if (epicBinding && Date.now() >= deadline) break;
+    const key = epicBinding ? targetKey(w) : null;
+    const reading = readings?.get(key);
+    const c = epicBinding ? reading?.checks ?? null : await checksOf(w);
     if (c) goodEver.add(w.id);
-    const rerun = !epicBinding || epicView.authorizedIds.includes(w.id) ? handleCancelled(w, c) : null;
+    let rerun;
+    if (!epicBinding) rerun = await handleCancelled(w, c);
+    else if (c?.cancelled && epicView.authorizedIds.includes(w.id)) {
+      const digest = waitEvents.digest([reading.digest, c.cancelled_runs]);
+      const previous = cancelledChecks.get(key);
+      if (previous?.digest === digest) rerun = previous.rerun;
+      else {
+        const oldFailures = c.failing;
+        rerun = await handleCancelled(w, c);
+        if (c.failing === oldFailures && !rerun?.error) cancelledChecks.set(key, { digest, rerun });
+      }
+      if (publicationStamp() !== lastPublicationStamp) {
+        await reconcileEpic('publication-change');
+        break;
+      }
+    } else if (key) cancelledChecks.delete(key);
     if (rerun && c) c.rerun = rerun;
     const event = epicBinding ? null : observeWait(w, c);
     const eventAction = event && (event.pending_action || event.action);
@@ -1371,16 +1583,18 @@ for (;;) {
       // ticket keeps its count: one pipeline finishing is no evidence about any
       // other, and wiping the board here is the defect this call was fixed for.
       if (epicBinding) {
-        const current = acceptEpicPublication();
-        if (!current.ok) recoverEpic(current.reason);
-        if (current.progressed) epicProgress();
         try {
-          const pr = livePullRequest(w.repo, w.pr);
+          const pr = await livePullRequest(w.repo, w.pr);
           if (pr?.state !== 'open' || pr.head?.sha !== w.head) {
+            await reconcileEpic(pr?.merged === true ? 'merge' : 'target-change');
             recoverEpic('the live pull request differs from the committed wait target');
           }
+          if (publicationStamp() !== lastPublicationStamp) {
+            await reconcileEpic('publication-change');
+            break;
+          }
           saveEpicWindow('settled');
-        } catch (error) { recoverEpic(error.message); }
+        } catch (error) { recoverEpic(error.message, { stage: 'settlement' }); }
       }
       const parked = recordOutcome(w.id, watch, goodEver);
       const wakeRecord = recordWake(w, 'ci', 'checks settled');
@@ -1417,10 +1631,10 @@ for (;;) {
     // so nothing is recorded.
     const outage = watch.length > 0 && goodEver.size === 0;
     if (epicBinding) {
-      const current = acceptEpicPublication(undefined, waitWallDeadline());
-      if (!current.ok) recoverEpic(current.reason);
-      if (current.progressed) epicProgress();
-      try { saveEpicWindow('timed_out'); } catch (error) { recoverEpic(error.message); }
+      if (publicationStamp() !== lastPublicationStamp) {
+        recoverEpic('publication changed before the wait outcome could be recorded', { stage: 'finalization' });
+      }
+      try { saveEpicWindow('timed_out'); } catch (error) { recoverEpic(error.message, { stage: 'finalization' }); }
     }
     const parked = outage ? [] : recordOutcome(null, watch, goodEver);
     const reportSeen = lastSeen.size ? [...lastSeen.values()] : seen;
@@ -1437,12 +1651,8 @@ for (;;) {
           'Re-sync anyway — the board may have moved for other reasons — then decide whether to wait again.')
       + (lines ? `\n${lines}` : ''));
   }
-  const board = epicBinding ? acceptEpicPublication() : frontInterruptsWait();
-  if (epicBinding) {
-    if (!board.ok) recoverEpic(board.reason);
-    if (board.progressed) epicProgress();
-  }
-  if (board.interrupted) {
+  const board = epicBinding ? null : frontInterruptsWait();
+  if (board?.interrupted) {
     finish(
       { settled: null, interrupted: true, reason: board.reason, rounds,
         waited_s: Math.round((Date.now() - startedAt) / 1000), watched: seen, escalated: [],
@@ -1453,5 +1663,16 @@ for (;;) {
   }
   const eventSleep = nextWakeAt === null ? INTERVAL_S : Math.max(0, (nextWakeAt - Date.now()) / 1000);
   const remaining = Math.max(0, (deadline - Date.now()) / 1000);
-  if (remaining > 0) sleep(Math.min(eventSleep || INTERVAL_S, remaining));
+  if (remaining > 0) {
+    const ms = Math.min((eventSleep || INTERVAL_S) * 1000, remaining * 1000, reconcileAt - Date.now());
+    if (ms > 0 && epicBinding) await delay(ms);
+    else if (ms > 0) sleep(ms / 1000);
+  }
 }
+
+}
+
+main().catch(error => {
+  process.stderr.write(`ci-wait: ${error.message}\n`);
+  process.exitCode = 3;
+});
