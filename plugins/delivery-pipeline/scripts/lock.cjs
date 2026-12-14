@@ -1100,7 +1100,12 @@ function guardedGitStep(command, repo, pid, args) {
       const observed = registeredGitWorktree(repo, target);
       if (observed.branch !== branch) throw gitHold('registered branch changed before the remote probe');
       const graph = JSON.parse(fs.readFileSync(path.join(repo, '.planning', 'graph', 'tickets.json'), 'utf8'));
-      if (!/^T-[0-9]+-[0-9]+$/.test(ticket) || graph.tickets?.[ticket]?.branch !== branch) {
+      const entry = graph.tickets?.[ticket];
+      const legacyBranch = `ticket/${ticket}`;
+      const legacyAttribution = owner.protocol === LEGACY_COMPATIBILITY && entry && !Object.hasOwn(entry, 'branch')
+        && path.basename(observed.path) === ticket
+        && (branch === legacyBranch || (branch.startsWith(legacyBranch + '-') && branch.length > legacyBranch.length + 1));
+      if (!/^T-[0-9]+-[0-9]+$/.test(ticket) || (entry?.branch !== branch && !legacyAttribution)) {
         throw gitHold('worktree branch is not attributed to this ticket');
       }
       authorizeGitTarget(repo, owner, branch, ticket, observed.path);
