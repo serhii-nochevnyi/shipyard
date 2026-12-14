@@ -21,8 +21,8 @@
 //   direct-to-main — legacy: dependents wait for parents to MERGE; base is main
 //     (or the deepest unmerged dependency branch under stacking).
 //
-// Ticket↔PR matching is branch-first with a ticket-ID-marker fallback
-// (ticket-pr-match.cjs). `since` records when a ticket entered its status;
+// Ticket↔PR matching requires a positively identified head (ticket-pr-match.cjs).
+// `since` records when a ticket entered its status;
 // transitions are appended to delivery-log.jsonl (pipeline-stats.cjs input).
 //
 // MULTI-REPO. A ticket may carry `repo: owner/name` (from `delivery.repo`) and
@@ -44,8 +44,10 @@ const crypto = require('crypto');
 const {
   diagnostic, runBounded, timeoutFromEnv,
 } = require(path.join(__dirname, 'command-runner.cjs'));
-const { matchTicketPr } = require(path.join(__dirname, 'ticket-pr-match.cjs'));
-const { readLedger, recordPr } = require(path.join(__dirname, 'pr-ledger.cjs'));
+const {
+  matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber,
+} = require(path.join(__dirname, 'ticket-pr-match.cjs'));
+const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
 const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight } = require(path.join(__dirname, 'front.cjs'));
@@ -81,10 +83,16 @@ function currentReviewAdmission(input) {
 module.exports = Object.freeze({ currentReviewAdmission });
 
 if (require.main === module) {
+const argv = process.argv.slice(2);
+const graphSelection = (() => {
+  try { return require('./gsd-sync.cjs').resolveSyncGraph(argv); }
+  catch (error) { fail(error.message); }
+})();
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const PROJECTION_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GSD_SYNC_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
+const GRAPH_DIR = graphSelection.dir;
 const ROOT = path.resolve(GRAPH_DIR, '..', '..');
+const GH_CWD = graphSelection.how === 'flag' ? ROOT : process.cwd();
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
 const STATE = path.join(GRAPH_DIR, 'delivery-state.json');
 const FRONT = path.join(GRAPH_DIR, 'delivery-front.json');
@@ -170,7 +178,6 @@ function observationProjection(state) {
 // Tickets the RUN parked (an agent returned `escalate`, attempts > max). GitHub
 // cannot know this, and a front that keeps re-offering an escalated PR is an
 // infinite babysit loop — so the caller passes them in.
-const argv = process.argv.slice(2);
 const FULL_SYNC = argv.includes('--full');
 const parkedArg = argv.indexOf('--parked');
 const RUN_PARKED = parkedArg === -1
@@ -182,7 +189,7 @@ const RUN_PARKED = parkedArg === -1
 // 7s without — and it is only ever read for OPEN PRs. So the bulk window skips
 // it and a second, open-only pass fills it in (a handful of rows, ~1s). state-sync
 // runs on every babysit round, so its wall time is the conveyor's tick rate.
-const PR_FIELDS = 'number,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title';
+const PR_FIELDS = 'number,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title';
 const FULL_PR_FIELDS = `${PR_FIELDS},mergeCommit`;
 const PR_LOOKUP_FIELDS = `${PR_FIELDS},mergeCommit,reviewDecision,body,mergeStateStatus`;
 
@@ -255,7 +262,7 @@ function gh(args, { tolerate = false } = {}) {
   const done = () => {
     if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   };
-  const result = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const result = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
   if (!result.error && result.status === 0) {
     done();
     return result.stdout;
@@ -274,7 +281,7 @@ function gh(args, { tolerate = false } = {}) {
 // conveyor's tick rate is untouched.
 function ghTry(args) {
   const t0 = TIME ? process.hrtime.bigint() : null;
-  const r = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const r = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
   if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   const why = (r.error || r.status !== 0) ? diagnostic(r) : '';
   return { status: r.error ? null : r.status, stdout: (r.stdout || '').trim(), stderr: why };
@@ -327,7 +334,7 @@ function ghTry(args) {
 function ghChecks(prNumber, repo) {
   const args = ['pr', 'checks', String(prNumber), '--json', CHECK_FIELDS];
   if (repo) args.push('--repo', repo);
-  const r = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const r = runBounded('gh', args, { cwd: GH_CWD, timeoutMs: GH_TIMEOUT_MS });
   const stdout = (r.stdout || '').trim();
   let rows = null;
   if (stdout) {
@@ -421,8 +428,9 @@ const notices = [];
 // invokes, and it releases the state lock before gsd-sync takes it.
 function publishGsdProjection() {
   if (cfg.gsd_sync === false) return { skipped: true };
-  const result = runBounded(process.execPath, [GSD_SYNC, '--json'], {
+  const result = runBounded(process.execPath, [GSD_SYNC, '--json', '--graph', GRAPH_DIR], {
     cwd: ROOT,
+    env: { ...process.env, SHIPYARD_GRAPH_DIR: GRAPH_DIR },
     timeoutMs: PROJECTION_TIMEOUT_MS,
   });
   if (result.error) fail(`could not run gsd-sync.cjs: ${diagnostic(result)}`);
@@ -546,14 +554,17 @@ function reviewCheckpointObservation(pr, repo) {
 }
 const listingStats = { listedOpen: 0, lookedUp: 0, skippedLanded: 0 };
 
+function validPr(pr) {
+  return pr && typeof pr === 'object' && !Array.isArray(pr)
+    && Number.isSafeInteger(pr.number) && pr.number > 0 && ['OPEN', 'CLOSED', 'MERGED'].includes(pr.state)
+    && typeof pr.headRefName === 'string' && typeof pr.baseRefName === 'string' && typeof pr.title === 'string';
+}
+
 function parsePRList(raw) {
   if (raw === null || raw === undefined) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.some((pr) => !pr || typeof pr !== 'object' || Array.isArray(pr)
-        || !Number.isSafeInteger(pr.number) || !['OPEN', 'CLOSED', 'MERGED'].includes(pr.state)
-        || typeof pr.headRefName !== 'string' || typeof pr.baseRefName !== 'string'
-        || typeof pr.title !== 'string')) return null;
+    if (!Array.isArray(parsed) || !parsed.every(validPr)) return null;
     return parsed;
   } catch {
     return null;
@@ -664,12 +675,12 @@ function prForNumber(repo, number) {
   if (!out) return [];
   try {
     const pr = JSON.parse(out);
-    return pr && typeof pr === 'object' && !Array.isArray(pr) ? [pr] : [];
+    return validPr(pr) && pr.number === number ? [pr] : [];
   } catch { return []; }
 }
 
 function immutableLandedSnapshot(ticket, before, integrationBranch) {
-  if (FULL_SYNC || mode !== 'epic-stacked' || !before || before.status !== 'merged'
+  if (mode !== 'epic-stacked' || !before || before.status !== 'merged'
       || !Number.isSafeInteger(before.pr) || !validMergeSha(before.merge_sha)
       || before.merged_into !== ticket.epic) return false;
   const phase = String(ticket.phase ?? '');
@@ -684,10 +695,8 @@ function isImmutableLandedTicket(ticket, before, recorded, repo, integrationBran
   if (!immutableLandedSnapshot(ticket, before, integrationBranch)
       || !recorded || recorded.number !== before.pr
       || (before.recorded_pr !== undefined && recorded.number !== before.recorded_pr)
-      || (recorded.repo || null) !== repo) return false;
-  if (before.branch !== ticket.branch && before.pr_branch !== ticket.branch) return false;
-  const historicalBranch = before.pr_branch || before.branch;
-  return recorded.head === historicalBranch || recorded.head === ticket.branch;
+      || !sameRepo(recorded.repo, repo)) return false;
+  return before.branch === ticket.branch && recorded.head === (before.pr_branch || before.branch);
 }
 
 function hasOpenTicketPr(ticketId, prs, epicBranch) {
@@ -695,13 +704,6 @@ function hasOpenTicketPr(ticketId, prs, epicBranch) {
   const marker = new RegExp(`(^|[^\\w-])${escaped}([^\\w-]|$)`);
   return prs.some((pr) => pr.state === 'OPEN' && pr.headRefName !== epicBranch
     && (String(pr.headRefName || '').startsWith(`ticket/${ticketId}-`) || marker.test(pr.title || '')));
-}
-
-function verifiesPriorLandedPr(before, candidate) {
-  const historicalBranch = before && (before.pr_branch || before.branch);
-  return !!(candidate && before && candidate.number === before.pr && candidate.state === 'MERGED'
-    && candidate.headRefName === historicalBranch && candidate.baseRefName === before.merged_into
-    && mergeShaOf(candidate) === before.merge_sha);
 }
 
 function previousEpicProof(phase, repo, branch) {
@@ -728,6 +730,7 @@ function previousEpicProof(phase, repo, branch) {
 }
 
 const prLedger = readLedger(GRAPH_DIR);
+const recoveredBindings = new Map();
 const state = {};
 const skippedLanded = new Set();
 for (const [id, t] of Object.entries(tickets)) {
@@ -736,92 +739,73 @@ for (const [id, t] of Object.entries(tickets)) {
   const prs = rd.prs;
   const remoteBranches = rd.branches;
   const before = prev[id];
-  const historicalBranch = before && (before.pr_branch || before.branch);
-  const canonicalBranchChanged = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch);
-  const currentBranchSupersedesHistorical = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch && remoteBranches.has(t.branch));
-  const branchObservationUnknown = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch && !rd.branchesAvailable);
   const recorded = prLedger.entries[id];
+  const repository = rd.available ? repositorySlug(repo) : null;
   const integrationBranch = rd.defaultBranch || DEFAULT_BRANCH;
-  let match = rd.available ? matchTicketPr(id, t, prs, recorded) : null;
+  const priorIdentity = hasPriorPrIdentity(before, id, repo, repository);
+  const priorLanded = priorIdentity && immutableLandedSnapshot(t, before, integrationBranch);
+  const priorVerified = priorIdentity && before.pr_binding && (before.status === 'pr-open'
+    || (before.status === 'merged' && validMergeSha(before.merge_sha) && before.merged_into));
+  const mayRecover = Boolean(priorLanded || priorVerified);
   const openEpicPr = prs.some((candidate) => candidate.state === 'OPEN' && candidate.headRefName === t.epic);
   const openTicketPr = hasOpenTicketPr(id, prs, t.epic);
-  if (match && match.pr.state !== 'OPEN' && openTicketPr) match = null;
-  if (match && match.pr.state !== 'OPEN' && currentBranchSupersedesHistorical
-      && match.pr.headRefName !== t.branch) match = null;
+  const canonicalWork = remoteBranches.has(t.branch) || !rd.branchesAvailable;
+  const mayUseLanding = (match) => match && (match.pr.state === 'OPEN'
+    || (!openTicketPr && (match.pr.headRefName === t.branch || !canonicalWork)));
+  const matchOptions = { id, ticket: t, repo, repository, recorded, previous: before, allowHistorical: mayRecover };
+  let headPrs = [];
+  let numberPrs = [];
+  const choose = () => {
+    const selected = matchPositiveTicketPr({ ...matchOptions, prs, headPrs, numberPrs });
+    if (mayUseLanding(selected)) return selected;
+    const exact = matchPositiveTicketPr({ ticket: t, repo, repository, prs, headPrs });
+    return mayUseLanding(exact) ? exact : null;
+  };
+  let match = rd.available ? choose() : null;
   let branchLookupAttempted = false;
   let branchLookupComplete = false;
-  if (!match && rd.available && !FULL_SYNC && rd.truncated) {
+  function lookupCanonicalHead() {
     branchLookupAttempted = true;
     listingStats.lookedUp += 1;
     const branchLookup = prsForBranchResult(repo, t.branch);
-    const extra = branchLookup.prs;
+    headPrs = branchLookup.prs;
     branchLookupComplete = branchLookup.available && !branchLookup.truncated;
-    const branchMatch = matchTicketPr(id, t, prs.concat(extra), null);
-    if (branchMatch) match = branchMatch;
   }
-  if (!match && rd.available && rd.openListAvailable && !rd.truncated && !openEpicPr
-      && rd.branchesAvailable && !openTicketPr && !currentBranchSupersedesHistorical && !branchObservationUnknown
+  const completeOpenListing = rd.openListAvailable && !rd.truncated;
+  if (!match && rd.available && !FULL_SYNC && rd.truncated) {
+    lookupCanonicalHead();
+    match = choose();
+  }
+  if (!FULL_SYNC && !match && rd.available && completeOpenListing && !openEpicPr && rd.branchesAvailable
+      && !openTicketPr && (!canonicalWork || before?.pr_branch === undefined)
+      && priorIdentity
       && isImmutableLandedTicket(t, before, recorded, repo, integrationBranch)) {
     state[id] = prev[id];
     skippedLanded.add(id);
     listingStats.skippedLanded += 1;
     continue;
   }
-  let ledgerLookupMiss = false;
-  if (!match && !openTicketPr && !canonicalBranchChanged && !currentBranchSupersedesHistorical && !branchObservationUnknown
-      && rd.available && !FULL_SYNC && recorded && Number.isSafeInteger(recorded.number)) {
+  const lookupNumber = recorded?.number ?? (mayRecover && completeOpenListing && rd.branchesAvailable
+    ? before.pr : null);
+  const lookupHead = recorded?.head ?? (before?.pr_branch || before?.branch);
+  if (!match && rd.available && !openTicketPr && Number.isSafeInteger(lookupNumber)
+      && lookupNumber > 0 && (!recorded || sameRepo(recorded.repo, repo))
+      && (!canonicalWork || lookupHead === t.branch)) {
     listingStats.lookedUp += 1;
-    const extra = prForNumber(repo, recorded.number);
-    if (extra.length) match = matchTicketPr(id, t, prs.concat(extra), recorded);
-    ledgerLookupMiss = !match;
+    numberPrs = prForNumber(repo, lookupNumber);
+    match = choose();
   }
-  const staleLedgerMatchWithUnknownList = !rd.openListAvailable && match && match.pr.state !== 'OPEN';
-  if (rd.available && !branchLookupAttempted && (FULL_SYNC
-    ? (!match && rd.truncated)
-    : ((!match && (!recorded || !Number.isSafeInteger(recorded.number) || rd.truncated || ledgerLookupMiss))
-      || staleLedgerMatchWithUnknownList))) {
-    branchLookupAttempted = true;
-    listingStats.lookedUp += 1;
-    const branchLookup = prsForBranchResult(repo, t.branch);
-    const extra = branchLookup.prs;
-    branchLookupComplete = branchLookup.available && !branchLookup.truncated;
-    const branchMatch = matchTicketPr(id, t, prs.concat(extra), null);
-    if (branchMatch) match = branchMatch;
-    else if (!match && extra.length) match = matchTicketPr(id, t, extra, recorded);
+  const needsOpenCheck = !completeOpenListing && match
+    && (match.pr.state !== 'OPEN' || match.pr.headRefName !== t.branch);
+  if (rd.available && !branchLookupAttempted && (needsOpenCheck || (!match && (!FULL_SYNC
+      || rd.truncated || recorded)))) {
+    lookupCanonicalHead();
+    match = choose();
   }
-  if (match && match.pr.state !== 'OPEN' && (rd.truncated || !rd.openListAvailable) && !branchLookupComplete) {
-    match = null;
-  }
-  if (match && match.pr.state !== 'OPEN' && currentBranchSupersedesHistorical
-      && match.pr.headRefName !== t.branch) match = null;
-  const ledgerMatchesPrior = !recorded || (recorded.number === before?.pr
-    && recorded.head === historicalBranch && (recorded.repo || null) === repo
-    && (before.recorded_pr === undefined || recorded.number === before.recorded_pr));
-  if (!match && rd.available && rd.openListAvailable && !rd.truncated && !openEpicPr
-      && rd.branchesAvailable && !openTicketPr && !currentBranchSupersedesHistorical
-      && !branchObservationUnknown && ledgerMatchesPrior
-      && immutableLandedSnapshot(t, before, integrationBranch)) {
-    listingStats.lookedUp += 1;
-    const priorPr = prForNumber(repo, before.pr).find((candidate) => verifiesPriorLandedPr(before, candidate));
-    if (priorPr) {
-      let ledgerRecorded = recorded;
-      if (!ledgerRecorded) {
-        try {
-          ledgerRecorded = recordPr({
-            graphDir: GRAPH_DIR, ticket: id, number: before.pr, head: historicalBranch, repo,
-          });
-        } catch {
-          ledgerRecorded = null;
-        }
-      }
-      if (ledgerRecorded && ledgerRecorded.number === before.pr && ledgerRecorded.head === historicalBranch
-          && (ledgerRecorded.repo || null) === repo) {
-        match = { pr: priorPr, matchedBy: 'previous-merged' };
-      }
-    }
+  if (match && !completeOpenListing && !branchLookupComplete
+      && (match.pr.state !== 'OPEN' || match.pr.headRefName !== t.branch)) match = null;
+  if ((match?.matchedBy === 'previous-merged' || match?.matchedBy === 'previous-open') && !recorded) {
+    recoveredBindings.set(id, { number: match.pr.number, head: match.pr.headRefName, repo, created_at: nowIso });
   }
   const pr = match ? match.pr : null;
   /** @type {Record<string, any>} */
@@ -838,24 +822,27 @@ for (const [id, t] of Object.entries(tickets)) {
       };
     }
   }
-  if (recorded) entry.recorded_pr = recorded.number;
-  else if (match && match.matchedBy === 'previous-merged') entry.recorded_pr = match.pr.number;
-  if (match && match.matchedBy === 'legacy-marker') {
-    entry.matched_by = 'marker';
-    entry.pr_branch = pr.headRefName;
-  } else if (match && match.matchedBy === 'previous-merged') {
-    entry.matched_by = 'previous-merged';
-    entry.pr_branch = pr.headRefName;
-  }
+  const weakNumber = unverifiedPrNumber(before);
+  if (weakNumber && !(match?.matchedBy === 'head' && pr.number === weakNumber)) entry.unverified_pr = weakNumber;
   if (pr) {
+    if (recoveredBindings.has(id)
+        || (recorded?.number === pr.number && recorded.head === pr.headRefName && sameRepo(recorded.repo, repo))) {
+      entry.recorded_pr = pr.number;
+    }
+    entry.matched_by = match.matchedBy;
+    if (pr.headRefName !== t.branch) entry.pr_branch = pr.headRefName;
+    if (repository) entry.pr_binding = { ticket: id, repo: repository, number: pr.number, branch: pr.headRefName };
     if (pr.state === 'MERGED') {
       entry.status = 'merged';
       entry.url = pr.url;
       const prior = prev[id];
       const mergeSha = mergeShaOf(pr)
-        || (prior && prior.status === 'merged' && prior.pr === pr.number && validMergeSha(prior.merge_sha)
+        || (priorIdentity && prior.status === 'merged' && prior.pr === pr.number
+          && (prior.pr_branch || prior.branch) === pr.headRefName && prior.merged_into === pr.baseRefName
+          && validMergeSha(prior.merge_sha)
           ? prior.merge_sha : null);
       if (mergeSha) entry.merge_sha = mergeSha;
+      if (pr.mergedAt) entry.merged_at = pr.mergedAt;
       if (mode === 'epic-stacked') entry.merged_into = pr.baseRefName;
     } else if (pr.state === 'OPEN') {
       entry.status = 'pr-open';
@@ -954,6 +941,14 @@ for (const [id, t] of Object.entries(tickets)) {
   }
   state[id] = entry;
 }
+
+// Keep canonical graph rows for planning. Stack traversal follows the branch
+// actually observed on each positively identified PR.
+const stackTickets = Object.fromEntries(Object.entries(tickets).map(([id, ticket]) => {
+  const entry = state[id];
+  return [id, entry.pr_branch && (entry.status === 'pr-open' || entry.status === 'merged')
+    ? { ...ticket, branch: entry.pr_branch } : ticket];
+}));
 
 // ── epic state (needed BEFORE readiness: a cross-phase dependency is only
 //    satisfied once its own phase's epic has landed on the default branch) ────
@@ -1214,7 +1209,7 @@ for (const [id, t] of Object.entries(tickets)) {
     const diamond = nonPrimaryParents(id, tickets).filter((d) => state[d]);
     const cascade = [];
     for (const d of diamond) {
-      const carrier = cascadeCarrier(d, tickets, state, t.epic);
+      const carrier = cascadeCarrier(d, stackTickets, state, t.epic);
       if (carrier.landed) continue;
       if (carrier.branch) {
         cascade.push({ parent: d, branch: carrier.branch });
@@ -1224,15 +1219,16 @@ for (const [id, t] of Object.entries(tickets)) {
         `and receives ${d} through ${t.epic} or a live branch carrying it; neither exists yet (${carrier.reason})`);
     }
     const ppState = pp ? state[pp] : null;
-    const ppBranch = pp && tickets[pp] ? tickets[pp].branch : null;
+    const ppBranch = pp && stackTickets[pp] ? stackTickets[pp].branch : null;
     const ppRepoOk = pp ? (repoData.get(repoOf(tickets[pp])) || {}).available === true : false;
     if (!pp) {
       s.base = t.epic;
       s.base_reason = `no primary parent — a root ticket PRs into ${t.epic}`;
     } else if (ppState && ppState.status === 'merged') {
       const intoTicket = Boolean(ppState.merged_into) && ppState.merged_into !== t.epic
-        && Object.values(tickets).some((o) => o && o.branch === ppState.merged_into && repoOf(o) === repoOf(t));
-      const landing = intoTicket ? cascadeCarrier(pp, tickets, state, t.epic) : { landed: true };
+        && Object.entries(tickets).some(([otherId, other]) => other && repoOf(other) === repoOf(t)
+          && (other.branch === ppState.merged_into || stackTickets[otherId].branch === ppState.merged_into));
+      const landing = intoTicket ? cascadeCarrier(pp, stackTickets, state, t.epic) : { landed: true };
       if (landing.branch) {
         s.base = landing.branch;
         s.base_reason = `${pp} is MERGED into ${ppState.merged_into}, whose ticket ${landing.via} is still ${state[landing.via].status} — the base is ${landing.branch}; the sentinel retargets this PR onward when that one lands`;
@@ -1296,7 +1292,7 @@ for (const [id, t] of Object.entries(tickets)) {
       const integ = (repoData.get(repoOf(t)) || {}).defaultBranch || DEFAULT_BRANCH;
       const stackable = new Set([t.epic]);
       for (const [otherId, other] of Object.entries(tickets)) {
-        if (otherId !== id && repoOf(other) === repoOf(t)) stackable.add(other.branch);
+        if (otherId !== id && repoOf(other) === repoOf(t)) stackable.add(stackTickets[otherId].branch);
       }
       s.integration_branch = integ;
       s.architecture = architectureTarget({ base: s.pr_base, integrationBranch: integ });
@@ -1314,12 +1310,12 @@ for (const [id, t] of Object.entries(tickets)) {
       .filter((d) => state[d] && state[d].status !== 'merged' && tickets[d] && repoOf(tickets[d]) === repoOf(t))
       .sort((a, b) => (tickets[b].wave || 0) - (tickets[a].wave || 0))[0];
     const integ = repoData.get(repoOf(t)).defaultBranch || DEFAULT_BRANCH;
-    s.base = unmergedDep ? tickets[unmergedDep].branch : integ;
+    s.base = unmergedDep ? stackTickets[unmergedDep].branch : integ;
     // Same field, same obligation to say why it holds that value — direct-to-main
     // waits for the MERGE, so an unmerged dependency is the only thing that can
     // move the base off the integration branch here.
     s.base_reason = unmergedDep
-      ? `direct-to-main: ${unmergedDep} is not merged yet — stacking on ${tickets[unmergedDep].branch}`
+      ? `direct-to-main: ${unmergedDep} is not merged yet — stacking on ${s.base}`
       : `direct-to-main: no unmerged dependency in this repo — the base is ${integ}`;
   }
 
@@ -1345,8 +1341,9 @@ for (const [id, t] of Object.entries(tickets)) {
   // nothing about whether this branch is safe to force-delete
   const rd = repoData.get(repoOf(t));
   const pool = rd.prs;
-  const openFromBranch = pool.filter((p) => p.state === 'OPEN' && p.headRefName === t.branch).map((p) => p.number);
-  const openOntoBranch = pool.filter((p) => p.state === 'OPEN' && p.baseRefName === t.branch).map((p) => p.number);
+  const heads = new Set([t.branch, stackTickets[id].branch]);
+  const openFromBranch = pool.filter((p) => p.state === 'OPEN' && heads.has(p.headRefName)).map((p) => p.number);
+  const openOntoBranch = pool.filter((p) => p.state === 'OPEN' && heads.has(p.baseRefName)).map((p) => p.number);
   const completeOpenListing = rd.openListAvailable && !rd.truncated;
   s.reapable = completeOpenListing && s.status === 'merged' && openFromBranch.length === 0 && openOntoBranch.length === 0;
   if (s.status === 'merged' && !s.reapable) {
@@ -1460,6 +1457,24 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   const ourObserved = Date.parse(OBSERVED_AT);
   if (Number.isFinite(diskObserved) && Number.isFinite(ourObserved) && diskObserved > ourObserved) {
     return { stale: onDisk };
+  }
+  if (recoveredBindings.size) {
+    withLock(lockDirFor(ROOT), 'pr-ledger', () => {
+      const ledger = readLedger(GRAPH_DIR);
+      let changed = false;
+      for (const [id, binding] of recoveredBindings) {
+        const existing = ledger.entries[id];
+        if (existing) {
+          if (existing.number !== binding.number || existing.head !== binding.head || !sameRepo(existing.repo, binding.repo)) {
+            throw new Error(`PR ledger binding for ${id} changed during synchronization; retry with the current ledger`);
+          }
+          continue;
+        }
+        ledger.entries[id] = binding;
+        changed = true;
+      }
+      if (changed) writeAtomic(path.join(GRAPH_DIR, PR_LEDGER_STORE), JSON.stringify(ledger, null, 2) + '\n');
+    }, { label: 'state-sync PR ledger recovery' });
   }
   // One counter for the whole trio, bumped once per PUBLISHED snapshot — so
   // "state, yaml and front were written together" is a fact a reader can check
@@ -1723,9 +1738,8 @@ for (const [id, s] of Object.entries(state)) {
 }
 for (const [id, s] of Object.entries(state)) {
   if (skippedLanded.has(id)) continue;
-  if (s.matched_by === 'marker') {
-    const how = s.status === 'merged' ? `merged as PR #${s.pr}` : 'matched by title marker';
-    console.log(`⚠ branch drift: ${id} ${how} (PR head ${s.pr_branch} ≠ canonical ${s.branch})`);
+  if (s.pr_branch) {
+    console.log(`⚠ branch drift: ${id} is bound to PR #${s.pr} (PR head ${s.pr_branch} ≠ canonical ${s.branch})`);
   }
   if (s.status === 'merged' && !s.reapable) {
     const b = s.reap_blocked_by;

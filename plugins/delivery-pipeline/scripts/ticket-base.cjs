@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { sameRepo, unverifiedPrNumber, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 
 const MAX_BYTES = 8 * 1024 * 1024;
 
@@ -58,21 +59,112 @@ function mergedParentBase(row, board, parentState) {
   return !nonEmpty(row.epic) || parentState.merged_into === row.epic ? parentState.merged_into : null;
 }
 
-// @contract: a parent merged into an open stack branch lands where that branch lives.
-function stackLanding(parentId, row, tickets, stateMap) {
+function stackLanding(parentId, row, tickets, stateMap, repository) {
   const into = stateMap[parentId] && stateMap[parentId].merged_into;
   if (!nonEmpty(into) || into === row.epic) return null;
-  if (!Object.values(tickets).some((o) => object(o) && o.branch === into && repoOf(o) === repoOf(row))) return null;
+  const stack = {};
+  const stackState = {};
+  for (const [id, ticket] of Object.entries(tickets)) {
+    if (!object(ticket)) continue;
+    const observed = stateMap[id];
+    stack[id] = ticket;
+    if (!object(observed) || observed.branch !== ticket.branch || !sameRepo(repoOf(observed), repoOf(ticket))
+        || markerOnly(observed)) continue;
+    if (observed.pr_branch && observed.pr_branch !== ticket.branch) {
+      if (!verifiesPrBinding(observed, id, repository ?? repoOf(ticket) ?? observed.pr_binding?.repo)) continue;
+      stack[id] = { ...ticket, branch: observed.pr_branch };
+    }
+    stackState[id] = observed;
+  }
+  const owners = Object.values(stack).filter((candidate) => object(candidate) && candidate.branch === into
+    && repoOf(candidate) === repoOf(row) && String(candidate.phase) === String(tickets[parentId].phase));
+  if (owners.length !== 1) return null;
   const { cascadeCarrier } = require('./diamond-parents.cjs');
-  const landing = cascadeCarrier(parentId, tickets, stateMap, row.epic);
-  return landing.branch || (landing.landed ? row.epic : null);
+  return cascadeCarrier(parentId, stack, stackState, row.epic);
 }
 
 function rootTicketBase(row, board) {
   return retiredEpicBase(row, board) || row.pr_base;
 }
 
-function resolveTicketBase({ ticket, requestedBase, graph, state }) {
+function markerOnly(row) {
+  const unverified = unverifiedPrNumber(row);
+  return row.matched_by === 'marker' || row.matched_by === 'legacy-marker'
+    || (unverified !== null && unverified === row.pr);
+}
+
+function requireAuthority(ticket, graphDir, row, board, authority) {
+  if (!nonEmpty(graphDir) || !nonEmpty(authority?.graphDir) || authority.graphDir !== graphDir
+      || authority.ticket !== ticket || !/^[\w.-]+\/[\w.-]+$/.test(authority.repo || '')
+      || !sameRepo(repoOf(board), repoOf(row)) || (repoOf(row) && !sameRepo(repoOf(row), authority.repo))) {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no preparation authority for this graph and repository`);
+  }
+}
+
+function pinnedRef(ticket, base, git, expected = null) {
+  if (!/^[\w./-]+$/.test(base) || base.startsWith('-') || base.includes('..')) {
+    throw refusal('BOARD_MISMATCH', `ticket ${ticket} has an invalid base branch`);
+  }
+  const ref = `refs/remotes/origin/${base}`;
+  const oid = git?.resolveRef?.(ref);
+  if (!validOid(oid) || (expected !== null && oid !== expected)) {
+    throw refusal('BASE_REF_MISMATCH', `ticket ${ticket} base ${ref} does not resolve to the verified commit`);
+  }
+  return { base, ref, oid };
+}
+
+function boundPr(ticket, id, canonical, board, repo) {
+  if (!object(board) || board.branch !== canonical.branch || !sameRepo(repoOf(board), repoOf(canonical))
+      || !verifiesPrBinding(board, id, repo)) {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no positive PR identity for ${id}`);
+  }
+  return { ticket: id, number: board.pr, branch: board.pr_binding.branch };
+}
+
+function proveStackLanding({
+  ticket, row, board, parentId, parent, parentState, landing, tickets, state, authority, git,
+}) {
+  const handoff = authority.handoff;
+  const parentPr = boundPr(ticket, parentId, parent, parentState, authority.repo);
+  const carrier = landing.via;
+  const carrierRow = tickets[carrier];
+  const carrierBoard = state[carrier];
+  const branch = landing.branch;
+  if (!handoff || handoff.parent?.ticket !== parentPr.ticket || handoff.parent.number !== parentPr.number
+      || handoff.parent.branch !== parentPr.branch || !validOid(handoff.landingOid) || handoff.landingOid !== parentState.merge_sha
+      || handoff.target !== branch || parentState.merged_into !== branch
+      || !Object.hasOwn(handoff.childBases ?? {}, ticket) || handoff.childBases[ticket] !== branch
+      || (board.status === 'pr-open' && board.pr_base !== branch) || carrier === ticket
+      || !nonEmpty(String(row.phase ?? '')) || String(row.phase) !== String(parent.phase)
+      || String(row.phase) !== String(carrierRow.phase)
+      || repoOf(carrierRow) !== repoOf(row) || carrierRow.epic !== row.epic || parent.epic !== row.epic
+      || carrierBoard?.status !== 'pr-open') {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no confirmed handoff onto its open same-phase stack`);
+  }
+  const carrierPr = boundPr(ticket, carrier, carrierRow, carrierBoard, authority.repo);
+  const confirmed = handoff.carrier;
+  if (confirmed?.ticket !== carrier || confirmed.number !== carrierPr.number || confirmed.branch !== carrierPr.branch
+      || confirmed.branch !== branch || confirmed.headOid !== carrierBoard.head_sha || !validOid(confirmed.headOid)
+      || !nonEmpty(confirmed.base) || confirmed.base !== carrierBoard.pr_base
+      || confirmed.base !== (carrierBoard.base ?? carrierRow.pr_base)) {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} handoff conflicts with the current carrier PR`);
+  }
+  const pinned = pinnedRef(ticket, branch, git, confirmed.headOid);
+  if (git?.isAncestor?.(handoff.landingOid, pinned.oid) !== true) {
+    throw refusal('BASE_ANCESTRY_MISMATCH', `ticket ${ticket} landing commit is missing from the verified carrier`);
+  }
+  return {
+    ...pinned,
+    proof: {
+      kind: 'stack-landing', repo: authority.repo, parent: parentPr, landingOid: handoff.landingOid,
+      carrier: { ...carrierPr, headOid: pinned.oid, base: confirmed.base },
+    },
+  };
+}
+
+// Strict callers pass authority and Git observations from their bound graph and
+// fenced preparation claim. The resolver accepts no serialized launch proof.
+function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, authority, git, strict = false }) {
   if (typeof ticket !== 'string' || !ticket.trim()) {
     throw refusal('TICKET_REQUIRED', 'ticket id is required');
   }
@@ -84,6 +176,7 @@ function resolveTicketBase({ ticket, requestedBase, graph, state }) {
   }
   const row = graph.tickets[ticket];
   if (!object(row) || typeof row.branch !== 'string' || typeof row.pr_base !== 'string') {
+    if (strict) throw refusal('GRAPH_UNAVAILABLE', `ticket ${ticket} has no canonical branch and base`);
     return requestedBase;
   }
 
@@ -102,28 +195,63 @@ function resolveTicketBase({ ticket, requestedBase, graph, state }) {
   const parent = parentId && graph.tickets[parentId];
   const stateMap = object(state) && object(state.tickets) ? state.tickets : state;
   const parentState = parentId && stateMap[parentId];
+  if (strict) {
+    requireAuthority(ticket, graphDir, row, board, authority);
+    if (parentId && !object(parent)) {
+      throw refusal('BOARD_MISMATCH', `ticket ${ticket} has no canonical primary parent row`);
+    }
+  }
+  if (requestedBase !== row.pr_base && (strict || requestedBase !== board.base)) {
+    throw refusal('BASE_MISMATCH', `ticket ${ticket} requested base ${requestedBase} differs from its canonical or authorized live base`);
+  }
+  let resolution;
   if (parentId && object(parent) && repoOf(parent) === repoOf(row)) {
     if (parent.branch !== row.pr_base || !object(parentState) || parentState.branch !== parent.branch) {
       throw refusal('BOARD_MISMATCH', `ticket ${ticket} primary parent differs between the graph and delivery board`);
     }
+    if (markerOnly(parentState)) {
+      throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} primary parent has only a marker match`);
+    }
     if (parentState.status === 'merged') {
-      if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
-          || board.base !== (stackLanding(parentId, row, graph.tickets, stateMap) || mergedParentBase(row, board, parentState))) {
+      const landing = stackLanding(parentId, row, graph.tickets, stateMap, authority?.repo);
+      const base = landing?.branch || (landing?.landed ? row.epic : mergedParentBase(row, board, parentState));
+      if (!nonEmpty(parentState.merged_into) || board.base !== base) {
         throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
       }
+      if (landing?.branch) {
+        requireAuthority(ticket, graphDir, row, board, authority);
+        resolution = proveStackLanding({
+          ticket, row, board, parentId, parent, parentState, landing, tickets: graph.tickets, state: stateMap, authority, git,
+        });
+      } else if (strict) {
+        boundPr(ticket, parentId, parent, parentState, authority.repo);
+      }
     } else if (parentState.status === 'branched' || parentState.status === 'pr-open') {
-      if (board.base !== parent.branch) {
+      const base = parentState.status === 'pr-open' ? (parentState.pr_branch ?? parent.branch) : parent.branch;
+      if (board.base !== base) {
         throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its available primary parent`);
+      }
+      if (parentState.status === 'pr-open' && (strict || base !== parent.branch)) {
+        requireAuthority(ticket, graphDir, row, board, authority);
+        const identity = boundPr(ticket, parentId, parent, parentState, authority.repo);
+        if (!validOid(parentState.head_sha) || !nonEmpty(String(row.phase ?? '')) || String(row.phase) !== String(parent.phase)) {
+          throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no verified same-phase parent head commit`);
+        }
+        resolution = {
+          ...pinnedRef(ticket, base, git, parentState.head_sha),
+          proof: { kind: 'open-parent', repo: authority.repo, ...identity },
+        };
       }
     } else {
       throw refusal('PARENT_NOT_READY', `ticket ${ticket} primary parent ${parentId} is ${parentState.status || 'unavailable'}`);
     }
+  } else if (strict) {
+    if ((parent && row.pr_base === parent.branch) || board.base !== rootTicketBase(row, board)) {
+      throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its canonical root base in this repository`);
+    }
   }
-
-  if (requestedBase !== row.pr_base && requestedBase !== board.base) {
-    throw refusal('BASE_MISMATCH', `requested base ${requestedBase} is neither the canonical parent nor the live delivery base ${board.base}`);
-  }
-  return board.base;
+  if (!strict) return board.base;
+  return resolution || { ...pinnedRef(ticket, board.base, git), proof: null };
 }
 
 function readJson(file, label) {
@@ -147,12 +275,18 @@ function parseArgs(argv) {
   const values = {};
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
-    if (!['--graph-dir', '--ticket', '--requested-base'].includes(flag)) {
+    if (!['--graph-dir', '--ticket', '--requested-base', '--strict'].includes(flag)) {
       throw refusal('USAGE', `unknown argument ${flag}`);
     }
+    const key = flag.slice(2).replace(/-/g, '_');
+    if (Object.hasOwn(values, key)) throw refusal('USAGE', `repeated argument ${flag}`);
+    if (flag === '--strict') {
+      values.strict = true;
+      continue;
+    }
     const value = argv[index + 1];
-    if (!value || value.startsWith('--')) throw refusal('USAGE', `${flag} needs a value`);
-    values[flag.slice(2).replace(/-/g, '_')] = value;
+    if (!value?.trim() || value.startsWith('-')) throw refusal('USAGE', `${flag} needs a value`);
+    values[key] = value;
     index++;
   }
   return values;
@@ -161,20 +295,58 @@ function parseArgs(argv) {
 function cli() {
   try {
     const [command, ...argv] = process.argv.slice(2);
-    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref>');
+    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref> [--strict]');
     const values = parseArgs(argv);
     if (!values.graph_dir || !values.ticket || !values.requested_base) {
       throw refusal('USAGE', 'resolve requires --graph-dir, --ticket and --requested-base');
     }
-    const graphDir = path.resolve(values.graph_dir || '.planning/graph');
+    let graphDir = path.resolve(values.graph_dir);
     const graph = readJson(path.join(graphDir, 'tickets.json'), 'ticket graph');
     const row = object(graph) && object(graph.tickets) && graph.tickets[values.ticket];
-    if (!object(row) || typeof row.branch !== 'string' || typeof row.pr_base !== 'string') {
-      process.stdout.write(`${values.requested_base || ''}\n`);
+    if (!values.strict && (!object(row) || typeof row.branch !== 'string' || typeof row.pr_base !== 'string')) {
+      process.stdout.write(`${values.requested_base}\n`);
       return;
     }
-    const state = readJson(path.join(graphDir, 'delivery-state.json'), 'delivery board');
-    process.stdout.write(`${resolveTicketBase({ ticket: values.ticket, requestedBase: values.requested_base, graph, state })}\n`);
+    let state = readJson(path.join(graphDir, 'delivery-state.json'), 'delivery board');
+    const parentState = (state.tickets || state)[row?.primary_parent];
+    let authority;
+    let git;
+    if (values.strict || (parentState?.status === 'pr-open' && parentState.pr_branch !== undefined
+        && parentState.pr_branch !== parentState.branch)) {
+      graphDir = fs.realpathSync(graphDir);
+      const { readPublished } = require('./wait-events.cjs');
+      const published = readPublished({ graphDir });
+      if (!published.ok) {
+        throw refusal('BOARD_UNAVAILABLE', `ticket ${values.ticket} needs a committed delivery-board snapshot`);
+      }
+      state = published.state;
+      const { runBounded } = require('./command-runner.cjs');
+      const { normalizeOrigin } = require('./repo-resolve.cjs');
+      const runGit = (args) => runBounded('git', args, { timeoutMs: 10000 });
+      const origin = runGit(['remote', 'get-url', 'origin']);
+      const projectOrigin = row && !repoOf(row)
+        ? runGit(['-C', path.resolve(graphDir, '..', '..'), 'remote', 'get-url', 'origin']) : null;
+      const repo = origin.status === 0 ? normalizeOrigin(origin.stdout) : null;
+      const expectedRepo = row && repoOf(row)
+        || (projectOrigin?.status === 0 ? normalizeOrigin(projectOrigin.stdout) : null);
+      if (!repo || !sameRepo(repo, expectedRepo)) {
+        throw refusal('BASE_PROOF_REQUIRED', `ticket ${values.ticket} worktree repository differs from the selected graph`);
+      }
+      authority = { graphDir, ticket: values.ticket, repo };
+      git = {
+        resolveRef(ref) {
+          const result = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+          return result.status === 0 ? result.stdout.trim() : null;
+        },
+        isAncestor(ancestor, descendant) {
+          return runGit(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
+        },
+      };
+    }
+    const resolved = resolveTicketBase({
+      ticket: values.ticket, requestedBase: values.requested_base, graph, state, graphDir, authority, git, strict: values.strict,
+    });
+    process.stdout.write(`${values.strict ? JSON.stringify(resolved) : resolved}\n`);
   } catch (error) {
     process.stderr.write(`ticket-base: ${error.code || 'ERROR'}: ${error.message}\n`);
     process.exitCode = error.code === 'USAGE' ? 2 : 1;
