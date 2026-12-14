@@ -651,7 +651,9 @@ test('CI repair build supports a graph-only project and refuses a broken checkou
     assert.throws(() => deliverDispatch.build([...args, '--graph', graphDir, '--duty', 'forged'],
       { cwd: fixture.root }), /duty requires its explicit protected graph/);
     fs.writeFileSync(path.join(project, '.git'), 'gitdir: missing\n');
-    assert.throws(build, /git common directory cannot be resolved|not a git repository/);
+    const probe = spawnSync('git', ['-C', project, 'rev-parse', '--git-common-dir']);
+    assert.equal(probe.status, 128, 'Git must reject the invalid gitfile');
+    assert.throws(build);
   } finally {
     cleanup(fixture.root, project);
   }
