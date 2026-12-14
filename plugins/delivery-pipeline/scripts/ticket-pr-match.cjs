@@ -1,7 +1,6 @@
 'use strict';
 
-// Shared ticket↔PR matching. Reporting retains advisory markers, while
-// publication and handoff use matchPositiveTicketPr.
+// @contract: Ticket markers are advisory. State publication and handoff require positive PR identity.
 //
 // Primary key: exact head-branch match against tickets.json's canonical branch.
 // Fallback: ticket-ID marker in the PR title ("T-02-06: …", "… (T-02-06)") or a
@@ -115,8 +114,6 @@ function hasPriorPrIdentity(before, id, repo, repository = repo) {
   if (!before || !validNumber(before.pr) || !sameRepo(before.repo, repo)
       || unverifiedPrNumber(before) === before.pr) return false;
   if (before.pr_binding) return verifiesPrBinding(before, id, repository);
-  // Old rows with no observed-head override were originally bound by their
-  // exact canonical branch. Legacy rename rows did not record their provenance.
   return before.matched_by === undefined && typeof before.branch === 'string' && before.branch.length > 0
     && (before.pr_branch === undefined || before.pr_branch === before.branch);
 }
@@ -137,9 +134,7 @@ function consistentObservations(rows, head, repository) {
   return heads.size <= 1 && merges.size <= 1;
 }
 
-// The caller scopes each query to the target repository. A number lookup
-// supplies facts about a known binding and cannot establish a canonical-head
-// observation by itself.
+// @invariant: A number lookup alone cannot establish a canonical-head observation.
 function matchPositiveTicketPr({
   id, ticket, repo = null, repository = repo, prs = [], headPrs = [], numberPrs = [], recorded = null, previous = null,
   allowHistorical = true,

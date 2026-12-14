@@ -162,8 +162,7 @@ function proveStackLanding({
   };
 }
 
-// Strict callers pass authority and Git observations from their bound graph and
-// fenced preparation claim. The resolver accepts no serialized launch proof.
+// @contract: Strict callers supply authority and Git observations from the bound graph and fenced claim.
 function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, authority, git, strict = false }) {
   if (typeof ticket !== 'string' || !ticket.trim()) {
     throw refusal('TICKET_REQUIRED', 'ticket id is required');

@@ -21,7 +21,6 @@
 //   direct-to-main — legacy: dependents wait for parents to MERGE; base is main
 //     (or the deepest unmerged dependency branch under stacking).
 //
-// Ticket↔PR matching requires a positively identified head (ticket-pr-match.cjs).
 // `since` records when a ticket entered its status;
 // transitions are appended to delivery-log.jsonl (pipeline-stats.cjs input).
 //
@@ -942,8 +941,6 @@ for (const [id, t] of Object.entries(tickets)) {
   state[id] = entry;
 }
 
-// Keep canonical graph rows for planning. Stack traversal follows the branch
-// actually observed on each positively identified PR.
 const stackTickets = Object.fromEntries(Object.entries(tickets).map(([id, ticket]) => {
   const entry = state[id];
   return [id, entry.pr_branch && (entry.status === 'pr-open' || entry.status === 'merged')
