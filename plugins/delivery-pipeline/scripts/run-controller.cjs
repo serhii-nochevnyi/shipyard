@@ -10,6 +10,7 @@ const contract = require('./run-contract.cjs');
 const { createPhaseIdentity, createTicketIdentity } = require('./run-scope.cjs');
 const { GIT_SCOPE_KEYS, repositoryIdentity } = require('./architecture-target.cjs');
 const { normalizeOrigin, REPO_SLUG } = require('./repo-resolve.cjs');
+const { validOid } = require('./ticket-pr-match.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
 const { createRunStore, createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, resourceKey,
   EPIC_SCHEMA, EPIC_CHECKPOINT_SCHEMA, CHECKPOINT_FIELDS } = require('./run-store.cjs');
@@ -25,6 +26,7 @@ const TERMINAL_STATES = new Set(['completed', 'failed']);
 const EPIC_TRANSITIONS = Object.freeze({ legacy: 'draining', draining: 'active', active: 'rollback', rollback: 'legacy' });
 const epicScopes = new WeakMap();
 const effectTargets = new WeakMap();
+const RECONCILABLE_PR_ACTIONS = new Set(['merge', 'retarget', 'review-rerequest']);
 
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -414,6 +416,23 @@ function bindEffectTarget({ worktree, ticket, branch, canonicalBranch, ref, pr, 
   return binding;
 }
 
+function bindRemotePrTarget({ repo, number, branch, ticket, canonicalBranch = branch, relatedBranches = [] }) {
+  if (!REPO_SLUG.test(repo || '')) refuse('EFFECT_TARGET_UNKNOWN', 'the live PR repository is unknown');
+  const repository = `github:${repo.toLowerCase()}`;
+  const branchRef = canonicalRef(branch, 'live PR branch');
+  const graphBranch = canonicalRef(canonicalBranch, 'canonical branch');
+  const ticketId = ticket === undefined ? null : canonicalTicket(ticket);
+  const resources = distinctResources([
+    resource(repository, 'pr', integer(number, 'pull request')),
+    resource(repository, 'ref', branchRef), resource(repository, 'ref', graphBranch),
+    ...relatedBranches.map(ref => resource(repository, 'ref', canonicalRef(ref, 'related branch'))),
+    ...(ticketId ? [resource(repository, 'ticket', ticketId)] : []),
+  ]);
+  const binding = Object.freeze({});
+  effectTargets.set(binding, { repository, ticket: ticketId, branch: branchRef, graphBranch, resources });
+  return binding;
+}
+
 function verifiedTarget(binding) {
   const target = effectTargets.get(binding);
   if (!target) refuse('EFFECT_TARGET_UNKNOWN', 'the effect requires a verified live target binding');
@@ -570,12 +589,27 @@ function createRunController(options = {}) {
 
   function currentEpic(state, session, now) {
     const record = epicRecord(state, session.scope);
-    if (!record || record.owner.owner_id !== ownerId || record.owner.lease_id !== session.lease_id
+    if (!record || record.owner.owner_id !== session.owner_id || record.owner.lease_id !== session.lease_id
         || record.owner.epoch !== session.epoch) {
       refuse('SESSION_FENCED', 'the epic lease belongs to another owner or epoch');
     }
     if (record.owner.expires_at <= now) refuse('LEASE_EXPIRED', 'the epic lease has expired');
     return record;
+  }
+
+  function attachEpic(graphDir, reference) {
+    const verified = require('./front.cjs').authenticateEpicBinding(graphDir, reference);
+    const scope = scopeFor(bindEpic({ graphDir, phase: verified.phase }));
+    return graphStore(scope).transact((state, now) => {
+      const current = epicRecord(state, scope);
+      const session = { scope, owner_id: current?.owner.owner_id, lease_id: verified.lease_id, epoch: verified.epoch };
+      const record = currentEpic(state, session, now);
+      checkProtection(effects().read(), scope, record);
+      if (record.mode !== 'active') refuse('EFFECT_HELD', 'the epic does not admit Sentinel effects');
+      const owner = Object.freeze({ ...clone(scope.identity), lease_id: verified.lease_id, epoch: verified.epoch });
+      epicOwners.set(owner, session);
+      return owner;
+    });
   }
 
   function withEpicOwner(binding, fn) {
@@ -631,7 +665,7 @@ function createRunController(options = {}) {
       return next;
     });
     const owner = Object.freeze({ ...clone(scope.identity), lease_id: record.owner.lease_id, epoch: record.owner.epoch });
-    epicOwners.set(owner, { scope, lease_id: owner.lease_id, epoch: owner.epoch });
+    epicOwners.set(owner, { scope, owner_id: ownerId, lease_id: owner.lease_id, epoch: owner.epoch });
     return withEpicOwner(owner, (current) => {
       if (current.requested_mode || current.mode !== 'legacy') {
         effects().transact(shared => {
@@ -671,6 +705,47 @@ function createRunController(options = {}) {
     if (!marker || marker.epoch !== record.owner.epoch || marker.lease_id !== record.owner.lease_id
         || marker.mode !== record.mode) refuse('EFFECT_HELD', 'repository protection has not been reconciled with the current epic owner');
     return marker;
+  }
+
+  function readMergeHandoff(binding, parent, child) {
+    return withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      const id = canonicalTicket(parent);
+      const childId = child == null ? null : canonicalTicket(child);
+      const handoff = record.checkpoint.handoff[id];
+      const source = handoff?.parent;
+      const member = record.members.find(row => row.ticket === id);
+      if (record.mode !== 'active' || !member || handoff?.status !== 'verified' || source?.ticket !== id
+          || member.repository !== `github:${handoff.repository}` || member.epic !== `refs/heads/${handoff.epic}`
+          || !Number.isSafeInteger(source.number) || source.number < 1 || typeof source.branch !== 'string'
+          || !validOid(source.headOid) || !validOid(handoff.landingOid) || !validOid(handoff.targetOid)
+          || !handoff.target || handoff.targetRef !== `refs/remotes/origin/${handoff.target}`
+          || !object(handoff.children) || !object(handoff.childBases)
+          || childId && !Object.hasOwn(handoff.children, childId)) return null;
+      const attempts = [{ ...source, intentId: handoff.intentId, formerBase: handoff.target, action: 'merge' }];
+      for (const [ticket, row] of Object.entries(handoff.children)) {
+        if (!record.membership.includes(ticket) || handoff.childBases[ticket] !== handoff.target) return null;
+        if (row?.status === 'absent') continue;
+        if (row?.status !== 'verified' || row.observedBase !== handoff.target || !row.intentId) return null;
+        attempts.push({ ...row, action: 'retarget' });
+      }
+      for (const attempt of attempts) {
+        const key = intentKey(scope.identity, attempt.intentId);
+        const local = record.checkpoint.intents[key];
+        const claim = shared.intents[key];
+        if (!claim && (!local || local.status === 'settled' && local.settlement.disposition === 'not_applied')) {
+          if (attempt.action === 'merge' && handoff.outcome !== 'external') return null;
+          continue;
+        }
+        if (!sameIntent(local, claim) || local.status !== 'settled' || claim.status !== 'settled'
+            || claim.settlement.disposition !== 'applied' || claim.operation.action !== attempt.action
+            || claim.operation.head !== attempt.headOid || claim.operation.base !== attempt.formerBase
+            || !claim.resources.some(target => target.kind === 'pr' && target.repository === member.repository
+              && target.value === attempt.number)) return null;
+      }
+      return clone(handoff);
+    });
   }
 
   function setEpicMode(binding, mode) {
@@ -717,8 +792,12 @@ function createRunController(options = {}) {
     });
   }
 
-  function lookupProtectedTarget(binding) {
-    return targetProtection(effects().read(), verifiedTarget(binding));
+  function lookupProtectedTarget(binding, { includeOutstanding = false } = {}) {
+    const target = verifiedTarget(binding);
+    const shared = effects().read();
+    const protection = targetProtection(shared, target);
+    return includeOutstanding && protection.status === 'legacy' && outstandingEffects(shared, target.resources).length
+      ? { status: 'hold' } : protection;
   }
 
   function effectScope(binding) {
@@ -741,7 +820,7 @@ function createRunController(options = {}) {
     return { local: clone(record?.checkpoint.intents[key] || null), claim: clone(effects().read().intents[key] || null) };
   }
 
-  function reserveEffect(binding, { intentId, target: targetBinding, action, head, base, details = {} } = {}) {
+  function reserveEffect(binding, { intentId, target: targetBinding, action, head, base, details = {}, resumePrepared = false } = {}) {
     const { session, scope } = effectScope(binding);
     const target = verifiedTarget(targetBinding);
     const kind = safeId(action, 'effect action');
@@ -762,7 +841,7 @@ function createRunController(options = {}) {
       branch: target.branch, canonical_branch: target.graphBranch, details: checkpointData(details) };
     const entry = {
       identity: scope.identity, intent_id: id, operation, resources: target.resources,
-      fingerprint: digest({ operation, resources: target.resources }), owner_id: ownerId,
+      fingerprint: digest({ operation, resources: target.resources }), owner_id: session?.owner_id ?? ownerId,
       lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
     };
     function checkAdmission(record, current) {
@@ -778,6 +857,11 @@ function createRunController(options = {}) {
         checkAdmission(record, current);
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
+        if (resumePrepared && RECONCILABLE_PR_ACTIONS.has(kind) && existing?.status === 'prepared' && existing.epoch !== entry.epoch) {
+          const shared = effects().read();
+          checkProtection(shared, scope, record);
+          if (!shared.intents[key]) record.checkpoint.intents[key] = { ...entry, status: 'prepared' };
+        }
         record.checkpoint.intents[key] ??= { ...entry, status: 'prepared' };
       });
     }
@@ -816,7 +900,7 @@ function createRunController(options = {}) {
     return result;
   }
 
-  function linkEffect(binding, id) {
+  function linkEffect(binding, id, { resumeReserved = false } = {}) {
     const result = withEpicOwner(binding, (record, scope) => {
       const key = intentKey(scope.identity, id);
       const local = record.checkpoint.intents[key];
@@ -826,8 +910,13 @@ function createRunController(options = {}) {
         const claim = shared.intents[key];
         if (!sameIntent(local, claim)) refuse('EFFECT_HELD', 'the shared reservation is missing or inconsistent');
         if (claim.status === 'settled') return { granted: false, claim: clone(claim) };
-        const granted = claim.status === 'reserved' && local.status === 'prepared' && newReservations.has(key)
-          && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id && record.mode === 'active';
+        const fresh = newReservations.has(key) && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id;
+        const resumable = resumeReserved && RECONCILABLE_PR_ACTIONS.has(claim.operation.action);
+        const granted = claim.status === 'reserved' && local.status === 'prepared' && record.mode === 'active' && (fresh || resumable);
+        if (granted && resumable) {
+          claim.submitter_pid = process.pid;
+          claim.submission_epoch = record.owner.epoch;
+        }
         if (granted || claim.status === 'linked') {
           claim.status = 'linked';
           local.status = 'linked';
@@ -850,7 +939,8 @@ function createRunController(options = {}) {
           const claim = shared.intents[key] || null;
           if (!local && !claim) refuse('EFFECT_NOT_FOUND', 'no prepared intent or shared reservation exists');
           if (Boolean(record) !== Boolean(local) || claim && (Boolean(record) !== (claim.epoch !== null)
-            || local && (!sameIntent(local, claim) || local.status === 'settled' && claim.status !== 'settled'))) {
+            || local && (!sameIntent(local, claim) || local.status === 'settled' && claim.status !== 'settled'))
+            || local?.status === 'linked' && !claim) {
             refuse('EFFECT_HELD', 'shared reservation does not match local intent authority');
           }
           return commit({ local, claim });
@@ -1417,7 +1507,9 @@ function createRunController(options = {}) {
     store,
     readEpic,
     beginEpic,
+    attachEpic,
     updateEpic,
+    readMergeHandoff,
     setEpicMode,
     protectEpicTargets,
     lookupProtectedTarget,
@@ -1456,6 +1548,7 @@ module.exports = Object.freeze({
   createRunController,
   bindEpic,
   bindEffectTarget,
+  bindRemotePrTarget,
   statusFor,
   resumeEvidence,
   digest,

@@ -53,8 +53,14 @@ const { classify, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname,
 // match, which is the way they have already failed twice.
 const {
   needsHuman, checkpointParentOf: checkpointParentIn, noCiHold, NO_CI_WHY,
-  reviewStandsAlone, REVIEW_STANDS_WHY, baseMoved, baseMergeWhy,
+  reviewStandsAlone, REVIEW_STANDS_WHY, baseMoved, baseMergeWhy, dependencyDigest,
+  authenticateEpicBinding, graphEpicRecords, readEpicView, requiresEpicBinding,
 } = require(path.join(__dirname, 'front.cjs'));
+const { bindEpic, bindRemotePrTarget, createRunController, digest } = require('./run-controller.cjs');
+const { normalizeTicketId, projectPhaseDependencies, samePhase } = require('./phase-dependencies.cjs');
+const { matchPositiveTicketPr, sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
+const { readLedger } = require('./pr-ledger.cjs');
+const { REPO_SLUG } = require('./repo-resolve.cjs');
 // …and the second shared predicate, in its own module for the same reason: this
 // file used to own it outright, so `computeFront` had no `waiting.parent` bucket
 // and offered the tickets the guard was refusing. It lives next door rather than
@@ -77,7 +83,8 @@ module.exports = Object.freeze({ currentReviewAdmission });
 if (require.main === module) {
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const REVIEWER_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_REVIEWER_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
+const argv = process.argv.slice(2);
+const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir(argv).dir;
 const ROOT = path.resolve(GRAPH_DIR, '..', '..');
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
 const STATE = path.join(GRAPH_DIR, 'delivery-state.json');
@@ -90,7 +97,6 @@ function fail(msg, code = 1) {
 }
 
 // ── argv ────────────────────────────────────────────────────────────────────
-const argv = process.argv.slice(2);
 const cmd = argv[0];
 const asJson = argv.includes('--json');
 const dryRun = argv.includes('--dry-run');
@@ -103,7 +109,7 @@ const valueFlag = (name) => {
   return i === -1 ? null : argv[i + 1] || null;
 };
 
-if (!['duty', 'merge', 'report'].includes(cmd)) {
+if (!['duty', 'merge', 'report', 'legacy-retarget'].includes(cmd)) {
   console.error('usage: sentinel.cjs <duty|merge <ticket|--all>|report> [--json] [--dry-run] [--parked a,b] [--scope a,b] [--since <iso>]');
   process.exit(2);
 }
@@ -118,10 +124,50 @@ function readJson(file, what) {
   }
 }
 
-const graph = readJson(TICKETS, 'the ticket graph');
-const tickets = graph.tickets || {};
-const state = readJson(STATE, 'the delivery state');
+const effectEvidence = new Map();
+const controller = createRunController({ observeEffect: ({ local, claim }) => effectEvidence.get((claim || local).intent_id) });
+const epicReference = argv.includes('--epic-binding') ? valueFlag('epic-binding') : process.env.SHIPYARD_EPIC_BINDING;
+let epicBinding;
+let epicScope;
+let owner;
+let epicView;
+let tickets;
+let state;
+let ledger;
+function recoverWithSentinel() {
+  return 'use sentinel.cjs merge <parent-ticket|--all> --graph <graph> --epic-binding <current-binding>';
+}
+if (cmd !== 'legacy-retarget') try {
+  const graph = readJson(TICKETS, 'the ticket graph');
+  tickets = graph.tickets || {};
+  if (epicReference || argv.includes('--epic-binding')) {
+    epicBinding = authenticateEpicBinding(GRAPH_DIR, epicReference);
+    if (argv.includes('--epic-binding') && process.env.SHIPYARD_EPIC_BINDING) {
+      const inherited = authenticateEpicBinding(GRAPH_DIR, process.env.SHIPYARD_EPIC_BINDING);
+      if (inherited.lease_id !== epicBinding.lease_id) throw new Error('conflicting epic bindings');
+    }
+    epicScope = bindEpic({ graphDir: GRAPH_DIR, phase: epicBinding.phase });
+    epicView = readEpicView({ graphDir: GRAPH_DIR, epicBinding });
+    if (!epicView.ok) throw new Error(epicView.reason);
+    const records = graphEpicRecords(GRAPH_DIR).filter(record => record.mode === 'active');
+    const projection = projectPhaseDependencies(tickets, new Set(records));
+    if (projection.errors.length || epicView.authorizedIds.some(id =>
+      epicView.state[id].dependency_digest !== dependencyDigest(projection.tickets[id]))) {
+      throw new Error('the graph changed during the epic view read');
+    }
+    tickets = projection.tickets;
+    state = epicView.state;
+    ledger = readLedger(GRAPH_DIR).entries;
+    if (cmd === 'merge' && !dryRun) owner = controller.attachEpic(GRAPH_DIR, epicBinding);
+  } else {
+    if (requiresEpicBinding(GRAPH_DIR)) throw new Error(`an authenticated epic binding is required; ${recoverWithSentinel()}`);
+    state = readJson(STATE, 'the delivery state');
+  }
+} catch (error) {
+  fail(error.message, 3);
+}
 const { config: cfg, valid: CFG_VALID, error: CFG_ERROR } = loadConfig(ROOT);
+const remoteContext = epicBinding ? { cwd: ROOT, env: { ...process.env, GH_HOST: 'github.com' } } : {};
 
 // A CONFIGURATION THAT DOES NOT PARSE PERMITS NO MUTATION (ADR-004 D2, audit
 // F03). The guard is the loudest case of that rule: `loadConfig` reports the
@@ -150,7 +196,7 @@ const AUTO_MERGE_WHY = !CFG_VALID
 
 // ── gh plumbing ─────────────────────────────────────────────────────────────
 function gh(args, { tolerate = false } = {}) {
-  const result = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const result = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS, ...remoteContext });
   if (!result.error && result.status === 0) return result.stdout;
   const detail = diagnostic(result);
   if (tolerate) return { error: detail };
@@ -560,7 +606,7 @@ function epicReceived({ t, pr, repo, epic, ticket }) {
 // instead — same distinction, different side of `classify`.
 function ghChecks(pr, repo) {
   const r = runBounded('gh', ['pr', 'checks', String(pr), ...repoArg(repo), '--json', CHECK_FIELDS], {
-    timeoutMs: GH_TIMEOUT_MS,
+    timeoutMs: GH_TIMEOUT_MS, ...remoteContext,
   });
   const stdout = (r.stdout || '').trim();
   let rows = null;
@@ -606,42 +652,63 @@ function integrationBranchOf(repo) {
 // whether a verdict counts, or the board offers what the guard refuses.
 const { readGate, gateKind, gateConform, gateWhy } = require(path.join(__dirname, 'gate-trailer.cjs'));
 
-function journal(rec) {
+function journal(rec, once = false) {
   fs.mkdirSync(GRAPH_DIR, { recursive: true });
   withLock(lockDirFor(ROOT), 'state', () => {
+    if (once && fs.existsSync(JOURNAL) && fs.readFileSync(JOURNAL, 'utf8').split('\n').some(line => {
+      try {
+        const row = JSON.parse(line);
+        return row.event === rec.event && row.intent_id === rec.intent_id;
+      } catch { return false; }
+    })) return;
     fs.appendFileSync(JOURNAL, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n');
   }, { label: 'sentinel journal' });
 }
 
-// @contract: the state lock permits one request attempt per PR head.
-function rerequestReviewOnce(ticket, pr, head, repo) {
-  return withLock(lockDirFor(ROOT), 'state', () => {
+// @contract: the state lock records one request attempt per PR head before the remote call.
+function rerequestReviewOnce(ticket, pr, head, repo, live) {
+  const intentId = `review-${digest([live.repo, pr, head])}`;
+  const reserved = withLock(lockDirFor(ROOT), 'state', () => {
     const rows = fs.existsSync(JOURNAL) ? fs.readFileSync(JOURNAL, 'utf8').split('\n') : [];
     const prior = rows.some((line) => {
       try {
         const row = JSON.parse(line);
-        return row.event === 'review_rerequest' && row.ticket === ticket && row.pr === pr && row.head === head;
+        return ['review_rerequest', 'review_rerequest_attempt'].includes(row.event)
+          && row.ticket === ticket && row.pr === pr && row.head === head;
       } catch { return false; }
     });
-    if (prior) return { already: true };
-    const call = runBounded('node', [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo)], {
-      timeoutMs: REVIEWER_TIMEOUT_MS,
-    });
-    let result = null;
-    let error = call.status !== 0 ? diagnostic(call) : null;
-    if (!error) {
-      try { result = JSON.parse(call.stdout); } catch { error = 'reinit returned unreadable JSON'; }
-    }
-    const reviewers = result
-      ? [result.coderabbit?.requested && 'coderabbitai', result.copilot?.requested && 'copilot'].filter(Boolean)
-      : [];
-    if (!error && !reviewers.length) error = 'reinit did not request any reviewer';
-    fs.appendFileSync(JOURNAL, JSON.stringify({
-      ts: new Date().toISOString(), event: 'review_rerequest', ticket, pr, head, reviewers,
-      ...(error ? { error } : {}),
-    }) + '\n');
-    return error ? { error } : { reviewers };
+    if (prior) return false;
+    fs.appendFileSync(JOURNAL, JSON.stringify({ ts: new Date().toISOString(), event: 'review_rerequest_attempt', ticket, pr, head }) + '\n');
+    return true;
   }, { label: 'sentinel review rerequest' });
+  if (!reserved) return { already: true };
+  if (owner) {
+    if (!effectAttempt(intentId, effectTarget(live, ticket), {
+      action: 'review-rerequest', head, base: live.baseRefName,
+    }, () => {
+      const current = exactPr(live.repo, pr);
+      if (current.state !== 'OPEN' || current.headRefOid !== head
+          || current.headRefName !== live.headRefName || current.baseRefName !== live.baseRefName) {
+        throw new Error('the PR changed before the review request');
+      }
+      return true;
+    })) return { already: true };
+  } else assertLegacyPr(live, tickets[ticket]?.branch);
+  const call = runBounded('node', [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo)], {
+    cwd: ROOT, timeoutMs: REVIEWER_TIMEOUT_MS, ...remoteContext,
+  });
+  let result = null;
+  let error = call.status !== 0 ? diagnostic(call) : null;
+  if (!error) {
+    try { result = JSON.parse(call.stdout); } catch { error = 'reinit returned unreadable JSON'; }
+  }
+  const reviewers = result
+    ? [result.coderabbit?.requested && 'coderabbitai', result.copilot?.requested && 'copilot'].filter(Boolean)
+    : [];
+  if (!error && !reviewers.length) error = 'reinit did not request any reviewer';
+  journal({ event: 'review_rerequest', ticket, pr, head, reviewers, ...(error ? { error } : {}) });
+  if (owner && !error) settleObservedEffect(intentId, { repo: live.repo, pr, head, reviewers });
+  return error ? { error } : { reviewers };
 }
 
 // ── duty: who owns each open PR right now ───────────────────────────────────
@@ -658,7 +725,8 @@ const { activeParks, escalationWhy } = require(path.join(__dirname, 'escalation-
 const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
 const ESCALATED = activeParks(ROOT);
 const DRIFTED = activeDrift(ROOT);
-const PARKED = new Set([...listFlag('parked'), ...Object.keys(ESCALATED), ...Object.keys(DRIFTED)]);
+const PARKED = new Set(epicView ? epicView.front.parked.blocked
+  : [...listFlag('parked'), ...Object.keys(ESCALATED), ...Object.keys(DRIFTED)]);
 // A recorded park carries a reason; the flag does not. Report the reason where
 // there is one — "parked" alone is what sent the last run looking through the
 // journal by hand.
@@ -671,7 +739,9 @@ const PARKED_WHY = {};
 // record.
 for (const [id, park] of Object.entries(ESCALATED)) PARKED_WHY[id] = escalationWhy(id, park);
 for (const [id, r] of Object.entries(DRIFTED)) PARKED_WHY[id] = `drifted — ${r} (re-plan it; the park lifts when the plan changes)`;
-const SCOPE = listFlag('scope');
+const SCOPE = new Set(listFlag('scope').map(id => epicBinding ? normalizeTicketId(id, epicBinding.phase) : id));
+const OWNED = new Set(epicView?.authorizedIds);
+const selected = id => (!epicView || OWNED.has(id)) && (!SCOPE.size || SCOPE.has(id));
 
 // Everything `reviewers.cjs unresolved` knows about one PR, or nulls where it
 // could not be read. Cached: the duty pass and a later merge check ask about the
@@ -737,6 +807,7 @@ function settlement(pr, repo) {
   const key = `${repo || ''}#${pr}`;
   if (settlementCache.has(key)) return settlementCache.get(key);
   const out = runBounded('node', [path.join(__dirname, 'reviewers.cjs'), 'unresolved', String(pr), ...repoArg(repo)], {
+    ...remoteContext,
     timeoutMs: REVIEWER_TIMEOUT_MS,
   });
   let v = {
@@ -803,6 +874,378 @@ function stackDepth(id, seen = new Set()) {
   return 1 + stackDepth(parent, seen);
 }
 
+let defaultRepo;
+function repositorySlug(repo) {
+  if (!repo && !defaultRepo) {
+    const raw = gh(['repo', 'view', '--json', 'owner,name'], { tolerate: true });
+    const value = typeof raw === 'string' ? JSON.parse(raw) : null;
+    defaultRepo = `${value?.owner?.login}/${value?.name}`;
+  }
+  const slug = repo || defaultRepo;
+  if (!REPO_SLUG.test(slug) || slug === 'undefined/undefined') throw new Error('the live PR repository is unknown');
+  return slug.toLowerCase();
+}
+
+function remoteJson(repo, endpoint, flags = []) {
+  const out = gh(['api', `${apiBase(repo)}/${endpoint}`, '--hostname', 'github.com', ...flags], { tolerate: true });
+  if (typeof out !== 'string') throw new Error(`live PR or ref evidence unavailable (${out.error})`);
+  return JSON.parse(out);
+}
+
+function prObservation(row, repo) {
+  if (!row || !Number.isSafeInteger(row.number) || row.number < 1
+      || !sameRepo(row.base?.repo?.full_name, repo) || !sameRepo(row.head?.repo?.full_name, repo)
+      || !validOid(row.head?.sha) || !validBranch(row.head.ref) || !validBranch(row.base.ref)
+      || !['open', 'closed'].includes(row.state)) throw new Error('live PR repository, head or base identity is unverified');
+  return { number: row.number, repo, headRefName: row.head.ref, headRefOid: row.head.sha,
+    baseRefName: row.base.ref, state: row.state === 'open' ? 'OPEN' : row.merged === true ? 'MERGED' : 'CLOSED',
+    mergeCommit: row.merged === true ? { oid: row.merge_commit_sha } : null };
+}
+
+function validBranch(branch) {
+  return typeof branch === 'string' && /^[a-zA-Z0-9._/-]+$/.test(branch)
+    && !branch.startsWith('-') && !branch.includes('..')
+    && branch.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock'));
+}
+
+function exactPr(repo, number) {
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('the PR number is unknown');
+  const pr = prObservation(remoteJson(repo, `pulls/${number}`), repo);
+  if (pr.number !== number) throw new Error('live PR number differs from the requested identity');
+  return pr;
+}
+
+function listPrs(repo, query) {
+  const pages = remoteJson(repo, `pulls?${query}&per_page=100`, ['--paginate', '--slurp']);
+  if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page)
+      || page.some(row => !Number.isSafeInteger(row?.number) || row.number < 1
+        || typeof row.head?.ref !== 'string' || !row.head.ref || typeof row.base?.ref !== 'string' || !row.base.ref
+        || !['open', 'closed'].includes(row.state)
+        || !sameRepo(row.base?.repo?.full_name, repo)))) throw new Error('live PR discovery is incomplete');
+  return pages.flat();
+}
+
+function positivePr(id, pr, headPrs, previous = state[id]) {
+  const ticket = tickets[id];
+  const match = matchPositiveTicketPr({ id, ticket, repo: ticket.repo || null, repository: pr.repo,
+    headPrs: headPrs.filter(row => row.headRefName === ticket.branch), numberPrs: [pr],
+    recorded: ledger[id], previous });
+  return match?.pr.number === pr.number && match.pr.headRefName === pr.headRefName
+    && match.pr.headRefOid === pr.headRefOid && match.pr.baseRefName === pr.baseRefName && match.pr.state === pr.state;
+}
+
+function knownPr(id, repo) {
+  const row = state[id];
+  const ticket = tickets[id];
+  const number = row?.pr ?? ledger[id]?.number;
+  const pr = exactPr(repo, number);
+  const head = encodeURIComponent(`${repo.split('/')[0]}:${ticket.branch}`);
+  const matches = listPrs(repo, `state=all&head=${head}`).filter(candidate => candidate.head.ref === ticket.branch);
+  if (matches.some(candidate => candidate.state === 'open' && candidate.number !== number)) {
+    throw new Error(`${id} also has an open canonical PR; sync its identity again`);
+  }
+  const headPrs = matches.filter(candidate => candidate.number === number).map(candidate => ({
+    ...prObservation(candidate, repo), state: candidate.state === 'closed' && pr.state === 'MERGED' ? 'MERGED' : candidate.state.toUpperCase(),
+    mergeCommit: pr.mergeCommit,
+  }));
+  if (!positivePr(id, pr, headPrs)) throw new Error(`${id} has no positive canonical or historical PR identity`);
+  return pr;
+}
+
+function effectTarget(pr, id) {
+  return bindRemotePrTarget({ repo: pr.repo, number: pr.number, branch: pr.headRefName,
+    ...(id ? { ticket: id, canonicalBranch: tickets[id].branch } : {}) });
+}
+
+function assertLegacyPr(pr, canonicalBranch, destination) {
+  const target = bindRemotePrTarget({ repo: pr.repo, number: pr.number, branch: pr.headRefName,
+    canonicalBranch: canonicalBranch || pr.headRefName, relatedBranches: [pr.baseRefName, destination].filter(Boolean) });
+  if (controller.lookupProtectedTarget(target, { includeOutstanding: true }).status !== 'legacy') {
+    throw new Error(`PR #${pr.number} belongs to a protected or unresolved effect; ${recoverWithSentinel()}`);
+  }
+}
+
+function legacyRetarget() {
+  if (epicReference || argv.includes('--epic-binding') || requiresEpicBinding(GRAPH_DIR)) {
+    throw new Error(`independent retarget requires fenced reconciliation; ${recoverWithSentinel()}`);
+  }
+  const number = Number(argv[1]);
+  const base = argv[2];
+  if (!validBranch(base)) throw new Error('an exact destination branch is required');
+  const repo = repositorySlug(valueFlag('repo'));
+  const pr = exactPr(repo, number);
+  if (pr.state !== 'OPEN') throw new Error('retarget requires a live open PR');
+  assertLegacyPr(pr, null, base);
+  if (pr.baseRefName !== base) gh(['pr', 'edit', String(number), '--repo', `github.com/${repo}`, '--base', base]);
+  console.log(`retargeted PR #${number} onto ${base}`);
+}
+
+function handoffOf(id) {
+  return handoffCheckpoint()[id];
+}
+
+function handoffCheckpoint() {
+  const epic = controller.readEpic(epicScope);
+  if (epic.mode !== 'active' || epic.owner?.expires_at <= Date.now() || epic.owner?.epoch !== epicBinding.epoch
+      || epic.owner.lease_id !== epicBinding.lease_id) throw new Error('the Sentinel epic view was fenced');
+  return epic.checkpoint.handoff;
+}
+
+function writeHandoff(id, intentId, update) {
+  return controller.updateEpic(owner, (cp, epic) => {
+    if (epic.mode !== 'active' || !epic.membership.includes(id)) throw new Error('the ticket is outside the active epic');
+    const current = cp.handoff[id];
+    if (current && current.intentId !== intentId) throw new Error('the merge handoff belongs to a different PR identity');
+    cp.handoff[id] = update(current);
+  }).checkpoint.handoff[id];
+}
+
+function sameSubject(pr, subject, base) {
+  return pr.number === subject.number && pr.headRefName === subject.branch
+    && pr.headRefOid === subject.headOid && pr.baseRefName === base;
+}
+
+function effectAttempt(id, target, request, confirm) {
+  let { claim } = controller.readEffect(owner, id);
+  if (!claim) {
+    ({ claim } = controller.reserveEffect(owner, { ...request, intentId: id, target, resumePrepared: true }));
+  }
+  if (claim.status !== 'reserved' || !confirm()) return false;
+  return controller.linkEffect(owner, id, { resumeReserved: true }).granted;
+}
+
+function settleObservedEffect(id, evidence) {
+  if (!id) return;
+  const { local, claim } = controller.readEffect(owner, id);
+  if (!local && !claim) return;
+  if (claim?.status === 'linked' && claim.submitter_pid && claim.submitter_pid !== process.pid
+      && processIsPresent(claim.submitter_pid)) {
+    throw new Error('the process that submitted the PR effect is still active');
+  }
+  const disposition = claim ? 'applied' : 'not_applied';
+  effectEvidence.set(id, { disposition, evidence, owner_quiescent: true });
+  try { controller.settleEffect(owner, id); }
+  finally { effectEvidence.delete(id); }
+}
+
+function processIsPresent(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if (error.code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+function stackDestination(id, repo, epic, target) {
+  if (target === epic) return null;
+  const candidates = Object.entries(tickets).filter(([candidate, row]) =>
+    candidate !== id && samePhase(row, tickets[id]) && row.epic === epic && sameRepo(row.repo, tickets[id].repo)
+    && [...observedBranchesOf(candidate, row), ledger[candidate]?.head].includes(target));
+  if (candidates.length !== 1 || !OWNED.has(candidates[0][0])) throw new Error('the landing target is not an owned stack branch');
+  const [ticket] = candidates[0];
+  const pr = knownPr(ticket, repo);
+  if (pr.state !== 'OPEN' || pr.headRefName !== target || tickets[ticket].human_checkpoint) {
+    throw new Error('the stack carrier is unavailable or human-held');
+  }
+  return { ticket, number: pr.number, branch: pr.headRefName, headOid: pr.headRefOid, base: pr.baseRefName };
+}
+
+function landingProof(handoff, pr) {
+  const { repository: repo, target } = handoff;
+  const landingOid = pr.mergeCommit?.oid;
+  if (!validOid(landingOid)) throw new Error('the actual landing commit is unknown');
+  const remoteRef = remoteJson(repo, `git/ref/heads/${encodeURIComponent(target)}`);
+  const targetOid = remoteRef?.object?.sha;
+  if (remoteRef?.ref !== `refs/heads/${target}` || remoteRef.object?.type !== 'commit' || !validOid(targetOid)) {
+    throw new Error('the live landing target ref is unknown');
+  }
+  if (landingOid !== targetOid) {
+    const compare = remoteJson(repo, `compare/${landingOid}...${targetOid}`);
+    if (compare?.status !== 'ahead' || compare.merge_base_commit?.sha !== landingOid) {
+      throw new Error('the actual landing is not proven on the live target');
+    }
+  }
+  const carrier = stackDestination(handoff.parent.ticket, repo, handoff.epic, target);
+  if (carrier && carrier.headOid !== targetOid) throw new Error('the open carrier differs from the live target ref');
+  return { landingOid, targetOid, targetRef: `refs/remotes/origin/${target}`, carrier };
+}
+
+function childInventory(id, handoff) {
+  const { repository: repo, parent, target, children } = handoff;
+  const rows = listPrs(repo, 'state=open');
+  if (new Set(rows.map(row => row.number)).size !== rows.length || rows.some(row => row.state !== 'open')) {
+    throw new Error('live child discovery returned inconsistent open PRs');
+  }
+  const former = new Set([tickets[id].branch, parent.branch]);
+  const candidates = new Set(Object.keys(children));
+  const branches = new Map();
+  for (const [child, row] of Object.entries(tickets)) {
+    if (child === id || !sameRepo(row.repo, tickets[id].repo)) continue;
+    if (row.primary_parent === id || former.has(state[child]?.pr_base)) candidates.add(child);
+    const observed = state[child];
+    const aliases = new Set([row.branch, children[child]?.branch, ledger[child]?.head,
+      verifiesPrBinding(observed, child, repo) ? observed.pr_binding.branch : null].filter(Boolean));
+    for (const branch of aliases) {
+      if (!branches.has(branch)) branches.set(branch, []);
+      branches.get(branch).push(child);
+    }
+  }
+  for (const row of rows) {
+    if (!former.has(row.base.ref)) continue;
+    const owners = branches.get(row.head.ref);
+    if (owners?.length !== 1) throw new Error(`PR #${row.number} on the former base has no unique graph identity`);
+    candidates.add(owners[0]);
+  }
+  const inventory = {};
+  for (const child of [...candidates].sort()) {
+    const row = tickets[child];
+    const prior = children[child];
+    const matches = rows.filter(pr => branches.get(pr.head.ref)?.includes(child));
+    if (matches.length > 1 || matches.some(pr => branches.get(pr.head.ref).length !== 1)) {
+      throw new Error(`${child} has ambiguous live child PR discovery`);
+    }
+    if (!matches.length) {
+      if (prior?.number || state[child]?.status === 'pr-open') throw new Error(`${child} is missing from live child discovery`);
+      if (row && OWNED.has(child) && samePhase(row, tickets[id]) && row.epic === handoff.epic && row.primary_parent === id) {
+        inventory[child] = { status: 'absent' };
+      }
+      continue;
+    }
+    if (!row || !selected(child) || !samePhase(row, tickets[id]) || row.epic !== handoff.epic) {
+      throw new Error(`${child} is outside the approved child retarget scope`);
+    }
+    const listed = prObservation(matches[0], repo);
+    const live = exactPr(repo, listed.number);
+    if (live.state !== 'OPEN' || live.headRefName !== listed.headRefName || live.headRefOid !== listed.headRefOid
+        || live.baseRefName !== listed.baseRefName || !positivePr(child, live, [listed])
+        || state[child]?.status === 'pr-open' && state[child].pr !== live.number
+        || prior?.number && (prior.number !== live.number || prior.branch !== live.headRefName || prior.headOid !== live.headRefOid)) {
+      throw new Error(`${child} has a different or unverified live PR identity`);
+    }
+    if (!former.has(live.baseRefName) && live.baseRefName !== target) throw new Error(`${child} has an unknown live base`);
+    const formerBase = prior?.formerBase || (live.baseRefName === target ? parent.branch : live.baseRefName);
+    if (live.baseRefName !== target && live.baseRefName !== formerBase) throw new Error(`${child} has a different former base`);
+    inventory[child] = { number: live.number, branch: live.headRefName, headOid: live.headRefOid, formerBase,
+      intentId: prior?.intentId || `retarget-${digest([handoff.intentId, child, live.number, live.headRefOid, formerBase])}`,
+      status: prior?.status === 'absent' || !prior ? 'pending' : prior.status, observedBase: live.baseRefName };
+  }
+  return inventory;
+}
+
+function verifyChild(id, child, handoff, res) {
+  const { repository: repo, target } = handoff;
+  const entry = handoff.children[child];
+  if (entry.status === 'absent') return;
+  let live = exactPr(repo, entry.number);
+  if (live.state !== 'OPEN' || !sameSubject(live, entry, live.baseRefName)
+      || (live.baseRefName !== target && live.baseRefName !== entry.formerBase)) {
+    throw new Error(`${child} changed before child retargeting`);
+  }
+  if (live.baseRefName !== target) {
+    if (entry.status === 'verified') throw new Error(`${child} moved after its child retarget was verified`);
+    const grant = effectAttempt(entry.intentId, effectTarget(live, child), {
+      action: 'retarget', head: live.headRefOid, base: entry.formerBase,
+      details: { parentIntentId: handoff.intentId, destination: target },
+    }, () => {
+      const current = exactPr(repo, entry.number);
+      if (current.state === 'OPEN' && sameSubject(current, entry, target)) return false;
+      if (current.state !== 'OPEN' || !sameSubject(current, entry, entry.formerBase)) {
+        throw new Error(`${child} changed before its reserved retarget`);
+      }
+      return true;
+    });
+    if (grant) {
+      const edit = gh(['pr', 'edit', String(entry.number), '--repo', `github.com/${repo}`, '--base', target], { tolerate: true });
+      writeHandoff(id, handoff.intentId, current => {
+        const row = current.children[child];
+        if (row.status !== 'verified') row.status = typeof edit === 'string' ? 'submitted' : 'uncertain';
+        return current;
+      });
+    }
+    live = exactPr(repo, entry.number);
+    if (live.state !== 'OPEN' || !sameSubject(live, entry, target)) {
+      throw new Error(`${child} is awaiting live confirmation of its retarget effect`);
+    }
+    if (grant) res.retargeted.push({ ticket: child, pr: live.number, base: target, ok: true, from: 'live' });
+  }
+  settleObservedEffect(entry.intentId, { repo, number: live.number, head: live.headRefOid, base: live.baseRefName });
+  writeHandoff(id, handoff.intentId, current => {
+    current.children[child] = { ...current.children[child], status: 'verified', observedBase: target };
+    return current;
+  });
+}
+
+function mergeIdentity(id, pr, repo, target) {
+  const epic = tickets[id].epic;
+  if (!validBranch(epic) || !validBranch(target) || !sameRepo(pr.repo, repo)
+      || pr.baseRefName !== target || !validOid(pr.headRefOid) || target === integrationBranchOf(repo)) {
+    throw new Error('live PR head, repository or approved stack target differs from the merge handoff');
+  }
+  if (pr.state === 'OPEN') stackDestination(id, repo, epic, target);
+  const parent = { ticket: id, number: pr.number, branch: pr.headRefName, headOid: pr.headRefOid };
+  const intentId = `merge-${digest([repo, epic, parent, target])}`;
+  return { intentId, repository: repo, epic, parent, target, epoch: epicBinding.epoch, status: 'pending', children: {} };
+}
+
+function finishHandoff(id, handoff, pr, res) {
+  const { intentId, repository: repo, parent, target } = handoff;
+  if (!sameRepo(pr.repo, repo) || !sameSubject(pr, parent, target)) throw new Error('live PR differs from the durable merge intent');
+  if (pr.state !== 'MERGED') {
+    const { claim } = controller.readEffect(owner, intentId);
+    if (claim?.status === 'linked' && handoff.status === 'pending') {
+      writeHandoff(id, intentId, current => current.status === 'pending'
+        ? { ...current, status: 'uncertain', submission: 'unacknowledged' } : current);
+    }
+    throw new Error(pr.state === 'OPEN' ? 'merge handoff is pending authoritative landing evidence' : 'the bound PR has no merged outcome');
+  }
+  const proof = landingProof(handoff, pr);
+  if ((handoff.landingOid && handoff.landingOid !== proof.landingOid)
+      || (state[id]?.merge_sha && state[id].merge_sha !== proof.landingOid)) {
+    throw new Error('the actual landing differs from the recorded merge commit');
+  }
+  const { claim } = controller.readEffect(owner, intentId);
+  const outcome = claim?.status === 'linked' ? 'reconciled' : 'external';
+  handoff = writeHandoff(id, intentId, current => ({ ...current, ...proof, outcome: current.outcome || outcome }));
+  settleObservedEffect(intentId, { repo, ...parent, target, landingOid: proof.landingOid, targetOid: proof.targetOid });
+  const inventory = childInventory(id, handoff);
+  handoff = writeHandoff(id, intentId, current => {
+    for (const [child, entry] of Object.entries(inventory)) {
+      const prior = current.children[child];
+      if (!prior || prior.status === 'absent') current.children[child] = entry;
+    }
+    return current;
+  });
+  for (const child of Object.keys(handoff.children)) verifyChild(id, child, handoff, res);
+  handoff = handoffOf(id);
+  if (handoff.preauthorized) res.preauthorized = true;
+  if (handoff.checkpoint) res.checkpoint = handoff.checkpoint;
+  const reachability = recordLanding(id, pr, repo, res, handoff);
+  const children = childInventory(id, handoff);
+  if (Object.entries(children).some(([child, row]) => row.status !== 'absent'
+      && (handoff.children[child]?.status !== 'verified' || row.observedBase !== target))) {
+    throw new Error('the live child inventory changed during reconciliation');
+  }
+  const finalPr = exactPr(repo, parent.number);
+  if (finalPr.state !== 'MERGED' || !sameSubject(finalPr, parent, target) || finalPr.mergeCommit?.oid !== proof.landingOid) {
+    throw new Error('the merged PR changed during child reconciliation');
+  }
+  const finalProof = landingProof(handoff, finalPr);
+  writeHandoff(id, intentId, current => {
+    if (Object.values(current.children).some(child => !['verified', 'absent'].includes(child.status))) {
+      throw new Error('child base evidence is incomplete');
+    }
+    const childBases = Object.fromEntries(Object.entries(current.children).map(([child]) => [child, target]));
+    return { ...current, ...finalProof, childBases, reachability, status: 'verified' };
+  });
+  const verified = controller.readMergeHandoff(owner, id);
+  if (!verified) throw new Error('the finished handoff does not have matching authority and child proofs');
+  res.merged = true;
+  res.merged_head = parent.headOid;
+  res.landing_oid = proof.landingOid;
+  res.handoff = verified;
+  return res;
+}
+
 // The graph owns a deterministic branch slug; state-sync owns the branch GitHub
 // actually reported. A long ticket title can make those differ, and the latter
 // is the only name a live PR can target. Keep both identities, but only for the
@@ -844,11 +1287,17 @@ const limbBaseOf = (id, base) => limbBaseOfIn(id, base, { tickets, state });
 const limbRemedy = (id, base, limbId) => limbRemedyIn(id, base, limbId, { tickets, state });
 const diamondHold = (id) => diamondHoldIn(id, { tickets, state });
 
-function dutyItems() {
+function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
   const items = [];
   for (const [id, s] of Object.entries(state)) {
+    if (!selected(id)) continue;
+    if (handoffs[id]?.status === 'verified') continue;
+    if (epicView && (handoffs[id] || s.status === 'merged' && s.pr)) {
+      items.push({ ticket: id, pr: handoffs[id]?.parent.number ?? s.pr, repo: s.repo || null,
+        depth: stackDepth(id), action: 'merge', why: 'reconcile the merge handoff with GitHub' });
+      continue;
+    }
     if (s.status !== 'pr-open') continue;
-    if (SCOPE.length && !SCOPE.includes(id)) continue;
     const t = tickets[id] || {};
     const c = s.checks || {};
     const base = s.pr_base || s.base || null;
@@ -1121,7 +1570,11 @@ function dutySummary() {
       clear: false,
     };
   }
-  const items = dutyItems();
+  const handoffs = epicView ? Object.fromEntries(Object.entries(handoffCheckpoint())
+    .filter(([id]) => selected(id))) : null;
+  const items = dutyItems(handoffs || {});
+  const pendingHandoffs = handoffs ? Object.values(handoffs).some(handoff => handoff.status !== 'verified')
+    || [...OWNED].some(id => selected(id) && state[id]?.status === 'merged' && !handoffs[id]) : false;
   const actionable = items.filter((i) => ACTIONABLE.has(i.action));
   const waiting = items.filter((i) => i.action === 'wait-ci');
   // `wait-human` joins them: a standing CHANGES_REQUESTED nobody can service is
@@ -1138,9 +1591,10 @@ function dutySummary() {
     waiting_count: waiting.length,
     human_count: human.length,
     parked_count: parked.length,
+    ...(handoffs ? { handoffs } : {}),
     // The sentinel's own stop condition: nothing to do AND nothing still moving.
     // A PR waiting on CI is NOT clear — the guard has to come back to it.
-    clear: actionable.length === 0 && waiting.length === 0,
+    clear: actionable.length === 0 && waiting.length === 0 && !pendingHandoffs && !epicView?.outstandingEffects.length,
   };
 }
 
@@ -1171,7 +1625,14 @@ if (cmd === 'duty') {
 // Everything here is re-verified against live GitHub. The cached snapshot is
 // minutes old, and "it was green last tick" is exactly the reasoning that lands
 // a red commit on the epic.
-function mergeOne(id) {
+function mergeOne(id, reconcileOnly = false) {
+  try { return mergeTicket(id, reconcileOnly); }
+  catch (error) {
+    return { ticket: id, pr: state[id]?.pr ?? null, merged: false, dry_run: dryRun, blockers: [error.message], retargeted: [] };
+  }
+}
+
+function mergeTicket(id, reconcileOnly) {
   const s = state[id];
   const t = tickets[id] || {};
   const res = { ticket: id, pr: s ? s.pr : null, merged: false, dry_run: dryRun, blockers: [], retargeted: [] };
@@ -1181,7 +1642,51 @@ function mergeOne(id) {
   // loudest fact about this invocation, and `unknown ticket` would send a reader
   // looking at the graph for a defect that is in one file it can open.
   if (!CFG_VALID) return block(CONFIG_REFUSAL);
+  if (!selected(id)) return block('ticket is outside the approved Sentinel scope');
   if (!s) return block('unknown ticket (not in delivery-state.json)');
+  let live;
+  let handoff;
+  let repository;
+  if (epicBinding) {
+    if (!['pr-open', 'merged'].includes(s.status) && !handoffOf(id)) return block('ticket has no known active PR');
+    repository = repositorySlug(t.repo || s.pr_binding?.repo);
+    handoff = handoffOf(id);
+    if (handoff && !sameRepo(handoff.repository, repository)) return block('the repository differs from the durable merge intent');
+    live = handoff ? exactPr(repository, handoff.parent.number) : knownPr(id, repository);
+    const target = handoff?.target || (s.status === 'merged' ? s.merged_into : s.pr_base) || t.pr_base;
+    if ((s.pr && s.pr !== live.number) || (s.head_sha && s.head_sha !== live.headRefOid)
+        || (s.status === 'merged' && s.merged_into && s.merged_into !== live.baseRefName)
+        || (handoff && !sameSubject(live, handoff.parent, handoff.target))) {
+      return block('the live PR identity, head or target differs from the delivery snapshot or durable merge intent');
+    }
+    if (live.state === 'MERGED') {
+      if (dryRun) return block('live PR is merged; the merge handoff requires reconciliation');
+      if (handoff?.status === 'verified') {
+        if (live.mergeCommit?.oid !== handoff.landingOid) return block('the live merge commit differs from the verified handoff');
+        const verified = controller.readMergeHandoff(owner, id);
+        if (verified) return { ...res, pr: live.number, merged: true, base: verified.target,
+          merged_head: verified.parent.headOid, landing_oid: verified.landingOid, handoff: verified };
+      }
+      const intent = handoff || mergeIdentity(id, live, repository, target);
+      controller.protectEpicTargets(owner, [effectTarget(live, id)]);
+      handoff = writeHandoff(id, intent.intentId, current => current || intent);
+      res.pr = live.number;
+      res.base = target;
+      return finishHandoff(id, handoff, live, res);
+    }
+    if (reconcileOnly && !handoff) return null;
+    if (handoff && controller.readEffect(owner || epicScope, handoff.intentId).claim?.status === 'linked') {
+      return dryRun ? block('merge handoff is pending authoritative landing evidence') : finishHandoff(id, handoff, live, res);
+    }
+    if (live.state !== 'OPEN' || live.baseRefName !== target || !validOid(s.head_sha)) {
+      return block('live PR state, head or base is unavailable for a managed merge');
+    }
+    if (PARKED.has(id)) return block('the ticket is parked by its epic controller');
+    const parent = t.primary_parent;
+    if (parent && OWNED.has(parent) && state[parent]?.status === 'merged' && handoffOf(parent)?.status !== 'verified') {
+      return block(`${parent} still needs a verified merge handoff`);
+    }
+  }
   if (!AUTO_MERGE) return block(`auto-merge refused: ${AUTO_MERGE_WHY}`);
   if (s.status !== 'pr-open') return block(`status is ${s.status}, not pr-open`);
   if (!s.pr) return block('no PR recorded for the ticket');
@@ -1193,13 +1698,19 @@ function mergeOne(id) {
   // Set here rather than at the merge call so a `--dry-run` reports it too.
   if (t.human_checkpoint && t.checkpoint !== 'review' && t.preauthorized === true) res.preauthorized = true;
 
-  const repo = s.repo || null;
+  const repo = repository || s.repo || null;
   const view = gh(['pr', 'view', String(s.pr), ...repoArg(repo), '--json',
-    'number,state,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,createdAt,mergeStateStatus,reviewDecision,author,body'], { tolerate: true });
+    'number,state,isDraft,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,createdAt,mergeStateStatus,reviewDecision,author,body'], { tolerate: true });
   if (typeof view !== 'string') return block(`gh pr view failed: ${view.error}`);
   let pr;
   try { pr = JSON.parse(view); } catch (e) { return block(`gh pr view returned unparseable JSON (${e.message})`); }
 
+  if (pr.number !== s.pr || !validBranch(pr.headRefName) || pr.isCrossRepository === true) {
+    return block('live PR number, repository or head branch is unverified');
+  }
+  if (live && (live.headRefName !== pr.headRefName || live.headRefOid !== pr.headRefOid || live.baseRefName !== pr.baseRefName)) {
+    return block('the live PR changed while verifying the merge gates');
+  }
   res.base = pr.baseRefName;
   if (s.head_sha && s.head_sha !== pr.headRefOid) return block('live PR head differs from the current delivery snapshot; sync again');
   if (pr.state !== 'OPEN') return block(`PR is ${pr.state}, not OPEN`);
@@ -1227,7 +1738,7 @@ function mergeOne(id) {
   const phaseOf = (o) => (o && o.phase !== undefined && o.phase !== null ? String(o.phase) : null);
   const myPhase = phaseOf(t);
   const samePhaseTicketBranches = Object.entries(tickets)
-    .filter(([, o]) => (o.repo || null) === repo && phaseOf(o) === myPhase)
+    .filter(([, o]) => sameRepo(o.repo, t.repo) && phaseOf(o) === myPhase)
     .flatMap(([id, o]) => observedBranchesOf(id, o));
   const allowed = new Set([s.epic, t.epic, ...samePhaseTicketBranches].filter(Boolean));
   if (pr.baseRefName === integration) {
@@ -1246,6 +1757,7 @@ function mergeOne(id) {
       `${myPhase ? ` (${myPhase})` : ''} in this repo — refusing to merge outside the stack`
     );
   }
+  if (!owner && !epicBinding && !dryRun) assertLegacyPr({ ...pr, repo: repositorySlug(repo) }, t.branch || s.branch);
 
   // The base may be inside the stack and STILL be a branch nobody may land on
   // yet: a parent whose ticket is a human_checkpoint and whose PR is still open.
@@ -1261,7 +1773,7 @@ function mergeOne(id) {
   // `parentIsMoving` is untouched on purpose — the checkpoint exception there is
   // right for driving a child to GREEN and wrong only for merging it.
   const baseTicket = Object.entries(tickets).find(
-    ([baseId, o]) => (o.repo || null) === repo && observedBranchesOf(baseId, o).includes(pr.baseRefName)
+    ([baseId, o]) => sameRepo(o.repo, t.repo) && observedBranchesOf(baseId, o).includes(pr.baseRefName)
   );
   if (baseTicket) {
     const [baseId, baseObj] = baseTicket;
@@ -1338,7 +1850,7 @@ function mergeOne(id) {
   }
 
   const threads = runBounded('node', [path.join(__dirname, 'reviewers.cjs'), 'unresolved', String(s.pr), ...repoArg(repo)], {
-    timeoutMs: REVIEWER_TIMEOUT_MS,
+    timeoutMs: REVIEWER_TIMEOUT_MS, ...remoteContext,
   });
   if (threads.status !== 0) {
     return block(`could not read the review threads (${diagnostic(threads)}) — refusing to merge blind`);
@@ -1355,10 +1867,15 @@ function mergeOne(id) {
     if (reviewState.stale_bot_only && pr.headRefOid) {
       const remedy = reviewState.remedy || `reviewers.cjs reinit ${s.pr} --force`;
       if (dryRun) return block(`stale bot approval — would re-request review once; if still stale, run ${remedy}`);
-      const request = rerequestReviewOnce(id, s.pr, pr.headRefOid, repo);
+      const request = rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live || { ...pr, repo: repositorySlug(repo) });
       if (request.already) {
         const reason = `stale bot approval remains after one re-request on this head — ${remedy}`;
-        if (!ESCALATED[id]) {
+        if (owner) {
+          controller.updateEpic(owner, (cp, epic) => {
+            if (epic.mode !== 'active' || !epic.membership.includes(id)) throw new Error('the ticket is outside the active epic');
+            cp.parks[id] = { reason, head_sha: pr.headRefOid };
+          });
+        } else if (!ESCALATED[id]) {
           const marked = runBounded('node', [path.join(__dirname, 'escalation-record.cjs'),
             'mark', id, reason, '--graph', GRAPH_DIR], { timeoutMs: REVIEWER_TIMEOUT_MS });
           if (marked.status !== 0) return block(`${reason}; escalation record failed (${diagnostic(marked)})`);
@@ -1401,6 +1918,36 @@ function mergeOne(id) {
     return res;
   }
 
+  if (owner) {
+    const current = exactPr(repo, s.pr);
+    const intent = handoff || { ...mergeIdentity(id, live, repo, pr.baseRefName),
+      ...(res.preauthorized ? { preauthorized: true } : {}), ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}) };
+    if (!sameSubject(current, intent.parent, intent.target)) return block('the live PR changed before merge submission');
+    controller.protectEpicTargets(owner, [effectTarget(current, id)]);
+    handoff = writeHandoff(id, intent.intentId, prior => prior || intent);
+    if (current.state === 'OPEN' && effectAttempt(intent.intentId, effectTarget(current, id), {
+      action: 'merge', head: intent.parent.headOid, base: intent.target, details: { ticket: id, epic: intent.epic },
+    }, () => {
+      const observed = exactPr(repo, s.pr);
+      if (!sameSubject(observed, intent.parent, intent.target)) throw new Error('the live PR changed before its reserved merge');
+      return observed.state === 'OPEN';
+    })) {
+      const out = gh(['pr', 'merge', String(s.pr), '--repo', `github.com/${repo}`, '--squash', '--match-head-commit', intent.parent.headOid],
+        { tolerate: true });
+      handoff = writeHandoff(id, intent.intentId, current => current.status === 'verified' ? current : {
+        ...current, status: typeof out === 'string' ? 'submitted' : 'uncertain',
+        submission: typeof out === 'string' ? 'acknowledged' : 'ambiguous',
+      });
+      const observed = exactPr(repo, s.pr);
+      if (observed.state === 'OPEN' && typeof out === 'string') {
+        handoff = writeHandoff(id, intent.intentId, current => current.status === 'submitted'
+          ? { ...current, submission: 'queued' } : current);
+      }
+      return finishHandoff(id, handoff, observed, res);
+    }
+    return finishHandoff(id, handoff, exactPr(repo, s.pr), res);
+  }
+
   // --squash: one ticket, one commit on the epic. The branch is deliberately NOT
   // deleted — the reaper owns that and only for `reapable` tickets, because a
   // cascade child may still be based on this branch.
@@ -1412,18 +1959,12 @@ function mergeOne(id) {
   // judged or fails loudly. Omitted when the live view reports no head at all
   // (a pre-head-binding PR): the flag needs a value to pin, and an empty one is
   // a malformed call, not a weaker check.
+  assertLegacyPr({ ...pr, repo: repositorySlug(repo) }, t.branch || s.branch);
   const merged = gh(['pr', 'merge', String(s.pr), ...repoArg(repo), '--squash',
     ...(pr.headRefOid ? ['--match-head-commit', pr.headRefOid] : [])], { tolerate: true });
   if (typeof merged !== 'string') return block(`gh pr merge failed: ${merged.error}`);
   if (pr.headRefOid) res.merged_head = pr.headRefOid;
   res.merged = true;
-  // `preauthorized` is present only when it is WHY the merge was allowed, so a
-  // reader can count design-time approvals without re-deriving them from the
-  // graph — and an ordinary merge never claims one.
-  journal({ event: 'merge', ticket: id, pr: s.pr, base: pr.baseRefName, repo, by: 'sentinel',
-    ...(res.preauthorized ? { preauthorized: true } : {}),
-    ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}) });
-
   // Cascade children based on THIS branch now have to move onto the epic —
   // GitHub does it by itself when the head branch is deleted, and we do not
   // delete it here, so finish the job idempotently.
@@ -1497,12 +2038,20 @@ function mergeOne(id) {
           : [];
         (res.retarget_warnings = res.retarget_warnings || []).push(
           `${childId}: could not list its open PRs (${queryErrors.join('; ') || 'unreadable output'}) — ` +
-          `used the cached board instead${rows.length ? '' : ', which knows of no PR on this base'}`
+          (rows.length ? 'checking the recorded PR live' : 'the board knows of no PR on this base')
         );
       }
       for (const row of rows) {
         if (row.baseRefName !== pr.headRefName) continue; // already retargeted, or never based here
-        const out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', destination], { tolerate: true });
+        let out;
+        try {
+          const live = exactPr(repositorySlug(repo), row.number);
+          if (live.state !== 'OPEN' || !branches.includes(live.headRefName) || live.baseRefName !== pr.headRefName) {
+            throw new Error('the live child PR no longer has the expected head and base');
+          }
+          assertLegacyPr(live, tickets[childId]?.branch, destination);
+          out = gh(['pr', 'edit', String(row.number), ...repoArg(repo), '--base', destination], { tolerate: true });
+        } catch (error) { out = { error: error.message }; }
         res.retargeted.push({
           ticket: childId, pr: row.number, base: destination, from: row.from,
           ok: typeof out === 'string', error: typeof out === 'string' ? null : out.error,
@@ -1516,15 +2065,34 @@ function mergeOne(id) {
   // result carries the verdict, the merge line prints it, and an ALARM is
   // journalled by the same writer that owns the `merge` event above, so a run
   // that ends before anyone reads stdout has still recorded it.
+  recordLanding(id, pr, repo, res);
+  return res;
+}
+
+function recordLanding(id, pr, repo, res, handoff) {
+  const t = tickets[id];
+  const epic = state[id].epic || t.epic;
+  const intent = handoff ? { intent_id: handoff.intentId, landing_oid: pr.mergeCommit.oid,
+    outcome: handoff.outcome, submission: handoff.submission ?? null } : {};
+  const event = handoff && (handoff.outcome === 'external' || !handoff.submission || handoff.submission === 'unacknowledged')
+    ? 'merge_handoff' : 'merge';
+  journal({ event, ticket: id, pr: pr.number, base: pr.baseRefName, repo, by: 'sentinel',
+    ...intent, ...(res.preauthorized ? { preauthorized: true } : {}),
+    ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}) }, Boolean(handoff));
   res.reachability = epicReceived({ t, pr, repo, epic, ticket: id });
   if (res.reachability.ok === false) {
     res.epic_unreachable = res.reachability.unreachable.map((u) => u.path);
     journal({
-      event: 'epic_unreachable', ticket: id, pr: s.pr, base: pr.baseRefName, epic,
+      event: 'epic_unreachable', ticket: id, pr: pr.number, base: pr.baseRefName, epic, ...intent,
       repo, paths: res.epic_unreachable, why: res.reachability.why, by: 'sentinel',
-    });
+    }, Boolean(handoff));
   }
-  return res;
+  return res.reachability;
+}
+
+if (cmd === 'legacy-retarget') {
+  try { legacyRetarget(); } catch (error) { fail(error.message, 3); }
+  process.exit(0);
 }
 
 if (cmd === 'merge') {
@@ -1538,12 +2106,20 @@ if (cmd === 'merge') {
     // is mergeable right now", which is the silent success D2 exists to forbid.
     ids = CFG_VALID ? dutyItems().filter((i) => i.action === 'merge').map((i) => i.ticket) : [];
   } else if (target && !target.startsWith('--')) {
-    ids = [target];
+    ids = [epicBinding ? normalizeTicketId(target, epicBinding.phase) : target];
   } else {
     fail('usage: sentinel.cjs merge <ticket|--all> [--dry-run] [--json]', 2);
   }
 
-  const results = ids.map(mergeOne);
+  const results = ids.map(id => mergeOne(id));
+  if (epicView && CFG_VALID && (target === '--all' || argv.includes('--all'))) {
+    for (const id of OWNED) {
+      if (!selected(id) || ids.includes(id) || handoffOf(id)?.status === 'verified'
+          || !['pr-open', 'merged'].includes(state[id]?.status) && !handoffOf(id)) continue;
+      const result = mergeOne(id, true);
+      if (result) results.push(result);
+    }
+  }
   if (asJson) {
     process.stdout.write(JSON.stringify({
       auto_merge: AUTO_MERGE ? 'epic' : 'off',
@@ -1557,7 +2133,8 @@ if (cmd === 'merge') {
   } else {
     for (const r of results) {
       if (r.merged) {
-        console.log(`merged ${r.ticket} PR #${r.pr} → ${r.base} (squash)${r.checks_note ? ` [${r.checks_note}]` : ''}`);
+        const action = r.handoff ? 'verified merge of' : 'merged';
+        console.log(`${action} ${r.ticket} PR #${r.pr} → ${r.base}${r.handoff ? '' : ' (squash)'}${r.checks_note ? ` [${r.checks_note}]` : ''}`);
         for (const rt of r.retargeted) {
           console.log(`  retargeted ${rt.ticket} PR #${rt.pr} onto ${rt.base}${rt.ok ? '' : ` — FAILED: ${rt.error}`}`);
         }
@@ -1596,8 +2173,10 @@ function mergedByGuard() {
     if (!line.trim()) continue;
     let rec;
     try { rec = JSON.parse(line); } catch { continue; }
-    if (rec.event !== 'merge') continue;
+    if (rec.event !== 'merge' && !(epicView && rec.event === 'merge_handoff')) continue;
     if (floor && Date.parse(rec.ts) < floor) continue;
+    if (!selected(rec.ticket) || epicView && (duty.handoffs[rec.ticket]?.status !== 'verified'
+        || duty.handoffs[rec.ticket].intentId !== rec.intent_id)) continue;
     out.push(rec);
   }
   return out;
@@ -1605,7 +2184,7 @@ function mergedByGuard() {
 
 const duty = dutySummary();
 const merges = mergedByGuard();
-const epicsTouched = [...new Set(Object.values(state).filter((s) => s.epic).map((s) => s.epic))];
+const epicsTouched = [...new Set(Object.entries(state).filter(([id, s]) => selected(id) && s.epic).map(([, s]) => s.epic))];
 
 if (asJson) {
   process.stdout.write(JSON.stringify({ ...duty, merged: merges, epics: epicsTouched }, null, 2) + '\n');
