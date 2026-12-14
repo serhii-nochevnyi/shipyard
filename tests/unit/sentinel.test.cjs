@@ -375,7 +375,7 @@ function stubGh() {
     // default — an absent head on both sides is the pre-head-binding case, and
     // `${VAR:+…}` adds nothing at all rather than an empty `head=`.
     '  "pr view "*)',
-    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" ;;',
+    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green","title":"%s","url":"%s"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" "${STUB_PR_TITLE:-}" "${STUB_PR_URL:-}" ;;',
     // The rows carry gh's own `bucket`, because check-state.cjs reads that
     // field and a row without one is PENDING by its fail-closed rule — a
     // bucket-less stub would leave every merge case waiting on CI forever.
@@ -401,6 +401,7 @@ function stubGh() {
     '  "api repos/"*"/issues/"*"/comments"*) echo "${STUB_COMMENTS:-[]}" ;;',
     '  "api repos/"*"/pulls/"*"/reviews"*) echo "${STUB_REVIEWS:-[]}" ;;',
     '  "api repos/"*"/pulls/"*)',
+    '    if [ "$2" = "${STUB_PR_ENDPOINT:-}" ]; then printf \'%s\\n\' "$STUB_REST_PR"; exit 0; fi',
     '    number="${2##*/}"; repo="${2%/pulls/*}"; repo="${repo#repos/}"',
     '    printf \'{"number":%s,"state":"open","head":{"ref":"%s","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"%s"}},"base":{"ref":"%s","repo":{"full_name":"%s"}}}\\n\' "$number" "${STUB_CHILD_ONLY_HEAD:-ticket/T-C}" "$repo" "$STUB_HEAD" "$repo" ;;',
     '  "api repos/"*"/rules/branches/"*)',
@@ -2345,16 +2346,29 @@ test('an ABSENT config is untouched by all of this — the defaults still apply'
 
 // @contract: a stale declared bot gets one applied request per head, then an actionable escalation.
 suite('merge — stale bot review recovery');
-const staleBotEnv = (extra = {}) => onPath(stubGh(), {
-  STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-AR', STUB_PR: '9',
-  STUB_HEAD_OID: SHA_LIVE, STUB_TRAILER_HEAD: SHA_LIVE,
-  STUB_REVIEW_DECISION: '"APPROVED"', STUB_RULES_FAIL: '1',
-  STUB_REVIEWS: JSON.stringify([{
-    user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
-    submitted_at: '2026-09-07T09:00:00Z', commit_id: '1'.repeat(40),
-  }]),
-  ...extra,
-});
+const staleBotEnv = (extra = {}) => {
+  const repo = { full_name: 'acme/demo' };
+  const pr = {
+    number: 9, state: 'open', draft: false, title: 'T-AR',
+    html_url: 'https://github.com/acme/demo/pull/9',
+    body: `gate_status: arch-review=conform, head=${SHA_LIVE}, checks=green`,
+    head: { ref: 'ticket/T-AR', sha: SHA_LIVE, repo },
+    base: { ref: 'epic/21-x', sha: 'b'.repeat(40), repo },
+  };
+  return onPath(stubGh(), {
+    STUB_BASE: pr.base.ref, STUB_BASE_OID: pr.base.sha,
+    STUB_HEAD: pr.head.ref, STUB_HEAD_OID: pr.head.sha, STUB_TRAILER_HEAD: pr.head.sha,
+    STUB_PR: String(pr.number), STUB_PR_TITLE: pr.title, STUB_PR_URL: pr.html_url,
+    STUB_PR_ENDPOINT: `repos/${repo.full_name}/pulls/${pr.number}`,
+    STUB_REST_PR: JSON.stringify(pr),
+    STUB_REVIEW_DECISION: '"APPROVED"', STUB_RULES_FAIL: '1',
+    STUB_REVIEWS: JSON.stringify([{
+      user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
+      submitted_at: '2026-09-07T09:00:00Z', commit_id: '1'.repeat(40),
+    }]),
+    ...extra,
+  });
+};
 const mergeReview = (root, env) => JSON.parse(run(root, ['merge', 'T-AR', '--json'], { env }).stdout).results[0];
 
 test('one review_rerequest is journalled, then the same head escalates with the command', () => {

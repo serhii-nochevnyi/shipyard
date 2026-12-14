@@ -1546,7 +1546,7 @@ else process.exit(1);
       { cwd: main, env, encoding: 'utf8' });
     assert.equal(reset.status, 0, reset.stderr || reset.stdout);
     fs.writeFileSync(headRace, 'settlement');
-    const stale = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    const stale = asJson(null, null, [...args, '--timeout', '15', '--interval', '5'], opts);
     assert.equal(stale.code, 3, JSON.stringify(stale.json));
     assert.match(stale.json.refusal, /live pull request differs from the committed wait target/);
     const requests = fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
