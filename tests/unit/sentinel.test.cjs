@@ -666,11 +666,11 @@ test('direct integration duty counts current architecture as a human merge hando
 
 test('foreign integration lookup uses planning Git identity and keeps checkout availability guard', () => {
   const repo = 'acme/other';
-  const root = project({
+  const root = fs.realpathSync(project({
     tickets: { 'T-FR': { phase: 24, branch: 'ticket/T-FR', epic: 'epic/24-x', repo } },
     state: { 'T-FR': { ...openGreen(9, 'ticket/T-FR', 'main'), repo, merge_scope: 'integration' } },
     config: epicConfig,
-  });
+  }));
   const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-foreign-'));
   roots.push(foreign);
   for (const checkout of [root, foreign]) execFileSync('git', ['-C', checkout, 'init'], {stdio:'ignore'});
@@ -2431,11 +2431,13 @@ function handoffRemote() {
   const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
   const save = () => fs.writeFileSync(file, JSON.stringify(remote));
   const answer = value => process.stdout.write(JSON.stringify(value));
-  const endpoint = args[1] || '';
+  const endpoint = args.find(arg => arg.startsWith('repos/')) || args[1] || '';
   const number = Number(args[2]);
   const operation = args.slice(0, 2).join(' ');
   const exact = /^repos\/acme\/demo\/pulls\/(\d+)$/.exec(endpoint);
-  if (args[0] === 'api' && exact) {
+  if (args[0] === 'api' && endpoint === 'repos/acme/demo/pulls') {
+    answer([Object.values(remote.prs)]);
+  } else if (args[0] === 'api' && exact) {
     const row = remote.prs[exact[1]];
     if (!row) process.exit(1);
     answer(row);
@@ -2445,6 +2447,23 @@ function handoffRemote() {
     if (query.get('state') === 'open' && remote.discoveryUnavailable) process.exit(1);
     answer([Object.values(remote.prs).filter(pr => (!head || pr.head.ref === head)
       && (query.get('state') === 'all' || pr.state === 'open'))]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/files')) {
+    answer([[{ filename: 'child.txt' }]]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/issues/10/comments')) {
+    answer([remote.comments || []]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/reviews')) {
+    answer([[]]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/requested_reviewers')) {
+    if (args.includes('POST')) {
+      remote.reviewers = [{ login: 'copilot-pull-request-reviewer[bot]' }];
+      save();
+    }
+    answer({ users: remote.reviewers || [] });
+  } else if (remote.realGit && operation === 'pr comment') {
+    remote.comments ??= [];
+    remote.comments.push({ body: args[args.indexOf('--body') + 1], created_at: new Date().toISOString(),
+      user: { login: 'shipyard' } });
+    save();
   } else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
     answer({ ref: 'refs/heads/' + decodeURIComponent(endpoint.split('/').at(-1)),
       object: { type: 'commit', sha: remote.targetHead } });
@@ -2467,6 +2486,7 @@ function handoffRemote() {
   } else if (operation === 'pr edit') {
     remote.calls.push(args);
     remote.prs[number].base.ref = args[args.indexOf('--base') + 1];
+    if (remote.realGit) remote.prs[number].base.sha = remote.targetHead;
     const mode = remote.editMode;
     delete remote.editMode;
     save();
@@ -2701,6 +2721,169 @@ test('merge handoff protects the live PR from another graph and refuses raw inde
   assert.notStrictEqual(rawLegacy.status, 0);
   assert.match(rawLegacy.stderr, /protected/);
   assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge']);
+});
+
+test('epic repair refuses an unknown standalone action', () => {
+  const entry = require('node:path').resolve(__dirname, '../../plugins/delivery-pipeline/scripts/sentinel.cjs');
+  const result = require('node:child_process').spawnSync(process.execPath, [entry, 'act', 'T-55-14', '--action', 'push-anything'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unknown Sentinel action/);
+});
+
+for (const configuration of ['local', 'command']) test('protected repair uses the normal cascade with ' + configuration + ' fetch config', () => {
+  const f = handoffFixture();
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-repair-')));
+  roots.push(temp);
+  const origin = path.join(temp, 'origin.git'), writer = path.join(temp, 'writer'), child = path.join(temp, 'child');
+  const otherEpic = 'epic/56-neighbor', childBranch = f.tickets[handoffChild].branch;
+  gitIn(temp, ['init', '--bare', '-q', origin]);
+  gitIn(origin, ['config', 'receive.autogc', 'false']);
+  gitIn(temp, ['init', '-qb', 'main', writer]);
+  for (const dir of [writer, f.root]) {
+    gitIn(dir, ['config', 'user.name', 'Cascade Test']);
+    gitIn(dir, ['config', 'user.email', 'cascade@example.test']);
+    gitIn(dir, ['config', 'commit.gpgsign', 'false']);
+  }
+  writeIn(writer, 'seed.txt', 'seed\n');
+  gitIn(writer, ['add', 'seed.txt']);
+  gitIn(writer, ['commit', '-qm', 'seed']);
+  const seed = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['remote', 'add', 'origin', origin]);
+  gitIn(writer, ['branch', otherEpic]);
+  gitIn(writer, ['switch', '-qc', childBranch]);
+  writeIn(writer, 'child.txt', 'child change\n');
+  gitIn(writer, ['add', 'child.txt']);
+  gitIn(writer, ['commit', '-qm', 'child']);
+  const childOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['switch', '-qc', f.branch, seed]);
+  writeIn(writer, 'parent.txt', 'parent change\n');
+  gitIn(writer, ['add', 'parent.txt']);
+  gitIn(writer, ['commit', '-qm', 'parent']);
+  const parentOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['switch', '-qc', handoffEpic, seed]);
+  const landing = gitIn(writer, ['commit-tree', parentOid + '^{tree}', '-p', seed, '-m', 'squashed parent']);
+  gitIn(writer, ['reset', '--hard', landing]);
+  writeIn(writer, 'new-base.txt', 'base advanced\n');
+  gitIn(writer, ['add', 'new-base.txt']);
+  gitIn(writer, ['commit', '-qm', 'advance base']);
+  const baseOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['tag', 'origin-only']);
+  gitIn(writer, ['switch', '-q', otherEpic]);
+  writeIn(writer, 'neighbor.txt', 'neighbor update\n');
+  gitIn(writer, ['add', 'neighbor.txt']);
+  gitIn(writer, ['commit', '-qm', 'advance neighbor']);
+  gitIn(writer, ['push', 'origin', f.branch, childBranch, handoffEpic, otherEpic, 'refs/tags/origin-only']);
+  gitIn(writer, ['bundle', 'create', path.join(temp, 'remote.bundle'), otherEpic]);
+  gitIn(f.root, ['fetch', '--no-tags', origin, `refs/heads/${childBranch}:refs/heads/${childBranch}`]);
+  gitIn(f.root, ['update-ref', 'refs/heads/main', seed]);
+  gitIn(f.root, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  gitIn(f.root, ['reset', '--hard', 'main']);
+  gitIn(f.root, ['worktree', 'add', '-q', child, childBranch]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/' + handoffEpic, seed]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/' + otherEpic, seed]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/deleted', seed]);
+  gitIn(f.root, ['tag', 'local-only', seed]);
+  const fetchHead = gitIn(child, ['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD']);
+  fs.writeFileSync(fetchHead, 'existing child FETCH_HEAD\n');
+  gitIn(f.root, ['config', '--add', 'remote.origin.fetch', `+refs/heads/${handoffEpic}:refs/remotes/origin/${otherEpic}`]);
+  for (const [key, value] of Object.entries({ 'fetch.prune': 'true', 'fetch.pruneTags': 'true', 'remote.origin.prune': 'true',
+    'remote.origin.pruneTags': 'true', 'remote.origin.tagOpt': '--tags', 'maintenance.auto': 'true', 'gc.auto': '1',
+    'fetch.unpackLimit': '1', 'fetch.bundleURI': path.join(temp, 'remote.bundle'), 'fetch.writeCommitGraph': 'true' })) {
+    gitIn(f.root, ['config', key, value]);
+  }
+  if (configuration === 'local') gitIn(f.root, ['commit-graph', 'write', '--reachable', '--split']);
+  const graphs = path.join(f.root, '.git', 'objects', 'info', 'commit-graphs');
+  const graphContents = () => fs.existsSync(graphs)
+    ? Object.fromEntries(fs.readdirSync(graphs).sort().map(name => [name, fs.readFileSync(path.join(graphs, name))])) : null;
+  const before = graphContents();
+  f.tickets[handoffParent].files = ['parent.txt'];
+  f.tickets[handoffChild].files = ['child.txt'];
+  f.tickets[handoffChild].primary_parent = handoffParent;
+  f.tickets[handoffChild].pr_base = f.branch;
+  f.state[handoffParent].head_sha = parentOid;
+  const { projectPhaseDependencies } = require(path.join(path.dirname(SENTINEL), 'phase-dependencies.cjs'));
+  const { dependencyDigest } = require(path.join(path.dirname(SENTINEL), 'front.cjs'));
+  const projection = projectPhaseDependencies(f.tickets, new Set([{
+    identity: { phase: 55 }, membership: Object.keys(f.tickets),
+  }])).tickets;
+  for (const [id, row] of Object.entries(f.state)) row.dependency_digest = dependencyDigest(projection[id]);
+  writeIn(f.root, '.planning/graph/tickets.json', JSON.stringify({ tickets: f.tickets }));
+  f.publish();
+  f.change(remote => {
+    remote.realGit = true;
+    Object.assign(remote, { landing, targetHead: baseOid });
+    for (const [number, row] of Object.entries(remote.prs)) {
+      row.title = (number === '9' ? handoffParent : handoffChild) + ': Repair';
+      row.body = 'Ticket: ' + row.title.split(':')[0];
+      row.html_url = `https://github.com/acme/demo/pull/${number}`;
+      row.draft = false;
+    }
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: landing });
+    remote.prs[9].head.sha = parentOid;
+    remote.prs[9].base.sha = baseOid;
+    remote.prs[10].head.sha = childOid;
+    remote.prs[10].base.sha = parentOid;
+  });
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitWrapper = path.join(f.root, 'bin', 'git');
+  fs.writeFileSync(gitWrapper, `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const operation = args.find(arg => ['fetch', 'push', 'ls-remote'].includes(arg));
+if (operation === 'fetch' && ${JSON.stringify([
+  path.join(f.graphDir, '.locks/state.lock'), path.join(f.graphDir, 'runs/.locks/runs.lock'),
+])}.some(lock => fs.existsSync(lock))) process.exit(11);
+if (operation) for (let i = 0; i < args.length; i++) {
+  if (i > args.indexOf(operation) && ['origin', 'https://github.com/acme/demo.git'].includes(args[i])) args[i] = ${JSON.stringify(origin)};
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+if (operation === 'push' && result.status === 0) {
+  const [head, ref] = args.at(-1).split(':');
+  if (ref !== ${JSON.stringify('refs/heads/' + childBranch)}) process.exit(9);
+  const file = process.env.HANDOFF_REMOTE;
+  const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
+  remote.prs[10].head.sha = head;
+  remote.calls.push(['git', 'push', ref]);
+  fs.writeFileSync(file, JSON.stringify(remote));
+}
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  const trace = path.join(temp, 'git.jsonl');
+  Object.assign(f.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TRACE2_EVENT: trace,
+    GIT_TRACE2_CONFIG_PARAMS: 'fetch.bundleURI,fetch.writeCommitGraph,maintenance.auto,gc.auto',
+    ...(configuration === 'command' ? { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'fetch.bundleURI',
+      GIT_CONFIG_VALUE_0: path.join(temp, 'remote.bundle'), GIT_CONFIG_KEY_1: 'fetch.writeCommitGraph',
+      GIT_CONFIG_VALUE_1: 'true' } : {}) });
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join('; '));
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/' + handoffEpic]), baseOid, JSON.stringify(result.cascade));
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/' + otherEpic]), seed);
+  assert.strictEqual(gitIn(child, ['merge-base', 'HEAD', baseOid]), baseOid);
+  assert.strictEqual(gitIn(f.root, ['tag', '--list']), 'local-only');
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/deleted']), seed);
+  assert.strictEqual(fs.readFileSync(fetchHead, 'utf8'), 'existing child FETCH_HEAD\n');
+  assert.deepStrictEqual(graphContents(), before);
+  const rows = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const fetches = rows.filter(row => row.event === 'start' && row.argv.includes('fetch'));
+  const maintenance = rows.filter(row => row.event === 'child_start' && row.argv?.some(arg => /^(?:maintenance|gc)$/.test(arg)));
+  assert.deepStrictEqual(maintenance.map(row => row.argv), []);
+  const pushes = rows.filter(row => row.event === 'start' && row.argv.includes('push'));
+  assert.strictEqual(pushes.length, 1);
+  assert.ok(['maintenance.auto=false', 'gc.auto=0'].every(option => pushes[0].argv.includes(option)));
+  assert.strictEqual(fetches.length, 3);
+  assert.strictEqual(fetches.filter(row => row.argv.some(arg => arg.includes(':refs/shipyard/reachability/'))).length, 2);
+  assert.ok(fetches.every(row => ['--refmap=', '--no-auto-maintenance', '--no-write-fetch-head', '--no-tags',
+    '--no-prune', '--no-prune-tags', '--no-recurse-submodules', 'fetch.bundleURI=', 'fetch.writeCommitGraph=false']
+    .every(option => row.argv.includes(option))));
+  assert.strictEqual(gitIn(f.root, ['for-each-ref', 'refs/shipyard/reachability/']), '');
+  assert.strictEqual(f.remote().calls.filter(call => call[1] === 'push').length, 1, JSON.stringify(result.cascade));
+  assert.strictEqual(result.cascade[0].action, 'wait-ci', JSON.stringify(result.cascade));
+  assert.strictEqual(f.remote().comments.length, 1);
+  const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.strictEqual(journal.filter(row => row.event === 'base_merge' && row.ticket === handoffChild).length, 1);
 });
 
 for (const r of roots) {
