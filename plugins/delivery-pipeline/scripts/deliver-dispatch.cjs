@@ -25,6 +25,7 @@ const modelPolicy = require('./model-policy.cjs');
 const pipelineConfig = require('./pipeline-config.cjs');
 const runWaker = require('./run-waker.cjs');
 const { repositoryIdentity, buildSubject } = require('./architecture-target.cjs');
+const epicAdmission = require('./epic-admission.cjs');
 
 const { preflight, emitPreflight, launchEnvironment, resolveHostEnvironment } = require('./runtime-context.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
@@ -174,7 +175,7 @@ function buildExecutorPacket({ worktreePath, row, id, planPath, planSha256, plan
   return buildContextPacket(options);
 }
 
-function buildClaudeExecutorRequest({ id, row, worktreePath, planPath, planSha256, packet, hygiene, projectRoot, resolve }) {
+function buildClaudeExecutorRequest({ id, row, worktreePath, planPath, planSha256, packet, hygiene, projectRoot, resolve, attempt }) {
   const signals = buildSignals(row);
   const selection = (resolve || pipelineConfig.resolveDispatch)({
     root: projectRoot || worktreePath, runtime: 'claude', role: 'executor', signals,
@@ -194,7 +195,7 @@ function buildClaudeExecutorRequest({ id, row, worktreePath, planPath, planSha25
   };
   return {
     schema: claudeHost.REQUEST_SCHEMA,
-    scope: { run_id: `deliver-${crypto.randomUUID()}`, ticket: id, phase: phaseNumber(row.phase), worktree: worktreePath },
+    scope: { run_id: attempt || `deliver-${crypto.randomUUID()}`, ticket: id, phase: phaseNumber(row.phase), worktree: worktreePath },
     args: {
       tickets: [entry],
       ...(hygiene ? { prBodyGuide: prHygiene.NEUTRAL_PR_BODY_GUIDE, deliveryRulesHint: prHygiene.NEUTRAL_DELIVERY_RULES_HINT } : {}),
@@ -208,10 +209,10 @@ function phaseNumber(value) {
   return Number(match[1]);
 }
 
-function buildCodexExecutorRequest({ id, row, worktreePath, planSha256 }) {
+function buildCodexExecutorRequest({ id, row, worktreePath, planSha256, attempt }) {
   return {
     scope: {
-      run_id: `deliver-${crypto.randomUUID()}`, ticket: id, phase: phaseNumber(row.phase),
+      run_id: attempt || `deliver-${crypto.randomUUID()}`, ticket: id, phase: phaseNumber(row.phase),
       worktree: worktreePath, runtime: 'codex', provider: 'openai',
     },
     role: 'executor',
@@ -253,13 +254,22 @@ function spawnDetached({ dir, dispatchId, hostScript, hostArgs, worktreePath, gr
   const outFd = fs.openSync(resultFile, 'a');
   const errFd = fs.openSync(logFile, 'a');
   const spawnFn = options.spawn || spawn;
+  const admission = options.epicDispatch;
+  const env = launchEnvironment(options.launchResolved || null,
+    { ...process.env, ...(options.env || {}), SHIPYARD_GRAPH_DIR: graphDir });
+  delete env.SHIPYARD_EPIC_ATTEMPT;
+  delete env.SHIPYARD_EPIC_BINDING;
   let child;
   try {
+    if (admission) {
+      epicAdmission.advanceDispatch(admission, options);
+      env.SHIPYARD_EPIC_ATTEMPT = admission.guard || admission.claim;
+    }
     child = spawnFn(process.execPath, [hostScript, ...hostArgs], {
       cwd: worktreePath,
       detached: true,
       stdio: ['ignore', outFd, errFd],
-      env: launchEnvironment(options.launchResolved || null, { ...process.env, ...(options.env || {}), SHIPYARD_GRAPH_DIR: graphDir }),
+      env,
     });
   } finally {
     fs.closeSync(outFd);
@@ -269,13 +279,16 @@ function spawnDetached({ dir, dispatchId, hostScript, hostArgs, worktreePath, gr
     try { fs.appendFileSync(logFile, `deliver-dispatch: spawn error: ${error.message}\n`); } catch { /* best-effort */ }
   });
   child.unref();
+  if (admission) epicAdmission.advanceDispatch({ ...admission, pid: child.pid }, options);
   const record = {
     dispatch_id: dispatchId, ticket, role, runtime, graph_dir: graphDir, boundary_store: boundaryStore,
     pid: child.pid, result: resultFile, log: logFile, started_at: new Date().toISOString(),
+    ...(admission ? { attempt: admission.guard || admission.claim } : {}),
   };
   fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(record));
   return Object.freeze({ dispatch_id: dispatchId, ticket, role, runtime, log: logFile, result: resultFile,
-    boundary_store: boundaryStore, boundary_store_status: 'pending', boundary_dispatch_id: null });
+    boundary_store: boundaryStore, boundary_store_status: 'pending', boundary_dispatch_id: null,
+    ...(admission ? { attempt: admission.guard || admission.claim } : {}) });
 }
 
 function launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, options }) {
@@ -295,7 +308,7 @@ function launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, o
   }
   const request = {
     scope: {
-      run_id: `deliver-${crypto.randomUUID()}`, ticket: args.ticket, phase: phaseNumber(row.phase),
+      run_id: options.epicDispatch?.guard || `deliver-${crypto.randomUUID()}`, ticket: args.ticket, phase: phaseNumber(row.phase),
       worktree: projectRoot, runtime: 'codex', provider: 'openai',
     },
     role: 'pr-sentinel',
@@ -333,13 +346,22 @@ async function launch(argv, options = {}) {
 
   const graphDir = resolveLaunchGraphDir({ worktree: worktreePath, explicitGraphDir: args.graphDir });
   const { graph, row, state } = loadTicket(graphDir, args.ticket);
-
-  const computeFrontFn = options.computeFront || computeFront;
-  const front = computeFrontFn(graph.tickets, state, options.frontOptions || {});
   const buckets = ROLE_BUCKETS[args.role];
   if (!buckets) fail('UNSUPPORTED_ROLE', `role ${args.role} is not supported by deliver-dispatch`);
-  const isActionable = buckets.some((bucket) => (front.actionable[bucket] || []).includes(args.ticket));
-  if (!isActionable) fail('NOT_ACTIONABLE', `${args.ticket} is not actionable for role ${args.role}`);
+  const protectedTarget = epicAdmission.targetMode(graphDir, args.ticket, row, state[args.ticket], worktreePath) !== 'legacy';
+  let successor;
+  let front;
+
+  if (protectedTarget && args.role === 'executor') {
+    if (!args.claim) fail('CLAIM_REQUIRED', 'an active or draining epic executor requires a prepared successor claim');
+    successor = epicAdmission.inspectNative({ ...args, graphDir, worktree: worktreePath }, options);
+  } else if (!protectedTarget) {
+    if (args.claim) fail('CLAIM_REFUSED', 'the selected target has no protected successor scope');
+    front = (options.computeFront || computeFront)(graph.tickets, state, options.frontOptions || {});
+    if (!buckets.some((bucket) => (front.actionable[bucket] || []).includes(args.ticket))) {
+      fail('NOT_ACTIONABLE', `${args.ticket} is not actionable for role ${args.role}`);
+    }
+  }
 
   const projectRoot = path.resolve(graphDir, '..', '..');
   const launchEnv = { ...process.env, ...(options.env || {}), SHIPYARD_GRAPH_DIR: graphDir };
@@ -356,19 +378,40 @@ async function launch(argv, options = {}) {
   try { launchResolved = resolveHostEnvironment({ scriptDir, runtime: args.runtime, env: launchEnv, flags: {} }); }
   catch { launchResolved = null; }
   options = { ...options, launchResolved };
+  if (protectedTarget && !options.spawn) {
+    const host = args.runtime === 'codex' ? codexHost : args.role === 'pr-sentinel' ? claudeRoleHost : claudeHost;
+    if (typeof host.consumeEpicAdmission !== 'function') {
+      fail('NATIVE_ADMISSION_REQUIRED', 'the installed native host lacks the fenced epic admission boundary');
+    }
+  }
   const { dispatchId, dir } = prepareDispatchDir(options);
 
   if (args.role === 'pr-sentinel') {
-    const prs = sentinelRoundPrs(graph.tickets, state, front);
+    if (args.claim) fail('USAGE', 'pr-sentinel uses its own guard attempt');
+    if (protectedTarget && worktreePath !== projectRoot) {
+      fail('WORKTREE_SCOPE', 'start Step 4 from the canonical phase checkout');
+    }
+    const guard = protectedTarget ? epicAdmission.guardAttempt({ ...args, graphDir, dispatchId }, options) : null;
+    const releaseCapacity = guard ? null : epicAdmission.legacyGuardCapacity({ ...args, graphDir, dispatchId }, launchEnv);
+    if (guard) options.epicDispatch = { graphDir, guard: guard.guard, dispatchId };
     const preflightFn = options.preflightRound || sentinelPreflight.preflightRound;
-    preflightFn({
-      projectWorktree: worktreePath, graphDir, prs,
-      ...(options.preflightRun ? { run: options.preflightRun } : {}),
-    });
+    try {
+      preflightFn({
+        projectWorktree: worktreePath, graphDir,
+        ...(guard ? { guard: guard.guard, env: launchEnv, observePr: options.observePr }
+          : { prs: sentinelRoundPrs(graph.tickets, state, front), env: launchEnv }),
+        ...(options.preflightRun ? { run: options.preflightRun } : {}),
+      });
+    } catch (error) {
+      releaseCapacity?.();
+      throw error;
+    }
+    if (guard) epicAdmission.verifyGuard({ graphDir, guard: guard.guard }, options);
     return launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, options });
   }
 
-  try { (options.ensureDependencies || ensureDependencies)(worktreePath); }
+  if (successor) options.epicDispatch = { claim: successor.attempt, graphDir, dispatchId };
+  try { if (!successor) (options.ensureDependencies || ensureDependencies)(worktreePath); }
   catch (error) { fail(error.code || 'DEPENDENCIES_UNAVAILABLE', error.message.replace(/^worktree-deps: /, '')); }
 
   const planPath = path.resolve(projectRoot, row.plan);
@@ -376,6 +419,7 @@ async function launch(argv, options = {}) {
   try { planBytes = fs.readFileSync(planPath); }
   catch { return fail('PLAN_UNAVAILABLE', `canonical plan is unavailable: ${planPath}`); }
   const planSha256 = crypto.createHash('sha256').update(planBytes).digest('hex');
+  if (successor && planSha256 !== successor.plan) fail('CANDIDATE_CHANGED', 'the source plan changed after preparation');
   const planInWorktree = isInsidePath(worktreePath, planPath);
   const sourceRevision = git(worktreePath, ['rev-parse', 'HEAD']);
 
@@ -386,7 +430,9 @@ async function launch(argv, options = {}) {
   const hygiene = prHygiene.applies({ root: projectRoot, ref: row.pr_base });
 
   if (args.runtime === 'claude') {
-    const request = buildClaudeExecutorRequest({ id: args.ticket, row, worktreePath, planPath, planSha256, packet, hygiene, projectRoot });
+    const request = buildClaudeExecutorRequest({ id: args.ticket,
+      row: successor ? { ...row, pr_base: successor.base.base } : row,
+      worktreePath, planPath, planSha256, packet, hygiene, projectRoot, attempt: successor?.attempt });
     claudeHost.validateRequest('executors', request);
     const hostScript = options.claudeHostScript || path.join(__dirname, 'claude-delivery-host.cjs');
     const requestFile = writeRequestFile(dir, 'request.json', request);
@@ -396,7 +442,7 @@ async function launch(argv, options = {}) {
     });
   }
 
-  const request = buildCodexExecutorRequest({ id: args.ticket, row, worktreePath, planSha256 });
+  const request = buildCodexExecutorRequest({ id: args.ticket, row, worktreePath, planSha256, attempt: successor?.attempt });
   codexHost.validateArgs({ role: request.role, signals: request.signals, context: request.context });
   const hostScript = options.codexHostScript || path.join(__dirname, 'codex-delivery-host.cjs');
   const argsFile = writeRequestFile(dir, 'args.json', request);
@@ -573,6 +619,12 @@ function flagValue(argv, name) {
 }
 
 function parseLaunchArgs(argv) {
+  const flags = new Set(['--runtime', '--ticket', '--role', '--graph-dir', '--claim']);
+  for (let index = 0; index < argv.length; index += 2) {
+    if (!flags.delete(argv[index]) || !argv[index + 1] || argv[index + 1].startsWith('--')) {
+      fail('USAGE', 'launch requires unique flags with a value');
+    }
+  }
   const runtime = flagValue(argv, '--runtime');
   const ticket = flagValue(argv, '--ticket');
   const role = flagValue(argv, '--role');
@@ -582,7 +634,7 @@ function parseLaunchArgs(argv) {
   }
   if (typeof ticket !== 'string' || !ticket) fail('USAGE', '--ticket is required');
   if (typeof role !== 'string' || !role) fail('USAGE', '--role is required');
-  return { runtime, ticket, role, graphDir };
+  return { runtime, ticket, role, graphDir, claim: flagValue(argv, '--claim') };
 }
 
 function buildFail(field, message, hintCode) {
@@ -605,7 +657,7 @@ function parseBuildArgs(argv) {
   const seen = new Set();
   for (let index = 2; index < argv.length; index++) {
     const flag = argv[index];
-    if (!['--runtime', '--pr', '--failure-file', '--review-file', '--line', '--phase', '--graph', '--repo'].includes(flag)) {
+    if (!['--runtime', '--pr', '--failure-file', '--review-file', '--line', '--phase', '--graph', '--repo', '--duty'].includes(flag)) {
       buildFail(flag, `unsupported build field ${flag}`);
     }
     if (seen.has(flag)) buildFail(flag, `${flag} may be supplied only once`);
@@ -624,6 +676,7 @@ function parseBuildArgs(argv) {
       args.pr = Number(value);
     } else if (flag === '--repo') args.repo = value;
     else if (flag === '--graph') args.graphDir = value;
+    else if (flag === '--duty') args.duty = value;
     else if (flag === '--line') args.line = value;
     else if (flag === '--phase') {
       if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) {
@@ -634,6 +687,9 @@ function parseBuildArgs(argv) {
     else args.reviewFile = value;
   }
   if (role === 'ci-fix' && !args.failureFile) buildFail('--failure-file', 'ci-fix requires --failure-file <f>');
+  if (args.duty && (!['arch-review', 'ci-fix', 'review-fix'].includes(role) || args.phase || !args.graphDir)) {
+    buildFail('--duty', '--duty requires a ticket duty role and its explicit graph');
+  }
   if (role === 'review-fix' && !args.reviewFile) buildFail('--review-file', 'review-fix requires --review-file <f>');
   if (role !== 'ci-fix' && args.failureFile) buildFail('--failure-file', '--failure-file is only valid for ci-fix');
   if (role !== 'review-fix' && args.reviewFile) buildFail('--review-file', '--review-file is only valid for review-fix');
@@ -1354,6 +1410,17 @@ function build(argv, options = {}) {
   }
   if (['arch-review', 'code-review'].includes(args.role) && args.phase) return buildPhaseArchitectureRequest(args, options);
   const input = buildTicketContext(args, options);
+  if (['ci-fix', 'review-fix', 'arch-review'].includes(args.role)) {
+    const protectedTarget = epicAdmission.targetMode(input.graphDir, args.ticket, input.row, input.stateRow, input.worktree) !== 'legacy';
+    if (args.duty) {
+      if (!args.graphDir || !protectedTarget) buildFail('--duty', 'a duty requires its explicit protected graph');
+      const member = epicAdmission.verifyDuty({ graphDir: input.graphDir, ticket: args.ticket,
+        duty: args.duty, action: args.role, worktree: input.worktree }, options);
+      if (args.pr && args.pr !== member.pr || input.stateRow.pr !== member.pr) {
+        buildFail('--pr', 'the build PR differs from the durable duty');
+      }
+    } else if (protectedTarget) buildFail('--duty', 'an active or draining ticket requires its verified duty selector');
+  }
   if (args.role === 'arch-review') requireArchitectureTarget(input, args, options);
   const signals = buildSignals(input.row);
   if (args.role === 'drift-check') return buildDriftCheckRequest(args, input, signals);
@@ -1418,9 +1485,52 @@ function build(argv, options = {}) {
   buildFail('host contract', incompleteHostReason(args.runtime, args.role));
 }
 
+const EPIC_COMMANDS = {
+  'tracker-challenge': { handler: epicAdmission.trackerChallenge, fields: ['stage', 'claim'] },
+  'record-tracker': { handler: epicAdmission.recordTracker, fields: ['claim', 'challenge', 'status', 'assignee', 'unknown'] },
+  prepare: { handler: epicAdmission.prepare, fields: ['claim', 'runtime'] },
+  'confirm-setup': { handler: epicAdmission.confirmSetup, fields: ['claim'] },
+  'epic-front': { handler: epicAdmission.scopedFront, fields: [], noTicket: true },
+  'claim-reconcile': { handler: epicAdmission.reconcileAttempt, fields: ['claim'], noTicket: true },
+  'guard-admit': { handler: epicAdmission.guardAdmit, fields: ['action', 'guard'] },
+  'guard-reconcile': { handler: epicAdmission.reconcileAttempt, fields: ['guard'], noTicket: true },
+};
+
+function epicArgs(command, argv) {
+  const { fields, noTicket } = EPIC_COMMANDS[command];
+  const ticket = noTicket ? undefined : argv.shift();
+  if (!noTicket && !/^T-\d+-\d+$/i.test(ticket || '')) fail('USAGE', 'an exact ticket selector is required');
+  const input = { ticket };
+  const allowed = new Set([...fields, 'graph-dir']);
+  while (argv.length) {
+    const flag = argv.shift();
+    const value = argv.shift();
+    const key = flag.slice(2);
+    if (!flag.startsWith('--') || !allowed.delete(key) || !value || value.startsWith('--')) {
+      fail('USAGE', `${command} requires supported, unique flags with a value`);
+    }
+    input[key === 'graph-dir' ? 'graphDir' : key] = value;
+  }
+  if (!input.graphDir) fail('USAGE', '--graph-dir is required');
+  if (command === 'record-tracker' && (!input.claim || !input.challenge
+      || (input.unknown ? input.status || input.assignee : !input.status || !input.assignee))) {
+    fail('USAGE', 'record-tracker requires one explicit status and assignee or an unknown reason');
+  }
+  return input;
+}
+
 async function main(argv = process.argv.slice(2), output = process.stdout, options = {}) {
   const command = argv[0];
   const rest = argv.slice(1);
+  if (Object.hasOwn(EPIC_COMMANDS, command)) {
+    const input = epicArgs(command, rest);
+    input.graphDir = resolveLaunchGraphDir({
+      worktree: options.cwd || process.cwd(), explicitGraphDir: input.graphDir,
+    });
+    const result = await EPIC_COMMANDS[command].handler(input, options);
+    output.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
   if (command === 'build') {
     const request = build(rest, options);
     output.write(`${JSON.stringify(request)}\n`);

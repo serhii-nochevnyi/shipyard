@@ -167,10 +167,10 @@ case "$cmd" in
     branch="${3:-}"
     base="${4:-}"
     [[ "$ticket" =~ ^T-[0-9]+-[0-9]+$ && -n "$branch" && -n "$base" ]] || {
-      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref> [--graph <dir> [--base-ref <ref> --base-oid <oid>]]" >&2
+      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref> [--graph <dir> [--base-ref <ref> --base-oid <oid> [--claim <attempt>]]]" >&2
       exit 2
     }
-    graph_dir=""; pinned_ref=""; pinned_oid=""
+    graph_dir=""; pinned_ref=""; pinned_oid=""; claim=""
     shift 4
     while (( $# )); do
       [[ -n "${2:-}" ]] || exit 2
@@ -178,6 +178,7 @@ case "$cmd" in
         --graph|--graph-dir) [[ -z "$graph_dir" ]] || exit 2; graph_dir="$2" ;;
         --base-ref) [[ -z "$pinned_ref" ]] || exit 2; pinned_ref="$2" ;;
         --base-oid) [[ -z "$pinned_oid" ]] || exit 2; pinned_oid="$2" ;;
+        --claim) [[ -z "$claim" ]] || exit 2; claim="$2" ;;
         *) echo "unknown create option: $1" >&2; exit 2 ;;
       esac
       shift 2
@@ -191,6 +192,10 @@ case "$cmd" in
       }
       pinned=true
     fi
+    if [[ -n "$claim" ]] && ! $pinned; then
+      echo "claimed create requires a pinned base" >&2
+      exit 2
+    fi
     if [[ -n "$graph_dir" ]]; then
       graph_dir="$(git_guard git-graph "$graph_dir" "$ticket" "$branch")"
     else
@@ -198,7 +203,19 @@ case "$cmd" in
     fi
     wt_dir="$wt_base/$ticket"
     git_guard git-target "$branch" "$ticket" "$wt_dir"
-    if [[ -f "$graph_dir/tickets.json" ]]; then
+    selected=""
+    if [[ -n "$claim" ]]; then
+      selected="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base" --claim "$claim")"
+      base="$(printf '%s' "$selected" | node -e '
+        const selected = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        const [graph, ref, oid] = process.argv.slice(1);
+        if (selected.graph_dir !== graph || selected.ref !== ref || selected.oid !== oid) {
+          process.stderr.write("pinned create differs from the durable claim\n");
+          process.exit(10);
+        }
+        process.stdout.write(selected.base);
+      ' "$graph_dir" "$pinned_ref" "$pinned_oid")"
+    elif [[ -f "$graph_dir/tickets.json" ]]; then
       base="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base")"
     fi
     remote_base="${base#refs/remotes/origin/}"
@@ -221,6 +238,17 @@ case "$cmd" in
       diamond_parents="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).non_primary.join(", ")))')"
       diamond_epic="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).epic||""))')"
       diamond_cascade="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write((JSON.parse(s).cascade||[]).join("\n")))')"
+      if [[ -n "$claim" ]]; then
+        printf '%s' "$selected" | node -e '
+          const { inherited } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          const [parents, epic, cascade] = process.argv.slice(1);
+          const refs = new Set(parents ? [epic, ...cascade.split("\n").filter(Boolean)] : []);
+          if (refs.size !== Object.keys(inherited).length || [...refs].some(ref => !Object.hasOwn(inherited, ref))) {
+            process.stderr.write("diamond dependencies differ from the durable claim\n");
+            process.exit(10);
+          }
+        ' "$diamond_parents" "$diamond_epic" "$diamond_cascade"
+      fi
       if ! $pinned && [[ -n "$diamond_parents" && -n "$diamond_epic" && ! -e "$wt_dir" ]] &&
           ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
         while IFS= read -r inherited; do
@@ -242,9 +270,14 @@ case "$cmd" in
     emit_create() {
       if $pinned; then
         printf '%s' "$proof_json" | node -e '
-          const proof = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-          console.log(JSON.stringify({ worktree: process.argv[1], proof }));
-        ' "$wt_dir"
+          const fs = require("node:fs");
+          const proof = JSON.parse(fs.readFileSync(0, "utf8"));
+          const [worktree, selected, report] = process.argv.slice(1);
+          const body = JSON.stringify({ worktree: selected ? fs.realpathSync(worktree) : worktree, proof,
+            ...(selected ? { selected: JSON.parse(selected) } : {}) }) + "\n";
+          if (report) fs.writeFileSync(report, body, { flag: "wx", mode: 0o600 });
+          else process.stdout.write(body);
+        ' "$wt_dir" "$selected" "${selected:+${SHIPYARD_PREPARE_REPORT:-}}"
       else
         printf '%s\n' "$wt_dir"
       fi
@@ -307,6 +340,20 @@ case "$cmd" in
       echo "worktree root $wt_base is not writable — set SHIPYARD_WORKTREE_ROOT to a writable path" >&2
       exit 1; }
 
+    git_guard git-target "$branch" "$ticket" "$wt_dir"
+    diamond_oid() {
+      local ref="$1"
+      if [[ -n "$claim" ]]; then
+        printf '%s' "$selected" | node -e '
+          const { inherited } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          const ref = process.argv[1];
+          if (!Object.hasOwn(inherited, ref)) process.exit(10);
+          process.stdout.write(inherited[ref]);
+        ' "$ref"
+      else
+        git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$ref^{commit}"
+      fi
+    }
     # git worktree add chats on stdout; keep stdout clean — it is the API
     # (the orchestrator consumes the printed path).
     if git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -325,7 +372,7 @@ case "$cmd" in
           git -C "$repo_root" worktree remove --force -- "$wt_dir" >&2 &&
             git -C "$repo_root" branch -D -- "$branch" >&2
         }
-        if [[ -z "$diamond_epic" ]] || ! epic_sha="$(git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$diamond_epic^{commit}")"; then
+        if [[ -z "$diamond_epic" ]] || ! epic_sha="$(diamond_oid "$diamond_epic")"; then
           discard_fresh
           echo "diamond child $ticket needs origin/${diamond_epic:-<epic>} for non-primary parents $diamond_parents, and it does not resolve — nothing was created" >&2
           exit 13
@@ -345,7 +392,7 @@ case "$cmd" in
         echo "base-merged $diamond_epic (${epic_sha:0:7}) — non-primary parents $diamond_parents are in this tree" >&2
         while IFS= read -r carrier; do
           [[ -n "$carrier" ]] || continue
-          if ! carrier_sha="$(git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$carrier^{commit}")"; then
+          if ! carrier_sha="$(diamond_oid "$carrier")"; then
             discard_fresh
             echo "diamond child $ticket needs origin/$carrier to cascade from a non-primary parent, and it does not resolve — nothing was created" >&2
             exit 13

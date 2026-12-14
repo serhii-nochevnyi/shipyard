@@ -278,7 +278,7 @@ function parseArgs(argv) {
   const values = {};
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
-    if (!['--graph-dir', '--ticket', '--requested-base', '--strict'].includes(flag)) {
+    if (!['--graph-dir', '--ticket', '--requested-base', '--strict', '--claim'].includes(flag)) {
       throw refusal('USAGE', `unknown argument ${flag}`);
     }
     const key = flag.slice(2).replace(/-/g, '_');
@@ -298,10 +298,19 @@ function parseArgs(argv) {
 function cli() {
   try {
     const [command, ...argv] = process.argv.slice(2);
-    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref> [--strict]');
+    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref> [--strict | --claim <attempt>]');
     const values = parseArgs(argv);
     if (!values.graph_dir || !values.ticket || !values.requested_base) {
       throw refusal('USAGE', 'resolve requires --graph-dir, --ticket and --requested-base');
+    }
+    if (values.claim) {
+      if (values.strict) throw refusal('USAGE', '--claim implies strict base verification');
+      const { resolveClaimBase } = require('./epic-admission.cjs');
+      const selected = resolveClaimBase({
+        graphDir: values.graph_dir, ticket: values.ticket, requestedBase: values.requested_base, claim: values.claim,
+      });
+      process.stdout.write(`${JSON.stringify(selected)}\n`);
+      return;
     }
     let graphDir = path.resolve(values.graph_dir);
     const graph = readJson(path.join(graphDir, 'tickets.json'), 'ticket graph');
@@ -357,6 +366,6 @@ function cli() {
   }
 }
 
-if (require.main === module) cli();
-
 module.exports = { resolveTicketBase, retiredEpicProof, retiredEpicBase, mergedParentBase, rootTicketBase, MAX_BYTES };
+
+if (require.main === module) cli();
