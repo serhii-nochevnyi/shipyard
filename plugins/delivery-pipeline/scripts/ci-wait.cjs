@@ -105,6 +105,9 @@ const { classify, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const waitEvents = require(path.join(__dirname, 'wait-events.cjs'));
 const runWaker = require(path.join(__dirname, 'run-waker.cjs'));
+const { authenticateEpicBinding, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
+const { createRepositoryEffectStore, digest } = require('./run-store.cjs');
+const { REPO_SLUG } = require('./repo-resolve.cjs');
 
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const INTERNAL_COMMAND_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_INTERNAL_COMMAND_TIMEOUT_MS', 30_000, 5 * 60_000);
@@ -215,6 +218,40 @@ function finish(payload, human) {
   process.exit(0);
 }
 
+const epicAt = argv.indexOf('--epic-binding');
+const epicReference = epicAt === -1 ? process.env.SHIPYARD_EPIC_BINDING : argv[epicAt + 1];
+let epicBinding = null;
+let epicView = null;
+function recoverEpic(reason) {
+  refuse(`epic view needs recovery (${reason})`,
+    'Use the graph and current epic binding from its controller and refresh the committed publication.');
+}
+
+try {
+  if (epicReference || epicAt !== -1) {
+    if (SCOPED_RUN || RUN_ID_FLAG || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
+    epicBinding = authenticateEpicBinding(GRAPH, epicReference);
+    GRAPH = epicBinding.graph_dir;
+    if (epicAt !== -1 && process.env.SHIPYARD_EPIC_BINDING) {
+      const inherited = authenticateEpicBinding(GRAPH, process.env.SHIPYARD_EPIC_BINDING);
+      if (inherited.lease_id !== epicBinding.lease_id) throw new Error('conflicting epic bindings');
+    }
+    epicView = readEpicView({ graphDir: GRAPH, epicBinding });
+    if (!epicView.ok) recoverEpic(epicView.reason);
+    if (epicView.pendingReruns.length) {
+      const until = callStartedAt + Math.min(TIMEOUT_S * 1000, INTERNAL_COMMAND_TIMEOUT_MS);
+      for (const [key, entry] of epicView.pendingReruns) {
+        const live = liveWorkflow(entry.repo, entry.run_id, entry.head, remainingTimeoutMs(GH_TIMEOUT_MS, until));
+        recoverRemoteRerun({ key, entry }, live, until);
+      }
+      epicView = withSharedLockDeadline(until, () => readEpicView({ graphDir: GRAPH, epicBinding }));
+      if (!epicView.ok) recoverEpic(epicView.reason);
+    }
+  } else if (requiresEpicBinding(GRAPH)) {
+    recoverEpic('an authenticated epic binding is required');
+  }
+} catch (error) { recoverEpic(error.message); }
+
 if (SCOPED_RUN) {
   if (!RUN_ID_FLAG && !process.env.SHIPYARD_RUN_ID) {
     refuse('run_id is required for scoped waiting', 'Pass --run-id <run> or SHIPYARD_RUN_ID from the owning controller.');
@@ -248,8 +285,8 @@ function parkLines(parked) {
   }).join('\n');
 }
 
-let front = readJson(path.join(GRAPH, 'delivery-front.json'));
-let state = readJson(path.join(GRAPH, 'delivery-state.json'));
+let front = epicView?.front || readJson(path.join(GRAPH, 'delivery-front.json'));
+let state = epicView?.state || readJson(path.join(GRAPH, 'delivery-state.json'));
 if (!front || !state) {
   refuse(`no board at ${GRAPH}`,
     'Run state-sync.cjs from the project (or pass --graph <project>/.planning/graph).');
@@ -316,6 +353,7 @@ const heldTickets = (front.waiting && front.waiting.parent) || [];
 // let the guard and the board disagree about this bucket in the first place.
 const parentOf = (front.parent_of && typeof front.parent_of === 'object') ? front.parent_of : {};
 if (!ciTickets.length && !heldTickets.length) {
+  if (epicView?.pendingReruns.length) recoverEpic('a repository rerun claim still requires live reconciliation');
   refuse('nothing is waiting on CI',
     front.fixpoint === true
       ? 'The board reports a fixpoint — this run is done.'
@@ -355,29 +393,7 @@ if (orphanHeld.length) {
 }
 
 function buildWatch() {
-  const currentCi = (front.waiting && front.waiting.ci) || [];
-  const currentHeld = (front.waiting && front.waiting.parent) || [];
-  const currentParentOf = (front.parent_of && typeof front.parent_of === 'object') ? front.parent_of : {};
-  const next = [];
-  const byPr = new Map();
-  const wanted = [
-    ...currentCi.map((id) => ({ ticket: id, via: null })),
-    ...currentHeld.map((id) => ({ ticket: currentParentOf[id], via: id })),
-  ];
-  for (const w of wanted) {
-    const s = state[w.ticket];
-    if (!s || !s.pr) continue;
-    const key = `${s.repo || ''}#${s.pr}`;
-    const seen = byPr.get(key);
-    if (seen) {
-      if (w.via && !seen.via.includes(w.via)) seen.via.push(w.via);
-      continue;
-    }
-    const entry = { id: w.ticket, pr: s.pr, repo: s.repo || null, via: w.via ? [w.via] : [] };
-    byPr.set(key, entry);
-    next.push(entry);
-  }
-  return next;
+  return epicView?.waitTargets || epicWaitTargets(front, state);
 }
 
 let watch = buildWatch();
@@ -399,7 +415,7 @@ function checksOf({ pr, repo }) {
   if (repo) args.push('--repo', repo);
   const timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline);
   if (timeoutMs <= 0) return null;
-  const r = runBounded('gh', args, { timeoutMs });
+  const r = runBounded('gh', args, { cwd: LOCK_ROOT, timeoutMs });
   const stdout = (r.stdout || '').trim();
   let rows;
   if (stdout) {
@@ -490,6 +506,7 @@ function recordOutcome(settledId, watched, goodEver) {
   try {
     return recordOutcomeInner(settledId, watched, goodEver);
   } catch (e) {
+    if (epicBinding) recoverEpic(e.message);
     // A WAITER MUST NEVER DIE NOISILY — that is this script's own stated
     // invariant, and the bookkeeping is not worth breaking it for. A held lock,
     // a read-only graph, a `ci-waits.json` that some accident left as a
@@ -506,17 +523,14 @@ function recordOutcomeInner(settledId, watched, goodEver) {
   const escalations = [];
   const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, waitWallDeadline(), LOCK_TAIL_RESERVE_MS);
   if (timeoutMs <= 0) throw new Error('wait call deadline reached before wait-record lock');
-  withLock(lockDirFor(LOCK_ROOT), 'ci-wait', () => {
-    const store = readWaitStore();
-    const now = new Date().toISOString();
-
-    for (const w of watched) {
+  function recordTickets(tickets, owned, now, parks) {
+    for (const w of owned) {
       if (settledId) {
         // Progress on ONE ticket says nothing about any OTHER watched ticket.
         // Clear only the record of the ticket that actually settled — this used
         // to run for every watched ticket, which wiped a neighbour's multi-
         // window count the moment anything settled.
-        if (w.id === settledId) delete store.tickets[w.id];
+        if (w.id === settledId) delete tickets[w.id];
         continue;
       }
       // Never got a readable answer this window (gh unreachable throughout) —
@@ -525,11 +539,11 @@ function recordOutcomeInner(settledId, watched, goodEver) {
       const subject = state[w.id] || {};
       const fp = fingerprint(subject);
       const headSha = subject.head_sha || null;
-      const prev = store.tickets[w.id];
+      const prev = tickets[w.id];
       const same = prev && prev.fingerprint === fp && prev.head_sha === headSha;
       const empties = same ? Number(prev.empty_windows || 0) + 1 : 1;
       const waitedS = (same ? Number(prev.waited_s || 0) : 0) + (Date.now() - startedAt) / 1000;
-      store.tickets[w.id] = {
+      tickets[w.id] = {
         fingerprint: fp,
         head_sha: headSha,
         empty_windows: empties,
@@ -538,8 +552,25 @@ function recordOutcomeInner(settledId, watched, goodEver) {
         last_at: now,
         pr: w.pr,
       };
-      if (waitedS >= BUDGET_S) escalations.push({ id: w.id, pr: w.pr, empties, waitedS });
+      if (waitedS < BUDGET_S) continue;
+      if (parks && CONFIG.valid) {
+        parks[w.id] = { fingerprint: fp, head_sha: headSha, pr: w.pr, reason: 'CI wait budget exhausted', at: now };
+      }
+      escalations.push({ id: w.id, pr: w.pr, empties, waitedS });
     }
+  }
+  if (epicBinding) {
+    const owned = watched.filter(w => epicView.authorizedIds.includes(w.id));
+    updateEpicWait(epicBinding, owned.map(w => w.id), (checkpoint, now) => {
+      checkpoint.wait.ci_tickets ??= {};
+      recordTickets(checkpoint.wait.ci_tickets, owned, new Date(now).toISOString(), checkpoint.parks);
+    }, timeoutMs);
+    return escalations.map(e => ({ id: e.id, pr: e.pr, empty_windows: e.empties, ok: CONFIG.valid,
+      ...(!CONFIG.valid ? { refused: true, error: CONFIG_REASON } : {}) }));
+  }
+  withLock(lockDirFor(LOCK_ROOT), 'ci-wait', () => {
+    const store = readWaitStore();
+    recordTickets(store.tickets, watched, new Date().toISOString());
     writeAtomic(WAITS, JSON.stringify(store, null, 2) + '\n');
   }, { waitMs: timeoutMs });
 
@@ -592,7 +623,7 @@ if (TIMEOUT_S_EXPLICIT) {
   windowSource = 'SHIPYARD_CI_WAIT_TIMEOUT_S';
 } else {
   const estimates = watch
-    .map((w) => Number((front.ci_estimates || {})[w.id] || 0))
+    .map((w) => Number((epicView?.ciEstimates || front.ci_estimates || {})[w.id] || 0))
     .filter((v) => Number.isFinite(v) && v > 0);
   if (estimates.length) {
     const maxEst = Math.max(...estimates);
@@ -652,7 +683,7 @@ function readWaitStore() {
   }
   for (const [key, entry] of Object.entries(store.reruns)) {
     if (!isRecord(entry)
-        || typeof entry.head !== 'string' || !/^[0-9a-f]{40}$/i.test(entry.head)
+        || typeof entry.head !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(entry.head)
         || !['string', 'number'].includes(typeof entry.run_id) || String(entry.run_id) === ''
         || typeof entry.at !== 'string' || !Number.isFinite(Date.parse(entry.at))
         || (entry.journalled !== undefined && typeof entry.journalled !== 'boolean')
@@ -700,7 +731,7 @@ function readRerunJournal(w, head) {
   for (const event of reruns) {
     if (typeof event.ticket !== 'string' || event.ticket === ''
         || !['string', 'number'].includes(typeof event.pr) || String(event.pr) === ''
-        || typeof event.head !== 'string' || !/^[0-9a-f]{40}$/i.test(event.head)
+        || typeof event.head !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(event.head)
         || !['string', 'number'].includes(typeof event.run_id) || String(event.run_id) === ''
         || typeof event.ts !== 'string' || !Number.isFinite(Date.parse(event.ts))
         || (event.claim_at !== undefined && (typeof event.claim_at !== 'string' || !Number.isFinite(Date.parse(event.claim_at))))) {
@@ -715,45 +746,157 @@ function readRerunJournal(w, head) {
   return { journalText, priorRows };
 }
 
-function claimRerun(w, head, runId) {
-  const { id } = w;
-  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, deadline, LOCK_TAIL_RESERVE_MS);
-  if (timeoutMs <= 0) throw new Error('wait call deadline reached before rerun claim');
-  let result;
-  withLock(lockDirFor(LOCK_ROOT), 'ci-wait', () => {
+function reconcileLocalRerun(w, head, remote) {
+  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, waitWallDeadline(), LOCK_TAIL_RESERVE_MS);
+  if (timeoutMs <= 0) throw new Error('wait call deadline reached before the local rerun record');
+  return withLock(lockDirFor(LOCK_ROOT), 'ci-wait', () => {
     const { priorRows } = readRerunJournal(w, head);
     const store = readWaitStore();
-    const prior = rerunFrom(store, id, head);
-    if (priorRows.length === 1) {
-      const applied = priorRows[0];
-      if (prior && String(prior.run_id) !== String(applied.run_id)) {
-        throw new Error(`ci_rerun row for ${id} at ${head} conflicts with the durable claim`);
-      }
-      if (prior) {
-        result = { claimed: false, prior };
-        return;
-      }
-      const recovered = {
-        head, run_id: String(applied.run_id), at: applied.claim_at === undefined ? applied.ts : applied.claim_at,
-        ...(applied.claim_at === undefined ? { unknown_time: true } : {}),
-        status: 'applied', applied_at: applied.ts,
-        journalled: true, journalled_at: applied.ts,
-      };
-      store.reruns[rerunKey(id, head)] = recovered;
+    const local = rerunFrom(store, w.id, head);
+    const journal = priorRows[0];
+    if (journal && local && (String(local.run_id) !== String(journal.run_id)
+        || journal.claim_at && local.at !== journal.claim_at)) {
+      throw new Error('the local rerun claim conflicts with its journal');
+    }
+    const prior = journal ? {
+      ...local, head, run_id: String(journal.run_id), at: journal.claim_at ?? journal.ts,
+      ...(journal.claim_at === undefined ? { unknown_time: true } : {}),
+      status: 'applied', applied_at: journal.ts, journalled: true, journalled_at: journal.ts,
+    } : local;
+    if (prior && remote && (String(prior.run_id) !== remote.run_id || prior.at !== remote.at)) {
+      throw new Error('the local rerun evidence conflicts with the repository claim');
+    }
+    if (!remote && !journal) return prior;
+    const entry = remote ? { head, run_id: remote.run_id, at: remote.at,
+      status: remote.status, journalled: false, ...(remote.applied_at ? { applied_at: remote.applied_at } : {}),
+      ...(remote.unknown_time ? { unknown_time: true } : {}), ...prior,
+      ...(remote.status === 'applied' ? { status: 'applied', applied_at: remote.applied_at } : {}),
+    } : prior;
+    if (JSON.stringify(entry) !== JSON.stringify(local)) {
+      store.reruns[rerunKey(w.id, head)] = entry;
       writeAtomic(WAITS, JSON.stringify(store, null, 2) + '\n');
-      result = { claimed: false, prior: recovered };
-      return;
     }
-    if (prior) {
-      result = { claimed: false, prior };
-      return;
-    }
-    const entry = { head, run_id: String(runId), at: new Date().toISOString(), status: 'claimed', journalled: false };
-    store.reruns[rerunKey(id, head)] = entry;
-    writeAtomic(WAITS, JSON.stringify(store, null, 2) + '\n');
-    result = { claimed: true, entry };
+    return entry;
   }, { waitMs: timeoutMs });
-  return result;
+}
+
+function readRemoteJson(args, timeoutMs) {
+  if (timeoutMs <= 0) throw new Error('wait call deadline reached before the workflow receipt');
+  const result = runBounded('gh', args, { cwd: path.resolve(GRAPH, '..', '..'), timeoutMs });
+  if (result.status !== 0 || result.error) throw new Error(diagnostic(result));
+  return JSON.parse(result.stdout);
+}
+
+function livePullRequest(repo, pr) {
+  return readRemoteJson(['api', `repos/${repo}/pulls/${pr}`, '--hostname', 'github.com'],
+    remainingTimeoutMs(GH_TIMEOUT_MS, deadline));
+}
+
+function liveWorkflow(repo, runId, head, timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline)) {
+  if (!REPO_SLUG.test(repo || '') || !/^\d+$/.test(String(runId)) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) {
+    throw new Error('the cancelled workflow has no canonical repository, run or head');
+  }
+  const run = readRemoteJson(['api', `repos/${repo}/actions/runs/${runId}`, '--hostname', 'github.com'], timeoutMs);
+  if (String(run?.id) !== String(runId) || run.head_sha?.toLowerCase() !== head.toLowerCase()
+      || !Number.isSafeInteger(run.repository?.id) || run.repository.id < 1
+      || !REPO_SLUG.test(run.repository?.full_name || '') || !Number.isSafeInteger(run.run_attempt)
+      || run.run_attempt < 1 || typeof run.status !== 'string') {
+    throw new Error('the live workflow receipt does not establish its repository, run, attempt and head');
+  }
+  return run;
+}
+
+function repositoryRerunKey(repositoryId, runId, head) {
+  return digest(['github.com', repositoryId, String(runId), head.toLowerCase()]);
+}
+
+function remoteRerunStore(until = waitWallDeadline()) {
+  const lockWaitMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, until, LOCK_TAIL_RESERVE_MS);
+  if (lockWaitMs <= 0) throw new Error('wait call deadline reached before the repository rerun lock');
+  return createRepositoryEffectStore({ lockWaitMs });
+}
+
+function claimRemoteRerun(w, head, live, local) {
+  const repoId = live.repository.id;
+  const runId = String(local?.run_id ?? live.id);
+  const pr = Number(w.pr);
+  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error('the cancelled workflow has no verified pull request number');
+  const key = repositoryRerunKey(repoId, runId, head);
+  const store = remoteRerunStore();
+  const reserve = () => store.transact((shared, now) => {
+    shared.reruns ??= {};
+    if (!isRecord(shared.reruns)) throw new Error('repository rerun claims are unreadable');
+    const matches = Object.entries(shared.reruns).filter(([id, entry]) => id === key ||
+      entry?.repository_id === repoId && entry.head === head.toLowerCase()
+        && (entry.pr === pr || entry.run_id === String(live.id)
+          || Array.isArray(entry.pr_aliases) && entry.pr_aliases.includes(pr)
+          || Array.isArray(entry.run_aliases) && entry.run_aliases.includes(String(live.id))));
+    if (matches.length > 1) throw new Error('multiple repository claims name the same workflow or pull request');
+    if (matches.length) {
+      const [id, prior] = matches[0];
+      if (!prior || prior.repository_id !== repoId || prior.head !== head.toLowerCase()
+          || !/^\d+$/.test(prior.run_id) || repositoryRerunKey(repoId, prior.run_id, head) !== id
+          || !Number.isFinite(Date.parse(prior.at)) || !REPO_SLUG.test(prior.repo)
+          || !['claimed', 'applied'].includes(prior.status)
+          || prior.pr_aliases !== undefined && (!Array.isArray(prior.pr_aliases)
+            || prior.pr_aliases.some(number => !Number.isSafeInteger(number) || number < 1))
+          || prior.run_aliases !== undefined && (!Array.isArray(prior.run_aliases)
+            || prior.run_aliases.some(id => !/^\d+$/.test(id)))
+          || !(prior.attempt === null || Number.isSafeInteger(prior.attempt) && prior.attempt > 0)) {
+        throw new Error('the prior repository rerun claim is incomplete');
+      }
+      if (local && (String(local.run_id) !== prior.run_id || local.at !== prior.at)) {
+        throw new Error('the prior repository rerun claim conflicts with local evidence');
+      }
+      if (prior.pr !== pr) prior.pr_aliases = [...new Set([...(prior.pr_aliases || []), pr])];
+      if (prior.run_id !== String(live.id)) {
+        prior.run_aliases = [...new Set([...(prior.run_aliases || []), String(live.id)])];
+      }
+      return { key: id, claimed: false, entry: prior };
+    }
+    if (!local && (live.status !== 'completed' || live.conclusion !== 'cancelled' || live.run_attempt !== 1)) {
+      throw new Error('the live workflow does not establish a first cancelled attempt');
+    }
+    const at = local?.at ?? new Date(now).toISOString();
+    const entry = {
+      repository_id: repoId, repo: live.repository.full_name.toLowerCase(), pr, head: head.toLowerCase(),
+      run_id: runId, attempt: local ? null : live.run_attempt, at,
+      status: local?.status === 'applied' || local?.journalled ? 'applied' : 'claimed',
+      ...(local?.unknown_time ? { unknown_time: true } : {}),
+      ...(local?.status === 'applied' || local?.journalled ? { applied_at: local.applied_at || local.journalled_at || at } : {}),
+      ...(epicBinding ? { scope: { repository: epicBinding.repository, graph_dir: epicBinding.graph_dir,
+        phase: epicBinding.phase }, ticket: w.id } : {}),
+    };
+    shared.reruns[key] = entry;
+    return { key, claimed: !local, entry };
+  });
+  return epicBinding ? updateEpicWait(epicBinding, [w.id], reserve,
+    remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, deadline, LOCK_TAIL_RESERVE_MS)) : reserve();
+}
+
+function markRemoteRerunApplied(claim, receipt, until) {
+  return remoteRerunStore(until).transact((shared, now) => {
+    const entry = shared.reruns?.[claim.key];
+    if (!entry || entry.at !== claim.entry.at || entry.run_id !== claim.entry.run_id) {
+      throw new Error('the repository rerun claim changed before settlement');
+    }
+    if (entry.status !== 'applied') {
+      entry.status = 'applied';
+      entry.applied_at = new Date(now).toISOString();
+      entry.receipt = receipt;
+    }
+    return entry;
+  });
+}
+
+function recoverRemoteRerun(claim, live, until = deadline) {
+  const entry = claim.entry;
+  if (entry.status === 'applied') return entry;
+  const observed = String(live.id) === entry.run_id ? live : liveWorkflow(entry.repo, entry.run_id, entry.head, remainingTimeoutMs(GH_TIMEOUT_MS, until));
+  if (observed.repository.id !== entry.repository_id) throw new Error('the workflow receipt names another repository');
+  const applied = entry.attempt !== null ? observed.run_attempt > entry.attempt
+    : observed.run_attempt > 1 && Date.parse(observed.run_started_at || '') > Date.parse(entry.at);
+  return applied ? markRemoteRerunApplied(claim, { run_attempt: observed.run_attempt }, until) : entry;
 }
 
 function updateRerun(id, head, runId, update) {
@@ -768,13 +911,6 @@ function updateRerun(id, head, runId, update) {
     update(entry);
     writeAtomic(WAITS, JSON.stringify(store, null, 2) + '\n');
   }, { waitMs: timeoutMs });
-}
-
-function markRerunApplied(id, head, runId) {
-  updateRerun(id, head, runId, (entry) => {
-    entry.status = 'applied';
-    entry.applied_at = entry.applied_at || new Date().toISOString();
-  });
 }
 
 function markRerunJournalled(id, head, runId) {
@@ -829,21 +965,57 @@ function handleCancelled(w, c) {
   }
 
   let claim;
+  let live;
   try {
-    claim = claimRerun(w, head, runId);
+    if (epicBinding) {
+      const current = readEpicPublication();
+      if (!current.ok || current.relevantDigest !== epicView.relevantDigest) {
+        throw new Error(current.reason || 'the bound epic publication changed');
+      }
+    }
+    const local = reconcileLocalRerun(w, head);
+    const repo = w.repo || readRemoteJson(['repo', 'view', '--json', 'nameWithOwner'],
+      remainingTimeoutMs(GH_TIMEOUT_MS, deadline)).nameWithOwner;
+    live = liveWorkflow(repo, runId, head);
+    if (local && String(local.run_id) !== String(runId)) {
+      const previous = liveWorkflow(repo, local.run_id, head);
+      if (previous.repository.id !== live.repository.id) throw new Error('local and live workflows name different repositories');
+    }
+    claim = claimRemoteRerun(w, head, live, local);
+    if (!claim.claimed) {
+      const prior = reconcileLocalRerun(w, head, recoverRemoteRerun(claim, live));
+      return priorRerunOutcome(c, w, prior, head, runId);
+    }
+    reconcileLocalRerun(w, head, claim.entry);
+    if (epicBinding) {
+      const pr = livePullRequest(claim.entry.repo, w.pr);
+      if (pr?.state !== 'open' || pr.head?.sha !== head || pr.base?.repo?.id !== claim.entry.repository_id) {
+        throw new Error('the live pull request no longer matches the bound head and repository');
+      }
+    }
+    live = liveWorkflow(claim.entry.repo, runId, head);
+    if (live.repository.id !== claim.entry.repository_id || live.run_attempt !== claim.entry.attempt
+        || live.status !== 'completed' || live.conclusion !== 'cancelled') {
+      throw new Error('the workflow attempt changed before rerun');
+    }
+    if (epicBinding) {
+      const current = readEpicPublication();
+      if (!current.ok || !current.authorizedIds.includes(w.id) || !current.waitTargets.some(target =>
+        target.id === w.id && target.head === head && target.pr === w.pr && target.repo === w.repo)) {
+        throw new Error(current.reason || 'the bound epic no longer owns this wait target');
+      }
+    }
   } catch (e) {
-    return holdCancelled(c, { rerun: false, run_id: String(runId), error: `rerun not claimed (${e.message})` });
+    return holdCancelled(c, { rerun: false, run_id: String(runId), error: `rerun not authorized (${e.message})` });
   }
-  if (!claim.claimed) return priorRerunOutcome(c, w, claim.prior, head, runId);
 
   const timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline);
   if (timeoutMs <= 0) {
     return holdCancelled(c, { rerun: false, run_id: String(runId), awaiting_rerun: String(runId),
       error: 'wait call deadline reached after rerun claim' });
   }
-  const args = ['run', 'rerun', String(runId)];
-  if (w.repo) args.push('--repo', w.repo);
-  const r = runBounded('gh', args, { timeoutMs });
+  const args = ['run', 'rerun', String(runId), '--repo', `github.com/${claim.entry.repo}`];
+  const r = runBounded('gh', args, { cwd: LOCK_ROOT, timeoutMs });
   if (r.status !== 0) {
     return holdCancelled(c, { rerun: false, run_id: String(runId), awaiting_rerun: String(runId),
       error: diagnostic(r) });
@@ -851,7 +1023,8 @@ function handleCancelled(w, c) {
 
   let statusError = null;
   try {
-    markRerunApplied(w.id, head, runId);
+    const applied = markRemoteRerunApplied(claim, { command_acknowledged: true });
+    reconcileLocalRerun(w, head, applied);
   } catch (e) {
     statusError = `applied rerun status not recorded (${e.message})`;
   }
@@ -1007,9 +1180,13 @@ let publisherHealthy = !publisherEnabled;
 
 function refreshPublishedState() {
   if (!publisherEnabled) return { enabled: false, ok: true };
-  const current = readJson(path.join(GRAPH, 'delivery-front.json')) || {};
-  const parked = Array.isArray(current.parked_by_run) ? current.parked_by_run : [];
-  const args = parked.length ? [STATE_SYNC, '--parked', parked.join(',')] : [STATE_SYNC];
+  const args = [STATE_SYNC, '--graph', GRAPH];
+  if (epicBinding) args.push('--epic-binding', JSON.stringify(epicBinding));
+  else {
+    const current = readJson(path.join(GRAPH, 'delivery-front.json')) || {};
+    const parked = Array.isArray(current.parked_by_run) ? current.parked_by_run : [];
+    if (parked.length) args.push('--parked', parked.join(','));
+  }
   const timeoutMs = remainingTimeoutMs(60000, deadline);
   if (timeoutMs <= 0) return { enabled: true, ok: false, reason: 'wait call deadline reached before state refresh' };
   const sync = runBounded(process.execPath, args, {
@@ -1025,6 +1202,7 @@ function refreshPublishedState() {
     publisherHealthy = false;
     return { enabled: true, ok: false, reason: published && published.reason ? published.reason : 'published state binding is unavailable' };
   }
+  if (epicBinding) return acceptEpicPublication(published);
   state = published.state;
   front = readJson(path.join(GRAPH, 'delivery-front.json')) || front;
   const previousWatch = watch;
@@ -1036,6 +1214,37 @@ function refreshPublishedState() {
   watch = rebuiltWatch.length ? rebuiltWatch : previousWatch;
   publisherHealthy = true;
   return { enabled: true, ok: true };
+}
+
+function readEpicPublication(published, until = deadline) {
+  return withSharedLockDeadline(until, () => readEpicView({ graphDir: GRAPH, epicBinding, published }));
+}
+
+function acceptEpicPublication(published, until = deadline) {
+  const view = readEpicPublication(published, until);
+  if (!view.ok) return { ok: false, reason: view.reason };
+  const progressed = view.relevantDigest !== epicView.relevantDigest;
+  epicView = view;
+  state = view.state;
+  front = view.front;
+  watch = view.waitTargets;
+  return { ok: true, progressed };
+}
+
+function saveEpicWindow(status) {
+  const timeoutMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, waitWallDeadline(), LOCK_TAIL_RESERVE_MS);
+  if (timeoutMs <= 0) throw new Error('wait call deadline reached before the epic checkpoint');
+  updateEpicWait(epicBinding, [], (checkpoint, now) => {
+    checkpoint.wait.ci_window = { window_id: WAIT_WINDOW_ID, status, relevant_digest: epicView.relevantDigest,
+      observed_at: new Date(now).toISOString(), deadline: new Date(deadline).toISOString(),
+      targets: watch.map(({ id, repo, pr, head }) => ({ ticket: id, repo, pr, head })) };
+  }, timeoutMs);
+}
+
+function epicProgress() {
+  finish({ settled: null, interrupted: true, reason: 'the bound epic publication changed', rounds,
+    waited_s: Math.round((Date.now() - startedAt) / 1000), watched: [], escalated: [] },
+  'ci-wait: the bound epic changed. Re-read its front.');
 }
 
 // Publish the live check/review fact to the durable event inbox without making
@@ -1127,13 +1336,19 @@ for (;;) {
   // elapsed wake into the next round after a bounded sleep.
   nextWakeAt = null;
   const seen = [];
-  refreshPublishedState();
-  for (const w of watch) {
+  const poll = !epicBinding || Date.now() < deadline;
+  const refresh = poll ? refreshPublishedState() : null;
+  if (epicBinding && refresh) {
+    if (!refresh.ok) recoverEpic(refresh.reason);
+    if (refresh.progressed) epicProgress();
+    try { saveEpicWindow('waiting'); } catch (error) { recoverEpic(error.message); }
+  }
+  for (const w of poll ? watch : []) {
     const c = checksOf(w);
     if (c) goodEver.add(w.id);
-    const rerun = handleCancelled(w, c);
+    const rerun = !epicBinding || epicView.authorizedIds.includes(w.id) ? handleCancelled(w, c) : null;
     if (rerun && c) c.rerun = rerun;
-    const event = observeWait(w, c);
+    const event = epicBinding ? null : observeWait(w, c);
     const eventAction = event && (event.pending_action || event.action);
     const observation = { ...w, checks: c, wait_event: eventAction || null };
     seen.push(observation);
@@ -1155,6 +1370,18 @@ for (;;) {
       // empty windows at once, not one decrement off it. Every OTHER watched
       // ticket keeps its count: one pipeline finishing is no evidence about any
       // other, and wiping the board here is the defect this call was fixed for.
+      if (epicBinding) {
+        const current = acceptEpicPublication();
+        if (!current.ok) recoverEpic(current.reason);
+        if (current.progressed) epicProgress();
+        try {
+          const pr = livePullRequest(w.repo, w.pr);
+          if (pr?.state !== 'open' || pr.head?.sha !== w.head) {
+            recoverEpic('the live pull request differs from the committed wait target');
+          }
+          saveEpicWindow('settled');
+        } catch (error) { recoverEpic(error.message); }
+      }
       const parked = recordOutcome(w.id, watch, goodEver);
       const wakeRecord = recordWake(w, 'ci', 'checks settled');
       finish(
@@ -1189,6 +1416,12 @@ for (;;) {
     // pipeline stalling at once. Skip the store entirely: nothing was learned,
     // so nothing is recorded.
     const outage = watch.length > 0 && goodEver.size === 0;
+    if (epicBinding) {
+      const current = acceptEpicPublication(undefined, waitWallDeadline());
+      if (!current.ok) recoverEpic(current.reason);
+      if (current.progressed) epicProgress();
+      try { saveEpicWindow('timed_out'); } catch (error) { recoverEpic(error.message); }
+    }
     const parked = outage ? [] : recordOutcome(null, watch, goodEver);
     const reportSeen = lastSeen.size ? [...lastSeen.values()] : seen;
     const lines = parkLines(parked);
@@ -1204,7 +1437,11 @@ for (;;) {
           'Re-sync anyway — the board may have moved for other reasons — then decide whether to wait again.')
       + (lines ? `\n${lines}` : ''));
   }
-  const board = frontInterruptsWait();
+  const board = epicBinding ? acceptEpicPublication() : frontInterruptsWait();
+  if (epicBinding) {
+    if (!board.ok) recoverEpic(board.reason);
+    if (board.progressed) epicProgress();
+  }
   if (board.interrupted) {
     finish(
       { settled: null, interrupted: true, reason: board.reason, rounds,

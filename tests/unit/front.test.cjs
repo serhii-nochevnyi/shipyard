@@ -3027,4 +3027,70 @@ test('formatFront prints the refusal before any bucket, and ahead of the behind-
 });
 
 
+test('epic view preserves membership, same-phase evidence, global capacity and controller parks', () => {
+  const scriptDir = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
+  const { bindEpic, createRunController } = require(path.join(scriptDir, 'run-controller.cjs'));
+  const { authenticateEpicBinding, readEpicView, dependencyDigest } = require(path.join(scriptDir, 'front.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scriptDir, 'phase-dependencies.cjs'));
+  const { execFileSync } = require('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'front-epic-view-'));
+  const graphDir = path.join(root, '.planning', 'graph');
+  const original = os.userInfo;
+  try {
+    os.userInfo = () => ({ homedir: root });
+    execFileSync('git', ['-C', root, 'init', '-q']);
+    fs.mkdirSync(graphDir, { recursive: true });
+    const [ready, parked, child, parent, foreign, dispatched] =
+      ['T-55-01', 'T-55-02', 'T-55-03', 'T-55-04', 'T-56-01', 'T-56-02'];
+    const tickets = Object.fromEntries([ready, parked, child, parent, foreign, dispatched].map(id => [id, {
+      phase: Number(id.slice(2, 4)), branch: `ticket/${id}`, epic: `epic/${id.slice(2, 4)}`,
+    }]));
+    tickets[ready].declared_depends_on = [foreign];
+    tickets[child].declared_depends_on = [parent, foreign];
+    fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets }));
+    const controller = createRunController({ storeDir: path.join(graphDir, 'runs') });
+    const a = controller.beginEpic(bindEpic({ graphDir, phase: 55, membership: [ready, parked, child] }));
+    const b = controller.beginEpic(bindEpic({ graphDir, phase: 56 }));
+    controller.updateEpic(a.binding, cp => { cp.parks[parked] = { reason: 'needs a person' }; });
+    const projected = projectPhaseDependencies(tickets, new Set([a, b])).tickets;
+    const state = Object.fromEntries(Object.entries(projected).map(([id, ticket]) => [id, {
+      status: 'pending', ready: true, branch: ticket.branch,
+      dependency_mode: ticket.dependency_mode, dependency_epoch: ticket.dependency_epoch,
+      dependency_digest: dependencyDigest(ticket),
+    }]));
+    const head = 'c'.repeat(40);
+    for (const [id, pr] of [[child, 101], [parent, 102]]) Object.assign(state[id], {
+      status: 'pr-open', pr, repo: 'acme/widgets', head_sha: head, checks: checks(0, 1),
+    });
+    const published = { ok: true, state, metadata: { generated_at: new Date().toISOString() },
+      observation: { tickets: Object.fromEntries(Object.entries(state).map(([id, row]) => [id, {
+        status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null,
+      }])), scheduling: { maxConcurrentAgents: 1, mergeWithoutCi: false, dispatched: {
+        [dispatched]: { role: 'executor', at: new Date().toISOString(), agent_id: 'b-agent' },
+      } } }, front: { actionable: { execute: [foreign] }, waiting: {} }, overlay_changed: true };
+    const epicBinding = authenticateEpicBinding(graphDir, JSON.stringify(a.binding));
+    const read = (scope) => readEpicView({ graphDir, epicBinding, published, scope });
+    const first = read();
+    assert.equal(first.ok, true, first.reason);
+    assert.deepEqual(first.authorizedIds, [ready, parked, child]);
+    assert.deepEqual(first.observedIds, [ready, parked, child, parent]);
+    assert.deepEqual(first.front.actionable.execute, [ready]);
+    assert.deepEqual(first.front.parked.blocked, [parked]);
+    assert.equal(first.front.capacity.free, 0);
+    assert.deepEqual(first.waitTargets, [{ id: parent, pr: 102, repo: 'acme/widgets', head, via: [child] }]);
+    assert.deepEqual(read([child, parent, foreign]).authorizedIds, [child]);
+    const other = readEpicView({ graphDir, epicBinding: authenticateEpicBinding(graphDir, b.binding), published });
+    assert.deepEqual(other.front.actionable.execute, [foreign]);
+    assert.deepEqual(other.front.waiting.dispatched, [dispatched]);
+    state[foreign].status = 'merged';
+    published.observation.tickets[foreign].status = 'merged';
+    assert.equal(read().relevantDigest, first.relevantDigest);
+    state[child].dependency_epoch++;
+    assert.equal(read().code, 'RESYNC_REQUIRED');
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 done();
