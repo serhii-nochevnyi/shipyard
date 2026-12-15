@@ -45,7 +45,7 @@ const {
   timeoutFromEnv, withDeadlineLock,
 } = require(path.join(__dirname, 'command-runner.cjs'));
 const {
-  matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber,
+  matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber, validOid, verifiesPriorLandedPr,
 } = require(path.join(__dirname, 'ticket-pr-match.cjs'));
 const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
 const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
@@ -915,7 +915,21 @@ for (const [id, t] of Object.entries(tickets)) {
       && !openTicketPr && (!canonicalWork || before?.pr_branch === undefined)
       && priorIdentity
       && isImmutableLandedTicket(t, before, recorded, repo, integrationBranch)) {
-    state[id] = prev[id];
+    const cached = { ...before };
+    if (!validOid(cached.head_sha)) delete cached.head_sha;
+    if (controllerTickets.has(id) && repository && (!cached.head_sha || !cached.pr_binding)) {
+      listingStats.lookedUp += 1;
+      const observed = matchPositiveTicketPr({ ...matchOptions, prs, numberPrs: prForNumber(repo, recorded.number) });
+      const pr = observed?.pr;
+      if (verifiesPriorLandedPr(before, pr) && validOid(pr.headRefOid)) {
+        cached.head_sha = pr.headRefOid;
+        if (!cached.pr_binding) {
+          cached.pr_binding = { ticket: id, repo: repository, number: pr.number, branch: pr.headRefName };
+          cached.matched_by = observed.matchedBy;
+        }
+      }
+    }
+    state[id] = cached;
     skippedLanded.add(id);
     listingStats.skippedLanded += 1;
     continue;
@@ -970,6 +984,7 @@ for (const [id, t] of Object.entries(tickets)) {
     if (pr.state === 'MERGED') {
       entry.status = 'merged';
       entry.url = pr.url;
+      if (validOid(pr.headRefOid)) entry.head_sha = pr.headRefOid;
       const prior = prev[id];
       const mergeSha = mergeShaOf(pr)
         || (priorIdentity && prior.status === 'merged' && prior.pr === pr.number

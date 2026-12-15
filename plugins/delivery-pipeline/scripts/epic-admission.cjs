@@ -9,7 +9,10 @@ const { execFileSync } = require('node:child_process');
 const { withLock, lockDirFor, runReservedGit, sleepSync } = require('./lock.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, resourceKey, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, matchesPublicationHead } = require('./wait-events.cjs');
-const { authenticateEpicBinding, authenticateEpicObserver, graphEpicRecords, readEpicView, trackerJiraKey, trackerPolicyEnabled } = require('./front.cjs');
+const {
+  authenticateEpicBinding, authenticateEpicObserver, graphEpicRecords, readEpicView, successorHandoffDigest,
+  trackerJiraKey, trackerPolicyEnabled,
+} = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId } = require('./phase-dependencies.cjs');
 const { loadConfig } = require('./pipeline-config.cjs');
 const { repositoryIdentity, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
@@ -82,6 +85,7 @@ function candidateDigests({ graphDir, tickets, state, observation, ids }) {
       source: plans.get(row.plan),
       facts: [...relevant].sort().map(key => {
         const board = state[key];
+        const verifiedPr = verifiesPrBinding(board, key, board?.repo ?? board?.pr_binding?.repo);
         return [key, tickets[key], observation.tickets[key], board && {
           ready: board.ready, needs_pr: board.needs_pr, blocked_by: board.blocked_by,
           branch: board.branch, base: board.base, base_oid: board.base_oid,
@@ -90,7 +94,8 @@ function candidateDigests({ graphDir, tickets, state, observation, ids }) {
           merge_sha: board.merge_sha, merged_into: board.merged_into, epic_retired: board.epic_retired,
           integration_branch: board.integration_branch, dependency_epoch: board.dependency_epoch,
           dependency_digest: board.dependency_digest, repo_resolution: board.repo_resolution,
-          unverified_pr: board.unverified_pr, matched_by: board.matched_by,
+          unverified_pr: board.unverified_pr, verified_pr: verifiedPr,
+          matched_by: verifiedPr ? undefined : board.matched_by,
         }, Boolean(scheduling.drifted?.[key]), Boolean(scheduling.escalated?.[key]), scheduling.admission_eligibility?.[key]];
       }),
       policy: scheduling.admission_policy,
@@ -500,15 +505,16 @@ function remoteOid(ctx, repo, branch) {
 
 function resolveSelectedBase(ctx, facts, snapshot, repo) {
   const parent = facts.row.primary_parent;
-  const parentBoard = snapshot.published.state[parent];
+  const handoffDigest = successorHandoffDigest(snapshot.record, snapshot.published, parent, facts.id);
+  if (handoffDigest === undefined) hold('BASE_PROOF_REQUIRED', 'the parent handoff is not verified in the current publication');
   let handoff;
-  let handoffDigest;
-  if (parentBoard?.status === 'merged') {
+  if (handoffDigest !== null) {
     const controller = createRunController();
     const owner = controller.attachEpic(ctx.graphDir, ctx.binding);
     handoff = controller.readMergeHandoff(owner, parent, facts.id);
-    if (!handoff) hold('BASE_PROOF_REQUIRED', 'the merged parent has no verified handoff for this child');
-    handoffDigest = digest(handoff);
+    if (!handoff || digest(handoff) !== handoffDigest) {
+      hold('BASE_PROOF_REQUIRED', 'the verified handoff no longer matches the current publication');
+    }
     const carrier = Object.entries(snapshot.tickets).find(([id, row]) =>
       String(row.phase) === String(facts.row.phase) && row.repo === facts.row.repo
         && snapshot.published.state[id]?.status === 'pr-open'
@@ -538,7 +544,7 @@ function resolveSelectedBase(ctx, facts, snapshot, repo) {
     try { git(repo.root, ['merge-base', '--is-ancestor', handoff.landingOid, base.oid], ctx.env); }
     catch { hold('BASE_ANCESTRY_MISMATCH', 'the selected base no longer contains the verified landing'); }
   }
-  return { ...base, handoff_digest: handoffDigest ?? null };
+  return { ...base, handoff_digest: handoffDigest };
 }
 
 function pickBase(ctx, facts, snapshot, repo) {
@@ -669,8 +675,8 @@ function checkedSelectedBase(ctx, entry, snapshot, facts) {
 }
 
 function handoffMatches(base, snapshot, facts) {
-  const handoff = snapshot.record.checkpoint.handoff[facts.row.primary_parent];
-  return !base.handoff_digest || Boolean(handoff && digest(handoff) === base.handoff_digest);
+  const expected = successorHandoffDigest(snapshot.record, snapshot.published, facts.row.primary_parent, facts.id);
+  return expected !== undefined && expected === (base.handoff_digest ?? null);
 }
 
 function resolveClaimBase(input) {
@@ -694,10 +700,13 @@ function resolveClaimBase(input) {
   }
   const selected = resolveSelectedBase(ctx, facts, snapshot, repo);
   const { inherited, ...expected } = entry.base;
-  if (digest(selected) !== digest(expected) || !trackingMatches(ctx, repo, entry.base)) {
+  if (digest(selected) !== digest(expected)) {
     hold('BASE_MOVED', 'the worktree helper no longer observes the claimed base and dependencies');
   }
-  withView(ctx, subject, { relaxedTracker: true });
+  withView(ctx, current => {
+    subject(current);
+    if (!trackingMatches(ctx, repo, entry.base)) hold('BASE_MOVED', 'the claimed tracking base or dependencies moved');
+  }, { relaxedTracker: true });
   return { graph_dir: ctx.graphDir, ...selected, inherited };
 }
 
@@ -719,9 +728,10 @@ async function prepare(input, options = {}) {
       const facts = candidate(ctx, snapshot, entry.ticket);
       const claim = checkReservation(ctx, snapshot, current);
       if (granted || current.status !== 'claimed' || !sameCandidate(current, facts, snapshot)
-          || !snapshot.view.front.actionable.execute.includes(entry.ticket)) {
+          || !snapshot.view.front.actionable.execute.includes(entry.ticket) || !handoffMatches(current.base, snapshot, facts)) {
         hold('RECONCILE_REQUIRED', 'the claimed preparation must be reconciled before retry');
       }
+      if (!trackingMatches(ctx, repo, current.base)) hold('BASE_MOVED', 'the claimed tracking base or dependencies moved');
       granted = true;
       return { granted, claim };
     }, { relaxedTracker: true }) };
@@ -747,10 +757,12 @@ async function prepare(input, options = {}) {
     return withView(ctx, snapshot => {
       const current = attemptFor(snapshot, entry.attempt);
       checkReservation(ctx, snapshot, current);
-      if (!sameCandidate(current, candidate(ctx, snapshot, current.ticket), snapshot) || current.status !== 'claimed'
-          || !snapshot.view.front.actionable.execute.includes(current.ticket)) {
+      const facts = candidate(ctx, snapshot, current.ticket);
+      if (!sameCandidate(current, facts, snapshot) || current.status !== 'claimed'
+          || !snapshot.view.front.actionable.execute.includes(current.ticket) || !handoffMatches(current.base, snapshot, facts)) {
         hold('CANDIDATE_CHANGED', 'the candidate changed during setup');
       }
+      if (!trackingMatches(ctx, repo, current.base)) hold('BASE_MOVED', 'the claimed tracking base or dependencies moved');
       current.head = head;
       current.status = 'setup';
       return { claim: current.attempt, status: current.status, worktree: current.worktree, graph_dir: ctx.graphDir, base };
@@ -783,6 +795,7 @@ function advanceSuccessor(input, stage, options = {}, effect) {
       hold('NOT_ACTIONABLE', 'the prepared successor no longer has a current execution duty');
     }
     if (entry.tracker.nonce !== current.tracker.nonce) hold('TRACKER_STALE', 'the stage proof changed during prepare');
+    if (!trackingMatches(ctx, current.checkout, current.base)) hold('BASE_MOVED', 'the claimed tracking base or dependencies moved');
     if (checkWorktree(ctx, current) !== current.head || !handoffMatches(current.base, snapshot, facts)) {
       hold('WORKTREE_CHANGED', 'the pinned worktree or merge handoff changed');
     }
@@ -1173,6 +1186,7 @@ function advanceDispatch(input, options = {}) {
         const facts = candidate(ctx, snapshot, entry.ticket);
         checkStage(entry, 'native', facts, snapshot);
         if (!snapshot.view.front.actionable.execute.includes(entry.ticket)) hold('NOT_ACTIONABLE', 'the successor is no longer actionable');
+        if (!trackingMatches(ctx, entry.checkout, entry.base)) hold('BASE_MOVED', 'the claimed tracking base or dependencies moved');
         if (checkWorktree(ctx, entry) !== entry.head || !handoffMatches(entry.base, snapshot, facts)) {
           hold('WORKTREE_CHANGED', 'the pinned worktree or merge handoff changed');
         }

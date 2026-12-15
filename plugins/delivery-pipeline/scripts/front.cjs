@@ -540,6 +540,7 @@ function computeFront(tickets, state, opts = {}) {
   const parked = { blocked: [], done: [] };
   const why = {};
   let trackerBlockedCount = 0;
+  let handoffBlocked = false;
   // Which parent each `waiting.parent` child is held behind. The FRONT decides
   // who that is, so `ci-wait.cjs` can watch the parent's pipeline without
   // re-deriving graph semantics from tickets.json — the board is the one place
@@ -852,6 +853,12 @@ function computeFront(tickets, state, opts = {}) {
     }
 
     // pending
+    if (opts.heldSuccessors?.has(id)) {
+      handoffBlocked = true;
+      parked.blocked.push(id);
+      why[id] = `waiting for a verified and published merge handoff from ${t.primary_parent}`;
+      continue;
+    }
     if (s.ready) {
       if (configInvalid) {
         trackerBlockedCount += 1;
@@ -922,7 +929,7 @@ function computeFront(tickets, state, opts = {}) {
   // can conclude that there is no executable work.
   const fixpoint = !configInvalid && actionableCount === 0 && waiting.ci.length === 0
     && waiting.dispatched.length === 0 && waiting.parent.length === 0
-    && trackerBlockedCount === 0;
+    && trackerBlockedCount === 0 && !handoffBlocked;
   // What a wave may take NOW. The cap is a TRUNCATION of the order below, never
   // a filter: nothing is moved out of `actionable`, and that is what keeps the
   // fixpoint honest without touching its formula — `actionable_count` is
@@ -1706,6 +1713,7 @@ const { repositoryIdentity } = require('./architecture-target.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey: storeEpicKey, digest } = require('./run-store.cjs');
 const { normalizeTicketId, samePhase, projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
+const { validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
 const epicBindings = new WeakMap();
 
@@ -1805,6 +1813,27 @@ function dependencyDigest(ticket) {
   return digest([ticket.branch, ticket.epic, ticket.repo ?? null, ticket.depends_on, ticket.primary_parent]);
 }
 
+// @contract: undefined holds the successor; null admits ordinary stacking without a handoff.
+function successorHandoffDigest(record, published, parent, child) {
+  if (!parent) return null;
+  const board = published.state[parent];
+  const handoff = record.checkpoint.handoff[parent];
+  const committed = published.observation.scheduling?.admission_eligibility?.[child]?.handoff;
+  if (!handoff && !committed && board?.status !== 'merged') return null;
+  const member = record.members.find(entry => entry.ticket === parent);
+  if (handoff?.status !== 'verified' || board?.status !== 'merged'
+      || member?.repository !== `github:${handoff.repository}` || member.epic !== `refs/heads/${handoff.epic}`
+      || !verifiesPrBinding(board, parent, handoff.repository)
+      || handoff.parent?.ticket !== parent || handoff.parent.number !== board.pr
+      || handoff.parent.branch !== board.pr_binding.branch || !validOid(board.head_sha)
+      || handoff.parent.headOid !== board.head_sha || !validOid(board.merge_sha)
+      || handoff.landingOid !== board.merge_sha || handoff.target !== board.merged_into
+      || !handoff.target || handoff.targetRef !== `refs/remotes/origin/${handoff.target}` || !validOid(handoff.targetOid)
+      || handoff.children?.[child]?.status !== 'absent' || handoff.childBases?.[child] !== handoff.target) return undefined;
+  const expected = digest(handoff);
+  return expected === committed ? expected : undefined;
+}
+
 function updateEpicWait(epicBinding, watched, update, lockWaitMs) {
   if (!(lockWaitMs > 0)) throw epicError('STATE_LOCK_FAILED', 'the wait checkpoint deadline has expired');
   const context = epicContext(epicBinding, epicBinding.graph_dir);
@@ -1849,7 +1878,7 @@ function epicWaitTargets(front, state, scoped = false, allowed) {
 function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = false } = {}) {
   try {
     const context = epicContext(epicBinding, graphDir);
-    const anchor = context.mode === 'legacy' ? context.store.readPublicationHead() : null;
+    const anchor = context.mode === 'legacy' || published === undefined ? context.store.readPublicationHead() : null;
     const facts = published === undefined
       ? stateLocked ? require('./wait-events.cjs').readPublishedUnlocked(graphDir) : readPublished({ graphDir })
       : published;
@@ -1858,7 +1887,8 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
     if (!Number.isFinite(Date.parse(generatedAt || '')) || !facts.observation?.tickets || !facts.state) {
       throw epicError('RESYNC_REQUIRED', 'committed epic publication is incomplete');
     }
-    const records = context.store.read().epics || {};
+    const stored = context.store.read();
+    const records = stored.epics || {};
     const { record, shared } = checkEpicOwner(context, records);
     const legacy = record.mode === 'legacy';
     if (legacy && (published !== undefined || !matchesPublicationHead(graphDir, anchor))) {
@@ -1927,9 +1957,24 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
     const parks = Object.entries(record.checkpoint.parks).filter(([id, park]) =>
       state[id]?.status !== 'merged' && (!park?.head_sha || park.head_sha === state[id]?.head_sha)
       && (!park?.fingerprint || park.fingerprint === fingerprint(state[id] || {})));
+    const heldSuccessors = new Set();
+    if (!legacy) {
+      let handoffPublicationAnchored;
+      for (const id of authorizedIds) {
+        if (state[id].status !== 'pending') continue;
+        const parent = projection.tickets[id].primary_parent;
+        const proof = successorHandoffDigest(record, facts, parent, id);
+        if (proof === null) continue;
+        if (proof !== undefined) {
+          handoffPublicationAnchored ??= (published !== undefined || anchor?.metadata_digest === stored.publication_head?.metadata_digest)
+            && matchesPublicationHead(graphDir, stored.publication_head);
+        }
+        if (proof === undefined || !handoffPublicationAnchored) heldSuccessors.add(id);
+      }
+    }
     const front = computeFront(projection.tickets, legacy ? facts.state : state, { ...scheduling,
       ...(legacy ? { dispatched: activeDispatches(root, facts.state) } : {}),
-      parked: parks.map(([id]) => id), ownedTickets: authorizedIds });
+      parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors });
     const targetKeys = new Set(record.targets.map(target => digest(target)));
     const pendingReruns = Object.entries(shared.reruns || {}).filter(([, claim]) => claim.status === 'claimed'
       && claim.scope && storeEpicKey(claim.scope) === context.key && authorizedIds.includes(claim.ticket));
@@ -1955,7 +2000,7 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
 
 module.exports = {
   computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
-  updateEpicWait, epicWaitTargets, dependencyDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
+  updateEpicWait, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
   // reads: one key function, so a phase's epic cannot be filed under one name
   // and looked up under another.

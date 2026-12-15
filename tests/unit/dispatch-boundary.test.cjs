@@ -3315,7 +3315,7 @@ test('epic claim rejects upgraded legacy ingress before a native effect', () => 
   }
 });
 
-function publishNativeFixture(graphDir, tickets, state, epoch) {
+function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibility) {
   const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
   const { candidateDigests, policyFingerprint } = script('epic-admission');
   const { createGraphRunStore } = script('run-store');
@@ -3330,6 +3330,7 @@ function publishNativeFixture(graphDir, tickets, state, epoch) {
       dependency_digest: script('run-store').digest([row.branch, row.epic, row.repo ?? null, row.depends_on, row.primary_parent]) });
   }
   const schedule = { admission_policy: policyFingerprint(config), maxConcurrentAgents: config.max_concurrent_agents };
+  if (admissionEligibility) schedule.admission_eligibility = admissionEligibility;
   const observation = { scheduling: schedule, tickets: Object.fromEntries(ids.map(id => [id, {
     status: state[id].status, pr: state[id].pr || null, head: state[id].head_sha || null,
   }])) };
@@ -3413,7 +3414,7 @@ async function prepareNativeFixture(tmp, runtime, landing, { guardOnly = false, 
   const { bindEpic, createRunController } = script('run-controller');
   const controller = createRunController({ leaseTtlMs: 120000 });
   const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 55 }));
-  if (landing) controller.updateEpic(binding, cp => {
+  const verified = landing && controller.updateEpic(binding, cp => {
     cp.handoff[parent] = {
       status: 'verified', outcome: 'external', repository: prRepo, epic: epicBranch,
       parent: { ticket: parent, number: 31, branch: renamedParent, headOid: oid },
@@ -3422,7 +3423,10 @@ async function prepareNativeFixture(tmp, runtime, landing, { guardOnly = false, 
       children: { [ticket]: { status: 'absent' } }, childBases: { [ticket]: carrierBranch },
     };
   });
-  publishNativeFixture(graphDir, tickets, state, binding.epoch);
+  const admissionEligibility = verified
+    ? { [ticket]: { parked: false, handoff: script('run-store').digest(verified.checkpoint.handoff[parent]) } }
+    : undefined;
+  publishNativeFixture(graphDir, tickets, state, binding.epoch, admissionEligibility);
   script('lock').transitionGitGuard(root, facts => ({
     ...facts, intakeClosed: true, inventoryComplete: true, processes: [],
   }));
