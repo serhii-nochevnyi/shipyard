@@ -1233,7 +1233,7 @@ function epicDispatchFixture(root) {
   return { a, b, state, base, graphDir, ownerA, ownerB };
 }
 
-function publishEpicFixture(root, graphDir, tickets, state, store) {
+function publishEpicFixture(root, graphDir, tickets, state, store, admissionEligibility) {
   const { candidateDigests, policyFingerprint } = require('../../plugins/delivery-pipeline/scripts/epic-admission.cjs');
   const wait = require('../../plugins/delivery-pipeline/scripts/wait-events.cjs');
   const config = require('../../plugins/delivery-pipeline/scripts/pipeline-config.cjs').loadConfig(root).config;
@@ -1242,6 +1242,7 @@ function publishEpicFixture(root, graphDir, tickets, state, store) {
       [id, { head: row.head_sha ?? null, pr: row.pr ?? null, status: row.status, base: row.base }])),
     scheduling: { maxConcurrentAgents: config.max_concurrent_agents, admission_policy: policyFingerprint(config) },
   };
+  if (admissionEligibility) observation.scheduling.admission_eligibility = admissionEligibility;
   observation.admission = wait.candidateRevisions(null, candidateDigests({
     graphDir, tickets, state, observation, ids: Object.keys(tickets),
   }));
@@ -1562,12 +1563,12 @@ for (const landed of [false, true]) {
         tickets: { [child]: { ...declared[child], branch: 'ticket/unrelated' } },
       });
       const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
-      const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+      const { createGraphRunStore, digest } = require(path.join(scripts, 'run-store.cjs'));
       const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
       const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
       const controller = createRunController({ leaseTtlMs: 120_000 });
       const owner = controller.beginEpic(bindEpic({ graphDir, phase: 1 }));
-      if (landed) controller.updateEpic(owner.binding, checkpoint => {
+      const verified = landed && controller.updateEpic(owner.binding, checkpoint => {
         checkpoint.handoff[parent] = {
           status: 'verified', outcome: 'external', repository: 'acme/foreign', epic, intentId: 'original-merge',
           parent: { ticket: parent, number: 30, branch: renamed, headOid: pinned },
@@ -1593,7 +1594,10 @@ for (const landed of [false, true]) {
       const selected = landed ? carrier : renamed;
       Object.assign(state[child], { status: 'pending', ready: true, base: selected, base_oid: pinned,
         cascade_merge: [carrier], epic });
-      publishEpicFixture(planning, graphDir, tickets, state, store);
+      const admissionEligibility = verified
+        ? { [child]: { parked: false, handoff: digest(verified.checkpoint.handoff[parent]) } }
+        : undefined;
+      publishEpicFixture(planning, graphDir, tickets, state, store, admissionEligibility);
       const { transitionGitGuard } = require(path.join(scripts, 'lock.cjs'));
       assert.equal(transitionGitGuard(checkout, facts =>
         ({ ...facts, intakeClosed: true, inventoryComplete: true, processes: [] })).mode, 'active');
