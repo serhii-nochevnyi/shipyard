@@ -294,8 +294,10 @@ node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action base-merge --graph <gr
 Sentinel verifies the live ticket PR and registered worktree. The repair takes the
 base's edition for undeclared paths and leaves conflicts in declared paths for the
 current fixer. Edit those paths in the bound worktree and resume the same duty.
-Sentinel verifies the clean result, publishes it as a fast-forward, reinitializes
-reviewers and records the confirmed head before returning to CI wait.
+Sentinel verifies the clean result and publishes it as a fast-forward. After
+confirming the new PR head and reinitializing reviewers, `sentinel.cjs` owns the
+`log-event.cjs base_merge` invocation that records the confirmed head before
+returning to CI wait.
 
 If the command was interrupted, use `sentinel.cjs act <T> --action reconcile
 --graph <graph> --duty <id>` before requesting publication again. A cascade uses the
