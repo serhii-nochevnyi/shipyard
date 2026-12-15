@@ -2342,6 +2342,12 @@ function effectProcessPresent(pid) {
   }
 }
 
+function effectGroupAbsent(group) {
+  try { process.kill(-group, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
 function runEffectCommand(file, args, { cwd, env, authorize, grant,
   deadline = file === 'gh' ? Date.now() + timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000) : null } = {}) {
   const timeoutError = () => Object.assign(new Error('effect command deadline reached; reconcile the reserved effect'),
@@ -2349,31 +2355,61 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
   if (deadline !== null && (!Number.isSafeInteger(deadline) || deadline <= Date.now())) {
     return Promise.reject(timeoutError());
   }
+  // @invariant: the deadline monitor stays outside the registered group so it can observe the group's exit.
+  const monitor = `
+    const [group, deadline] = process.argv.slice(1).map(Number);
+    const groupAbsent = ${effectGroupAbsent.toString()};
+    const poll = () => {
+      if (groupAbsent(group)) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        try { process.kill(-group, 'SIGKILL'); } catch {}
+        return;
+      }
+      setTimeout(poll, Math.min(50, remaining));
+    };
+    poll();
+    process.send('armed', () => { if (process.connected) process.disconnect(); });
+  `;
   // @contract: the detached group waits for durable registration and stays observable after the dispatcher exits.
   const worker = `
     process.once('disconnect', () => process.exit(1));
     process.once('message', ({ file, args, grant, deadline }) => {
-      // @invariant: the group leader enforces the deadline after dispatcher exit.
-      const terminate = () => process.kill(-process.pid, 'SIGKILL');
-      const timer = deadline === null ? null : setTimeout(terminate, Math.max(0, deadline - Date.now()));
-      if (grant) {
-        try {
-          const controller = require(${JSON.stringify(__filename)}).createRunController();
-          const owner = controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
-          controller.authorizeEffectCommand(owner, grant.id, grant.action, grant.runner, { observe: grant.observe });
-        } catch (error) {
-          console.error(error.message);
-          process.exit(1);
+      const { spawn } = require('node:child_process');
+      const start = () => {
+        if (grant) {
+          try {
+            const controller = require(${JSON.stringify(__filename)}).createRunController();
+            const owner = controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
+            controller.authorizeEffectCommand(owner, grant.id, grant.action, grant.runner, { observe: grant.observe });
+          } catch (error) {
+            console.error(error.message);
+            process.exit(1);
+          }
         }
-      }
-      if (deadline !== null && Date.now() >= deadline) return terminate();
-      process.removeAllListeners('disconnect');
-      const command = require('node:child_process').spawn(file, args, { stdio: 'inherit' });
-      command.once('error', error => console.error(error.message));
-      command.once('close', status => {
-        clearTimeout(timer);
-        process.exitCode = status ?? 1;
-        if (process.connected) process.disconnect();
+        if (deadline !== null && Date.now() >= deadline) process.exit(1);
+        process.removeAllListeners('disconnect');
+        const command = spawn(file, args, { stdio: 'inherit' });
+        command.once('error', error => console.error(error.message));
+        command.once('close', status => {
+          process.exitCode = status ?? 1;
+          if (process.connected) process.disconnect();
+        });
+      };
+      if (deadline === null) return start();
+      const watchdog = spawn(process.execPath, ['-e', ${JSON.stringify(monitor)}, String(process.pid), String(deadline)],
+        { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      let armed = false;
+      watchdog.once('error', error => {
+        console.error(error.message);
+        if (!armed) process.exit(1);
+      });
+      watchdog.once('disconnect', () => { if (!armed) process.exit(1); });
+      watchdog.once('message', message => {
+        if (message !== 'armed') return;
+        armed = true;
+        watchdog.unref();
+        start();
       });
     });
   `;
@@ -2386,15 +2422,20 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
     let failure;
     let timer;
     let cleanup;
+    let groupPoll;
     let closed = false;
     let groupGone = false;
     let finished = false;
-    const groupPresent = () => Boolean(!groupGone && child.pid && effectProcessPresent(-child.pid));
+    const groupPresent = () => {
+      if (!groupGone && child.pid) groupGone = effectGroupAbsent(child.pid);
+      return Boolean(child.pid && !groupGone);
+    };
     const finish = (status, signal) => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       clearTimeout(cleanup);
+      clearTimeout(groupPoll);
       const stdout = Buffer.concat(chunks.stdout).toString('utf8');
       const stderr = Buffer.concat(chunks.stderr).toString('utf8');
       const quiescent = closed && !groupPresent();
@@ -2426,11 +2467,16 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
       });
     }
     child.on('error', error => { failure ||= error; });
-    child.once('exit', () => { groupGone = !groupPresent(); });
+    child.once('exit', groupPresent);
+    const settleClosed = (status, signal) => {
+      const expired = deadline !== null && Date.now() >= deadline;
+      if (expired && failure?.code !== 'ETIMEDOUT') failure = timeoutError();
+      if (deadline === null || !groupPresent()) finish(status, signal);
+      else if (!expired) groupPoll = setTimeout(settleClosed, 25, status, signal);
+    };
     child.once('close', (status, signal) => {
       closed = true;
-      if (deadline !== null && Date.now() >= deadline && failure?.code !== 'ETIMEDOUT') failure = timeoutError();
-      if (deadline === null || !groupPresent()) finish(status, signal);
+      settleClosed(status, signal);
     });
     try {
       if (!child.pid) throw new Error('effect command supervisor failed to start');
