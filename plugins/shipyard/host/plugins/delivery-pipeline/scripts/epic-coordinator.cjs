@@ -361,7 +361,8 @@ async function worker(request, info, grant, dependencies) {
     ownerId,
     leaseTtlMs: Math.min(MAX_LEASE_MS, 2 * limits.retry_timeout_ms + 2 * limits.poll_ms + 2 * AUTHORITY_TIMEOUT_MS),
     reconcileEpic(view) {
-      if (!proof || view.owner.epoch !== proof.epoch || view.owner.lease_id !== proof.lease_id || view.reason !== proof.reason
+      if (!proof || Date.now() >= proof.deadline || view.owner.epoch !== proof.epoch
+          || view.owner.lease_id !== proof.lease_id || view.reason !== proof.reason || view.mode !== proof.mode
           || digest(view.checkpoint) !== proof.checkpoint_sha256
           || (view.reason === 'takeover' && (view.owner.expires_at > Date.now()
             || ownerDisposition(view, dependencies.identifyProcess) !== 'dead'))) return null;
@@ -382,13 +383,20 @@ async function worker(request, info, grant, dependencies) {
   }
 
   const startup = Math.min(request.startupUntil, Date.now() + limits.startup_timeout_ms, limits.expires_at);
-  const cutover = await actual.inventory({ view: initial, reason: initial.owner ? 'takeover' : 'start', deadline: startup });
-  runtime.requireInventory(cutover, info, initial, initial.owner ? 'takeover' : 'start', startup);
-  function proofFor(view, evidence, reason) {
+  function proofFor(view, inventory, deadline) {
     return {
       owner_quiescent: true, local_effects_accounted: true, lease_id: view.owner.lease_id,
-      epoch: view.owner.epoch, reason, checkpoint_sha256: digest(view.checkpoint), evidence,
+      epoch: view.owner.epoch, mode: view.mode, reason: inventory.reason,
+      checkpoint_sha256: digest(view.checkpoint), deadline, evidence: inventory.evidence,
     };
+  }
+  function confirmInventory(view, inventory, reason, deadline) {
+    const current = readView(controller, info);
+    if (current.mode !== view.mode || current.owner?.lease_id !== view.owner?.lease_id
+        || current.owner?.epoch !== view.owner?.epoch || digest(current.checkpoint) !== digest(view.checkpoint)) {
+      throw refusal('cutover', 'cutover_inventory_changed', 'reinventory_local_and_shared_effects');
+    }
+    return runtime.requireInventory(inventory, info, current, reason, deadline);
   }
   function currentApproval(deadline) {
     const currentInfo = resolveScope(scope.graph_dir, scope.phase, { cwd: info.root, deadline });
@@ -396,12 +404,22 @@ async function worker(request, info, grant, dependencies) {
     if (current.digest !== grant.digest) throw refusal('protected_approval', 'approval_moved', 'explicitly_review_changed_approval');
     return current;
   }
-  currentApproval(startup);
+  function confirmCutoverApproval(observed) {
+    const current = currentApproval(startup);
+    if (current.integrationOid !== observed.integrationOid) {
+      throw refusal('protected_approval', 'integration_ref_moved', 'reread_protected_approval');
+    }
+    return current;
+  }
+  const reason = initial.owner ? 'takeover' : 'start';
+  const cutover = await actual.inventory({ view: initial, grant, reason, deadline: startup });
+  let approval = confirmCutoverApproval(grant);
+  confirmInventory(initial, cutover, reason, startup);
   if (initial.owner) {
     if (ownerDisposition(initial, dependencies.identifyProcess) !== 'dead') {
       throw refusal('epic_owner', 'predecessor_not_quiescent', 'verify_previous_process_group');
     }
-    proof = proofFor(initial, cutover.evidence, 'takeover');
+    proof = proofFor(initial, cutover, startup);
   }
   const acquired = requireView(controller.begin({ mode: 'draining', targets: cutover.targets }), info);
   const binding = acquired.binding;
@@ -414,7 +432,6 @@ async function worker(request, info, grant, dependencies) {
   const epoch = binding.epoch;
   let readiness = false;
   let intake = false;
-  let approval = grant;
   const renewal = outcome => controller.update(binding, checkpoint => {
     checkpoint.recovery.coordinator = {
       enrollment_id: request.enrollmentId, grant_digest: grant.digest, integration_oid: approval.integrationOid,
@@ -435,27 +452,18 @@ async function worker(request, info, grant, dependencies) {
     renewal({ kind: 'waiting', reason: 'cutover_pending' });
     let draining = readView(controller, info);
     if (draining.mode === 'legacy') {
-      currentApproval(startup);
+      approval = currentApproval(startup);
       controller.setMode(binding, 'draining');
       draining = readView(controller, info);
     }
-    const activation = await actual.inventory({ view: draining, binding, reason: 'activate', deadline: startup });
-    runtime.requireInventory(activation, info, draining, 'activate', startup);
-    const activationHold = readCurrentApproval(startup);
-    if (activationHold) {
-      renewal(activationHold);
-      return activationHold;
-    }
-    const beforeActivation = readView(controller, info);
-    if (!['active', 'draining'].includes(beforeActivation.mode)) {
+    if (!['active', 'draining'].includes(draining.mode)) {
       throw refusal('cutover', 'cutover_mode_unavailable', 'finish_existing_rollback');
     }
-    if (digest(beforeActivation.checkpoint) !== digest(draining.checkpoint)
-        || beforeActivation.owner.lease_id !== draining.owner.lease_id) {
-      throw refusal('cutover', 'cutover_inventory_changed', 'reinventory_local_and_shared_effects');
-    }
-    if (beforeActivation.mode !== 'active') {
-      proof = proofFor(beforeActivation, activation.evidence, 'activate');
+    const activation = await actual.inventory({ view: draining, binding, grant: approval, reason: 'activate', deadline: startup });
+    approval = confirmCutoverApproval(approval);
+    confirmInventory(draining, activation, 'activate', startup);
+    if (draining.mode !== 'active') {
+      proof = proofFor(draining, activation, startup);
       controller.setMode(binding, 'active');
     }
     readiness = true;
@@ -496,16 +504,17 @@ async function worker(request, info, grant, dependencies) {
       const outcome = snapshotHold || loop.outcome(await runIteration({ kind: 'epic', scope, epoch,
         deadline, poll_ms: limits.poll_ms, wakes: loop.wakes }, loop.ports));
       if (stoppedAt !== null) {
-        const settlement = await loop.drain(outcome);
+        const settlement = await loop.drain(outcome, approval);
         if (settlement?.ready) {
           const active = readView(controller, info);
           runtime.requireInventory(settlement.inventory, info, active, 'rollback', deadline);
           if (active.mode === 'active') controller.setMode(binding, 'rollback');
           const rollback = readView(controller, info);
-          const completed = await actual.inventory({ view: rollback, binding, reason: 'rollback-complete', deadline });
-          runtime.requireInventory(completed, info, rollback, 'rollback-complete', deadline);
-          proof = proofFor(rollback, completed.evidence, 'rollback-complete');
+          const completed = await actual.inventory({ view: rollback, binding, grant: approval, reason: 'rollback-complete', deadline });
+          confirmInventory(rollback, completed, 'rollback-complete', deadline);
+          proof = proofFor(rollback, completed, deadline);
           controller.setMode(binding, 'legacy');
+          readiness = false;
           renewal({ kind: 'withdrawn', reason: approvalHold.reason });
           return approvalHold;
         }
@@ -575,17 +584,25 @@ async function client(request, info, grant, dependencies, controller) {
   try {
     while (Date.now() < startupUntil) {
       const view = readView(controller, info);
+      const staleInventory = earlyHold?.reason === 'cutover_inventory_changed';
+      if (staleInventory && request.verb === 'resume') return earlyHold;
       const winner = attachment(view, grant, identify);
-      if (winner) return { ...winner, kind: child?.pid === winner.owner.pid ? 'started' : 'attached' };
+      if (winner) {
+        if (child?.pid === winner.owner.pid) return { ...winner, kind: 'started' };
+        if (request.verb === 'start') return { ...winner, kind: 'attached' };
+        return hold('epic_owner', 'predecessor_not_quiescent', 'verify_previous_process_group', { owner: winner.owner });
+      }
       const row = view.owner && coordinatorRecovery(view);
       if (row && view.owner?.pid === child?.pid && row.intake === false && row.outcome?.kind === 'hold') {
         return { ...safeOutcome(row.outcome), owner: outcomeFor(view, identify).owner };
       }
-      if (earlyHold) return earlyHold;
-      if (row?.ready && row.grant_digest !== grant.digest) return hold('epic_owner', 'owner_grant_mismatch', 'inspect_current_enrolled_owner');
+      if (earlyHold && !staleInventory) return earlyHold;
+      if (!earlyHold && row?.ready && row.grant_digest !== grant.digest) {
+        return hold('epic_owner', 'owner_grant_mismatch', 'inspect_current_enrolled_owner');
+      }
       await delay(Math.min(50, Math.max(1, startupUntil - Date.now())));
     }
-    return hold('epic_owner', 'owner_readiness_unconfirmed', 'inspect_scoped_status');
+    return earlyHold || hold('epic_owner', 'owner_readiness_unconfirmed', 'inspect_scoped_status');
   } finally {
     child?.stdio[3].destroy();
   }
@@ -602,6 +619,13 @@ async function main(argv, options = {}) {
     request = parseArgs(argv, true);
     const deadline = request.verb === '_worker' ? request.startupUntil : Date.now() + AUTHORITY_TIMEOUT_MS;
     info = resolveScope(request.graphDir, request.phase, { cwd: process.cwd(), deadline });
+    if (request.verb === '_worker') {
+      const grant = authenticate(info, request.enrollmentId, dependencies, deadline);
+      if (grant.digest !== request.expectedGrant || Date.now() >= deadline) {
+        throw refusal('protected_approval', 'startup_approval_changed', 'reprobe_current_enrollment');
+      }
+      return { scope: info.scope, ...await worker(request, info, grant, dependencies) };
+    }
     const controller = makeController(info, dependencies, {});
     if (request.verb === 'status') return { scope: info.scope, ...outcomeFor(readView(controller, info), dependencies.identifyProcess) };
     const grant = authenticate(info, request.enrollmentId, dependencies, deadline);
@@ -612,12 +636,6 @@ async function main(argv, options = {}) {
       integration_branch: grant.branch, capabilities };
     if (request.verb === 'probe' || blocked) return { ...authority, ...(blocked
       ? hold(blocked.capability, blocked.reason, blocked.next_observation) : { kind: 'supported' }) };
-    if (request.verb === '_worker') {
-      if (grant.digest !== request.expectedGrant || Date.now() >= deadline) {
-        throw refusal('protected_approval', 'startup_approval_changed', 'reprobe_current_enrollment');
-      }
-      return { scope: info.scope, ...await worker(request, info, grant, dependencies) };
-    }
     return { ...authority, ...await client(request, info, grant, dependencies, controller) };
   } catch (error) {
     if (request?.verb === 'probe' && info && error.epicHold?.reason === 'epic_controller_unavailable') {

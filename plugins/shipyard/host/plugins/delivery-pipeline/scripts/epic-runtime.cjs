@@ -16,6 +16,11 @@ const OID = /^[a-f0-9]{40}$/;
 const ATTEMPT = /^(?:successor|guard|duty)-[a-f0-9-]{36}$/;
 const DISPATCH = /^dd-[a-f0-9-]{36}$/;
 const AGGREGATE_EFFECTS = ['aggregate-create', 'aggregate-ready'];
+const CUTOVER_SCHEMA = 'shipyard.protected-epic-cutover.v1';
+const CUTOVER_EVIDENCE = ['local_effects_sha256', 'shared_effects_sha256', 'writers_sha256', 'targets_sha256'];
+const CUTOVER_OPERATION = {
+  start: 'observe', takeover: 'observe', activate: 'drain', rollback: 'drain', 'rollback-complete': 'drain',
+};
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const ordered = value => Array.isArray(value) ? value.map(ordered) : object(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
@@ -191,13 +196,16 @@ function capability(capability, state, reason, next_observation, blocks_start = 
 }
 
 function probeCapabilities(seams) {
-  const restart = exact(seams.restart, ['createRestart', 'rolloutProof']);
+  const cutover = seams.restart?.protectedCutover;
+  const compatible = cutover?.schema === CUTOVER_SCHEMA && exact(cutover, ['observe', 'drain']);
   const candidate = (key, present, next) => [key, capability(key, present ? 'unproven' : 'unavailable',
     present ? key + '_behavior_unproven' : key + '_unavailable', next)];
   return Object.fromEntries([
     ['epic_controller', capability('epic_controller', 'proven', 'controller_contract_available', 'read_scoped_owner')],
-    ['cutover', capability('cutover', restart ? 'unproven' : 'unavailable',
-      restart ? 'cutover_inventory_unproven' : 'cutover_inventory_unavailable', 'qualify_phase_55_inventory_drain_and_protection', true)],
+    ['cutover', compatible
+      ? capability('cutover', 'unproven', 'cutover_requires_worker_inventory', 'verify_scoped_protected_inventory_in_worker')
+      : capability('cutover', 'unavailable', seams.restart ? 'cutover_inventory_incompatible' : 'cutover_inventory_unavailable',
+        'install_and_qualify_protected_epic_cutover', true)],
     candidate('scoped_refresh', exact(seams.sync, ['runScopedStateSync']) && exact(seams.front, ['readEpicView']), 'verify_committed_current_epoch_publication'),
     candidate('native_executor_admission', seams.executor, 'qualify_protected_native_executor_consumer'),
     candidate('step4_guard_consumer', seams.guard, 'qualify_protected_step4_native_guard_consumer'),
@@ -233,6 +241,48 @@ function requireInventory(proof, info, view, reason, deadline) {
     throw refusal('cutover', 'cutover_inventory_unverified', 'verify_local_and_shared_effects_and_target_protection');
   }
   return proof;
+}
+
+// @contract: The provider observes before acquisition and drains under the current binding.
+async function protectedInventory(provider, info, controller, capability, { view, binding, grant, reason, deadline }) {
+  if (capability.blocks_start) throw refusal('cutover', capability.reason, capability.next_observation);
+  const unverified = () => refusal('cutover', 'cutover_inventory_unverified', 'verify_local_and_shared_effects_and_target_protection');
+  const operation = Object.hasOwn(CUTOVER_OPERATION, reason) && CUTOVER_OPERATION[reason];
+  const started = Date.now();
+  if (!operation || !Number.isSafeInteger(deadline) || deadline <= started || !SHA.test(grant?.digest || '')
+      || !OID.test(grant.integrationOid || '') || !SHA.test(info.members_sha256 || '')
+      || (operation === 'observe' ? binding || Boolean(view.owner) !== (reason === 'takeover')
+        : !view.owner || binding?.epoch !== view.owner.epoch || binding?.lease_id !== view.owner.lease_id
+          || binding?.phase !== info.scope.phase || binding?.graph_dir !== info.scope.graph_dir
+          || binding?.repository !== info.common)) throw unverified();
+  const subject = {
+    schema: CUTOVER_SCHEMA, nonce: randomUUID(), reason, started_at: started, deadline,
+    scope: info.scope, members_sha256: info.members_sha256,
+    enrollment_id: grant.enrollmentId, grant_digest: grant.digest, integration_oid: grant.integrationOid,
+    mode: view.mode, owner_epoch: view.owner?.epoch ?? null, lease_id: view.owner?.lease_id ?? null,
+    checkpoint_sha256: digest(view.checkpoint),
+  };
+  const requestDigest = digest(subject);
+  let observed;
+  try {
+    observed = await provider[operation]({ subject: structuredClone(subject), binding,
+      members: structuredClone(info.tickets), approval: structuredClone(grant.approval) });
+  } catch {
+    throw refusal('cutover', 'cutover_observation_unavailable', 'inspect_protected_inventory_and_drain');
+  }
+  if (observed?.request_sha256 !== requestDigest || observed.ingress_closed !== true
+      || !Number.isSafeInteger(observed.observed_at) || observed.observed_at < started
+      || observed.observed_at > Date.now() || observed.observed_at >= deadline
+      || !CUTOVER_EVIDENCE.every(key => SHA.test(observed.evidence?.[key] || ''))) throw unverified();
+  const proof = requireInventory(observed, info, view, reason, deadline);
+  const current = controller.read();
+  if (current.mode !== subject.mode || (current.owner?.epoch ?? null) !== subject.owner_epoch
+      || (current.owner?.lease_id ?? null) !== subject.lease_id
+      || digest(current.checkpoint) !== subject.checkpoint_sha256) {
+    throw refusal('cutover', 'cutover_inventory_changed', 'reinventory_local_and_shared_effects');
+  }
+  return { ...proof, evidence: { ...Object.fromEntries(CUTOVER_EVIDENCE.map(key => [key, proof.evidence[key]])),
+    request_sha256: requestDigest, observed_at: observed.observed_at, subject } };
 }
 
 function optionsFor(info, binding, deadline) {
@@ -398,11 +448,11 @@ function driveRuntime(info, backend) {
           }])),
         },
         outcome: result => recoverHold || result,
-        async drain(outcome) {
+        async drain(outcome, grant) {
           if (recoverHold) return { hold: recoverHold };
           if (inFlight || !snapshot || snapshot.unresolved.length) return { hold: outcome };
           try {
-            const inventory = await backend.inventory({ ...context, view: backend.owner(), reason: 'rollback' });
+            const inventory = await backend.inventory({ ...context, grant, view: backend.owner(), reason: 'rollback' });
             return { ready: true, inventory };
           } catch (error) { return { hold: error.epicHold || outcome }; }
         },
@@ -586,7 +636,8 @@ function guardFacts(view, action) {
 function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const graphDir = info.scope.graph_dir;
   const capabilities = probeCapabilities(seams);
-  const inventory = () => { throw refusal('cutover', capabilities.cutover.reason, capabilities.cutover.next_observation); };
+  const inventory = context => protectedInventory(seams.restart?.protectedCutover, info, controller, capabilities.cutover,
+    { ...context, grant: context.grant?.digest === grant.digest ? context.grant : null });
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
   const remote = seams.readRemote || liveRemote;
