@@ -8,12 +8,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { POLICY_ID, POLICY_VERSION, POLICY_HASH, POLICY } = require('./model-policy.cjs');
 const { isGreen } = require('./check-state.cjs');
 const { baseMoved } = require('./front.cjs');
+const { parseSubject, phaseBinding } = require('./architecture-target.cjs');
 const { EVENTS_FILE } = require('./run-waker.cjs');
 
 const SHA = /^[a-f0-9]{64}$/;
 const OID = /^[a-f0-9]{40}$/;
 const ATTEMPT = /^(?:successor|guard|duty)-[a-f0-9-]{36}$/;
 const DISPATCH = /^dd-[a-f0-9-]{36}$/;
+const AGGREGATE_EFFECTS = ['aggregate-create', 'aggregate-ready'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const ordered = value => Array.isArray(value) ? value.map(ordered) : object(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
@@ -209,6 +211,7 @@ function probeCapabilities(seams) {
     candidate('ticket_merge', seams.guard, 'qualify_exact_head_merge_fence'),
     candidate('merge_recovery', false, 'qualify_protected_guard_merge_acknowledgement_recovery'),
     candidate('child_retarget', seams.guard, 'qualify_verified_child_base_readback'),
+    candidate('aggregate_create', seams.aggregate, 'qualify_protected_aggregate_draft_creation'),
     candidate('aggregate_handoff', seams.aggregate, 'qualify_protected_aggregate_exact_head_and_base_review'),
     candidate('signer', seams.executor, 'verify_native_signer_on_installed_host'),
     candidate('provider', seams.executor, 'verify_native_codex_provider_on_installed_host'),
@@ -312,9 +315,10 @@ async function reconcileLinked(original, attempt, ops) {
 const runnerCapability = {
   launch_successor: 'successor_admission', publish: 'scoped_publication', observe_ci: 'scoped_ci_observation',
   merge: 'ticket_merge', repair: 'open_pr_repair', finalize: 'open_pr_finalization', retarget: 'child_retarget',
-  aggregate_handoff: 'aggregate_handoff', integration_landing: 'integration_landing',
+  aggregate_create: 'aggregate_create', aggregate_handoff: 'aggregate_handoff',
+  aggregate_merge_handoff: 'aggregate_merge_handoff', integration_landing: 'integration_landing',
 };
-const readActions = new Set(['observe_ci', 'integration_landing']);
+const readActions = new Set(['observe_ci', 'integration_landing', 'aggregate_merge_handoff']);
 
 function driveRuntime(info, backend) {
   let inFlight;
@@ -480,6 +484,7 @@ function productionSeams() {
   const hasEffects = exact(controller, ['bindEffectTarget']) && exact(dispatcher, ['main', 'bindingReference']);
   return {
     controller, store, sync, front, wait, dispatcher, boundary, admission, artifacts, restart,
+    phaseReview: optional('phase-code-review'),
     executor: hasAdmission && exact(admission, ['trackerChallenge', 'recordTracker', 'prepare', 'confirmSetup', 'consumeNative']),
     guard: hasAdmission && exact(admission, ['guardAttempt', 'verifyGuard', 'consumeGuard', 'guardAdmit']),
     publish: hasEffects && exact(dispatcher, ['publish', 'statusOnce', 'livePullRequest', 'checkPullRequest'])
@@ -499,11 +504,13 @@ function inspectCapabilities() {
   return capabilities;
 }
 
-function liveRemote(info, args, deadline) {
+function liveRemote(info, args, deadline, { selectHead } = {}) {
   if (Date.now() >= deadline) throw new Error('remote deadline');
   const env = { ...workerEnvironment(), GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com' };
   delete env.GH_REPO;
-  return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', 'repos/' + info.repository + '/' + args], {
+  const pages = selectHead ? ['--paginate', '--slurp', '--jq',
+    `map(map(select((.head.ref | type) != "string" or .head.ref == ${JSON.stringify(selectHead)}) | {number}))`] : [];
+  return JSON.parse(execFileSync('gh', ['api', '--hostname', 'github.com', 'repos/' + info.repository + '/' + args, ...pages], {
     cwd: info.root, env, timeout: Math.min(8000, deadline - Date.now()), maxBuffer: 1024 * 1024,
     stdio: ['ignore', 'pipe', 'pipe'],
   }));
@@ -519,13 +526,14 @@ function readLivePr(info, action, deadline, read = liveRemote) {
   return pr;
 }
 
-function readLanding(info, original, deadline) {
-  const pr = readLivePr(info, original, deadline);
-  if (pr.state !== 'closed' || pr.merged !== true || !OID.test(pr.merge_commit_sha || '')) return null;
-  const branch = liveRemote(info, 'branches/' + encodeURIComponent(original.base_ref), deadline);
+function readLanding(info, original, deadline, read = liveRemote, branchName) {
+  const pr = readLivePr(info, original, deadline, read);
+  if ((branchName && pr.head.ref !== branchName) || pr.state !== 'closed' || pr.merged !== true
+      || !OID.test(pr.merge_commit_sha || '')) return null;
+  const branch = read(info, 'branches/' + encodeURIComponent(original.base_ref), deadline);
   const target = branch.name === original.base_ref && branch.commit?.sha;
   if (!OID.test(target || '')) return null;
-  const comparison = liveRemote(info, 'compare/' + pr.merge_commit_sha + '...' + target, deadline);
+  const comparison = read(info, 'compare/' + pr.merge_commit_sha + '...' + target, deadline);
   if (comparison.merge_base_commit?.sha !== pr.merge_commit_sha || !['ahead', 'identical'].includes(comparison.status)) return null;
   return { repository: info.repository, pr: original.pr, head: original.head, base: original.base,
     base_ref: original.base_ref, landing_oid: pr.merge_commit_sha, reachable: true };
@@ -585,6 +593,272 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
   const ttl = context => context.deadline > Date.now();
+  const aggregateBranch = info.members.length && info.tickets[info.members[0]]?.epic;
+  const aggregateBase = grant.branch;
+  const repository = 'github:' + info.repository;
+  const ref = 'refs/heads/' + aggregateBranch;
+  const baseRef = 'refs/heads/' + aggregateBase;
+  const aggregateScoped = [aggregateBranch, aggregateBase].every(branch => typeof branch === 'string'
+    && /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-') && !branch.includes('..'))
+    && aggregateBranch !== aggregateBase && info.members.every(id => info.tickets[id]?.epic === aggregateBranch);
+  const aggregateIntent = (kind, pr, head) => kind === 'aggregate-create'
+    ? kind + '-' + digest([repository, ref, baseRef])
+    : kind + '-' + digest([repository, ref, baseRef, pr, head]);
+  const aggregateCapability = () => seams.aggregate && exact(seams.dispatcher, ['aggregatePr'])
+    && exact(seams.controller, ['bindEffectTarget']) && exact(controller.api, ['attachEpic', 'pendingStagedEffects'])
+    && exact(controller, ['readEffect']);
+  const aggregateRefusal = (reason, action) => refusal('aggregate_handoff', reason,
+    'verify_current_scoped_aggregate_and_protected_effects', action && { action });
+  const readAggregate = (endpoint, context, options) => remote(info, endpoint, context.deadline, options);
+
+  function aggregateSubject(context) {
+    if (!aggregateScoped) throw aggregateRefusal('aggregate_scope_unverified');
+    const tip = name => {
+      const branch = readAggregate('branches/' + encodeURIComponent(name), context);
+      if (branch?.name !== name || !OID.test(branch.commit?.sha || '')) throw aggregateRefusal('aggregate_refs_unverified');
+      return branch.commit.sha;
+    };
+    return { head: tip(aggregateBranch), base: tip(aggregateBase), base_ref: aggregateBase };
+  }
+
+  function aggregateObservation(context) {
+    try {
+      const pages = readAggregate('pulls?state=all&per_page=100', context, { selectHead: aggregateBranch });
+      if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page))) {
+        return { kind: 'aggregate_observation_unavailable' };
+      }
+      const rows = pages.flat();
+      if (!rows.length) return { kind: 'absent', ...aggregateSubject(context) };
+      if (rows.length !== 1) return { kind: 'aggregate_history_conflicting' };
+      const number = rows[0]?.number;
+      if (!Number.isSafeInteger(number) || number < 1) return { kind: 'aggregate_observation_unavailable' };
+      const pr = readAggregate('pulls/' + number, context);
+      if (pr?.number !== number || pr.head?.ref !== aggregateBranch || pr.base?.ref !== aggregateBase
+          || pr.head.repo?.full_name?.toLowerCase() !== info.repository || pr.base.repo?.full_name?.toLowerCase() !== info.repository
+          || !OID.test(pr.head.sha || '') || !OID.test(pr.base.sha || '') || typeof pr.draft !== 'boolean'
+          || pr.html_url?.toLowerCase() !== `https://github.com/${info.repository}/pull/${number}`) {
+        return { kind: 'aggregate_history_conflicting' };
+      }
+      if (pr.state === 'closed' && pr.merged === true) {
+        return { kind: 'merged', pr: number, head: pr.head.sha, base: pr.base.sha, base_ref: aggregateBase };
+      }
+      if (pr.state !== 'open' || pr.merged !== false) return { kind: 'aggregate_history_conflicting' };
+      const subject = aggregateSubject(context);
+      if (pr.head.sha !== subject.head || pr.base.sha !== subject.base) return { kind: 'aggregate_subject_changed' };
+      return { kind: 'open', pr: number, draft: pr.draft, merge: pr.merge_commit_sha, ...subject };
+    } catch (error) {
+      return { kind: error.epicHold?.reason || 'aggregate_observation_unavailable' };
+    }
+  }
+
+  function pendingAggregate(checkpoint, context) {
+    const local = Object.values(checkpoint?.intents || {}).filter(effect => AGGREGATE_EFFECTS.includes(effect.operation?.action));
+    if (!aggregateCapability() || !aggregateScoped) {
+      if (local.some(effect => effect.status !== 'settled')) throw aggregateRefusal('aggregate_protected_dispatch_unavailable');
+      return null;
+    }
+    const binding = controller.api.attachEpic(graphDir, context.binding, { publication: true });
+    const target = seams.controller.bindEffectTarget({ worktree: info.root, branch: aggregateBranch });
+    const shared = controller.api.pendingStagedEffects(binding, target, AGGREGATE_EFFECTS);
+    const ids = new Set([...local.filter(effect => effect.status !== 'settled'), ...shared].map(effect => effect.intent_id));
+    if (ids.size === 0) return null;
+    if (ids.size !== 1) throw aggregateRefusal('aggregate_effect_history_conflicting');
+    const [id] = ids;
+    const { local: effect, claim } = controller.readEffect(id);
+    const { action: operation, details } = effect?.operation || {};
+    const create = operation === 'aggregate-create';
+    const pr = create ? null : details?.pr;
+    if (!AGGREGATE_EFFECTS.includes(operation) || !details || details.repo?.toLowerCase() !== info.repository
+        || details.repository !== repository || details.common !== info.common || details.branch !== aggregateBranch
+        || details.ref !== ref || details.base !== aggregateBase || details.baseRef !== baseRef
+        || !OID.test(details.head || '') || !OID.test(details.baseOid || '')
+        || (!create && (!Number.isSafeInteger(pr) || pr < 1))
+        || effect.intent_id !== id || !Number.isSafeInteger(effect.epoch) || effect.epoch < 0 || effect.epoch > context.binding.epoch
+        || effect.operation.head !== details.head || effect.operation.base !== aggregateBase
+        || effect.operation.branch !== ref || effect.operation.canonical_branch !== ref
+        || id !== aggregateIntent(operation, pr, details.head)
+        || (claim && (claim.intent_id !== id || claim.epoch !== effect.epoch || claim.lease_id !== effect.lease_id
+          || claim.owner_id !== effect.owner_id || (claim.original_fingerprint || claim.fingerprint) !== effect.fingerprint
+          || digest(claim.operation) !== digest(effect.operation)))
+        || (!claim && effect.status !== 'prepared')) {
+      throw aggregateRefusal('aggregate_effect_identity_unverified');
+    }
+    return { stage: 'remote_requested', action: actionFor(info, create ? 'aggregate_create' : 'aggregate_handoff', effect.epoch, {
+      pr, head: details.head, base: details.baseOid, base_ref: aggregateBase, attempt: emptyLineage(id),
+    }) };
+  }
+
+  async function dispatchAggregate(operation, action, context, worktree, aggregateReview) {
+    if (!aggregateCapability()) throw aggregateRefusal('aggregate_protected_dispatch_unavailable', action);
+    const args = operation === 'create' ? ['create', aggregateBranch, aggregateBase]
+      : operation === 'ready' ? ['ready', aggregateBranch, '--pr', String(action.pr), '--head', action.head] : ['reconcile'];
+    args.push('--graph', graphDir, '--phase', String(info.scope.phase), '--binding', JSON.stringify(context.binding), '--repo', info.repository);
+    try {
+      return await seams.dispatcher.aggregatePr(args, { ...admissionOptions(info, context, worktree),
+        ...(aggregateReview && { aggregateReview }) });
+    } catch {
+      throw aggregateRefusal(operation === 'reconcile' ? 'aggregate_reconciliation_unverified' : 'aggregate_request_disposition_unknown', action);
+    }
+  }
+
+  const sameAggregateRefs = (observed, action) => observed.head === action.head && observed.base === action.base
+    && observed.base_ref === action.base_ref;
+  const sameAggregateSubject = (observed, action) => sameAggregateRefs(observed, action)
+    && (action.pr === null || action.pr === observed.pr);
+
+  function aggregateReadback(result, action, context) {
+    const create = action.kind === 'aggregate_create';
+    if (result?.state === 'pending') throw aggregateRefusal('aggregate_effect_pending', action);
+    if (create && result?.state === 'no-diff' && result.pr === null && result.draft === null
+        && result.head === action.head && result.base === action.base_ref) {
+      const current = aggregateObservation(context);
+      if (current.kind === 'absent' && sameAggregateSubject(current, action)) throw aggregateRefusal('aggregate_no_diff', action);
+    }
+    const live = aggregateObservation(context);
+    if (result?.state !== (create ? 'open' : 'ready') || result.pr !== live.pr
+        || result.head !== action.head || result.base !== action.base_ref || result.draft !== live.draft
+        || (!create && result.draft !== false) || live.kind !== 'open' || !sameAggregateSubject(live, action)) {
+      throw aggregateRefusal('aggregate_readback_unverified', action);
+    }
+    const { local, claim } = controller.readEffect(action.attempt.intent_id);
+    const settlement = claim?.settlement?.evidence;
+    const details = local?.operation?.details;
+    if (local?.status !== 'settled' || claim?.status !== 'settled' || claim.settlement?.disposition !== 'applied'
+        || !local.settlement || digest(local.settlement) !== digest(claim.settlement)
+        || settlement?.pr !== live.pr || settlement.head !== action.head
+        || (!create && settlement.draft !== false) || details?.head !== action.head || details.baseOid !== action.base
+        || details.base !== action.base_ref || details.branch !== aggregateBranch || details.repository !== repository) {
+      throw aggregateRefusal('aggregate_settlement_unverified', action);
+    }
+    return { pr: live.pr, draft: live.draft, head: live.head, base: live.base, base_ref: live.base_ref };
+  }
+
+  function aggregateWorktree(action, context) {
+    const git = (cwd, args) => execFileSync('git', args, { cwd, env: workerEnvironment(), encoding: 'utf8',
+      timeout: Math.max(1, context.deadline - Date.now()), maxBuffer: 1024 * 1024 }).trimEnd();
+    const checkouts = git(info.root, ['worktree', 'list', '--porcelain', '-z']).split('\0\0')
+      .map(row => row.split('\0')).filter(fields => fields.includes('branch ' + ref) && fields.includes('HEAD ' + action.head)
+        && !fields.some(field => field.startsWith('prunable')));
+    if (checkouts.length !== 1 || !checkouts[0][0].startsWith('worktree ')) throw aggregateRefusal('aggregate_worktree_unverified', action);
+    const worktree = checkouts[0][0].slice('worktree '.length);
+    if (worktree !== fs.realpathSync(worktree)
+        || git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']) !== info.common
+        || git(worktree, ['symbolic-ref', 'HEAD']) !== ref || git(worktree, ['rev-parse', 'HEAD']) !== action.head) {
+      throw aggregateRefusal('aggregate_worktree_unverified', action);
+    }
+    return worktree;
+  }
+
+  function aggregateCi(action, live, context) {
+    if (!OID.test(live.merge || '')) return null;
+    const commit = readAggregate('git/commits/' + live.merge, context);
+    if (commit?.sha !== live.merge || commit.parents?.length !== 2
+        || commit.parents[0]?.sha !== action.base || commit.parents[1]?.sha !== action.head) return null;
+    const checks = readAggregate(`commits/${live.merge}/check-runs?per_page=100`, context);
+    const status = readAggregate(`commits/${live.merge}/status?per_page=100`, context);
+    if (!Array.isArray(checks?.check_runs) || checks.total_count !== checks.check_runs.length
+        || checks.check_runs.some(row => row?.head_sha !== live.merge || row.status !== 'completed'
+          || !['success', 'neutral', 'skipped'].includes(row.conclusion))
+        || status?.sha !== live.merge || !Array.isArray(status.statuses) || status.total_count !== status.statuses.length
+        || (status.statuses.length && (status.state !== 'success' || status.statuses.some(row => row?.state !== 'success')))
+        || (!status.statuses.length && !checks.check_runs.some(row => row.conclusion === 'success'))) return null;
+    return 'ci:' + live.merge;
+  }
+
+  function integrationReview(worktree, binding, action) {
+    const { artifacts } = seams;
+    const pins = artifacts.authenticatedArchivePins(worktree);
+    const pinnedJson = pin => readRegular(path.join(worktree, pin.path), 4 * 1024 * 1024, bytes => {
+      if (bytes.length !== pin.bytes || digest(bytes) !== pin.sha256) throw aggregateRefusal('aggregate_integration_review_unverified', action);
+      return JSON.parse(bytes);
+    });
+    const current = [];
+    for (const pin of pins.filter(item => path.basename(item.path) === artifacts.MANIFEST_NAME)) {
+      const manifest = pinnedJson(pin);
+      if (manifest.role !== 'integrator' || manifest.artifact_kind !== 'judgment' || manifest.worktree !== worktree
+          || manifest.repository_identity !== info.common || manifest.phase !== binding.phase
+          || manifest.head !== action.head || manifest.base_commit !== action.base
+          || manifest.base?.replace(/^(?:refs\/remotes\/origin\/|origin\/)/, '') !== action.base_ref) continue;
+      const subject = parseSubject('integrator', manifest.boundary_subject);
+      const findingsPin = pins.find(item => item.path === manifest.files?.findings?.path
+        && item.sha256 === manifest.files.findings.sha256 && path.dirname(item.path) === path.dirname(pin.path));
+      if (!findingsPin || subject?.phase !== binding.phase || subject.repository !== info.common) continue;
+      const { ticket_set: tickets } = pinnedJson(findingsPin);
+      if (!Array.isArray(tickets) || digest(JSON.stringify(tickets)) !== subject.tickets
+          || subject.tickets !== manifest.ticket_set_digest || tickets.length !== info.members.length
+          || new Set(tickets.map(item => item.id)).size !== info.members.length
+          || tickets.some(item => {
+            const member = selectedView.state[item.id];
+            return !info.members.includes(item.id) || member.status !== 'merged' || member.pr !== item.pr
+              || (member.pr_branch || info.tickets[item.id].branch) !== item.branch || member.merged_into !== item.base;
+          })) continue;
+      current.push({ pin, envelope: manifest.envelope });
+    }
+    if (!current.length || current.some(({ envelope }) => envelope?.outcome !== 'passed' || envelope.blocking_count !== 0)) return null;
+    return 'integration:' + digest(current.map(({ pin }) => pin.sha256).sort());
+  }
+
+  function reviewAggregate(action, live, context) {
+    const { artifacts, phaseReview } = seams;
+    if (!exact(artifacts, ['currentArchitectureVerdict', 'authenticatedArchivePins']) || !exact(phaseReview, ['status', 'evaluateGate'])) {
+      throw aggregateRefusal('aggregate_review_boundary_unavailable', action);
+    }
+    const worktree = aggregateWorktree(action, context);
+    const graph = readRegular(path.join(graphDir, 'tickets.json'), 8 * 1024 * 1024, JSON.parse);
+    const repo = info.tickets[info.members[0]].repo || null;
+    const binding = phaseBinding({ graph, state: selectedView.state, phase: info.scope.phase, repository: info.common,
+      repo, branch: aggregateBranch, pr: action.pr, head: action.head, base: action.base });
+    if (binding.rows.length !== info.members.length || binding.rows.some(({ id, row }) => digest(row) !== digest(info.tickets[id]))) {
+      throw aggregateRefusal('aggregate_membership_changed', action);
+    }
+    const ci = aggregateCi(action, live, context);
+    if (!ci) throw aggregateRefusal('aggregate_ci_unverified', action);
+    const reviewed = phaseReview.status({ worktree, graphDir, phase: info.scope.phase, repo, pr: action.pr,
+      live: { number: action.pr, state: 'OPEN', headRefName: aggregateBranch, headRefOid: action.head,
+        baseRefName: action.base_ref, baseRefOid: action.base } }, { defaultBranch: aggregateBase });
+    if (reviewed?.state !== 'current' || reviewed.subject !== binding.subject || !reviewed.artifact_ref
+        || reviewed.verdict !== 'pass' || reviewed.blocking_count !== 0 || reviewed.review_completeness !== 'complete'
+        || !phaseReview.evaluateGate(reviewed).ok) throw aggregateRefusal('aggregate_code_review_unverified', action);
+    const integration = integrationReview(worktree, binding, action);
+    if (!integration) throw aggregateRefusal('aggregate_integration_review_unverified', action);
+    const architecture = artifacts.currentArchitectureVerdict({ worktreePath: worktree, graphDir, repo, pr: action.pr,
+      headBranch: aggregateBranch, head: action.head, baseName: action.base_ref, baseCommit: action.base });
+    if (architecture?.authenticated !== true || architecture.verdict !== 'conform' || architecture.subject !== binding.subject
+        || architecture.pr !== action.pr || architecture.head !== action.head || architecture.base_commit !== action.base
+        || !architecture.dispatch_id) throw aggregateRefusal('aggregate_architecture_review_unverified', action);
+    const confirmed = readPr(action, context);
+    if (confirmed.state !== 'open' || confirmed.head.ref !== aggregateBranch || confirmed.draft !== live.draft
+        || confirmed.merge_commit_sha !== live.merge || !sameAggregateRefs(aggregateSubject(context), action) || !ttl(context)) {
+      throw aggregateRefusal('aggregate_subject_changed', action);
+    }
+    return { worktree, merge: live.merge, evidence: { ci_observation: ci, code_review: 'code-review:' + digest(reviewed.artifact_ref),
+      integration_review: integration, architecture_review: 'architecture:' + digest(architecture.dispatch_id) } };
+  }
+
+  async function verifyAggregate(action, context, anchor) {
+    if (!aggregateCapability()) throw aggregateRefusal('aggregate_protected_dispatch_unavailable', action);
+    const mergeHandoff = action.kind === 'aggregate_merge_handoff';
+    if (!context.intake || (mergeHandoff && !await context.authorizeNew()) || !ttl(context)) {
+      throw aggregateRefusal('aggregate_intake_unavailable', action);
+    }
+    if (pendingAggregate(owner().checkpoint, context)) throw aggregateRefusal('aggregate_effect_pending', action);
+    if (!info.members.every(id => selectedView.state[id]?.status === 'merged')) throw aggregateRefusal('aggregate_membership_unsettled', action);
+    const observed = aggregateObservation(context);
+    const create = action.kind === 'aggregate_create';
+    if (!sameAggregateSubject(observed, action) || observed.kind !== (create ? 'absent' : 'open')
+        || (!create && observed.draft === mergeHandoff)
+        || (!mergeHandoff && action.attempt?.intent_id !== aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready', action.pr, action.head))) {
+      const disposition = ['open', 'absent', 'merged'].includes(observed.kind) ? 'aggregate_subject_changed' : observed.kind;
+      throw aggregateRefusal(disposition, action);
+    }
+    const evidence = { owner: anchor, current_target: 'aggregate:' + digest({ repository, ref, action }) };
+    const reviewed = create ? { evidence: { aggregate_absence: evidence.current_target, creation_fence: evidence.current_target } }
+      : reviewAggregate(action, observed, context);
+    if (publicationView(context)?.anchor !== anchor || !ttl(context)) throw aggregateRefusal('aggregate_publication_changed', action);
+    return { worktree: reviewed.worktree, merge: reviewed.merge, check: { kind: 'ready', evidence: {
+      ...evidence, ...reviewed.evidence, ...(!create && { handoff_fence: evidence.current_target }),
+    } } };
+  }
 
   function publicationView(context) {
     const { binding } = context;
@@ -1001,6 +1275,18 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   async function reconcile(outstanding, context) {
     const original = outstanding.action;
     if (outstanding.stage === 'pre_dispatch') return reconcilePreDispatch(outstanding, context);
+    if (['aggregate_create', 'aggregate_handoff'].includes(original.kind)) {
+      const current = pendingAggregate(owner().checkpoint, context);
+      if (digest(current) !== digest(outstanding) || !sameAggregateRefs(aggregateSubject(context), original)) {
+        throw aggregateRefusal('aggregate_effect_subject_changed', original);
+      }
+      const result = await dispatchAggregate('reconcile', original, context);
+      const observed = aggregateReadback(result, original, context);
+      const evidence = 'aggregate:' + digest({ intent: original.attempt.intent_id, observed });
+      const verified = recoveryProof(outstanding, evidence, undefined, observed);
+      verified.evidence[original.kind === 'aggregate_create' ? 'draft_readback' : 'handoff_readback'] = evidence;
+      return verified;
+    }
     if (original.kind === 'merge') {
       const result = await reconcileMerge(original, {
         repository: info.repository,
@@ -1097,6 +1383,12 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const { binding } = context;
     const epoch = binding.epoch;
     const base = { ok: true, epoch, anchor, observed_at };
+    try {
+      const pending = pendingAggregate(owner().checkpoint, context);
+      if (pending) return { ...base, unresolved: [pending] };
+    } catch (error) {
+      return { ...base, hold: error.epicHold || aggregateRefusal('aggregate_effect_inventory_unavailable').epicHold };
+    }
     const pending = pendingWork(view, context);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
@@ -1141,30 +1433,27 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       if (!action || action.pr !== target.pr || action.head !== target.head || target.repo?.toLowerCase() !== info.repository) continue;
       waits.push({ id: 'ci-' + action.pr, action, due_at: Date.now() });
     }
-    const aggregateRef = [...new Set(Object.values(info.tickets).map(row => row.epic))];
-    if (!eligible.length && !waits.length && info.members.every(id => view.state[id]?.status === 'merged')
-        && aggregateRef.length === 1 && aggregateRef[0]) {
-      const branch = aggregateRef[0];
-      const rows = liveRemote(info, 'pulls?state=all&head=' + encodeURIComponent(info.repository.split('/')[0] + ':' + branch)
-        + '&base=' + encodeURIComponent(grant.branch) + '&per_page=2', context.deadline);
-      if (Array.isArray(rows) && rows.length === 1) {
-        const [pr] = rows;
-        if (pr.head?.ref === branch && pr.base?.ref === grant.branch && OID.test(pr.head?.sha || '')
-            && OID.test(pr.base?.sha || '') && pr.base.repo?.full_name?.toLowerCase() === info.repository
-            && pr.head.repo?.full_name?.toLowerCase() === info.repository && Number.isSafeInteger(pr.number)) {
-          const kind = pr.merged_at ? 'integration_landing' : 'aggregate_handoff';
-          const action = actionFor(info, kind, epoch, { pr: pr.number, head: pr.head.sha, base: pr.base.sha,
-            base_ref: grant.branch, attempt: kind === 'aggregate_handoff' ? emptyLineage('aggregate-' + pr.number) : null });
-          if (pr.state === 'open' && !pr.draft) {
-            return { ...base, settled: anchor, integration: { kind: 'human_action', reason: 'merge_aggregate_via_existing_policy',
-              action: { ...action, kind: 'integration_landing', attempt: null } } };
-          }
-          if (pr.state === 'open' && pr.draft) {
-            return { ...base, settled: anchor, eligible: [{ kind: 'action', action }] };
-          }
-          if (pr.merged_at) return { ...base, settled: anchor, integration: { kind: 'check_landing', action } };
-        }
+    if (!eligible.length && !waits.length && grant.branch && info.members.every(id => view.state[id]?.status === 'merged')) {
+      if (!aggregateScoped) return { ...base, hold: aggregateRefusal('aggregate_scope_unverified').epicHold };
+      if (!aggregateCapability()) return { ...base, hold: aggregateRefusal('aggregate_protected_dispatch_unavailable').epicHold };
+      const observed = aggregateObservation(context);
+      const { head, base: oid, base_ref, pr = null } = observed;
+      const subject = { head, base: oid, base_ref, pr };
+      if (observed.kind === 'merged') return { ...base, settled: anchor, integration: {
+        kind: 'check_landing', action: actionFor(info, 'integration_landing', epoch, subject),
+      } };
+      if (!['absent', 'open'].includes(observed.kind)) return { ...base, hold: aggregateRefusal(observed.kind).epicHold };
+      if (observed.kind === 'open' && !observed.draft) return { ...base, settled: anchor, integration: {
+        kind: 'verify_handoff', action: actionFor(info, 'aggregate_merge_handoff', epoch, subject),
+      } };
+      const create = observed.kind === 'absent';
+      const id = aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready', pr, head);
+      if (create && controller.readEffect(id).claim?.status === 'settled') {
+        return { ...base, hold: aggregateRefusal('aggregate_history_conflicting').epicHold };
       }
+      const action = actionFor(info, create ? 'aggregate_create' : 'aggregate_handoff', epoch,
+        { ...subject, attempt: emptyLineage(id) });
+      return { ...base, settled: anchor, eligible: [{ kind: 'action', action }] };
     }
     const observe = waits[0];
     if (observe && !eligible.length) eligible.push({ kind: 'action', action: observe.action });
@@ -1195,9 +1484,13 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         }
       }
       if (action.kind === 'integration_landing') {
-        const landing = readLanding(info, action, context.deadline);
+        const landing = readLanding(info, action, context.deadline, remote, aggregateBranch);
         return landing ? proof(['integration_landing', 'target_reachability'], landing.landing_oid,
           { integration: 'landed', landing_oid: landing.landing_oid }) : unavailable('integration_landing_unverified');
+      }
+      if (['aggregate_create', 'aggregate_handoff', 'aggregate_merge_handoff'].includes(action.kind)) {
+        try { return (await verifyAggregate(action, context, anchor)).check; }
+        catch (error) { return unavailable(error.epicHold?.reason || 'aggregate_evidence_unavailable'); }
       }
       const pr = readPr(action, context);
       if (pr.state !== 'open') return unavailable('exact_open_pr_unverified');
@@ -1206,10 +1499,6 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         const ci = checkDisposition(row?.checks);
         if (!['green', 'red', 'pending', 'cancelled'].includes(ci)) return unavailable('scoped_ci_disposition_unverified');
         return proof(['publication', 'current_target', 'ci_window', 'ci_observation'], anchor, { ci });
-      }
-      if (action.kind === 'aggregate_handoff') {
-        if (!seams.aggregate) return unavailable('aggregate_review_boundary_unavailable');
-        return proof(['owner', 'current_target', 'integration_review', 'architecture_review', 'handoff_fence'], anchor);
       }
       if (pr.head.ref !== row?.pr_binding?.branch) return unavailable('exact_open_pr_unverified');
       const facts = guardFacts(selectedView, action);
@@ -1231,6 +1520,24 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       if (publicationView(context)?.anchor !== anchor || !ttl(context)) {
         throw refusal('scoped_refresh', 'current_epoch_publication_unverified', 'refresh_before_admission');
       }
+      if (['aggregate_create', 'aggregate_handoff'].includes(action.kind)) {
+        const current = await verifyAggregate(action, context, anchor);
+        if (digest(current.check.evidence) !== digest(context.proof.evidence)) throw aggregateRefusal('aggregate_evidence_changed', action);
+        const create = action.kind === 'aggregate_create';
+        const aggregateReview = create ? undefined : ({ worktree, graphDir: graph, phase, pr, live }) => {
+          if (worktree !== current.worktree || graph !== graphDir || phase !== info.scope.phase || pr !== action.pr
+              || live?.state !== 'OPEN' || live.number !== action.pr || live.headRefName !== aggregateBranch || live.headRefOid !== action.head
+              || live.baseRefName !== action.base_ref || live.baseRefOid !== action.base || !ttl(context)) return false;
+          const observed = readPr(action, context);
+          return observed.state === 'open' && observed.head.ref === aggregateBranch && observed.merge_commit_sha === current.merge
+            && publicationView(context)?.anchor === anchor && ttl(context);
+        };
+        if (!await context.authorizeNew() || !ttl(context)) throw aggregateRefusal('aggregate_intake_unavailable', action);
+        const result = await dispatchAggregate(create ? 'create' : 'ready', action, context, current.worktree, aggregateReview);
+        aggregateReadback(result, action, context);
+        return action.attempt.intent_id;
+      }
+      if (pendingAggregate(owner().checkpoint, context)) throw aggregateRefusal('aggregate_effect_pending', action);
       if (action.kind === 'launch_successor') return launchSuccessor(info, seams, action, context);
       if (action.pr && readPr(action, context).state !== 'open') {
         throw refusal('remote', 'exact_open_pr_unverified', 'verify_live_repository_pr_head_and_base', { action });
@@ -1269,13 +1576,6 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         if (publicationReadback(action, entry, artifact, context)) return action.attempt.intent_id;
         throw refusal('publication_reconciliation', 'publication_readback_unverified',
           'verify_exact_published_pr_and_review_handback', { action });
-      }
-      if (action.kind === 'aggregate_handoff' && seams.aggregate) {
-        const branch = Object.values(info.tickets)[0].epic;
-        const args = ['ready', branch, '--graph', graphDir, '--phase', String(info.scope.phase),
-          '--binding', JSON.stringify(context.binding), '--pr', String(action.pr), '--head', action.head];
-        const result = await seams.dispatcher.aggregatePr(args, admissionOptions(info, context));
-        if (result?.pr === action.pr && result.head === action.head) return action.attempt.intent_id;
       }
       throw refusal(runnerCapability[action.kind], 'protected_request_disposition_unverified', 'inspect_retained_intent', { action });
     },
