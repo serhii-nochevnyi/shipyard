@@ -76,8 +76,44 @@ function project({ conflict = false, carrier = false } = {}) {
 
 function create(p, ticket, branch, base, ...options) {
   return spawnSync('bash', [WORKTREE, 'create', ticket, branch, base, ...options], {
-    cwd: p.clone, encoding: 'utf8', env: { ...process.env, SHIPYARD_WORKTREE_ROOT: p.wtRoot },
+    cwd: p.clone, encoding: 'utf8', env: { ...process.env, ...p.env, SHIPYARD_WORKTREE_ROOT: p.wtRoot },
   });
+}
+
+function publishStack(p, rows) {
+  const { digest } = require(path.join(SCRIPTS, 'wait-events.cjs'));
+  const graph = JSON.parse(fs.readFileSync(path.join(p.graph, 'tickets.json')));
+  graph.tickets['T-90-01'].pr_base = EPIC;
+  graph.tickets['T-90-02'].pr_base = EPIC;
+  Object.assign(graph.tickets['T-90-03'], { depends_on: ['T-90-01'], pr_base: B(1) });
+  write(p.graph, 'tickets.json', JSON.stringify(graph));
+  const state = JSON.stringify(rows);
+  const front = JSON.stringify({ actionable: {}, waiting: {} });
+  const projection = { tickets: Object.fromEntries(Object.entries(rows).map(([id, row]) => [id, {
+    status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null,
+  }])) };
+  write(p.graph, 'delivery-state.json', state);
+  write(p.graph, 'delivery-front.json', front);
+  write(p.graph, 'delivery-state-meta.json', JSON.stringify({ schema_version: 1, generation: 1,
+    observation_generation: 1, observation_projection: projection,
+    binding: { schema_version: 1, state_digest: digest(state), front_digest: digest(front),
+      observation_digest: digest(projection), observation_generation: 1 },
+  }));
+}
+
+const STACK_REPO = 'acme/diamond';
+
+function useLocalTransport(p) {
+  const ssh = path.join(p.dir, 'offline-ssh');
+  fs.writeFileSync(ssh, '#!/bin/sh\nexec git upload-pack "$DIAMOND_TEST_ORIGIN"\n', { mode: 0o755 });
+  git(p.clone, 'remote', 'set-url', 'origin', `git@github.com:${STACK_REPO}.git`);
+  p.env = { GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', DIAMOND_TEST_ORIGIN: p.origin };
+}
+
+function stackPr(n, branch, head, base) {
+  return { branch: B(n), status: 'pr-open', matched_by: branch === B(n) ? 'head' : 'recorded',
+    pr: n, pr_branch: branch, head_sha: head, pr_base: base, base,
+    pr_binding: { ticket: `T-90-0${n}`, repo: STACK_REPO, number: n, branch } };
 }
 
 function scopeGate(p, wt, ticket, base) {
@@ -162,6 +198,69 @@ test('a cascaded child also merges the live branch carrying its non-primary pare
   git(wt, 'reset', '-q', '--soft', 'HEAD~1');
   const message = finalize(p, wt, 'T-90-03', `origin/${B(1)}`);
   assert.ok(!/out-of-scope|diamond scope base/.test(String(message || '')), String(message));
+});
+
+test('ordinary create fetches a verified open stack carrier and cuts from its landing', () => {
+  const p = project({ carrier: true });
+  const old = git(p.clone, 'rev-parse', `origin/${B(2)}`);
+  git(p.seed, 'checkout', '-q', B(2));
+  git(p.seed, 'merge', '-q', '--no-ff', '-m', 'land the primary parent in its carrier', B(1));
+  const landing = git(p.seed, 'rev-parse', 'HEAD');
+  write(p.seed, 'carrier.txt', 'follow-up\n');
+  commitAll(p.seed, 'advance carrier');
+  const head = git(p.seed, 'rev-parse', 'HEAD');
+  git(p.seed, 'push', '-q', 'origin', B(2));
+  useLocalTransport(p);
+  const rows = {
+    'T-90-01': { ...stackPr(1, B(1), git(p.seed, 'rev-parse', B(1)), B(2)),
+      status: 'merged', merged_into: B(2), merge_sha: git(p.seed, 'rev-parse', EPIC) },
+    'T-90-02': stackPr(2, B(2), head, EPIC),
+    'T-90-03': { branch: B(3), status: 'pending', base: B(2) },
+  };
+  assert.notEqual(old, head);
+  publishStack(p, rows);
+  const refused = create(p, 'T-90-03', B(3), B(1));
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /does not contain the primary parent's landing commit/);
+  assert.ok(!fs.existsSync(p.wtRoot));
+  rows['T-90-01'].merge_sha = landing;
+  publishStack(p, rows);
+  const result = create(p, 'T-90-03', B(3), B(1));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(git(result.stdout.trim(), 'rev-parse', 'HEAD'), head);
+  assert.ok(fs.existsSync(path.join(result.stdout.trim(), 'a.txt')));
+});
+
+test('ordinary create refreshes the renamed parent and refuses a remote head newer than the committed proof', () => {
+  const p = project();
+  const renamed = 'ticket/T-90-01-renamed';
+  const ref = `refs/remotes/origin/${renamed}`;
+  const old = git(p.clone, 'rev-parse', `origin/${B(1)}`);
+  git(p.clone, 'update-ref', ref, old);
+  git(p.seed, 'checkout', '-qb', renamed);
+  write(p.seed, 'renamed.txt', 'parent progress\n');
+  commitAll(p.seed, 'advance renamed parent');
+  const observed = git(p.seed, 'rev-parse', 'HEAD');
+  git(p.seed, 'push', '-q', 'origin', renamed);
+  useLocalTransport(p);
+  const rows = {
+    'T-90-01': stackPr(1, renamed, old, EPIC),
+    'T-90-03': { branch: B(3), status: 'pending', base: renamed },
+  };
+  publishStack(p, rows);
+  const refused = create(p, 'T-90-03', B(3), B(1));
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /fetched base differs from the committed base proof/);
+  assert.ok(!fs.existsSync(p.wtRoot));
+  assert.equal(git(p.clone, 'rev-parse', ref), observed);
+  rows['T-90-01'].head_sha = observed;
+  publishStack(p, rows);
+  git(p.clone, 'update-ref', ref, old);
+  const result = create(p, 'T-90-03', B(3), B(1));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(git(result.stdout.trim(), 'rev-parse', 'HEAD'), observed);
+  assert.equal(git(p.clone, 'rev-parse', ref), observed);
+  assert.equal(git(p.clone, 'rev-parse', `origin/${B(1)}`), old);
 });
 
 for (const competing of [false, true]) {

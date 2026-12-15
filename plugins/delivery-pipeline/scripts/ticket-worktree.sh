@@ -204,6 +204,7 @@ case "$cmd" in
     wt_dir="$wt_base/$ticket"
     git_guard git-target "$branch" "$ticket" "$wt_dir"
     selected=""
+    checked_ref="$pinned_ref"; checked_oid="$pinned_oid"; landing_oid=""
     if [[ -n "$claim" ]]; then
       selected="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base" --claim "$claim")"
       base="$(printf '%s' "$selected" | node -e '
@@ -216,17 +217,38 @@ case "$cmd" in
         process.stdout.write(selected.base);
       ' "$graph_dir" "$pinned_ref" "$pinned_oid")"
     elif [[ -f "$graph_dir/tickets.json" ]]; then
-      base="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base")"
+      legacy_selection="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base" --for-create)"
+      legacy_fields="$(printf '%s' "$legacy_selection" | node -e '
+        const { base, ref, oid, proof } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        if (/[\t\r\n]/.test(base)) process.exit(2);
+        console.log([base, ref, oid, proof?.landingOid].join("\t"));
+      ')"
+      IFS=$'\t' read -r base resolved_ref resolved_oid landing_oid <<< "$legacy_fields"
+      if [[ -n "$resolved_ref" && -n "$checked_ref" && ( "$checked_ref" != "$resolved_ref" || "$checked_oid" != "$resolved_oid" ) ]]; then
+        echo "pinned create differs from the graph-resolved base proof" >&2
+        exit 10
+      fi
+      checked_ref="${resolved_ref:-$checked_ref}"
+      checked_oid="${resolved_oid:-$checked_oid}"
     fi
     remote_base="${base#refs/remotes/origin/}"
     if [[ "$remote_base" == "$base" ]]; then remote_base="${base#origin/}"; fi
     if [[ "$remote_base" == "$base" ]]; then remote_base="${base#refs/heads/}"; fi
     git_guard git-branch "$remote_base"
-    if $pinned; then
-      [[ "$pinned_ref" == "refs/remotes/origin/$remote_base" ]] || {
-        echo "pinned base ref differs from the graph-resolved base" >&2; exit 2; }
-    else
-      git_guard git-fetch "$remote_base" >/dev/null
+    if [[ -n "$checked_ref" && "$checked_ref" != "refs/remotes/origin/$remote_base" ]]; then
+      echo "pinned base ref differs from the graph-resolved base" >&2
+      exit 2
+    fi
+    if ! $pinned; then
+      fetched_oid="$(git_guard git-fetch "$remote_base")"
+      if [[ -n "$checked_oid" && "$fetched_oid" != "$checked_oid" ]]; then
+        echo "fetched base differs from the committed base proof" >&2
+        exit 10
+      fi
+    fi
+    if [[ -n "$landing_oid" ]] && ! git -C "$repo_root" merge-base --is-ancestor "$landing_oid" "$checked_oid"; then
+      echo "the verified carrier does not contain the primary parent's landing commit" >&2
+      exit 10
     fi
     proof_args=(prove --repo "$repo_root" --base "$base" --branch "$branch" --worktree "$wt_dir" --json)
     diamond_epic=""
@@ -285,13 +307,10 @@ case "$cmd" in
     if proof_json="$(node "$reachability_script" "${proof_args[@]}" 2>/dev/null)"; then
       base_name="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin.ref))')"
       base_sha="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin.sha))')"
-      if $pinned && [[ "refs/remotes/$base_name" != "$pinned_ref" || "$base_sha" != "$pinned_oid" ]]; then
-        echo "pinned base differs from the live reachability proof" >&2
-        exit 10
-      fi
-      echo "reachability proven for $ticket from $base_name (${base_sha:0:7})" >&2
+      proven=true
     else
       proof_status=$?
+      proven=false
       proof_code="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).reason.code||"")}catch{}})')"
       reusable=false
       [[ -e "$wt_dir" ]] && reusable=true
@@ -308,6 +327,13 @@ case "$cmd" in
         printf '%s\n' "$proof_json" >&2
         exit "$proof_status"
       fi
+    fi
+    if [[ -n "$checked_ref" && ( "refs/remotes/$base_name" != "$checked_ref" || "$base_sha" != "$checked_oid" ) ]]; then
+      echo "pinned base differs from the live reachability proof" >&2
+      exit 10
+    fi
+    if $proven; then
+      echo "reachability proven for $ticket from $base_name (${base_sha:0:7})" >&2
     fi
 
     # Measured BEFORE the reuse branches, because both of them report a distance

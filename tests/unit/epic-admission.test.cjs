@@ -10,7 +10,7 @@ const { once } = require('node:events');
 const { createCapacityCoordinator } = require('../../plugins/delivery-pipeline/scripts/capacity-lease.cjs');
 const { candidateRevisions } = require('../../plugins/delivery-pipeline/scripts/wait-events.cjs');
 const { bindEpic, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
-const { prepare, reconcileAttempt, recordTracker, scopedFront, trackerChallenge } = require('../../plugins/delivery-pipeline/scripts/epic-admission.cjs');
+const { advanceDispatch, confirmSetup, prepare, reconcileAttempt, recordTracker, scopedFront, trackerChallenge } = require('../../plugins/delivery-pipeline/scripts/epic-admission.cjs');
 const { transitionGitGuard } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
 
 test('unrelated publications preserve a candidate revision while a change and revert advances it', () => {
@@ -106,7 +106,8 @@ test('the production publisher preserves one A claim across B publishes and fenc
   git('-C', foreign, 'remote', 'add', 'origin', 'https://github.com/acme/foreign.git');
   fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
     git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
-    pipeline: { integration_mode: 'epic-stacked', jira_todo_statuses: 'To Do', repos: { 'acme/foreign': foreign } },
+    pipeline: { integration_mode: 'epic-stacked', jira_todo_statuses: 'To Do', max_concurrent_agents: 1,
+      repos: { 'acme/foreign': foreign } },
   }));
   const row = (phase, side) => ({
     phase, title: side, branch: 'ticket/' + side, epic: 'epic/' + side, pr_base: 'epic/' + side,
@@ -194,9 +195,52 @@ test('the production publisher preserves one A claim across B publishes and fenc
   assert.equal(reconcileAttempt(claim, { env, observeReceipt: () => ({
     attempt: challenge.claim, quiescent: true, disposition: 'applied', receipt_digest: 'f'.repeat(64),
   }) }).status, 'settled');
-  const capacity = createCapacityCoordinator({
-    storeDir: env.SHIPYARD_CAPACITY_STORE, projectId: graphDir, provider: 'openai', accountScope: 'test',
-  });
+  const capacityScope = { storeDir: env.SHIPYARD_CAPACITY_STORE, provider: 'openai', accountScope: 'test', max: 1 };
+  const capacity = createCapacityCoordinator({ ...capacityScope, projectId: graphDir });
+  const neighbor = createCapacityCoordinator({ ...capacityScope, projectId: 'neighbor' });
+  const otherSlot = { attempt: 'neighbor-attempt', fingerprint: 'neighbor-fingerprint', role: 'successor' };
+  const observeTracker = (attempt, challenge, assignee, options = { env }) =>
+    recordTracker({ ...attempt, challenge: challenge.challenge, status: 'To Do', assignee }, options);
+  for (const startingDispatch of [false, true]) {
+    const fresh = trackerChallenge({ ticket, stage: 'claim', graphDir }, { env });
+    const attempt = { ...claim, claim: fresh.claim };
+    assert.equal(observeTracker(attempt, fresh, 'none').eligible, true);
+    await prepare(attempt, { env });
+    const [slot] = capacity.snapshot().leases;
+    assert.equal(slot.lease_id, fresh.claim);
+    assert.equal(neighbor.reserveAttempt(otherSlot).reason, 'capacity-full');
+    const setup = trackerChallenge({ ...attempt, stage: 'setup' }, { env });
+    assert.equal(observeTracker(attempt, setup, 'none').eligible, true);
+    assert.equal(confirmSetup(attempt, { env }).status, 'prepared');
+    let options = { env };
+    let native = trackerChallenge({ ...attempt, stage: 'native' }, options);
+    if (startingDispatch) {
+      assert.equal(observeTracker(attempt, native, 'none').eligible, true);
+      advanceDispatch({ ...attempt, dispatchId: 'interrupted-spawn' }, options);
+      const retryAt = native.expires_at;
+      options = { env, now: () => retryAt };
+      native = trackerChallenge({ ...attempt, stage: 'native' }, options);
+    }
+    assert.equal(observeTracker(attempt, native, 'assigned', options).eligible, false);
+    if (startingDispatch) {
+      assert.throws(() => reconcileAttempt(attempt, options), { code: 'RECONCILE_REQUIRED' });
+      assert.equal(capacity.hasAttempt(fresh.claim, slot.attempt_fingerprint).reserved, true);
+      assert.equal(neighbor.reserveAttempt(otherSlot).reason, 'capacity-full');
+      reconcileAttempt(attempt, { ...options, observeReceipt: () => ({
+        attempt: fresh.claim, quiescent: true, disposition: 'not_applied', receipt_digest: 'd'.repeat(64),
+      }) });
+    } else {
+      assert.equal(reconcileAttempt(attempt, options).status, 'settled');
+      const settled = controller.readEffect(a.binding, fresh.claim);
+      assert.deepEqual(settled.claim.settlement, { disposition: 'not_applied',
+        evidence: { no_dispatch_journal: true, preparation_quiescent: true } });
+      assert.equal(capacity.hasAttempt(fresh.claim, slot.attempt_fingerprint).reserved, false);
+      assert.equal(neighbor.reserveAttempt(otherSlot).created, true);
+      assert.equal(reconcileAttempt(attempt, options).status, 'settled');
+      assert.equal(neighbor.hasAttempt(otherSlot.attempt, otherSlot.fingerprint).reserved, true);
+      assert.equal(neighbor.releaseAttempt(otherSlot.attempt, otherSlot.fingerprint).released, true);
+    }
+  }
   const effects = path.join(root, '.local', 'state', 'shipyard', 'delivery-effects', 'effects.json');
   const graphRuns = path.join(graphDir, 'runs', 'runs.json');
   for (const cut of [effects, graphRuns]) {
