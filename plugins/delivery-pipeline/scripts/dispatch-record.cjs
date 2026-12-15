@@ -467,10 +467,11 @@ function parseBatchEntries(raw) {
     if (!ROLES.includes(item.role)) {
       throw new Error(`"${item.role}" is not a pipeline role — the board would name a holder nothing can identify.\n  roles: ${ROLES.join(', ')}`);
     }
-    if (seen.has(item.ticket)) {
+    const ticket = canonicalLedgerTicket(item.ticket);
+    if (seen.has(ticket)) {
       throw new Error(`mark-many contains duplicate ticket ${item.ticket} — one ticket can have only one active dispatch`);
     }
-    seen.add(item.ticket);
+    seen.add(ticket);
 
     const flags = [];
     for (const [key, value] of Object.entries(item)) {
@@ -485,9 +486,9 @@ function parseBatchEntries(raw) {
       flags.push(`--${flag}`, value);
     }
     return {
-      ticket: item.ticket,
+      ticket,
       role: item.role,
-      decided: parseMarkFlags(flags, item.role, item.ticket),
+      decided: parseMarkFlags(flags, item.role, ticket),
     };
   });
 }
@@ -509,7 +510,8 @@ function parseClearBatch(raw) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new Error(`clear-many item ${index + 1} must be an object with ticket and dispatch_id`);
     }
-    const { ticket, dispatch_id: dispatchId } = item;
+    const { ticket: rawTicket, dispatch_id: dispatchId } = item;
+    const ticket = typeof rawTicket === 'string' ? canonicalLedgerTicket(rawTicket) : rawTicket;
     const unsupported = Object.keys(item).filter((key) => !['ticket', 'dispatch_id'].includes(key));
     if (unsupported.length) {
       throw new Error(
@@ -632,7 +634,8 @@ function roundMembersForSnapshot(tickets, state, phase, phaseNumber, ticketSet, 
     && typeof row.plan === 'string'
     && path.basename(path.dirname(row.plan)) === phase);
   if (!phaseRows.length) throw new Error(`round phase ${phase} has no canonical tickets`);
-  const open = phaseRows.filter(([id]) => (state[id] || {}).status === 'pr-open');
+  const open = phaseRows.filter(([id]) => (state[id] || {}).status === 'pr-open'
+    && (!options.epic || options.epic.checked.members.some(member => member.ticket === id)));
   const suppliedIds = ticketSet.map((member) => member.id);
   const supplied = new Set(suppliedIds);
   if (open.some(([id]) => !supplied.has(id))) {
@@ -650,7 +653,8 @@ function roundMembersForSnapshot(tickets, state, phase, phaseNumber, ticketSet, 
     const base = roundBaseIdentity(member.base);
     const unchanged = roundObject(current) && current.status === 'pr-open'
       && current.pr === member.pr && current.head_sha === member.head && current.pr_base === base.ref;
-    if (!roundObject(row) || row.branch !== member.branch
+    const scoped = options.epic?.checked.members.find(entry => entry.ticket === id);
+    if (!roundObject(row) || (scoped ? scoped.head !== member.branch || scoped.canonical_branch !== row.branch : row.branch !== member.branch)
         || (!options.allowChanges && !unchanged)
         || (options.allowChanges && !expired.has(id) && !unchanged)) {
       throw new Error(`round ticket ${id} no longer matches its live PR snapshot`);
@@ -714,6 +718,43 @@ function fail(msg) {
 function graphDir(cwd = process.cwd()) {
   return path.join(cwd, '.planning', 'graph');
 }
+
+function dispatchWriteFence(cwd, tickets, epic, dispatchId, { receipt = false, worktree } = {}) {
+  const boundary = require('./dispatch-boundary.cjs');
+  const graph = graphDir(cwd);
+  if (epic) {
+    if (!boundary.isEpicAdmission(epic) || epic.graphDir !== fs.realpathSync(graph)
+        || epic.dispatchId !== dispatchId || !tickets.length
+        || tickets.some(ticket => !(epic.kind === 'guard'
+          ? epic.checked.members.some(member => member.ticket === ticket) : epic.ticket === ticket))) {
+      throw new Error('epic guard bookkeeping is outside the native receipt scope');
+    }
+    if (receipt) epic.receipt();
+    return commit => epic.fence(['native'], commit);
+  }
+  return commit => {
+    const state = readState(cwd);
+    const worktreeFor = ticket => worktree || state[ticket]?.repo_resolution?.repository_root || cwd;
+    for (const ticket of tickets) {
+      if (boundary.nativeTarget({ worktree: worktreeFor(ticket), graphDir: graph, ticket }).status !== 'legacy') {
+        throw new Error('epic guard bookkeeping requires the current native receipt and owner');
+      }
+    }
+    return commit();
+  };
+}
+
+function assertRoundAuthority(epic, phase, ticketSet) {
+  if (!epic) return;
+  if (epic.kind !== 'guard' || epic.link.runtime !== 'claude' || epic.binding.phase !== phase
+      || JSON.stringify(ticketSet) !== JSON.stringify(epic.checked.members.map(member => ({
+        id: member.ticket, pr: member.pr, head: member.head_oid, base: `${member.base}#${member.base_oid}`, branch: member.head,
+      })).sort((a, b) => a.id.localeCompare(b.id)))) {
+    throw new Error('epic guard round does not match the stored member set');
+  }
+}
+
+const NATIVE_ADMISSION_ROLES = new Set(['executor', 'pr-sentinel', 'ci-fix', 'review-fix', 'arch-review']);
 
 // The front, state-sync and the other durable stores all agree on one graph
 // layout: `<project>/.planning/graph`.  `--graph` is an explicit project graph
@@ -951,7 +992,7 @@ function activeDispatches(cwd = process.cwd(), state = null) {
   const out = {};
   const stored = load(cwd);
   for (const [id, rec] of Object.entries(stored.tickets || {})) {
-    if (!rec) continue;
+    if (!rec || rec.epic_complete) continue;
     const s = ticketState[id] || {};
     // A merged ticket is never suppressed, whoever was working on it: it landed.
     if (s.status === 'merged') continue;
@@ -980,7 +1021,7 @@ function activeDispatches(cwd = process.cwd(), state = null) {
   }
   const roundRows = [
     ...Object.entries(stored.rounds || {}),
-    ...Object.entries(stored.reservations || {}),
+    ...Object.entries(stored.reservations || {}).filter(([, reservation]) => !reservation?.epic),
   ];
   for (const [roundId, round] of roundRows) {
     if (!roundObject(round) || round.role !== 'pr-sentinel' || round.subject_kind !== 'round'
@@ -1087,7 +1128,8 @@ function recordInflight(input) {
     }
     store.inflight[dispatchId] = row;
     return null;
-  }, undefined, true, required);
+  }, NATIVE_ADMISSION_ROLES.has(role) ? dispatchWriteFence(cwd, [ticket], null, dispatchId,
+    { worktree: input.worktree }) : undefined, true, required);
   writeProvenanceOnce(graphDir(cwd), { dispatch_id: dispatchId, ticket, role, recorded_at: row.started_at }, required);
   if (input.refreshBoard !== false) refreshFront(cwd);
   return Object.freeze({ ...row });
@@ -1139,6 +1181,9 @@ function clearInflight(input) {
     if (!roundObject(store.inflight)) return null;
     const existing = store.inflight[dispatchId];
     if (!existing || existing.pid !== pid) return null;
+    if (NATIVE_ADMISSION_ROLES.has(existing.role)) {
+      dispatchWriteFence(cwd, [existing.ticket], null, dispatchId, { worktree: input.worktree })(() => {});
+    }
     delete store.inflight[dispatchId];
     cleared = true;
     return null;
@@ -1160,6 +1205,9 @@ function reserveRound(cwd, input) {
   const subject = `round:${ticketSetDigest}`;
   if (input.ticketSetDigest !== ticketSetDigest) throw new Error('round reservation digest does not match the complete ticket set');
   const dispatchId = input.dispatchId;
+  const epic = input.epic;
+  assertRoundAuthority(epic, phaseNumber, ticketSet);
+  const fence = dispatchWriteFence(cwd, ticketSet.map(member => member.id), epic, dispatchId);
   const dispatchIdIssue = opaqueDispatchValueIssue(dispatchId);
   if (dispatchIdIssue) throw new Error(`round reservation dispatch id is invalid: ${dispatchIdIssue}`);
   if (typeof input.agentId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(input.agentId)) {
@@ -1181,7 +1229,7 @@ function reserveRound(cwd, input) {
       throw new Error(`round reservation dispatch id ${dispatchId} is already in use`);
     }
     const snapshot = strictRoundSnapshot(cwd);
-    const members = roundMembersForSnapshot(snapshot.tickets, snapshot.state, phase, phaseNumber, ticketSet);
+    const members = roundMembersForSnapshot(snapshot.tickets, snapshot.state, phase, phaseNumber, ticketSet, { epic });
     const active = activeDispatches(cwd, snapshot.state);
     const conflict = members.find((member) => active[member.ticket]
       && active[member.ticket].dispatch_id !== dispatchId);
@@ -1191,11 +1239,12 @@ function reserveRound(cwd, input) {
       role: 'pr-sentinel', subject_kind: 'round', subject, phase, phase_number: phaseNumber,
       ticket_set_digest: ticketSetDigest, dispatch_id: dispatchId, agent_id: input.agentId,
       members, at,
+      ...(epic ? { epic: epic.link } : {}),
     };
     store.reservations[dispatchId] = reservation;
     outcome = { reserved: true, idempotent: false, reservation };
     return null;
-  }, undefined, true);
+  }, fence, true);
   if (outcome.reserved) refreshFront(cwd);
   return Object.freeze(outcome);
 }
@@ -1214,6 +1263,9 @@ function recordRound(cwd, input) {
   const subject = `round:${ticketSetDigest}`;
   if (input.ticketSetDigest !== ticketSetDigest) throw new Error('round digest does not match the complete ticket set');
   const dispatchId = input.dispatchId;
+  const epic = input.epic;
+  assertRoundAuthority(epic, phaseNumber, ticketSet);
+  const fence = dispatchWriteFence(cwd, ticketSet.map(member => member.id), epic, dispatchId, { receipt: true });
   const dispatchIdIssue = opaqueDispatchValueIssue(dispatchId);
   if (dispatchIdIssue) throw new Error(`round dispatch id is invalid: ${dispatchIdIssue}`);
   const recorder = input.recorder;
@@ -1244,7 +1296,7 @@ function recordRound(cwd, input) {
     if (facts.observed_effort !== facts.applied_effort) throw new Error('boundary receipt observed effort differs from the applied effort');
     const snapshot = strictRoundSnapshot(cwd);
     const members = roundMembersForSnapshot(snapshot.tickets, snapshot.state, phase, phaseNumber, ticketSet,
-      { allowChanges: true, expiredTickets });
+      { allowChanges: true, expiredTickets, epic });
     const at = new Date().toISOString();
     const recorded = {
       role: 'pr-sentinel',
@@ -1281,6 +1333,7 @@ function recordRound(cwd, input) {
       members,
       expired_tickets: expiredTickets,
       at,
+      ...(epic ? { epic: epic.link } : {}),
     };
     let outcome;
     withReconciliationClaims([decided], () => mutate(cwd, (store) => {
@@ -1304,7 +1357,7 @@ function recordRound(cwd, input) {
       const currentSnapshot = strictRoundSnapshot(cwd);
       const currentMembers = roundMembersForSnapshot(
         currentSnapshot.tickets, currentSnapshot.state, phase, phaseNumber, ticketSet,
-        { allowChanges: true, expiredTickets },
+        { allowChanges: true, expiredTickets, epic },
       );
       if (JSON.stringify(currentMembers) !== JSON.stringify(members)) {
         throw new Error('round members changed before the ownership record was committed');
@@ -1329,7 +1382,7 @@ function recordRound(cwd, input) {
         ...recorded,
         by: 'dispatch-record',
       };
-    }, undefined, true));
+    }, fence, true));
     if (outcome.recorded) refreshFront(cwd);
     return Object.freeze(outcome);
   } finally {
@@ -1339,10 +1392,14 @@ function recordRound(cwd, input) {
   }
 }
 
-function clearRound(cwd, dispatchId) {
+function clearRound(cwd, dispatchId, epic) {
   const issue = opaqueDispatchValueIssue(dispatchId);
   if (issue) throw new Error(`round dispatch id is invalid: ${issue}`);
   let cleared = false;
+  const existing = load(cwd, true);
+  const round = existing.rounds[dispatchId] || existing.reservations[dispatchId];
+  if (!round) return false;
+  const fence = dispatchWriteFence(cwd, round.members.map(member => member.ticket), epic, dispatchId, { receipt: Boolean(epic) });
   mutate(cwd, (store) => {
     store.rounds = roundObject(store.rounds) ? store.rounds : {};
     store.reservations = roundObject(store.reservations) ? store.reservations : {};
@@ -1351,9 +1408,86 @@ function clearRound(cwd, dispatchId) {
     delete store.reservations[dispatchId];
     cleared = true;
     return null;
-  }, undefined, true);
+  }, fence, true);
   if (cleared) refreshFront(cwd);
   return cleared;
+}
+
+function markEpicTicket(epic, { complete = false } = {}) {
+  const { isEpicAdmission } = require('./dispatch-boundary.cjs');
+  if (!isEpicAdmission(epic)) throw new Error('epic guard mark requires a native host authority');
+  const cwd = path.resolve(epic.graphDir, '../..');
+  const { ticket, dispatchId } = epic;
+  const record = epic.receipt();
+  const fence = dispatchWriteFence(cwd, [ticket], epic, dispatchId, { receipt: true });
+  let marked;
+  mutate(cwd, store => {
+    const state = readState(cwd)[ticket];
+    if (!state) throw new Error('epic dispatch has no current board member');
+    const current = store.tickets[ticket];
+    if (current && current.dispatch_id !== dispatchId
+        && (current.epic?.epoch > epic.link.epoch || activeDispatches(cwd)[ticket])) {
+      throw new Error('another dispatch currently owns this epic ticket');
+    }
+    if (current?.dispatch_id === dispatchId) {
+      if (current.epic?.attempt !== epic.link.attempt || current.epic.epoch !== epic.link.epoch) {
+        throw new Error('stored mark differs from the native attempt');
+      }
+      return null;
+    }
+    const role = epic.link.role;
+    const member = epic.kind === 'guard' ? epic.checked.members[0] : epic.kind === 'duty' ? epic.checked : null;
+    if (member && (state.status !== 'pr-open' || state.pr !== member.pr
+        || state.head_sha !== member.head_oid || state.pr_base !== member.base) && !complete) {
+      throw new Error('epic dispatch member changed before its mark');
+    }
+    marked = { role, dispatch_id: dispatchId, agent_id: record.launch_id, runtime: record.runtime,
+      boundary_store: epic.receiptDirectory(),
+      application_receipt: record.receipt,
+      fingerprint: dispatchFingerprint(role, state), fingerprint_kind: 'role',
+      pr: state.pr || null, at: new Date().toISOString(), epic: epic.link, epic_complete: complete };
+    store.tickets[ticket] = marked;
+    return { ...marked, ts: marked.at, event: 'dispatch', ticket, by: 'dispatch-record' };
+  }, fence, true);
+  if (marked) refreshFront(cwd);
+  return marked || null;
+}
+
+function reconcileEpicLedger(cwd, attempt) {
+  const graph = graphDir(cwd);
+  const result = require('./dispatch-boundary.cjs').reconcileEpicNative({ graphDir: graph, attempt });
+  if (!result.dispatchId || result.status !== 'settled') return { attempt, status: result.status, cleared: false };
+  const { createGraphRunStore, epicKey } = require('./run-store.cjs');
+  const store = createGraphRunStore(result.graphDir);
+  const matches = row => row?.dispatch_id === result.dispatchId && row.epic?.attempt === attempt
+    && row.epic.epoch === result.predecessorEpoch;
+  let cleared = false;
+  mutate(cwd, rows => {
+    if (matches(rows.tickets[result.ticket])) {
+      delete rows.tickets[result.ticket];
+      cleared = true;
+    }
+    for (const index of [rows.rounds, rows.reservations]) {
+      if (matches(index[result.dispatchId])) {
+        delete index[result.dispatchId];
+        cleared = true;
+      }
+    }
+  }, write => store.transact((facts, now) => {
+    const epic = facts.epics[epicKey(result.binding)];
+    if (epic?.owner.epoch !== result.binding.epoch || epic.owner.lease_id !== result.binding.lease_id
+        || epic.owner.expires_at <= now || epic.checkpoint.recovery.admission.attempts[attempt]?.status !== 'settled') {
+      throw new Error('epic guard recovery lost ownership before the ledger write');
+    }
+    write();
+  }), true);
+  if (cleared) refreshFront(cwd);
+  return { attempt, status: result.status, cleared };
+}
+
+function canonicalLedgerTicket(ticket) {
+  const exact = /^t-0*(\d+)-0*(\d+)$/i.exec(ticket);
+  return exact ? 'T-' + exact.slice(1).map(part => part.padStart(2, '0')).join('-') : ticket;
 }
 
 // Recompute `delivery-front.json` from the stores as they now stand.
@@ -1457,7 +1591,7 @@ function refreshFront(cwd) {
 
 module.exports = {
   activeDispatches, dispatchWhy, dispatchFingerprint, agentIdOf, reserveRound, recordRound, clearRound,
-  recordInflight, clearInflight, readProvenance, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
+  recordInflight, clearInflight, readProvenance, markEpicTicket, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
   MARK_FLAGS, newDispatchId,
 };
 
@@ -1488,7 +1622,8 @@ if (require.main === module) {
   }
 
   if (cmd === 'mark') {
-    const [ticket, role] = rest;
+    const [rawTicket, role] = rest;
+    const ticket = rawTicket && canonicalLedgerTicket(rawTicket);
     if (!ticket || !role) {
       fail(
         'usage: dispatch-record.cjs mark <ticket> <role> ' +
@@ -1542,7 +1677,7 @@ if (require.main === module) {
         // `status_change` closes the interval, so a `clear` needs no event of its
         // own.
         return { ts: at, event: 'dispatch', ticket, role, pr: s.pr || null, ...recorded, by: 'dispatch-record' };
-      }, (commit) => withReconciliationClaims([decided], commit));
+      }, (commit) => withReconciliationClaims([decided], () => dispatchWriteFence(cwd, [ticket])(commit)));
     } catch (e) {
       try { releaseReconciliationClaim(decided); } catch (_) { /* keep the write failure */ }
       fail(e && e.message ? e.message : e);
@@ -1636,7 +1771,7 @@ if (require.main === module) {
           return events;
         }, (commit) => withReconciliationClaims(
           entries.map((entry) => entry.decided),
-          commit,
+          () => dispatchWriteFence(cwd, entries.map(entry => entry.ticket))(commit),
         ));
       } catch (e) {
         try { releaseReconciliationClaims(entries.map((entry) => entry.decided)); } catch (_) { /* keep the write failure */ }
@@ -1657,8 +1792,13 @@ if (require.main === module) {
         `They lift by their role output or after ${Math.round(DISPATCH_TTL_MS / 60000)}m.`
       );
     }
+  } else if (cmd === 'reconcile-epic') {
+    if (rest.length !== 1) fail('usage: dispatch-record.cjs reconcile-epic <attempt> [--graph <dir>]');
+    try { console.log(JSON.stringify(reconcileEpicLedger(cwd, rest[0]))); }
+    catch (error) { fail(error.message); }
   } else if (cmd === 'clear') {
-    const [ticket, dispatchId] = rest;
+    const [rawTicket, dispatchId] = rest;
+    const ticket = rawTicket && canonicalLedgerTicket(rawTicket);
     if (!ticket || !dispatchId) fail('usage: dispatch-record.cjs clear <ticket> <dispatch_id> [--graph <dir>]');
     const why = opaqueDispatchValueIssue(dispatchId);
     if (why !== null) fail(`clear dispatch_id cannot be recorded: ${why}`);
@@ -1671,7 +1811,7 @@ if (require.main === module) {
       if (current.dispatch_id !== dispatchId) return;
       delete store.tickets[ticket];
       cleared = true;
-    });
+    }, dispatchWriteFence(cwd, [ticket]));
     if (cleared) {
       refreshFront(cwd);
     }
@@ -1724,7 +1864,7 @@ if (require.main === module) {
           delete store.tickets[ticket];
           cleared++;
         }
-      });
+      }, dispatchWriteFence(cwd, ticketsToClear.map(entry => entry.ticket)));
       if (cleared) {
         refreshFront(cwd);
       }
