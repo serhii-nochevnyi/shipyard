@@ -259,7 +259,7 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
       throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its canonical root base in this repository`);
     }
   }
-  // The guarded create fetches the selected branch before checking its pin and ancestry.
+  // @contract: The guarded create must fetch the selected branch and verify its pin and ancestry.
   if (forCreate && !strict) return resolution || { base: board.base };
   if (resolution) {
     pinnedRef(ticket, resolution.base, git, resolution.oid);

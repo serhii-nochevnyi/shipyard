@@ -1226,8 +1226,7 @@ function reconcileAttempt(input, options = {}) {
   const guardNeverSpawned = kind === 'guard' && before.entry?.status === 'registered' && !before.entry.dispatched
     && before.local && before.shared && digest(before.local) === digest(before.shared);
   const entry = before.entry;
-  // Only successful, quiescent preparation records a head before the setup and native tracker stages.
-  // Dispatch writes its starting marker before spawning, so any linkage requires receipt recovery.
+  // @invariant: A recorded head proves preparation quiescence. Native dispatch journals before spawn.
   const successorAbandoned = kind === 'successor' && entry?.status === 'invalidated' && OID.test(entry.head || '')
     && ['setup', 'native'].includes(entry.tracker?.stage) && entry.tracker.state === 'denied'
     && !entry.reserving && ['dispatch_id', 'dispatcher_pid', 'dispatched', 'detached_pid', 'native_dispatch']

@@ -1879,7 +1879,7 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
   try {
     const context = epicContext(epicBinding, graphDir);
     graphDir = context.reference.graph_dir;
-    // Admission already holds the repository state lock before the graph transaction.
+    // @invariant: Admission acquires the repository state lock before the graph transaction.
     if (!stateLocked) {
       try {
         return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'state', () =>
