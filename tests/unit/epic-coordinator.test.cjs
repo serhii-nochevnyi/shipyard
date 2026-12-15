@@ -270,10 +270,13 @@ if (require.main === module) {
     assert.equal((await call(f, 'resume')).reason, 'predecessor_lease_unexpired');
     await delay(Math.max(0, first.owner.expires_at - Date.now() + 30));
 
-    write(f.scenario, {});
-    assert.equal((await call(f, 'resume')).owner.epoch, 1);
+    write(f.scenario, { pauseBeforeInterrupt: true });
+    const restarted = await call(f, 'resume');
+    assert.equal(restarted.kind, 'started', JSON.stringify(restarted));
+    assert.equal(restarted.owner.epoch, 1);
     const active = readState(f.dir, 57);
     assert.equal(active.checkpoint.recovery.coordinator.ready, true);
+    await until(() => fs.existsSync(path.join(f.dir, 'interrupt-ready-' + active.owner.pid)));
     process.kill(-active.owner.pid, 'SIGKILL');
     await until(async () => (await call(f, 'status')).owner?.state === 'dead');
     const frozen = readState(f.dir, 57);
@@ -287,7 +290,7 @@ if (require.main === module) {
     await delay(Math.max(0, successor.owner.expires_at - Date.now() + 30));
     write(f.scenario, {});
     const resumed = await call(f, 'resume');
-    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.kind, 'started', JSON.stringify(resumed));
     assert.equal(resumed.owner.epoch, 3);
     assert.equal(readState(f.dir, 57).successors ?? 0, 0);
   });
@@ -460,8 +463,16 @@ function fixtureMain(dir) {
     } };
     const observed = (fields, facts) => ({ kind: 'ready',
       evidence: Object.fromEntries(fields.map(key => [key, 'fixture-exact-observation'])), facts });
+    function pauseBeforeInterrupt() {
+      fs.writeFileSync(path.join(dir, 'interrupt-ready-' + process.pid), '');
+      // @invariant: Freeze the worker outside store locks until the test kills its process group.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+    }
     return runtime.driveRuntime(info, {
       owner: controller.read, inventory,
+      wait({ deadline }) {
+        return scenario().pauseBeforeInterrupt ? pauseBeforeInterrupt() : delay(Math.max(0, deadline - Date.now()));
+      },
       probe() {
         return { cutover: { capability: 'cutover', blocks_start: true,
           state: scenario().cutover === false ? 'unavailable' : 'proven', reason: 'cutover_inventory_unavailable',
@@ -505,7 +516,7 @@ function fixtureMain(dir) {
           }
         });
         if (action.kind === 'merge') {
-          await delay(30_000);
+          pauseBeforeInterrupt();
         }
         return action.attempt.intent_id;
       },
@@ -1573,12 +1584,14 @@ if (require.main === module) {
     f.approve();
     write(f.scenario, { merge: true, staleOnce: true, stuck });
     const started = await call(f, 'start');
-    assert.equal(started.kind, 'started');
-    const accepted = await until(() => readState(f.dir, 57)?.effect?.accepted && readState(f.dir, 57));
+    assert.equal(started.kind, 'started', JSON.stringify(started));
+    const old = started.owner.pid;
+    await until(() => fs.existsSync(path.join(f.dir, 'interrupt-ready-' + old)));
+    const accepted = readState(f.dir, 57);
+    assert.equal(accepted.effect.accepted, true);
     assert.equal(accepted.effect.guard, 'starting');
     assert.equal(accepted.merge_submissions, 1);
     assert.equal(accepted.publication.epoch, 0);
-    const old = started.owner.pid;
     process.kill(-old, 'SIGKILL');
     await until(async () => (await call(f, 'status')).owner?.state === 'dead');
     const frozen = fs.readFileSync(path.join(f.dir, '57.json'));
@@ -1597,7 +1610,7 @@ if (require.main === module) {
       write(f.scenario, { merge: true, staleOnce: true, stuck });
     }
     const resumed = await call(f, 'resume');
-    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.kind, 'started', JSON.stringify(resumed));
     assert.equal(resumed.owner.epoch, 1);
     assert.notEqual(resumed.owner.pid, old);
     return f;
