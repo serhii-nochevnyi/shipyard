@@ -285,7 +285,6 @@ function readBundleManifest(home, bundleRoot) {
   return { file, manifest };
 }
 
-// A pilot is defined by this executable's bundle and a matching installed manifest.
 function verifyBundleProfile(home, bundleRoot, manifest) {
   const { CI_FIX_ASTRA_PROFILE, CI_FIX_ASTRA_MARKER, CI_FIX_ASTRA_BYTES, ciFixAstraPilot } =
     require('./runtime-adapters.cjs');
@@ -306,7 +305,7 @@ function verifyBundleProfile(home, bundleRoot, manifest) {
       || manifest.bundle_digests?.[relative] !== hash(CI_FIX_ASTRA_BYTES)) {
     throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'isolated Astra CI pilot marker, destination or policy differs from its manifest');
   }
-  // Check all three CI files even if startup is for an unaffected role.
+  // @invariant: Every pilot startup verifies all three CI role files.
   const agents = path.join(home, 'agents');
   let config;
   try { config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8'); }

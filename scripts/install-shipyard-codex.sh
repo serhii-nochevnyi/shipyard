@@ -125,7 +125,7 @@ NODE
 fi
 source "$REPO_ROOT/scripts/ensure-gsd-core.sh" --library
 export CODEX_HOME
-# Refuse to overwrite a pilot with the standard installer, even when its marker drifted.
+# @security: A drifted pilot still blocks replacement by the control installer.
 node - "$CODEX_HOME" "$ASTRA_PILOT" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -366,8 +366,7 @@ GSD_RUNTIME=codex SHIPYARD_RUNTIME=codex node "$REPO_ROOT/scripts/gen-codex-ship
   --project-dir "$PROJECT_DIR" --capabilities "$CAPABILITIES_FILE" ${PILOT_ARGS[@]+"${PILOT_ARGS[@]}"}
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 
-# Validate the staged generation against its bundle-local policy and host evidence
-# before any destination replacement (including agents/config/capabilities).
+# @invariant: Validate the staged bundle with its own policy before replacing installed files.
 node "$OUT/bundle/scripts/gsd-tune.cjs" --validate-codex-bundle "$OUT" \
   --codex-home "$CODEX_HOME" --phase "$PHASE" --capabilities "$CAPABILITIES_FILE"
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
@@ -812,21 +811,13 @@ node "$REPO_ROOT/scripts/configure-codex-notify.cjs" \
   --delegate-file "$NOTIFY_DELEGATE"
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 
-# ── GSD's global defaults for this runtime ───────────────────────────────────
-# See install-shipyard-claude-hook.sh for the full reasoning. In short:
-# ~/.gsd/defaults.json is inherited by any directory with no `.planning/`. Runtime
-# is deliberately not written there: GSD's Codex install marker and this process
-# handshake select Codex without overwriting Claude's context. Only model-shaped
-# keys belong there — conveyor settings stay per-project.
+# @contract: GSD global defaults contain model settings. Runtime and conveyor policy resolve separately.
 GSD_TUNE="$BUNDLE_ROOT/scripts/gsd-tune.cjs"
 GSD_DEFAULTS="${GSD_DEFAULTS_PATH:-$HOME/.gsd/defaults.json}"
 snapshot_runtime_path gsd-defaults defaults.json "$GSD_DEFAULTS"
 if [[ -f "$GSD_TUNE" ]]; then
   echo "→ GSD global defaults (~/.gsd/defaults.json)"
-  # gsd-tune --global writes the machine-wide file but reads the conveyor
-  # policy from the active project. Keep that read anchored to --project-dir;
-  # the installer may have been launched from a ticket worktree or another
-  # checkout entirely.
+  # @invariant: Global tuning reads conveyor policy from the selected project.
   (cd "$PROJECT_DIR" && GSD_RUNTIME=codex SHIPYARD_RUNTIME=codex \
     run_isolated_tuner "$GSD_TUNE" --global --runtime codex --apply) 2>&1 | sed 's/^/  /' || { [[ -z "${SHIPYARD_ISOLATION_ROOT:-}" ]] || exit 1; }
 fi

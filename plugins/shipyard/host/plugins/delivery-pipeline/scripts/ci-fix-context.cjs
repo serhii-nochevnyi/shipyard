@@ -44,8 +44,7 @@ function readEvidence(file, expected, worktree, role, maxBytes = 8 * 1024 * 1024
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 function locatorFor(evidence) {
-  // A deliberately narrow grammar also rejects duplicate JSON keys, which
-  // JSON.parse alone would silently collapse.
+  // @security: Reject duplicate locator keys before JSON.parse can collapse them.
   if (!/^\s*\{\s*(?:"check_run_id"\s*:\s*[1-9]\d*\s*,\s*"job_id"|"job_id"\s*:\s*[1-9]\d*\s*,\s*"check_run_id")\s*:\s*[1-9]\d*\s*\}\s*$/.test(evidence.text))
     refuseFor('expected a JSON locator with only check_run_id and job_id');
   let locator;
@@ -64,7 +63,7 @@ function provider(worktree, options, refuse) {
     try {
       bytes = run('gh', args, { cwd: worktree, timeout, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
-      // gh uses these exit statuses to report red or pending checks with JSON.
+      // @contract: gh pr checks can return valid JSON with a red or pending exit status.
       if (!checks || ![1, 8].includes(error.status) || error.signal || error.code) refuse('GitHub observation unavailable');
       bytes = error.stdout;
     }
@@ -135,7 +134,6 @@ function observeFailure(gh, repo, pr, head, locator, refuse) {
       || jobs.filter(row => row.check_run_url?.toLowerCase() === checkUrl).length !== 1)
     refuse('Actions job is unavailable, unrelated or superseded in the current attempt');
 
-  // gh handles the authenticated provider download and its normal redirect.
   const bytes = gh.api(prefix + '/actions/jobs/' + job.id + '/logs', { raw: true, maxBuffer: LIMITS.log });
   const confirmedRun = gh.api(endpoint);
   if (confirmedRun?.id !== runId || confirmedRun.head_sha !== head || confirmedRun.check_suite_id !== check.check_suite.id
@@ -159,7 +157,6 @@ function canonicalRepository(git, gh, options, refuse) {
     fetchUrl = git(['remote', 'get-url', 'origin']);
     pushUrls = git(['remote', 'get-url', '--push', '--all', 'origin']).split('\n');
   } catch {
-    // Programmatic fixtures may provide a repository transport without a remote.
     if (options.getPullRequest && options.execFileSync)
       return gh.read(['repo', 'view', '--json', 'nameWithOwner'])?.nameWithOwner;
     refuse('canonical GitHub origin is unavailable');

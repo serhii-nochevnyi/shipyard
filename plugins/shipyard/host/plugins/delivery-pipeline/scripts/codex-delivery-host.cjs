@@ -2706,7 +2706,6 @@ function ciDecision(subject, ledger, journal, configuration) {
   const previous = attempts.at(-1);
   if (previous?.status === 'pending') fail('REPAIR_PUBLICATION_PENDING', 'reconcile the original CI repair before admitting another');
   const proof = attempts.filter(attempt => attempt.status === 'confirmed');
-  // Identity replay is checked against every reservation, including refused attempts.
   if (attempts.some(attempt => attempt.failure.check_run_id === failure.check_run_id
       || attempt.failure.job_id === failure.job_id))
     return { outcome: 'already_observed', signature: failure.signature };
@@ -2744,7 +2743,6 @@ function ciDecision(subject, ledger, journal, configuration) {
   if (isUnknownSignature(failure.signature)) return { ...result, outcome: 'unknown_signature' };
   if (['flake', 'plan_defect'].includes(verdict)) return result;
   if (verdict === 'flake_candidate') {
-    // A changed workflow attempt alone cannot resolve the host's rerun requirement.
     return { ...result, outcome: 'flake_candidate' };
   }
   const otherAttempts = journal.rows.filter(({ row }) => (row.pr == null || row.pr === subject.pr)
@@ -2894,8 +2892,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
         fail('REPAIR_PUBLICATION_PENDING', 'original signed CI candidate already has a publication reservation');
       const target = 'refs/heads/' + candidate.branch;
       try {
-        // The signed commit has the checked head as its only parent. The lease
-        // makes the verified fast-forward conditional on that exact remote ref.
+        // @security: The lease permits the verified fast-forward only from the checked head.
         (options.execFileSync || execFileSync)('git', ['push', '--porcelain',
           '--force-with-lease=' + target + ':' + candidate.expected_head, 'origin', artifact.commit + ':' + target],
         { cwd: root, env: scopeFreeEnv(), encoding: 'utf8', timeout: 120000 });

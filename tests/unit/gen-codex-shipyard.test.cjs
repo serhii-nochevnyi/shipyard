@@ -261,7 +261,6 @@ test('CI observation joins one current provider job to the live PR check', () =>
   assert.throws(() => observe({ check_run_id: 41, job_id: 61 }), /superseded/);
   assert.strictEqual(downloads.length, 1);
 
-  // Fingerprint a fixture public key. The launch stops before completion or signing.
   git('config', 'gpg.format', 'ssh');
   git('config', 'user.signingkey', 'key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea');
   const { build } = require(path.join(PLUGIN, 'scripts', 'deliver-dispatch.cjs'));
@@ -1070,12 +1069,8 @@ esac
   }
   assert.notStrictEqual(manifest.policy_hash, json(manifestPath(f.codexHome)).policy_hash);
 
-  // The discovery process follows the launched home and repository roots.
-  // The activation checker consumes the same JSON envelope as skills/list.
   const appServer = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'codex'))
     .find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
-  // Exercise Codex discovery when the CLI is present. The protocol fixture also
-  // keeps this suite runnable on machines that have only Node and Git.
   const discover = env => appServer
     ? native(process.execPath, ['-e', '(' + discoverThroughAppServer.toString() + ')()', appServer], env, project)
     : native(process.execPath, ['-e', `
