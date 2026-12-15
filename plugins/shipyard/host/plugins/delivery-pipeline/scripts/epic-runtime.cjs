@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { POLICY_ID, POLICY_VERSION, POLICY_HASH, POLICY } = require('./model-policy.cjs');
 const { isGreen } = require('./check-state.cjs');
+const { baseMoved } = require('./front.cjs');
 const { EVENTS_FILE } = require('./run-waker.cjs');
 
 const SHA = /^[a-f0-9]{64}$/;
@@ -202,7 +203,9 @@ function probeCapabilities(seams) {
     candidate('linked_receipt', exact(seams.boundary, ['reconcileEpicNative']), 'verify_exact_reservation_receipt_and_group'),
     candidate('scoped_publication', seams.publish, 'qualify_bound_publish_and_journal'),
     candidate('publication_reconciliation', seams.publish, 'qualify_bound_publish_reconcile'),
+    candidate('recovered_publication', false, 'qualify_prior_epoch_publication_adoption'),
     candidate('open_pr_repair', seams.guard, 'qualify_current_open_pr_repair_and_rerun_fence'),
+    candidate('open_pr_finalization', seams.guard, 'qualify_protected_step4_finalization'),
     candidate('ticket_merge', seams.guard, 'qualify_exact_head_merge_fence'),
     candidate('merge_recovery', false, 'qualify_protected_guard_merge_acknowledgement_recovery'),
     candidate('child_retarget', seams.guard, 'qualify_verified_child_base_readback'),
@@ -308,7 +311,7 @@ async function reconcileLinked(original, attempt, ops) {
 
 const runnerCapability = {
   launch_successor: 'successor_admission', publish: 'scoped_publication', observe_ci: 'scoped_ci_observation',
-  merge: 'ticket_merge', repair: 'open_pr_repair', retarget: 'child_retarget',
+  merge: 'ticket_merge', repair: 'open_pr_repair', finalize: 'open_pr_finalization', retarget: 'child_retarget',
   aggregate_handoff: 'aggregate_handoff', integration_landing: 'integration_landing',
 };
 const readActions = new Set(['observe_ci', 'integration_landing']);
@@ -479,7 +482,8 @@ function productionSeams() {
     controller, store, sync, front, wait, dispatcher, boundary, admission, artifacts, restart,
     executor: hasAdmission && exact(admission, ['trackerChallenge', 'recordTracker', 'prepare', 'confirmSetup', 'consumeNative']),
     guard: hasAdmission && exact(admission, ['guardAttempt', 'verifyGuard', 'consumeGuard', 'guardAdmit']),
-    publish: hasEffects && exact(dispatcher, ['publish', 'statusOnce']) && exact(artifacts, ['validate']),
+    publish: hasEffects && exact(dispatcher, ['publish', 'statusOnce', 'livePullRequest', 'checkPullRequest'])
+      && exact(boundary, ['createDurableRecorder']) && exact(artifacts, ['validate']) && exact(store, ['digest']),
     aggregate: hasEffects && exact(dispatcher, ['aggregatePr']) && exact(artifacts, ['currentArchitectureVerdict']),
   };
 }
@@ -505,8 +509,8 @@ function liveRemote(info, args, deadline) {
   }));
 }
 
-function readLivePr(info, action, deadline) {
-  const pr = liveRemote(info, 'pulls/' + action.pr, deadline);
+function readLivePr(info, action, deadline, read = liveRemote) {
+  const pr = read(info, 'pulls/' + action.pr, deadline);
   if (pr?.number !== action.pr || pr.head?.repo?.full_name?.toLowerCase() !== info.repository
       || pr.base?.repo?.full_name?.toLowerCase() !== info.repository || pr.head?.sha !== action.head
       || pr.base?.ref !== action.base_ref || (pr.state === 'open' && pr.base?.sha !== action.base)) {
@@ -545,12 +549,40 @@ function checkDisposition(checks) {
   return isGreen(checks) ? 'green' : null;
 }
 
+function guardDuty(view, ticket) {
+  const { actionable } = view.front;
+  const row = view.state[ticket];
+  const fix = (actionable.fix || []).includes(ticket);
+  if (fix || (actionable.finalize || []).includes(ticket)) {
+    if (checkDisposition(row?.checks) !== 'red' && baseMoved(row)) return 'base-merge';
+    return fix ? 'repair' : 'finalize';
+  }
+  if ((actionable.merge || []).includes(ticket)) return 'merge';
+  return null;
+}
+
+function guardFacts(view, action) {
+  const row = view.state[action.ticket];
+  const ci = checkDisposition(row?.checks);
+  const review = row?.review_decision === 'APPROVED' ? 'approved'
+    : row?.review_decision === 'CHANGES_REQUESTED' ? 'changes_requested'
+      : row?.review_decision === 'REVIEW_REQUIRED' ? 'pending' : 'not_required';
+  const duty = guardDuty(view, action.ticket);
+  if (action.kind === 'merge' && duty === 'merge' && !baseMoved(row)
+      && ci === 'green' && ['approved', 'not_required'].includes(review)) return { ci, review, destination: 'stack' };
+  if (action.kind === 'repair' && duty === 'repair' && (ci === 'red' || review === 'changes_requested')) return { ci, review };
+  if (action.kind === 'finalize' && (duty === 'base-merge' || (duty === 'finalize' && ci === 'green'))) return { ci, duty };
+  return null;
+}
+
 function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const graphDir = info.scope.graph_dir;
   const capabilities = probeCapabilities(seams);
   const inventory = () => { throw refusal('cutover', capabilities.cutover.reason, capabilities.cutover.next_observation); };
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
+  const remote = seams.readRemote || liveRemote;
+  const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
   const ttl = context => context.deadline > Date.now();
 
@@ -573,13 +605,13 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   function exactPrAction(kind, ticket, view, binding, attempt) {
     const row = view.state[ticket];
     const head = row?.head_sha, base = row?.pr_base_sha;
-    if (!row?.pr || !OID.test(head || '') || !OID.test(base || '') || !row.pr_base
+    if (!info.members.includes(ticket) || !row?.pr || !OID.test(head || '') || !OID.test(base || '') || !row.pr_base
         || row.pr_binding?.repo?.toLowerCase() !== info.repository || !row.pr_binding.branch) return null;
     return actionFor(info, kind, binding.epoch, { ticket, pr: row.pr, head, base, base_ref: row.pr_base,
-      runtime: kind === 'repair' ? 'codex' : null, attempt });
+      runtime: ['repair', 'finalize'].includes(kind) ? 'codex' : null, attempt });
   }
 
-  function pendingWork(view) {
+  function pendingWork(view, context) {
     const checkpoint = owner().checkpoint;
     const current = checkpoint?.recovery?.admission?.attempts || {};
     const release = checkpoint?.recovery?.pre_dispatch_release;
@@ -617,12 +649,21 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       }
       if (effect.operation?.action === 'ticket-publish' && info.members.includes(details.ticket)) {
         const entry = current[details.attempt];
-        const attempt = publishLineage(entry, effect.intent_id);
-        if (!attempt) continue;
-        return { stage: 'remote_requested', action: actionFor(info, 'publish', effect.epoch, {
+        if (!seams.publish) return { hold: hold('publication_reconciliation', 'publication_reconciliation_unavailable',
+          'qualify_bound_publish_reconcile', { attempt: effect.intent_id }) };
+        let source;
+        try {
+          if (entry?.ticket === details.ticket) source = publishDispatch(entry, effect.intent_id, context);
+        } catch { /* The original request remains held until its lineage is authenticated. */ }
+        const action = source && actionFor(info, 'publish', effect.epoch, {
           ticket: details.ticket, runtime: 'codex', head: details.initial_head, base: details.base_oid,
-          base_ref: details.base, attempt,
-        }) };
+          base_ref: details.base, attempt: source.lineage,
+        });
+        if (!action || !matchesPublicationIntent(effect, action, entry, source.artifact)) {
+          return { hold: hold('publication_reconciliation', 'original_publication_subject_unverified',
+            'verify_retained_publication_intent', { attempt: effect.intent_id }) };
+        }
+        return { stage: 'remote_requested', action };
       }
     }
     for (const [id, entry] of Object.entries(current)) {
@@ -637,10 +678,14 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         run_id: native?.run_id || null, native_dispatch_id: native?.dispatch_id || null,
         receipt_id: null, process_group: entry.detached_pid ? String(entry.detached_pid) : null };
       const member = entry.member || entry.members?.find(item => item.ticket === entry.ticket);
+      const currentPr = member && view.state[entry.ticket];
+      const finalization = member?.duty === 'finalize' || (member?.duty === 'fix' && currentPr && currentPr.pr === member.pr
+        && currentPr.head_sha === member.head_oid && currentPr.pr_base_sha === member.base_oid
+        && currentPr.pr_base === member.base && guardDuty(view, entry.ticket) === 'base-merge');
       const action = entry.kind === 'successor' ? actionFor(info, 'launch_successor', entry.epoch, {
         ticket: entry.ticket, head: entry.head || entry.base?.oid, base: entry.base?.oid, base_ref: entry.base?.base,
         runtime: 'codex', attempt: lineage,
-      }) : member && actionFor(info, 'repair', entry.epoch, { ticket: entry.ticket, pr: member.pr,
+      }) : member && actionFor(info, finalization ? 'finalize' : 'repair', entry.epoch, { ticket: entry.ticket, pr: member.pr,
         head: member.head_oid, base: member.base_oid, base_ref: member.base, runtime: 'codex', attempt: lineage });
       if (action?.base_ref && OID.test(action.head || '') && OID.test(action.base || '') && lineage.dispatch_id) {
         return { stage: lineage.process_group ? 'spawned' : 'reserved', action };
@@ -796,17 +841,156 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     return result;
   }
 
-  function publishLineage(entry, intentId) {
-    if (!entry || !ATTEMPT.test(entry.attempt) || !DISPATCH.test(entry.dispatch_id)
-        || entry.dispatched !== 'linked' || !entry.native_dispatch?.receipt_digest || !entry.detached_pid) return null;
+  function publishDispatch(entry, intentId, context) {
+    if (entry?.kind !== 'successor' || !info.members.includes(entry.ticket) || entry.status !== 'settled'
+        || !ATTEMPT.test(entry.attempt) || !DISPATCH.test(entry.dispatch_id) || entry.dispatched !== 'linked'
+        || !SHA.test(entry.fingerprint || '')
+        || !Number.isSafeInteger(entry.detached_pid) || entry.detached_pid <= 0) return null;
     const native = entry.native_dispatch;
-    if (!native.dispatch_id) return null;
-    const outer = seams.dispatcher.statusOnce(entry.dispatch_id);
-    if (outer.status !== 'exited-ok' || !outer.run_id || outer.boundary_store !== native.receipt_store) return null;
-    return {
+    if (!native?.dispatch_id || native.spawn_started !== true || native.quiescent !== true
+        || !path.isAbsolute(native.receipt_store || '') || !SHA.test(native.receipt_digest || '')
+        || Object.values(native.mutations || {}).some(step => step.state !== 'observed')) return null;
+    const effect = controller.readEffect(entry.attempt);
+    const settled = effect?.claim;
+    const { digest: durableDigest } = seams.store;
+    if (settled?.status !== 'settled' || settled.intent_id !== entry.attempt || settled.epoch !== entry.epoch
+        || settled.identity?.repository !== context.binding.repository || settled.identity.graph_dir !== graphDir
+        || settled.identity.phase !== info.scope.phase || settled.fingerprint !== entry.fingerprint
+        || settled.settlement?.disposition !== 'applied' || settled.settlement.evidence?.receipt_digest !== native.receipt_digest
+        || durableDigest(settled) !== durableDigest(effect.local ?? null)) return null;
+    const recorder = seams.boundary.createDurableRecorder(native.receipt_store);
+    const record = recorder.getVerifiedRecord(native.dispatch_id);
+    const link = record?.epic;
+    if (record?.dispatch_id !== native.dispatch_id || record.receipt?.dispatch_id !== native.dispatch_id
+        || record.receipt.role !== 'executor' || record.receipt.runtime !== 'codex' || record.receipt.compliance !== 'verified'
+        || !link || durableDigest(link) !== durableDigest(recorder.getReservation(native.dispatch_id)?.epic ?? null)
+        || durableDigest(record) !== native.receipt_digest || link.attempt !== entry.attempt || link.epoch !== entry.epoch
+        || link.graph_dir !== graphDir || link.ticket !== entry.ticket || link.runtime !== 'codex' || link.role !== 'executor'
+        || link.dispatch_id !== native.dispatch_id || link.controller_dispatch_id !== entry.dispatch_id
+        || link.capacity_id !== entry.attempt || link.fingerprint !== entry.fingerprint) return null;
+    const outer = seams.dispatcher.statusOnce(entry.dispatch_id, admissionOptions(info, context));
+    const results = Array.isArray(outer?.result) ? outer.result.filter(row => (row?.id || row?.ticket) === entry.ticket) : [outer?.result];
+    const [result] = results;
+    const artifact = result?.artifact;
+    if (outer?.status !== 'exited-ok' || outer.dispatch_id !== entry.dispatch_id || outer.ticket !== entry.ticket
+        || outer.runtime !== 'codex' || outer.role !== 'executor' || !outer.run_id || outer.boundary_store !== native.receipt_store
+        || results.length !== 1 || result?.status !== 'committed' || !artifact?.artifact_ref || !SHA.test(artifact.artifact_digest || '')
+        || durableDigest(artifact) !== native.result_digest
+        || (result?.boundary_dispatch_id || result?.dispatch_id || result?.receipt?.dispatch_id || outer.boundary_dispatch_id) !== native.dispatch_id) return null;
+    return { recorder, artifact, lineage: {
       ...emptyLineage(intentId, entry.dispatch_id), attempt_id: entry.attempt, run_id: outer.run_id,
       native_dispatch_id: native.dispatch_id, receipt_id: native.receipt_digest, process_group: String(entry.detached_pid),
-    };
+    } };
+  }
+
+  function publicationCandidate(ticket, context) {
+    const candidates = Object.values(attempts()).filter(entry => entry.kind === 'successor' && entry.ticket === ticket);
+    const epoch = candidates.reduce((max, entry) => Math.max(max, entry.epoch), -1);
+    const latest = candidates.filter(entry => entry.epoch === epoch && entry.dispatched === 'linked');
+    const [entry] = latest;
+    const row = selectedView.state[ticket];
+    const declared = info.tickets[ticket];
+    const fail = () => refusal('scoped_publication', 'publication_artifact_unverified',
+      'verify_bound_executor_artifact_and_receipt', { ticket, attempt: entry?.attempt });
+    const repository = 'github:' + info.repository;
+    const branch = row?.branch;
+    if (latest.length !== 1 || !Number.isSafeInteger(epoch) || epoch < 0 || epoch > context.binding.epoch
+        || row?.status !== 'branched' || row.pr || row.pr_binding || !branch || branch !== declared.branch
+        || entry.branch !== 'refs/heads/' + branch || entry.repository !== repository
+        || entry.checkout?.common !== info.common || entry.checkout.repository !== repository
+        || !path.isAbsolute(entry.worktree || '') || !OID.test(entry.base?.oid || '')
+        || entry.base.base !== row.base || entry.base.oid !== row.base_oid
+        || entry.base.ref !== 'refs/remotes/origin/' + row.base || !row.base) throw fail();
+    const plan = declared.plan || declared.file;
+    const planPath = plan && path.resolve(info.root, plan);
+    let lineage, validated, publisherBaseCompatible;
+    try {
+      const source = publishDispatch(entry, 'publish-' + entry.attempt, context);
+      if (!source || !planPath || !inside(info.root, planPath) || fs.realpathSync(planPath) !== planPath
+          || digest(readRegular(planPath, 8 * 1024 * 1024)) !== entry.plan) throw fail();
+      const { artifact } = source;
+      const cwd = fs.realpathSync(entry.worktree);
+      const git = args => execFileSync('git', args, {
+        cwd, env: { ...workerEnvironment(), GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8192,
+        timeout: Math.max(1, Math.min(5000, context.deadline - Date.now())),
+      }).trimEnd();
+      const [top, common, head] = git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', 'HEAD^{commit}']).split('\n');
+      if (cwd !== entry.worktree || top !== cwd || fs.realpathSync(common) !== info.common
+          || git(['symbolic-ref', 'HEAD']) !== entry.branch || !OID.test(head || '')) throw fail();
+      const inputs = { role: 'executor', ticket, worktreePath: cwd, planPath,
+        recorder: source.recorder, dispatchId: source.lineage.native_dispatch_id,
+        artifactPath: artifact.artifact_ref, artifactDigest: artifact.artifact_digest };
+      // The staged publisher validates with a bare base name. Native sealing
+      // can use the full origin ref, which the artifact validator distinguishes.
+      try {
+        validated = seams.artifacts.validate({ ...inputs, base: entry.base.base });
+        publisherBaseCompatible = true;
+      } catch {
+        validated = seams.artifacts.validate({ ...inputs, base: entry.base.ref });
+      }
+      if (validated?.head !== head || validated.manifest?.base_commit !== entry.base.oid
+          || validated.envelope?.blocking_count !== 0 || validated.artifact_digest !== artifact.artifact_digest
+          || validated.artifact_ref !== path.resolve(cwd, artifact.artifact_ref)) throw fail();
+      lineage = source.lineage;
+    } catch { throw fail(); }
+    let target;
+    try { target = remote(info, 'branches/' + encodeURIComponent(entry.base.base), context.deadline); }
+    catch {
+      throw refusal('scoped_publication', 'publication_base_unverified', 'verify_live_publication_base', { ticket, attempt: entry.attempt });
+    }
+    if (target?.name !== entry.base.base || target.commit?.sha !== entry.base.oid) {
+      throw refusal('scoped_publication', 'publication_base_moved', 'refresh_exact_publication_base', { ticket, attempt: entry.attempt });
+    }
+    const action = actionFor(info, 'publish', context.binding.epoch, { ticket, runtime: 'codex',
+      head: validated.head, base: entry.base.oid, base_ref: entry.base.base, attempt: lineage });
+    // Phase 55 only reserves a new publish intent for an executor from the active epoch.
+    if (entry.epoch !== context.binding.epoch) {
+      throw refusal('recovered_publication', 'prior_epoch_publication_adoption_unavailable',
+        'qualify_prior_epoch_publication_adoption', { action, original_epoch: entry.epoch });
+    }
+    if (!publisherBaseCompatible) {
+      throw refusal('scoped_publication', 'publication_artifact_base_ref_incompatible',
+        'qualify_publication_with_authenticated_artifact_base_ref', { action, artifact_base_ref: validated.base });
+    }
+    // The historical fallback can merge the base into the branch during publication.
+    if (declared.primary_parent) {
+      throw refusal('scoped_publication', 'publication_parent_transition_fence_unavailable',
+        'qualify_exact_head_publication_with_parent_handoff', { action });
+    }
+    return { entry, action, artifact: validated };
+  }
+
+  function matchesPublicationIntent(effect, action, entry, artifact) {
+    const { ticket, attempt, head, base, base_ref } = action;
+    const op = effect?.operation;
+    const details = op?.details;
+    return effect?.intent_id === attempt.intent_id && effect.identity?.repository === info.common
+      && effect.identity.graph_dir === graphDir && effect.identity.phase === info.scope.phase && effect.epoch === action.epoch
+      && op?.action === 'ticket-publish' && op.head === head && op.base === base && op.branch === entry.branch
+      && details?.ticket === ticket && details.attempt === attempt.attempt_id && details.initial_head === head
+      && details.base_oid === base && details.base === base_ref && details.graph_dir === graphDir
+      && details.common === info.common && details.repo?.toLowerCase() === info.repository
+      && details.initial_ref === entry.branch && details.owner_epoch === effect.epoch
+      && details.worktree === entry.worktree && details.dispatch_id === attempt.native_dispatch_id
+      && details.boundary_store === entry.native_dispatch.receipt_store
+      && details.artifact === path.resolve(entry.worktree, artifact.artifact_ref) && details.artifact_digest === artifact.artifact_digest;
+  }
+
+  function publicationReadback(action, entry, artifact, context) {
+    const { claim, local } = controller.readEffect(action.attempt.intent_id);
+    if (claim?.status !== 'settled' || local?.status !== 'settled'
+        || claim.epoch !== local.epoch || claim.lease_id !== local.lease_id || claim.owner_id !== local.owner_id
+        || !SHA.test(local.fingerprint || '') || ![claim.fingerprint, claim.original_fingerprint].includes(local.fingerprint)
+        || digest(claim.settlement ?? null) !== digest(local.settlement ?? null) || claim.settlement?.disposition !== 'applied'
+        || [claim, local].some(effect => !matchesPublicationIntent(effect, action, entry, artifact))) return null;
+    const { pr, head, ledger, reinit } = claim.progress || {};
+    const evidence = claim.settlement.evidence;
+    if (!Number.isSafeInteger(pr) || pr <= 0 || head !== action.head || ledger !== true || reinit !== 'complete'
+        || evidence?.pr !== pr || evidence.head !== head || evidence.ledger !== true || evidence.reviewers !== true) return null;
+    const live = readPr({ ...action, pr }, context);
+    if (live.state !== 'open' || live.head.ref !== info.tickets[action.ticket].branch) return null;
+    return { claim, result: { pr, head, base: action.base, base_ref: action.base_ref } };
   }
 
   function recoveryProof(outstanding, evidence, lineage = outstanding.action.attempt, result = {}, kind = 'applied') {
@@ -854,14 +1038,16 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     if (original.kind === 'publish') {
       if (!seams.publish) throw refusal('publication_reconciliation', 'publication_reconciliation_unavailable', 'qualify_bound_publish_reconcile', { action: original });
       const claim = original.attempt.attempt_id;
+      const entry = attempts()[claim];
+      const source = publishDispatch(entry, original.attempt.intent_id, context);
+      if (!source || digest(source.lineage) !== digest(original.attempt)) throw refusal('publication_reconciliation',
+        'original_publication_subject_unverified', 'verify_retained_publication_intent', { action: original });
       await dispatchCommand(seams, ['publish-reconcile', original.ticket, '--claim', claim, '--graph-dir', graphDir],
         admissionOptions(info, context));
-      const effect = controller.readEffect(original.attempt.intent_id);
-      const settled = effect.claim;
-      if (settled?.status !== 'settled' || effect.local?.status !== 'settled' || settled.settlement?.disposition !== 'applied') return null;
-      const number = settled.progress?.pr, head = settled.progress?.head || original.head;
-      if (!Number.isSafeInteger(number) || head !== original.head) return null;
-      const verified = recoveryProof(outstanding, 'publication:' + digest(settled), undefined, { pr: number, head });
+      const observed = publicationReadback(original, entry, source.artifact, context);
+      if (!observed) throw refusal('publication_reconciliation', 'publication_readback_unverified',
+        'verify_exact_published_pr_and_review_handback', { action: original });
+      const verified = recoveryProof(outstanding, 'publication:' + digest(observed.claim), undefined, observed.result);
       verified.evidence.publication_readback = verified.evidence.disposition;
       return verified;
     }
@@ -911,7 +1097,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const { binding } = context;
     const epoch = binding.epoch;
     const base = { ok: true, epoch, anchor, observed_at };
-    const pending = pendingWork(view);
+    const pending = pendingWork(view, context);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
     const scoped = exact(seams.admission, ['scopedFront'])
@@ -921,24 +1107,16 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const publishTicket = first('publish');
     if (publishTicket) {
       if (!seams.publish) return { ...base, hold: hold('scoped_publication', 'scoped_publication_unavailable', 'qualify_bound_publish_and_journal') };
-      const entry = Object.values(attempts()).find(item => item.kind === 'successor' && item.ticket === publishTicket
-        && item.epoch === epoch && ['native', 'settled'].includes(item.status));
-      const lineage = publishLineage(entry, 'publish-' + entry?.attempt);
-      const status = lineage && seams.dispatcher.statusOnce(lineage.dispatch_id);
-      const artifact = status?.result?.artifact || status?.result;
-      if (!lineage || !artifact?.artifact_ref || !SHA.test(artifact.artifact_digest || '')) {
-        return { ...base, hold: hold('scoped_publication', 'publication_artifact_unverified', 'verify_bound_executor_artifact_and_receipt') };
-      }
-      const row = view.state[publishTicket];
-      const action = actionFor(info, 'publish', epoch, { ticket: publishTicket, runtime: 'codex',
-        head: row.head_sha, base: entry.base.oid, base_ref: entry.base.base, attempt: lineage });
+      const { action } = publicationCandidate(publishTicket, context);
       eligible.push({ kind: 'action', action });
       return { ...base, eligible };
     }
-    for (const [bucket, kind] of [['fix', 'repair'], ['finalize', 'repair'], ['merge', 'merge']]) {
+    for (const bucket of ['fix', 'finalize', 'merge']) {
       const ticket = first(bucket);
       if (!ticket) continue;
       if (!seams.guard) return { ...base, hold: hold('step4_guard_consumer', 'step4_guard_consumer_unavailable', 'qualify_protected_step4_native_guard_consumer') };
+      const duty = guardDuty(view, ticket);
+      const kind = duty === 'base-merge' ? 'finalize' : duty;
       const action = exactPrAction(kind, ticket, view, binding, emptyLineage('guard-' + randomUUID(),
         kind === 'repair' ? 'dd-' + randomUUID() : null));
       if (!action) return { ...base, hold: hold('remote', 'exact_pr_subject_unverified', 'verify_live_repository_pr_head_and_base') };
@@ -1007,14 +1185,21 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         return proof(['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence'], anchor);
       }
       if (action.kind === 'publish') {
-        return proof(['owner', 'current_target', 'authenticated_receipt', 'artifact', 'publication_fence'], anchor);
+        try {
+          const current = publicationCandidate(action.ticket, context);
+          if (digest(current.action) !== digest(action)) return unavailable('publication_subject_changed');
+          return { kind: 'ready', evidence: { owner: anchor, current_target: anchor, publication_fence: anchor,
+            authenticated_receipt: 'receipt:' + action.attempt.receipt_id, artifact: 'artifact:' + current.artifact.artifact_digest } };
+        } catch (error) {
+          return unavailable(error.epicHold?.reason || 'publication_subject_unverified');
+        }
       }
       if (action.kind === 'integration_landing') {
         const landing = readLanding(info, action, context.deadline);
         return landing ? proof(['integration_landing', 'target_reachability'], landing.landing_oid,
           { integration: 'landed', landing_oid: landing.landing_oid }) : unavailable('integration_landing_unverified');
       }
-      const pr = readLivePr(info, action, context.deadline);
+      const pr = readPr(action, context);
       if (pr.state !== 'open') return unavailable('exact_open_pr_unverified');
       const row = selectedView.state[action.ticket];
       if (action.kind === 'observe_ci') {
@@ -1026,17 +1211,18 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         if (!seams.aggregate) return unavailable('aggregate_review_boundary_unavailable');
         return proof(['owner', 'current_target', 'integration_review', 'architecture_review', 'handoff_fence'], anchor);
       }
-      const checks = checkDisposition(row?.checks);
-      const review = row?.review_decision === 'APPROVED' ? 'approved'
-        : row?.review_decision === 'CHANGES_REQUESTED' ? 'changes_requested'
-          : row?.review_decision === 'REVIEW_REQUIRED' ? 'pending' : 'not_required';
-      if (action.kind === 'merge' && checks === 'green' && ['approved', 'not_required'].includes(review)) {
+      if (pr.head.ref !== row?.pr_binding?.branch) return unavailable('exact_open_pr_unverified');
+      const facts = guardFacts(selectedView, action);
+      if (action.kind === 'merge' && facts) {
         return proof(['owner', 'current_target', 'ci_observation', 'current_review', 'merge_policy', 'branch_protection', 'merge_fence'],
-          anchor, { ci: checks, review, destination: 'stack' });
+          anchor, facts);
       }
-      if (action.kind === 'repair' && (checks === 'red' || review === 'changes_requested')) {
+      if (action.kind === 'repair' && facts) {
         return proof(['owner', 'current_target', 'ci_observation', 'current_review', 'repair_trigger', 'repair_fence'],
-          anchor, { ci: checks, review });
+          anchor, facts);
+      }
+      if (action.kind === 'finalize' && facts) {
+        return proof(['owner', 'current_target', 'guard_duty', 'finalization_fence'], anchor, facts);
       }
       return unavailable('current_guard_action_unverified');
     },
@@ -1046,26 +1232,43 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         throw refusal('scoped_refresh', 'current_epoch_publication_unverified', 'refresh_before_admission');
       }
       if (action.kind === 'launch_successor') return launchSuccessor(info, seams, action, context);
-      if (action.pr && readLivePr(info, action, context.deadline).state !== 'open') {
+      if (action.pr && readPr(action, context).state !== 'open') {
         throw refusal('remote', 'exact_open_pr_unverified', 'verify_live_repository_pr_head_and_base', { action });
       }
-      if (action.kind === 'merge' || action.kind === 'repair') {
+      if (['merge', 'repair', 'finalize'].includes(action.kind)) {
         if (!seams.guard) throw refusal('step4_guard_consumer', 'step4_guard_consumer_unavailable', 'qualify_protected_step4_native_guard_consumer');
+        const branch = selectedView.state[action.ticket].pr_binding.branch;
+        const observePr = (repo, number) => {
+          const current = publicationView(context)?.view;
+          const subject = current && exactPrAction(action.kind, action.ticket, current, context.binding, action.attempt);
+          if (repo?.toLowerCase() !== info.repository || number !== action.pr || !ttl(context) || !subject
+              || digest(subject) !== digest(action) || current.state[action.ticket].pr_binding.branch !== branch
+              || digest(guardFacts(current, action)) !== digest(context.proof.facts)) {
+            throw refusal(runnerCapability[action.kind], 'guard_subject_changed', 'refresh_exact_guard_member', { action });
+          }
+          const live = readPr(action, context);
+          if (live.state !== 'open' || live.head.ref !== branch) {
+            throw refusal('remote', 'exact_open_pr_unverified', 'verify_live_repository_pr_head_and_base', { action });
+          }
+          return { number, state: 'OPEN', headRefName: live.head.ref, headRefOid: live.head.sha,
+            baseRefName: live.base.ref, baseRefOid: live.base.sha, isCrossRepository: false };
+        };
         const result = await seams.dispatcher.launch(['--runtime', 'codex', '--role', 'pr-sentinel', '--ticket', action.ticket,
-          '--graph-dir', graphDir], admissionOptions(info, context));
+          '--graph-dir', graphDir], { ...admissionOptions(info, context), observePr });
         if (DISPATCH.test(result?.dispatch_id || '')) return result.dispatch_id;
       }
       if (action.kind === 'publish' && seams.publish) {
-        const entry = attempts()[action.attempt.attempt_id];
-        const status = seams.dispatcher.statusOnce(action.attempt.dispatch_id);
-        const artifact = status?.result?.artifact || status?.result;
-        if (entry?.worktree && status?.boundary_store && artifact?.artifact_ref && SHA.test(artifact.artifact_digest || '')) {
-          await seams.dispatcher.publish([action.ticket, '--graph-dir', graphDir, '--claim', entry.attempt,
-            '--boundary-store', status.boundary_store, '--dispatch-id', action.attempt.native_dispatch_id,
-            '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest],
-          admissionOptions(info, context, entry.worktree));
-          return action.attempt.intent_id;
+        const { entry, action: current, artifact } = publicationCandidate(action.ticket, context);
+        if (digest(current) !== digest(action) || context.proof.evidence.artifact !== 'artifact:' + artifact.artifact_digest) {
+          throw refusal('scoped_publication', 'publication_subject_changed', 'verify_bound_executor_artifact_and_receipt', { action });
         }
+        await seams.dispatcher.publish([action.ticket, '--graph-dir', graphDir, '--claim', entry.attempt,
+          '--boundary-store', entry.native_dispatch.receipt_store, '--dispatch-id', action.attempt.native_dispatch_id,
+          '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest],
+        admissionOptions(info, context, entry.worktree));
+        if (publicationReadback(action, entry, artifact, context)) return action.attempt.intent_id;
+        throw refusal('publication_reconciliation', 'publication_readback_unverified',
+          'verify_exact_published_pr_and_review_handback', { action });
       }
       if (action.kind === 'aggregate_handoff' && seams.aggregate) {
         const branch = Object.values(info.tickets)[0].epic;

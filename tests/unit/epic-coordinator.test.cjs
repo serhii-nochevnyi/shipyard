@@ -536,7 +536,8 @@ if (require.main === module) {
     const backend = runtime.productionRuntime(info, { read() { assert.fail('probe read the ledger'); } }, {});
     const caps = backend.probe();
     for (const key of ['scoped_refresh', 'native_executor_admission', 'step4_guard_consumer', 'linked_receipt',
-      'scoped_publication', 'publication_reconciliation', 'merge_recovery', 'tracker_eligibility', 'aggregate_handoff']) {
+      'scoped_publication', 'publication_reconciliation', 'recovered_publication', 'open_pr_finalization',
+      'merge_recovery', 'tracker_eligibility', 'aggregate_handoff']) {
       assert.equal(caps[key].state, 'unavailable', key);
     }
     assert.throws(() => runtime.refreshScoped({ runScopedStateSync: true }, f.graph, {}, Date.now() + 500),
@@ -548,6 +549,253 @@ if (require.main === module) {
     assert.equal((await call(f, 'probe', { actual: true })).reason, 'epic_controller_unavailable');
     assert.equal(readState(f.dir, 57), null);
   });
+
+  function scopedAdapter(f, info, state, actionable, attempts = {}, epoch = 0) {
+    const binding = { repository: info.common, graph_dir: f.graph, phase: 57, lease_id: 'current-owner', epoch };
+    const effects = {};
+    const checkpoint = { recovery: { admission: { attempts } }, intents: {}, handoff: {} };
+    const controller = { read: () => structuredClone({ checkpoint }), readEffect: id => structuredClone(effects[id] || {}) };
+    let revision = 0;
+    const seams = {
+      sync: { runScopedStateSync: () => ({ ok: true, quiescent: true, publication: 'committed' }) },
+      store: { createGraphRunStore: () => ({ read: () => ({ publication_head: { revision } }) }), digest: runtime.digest },
+      wait: { readPublished: () => ({ ok: true }), matchesPublicationHead: () => true },
+      front: { readEpicView: () => ({
+        ok: true, authorizedIds: info.members, generatedAt: new Date().toISOString(),
+        state: Object.fromEntries(info.members.map(id => [id, { ...state[id], dependency_epoch: epoch }])),
+        front: { actionable },
+      }) },
+    };
+    const backend = () => runtime.productionRuntime(info, controller, { config: {} }, seams);
+    async function iterate() {
+      const deadline = Date.now() + 3000;
+      const iteration = backend().iteration({ binding, deadline, intake: true, authorizeNew: () => true });
+      return await iteration.prepare() || iteration.outcome(await runIteration({
+        kind: 'epic', scope: info.scope, epoch, deadline, poll_ms: 50,
+      }, iteration.ports));
+    }
+    return { binding, effects, checkpoint, seams, iterate, refreshAnchor: () => revision++ };
+  }
+
+  test('production publication takes the authenticated head from a branch-only board row and verifies PR readback', async t => {
+    const f = fixture(t);
+    const graph = JSON.parse(fs.readFileSync(path.join(f.graph, 'tickets.json'), 'utf8'));
+    const ticket = 'T-57-01';
+    const declared = graph.tickets[ticket];
+    declared.plan = '.planning/fixture-plan.md';
+    fs.writeFileSync(path.join(f.root, declared.plan), 'Fixture PLAN\n');
+    write(path.join(f.graph, 'tickets.json'), graph);
+    const base = f.approve();
+    const info = coordinator.resolveScope(f.graph, 57);
+    const worktree = path.join(f.dir, 'executor');
+    git(f.root, 'worktree', 'add', '-b', declared.branch, worktree, base);
+    git(worktree, 'commit', '--allow-empty', '-m', 'completed executor fixture');
+    const head = git(worktree, 'rev-parse', 'HEAD');
+    const claim = 'successor-' + randomUUID();
+    const dispatch = 'dd-' + randomUUID();
+    const nativeId = 'executor-native';
+    const receiptStore = path.join(f.dir, 'receipts');
+    const baseRef = 'refs/remotes/origin/' + declared.epic;
+    const fingerprint = sha('e');
+    const artifact = { artifact_ref: path.join(worktree, '.shipyard-role-artifact.json'), artifact_digest: sha('f') };
+    const link = { attempt: claim, epoch: 0, graph_dir: f.graph, ticket, runtime: 'codex', role: 'executor',
+      dispatch_id: nativeId, controller_dispatch_id: dispatch, capacity_id: claim, fingerprint };
+    const record = { epic: link, run_id: 'original-executor-run', dispatch_id: nativeId,
+      receipt: { dispatch_id: nativeId, role: 'executor', runtime: 'codex', compliance: 'verified' } };
+    const entry = {
+      kind: 'successor', status: 'native', attempt: claim, ticket, epoch: 0, fingerprint, worktree,
+      branch: 'refs/heads/' + declared.branch, head: base,
+      plan: runtime.digest(fs.readFileSync(path.join(f.root, declared.plan))),
+      base: { base: declared.epic, oid: base, ref: baseRef }, repository: 'github:' + info.repository,
+      checkout: { common: info.common, repository: 'github:' + info.repository },
+      dispatched: 'linked', dispatch_id: dispatch, detached_pid: 1234,
+      native_dispatch: { dispatch_id: nativeId, spawn_started: true, receipt_store: receiptStore, result_digest: runtime.digest(artifact) },
+    };
+    const state = { [ticket]: { status: 'branched', branch: declared.branch, base: declared.epic, base_oid: base } };
+    const attempts = { [claim]: entry };
+    const make = epoch => scopedAdapter(f, info, state, { publish: [ticket, 'T-58-01'] }, attempts, epoch);
+    const sameEpoch = make(0);
+    const takeover = make(1);
+    const placement = { intent_id: claim, identity: { repository: info.common, graph_dir: f.graph, phase: 57 },
+      epoch: 0, fingerprint, status: 'linked' };
+    sameEpoch.effects[claim] = takeover.effects[claim] = { local: { ...placement }, claim: { ...placement } };
+    let recoveryCalls = 0, publishCalls = 0, validatedHead = head, publishedBase = base, liveBase = base, fullRefOnly = false;
+    let stableBaseReads = Infinity;
+    const intent = 'publish-' + claim;
+    const pr = 710;
+    function settlePublication(adapter, disposition) {
+      const effect = { intent_id: intent, identity: placement.identity, epoch: 0, lease_id: 'original-owner', owner_id: 'original',
+        fingerprint: sha('1'), status: disposition, operation: { action: 'ticket-publish', head, base, branch: entry.branch,
+          details: { ticket, attempt: claim, initial_head: head, initial_ref: entry.branch, base_oid: base, base: declared.epic,
+            graph_dir: f.graph, common: info.common, repo: info.repository, worktree, dispatch_id: nativeId,
+            boundary_store: receiptStore, owner_epoch: 0, artifact: artifact.artifact_ref, artifact_digest: artifact.artifact_digest } } };
+      if (disposition === 'settled') effect.settlement = { disposition: 'applied', evidence: { pr, head, ledger: true, reviewers: true } };
+      adapter.checkpoint.intents[intent] = effect;
+      adapter.effects[intent] = { local: effect, claim: { ...effect, ...(disposition === 'settled' &&
+        { fingerprint: sha('2'), original_fingerprint: sha('1'), progress: { pr, head, ledger: true, reinit: 'complete' } }) } };
+    }
+    function observe(adapter) {
+      const recorder = { getVerifiedRecord: () => record, getReservation: () => ({ epic: link }) };
+      Object.assign(adapter.seams, {
+        publish: true,
+        boundary: {
+          reconcileEpicNative(input, options) {
+            assert.deepEqual(input, { graphDir: f.graph, attempt: claim });
+            assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), adapter.binding);
+            recoveryCalls++;
+            entry.status = 'settled';
+            const receipt_digest = runtime.digest(record);
+            Object.assign(entry.native_dispatch, { quiescent: true, receipt_digest });
+            for (const effect of Object.values(adapter.effects[claim])) {
+              Object.assign(effect, { status: 'settled', settlement: { disposition: 'applied', evidence: { receipt_digest } } });
+            }
+          },
+          createDurableRecorder(store) { assert.equal(store, receiptStore); return recorder; },
+        },
+        dispatcher: {
+          statusOnce(id) {
+            assert.equal(id, dispatch);
+            return { dispatch_id: id, status: 'exited-ok', role: 'executor', runtime: 'codex', ticket,
+              boundary_store: receiptStore, run_id: record.run_id, boundary_dispatch_id: nativeId,
+              result: { status: 'committed', artifact } };
+          },
+          launch() { assert.fail('publication attempted a new executor or guard'); },
+          publish(argv, options) {
+            assert.equal(adapter.binding.epoch, 0);
+            assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), adapter.binding);
+            assert.equal(options.cwd, worktree);
+            assert.deepEqual(argv, [ticket, '--graph-dir', f.graph, '--claim', claim, '--boundary-store', receiptStore,
+              '--dispatch-id', nativeId, '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest]);
+            publishCalls++;
+            settlePublication(adapter, 'settled');
+          },
+          main(argv, _output, options) {
+            assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), adapter.binding);
+            assert.deepEqual(argv, ['publish-reconcile', ticket, '--claim', claim, '--graph-dir', f.graph]);
+            settlePublication(adapter, 'settled');
+            return 0;
+          },
+        },
+        artifacts: { validate(input) {
+          assert.equal(input.recorder, recorder);
+          assert.equal(input.dispatchId, nativeId);
+          assert.equal(input.worktreePath, worktree);
+          assert.equal(input.planPath, path.join(f.root, declared.plan));
+          assert.equal(input.artifactDigest, artifact.artifact_digest);
+          if (fullRefOnly && input.base !== baseRef) throw new Error('sealed artifact binds the full ref');
+          return { ...artifact, head: validatedHead, base: fullRefOnly ? baseRef : 'origin/' + declared.epic,
+            manifest: { base_commit: base }, envelope: { blocking_count: 0 } };
+        } },
+        readRemote(scope, endpoint) {
+          assert.equal(scope.repository, info.repository);
+          if (endpoint.startsWith('branches/')) {
+            assert.equal(endpoint, 'branches/' + encodeURIComponent(declared.epic));
+            const sha = stableBaseReads-- > 0 ? liveBase : oid('8');
+            return { name: declared.epic, commit: { sha } };
+          }
+          assert.equal(endpoint, 'pulls/' + pr);
+          const repo = { full_name: info.repository };
+          return { number: pr, state: 'open', head: { ref: declared.branch, sha: head, repo },
+            base: { ref: declared.epic, sha: publishedBase, repo } };
+        },
+      });
+    }
+    observe(sameEpoch);
+    observe(takeover);
+
+    const recovered = await takeover.iterate();
+    assert.equal(recovered.kind, 'verified');
+    assert.equal(recovered.progress.lineage.receipt_id, runtime.digest(record));
+    assert.equal(recovered.progress.lineage.attempt_id, claim);
+    assert.equal(recovered.action.epoch, 0);
+    const priorEpoch = await takeover.iterate();
+    assert.equal(priorEpoch.reason, 'prior_epoch_publication_adoption_unavailable');
+    assert.equal(priorEpoch.action.head, head);
+    assert.equal(priorEpoch.action.attempt.receipt_id, recovered.progress.lineage.receipt_id);
+    assert.equal(priorEpoch.original_epoch, 0);
+    assert.equal(recoveryCalls, 1);
+    assert.equal(publishCalls, 0);
+
+    record.receipt.dispatch_id = 'foreign-dispatch';
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_artifact_unverified');
+    record.receipt.dispatch_id = nativeId;
+    validatedHead = base;
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_artifact_unverified');
+    validatedHead = head;
+    fullRefOnly = true;
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_artifact_base_ref_incompatible');
+    fullRefOnly = false;
+    liveBase = oid('8');
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_base_moved');
+    assert.equal(publishCalls, 0);
+    liveBase = base;
+    stableBaseReads = 2;
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_base_moved');
+    assert.equal(publishCalls, 0);
+    stableBaseReads = Infinity;
+    const published = await sameEpoch.iterate();
+    assert.equal(published.kind, 'effect_requested');
+    assert.deepEqual([published.action.head, published.action.base, published.action.base_ref], [head, base, declared.epic]);
+    assert.equal(published.reservation.durable_reservation, intent);
+    assert.equal(publishCalls, 1);
+
+    settlePublication(takeover, 'linked');
+    publishedBase = oid('8');
+    assert.equal((await takeover.iterate()).reason, 'exact_pr_subject_unverified');
+    settlePublication(takeover, 'linked');
+    publishedBase = base;
+    const readback = await takeover.iterate();
+    assert.equal(readback.kind, 'verified');
+    assert.deepEqual(readback.progress.result, { pr, head, base, base_ref: declared.epic });
+    assert.equal(publishCalls, 1);
+  });
+
+  for (const moved of [false, true]) {
+    test('production guard routes ' + (moved ? 'a base-moved PR' : 'green finalization') + ' through Step 4', async t => {
+      const f = fixture(t);
+      const base = f.approve();
+      const info = coordinator.resolveScope(f.graph, 57);
+      const [ticket] = info.members;
+      const { branch, epic } = info.tickets[ticket];
+      const head = oid('a'), number = 710;
+      const checks = moved ? { total: 1, pending: 1 } : { total: 1, passing: 1 };
+      const row = { status: 'pr-open', pr: number, draft: true, head_sha: head, pr_base: epic, pr_base_sha: base, checks,
+        pr_binding: { number, branch, repo: info.repository }, merge_state: moved ? 'BEHIND' : 'CLEAN' };
+      const adapter = scopedAdapter(f, info, { [ticket]: row }, { [moved ? 'fix' : 'finalize']: [ticket, 'T-58-01'] });
+      const repo = { full_name: info.repository };
+      let liveHead = head, liveBase = base, launches = 0;
+      const dispatch_id = 'dd-' + randomUUID();
+      Object.assign(adapter.seams, {
+        guard: true,
+        readRemote(_scope, endpoint) {
+          assert.equal(endpoint, 'pulls/' + number);
+          return { number, state: 'open', head: { ref: branch, sha: liveHead, repo }, base: { ref: epic, sha: liveBase, repo } };
+        },
+        dispatcher: { launch(argv, options) {
+          assert.deepEqual(argv, ['--runtime', 'codex', '--role', 'pr-sentinel', '--ticket', ticket, '--graph-dir', f.graph]);
+          assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), adapter.binding);
+          // Phase 55 preflight refreshes the board before its final guard check.
+          adapter.refreshAnchor();
+          assert.deepEqual(options.observePr(info.repository, number), { number, state: 'OPEN', headRefName: branch,
+            headRefOid: head, baseRefName: epic, baseRefOid: base, isCrossRepository: false });
+          launches++;
+          return { dispatch_id };
+        } },
+      });
+      const requested = await adapter.iterate();
+      assert.equal(requested.kind, 'effect_requested');
+      assert.equal(requested.action.kind, 'finalize');
+      assert.equal(requested.action.attempt.dispatch_id, null);
+      assert.equal(requested.reservation.durable_reservation, dispatch_id);
+      assert.equal(launches, 1);
+      liveBase = oid('8');
+      assert.equal((await adapter.iterate()).kind, 'capability_unavailable');
+      liveBase = base;
+      liveHead = oid('8');
+      assert.equal((await adapter.iterate()).kind, 'capability_unavailable');
+      assert.equal(launches, 1);
+    });
+  }
 
   test('installed bundle digest binds manifest files modes and exact resolved runtime', t => {
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-epic-install-')));
