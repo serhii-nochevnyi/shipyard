@@ -102,7 +102,6 @@ function resolveScope(graphDir, phase, { cwd, deadline } = {}) {
 }
 
 function github(endpoint, { root, deadline }) {
-  // Explicit host and endpoints keep GitHub routing independent of cwd and ambient repo selectors.
   const env = { ...process.env, GH_PROMPT_DISABLED: '1', GH_HOST: 'github.com' };
   delete env.GH_REPO;
   return JSON.parse(command('gh', ['api', '--hostname', 'github.com', endpoint], { cwd: root, deadline, env }));
@@ -500,7 +499,7 @@ async function worker(request, info, grant, dependencies) {
   } catch (error) {
     intake = false;
     const outcome = error.epicHold || hold('epic_controller', 'owner_operation_refused', 'inspect_retained_owner_and_effects');
-    try { renewal(outcome); } catch { /* The lease may already have been fenced. */ }
+    try { renewal(outcome); } catch { }
     return outcome;
   }
 }
@@ -545,7 +544,7 @@ async function client(request, info, grant, dependencies, controller) {
       try {
         const reported = safeOutcome(JSON.parse(response));
         if (reported?.kind === 'hold' && reported.reason !== 'lease_held') earlyHold = reported;
-      } catch { /* Readiness is still determined by the canonical controller. */ }
+      } catch { }
     });
     child.stdio[3].on('error', () => {});
     child.unref();
@@ -569,8 +568,6 @@ async function client(request, info, grant, dependencies, controller) {
   }
 }
 
-// An installed invocation always uses these defaults. Disposable tests invoke this module
-// through a separate executable and supply their own functions without CLI or environment hooks.
 async function main(argv, options = {}) {
   const dependencies = {
     github, installedIdentity: runtime.installedIdentity, controller: runtime.controllerFor,
@@ -582,7 +579,6 @@ async function main(argv, options = {}) {
     request = parseArgs(argv, true);
     const deadline = request.verb === '_worker' ? request.startupUntil : Date.now() + AUTHORITY_TIMEOUT_MS;
     info = resolveScope(request.graphDir, request.phase, { cwd: process.cwd(), deadline });
-    // Inspecting the actual main-based tree is useful even without GitHub or enrollment access.
     const controller = makeController(info, dependencies, {});
     if (request.verb === 'status') return { scope: info.scope, ...outcomeFor(readView(controller, info), dependencies.identifyProcess) };
     const grant = authenticate(info, request.enrollmentId, dependencies, deadline);
@@ -613,7 +609,7 @@ async function cli(argv, options) {
   const value = await main(argv, options);
   if (argv[0] === '_worker') {
     try { fs.writeSync(3, JSON.stringify(safeOutcome(value)) + '\n'); }
-    catch { /* The starting client may have detached already. */ }
+    catch { }
   } else process.stdout.write(JSON.stringify(value) + '\n');
   process.exitCode = value.kind === 'hold' ? 2 : 0;
 }

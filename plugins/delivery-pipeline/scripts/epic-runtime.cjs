@@ -79,7 +79,6 @@ function checkScriptInventory(bundleRoot, bundle) {
   if (expected.size) throw new Error('missing installed script');
 }
 
-// 57-03 recomputes this same inventory from its independently resolved, isolated installation.
 function digestInstalledBundle({ home, bundleRoot, agentsDir, manifestFile, manifest, skillRoot,
   scriptDir = path.join(bundleRoot, 'scripts') }) {
   const skill = 'shipyard-deliver/SKILL.md';
@@ -155,7 +154,6 @@ function installedIdentity() {
 
 function workerEnvironment() {
   const env = { ...process.env };
-  // The host and the approval resolver select their own graph, ref and admission binding.
   for (const key of Object.keys(env)) {
     if (/^(?:SHIPYARD_EPIC_|SHIPYARD_ADMISSION_|GIT_CONFIG(?:_|$))/.test(key)
         || ['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
@@ -258,7 +256,7 @@ function waitForScopedWake(graphDir, deadline) {
         if (name === EVENTS_FILE) finish();
       });
       watch.on('error', () => watch.close());
-    } catch { /* The bounded due observation also handles missing wakes. */ }
+    } catch { }
   });
 }
 
@@ -274,7 +272,6 @@ async function reconcileMerge(original, ops) {
   if (!sameReadback(target, landing) || landing.reachable !== true || !OID.test(landing.landing_oid || '')) {
     throw refusal('merge_recovery', 'original_merge_landing_unverified', next, { action: original });
   }
-  // This interface may finish an existing intent only. It never submits a new merge.
   await ops.settleExisting?.(original.attempt.intent_id, landing);
   const settled = await ops.readSettlement(original);
   if (!sameReadback(target, settled) || settled.landing_oid !== landing.landing_oid
@@ -297,7 +294,6 @@ async function reconcileLinked(original, attempt, ops) {
   if (!ATTEMPT.test(attempt || '')) throw refusal('linked_receipt', 'native_attempt_unverified', next, fields);
   try {
     await ops.boundary.reconcileEpicNative({ graphDir: ops.graphDir, attempt }, ops.options);
-    // The returned CLI/function disposition cannot substitute for the canonical journal.
     const state = await ops.readSettlement(attempt);
     if (!state?.settled || !state.receipt_verified || !state.local_quiescent || !state.guard_duties_settled
         || !state.shared_settled || !state.remote_disposition || !state.lineage) {
@@ -552,10 +548,6 @@ function productionRuntime(info, controller, grant) {
   const seams = productionSeams();
   const graphDir = info.scope.graph_dir;
   const capabilities = probeCapabilities(seams);
-  // T-55-09 presence by commit or version is insufficient. Neither the baseline
-  // nor the inspected candidate has a public cutover inventory that accounts for
-  // old writers, their Git children and shared effects. A controller checkpoint
-  // with no outstanding rows cannot establish that its inventory is complete.
   const inventory = () => { throw refusal('cutover', capabilities.cutover.reason, capabilities.cutover.next_observation); };
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
@@ -719,8 +711,6 @@ function productionRuntime(info, controller, grant) {
     }
     const entryId = original.attempt.attempt_id;
     const initial = attempts()[entryId];
-    // A withdrawn grant does not itself authorize more remote effects. Use only a
-    // policy-supported native settlement path with positive retained disposition.
     const settled = await reconcileLinked(original, entryId, {
       boundary: seams.boundary, graphDir, options: admissionOptions(info, context),
       settlementAllowed: context.intake || (initial?.native_dispatch?.quiescent === true
@@ -876,9 +866,6 @@ function productionRuntime(info, controller, grant) {
         if (!seams.aggregate) return unavailable('aggregate_review_boundary_unavailable');
         return proof(['owner', 'current_target', 'integration_review', 'architecture_review', 'handoff_fence'], anchor);
       }
-      // The Step 4 protected host consumes the pinned member and selects its native duty.
-      // These observations open the request. The native guard and Sentinel repeat the actual
-      // reviewFreshness, exact review, branch, CI and merge policy checks before mutation.
       const checks = checkDisposition(row?.checks);
       const review = row?.review_decision === 'APPROVED' ? 'approved'
         : row?.review_decision === 'CHANGES_REQUESTED' ? 'changes_requested'
@@ -899,7 +886,6 @@ function productionRuntime(info, controller, grant) {
         throw refusal('scoped_refresh', 'current_epoch_publication_unverified', 'refresh_before_admission');
       }
       if (action.kind === 'launch_successor') return launchSuccessor(info, seams, action, context);
-      // Re-read the exact PR immediately before delegating the protected request.
       if (action.pr && readLivePr(info, action, context.deadline).state !== 'open') {
         throw refusal('remote', 'exact_open_pr_unverified', 'verify_live_repository_pr_head_and_base', { action });
       }

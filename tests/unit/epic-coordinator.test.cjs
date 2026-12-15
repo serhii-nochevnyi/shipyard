@@ -377,7 +377,6 @@ function fixtureMain(dir) {
           }
         });
         if (action.kind === 'merge') {
-          // No durable local acknowledgement after the already accepted remote effect.
           await delay(30_000);
         }
         return action.attempt.intent_id;
