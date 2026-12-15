@@ -431,4 +431,149 @@ test('review_rerequest without head is refused and writes nothing', () => {
   assert.strictEqual(lines(graph).length, 0);
 });
 
+test('epic duty refuses a standalone journal selector with no bound target', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'duty-log-'));
+  try {
+    const entry = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/log-event.cjs');
+    const result = require('node:child_process').spawnSync(process.execPath, [entry, 'base_merge',
+      'ticket=T-55-14', 'pr=7', 'base=epic/55', 'head=' + 'a'.repeat(40),
+      '--graph', dir, '--duty', 'duty-00000000-0000-0000-0000-000000000001'], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /duty|authority/);
+    assert.equal(fs.existsSync(path.join(dir, 'delivery-log.jsonl')), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('epic duty fences standalone verdicts and accepts one authenticated post-push journal row', () => {
+  const { dir, project, graph } = scratch();
+  const original = os.userInfo;
+  const scripts = path.dirname(SCRIPT);
+  const { bindEpic, bindRemotePrTarget, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const child = 'T-55-14', legacy = 'T-56-01';
+  const repo = 'acme/demo';
+  const baseOid = 'b'.repeat(40);
+  const childBranch = 'ticket/T-55-14-guard', legacyBranch = 'ticket/T-56-01-legacy';
+  const git = (...args) => require('node:child_process').execFileSync('git', ['-C', project, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const prs = [[14, child, childBranch, FULL], [15, legacy, legacyBranch, 'c'.repeat(40)]]
+    .map(([number, ticket, branch, head]) => ({ number, title: `${ticket}: tests`, state: 'open', draft: false,
+      html_url: `https://github.com/${repo}/pull/${number}`, body: 'Ticket: ' + ticket,
+      head: { ref: branch, sha: head, repo: { full_name: repo } }, base: { ref: 'main', sha: baseOid, repo: { full_name: repo } } }));
+  const bin = path.join(dir, 'bin'), posted = path.join(dir, 'statuses.json');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(posted, '[]');
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const prs = ${JSON.stringify(prs)};
+const status = ${JSON.stringify(posted)};
+const rows = JSON.parse(fs.readFileSync(status));
+const endpoint = args.find(arg => arg.startsWith('repos/')) || '';
+const ref = endpoint.split('/').at(-1);
+const result = value => console.log(JSON.stringify(value));
+if (args[0] === 'repo') args.includes('--jq') ? console.log('main') : result({ nameWithOwner: 'acme/demo' });
+else if (args[0] === 'pr' && args[1] === 'view') {
+  const pr = prs.find(row => row.number === Number(args[2]));
+  result({ number: pr.number, state: 'OPEN', headRefName: pr.head.ref, headRefOid: pr.head.sha,
+    baseRefName: pr.base.ref, baseRefOid: pr.base.sha, body: pr.body, isCrossRepository: false });
+} else if (endpoint.includes('/pulls/')) result(prs.find(row => row.number === Number(ref)));
+else if (endpoint.includes('/statuses/')) {
+  const description = args.find(value => value.startsWith('description=')).slice('description='.length);
+  rows.unshift({ id: rows.length + 1, sha: ref, context: 'merge-gate', state: 'success', description });
+  fs.writeFileSync(status, JSON.stringify(rows));
+} else if (endpoint.includes('/commits/')) result(rows.filter(row => row.sha === endpoint.split('/').at(-2)));
+else process.exit(1);
+`, { mode: 0o755 });
+  const gate = path.join(scripts, 'gate-trailer.cjs');
+  const preload = path.join(dir, 'authority.cjs');
+  fs.writeFileSync(preload, `
+require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(dir)} });
+const Module = require('node:module');
+const load = Module._load;
+Module._load = function(request, parent, ...args) {
+  const loaded = load.call(this, request, parent, ...args);
+  if (parent?.filename === ${JSON.stringify(gate)} && request === './role-artifact.cjs')
+    return { ...loaded, currentArchitectureVerdict: () => ({ verdict: 'conform' }) };
+  if (parent?.filename === ${JSON.stringify(gate)} && request === 'child_process') return {
+    ...loaded,
+    spawnSync(file, argv, options) {
+      if (argv[0]?.endsWith('/reviewers.cjs')) return { status: 0, stdout: '{"unresolved_count":0}' };
+      return loaded.spawnSync(file, argv, options);
+    },
+  };
+  return loaded;
+};
+`);
+  try {
+    git('init', '-qb', 'main');
+    git('remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+    fs.writeFileSync(path.join(project, '.planning', 'config.json'), '{"git":{"base_branch":"main"}}');
+    fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+      [child]: { phase: 55, branch: childBranch, epic: 'epic/55-a', repo },
+      [legacy]: { phase: 56, branch: legacyBranch, epic: 'epic/56-b', repo },
+    } }));
+    fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify(Object.fromEntries(prs.map(pr => {
+      const ticket = pr.title.split(':')[0];
+      return [ticket, { pr: pr.number, status: 'pr-open', matched_by: 'head', branch: pr.head.ref, head_sha: pr.head.sha,
+        pr_base: 'main', repo, pr_binding: { ticket, number: pr.number, repo, branch: pr.head.ref } }];
+    }))));
+    os.userInfo = () => ({ homedir: dir });
+    let observed;
+    const controller = createRunController({ observeEffect: () => observed });
+    const owner = controller.beginEpic(bindEpic({ graphDir: graph, phase: 55 })).binding;
+    const registration = (id, action) => {
+      const target = bindRemotePrTarget({ repo, number: 14, ticket: child, branch: childBranch });
+      const { claim } = controller.reserveEffect(owner, { intentId: id, target, action, head: FULL, base: 'main' });
+      assert.strictEqual(controller.linkEffect(owner, id).granted, true);
+      controller.updateEpic(owner, checkpoint => {
+        checkpoint.recovery.admission ??= { attempts: {} };
+        checkpoint.recovery.admission.attempts[id] = { attempt: id, ticket: child, kind: 'duty', status: 'native',
+          epoch: owner.epoch, action, fingerprint: claim.fingerprint,
+          member: { ticket: child, repository: 'github:' + repo, slug: repo, pr: 14, head: childBranch, head_oid: FULL,
+            base: 'main', base_oid: baseOid, canonical_branch: childBranch } };
+      });
+    };
+    const arch = 'duty-00000000-0000-0000-0000-000000000001';
+    const fix = 'duty-00000000-0000-0000-0000-000000000002';
+    const env = { PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: graph };
+    const current = { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner) };
+    const stale = { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify({ ...owner, epoch: owner.epoch + 1 }) };
+    const verdict = (number, binding = env, selectors = []) => spawnSync(process.execPath, [gate, 'write', String(number),
+      '--repo', repo, '--arch-review', 'conform', '--drift-check', 'fresh', '--degenerate-green', 'clean', ...selectors],
+    { cwd: project, env: { ...process.env, ...binding }, encoding: 'utf8', timeout: 30000 });
+    registration(arch, 'arch-review');
+    const selector = ['--graph', graph, '--ticket', child, '--duty', arch];
+    assert.notStrictEqual(verdict(14).status, 0);
+    assert.notStrictEqual(verdict(14, stale, selector).status, 0);
+    assert.notStrictEqual(verdict(15, current, selector).status, 0);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(posted, 'utf8')), []);
+    for (const result of [verdict(14, current, selector), verdict(14, current, selector), verdict(15)]) {
+      assert.strictEqual(result.status, 0, result.stderr);
+    }
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(posted, 'utf8')).map(row => row.sha), ['c'.repeat(40), FULL]);
+    observed = { owner_quiescent: true, disposition: 'applied', evidence: { pr: 14, head: FULL } };
+    controller.settleEffect(owner, arch);
+    registration(fix, 'ci-fix');
+    const row = ['base_merge', 'ticket=' + child, 'pr=14', 'repo=' + repo, 'base=main', 'head=' + FULL, '--graph', graph];
+    assert.notStrictEqual(run(project, row, env).status, 0);
+    assert.notStrictEqual(run(project, [...row, '--duty', fix], current).status, 0);
+    assert.deepStrictEqual(lines(graph), []);
+    observed = { owner_quiescent: true, disposition: 'applied', evidence: { ticket: child, repo, pr: 14,
+      branch: childBranch, base: 'main', base_oid: baseOid, head: FULL } };
+    controller.settleEffect(owner, fix);
+    assert.notStrictEqual(run(project, [...row, '--duty', fix], stale).status, 0);
+    for (let i = 0; i < 2; i++) {
+      const result = run(project, [...row, '--duty', fix], current);
+      assert.strictEqual(result.status, 0, result.stderr);
+    }
+    assert.strictEqual(lines(graph).length, 1);
+    assert.strictEqual(JSON.parse(lines(graph)[0]).intent_id, fix);
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 done();
