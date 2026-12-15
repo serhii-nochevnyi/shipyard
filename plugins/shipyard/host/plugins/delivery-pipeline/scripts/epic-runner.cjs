@@ -15,11 +15,12 @@ const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const SHA = /^[a-f0-9]{64}$/;
 const ACTION_FIELDS = ['kind', 'epoch', 'ticket', 'pr', 'runtime', 'head', 'base', 'base_ref', 'target', 'target_ref', 'issue'];
 const ATTEMPT_FIELDS = ['intent_id', 'attempt_id', 'dispatch_id', 'run_id', 'native_dispatch_id', 'receipt_id', 'process_group'];
-const NATIVE_ACTIONS = new Set(['launch_successor', 'repair']);
+const NATIVE_ACTIONS = new Set(['launch_successor', 'repair', 'finalize']);
 const ACTIONS = Object.freeze({
   publish: { capability: 'scoped_publication', applied: 'publication_readback', requires: ['owner', 'current_target', 'authenticated_receipt', 'artifact', 'publication_fence'] },
   observe_ci: { capability: 'scoped_ci_observation', requires: ['publication', 'current_target', 'ci_window', 'ci_observation'] },
   repair: { capability: 'open_pr_repair', applied: 'authenticated_receipt', requires: ['owner', 'current_target', 'ci_observation', 'current_review', 'repair_trigger', 'repair_fence'] },
+  finalize: { capability: 'open_pr_finalization', applied: 'authenticated_receipt', requires: ['owner', 'current_target', 'guard_duty', 'finalization_fence'] },
   merge: { capability: 'ticket_merge', applied: 'landing_reachability', requires: ['owner', 'current_target', 'ci_observation', 'current_review', 'merge_policy', 'branch_protection', 'merge_fence'] },
   retarget: { capability: 'child_retarget', applied: 'child_base_readback', requires: ['owner', 'current_target', 'parent_landing', 'child_base', 'retarget_fence'] },
   launch_successor: { capability: 'successor_admission', applied: 'authenticated_receipt', requires: ['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence'] },
@@ -275,6 +276,11 @@ function trackerGap(policy, action, proof, now) {
 function proofGap(action, proof) {
   const missing = missingEvidence(proof.evidence, ACTIONS[action.kind].requires);
   if (missing) return missing;
+  if (action.kind === 'finalize') {
+    const { ci, duty } = proof.facts || {};
+    if (duty === 'base-merge' && [null, 'green', 'pending', 'cancelled'].includes(ci)) return null;
+    return duty === 'finalize' && ci === 'green' ? null : 'current_finalization_duty';
+  }
   if (action.kind === 'repair' || action.kind === 'merge') {
     const { ci, review } = proof.facts || {};
     if (!['approved', 'not_required', 'changes_requested', 'pending'].includes(review)) return 'current_review';
@@ -292,10 +298,12 @@ function proofGap(action, proof) {
 function validApplied(action, lineage, result) {
   if (!object(result)) return false;
   switch (action.kind) {
-    case 'publish': return positive(result.pr) && result.head === action.head;
+    case 'publish': return positive(result.pr) && result.head === action.head
+      && result.base === action.base && result.base_ref === action.base_ref;
     case 'merge': return oid(result.landing_oid);
     case 'retarget': return result.target === action.target && result.target_ref === action.target_ref;
     case 'launch_successor':
+    case 'finalize':
     case 'repair': return id(lineage.receipt_id) && id(lineage.process_group);
     case 'aggregate_handoff': return result.pr === action.pr && result.head === action.head;
     default: return false;
@@ -314,19 +322,20 @@ function validLineage(outstanding, proof) {
   return outstanding.stage !== 'linked' || recovered.receipt_id !== null;
 }
 
-function attemptGap(action) {
+function attemptGap(action, reconciling = false) {
   if (action.kind === 'publish') {
     if (action.attempt?.receipt_id == null) return 'authenticated_receipt';
     if (action.attempt.process_group === null) return 'process_group_lineage';
   }
-  if ((action.kind === 'publish' || NATIVE_ACTIONS.has(action.kind)) && action.attempt?.dispatch_id == null) {
+  const nativeDispatch = NATIVE_ACTIONS.has(action.kind) && (action.kind !== 'finalize' || reconciling);
+  if ((action.kind === 'publish' || nativeDispatch) && action.attempt?.dispatch_id == null) {
     return 'outer_dispatch_lineage';
   }
   return null;
 }
 
 function validRetry(retry, prior, scope, epoch) {
-  if (!validAction(retry.action, scope, epoch) || readAction(retry.action)) return false;
+  if (prior.kind === 'publish' || !validAction(retry.action, scope, epoch) || readAction(retry.action)) return false;
   const action = retry.action;
   if (!ACTION_FIELDS.every(key => key === 'epoch' || action[key] === prior[key])
     || action.attempt.intent_id !== prior.attempt.intent_id || action.attempt.attempt_id === prior.attempt.attempt_id) return false;
@@ -470,7 +479,7 @@ async function runIteration(input, ports = {}) {
     if (!nonnegative(original?.epoch) || original.epoch > epoch || !validAction(original, scope, original.epoch, { beforeDispatch })
       || readAction(original) || !stages.includes(outstanding.stage)
       || (beforeDispatch ? original.kind !== 'launch_successor' || !matches(SHA, outstanding.claim_sha256)
-        || ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original))) {
+        || ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original, true))) {
       return { kind: 'effect_uncertain', reason: 'original_intent_unverified' };
     }
     const fields = bound(original);

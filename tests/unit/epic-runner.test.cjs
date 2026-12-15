@@ -175,6 +175,7 @@ const LOCATORS = {
   publish: ['scoped_publication', ['owner', 'current_target', 'authenticated_receipt', 'artifact', 'publication_fence'], 'publication_readback'],
   observe_ci: ['scoped_ci_observation', ['publication', 'current_target', 'ci_window', 'ci_observation']],
   repair: ['open_pr_repair', ['owner', 'current_target', 'ci_observation', 'current_review', 'repair_trigger', 'repair_fence'], 'authenticated_receipt'],
+  finalize: ['open_pr_finalization', ['owner', 'current_target', 'guard_duty', 'finalization_fence'], 'authenticated_receipt'],
   merge: ['ticket_merge', ['owner', 'current_target', 'ci_observation', 'current_review', 'merge_policy', 'branch_protection', 'merge_fence'], 'landing_reachability'],
   retarget: ['child_retarget', ['owner', 'current_target', 'parent_landing', 'child_base', 'retarget_fence'], 'child_base_readback'],
   launch_successor: ['successor_admission', ['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence'], 'authenticated_receipt'],
@@ -187,7 +188,7 @@ function action(kind, overrides = {}) {
   const local = ['publish', 'repair', 'launch_successor'].includes(kind);
   const linked = kind === 'publish';
   return {
-    kind, scope: SCOPE, epoch: EPOCH, ticket: aggregate ? null : TICKET, runtime: local ? 'codex' : null,
+    kind, scope: SCOPE, epoch: EPOCH, ticket: aggregate ? null : TICKET, runtime: local || kind === 'finalize' ? 'codex' : null,
     pr: ['publish', 'launch_successor'].includes(kind) ? null : 57,
     head: HEAD, base: BASE, base_ref: aggregate ? 'main' : 'epic/57',
     target: kind === 'retarget' ? LANDING : null, target_ref: kind === 'retarget' ? 'epic/57/retarget' : null,
@@ -367,6 +368,22 @@ test('repair requires a current open PR proof with readable review and a live tr
     const denied = harness({ snapshot, capabilities: { open_pr_repair: { verify: c => ready(c, { facts }) } } });
     assert.equal((await denied.iterate()).kind, 'capability_unavailable');
     assert.equal(denied.requests.length, 0);
+  }
+});
+
+test('finalization uses its own guard proof for green CI or mechanical base repair', async () => {
+  const finalize = action('finalize');
+  const snapshot = { admitted: [work(finalize)] };
+  for (const [ci, duty, allowed] of [
+    ['green', 'finalize', true], ['pending', 'base-merge', true], [null, 'base-merge', true],
+    ['red', 'base-merge', false], ['pending', 'finalize', false], ['green', 'merge', false],
+  ]) {
+    const h = harness({ snapshot, capabilities: { open_pr_finalization: {
+      verify: c => ready(c, { facts: { ci, duty } }),
+    } } });
+    const result = await h.iterate();
+    assert.equal(result.kind, allowed ? 'effect_requested' : 'capability_unavailable');
+    assert.deepEqual(h.requests.map(row => row.action), allowed ? [finalize] : []);
   }
 });
 
@@ -704,7 +721,9 @@ test('post-spawn positive absence and process-group quiescence permit one retry'
 });
 
 test('lost publication and merge acknowledgements reuse the exact verified remote target once', async (t) => {
-  for (const [kind, applied] of [['publish', { pr: 57, head: HEAD }], ['merge', { landing_oid: LANDING }]]) {
+  for (const [kind, applied] of [
+    ['publish', { pr: 57, head: HEAD, base: BASE, base_ref: 'epic/57' }], ['merge', { landing_oid: LANDING }],
+  ]) {
     const selected = action(kind);
     const successor = action('launch_successor', { ticket: 'T-57-02' });
     const capability = LOCATORS[kind][0];
@@ -722,6 +741,12 @@ test('lost publication and merge acknowledgements reuse the exact verified remot
     snapshot.unresolved = [recovery(selected, 'remote_requested')];
     h.ports.reconcile = c => disposition(c, { kind: 'unknown' });
     assert.equal((await h.iterate()).kind, 'effect_uncertain');
+    if (kind === 'publish') {
+      h.ports.reconcile = c => disposition(c, { kind: 'applied', result: { ...applied, base: LANDING } });
+      assert.equal((await h.iterate()).kind, 'effect_uncertain');
+      h.ports.reconcile = c => disposition(c, { kind: 'applied', result: { ...applied, base_ref: 'epic/58' } });
+      assert.equal((await h.iterate()).kind, 'effect_uncertain');
+    }
     h.ports.reconcile = c => disposition(c, { kind: 'applied', result: {} });
     assert.equal((await h.iterate()).kind, 'effect_uncertain');
     h.ports.reconcile = c => disposition(c, { kind: 'applied', result: applied,
@@ -745,7 +770,7 @@ test('lost publication and merge acknowledgements reuse the exact verified remot
   }
 });
 
-test('a remote retry keeps its original intent and publication receipt after positive absence', async () => {
+test('positive absence cannot turn an original publication receipt into a new attempt', async () => {
   const original = action('publish', { epoch: EPOCH - 1 });
   const retry = { used: 1, limit: 2, due_at: NOW, action: { ...original, epoch: EPOCH,
     attempt: { ...original.attempt, attempt_id: 'fixture-publish-retry', receipt_id: 'fixture-foreign-receipt' } } };
@@ -754,8 +779,8 @@ test('a remote retry keeps its original intent and publication receipt after pos
   assert.equal((await h.iterate()).reason, 'retry_subject_unverified');
   assert.equal(h.requests.length, 0);
   retry.action.attempt.receipt_id = original.attempt.receipt_id;
-  assert.equal((await h.iterate()).kind, 'effect_requested');
-  assert.deepEqual(h.requests.map(row => row.action), [retry.action]);
+  assert.equal((await h.iterate()).reason, 'retry_subject_unverified');
+  assert.equal(h.requests.length, 0);
 });
 
 test('live predecessor holds its canonical attempt and capacity even with positive disposition', async () => {
