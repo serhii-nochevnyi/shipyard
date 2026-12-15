@@ -13,7 +13,7 @@ const { transcriptEvidence } = require('./claude-test-evidence.cjs');
 const {
   fixture, write, json, lines, hash, output, description, hold, armStop,
   A, B, NEXT, CARRIER, BRANCH, RENAMED, SOURCE, EPIC_A, EPIC_B, challenge, prepare,
-  bindLegacy, scopedLifecycle, expiryTakeover, pushCount, cascadeRecovery,
+  bindLegacy, scopedLifecycle, expiryTakeover, pushCount, cascadeRecovery, assertPreflightFetch,
 } = require('./independent-epic-pilot.test.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
@@ -606,10 +606,7 @@ for (const runtime of ['codex', 'claude']) {
         const allowed = foundAttempt(f, guard);
         assert.deepEqual(allowed.members.map(member => [member.ticket, member.pr, member.base]), [[A, 9, EPIC_A]]);
         assert.equal(allowed.member_digest, f.mod('run-store').digest(allowed.members));
-        const fetches = lines(trace).filter(row => row.event === 'start' && row.argv.includes('fetch'));
-        assert.equal(fetches.length, 1);
-        assert.ok(fetches[0].argv.some(word => word.includes('refs/heads/' + EPIC_A + ':refs/remotes/origin/' + EPIC_A)));
-        assert.ok(fetches[0].argv.every(word => !word.includes(EPIC_B)));
+        assertPreflightFetch(f, trace, guard);
         const status = { requested_duties: [{ ticket: A, duty: 'ci-fix' }] };
         const options = { ...native.options, env: child.env, graphDir: f.graph };
         const stdout = { write() {} };
