@@ -358,7 +358,7 @@ function projectFixture(directory, env, layout = 'tracked') {
   return { root, remote, graph, config, rows, base };
 }
 
-function enroll(f, env, scripts, identity, entries = { pilot: 57 }) {
+function enroll(f, env, scripts, identity, entries = { pilot: 57 }, limits = {}) {
   const runtime = require(path.join(scripts, 'epic-runtime.cjs'));
   const grants = Object.fromEntries(Object.entries(entries).map(([id, phase]) => {
     const scope = JSON.parse(checked(process.execPath, ['-e',
@@ -366,7 +366,7 @@ function enroll(f, env, scripts, identity, entries = { pilot: 57 }) {
       path.join(scripts, 'epic-coordinator.cjs'), f.graph, String(phase)], { cwd: f.root, env }));
     return [id, { ...scope.scope, repository: scope.repository, members: scope.members, members_sha256: scope.members_sha256,
       ...runtime.policyIdentity(), ...identity, runtime: 'codex', operator: 'fixture-operator', abort_authority: 'fixture-abort',
-      expires_at: Date.now() + 120_000, startup_timeout_ms: 6000, poll_ms: 100, retry_timeout_ms: 4000, grace_ms: 2000 }];
+      expires_at: Date.now() + 120_000, startup_timeout_ms: 6000, poll_ms: 100, retry_timeout_ms: 4000, grace_ms: 2000, ...limits }];
   }));
   writeJson(f.config, { git: { base_branch: 'main' }, ship: { epic_enrollments: grants } });
   const head = commit(f.root, env, 'fixture protected approvals');
@@ -375,9 +375,11 @@ function enroll(f, env, scripts, identity, entries = { pilot: 57 }) {
 }
 
 function installedRoute(installed, f, verb, phase = 57, enrollment = 'pilot') {
-  const [node, launcher, command] = deliveryRoutes(fs.readFileSync(installed.skill, 'utf8'))[verb];
-  const runResult = run(node, [launcher, command, '--graph-dir', f.graph, '--phase', String(phase), '--enrollment-id', enrollment],
-    { cwd: f.root, env: installed.env });
+  const routes = deliveryRoutes(fs.readFileSync(installed.skill, 'utf8'));
+  const [node, launcher, command] = routes[verb] ?? [...routes.probe.slice(0, 2), verb];
+  const args = [launcher, command, '--graph-dir', f.graph, '--phase', String(phase)];
+  if (verb !== 'status') args.push('--enrollment-id', enrollment);
+  const runResult = run(node, args, { cwd: f.root, env: installed.env });
   return { code: runResult.status, result: JSON.parse(runResult.stdout) };
 }
 
@@ -418,12 +420,13 @@ function testAuthority(directory, scripts, options, info) {
       return transact(row => {
         const previous = row.owner;
         if (previous?.expires_at > Date.now()) throw Object.assign(new Error('held'), { code: 'EPIC_LEASE_HELD' });
-        if (previous) assert.ok(options.reconcileEpic({ ...row, reason: 'takeover' })?.owner_quiescent);
+        const takeover = previous && options.reconcileEpic({ ...row, reason: 'takeover' });
+        if (previous) assert.ok(takeover?.owner_quiescent);
         row.membership = info.members;
         row.checkpoint ??= { recovery: {}, intents: {}, handoff: {} };
         row.mode = previous ? row.mode : mode;
         row.owner = { pid: process.pid, owner_id: options.ownerId, epoch: previous ? previous.epoch + 1 : 0,
-          lease_id: randomUUID(), expires_at: Date.now() + 2200 };
+          lease_id: randomUUID(), expires_at: Date.now() + 2200, ...(takeover && { reconciliation: takeover.evidence }) };
         return { ...row, binding: { ...identity, epoch: row.owner.epoch, lease_id: row.owner.lease_id } };
       });
     },
@@ -437,9 +440,13 @@ function testAuthority(directory, scripts, options, info) {
     setMode(binding, mode) {
       return transact(row => {
         assertCurrent(row, binding);
-        assert.equal(row.mode, 'draining');
-        assert.equal(mode, 'active');
-        assert.ok(options.reconcileEpic({ ...row, reason: 'activate' })?.owner_quiescent);
+        assert.equal(mode, { legacy: 'draining', draining: 'active', active: 'rollback', rollback: 'legacy' }[row.mode]);
+        const reason = { active: 'activate', legacy: 'rollback-complete' }[mode];
+        if (reason) {
+          const proof = options.reconcileEpic({ ...row, reason });
+          assert.ok(proof?.owner_quiescent);
+          (row.cutover ??= {})[reason] = proof.evidence;
+        }
         row.mode = mode;
       });
     },
@@ -924,6 +931,231 @@ function testProductionRefusal(t) {
   assert.equal(fs.existsSync(path.join(f.graph, 'runs')), false);
 }
 
+function compatibleCutoverFixture() {
+  const digest = value => require('./epic-runtime.cjs').digest(value);
+  const directoryFor = graph => path.resolve(graph, '../../..');
+  const targets = new WeakMap();
+  const bindEpic = ({ graphDir, phase, membership }) => {
+    const launcher = path.join(__dirname, 'epic-coordinator.cjs');
+    const { resolveScope } = require.main?.filename === launcher ? require.main.exports : require(launcher);
+    const info = resolveScope(graphDir, phase);
+    if (membership) assert.deepEqual(membership, info.members);
+    return info;
+  };
+  const authority = (info, options) => testAuthority(directoryFor(info.scope.graph_dir), __dirname, options, info);
+  const readOwner = (graph, phase) => authority(bindEpic({ graphDir: graph, phase }), {}).read();
+  const projection = graph => path.join(directoryFor(graph), 'cutover-fixture-publication.json');
+  const createRunController = options => ({
+    readEpic: info => authority(info, options).read(),
+    beginEpic(info, input) {
+      assert.deepEqual(input.targets.map(target => targets.get(target)), info.members);
+      return authority(info, options).begin(input);
+    },
+    updateEpic: (binding, fn) => authority(bindEpic({ graphDir: binding.graph_dir, phase: binding.phase }), options).update(binding, fn),
+    setEpicMode: (binding, mode) => authority(bindEpic({ graphDir: binding.graph_dir, phase: binding.phase }), options).setMode(binding, mode),
+    attachEpic() { assert.fail('idle cutover fixture attempted to attach an effect'); },
+  });
+  function inventory({ subject, binding, members, approval }) {
+    const { scope, reason } = subject;
+    const graph = scope.graph_dir;
+    const directory = directoryFor(graph);
+    const info = bindEpic({ graphDir: graph, phase: scope.phase });
+    const view = authority(info, {}).read();
+    assert.deepEqual(scope, info.scope);
+    assert.deepEqual(members, info.tickets);
+    assert.deepEqual(approval.members, info.members);
+    assert.equal(subject.members_sha256, info.members_sha256);
+    assert.equal(view.mode, subject.mode);
+    assert.equal(digest(view.checkpoint), subject.checkpoint_sha256);
+    if (binding) {
+      assert.deepEqual(binding, { ...view.identity, epoch: view.owner.epoch, lease_id: view.owner.lease_id });
+      assert.equal(view.owner.pid, process.pid);
+    }
+
+    const shared = readOptional(signalFile(directory, scope.phase, 'protected-inventory'));
+    if (!shared || digest(shared.scope) !== digest(scope)) return null;
+    const refs = Object.values(members).map(({ epic }) => epic);
+    const heads = [...new Set(refs)].map(ref => [ref, git(path.join(directory, 'origin.git'), process.env, 'rev-parse', 'refs/heads/' + ref)]);
+    const local = Object.values(view.checkpoint?.intents || {});
+    const quiescent = writers => writers.every(pid => absent(pid) && absent(-pid));
+    const handles = info.members.map(ticket => {
+      const handle = Object.freeze({});
+      targets.set(handle, ticket);
+      return handle;
+    });
+    return {
+      request_sha256: digest(subject), observed_at: Date.now(), ingress_closed: shared.ingress === 'closed', complete: true,
+      scope, reason, owner_epoch: view.owner?.epoch ?? null, lease_id: view.owner?.lease_id ?? null,
+      checkpoint_sha256: digest(view.checkpoint), owner_quiescent: binding || !view.owner ? true : quiescent([view.owner.pid]),
+      local_effects_accounted: true, shared_effects_accounted: true, previous_writers_quiescent: quiescent(shared.writers),
+      targets_verified: digest(heads) === digest(shared.heads), targets: handles,
+      effects_settled: [...local, ...shared.effects].every(effect => effect.status === 'settled'),
+      evidence: { local_effects_sha256: digest(local), shared_effects_sha256: digest(shared.effects),
+        writers_sha256: digest(shared.writers), targets_sha256: digest(heads) },
+    };
+  }
+  return {
+    controller: { bindEpic, createRunController },
+    restart: { protectedCutover: { schema: 'shipyard.protected-epic-cutover.v1',
+      observe: input => { assert.ok(['start', 'takeover'].includes(input.subject.reason)); return inventory(input); },
+      drain: input => { assert.ok(input.binding); return inventory(input); } } },
+    refresh: {
+      runScopedStateSync(graph, args) {
+        const binding = JSON.parse(args.at(-1));
+        const view = readOwner(graph, binding.phase);
+        assert.deepEqual(binding, { ...view.identity, epoch: view.owner.epoch, lease_id: view.owner.lease_id });
+        writeJson(projection(graph), { epoch: binding.epoch, members: view.membership, observed_at: Date.now() });
+        return { ok: true, quiescent: true, publication: 'committed' };
+      },
+    },
+    store: { createGraphRunStore: graph => ({ read: () => ({ publication_head: readOptional(projection(graph)) }) }) },
+    wait: {
+      readPublished: ({ graphDir }) => ({ ok: true, ...readOptional(projection(graphDir)) }),
+      matchesPublicationHead: (graph, anchor) => digest(readOptional(projection(graph))) === digest(anchor),
+    },
+    front: {
+      readEpicView({ epicBinding, published }) {
+        return { ok: published.epoch === epicBinding.epoch, authorizedIds: published.members,
+          generatedAt: new Date(published.observed_at).toISOString(), front: { actionable: {} },
+          state: Object.fromEntries(published.members.map(id => [id, { dependency_epoch: published.epoch }])) };
+      },
+    },
+  };
+}
+
+function buildCompatibleFixture(fixture) {
+  const source = path.join(fixture.directory, 'compatible-source');
+  for (const relative of SOURCE_PATHS) {
+    fs.cpSync(path.join(ROOT, relative), path.join(source, relative), { recursive: true });
+  }
+  const scripts = path.join(source, 'plugins/delivery-pipeline/scripts');
+  const functions = [write, writeJson, readOptional, absent, run, checked, git, ownerFile, signalFile, testAuthority];
+  write(path.join(scripts, 'cutover-fixture.cjs'), `
+const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const { spawnSync } = require('node:child_process'), { randomUUID } = require('node:crypto');
+const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+${functions.map(fn => fn.toString()).join('\n')}
+module.exports = (${compatibleCutoverFixture.toString()})();
+`);
+  for (const [file, fixtureExport] of Object.entries({
+    'run-controller': 'controller', 'epic-restart': 'restart', 'state-sync': 'refresh',
+    'run-store': 'store', 'wait-events': 'wait', front: 'front',
+  })) {
+    fs.appendFileSync(path.join(scripts, file + '.cjs'), `
+module.exports = { ...module.exports, ...require('./cutover-fixture.cjs').${fixtureExport} };
+`);
+  }
+  fixture.packageDir = build(source, path.join(fixture.directory, 'compatible-package'), fixture.env);
+  fixture.identity = { ...fixture.identity, ...packageIdentity(fixture.packageDir) };
+}
+
+function installProcessObservationFixture(directory) {
+  write(path.join(directory, 'bin/ps'), `#!/usr/bin/env node
+const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const args = process.argv.slice(2);
+const pid = Number(args[1]);
+assert.ok(Number.isSafeInteger(pid) && pid > 1);
+assert.deepEqual(args, ['-p', String(pid), '-o', 'pid=', '-o', 'pgid=', '-o', 'lstart=']);
+try {
+  process.kill(pid, 0);
+  process.kill(-pid, 0);
+} catch (error) {
+  if (error.code === 'ESRCH') process.exit(1);
+  throw error;
+}
+const identity = path.join(${JSON.stringify(directory)}, 'process-' + pid);
+if (process.ppid === pid && !fs.existsSync(identity)) {
+  fs.writeFileSync(identity, randomUUID(), { flag: 'wx', mode: 0o600 });
+}
+if (!fs.existsSync(identity)) process.exit(1);
+console.log(pid, pid, fs.readFileSync(identity, 'utf8'));
+`, 0o755);
+}
+
+async function testInstalledProtectedCutover(t) {
+  const fixture = withPackage(t);
+  const f = projectFixture(fixture.directory, fixture.env);
+  buildCompatibleFixture(fixture);
+  const installed = installAndVerify(fixture, 'compatible', f.root);
+  const approved = enroll(f, installed.env, installed.scripts,
+    { ...fixture.identity, installed_bundle_sha256: installed.verified.installed_bundle_sha256 }, { pilot: 57 }, { grace_ms: 8000 });
+  installProcessObservationFixture(fixture.directory);
+  write(path.join(fixture.directory, 'bin/gh'), `#!/usr/bin/env node
+const assert = require('node:assert/strict'), { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
+const prefix = 'repos/example/phase57';
+let result;
+if (args[3] === prefix) result = { full_name: 'example/phase57', default_branch: 'main' };
+else if (args[3] === prefix + '/rules/branches/main') result = [{ type: 'pull_request' }];
+else {
+  assert.equal(args[3], prefix + '/branches/main');
+  const sha = execFileSync('git', ['-C', ${JSON.stringify(f.remote)}, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+  result = { name: 'main', protected: true, commit: { sha } };
+}
+console.log(JSON.stringify(result));
+`, 0o755);
+  const call = (verb, phase) => installedRoute(installed, f, verb, phase);
+  const owner = () => readOptional(ownerFile(fixture.directory, 57));
+  fixture.cleanup.push(() => { if (owner()?.owner?.pid) kill(-owner().owner.pid); });
+
+  const probe = call('probe');
+  assert.equal(probe.code, 0, JSON.stringify(probe.result));
+  assert.equal(probe.result.kind, 'supported');
+  assert.equal(probe.result.capabilities.cutover.state, 'unproven');
+  assert.equal(owner(), null);
+  assert.equal(call('start').result.reason, 'cutover_inventory_unverified');
+  assert.equal(owner(), null);
+  assert.equal(call('start', 58).result.reason, 'approval_scope_mismatch');
+
+  const scope = probe.result.scope;
+  const heads = [['epic/57', git(f.remote, installed.env, 'rev-parse', 'refs/heads/epic/57')]];
+  const shared = signalFile(fixture.directory, 57, 'protected-inventory');
+  const hostInventory = { scope, ingress: 'closed', writers: [], effects: [], heads };
+  writeJson(shared, hostInventory);
+  const started = call('start').result;
+  assert.equal(started.kind, 'started', JSON.stringify(started));
+  assert.equal(started.mode, 'active');
+  assert.equal(owner().cutover.activate.subject.integration_oid, approved);
+  assert.equal(owner().cutover.activate.subject.owner_epoch, 0);
+  assert.equal(call('start').result.kind, 'attached');
+
+  kill(-started.owner.pid);
+  await until('previous installed worker group to exit', () => absent(started.owner.pid) && absent(-started.owner.pid));
+  await delay(Math.max(0, owner().owner.expires_at - Date.now() + 25));
+  assert.equal(call('start').result.reason, 'resume_required');
+  writeJson(shared, { ...hostInventory, heads: [['epic/57', '0'.repeat(40)]] });
+  assert.equal(call('resume').result.reason, 'cutover_inventory_unverified');
+  assert.equal(owner().owner.epoch, 0);
+  writeJson(shared, hostInventory);
+  const resumed = call('resume').result;
+  assert.equal(resumed.kind, 'started', JSON.stringify(resumed));
+  assert.equal(resumed.owner.epoch, 1);
+  assert.equal(owner().owner.reconciliation.subject.lease_id, owner().cutover.activate.subject.lease_id);
+  assert.equal(owner().owner.reconciliation.subject.owner_epoch, 0);
+
+  writeJson(shared, { ...hostInventory, effects: [{ status: 'linked' }] });
+  writeJson(f.config, { git: { base_branch: 'main' } });
+  commit(f.root, installed.env, 'withdraw protected enrollment');
+  git(f.root, installed.env, 'push', '-q', f.remote, 'main');
+  await until('withdrawn owner holding a pending shared effect', () =>
+    owner()?.checkpoint.recovery.coordinator?.outcome?.reason === 'cutover_inventory_unverified');
+  assert.equal(owner().mode, 'active');
+  assert.equal(owner().checkpoint.recovery.coordinator.intake, false);
+  writeJson(shared, { ...hostInventory, effects: [{ status: 'settled' }] });
+  await until('protected rollback to legacy', () => owner()?.checkpoint.recovery.coordinator?.outcome?.kind === 'withdrawn');
+  const rolledBack = owner();
+  assert.equal(rolledBack.mode, 'legacy');
+  assert.equal(rolledBack.checkpoint.recovery.coordinator.ready, false);
+  assert.equal(rolledBack.cutover['rollback-complete'].subject.lease_id, rolledBack.owner.lease_id);
+  assert.equal(rolledBack.cutover['rollback-complete'].subject.integration_oid, approved);
+  assert.equal(call('start').result.reason, 'approval_withdrawn');
+  assert.equal(readOptional(ownerFile(fixture.directory, 58)), null);
+  assert.equal(git(f.remote, installed.env, 'rev-parse', 'refs/heads/epic/57'), heads[0][1]);
+  assert.equal(git(f.remote, installed.env, 'rev-parse', 'refs/heads/epic/58'), f.base);
+}
+
 async function offlineMergeOrder(t, layout, first) {
   const fixture = withPackage(t);
   const project = path.join(fixture.directory, 'install-project');
@@ -1188,6 +1420,7 @@ function testDifferentCandidate(t) {
 const CASES = [
   ['generated installed skill preserves ordinary delivery with enrollment disabled by default', testGeneratedRoute],
   ['actual installed enrolled probe refuses absent production capabilities without mutations', testProductionRefusal],
+  ['installed production cutover requires protected evidence and supports takeover and rollback', testInstalledProtectedCutover],
   ...['tracked', 'ignored'].flatMap(layout => [57, 58].map(first => [
     `offline executor and CI client closure, ${layout} graph, phase ${first} merges first and later merger verifies combined head`,
     t => offlineMergeOrder(t, layout, first),

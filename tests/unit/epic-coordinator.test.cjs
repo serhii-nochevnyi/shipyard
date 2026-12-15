@@ -83,7 +83,7 @@ function fixture(t, layout = 'tracked') {
   t.after(() => {
     for (const phase of [57, 58]) {
       const row = readState(dir, phase);
-      if (row?.owner.pid) {
+      if (row?.owner?.pid) {
         try { process.kill(-row.owner.pid, 'SIGKILL'); } catch {}
       }
     }
@@ -188,6 +188,66 @@ if (require.main === module) {
     assert.equal(other.owner.epoch, 0);
   });
 
+  test('a start with stale empty inventory waits for the winning worker to become active', async t => {
+    const f = fixture(t);
+    f.approve();
+    write(f.scenario, { pauseCutover: true });
+
+    const observe = (reason, count) => until(() => {
+      const files = fs.readdirSync(f.dir).filter(name => name.startsWith(`inventory-${reason}-`) && name.endsWith('.json'));
+      return files.length === count && files.map(name => path.join(f.dir, name));
+    });
+    const first = call(f, 'start');
+    const [firstInventory] = await observe('start', 1);
+    const second = call(f, 'start', { graph: f.alias });
+    const secondInventory = (await observe('start', 2)).find(file => file !== firstInventory);
+    const loser = JSON.parse(fs.readFileSync(secondInventory));
+    assert.equal(JSON.parse(fs.readFileSync(firstInventory)).owner, null);
+    assert.equal(loser.owner, null);
+
+    write(firstInventory + '.release', true);
+    const [activation] = await observe('activate', 1);
+    write(secondInventory + '.release', true);
+    await until(() => {
+      try { process.kill(loser.pid, 0); }
+      catch (error) { if (error.code === 'ESRCH') return true; throw error; }
+      return false;
+    });
+    assert.equal(readState(f.dir, 57).mode, 'draining');
+    assert.equal(await Promise.race([second.then(result => result.kind), delay(200, 'waiting')]), 'waiting');
+
+    write(activation + '.release', true);
+    const [winner, attached] = await Promise.all([first, second]);
+    assert.equal(winner.kind, 'started', JSON.stringify(winner));
+    assert.equal(attached.kind, 'attached', JSON.stringify(attached));
+    assert.equal(attached.owner.pid, winner.owner.pid);
+    assert.equal(attached.owner.epoch, winner.owner.epoch);
+    assert.equal(attached.owner.state, 'live');
+    assert.equal(attached.enrollment_id, winner.enrollment_id);
+    assert.equal(attached.grant_digest, winner.grant_digest);
+    assert.notEqual(attached.owner.pid, loser.pid);
+  });
+
+  test('a start with changed inventory preserves the hold when no matching owner becomes active', async t => {
+    const f = fixture(t);
+    f.approve({ pilot: f.grant(57, { startup_timeout_ms: 2500 }) });
+    write(f.scenario, { pauseCutover: true });
+
+    const start = call(f, 'start');
+    const notice = await until(() => fs.readdirSync(f.dir)
+      .find(name => name.startsWith('inventory-start-') && name.endsWith('.json')));
+    const info = coordinator.resolveScope(f.graph, 57);
+    const changed = { identity: { repository: info.common, graph_dir: f.graph, phase: 57 },
+      mode: 'legacy', owner: null, checkpoint: { recovery: {} } };
+    write(path.join(f.dir, '57.json'), changed);
+    write(path.join(f.dir, notice + '.release'), true);
+
+    const result = await start;
+    assert.equal(result.kind, 'hold', JSON.stringify(result));
+    assert.equal(result.reason, 'cutover_inventory_changed');
+    assert.deepEqual(readState(f.dir, 57), changed);
+  });
+
   test('recovers owners interrupted after initial acquisition and again after takeover', async t => {
     const f = fixture(t);
     f.approve({ pilot: f.grant(57, { startup_timeout_ms: 2500 }) });
@@ -210,10 +270,13 @@ if (require.main === module) {
     assert.equal((await call(f, 'resume')).reason, 'predecessor_lease_unexpired');
     await delay(Math.max(0, first.owner.expires_at - Date.now() + 30));
 
-    write(f.scenario, {});
-    assert.equal((await call(f, 'resume')).owner.epoch, 1);
+    write(f.scenario, { pauseBeforeInterrupt: true });
+    const restarted = await call(f, 'resume');
+    assert.equal(restarted.kind, 'started', JSON.stringify(restarted));
+    assert.equal(restarted.owner.epoch, 1);
     const active = readState(f.dir, 57);
     assert.equal(active.checkpoint.recovery.coordinator.ready, true);
+    await until(() => fs.existsSync(path.join(f.dir, 'interrupt-ready-' + active.owner.pid)));
     process.kill(-active.owner.pid, 'SIGKILL');
     await until(async () => (await call(f, 'status')).owner?.state === 'dead');
     const frozen = readState(f.dir, 57);
@@ -227,7 +290,7 @@ if (require.main === module) {
     await delay(Math.max(0, successor.owner.expires_at - Date.now() + 30));
     write(f.scenario, {});
     const resumed = await call(f, 'resume');
-    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.kind, 'started', JSON.stringify(resumed));
     assert.equal(resumed.owner.epoch, 3);
     assert.equal(readState(f.dir, 57).successors ?? 0, 0);
   });
@@ -364,8 +427,13 @@ function fixtureMain(dir) {
       return { scope, epoch, kind, ticket, pr: null, head: oid('a'), base: oid('b'), base_ref: 'epic/57', issue: null,
         runtime: null, target: null, target_ref: null, attempt: null, ...subject };
     }
-    function inventory({ view, reason }) {
+    async function inventory({ view, reason, deadline }) {
       if (scenario().cutover === false) throw runtime.refusal('cutover', 'cutover_inventory_unavailable', 'verify_fixture_inventory');
+      if (scenario().pauseCutover && ['start', 'activate'].includes(reason)) {
+        const file = path.join(dir, `inventory-${reason}-${process.pid}.json`);
+        write(file, { pid: process.pid, owner: view.owner?.pid ?? null });
+        await until(() => fs.existsSync(file + '.release'), Math.max(0, deadline - Date.now()));
+      }
       return { complete: true, reason, scope, checkpoint_sha256: runtime.digest(view.checkpoint),
         owner_epoch: view.owner?.epoch ?? null, lease_id: view.owner?.lease_id ?? null,
         owner_quiescent: true, local_effects_accounted: !scenario().unaccounted, shared_effects_accounted: true,
@@ -395,8 +463,16 @@ function fixtureMain(dir) {
     } };
     const observed = (fields, facts) => ({ kind: 'ready',
       evidence: Object.fromEntries(fields.map(key => [key, 'fixture-exact-observation'])), facts });
+    function pauseBeforeInterrupt() {
+      fs.writeFileSync(path.join(dir, 'interrupt-ready-' + process.pid), '');
+      // @invariant: Freeze the worker outside store locks until the test kills its process group.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+    }
     return runtime.driveRuntime(info, {
       owner: controller.read, inventory,
+      wait({ deadline }) {
+        return scenario().pauseBeforeInterrupt ? pauseBeforeInterrupt() : delay(Math.max(0, deadline - Date.now()));
+      },
       probe() {
         return { cutover: { capability: 'cutover', blocks_start: true,
           state: scenario().cutover === false ? 'unavailable' : 'proven', reason: 'cutover_inventory_unavailable',
@@ -440,7 +516,7 @@ function fixtureMain(dir) {
           }
         });
         if (action.kind === 'merge') {
-          await delay(30_000);
+          pauseBeforeInterrupt();
         }
         return action.attempt.intent_id;
       },
@@ -549,6 +625,66 @@ if (require.main === module) {
     assert.equal(result.reason, 'scoped_refresh_unsettled');
     assert.equal((await call(f, 'probe', { actual: true })).reason, 'epic_controller_unavailable');
     assert.equal(readState(f.dir, 57), null);
+  });
+
+  test('production cutover requires a fresh scoped receipt from the installed inventory boundary', async t => {
+    const f = fixture(t);
+    const info = coordinator.resolveScope(f.graph, 57);
+    const grant = { approval: f.grant(57), enrollmentId: 'pilot', digest: sha('a'), integrationOid: oid('b') };
+    const view = { mode: 'legacy', owner: null, checkpoint: null };
+    const args = { view, reason: 'start', grant, deadline: Date.now() + 5000 };
+    let response;
+    let current = view;
+    const controller = { read: () => current };
+    const provider = {
+      schema: 'shipyard.protected-epic-cutover.v1',
+      observe({ subject, members, approval }) {
+        assert.deepEqual(members, info.tickets);
+        assert.deepEqual(approval, grant.approval);
+        return response(subject);
+      },
+      drain() { assert.fail('an initial inventory may only observe'); },
+    };
+    const legacy = runtime.productionRuntime(info, controller, grant, { restart: { createRestart() {}, rolloutProof() {} } });
+    await assert.rejects(legacy.inventory(args), err => err.epicHold.reason === 'cutover_inventory_incompatible');
+
+    const backend = runtime.productionRuntime(info, controller, grant, { restart: { protectedCutover: provider } });
+    assert.equal(backend.probe().cutover.state, 'unproven');
+    assert.equal(backend.probe().cutover.blocks_start, undefined);
+    const receipt = subject => ({
+      request_sha256: runtime.digest(subject), observed_at: Date.now(), ingress_closed: true,
+      scope: subject.scope, reason: subject.reason, owner_epoch: subject.owner_epoch, lease_id: subject.lease_id,
+      checkpoint_sha256: subject.checkpoint_sha256, complete: true, owner_quiescent: true, local_effects_accounted: true,
+      shared_effects_accounted: true, previous_writers_quiescent: true, targets_verified: true, targets: [],
+      evidence: { local_effects_sha256: sha('c'), shared_effects_sha256: sha('d'),
+        writers_sha256: sha('e'), targets_sha256: sha('f') },
+    });
+    const invalid = err => err.epicHold.reason === 'cutover_inventory_unverified';
+    for (const amend of [
+      () => ({ complete: true, fixture: true }),
+      s => ({ ...receipt(s), observed_at: s.started_at - 1 }),
+      s => ({ ...receipt(s), ingress_closed: false }),
+      s => ({ ...receipt(s), scope: { ...s.scope, phase: 58 } }),
+      s => ({ ...receipt(s), checkpoint_sha256: sha('1') }),
+      s => ({ ...receipt(s), evidence: { local_effects_sha256: sha('c') } }),
+    ]) {
+      response = amend;
+      await assert.rejects(backend.inventory(args), invalid);
+    }
+
+    let captured;
+    response = subject => { captured = receipt(subject); return captured; };
+    const accepted = await backend.inventory(args);
+    assert.equal(accepted.evidence.subject.grant_digest, grant.digest);
+    assert.equal(accepted.evidence.subject.integration_oid, grant.integrationOid);
+    assert.equal(accepted.evidence.subject.members_sha256, info.members_sha256);
+    response = () => captured;
+    await assert.rejects(backend.inventory(args), invalid);
+    response = subject => {
+      current = { ...view, mode: 'draining' };
+      return receipt(subject);
+    };
+    await assert.rejects(backend.inventory(args), err => err.epicHold.reason === 'cutover_inventory_changed');
   });
 
   function scopedAdapter(f, info, state, actionable, attempts = {}, epoch = 0, grant = { config: {} }) {
@@ -1448,12 +1584,14 @@ if (require.main === module) {
     f.approve();
     write(f.scenario, { merge: true, staleOnce: true, stuck });
     const started = await call(f, 'start');
-    assert.equal(started.kind, 'started');
-    const accepted = await until(() => readState(f.dir, 57)?.effect?.accepted && readState(f.dir, 57));
+    assert.equal(started.kind, 'started', JSON.stringify(started));
+    const old = started.owner.pid;
+    await until(() => fs.existsSync(path.join(f.dir, 'interrupt-ready-' + old)));
+    const accepted = readState(f.dir, 57);
+    assert.equal(accepted.effect.accepted, true);
     assert.equal(accepted.effect.guard, 'starting');
     assert.equal(accepted.merge_submissions, 1);
     assert.equal(accepted.publication.epoch, 0);
-    const old = started.owner.pid;
     process.kill(-old, 'SIGKILL');
     await until(async () => (await call(f, 'status')).owner?.state === 'dead');
     const frozen = fs.readFileSync(path.join(f.dir, '57.json'));
@@ -1472,7 +1610,7 @@ if (require.main === module) {
       write(f.scenario, { merge: true, staleOnce: true, stuck });
     }
     const resumed = await call(f, 'resume');
-    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.kind, 'started', JSON.stringify(resumed));
     assert.equal(resumed.owner.epoch, 1);
     assert.notEqual(resumed.owner.pid, old);
     return f;
