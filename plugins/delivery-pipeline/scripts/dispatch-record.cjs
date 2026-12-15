@@ -1399,11 +1399,18 @@ function clearRound(cwd, dispatchId, epic) {
   const existing = load(cwd, true);
   const round = existing.rounds[dispatchId] || existing.reservations[dispatchId];
   if (!round) return false;
+  const authorized = row => !row || (epic
+    ? row.epic?.attempt === epic.link.attempt && row.epic.epoch === epic.link.epoch
+    : !row.epic);
+  if (!authorized(round)) throw new Error('an authenticated round requires its original native authority or reconciliation');
   const fence = dispatchWriteFence(cwd, round.members.map(member => member.ticket), epic, dispatchId, { receipt: Boolean(epic) });
   mutate(cwd, (store) => {
     store.rounds = roundObject(store.rounds) ? store.rounds : {};
     store.reservations = roundObject(store.reservations) ? store.reservations : {};
     if (!store.rounds[dispatchId] && !store.reservations[dispatchId]) return null;
+    if (!authorized(store.rounds[dispatchId]) || !authorized(store.reservations[dispatchId])) {
+      throw new Error('the authenticated round changed before clear');
+    }
     delete store.rounds[dispatchId];
     delete store.reservations[dispatchId];
     cleared = true;
@@ -1453,11 +1460,12 @@ function markEpicTicket(epic, { complete = false } = {}) {
   return marked || null;
 }
 
-function reconcileEpicLedger(cwd, attempt) {
+function reconcileEpicLedger(cwd, attempt, options) {
   const graph = graphDir(cwd);
-  const result = require('./dispatch-boundary.cjs').reconcileEpicNative({ graphDir: graph, attempt });
+  const result = require('./dispatch-boundary.cjs').reconcileEpicNative({ graphDir: graph, attempt }, options);
   if (!result.dispatchId || result.status !== 'settled') return { attempt, status: result.status, cleared: false };
-  const { createGraphRunStore, epicKey } = require('./run-store.cjs');
+  const { createGraphRunStore, createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
+  const { guardOwnerMode } = require('./epic-admission.cjs');
   const store = createGraphRunStore(result.graphDir);
   const matches = row => row?.dispatch_id === result.dispatchId && row.epic?.attempt === attempt
     && row.epic.epoch === result.predecessorEpoch;
@@ -1474,9 +1482,11 @@ function reconcileEpicLedger(cwd, attempt) {
       }
     }
   }, write => store.transact((facts, now) => {
-    const epic = facts.epics[epicKey(result.binding)];
-    if (epic?.owner.epoch !== result.binding.epoch || epic.owner.lease_id !== result.binding.lease_id
-        || epic.owner.expires_at <= now || epic.checkpoint.recovery.admission.attempts[attempt]?.status !== 'settled') {
+    const key = epicKey(result.binding);
+    const epic = facts.epics[key];
+    if (!guardOwnerMode(epic, result.binding, createRepositoryEffectStore().read().protections[key])
+        || epic.owner.expires_at <= now || epic.owner.heartbeat_at > now
+        || epic.checkpoint.recovery.admission.attempts[attempt]?.status !== 'settled') {
       throw new Error('epic guard recovery lost ownership before the ledger write');
     }
     write();
@@ -1591,7 +1601,7 @@ function refreshFront(cwd) {
 
 module.exports = {
   activeDispatches, dispatchWhy, dispatchFingerprint, agentIdOf, reserveRound, recordRound, clearRound,
-  recordInflight, clearInflight, readProvenance, markEpicTicket, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
+  recordInflight, clearInflight, readProvenance, markEpicTicket, reconcileEpicLedger, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
   MARK_FLAGS, newDispatchId,
 };
 
@@ -1809,6 +1819,7 @@ if (require.main === module) {
       if (!current) return;
       currentDispatchId = current.dispatch_id || null;
       if (current.dispatch_id !== dispatchId) return;
+      if (current.epic) throw new Error('an authenticated ticket mark requires native reconciliation');
       delete store.tickets[ticket];
       cleared = true;
     }, dispatchWriteFence(cwd, [ticket]));
@@ -1861,6 +1872,7 @@ if (require.main === module) {
         for (const { ticket, dispatch_id: dispatchId } of ticketsToClear) {
           const current = store.tickets[ticket];
           if (!current || current.dispatch_id !== dispatchId) continue;
+          if (current.epic) throw new Error('an authenticated ticket mark requires native reconciliation');
           delete store.tickets[ticket];
           cleared++;
         }

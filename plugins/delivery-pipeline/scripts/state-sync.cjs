@@ -51,7 +51,7 @@ const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname,
 const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
-  authenticateEpicBinding, dependencyDigest, readEpicView } = require('./front.cjs');
+  authenticateEpicObserver, dependencyDigest, readEpicView } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
 const { createGraphRunStore, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, candidateRevisions, publicationHead,
@@ -71,7 +71,7 @@ const { activeDispatches } = require(path.join(__dirname, 'dispatch-record.cjs')
 const {
   activeTrackersForPublishLocked, metadataIdentity,
 } = require(path.join(__dirname, 'tracker-record.cjs'));
-const { writeAtomic, lockDirFor } = require(path.join(__dirname, 'lock.cjs'));
+const { writeAtomic, lockDirFor, epicProcessLockDir } = require(path.join(__dirname, 'lock.cjs'));
 const { classify, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
 const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resolve.cjs'));
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
@@ -87,12 +87,25 @@ function currentReviewAdmission(input) {
 
 const SYNC_DEADLINE_ENV = 'SHIPYARD_STATE_SYNC_DEADLINE_MS';
 
+function syncOwner(graphDir, argv) {
+  const at = argv.indexOf('--epic-binding');
+  const inherited = process.env.SHIPYARD_EPIC_BINDING;
+  if (at === -1 && !inherited) return null;
+  const owner = authenticateEpicObserver(graphDir, at === -1 ? inherited : argv[at + 1]);
+  if (at !== -1 && inherited) {
+    const other = authenticateEpicObserver(graphDir, inherited);
+    if (owner.phase !== other.phase || owner.lease_id !== other.lease_id) throw new Error('conflicting epic bindings');
+  }
+  return owner;
+}
+
 async function runScopedStateSync(graphDir, argv, deadline) {
   const cwd = path.resolve(graphDir, '..', '..');
+  const owner = syncOwner(graphDir, argv);
   const result = await runScoped(process.execPath, [__filename, ...argv], {
     cwd,
     deadline,
-    guardDir: lockDirFor(cwd),
+    guardDir: owner ? epicProcessLockDir(owner.graph_dir, owner.phase) : lockDirFor(cwd),
     captureProgress: true,
     env: { ...process.env, [SYNC_DEADLINE_ENV]: String(deadline) },
   });
@@ -464,24 +477,22 @@ try {
 } catch (e) {
   fail(`.planning/graph/tickets.json is not valid JSON (${e.message}) — re-run validate-graph`);
 }
-const bindingAt = argv.indexOf('--epic-binding');
-const bindingReference = bindingAt === -1 ? process.env.SHIPYARD_EPIC_BINDING : argv[bindingAt + 1];
 function publicationEpics() {
   const local = graphEpicRecords(GRAPH_DIR);
-  return local.filter(record => record.requested_mode || record.mode !== 'legacy');
+  return local.filter(record => record.requested_mode || record.mode !== 'legacy' || record.restart?.stage === 'complete');
 }
 function dependencyOwners(records) {
   return digest(records.map(({ identity, membership, mode, owner, requested_mode }) =>
     [identity, membership, mode, owner.epoch, owner.lease_id, requested_mode ?? null]));
 }
 const publicationOwners = publicationEpics();
-const epicBinding = bindingReference || bindingAt !== -1 ? authenticateEpicBinding(GRAPH_DIR, bindingReference) : null;
+const epicBinding = syncOwner(GRAPH_DIR, argv);
 const independent = new Set(publicationOwners.filter(record => record.mode === 'active'));
 const projection = independent.size ? projectPhaseDependencies(graph.tickets || {}, independent) : null;
 if (projection?.errors.length) fail(projection.errors.join('; '));
 const tickets = projection?.tickets || graph.tickets || {};
 const controllerTickets = new Set(publicationOwners.flatMap(record => record.membership.map(id => normalizeTicketId(id))));
-const RUN_PARKED = requestedParks.filter(id => !controllerTickets.has(normalizeTicketId(id)));
+let runParked = requestedParks.filter(id => !controllerTickets.has(normalizeTicketId(id)));
 const epics = graph.epics || {};
 if (!Object.keys(tickets).length) fail('tickets.json contains no tickets — re-run validate-graph');
 
@@ -1605,10 +1616,13 @@ function publishState(runFacts) {
   if (dependencyOwners(publicationEpics()) !== dependencyOwners(publicationOwners)) {
     throw new Error('epic ownership or dependency mode changed during synchronization; retry with the current owner');
   }
-  if (epicBinding) authenticateEpicBinding(GRAPH_DIR, epicBinding);
+  if (epicBinding) authenticateEpicObserver(GRAPH_DIR, epicBinding);
   const onDisk = readMeta();
   const anchored = runFacts && matchesPublicationHead(GRAPH_DIR, runFacts.publication_head);
   const previous = anchored ? readPublishedUnlocked(GRAPH_DIR) : null;
+  if (publicationOwners.length && (epicBinding || parkedArg === -1)) {
+    runParked = (previous?.front?.parked_by_run || []).filter(id => !controllerTickets.has(normalizeTicketId(id)));
+  }
   const diskObserved = onDisk && onDisk.observed_at ? Date.parse(onDisk.observed_at) : NaN;
   const ourObserved = Date.parse(OBSERVED_AT);
   const coherentPredecessor = previous?.ok && Number.isFinite(diskObserved)
@@ -1720,7 +1734,7 @@ function publishState(runFacts) {
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
   };
-  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: RUN_PARKED,
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
     ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
@@ -1728,7 +1742,7 @@ function publishState(runFacts) {
   }
   const statePayload = JSON.stringify(state, null, 2) + '\n';
   const projectedObservation = observationProjection(state);
-  if (publicationOwners.length) {
+  if (runFacts) {
     const { candidateDigests, policyFingerprint } = require('./epic-admission.cjs');
     scheduling.admission_policy = policyFingerprint(cfg);
     scheduling.admission_eligibility = {};
@@ -1774,7 +1788,7 @@ function publishState(runFacts) {
   // them and the board carries no generation until the next sync. That is fine
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
-  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: RUN_PARKED, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
   requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
@@ -1996,7 +2010,7 @@ for (const [id, s] of Object.entries(state)) {
 // Printed last because it is the only line that decides whether the run may
 // end. Prose could not hold this rule: runs serialized on a CI watch and called
 // it a fixpoint while a dozen tickets were executable.
-if (RUN_PARKED.length) console.log(`parked by this run: ${RUN_PARKED.join(', ')}`);
+if (runParked.length) console.log(`parked by this run: ${runParked.join(', ')}`);
 for (const line of formatFront(front)) console.log(line);
 console.log(
   `wrote .planning/graph/delivery-state.json, delivery-state.yaml, delivery-front.json ` +
@@ -2007,10 +2021,10 @@ console.log(
 
 async function main(argv) {
   const graphSelection = require('./gsd-sync.cjs').resolveSyncGraph(argv);
-  const scoped = argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING;
+  const owner = syncOwner(graphSelection.dir, argv);
   const inherited = Number(process.env[SYNC_DEADLINE_ENV]);
-  const guard = lockDirFor(path.resolve(graphSelection.dir, '..', '..'));
-  if (!scoped) return syncState(argv, graphSelection, Infinity);
+  if (!owner) return syncState(argv, graphSelection, Infinity);
+  const guard = epicProcessLockDir(owner.graph_dir, owner.phase);
   if (Number.isFinite(inherited) && isScopedChild(guard)) return syncState(argv, graphSelection, inherited);
   if (!argv.includes('--graph')) argv = [...argv, '--graph', graphSelection.dir];
   const result = await runScopedStateSync(graphSelection.dir, argv, Date.now() + 10 * 60_000);

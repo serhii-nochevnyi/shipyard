@@ -44,7 +44,7 @@ const crypto = require('node:crypto');
 const { gitGuardStatus, writeAtomic } = require('./lock.cjs');
 const admission = require('./epic-admission.cjs');
 const { createRepositoryEffectStore, epicKey, intentKey, resourceKey } = require('./run-store.cjs');
-const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
+const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
@@ -231,7 +231,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
   requireFact(epic?.owner.epoch === owner.epoch && epic.owner.lease_id === owner.lease_id
     && epic.owner.expires_at > Date.now() && marker?.epoch === owner.epoch && marker.lease_id === owner.lease_id
-    && marker.mode === epic.mode && !epic.requested_mode && (historical || epic.mode === 'active')
+    && (admission.guardOwnerMode(epic, owner, marker) || historical && marker.mode === epic.mode && !epic.requested_mode)
     && entry?.ticket === ticket && kinds.has(entry.action) && ['registered', 'native', 'settled'].includes(entry.status)
     && local?.fingerprint === entry.fingerprint && claim?.fingerprint === entry.fingerprint && digest(local) === digest(claim)
     && claim.operation.action === entry.action && claim.epoch === entry.epoch
@@ -239,9 +239,10 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
       && resource.value === subject.pr)
     && (!subject.worktree || claim.resources.some(resource => resource.repository === entry.member?.repository
       && resource.kind === 'worktree' && resource.value === subject.worktree))
-    && (historical || claim.epoch === owner.epoch && claim.status === 'linked'
+    && (historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
       && (!entry.parent || parent?.kind === 'guard' && parentClaim?.fingerprint === parent.fingerprint
-        && parentClaim.epoch === owner.epoch && parentClaim.status === 'linked'))
+        && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
+        && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
     && entry.member?.slug?.toLowerCase() === subject.repo.toLowerCase() && entry.member.pr === subject.pr
     && entry.member.head === subject.branch && entry.member.base === subject.base && entry.member.base_oid === subject.baseOid
     && (!subject.worktree || entry.worktree === subject.worktree && entry.member.common === subject.common),
@@ -267,11 +268,22 @@ function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allow
       requireFact(lookup(reload()).status === 'legacy', 'the legacy PR now requires its epic owner');
     } };
   }
-  requireFact(selected.status === 'protected' && duty && ticket && graphDir, 'protected PR mutation requires its current member duty and graph');
+  requireFact(duty && ticket && graphDir && process.env.SHIPYARD_EPIC_BINDING,
+    'protected PR mutation requires its current member duty and graph');
   const graph = fs.realpathSync(graphDir);
-  requireFact(graph === selected.protection.identity.graph_dir, 'the duty graph does not own the actual PR');
+  requireFact(!selected.protection || graph === selected.protection.identity.graph_dir, 'the duty graph does not own the actual PR');
   const owner = controller.attachEpic(graph, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
-  const get = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush });
+  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush });
+  const get = () => {
+    const found = row();
+    if (found.mode === 'legacy') {
+      controller.assertPrEffectOwner(owner, bindRemotePrTarget({ repo, number: pr, ticket, branch: subject.branch,
+        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: [subject.base] }));
+    } else {
+      requireFact(selected.status === 'protected', 'the duty has no protected PR target');
+    }
+    return found;
+  };
   const check = () => {
     reload();
     const row = get();
@@ -572,12 +584,16 @@ async function main(argv) {
   function saveReceipt(update) {
     const next = { ...receipt, fingerprint, ...update };
     if (owner) {
-      controller.updateEpic(owner, checkpoint => {
-        checkpoint.recovery.base_repairs ??= {};
-        requireFact(digest(checkpoint.recovery.base_repairs[selector] || null) === digest(receipt || null),
-          'repair progress changed in the durable checkpoint');
-        checkpoint.recovery.base_repairs[selector] = next;
-      });
+      if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
+        controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
+      } else {
+        controller.updateEpic(owner, checkpoint => {
+          checkpoint.recovery.base_repairs ??= {};
+          requireFact(digest(checkpoint.recovery.base_repairs[selector] || null) === digest(receipt || null),
+            'repair progress changed in the durable checkpoint');
+          checkpoint.recovery.base_repairs[selector] = next;
+        });
+      }
     } else if (receiptFile) writeAtomic(receiptFile, JSON.stringify(next));
     receipt = next;
   }
@@ -601,9 +617,17 @@ async function main(argv) {
     requireFact(current?.fingerprint === claim.fingerprint && (current.status === 'linked' || !mutation && current.status === 'settled'),
       'the repair reservation changed');
     if (owner) {
-      const epic = controller.assertTargetOwner(owner, bindEffectTarget({ worktree, ticket, branch,
-        canonicalBranch: t.branch, managedWorktree: worktree, relatedBranches: [branchBase], ...(subject ? { pr: subject.pr } : {}) }));
-      requireFact(!mutation || epic.mode === 'active', 'draining repair can only reconcile observations');
+      const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch,
+        managedWorktree: worktree, relatedBranches: [branchBase], ...(subject ? { pr: subject.pr } : {}) });
+      const epic = controller.assertTargetOwner(owner, target);
+      if (mutation && epic.mode === 'legacy' && !prePr) {
+        controller.assertPrEffectOwner(owner, target);
+        requireFact(gitGuardStatus(worktree).mode === 'active', 'legacy repair requires the upgraded Git lifetime guard');
+      } else {
+        requireFact(!mutation || epic.mode === 'active', 'draining repair can only reconcile observations');
+      }
+      requireFact(!mutation || !claim.lease_id || current.lease_id === claim.lease_id,
+        'the repair reservation lease changed');
       requireFact(!mutation || current.epoch === owner.epoch || receipt?.adopted_epoch === owner.epoch || prePr,
         'the repair requires reconciliation in the current owner epoch');
     } else {
@@ -710,24 +734,27 @@ async function main(argv) {
       return;
     }
     if (opts.stage === 'reconcile' || opts.stage === 'publish') {
-      requireFact(receipt && !prePr, 'publish requires a durable repair result');
+      requireFact(!prePr && (receipt || opts.stage === 'reconcile' && owner && opts.parent),
+        'publish requires a durable repair result');
       const actual = head();
       const liveHead = observeOpen();
-      requireFact(liveHead === initial || receipt.push_started && liveHead === receipt.result,
+      requireFact(liveHead === initial || receipt?.push_started && liveHead === receipt.result,
         'the live head is outside the reserved repair');
       authority({ remoteHead: liveHead });
-      if (opts.stage === 'reconcile' && !receipt.result && actual === initial
-          && (!ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
+      const epic = owner && controller.readEpic(scope);
+      const writable = !owner || epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
+        || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+      if (opts.stage === 'reconcile' && !receipt?.result && actual === initial
+          && (!receipt || !ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
         clean();
-        saveReceipt({ merge_started: false, adopted_epoch: owner?.epoch ?? null });
+        saveReceipt({ merge_started: false, adopted_epoch: writable ? owner?.epoch ?? null : null });
         console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, disposition: 'not_applied', effect: selector }));
         return;
       }
       proveResult(actual);
       if (opts.stage === 'reconcile') {
-        const active = !owner || controller.readEpic(scope).mode === 'active';
         saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out,
-          adopted_epoch: active ? owner?.epoch ?? null : null, ...(liveHead === actual ? { pushed: true } : {}) });
+          adopted_epoch: writable ? owner?.epoch ?? null : null, ...(liveHead === actual ? { pushed: true } : {}) });
         if (liveHead === actual) settleRepair(actual);
       } else {
         requireFact(receipt.result === actual, 'publish requires a verified recorded clean repair result');

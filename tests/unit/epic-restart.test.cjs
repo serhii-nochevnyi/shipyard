@@ -1,0 +1,1103 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { spawn, execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const { once } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const scripts = '../../plugins/delivery-pipeline/scripts/';
+const { bindEpic, bindEffectTarget, createRunController, digest } = require(scripts + 'run-controller.cjs');
+const { createGraphRunStore, epicKey } = require(scripts + 'run-store.cjs');
+const { createRestart, rolloutProof, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
+const { gitGuardStatus, transitionGitGuard } = require(scripts + 'lock.cjs');
+const { authenticateEpicBinding, authenticateEpicObserver, dependencyDigest, readEpicView } = require(scripts + 'front.cjs');
+const { projectPhaseDependencies } = require(scripts + 'phase-dependencies.cjs');
+const { arm } = require(scripts + 'stop-gate-arm.cjs');
+const publication = require(scripts + 'wait-events.cjs');
+
+function fixture(t, tracked = true) {
+  const area = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'shipyard-epic-restart-'));
+  const gitSettings = {
+    GIT_CONFIG_GLOBAL: path.join(area, 'gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_COUNT: undefined,
+    GIT_CONFIG_PARAMETERS: undefined,
+    GIT_ALLOW_PROTOCOL: undefined,
+  };
+  const previous = Object.entries(gitSettings).map(([key, value]) => {
+    const original = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    return [key, original];
+  });
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(area, { recursive: true, force: true });
+  });
+  t.mock.method(os, 'userInfo', () => ({ homedir: area }));
+  const root = path.join(area, 'project');
+  fs.mkdirSync(root);
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '--initial-branch=main', '--object-format=sha1', '--template=');
+  const origin = path.join(area, 'origin.git');
+  git('init', '--bare', '-q', '--initial-branch=main', '--object-format=sha1', '--template=', origin);
+  git('remote', 'add', 'origin', origin);
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'user.name', 'Restart fixture');
+  git('config', 'commit.gpgsign', 'false');
+  const graph = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graph, { recursive: true });
+  const rows = { 'T-55-01': { phase: 55, branch: 'ticket/a', epic: 'epic/a', depends_on: ['T-56-01'] },
+    'T-55-02': { phase: 55, branch: 'ticket/a2', epic: 'epic/a' },
+    'T-55-03': { phase: 55, branch: 'ticket/a3', epic: 'epic/a' },
+    'T-56-01': { phase: 56, branch: 'ticket/b', epic: 'epic/b' } };
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: rows }));
+  fs.writeFileSync(path.join(root, '.gitignore'), tracked
+    ? ['.planning/graph/runs/', '.planning/graph/delivery-state*.json', '.planning/graph/delivery-front.json',
+      '.planning/graph/delivery-log.jsonl', '.planning/graph/dispatches.json', ''].join('\n')
+    : '.planning/\n');
+  git('add', '.');
+  git('commit', '-qm', 'Fixture');
+  assert.equal(git('ls-files', '--', '.planning/graph/tickets.json'), tracked ? '.planning/graph/tickets.json' : '');
+  const common = path.join(root, '.git');
+  const bound = bindEpic({ graphDir: graph, phase: 55 });
+  return { area, root, graph, common, bound, git, rows };
+}
+
+function approval(identity, now) {
+  return {
+    approval: { kind: 'fixture', identity, approved_at: now, approved_by: 'fixture operator',
+      reference: 'disposable rehearsal', abort_by: 'fixture operator' },
+    pilot: { tracked: 'pass', ignored: 'pass' },
+    platforms: { macos: 'quiescent', ci: 'quiescent' },
+    bounds: Object.fromEntries(['idle_poll', 'gsd_rebuild', 'observer', 'quiescence'].map(key => [key, { measured: 1, accepted: 2 }])),
+    deadline_at: now + 60_000, grace_ms: 1000,
+  };
+}
+
+test('activation holds without written approval and when measured bounds are exceeded', t => {
+  const f = fixture(t);
+  const now = Date.now();
+  const identity = createRunController().readEpic(f.bound).identity;
+  const proof = approval(identity, now);
+  assert.throws(() => rolloutProof({ ...proof, approval: null }, identity, 'activate', now), { code: 'ROLLOUT_DISABLED' });
+  assert.throws(() => rolloutProof({ ...proof, bounds: { ...proof.bounds, idle_poll: { measured: 3, accepted: 2 } } },
+    identity, 'activate', now), { code: 'ROLLOUT_DISABLED' });
+  assert.throws(() => rolloutProof({ ...proof, grace_ms: proof.deadline_at }, identity, 'activate', now), { code: 'ROLLOUT_DISABLED' });
+  assert.equal(rolloutProof(proof, identity, 'activate', now).approval.kind, 'fixture');
+});
+
+for (const tracked of [true, false]) {
+  test(`drain closes intake, preserves the old epoch and reports unresolved work (${tracked ? 'tracked' : 'ignored'})`, async t => {
+    const f = fixture(t, tracked);
+    const linked = path.join(f.area, 'phase-b');
+    f.git('worktree', 'add', '-qb', 'phase-b', linked);
+    const now = Date.now();
+    const legacy = createRunController();
+    const identity = legacy.readEpic(f.bound).identity;
+    const ticket = bindEffectTarget({ worktree: f.root, ticket: 'T-55-01', branch: 'ticket/a' });
+    const otherScope = bindEpic({ graphDir: f.graph, phase: 56 });
+    const neighbor = bindEffectTarget({ worktree: f.root, ticket: 'T-56-01', branch: 'ticket/b' });
+    legacy.reserveEffect(f.bound, { intentId: 'legacy-dispatch', action: 'dispatch', target: ticket });
+    const restart = createRestart({ graphDir: f.graph, phase: 55 });
+    const proof = approval(identity, now);
+    const drained = restart.request('activate', proof);
+    assert.equal(drained.mode, 'draining');
+    assert.equal(restart.request('activate', proof).restart.id, drained.restart.id);
+    assert.throws(() => legacy.reserveEffect(f.bound, { intentId: 'late-launch', action: 'dispatch', target: ticket }),
+      { code: 'EFFECT_HELD' });
+    assert.equal(legacy.reserveEffect(otherScope, { intentId: 'b-launch', action: 'dispatch', target: neighbor }).created, true);
+
+    const child = spawn(process.execPath, ['-e', 'process.stdout.write("started\\n"); setInterval(() => {}, 1000)'],
+      { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const exit = once(child, 'exit');
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid, 'SIGKILL'); });
+    await once(child.stdout, 'data');
+    const legacyLock = path.join(f.common, 'shipyard-git.lock');
+    fs.mkdirSync(legacyLock);
+    const old = Date.now() - 10 * 60_000;
+    fs.writeFileSync(path.join(legacyLock, 'owner.json'), JSON.stringify({ pid: child.pid, at: new Date(old).toISOString() }));
+    fs.utimesSync(legacyLock, new Date(old), new Date(old));
+    const inventory = { common: f.common, worktrees: [f.root, linked], intake_closed: true, complete: true,
+      processes: [{ pid: child.pid, pgid: child.pid }], observed_at: Date.now(), generation: null,
+      legacy_lock: gitGuardStatus(f.root).lock.identity };
+    const observations = { ...proof, transition: drained.restart.id, repositories: [inventory],
+      epic: { intake_closed: true, complete: true, observed_at: Date.now(), processes: [] } };
+    const held = await restart.reconcile(observations);
+    assert.equal(held.mode, 'draining');
+    assert.equal(held.restart.stage, 'draining');
+    assert.equal(held.restart.holds[0].code, 'RESTART_QUIESCENCE');
+    assert.equal(gitGuardStatus(f.root).mode, 'legacy');
+    assert.ok(fs.existsSync(legacyLock));
+    process.kill(-child.pid, 'SIGTERM');
+    await exit;
+    const record = Object.values(createGraphRunStore(f.graph).read().epics)[0];
+    assert.equal(record.owner.epoch, drained.owner.epoch);
+    assert.equal(record.restart.id, drained.restart.id);
+    assert.equal(digest(record.restart.prior_checkpoint), digest(drained.restart.prior_checkpoint));
+  });
+}
+
+function publishFixture(f, statuses, parked = []) {
+  const store = createGraphRunStore(f.graph);
+  const previous = store.readPublicationHead();
+  const epics = new Set(Object.values(store.read().epics || {}).filter(record => record.mode === 'active'));
+  const projection = epics.size ? projectPhaseDependencies(f.rows, epics).tickets : f.rows;
+  const settings = f.admission;
+  const state = Object.fromEntries(Object.entries(projection).map(([id, row]) => [id, {
+    status: typeof statuses[id] === 'string' ? statuses[id] : 'pending', branch: row.branch, ready: true,
+    dependency_mode: row.dependency_mode || 'legacy', dependency_epoch: row.dependency_epoch ?? null,
+    dependency_digest: dependencyDigest(row),
+    ...(settings ? { base: row.pr_base, base_oid: settings.oid } : {}),
+    ...(typeof statuses[id] === 'object' ? statuses[id] : {}),
+  }]));
+  const write = (name, value) => fs.writeFileSync(path.join(f.graph, name), JSON.stringify(value));
+  const stateBody = JSON.stringify(state);
+  const front = { actionable: {}, waiting: {}, parked_by_run: parked };
+  const observation = { scheduling: { maxConcurrentAgents: 4 }, tickets: Object.fromEntries(Object.entries(state)
+    .map(([ticket, row]) => [ticket, { status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null }])) };
+  if (settings) {
+    const admission = require(scripts + 'epic-admission.cjs');
+    const config = require(scripts + 'pipeline-config.cjs').loadConfig(f.root).config;
+    observation.scheduling = { ...observation.scheduling, admission_policy: admission.policyFingerprint(config) };
+    const digests = admission.candidateDigests({ graphDir: f.graph, tickets: projection, state, observation, ids: Object.keys(state) });
+    settings.lineage = publication.candidateRevisions(settings.lineage, digests);
+    observation.admission = settings.lineage;
+  }
+  write('delivery-state.json', state);
+  write('delivery-front.json', front);
+  const generation = (statuses.generation || 0) + 1;
+  statuses.generation = generation;
+  write('delivery-state-meta.json', { schema_version: 1, generation, observation_generation: generation,
+    generated_at: new Date().toISOString(), observed_at: new Date(settings?.now ?? Date.now()).toISOString(),
+    observation_projection: observation,
+    binding: { schema_version: 1, observation_generation: generation, state_digest: publication.digest(stateBody),
+      front_digest: publication.digest(JSON.stringify(front)), observation_digest: publication.digest(observation) } });
+  assert.equal(store.compareAndSetPublicationHead(previous, publication.publicationHead(f.graph)), true);
+  return publication.readPublished({ graphDir: f.graph });
+}
+
+function inventory(f, drained, proof, extra = {}) {
+  const guard = gitGuardStatus(f.root);
+  const prior = drained.restart.prior_owner;
+  return { ...proof, transition: drained.restart.id,
+    epic: { intake_closed: true, complete: true, observed_at: Date.now(), processes: [],
+      ...(prior ? { prior_lease: prior.lease_id, prior_epoch: prior.epoch } : {}) },
+    repositories: [{ checkout: f.root, common: f.common, worktrees: [f.root], intake_closed: true,
+      complete: true, observed_at: Date.now(), processes: [], generation: guard.generation, legacy_lock: guard.lock?.identity ?? null }],
+    ...extra };
+}
+
+function bindLegacyFixture(f, controller, statuses) {
+  const scope = bindEpic({ graphDir: f.graph, phase: 56 });
+  const identity = controller.readEpic(scope).identity;
+  const proof = rolloutProof(approval(identity, Date.now()), identity, 'bind-legacy', Date.now());
+  const { restart: { id } } = controller.requestRestart(scope, 'bind-legacy', proof);
+  const owner = controller.takeRestart(scope, id, { quiescence: { transition: id }, ownerPid: process.pid });
+  controller.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {},
+    inventory: controller.restartInventory(scope, id) });
+  publishFixture(f, statuses);
+  controller.recordRestartPublication(scope, id, createGraphRunStore(f.graph).readPublicationHead());
+  return controller.finishRestart(scope, id, () => {});
+}
+
+function aggregateFixture(f, repo, branches) {
+  const { aggregatePr } = require(scripts + 'deliver-dispatch.cjs');
+  const pulls = [];
+  const mutations = [];
+  const heads = Object.fromEntries([...branches, 'main']
+    .map(branch => [branch, f.git('rev-parse', branch)]));
+  const run = (argv, { cwd, env }) => aggregatePr(argv, {
+    cwd, env,
+    aggregateReview({ live }) {
+      return live.headRefOid === heads[live.headRefName] && live.baseRefOid === heads.main;
+    },
+    run(command, args) {
+      if (command === 'git' && args.includes('ls-remote')) {
+        const ref = args.at(-1);
+        return heads[ref.slice('refs/heads/'.length)] + '\t' + ref;
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return f.git(...args);
+      if (command === process.execPath && path.basename(args[0]) === 'pr-hygiene.cjs' && args[1] === 'check') return 'ok';
+      if (command !== 'gh') throw new Error('unexpected aggregate command');
+      const endpoint = args.find(arg => arg.startsWith('repos/'));
+      if (endpoint === 'repos/' + repo + '/pulls') return JSON.stringify([pulls]);
+      if (endpoint?.includes('/pulls/')) return JSON.stringify(pulls.find(row => endpoint.endsWith('/' + row.number)));
+      if (endpoint?.includes('/compare/')) return JSON.stringify({ ahead_by: 1, base_commit: { sha: heads.main } });
+      if (args[0] !== 'pr') throw new Error('unexpected aggregate remote read');
+      const flag = name => args[args.indexOf(name) + 1];
+      assert.equal(flag('--repo'), repo);
+      if (args[1] === 'create') {
+        const ref = branch => ({ ref: branch, sha: heads[branch], repo: { full_name: repo } });
+        const number = 80 + pulls.length;
+        pulls.push({ number, state: 'open', draft: true, title: flag('--title'),
+          head: ref(flag('--head')), base: ref(flag('--base')), html_url: `https://github.com/${repo}/pull/${number}`,
+          body: fs.readFileSync(flag('--body-file'), 'utf8') });
+        mutations.push(['create', flag('--head'), number]);
+      } else {
+        assert.equal(args[1], 'ready');
+        const row = pulls.find(item => item.number === Number(args[2]));
+        assert.equal(row.draft, true);
+        row.draft = false;
+        mutations.push(['ready', row.head.ref, row.number]);
+      }
+      throw new Error('fixture lost the remote acknowledgement');
+    },
+  });
+  const invoke = (binding, argv, graph = f.graph) => run([...argv, '--graph-dir', graph,
+    '--phase', String(binding.phase), '--binding', JSON.stringify(binding), '--repo', repo], {
+    cwd: f.root, env: { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
+  });
+  return { heads, mutations, run, invoke };
+}
+
+function retainOfflineRepair() {
+  const crypto = require('node:crypto');
+  const os = require('node:os');
+  const { spawnSync } = require('node:child_process');
+  const [script, area, store, graphDir, ticket, worktree, duty, live] = process.argv.slice(1);
+  os.userInfo = () => ({ homedir: area });
+  os.homedir = () => area;
+  const boundary = require(script);
+  const runtime = 'codex';
+  const role = 'review-fix';
+  const epic = boundary.consumeEpicAdmission({ graphDir, ticket, worktree, runtime, role, duty },
+    { observePr: () => JSON.parse(live) });
+  const native = boundary.epicNativeSpawn(runtime, (_file, _argv, options) => {
+    const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], options);
+    if (child.status !== 0) throw new Error('offline repair child failed');
+    return child;
+  });
+  function launch(resolution) {
+    native('offline-codex', ['--ignore-user-config', 'default_permissions="shipyard-runtime"',
+      'permissions.shipyard-runtime.filesystem={}'], { cwd: worktree, env: {} });
+    return { receipt_type: 'adr-014.application', runtime, role, dispatch_id: resolution.dispatch_id,
+      policy_hash: resolution.policy_hash, launch_id: 'offline-repair',
+      requested_model: resolution.requested_model, requested_effort: resolution.requested_effort,
+      applied_model: resolution.model, observed_model: resolution.model,
+      applied_effort: resolution.effort, observed_effort: resolution.effort,
+      ...(resolution.agent_file ? { agent_file: resolution.agent_file, agent_file_digest: resolution.agent_file_digest } : {}) };
+  }
+  const host = boundary.createDispatchBoundary({ recorder: boundary.createDurableRecorder(store), adapters: { codex: {
+    launch, launchStatic: launch,
+    validateGeneratedAgent(resolution) {
+      const content = 'offline repair agent for ' + resolution.agent_file;
+      return { valid: true, exists: true, content_verified: true, policy_hash: resolution.policy_hash, agent_file: resolution.agent_file,
+        agent_file_digest: crypto.createHash('sha256').update(content).digest('hex'), agent_file_content: content };
+    },
+  } } });
+  boundary.withEpicAdmission(epic, () => host.dispatch({ runtime, role, dispatch_id: epic.dispatchId },
+    { ticket, worktreePath: worktree }));
+}
+
+async function rehearseCodexRepairGate(f, active, legacy, worktrees, statuses, live) {
+  const ticket = 'T-56-01';
+  const worktree = path.join(worktrees, ticket);
+  const storageRoot = path.join(f.area, 'repair-host');
+  const receiptStore = path.join(storageRoot, 'receipts');
+  const env = { ...process.env, SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_RUNTIME: 'codex',
+    SHIPYARD_EPIC_BINDING: JSON.stringify(legacy.binding), SHIPYARD_WORKTREE_ROOT: worktrees,
+    SHIPYARD_CAPACITY_STORE: path.join(f.area, 'capacity'), SHIPYARD_CAPACITY_PROVIDER: 'openai',
+    SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture' };
+  delete env.SHIPYARD_EPIC_ATTEMPT;
+  delete env.SHIPYARD_EPIC_DUTY;
+  const options = { graphDir: f.graph, env, observePr: live, storageRoot,
+    probe: { status: 'available' }, preflightStderr: { write() {} } };
+  const admission = require(scripts + 'epic-admission.cjs');
+  const boundary = require(scripts + 'dispatch-boundary.cjs');
+  const codex = require(scripts + 'codex-delivery-host.cjs');
+  const prior = statuses[ticket];
+  f.git('-C', worktree, 'commit', '--allow-empty', '-qm', 'Fixture review subject');
+  const reviewHead = f.git('-C', worktree, 'rev-parse', 'HEAD');
+  statuses[ticket] = { ...prior, head_sha: reviewHead, checks: { total: 1, failing: 0, pending: 0 },
+    review_decision: 'CHANGES_REQUESTED', unresolved_count: 1 };
+  publishFixture(f, statuses);
+  const { duty } = admission.guardAdmit({ graphDir: f.graph, ticket, action: 'review-fix' }, options);
+  const dispatchId = 'dispatch-' + duty.slice('duty-'.length);
+  const scope = { run_id: 'fixture-repair-recovery', phase: 56, ticket, worktree };
+  const scopeFile = path.join(f.area, 'resume.json');
+  fs.writeFileSync(scopeFile, JSON.stringify(scope));
+  const recover = (id, settings = options) => codex.runCli(
+    ['--resume-repair-actions', id, '--scope-file', scopeFile], { write() {} }, settings);
+  const activeKey = epicKey(active.binding);
+  const store = createGraphRunStore(f.graph);
+  const untouched = structuredClone(store.read().epics[activeKey]);
+  await assert.rejects(recover(dispatchId), { code: 'RECONCILE_REQUIRED' });
+  const launch = spawn(process.execPath, ['-e', '(' + retainOfflineRepair.toString() + ')()',
+    require.resolve(scripts + 'dispatch-boundary.cjs'), f.area, receiptStore, f.graph, ticket,
+    worktree, duty, JSON.stringify(live(null, statuses[ticket].pr))], { detached: true, cwd: worktree, env });
+  let stderr = '';
+  launch.stderr.on('data', chunk => { stderr += chunk; });
+  const [exit] = await once(launch, 'close');
+  assert.equal(exit, 0, stderr);
+  const recorder = boundary.createDurableRecorder(receiptStore);
+  assert.equal(recorder.getVerifiedRecord(dispatchId).epic.attempt, duty);
+  const ambient = { ...env, SHIPYARD_EPIC_BINDING: '' };
+  await assert.rejects(recover(dispatchId, { ...options, env: ambient }), { code: 'EPIC_BINDING_REQUIRED' });
+  const wrongGraph = fs.mkdtempSync(path.join(f.area, 'repair-wrong-graph-'));
+  await assert.rejects(recover(dispatchId, { ...options, graphDir: wrongGraph }), { code: 'NATIVE_ADMISSION_REQUIRED' });
+  const stale = JSON.stringify({ ...legacy.binding, epoch: legacy.binding.epoch + 1 });
+  await assert.rejects(recover(dispatchId, { ...options, env: { ...env, SHIPYARD_EPIC_BINDING: stale } }),
+    { code: 'EPIC_OWNER_REQUIRED' });
+  for (const field of ['headRefOid', 'baseRefOid']) {
+    await assert.rejects(recover(dispatchId, { ...options,
+      observePr: (...args) => ({ ...live(...args), [field]: 'f'.repeat(40) }) }), { code: 'GUARD_CHANGED' });
+  }
+  await assert.rejects(recover('missing-original-dispatch'), { code: 'RECONCILE_REQUIRED' });
+  await assert.rejects(recover(dispatchId), { code: 'REPAIR_PREDECESSOR_INVALID' });
+  const foreignScope = { ...scope, ticket: 'T-55-01', phase: 55, worktree: path.join(worktrees, 'T-55-01') };
+  fs.writeFileSync(scopeFile, JSON.stringify(foreignScope));
+  await assert.rejects(recover(dispatchId), { code: 'EPIC_OWNER_REQUIRED' });
+  await assert.rejects(recover(dispatchId, { ...options,
+    env: { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(active.binding) } }), { code: 'RECONCILE_REQUIRED' });
+  fs.writeFileSync(scopeFile, JSON.stringify(scope));
+  const authority = boundary.consumeEpicAdmission({ ...scope, graphDir: f.graph, runtime: 'codex', role: 'review-fix',
+    recoveryDispatchId: dispatchId }, options);
+  const release = authority.beginRepairRecovery();
+  try {
+    await assert.rejects(recover(dispatchId), { code: 'RECONCILE_REQUIRED' });
+    let effects = 0;
+    authority.mutateRepair('fixture-review-reply', statuses[ticket].head_sha, () => { effects++; });
+    assert.throws(() => authority.mutateRepair('fixture-review-reply', statuses[ticket].head_sha, () => { effects++; }),
+      { code: 'RECONCILE_REQUIRED' });
+    assert.equal(effects, 1);
+    authority.complete({ recovered: true });
+  } finally { release(); }
+  assert.deepEqual(store.read().epics[activeKey], untouched);
+  assert.equal(store.read().epics[epicKey(legacy.binding)].checkpoint.recovery.admission.attempts[duty].status, 'settled');
+}
+
+async function rehearseAggregate(f, repo, members) {
+  const { heads, mutations, invoke } = aggregateFixture(f, repo, members.map(([ticket]) => f.rows[ticket].epic));
+  const wrong = path.join(f.area, 'wrong-graph');
+  fs.mkdirSync(wrong);
+  fs.copyFileSync(path.join(f.graph, 'tickets.json'), path.join(wrong, 'tickets.json'));
+  for (const [ticket, owner, , neighbor] of members) {
+    const branch = f.rows[ticket].epic;
+    const latest = () => createGraphRunStore(f.graph).read().epics[epicKey(neighbor.binding)];
+    const untouched = structuredClone(latest());
+    const before = mutations.length;
+    const create = ['create', branch, 'main'];
+    const late = { ...owner.binding, epoch: owner.binding.epoch - 1 };
+    await assert.rejects(invoke(neighbor.binding, create));
+    await assert.rejects(invoke(late, create));
+    await assert.rejects(invoke(owner.binding, create, wrong));
+    assert.equal(mutations.length, before);
+    const created = await Promise.allSettled([invoke(owner.binding, create), invoke(owner.binding, create)]);
+    assert.ok(created.some(result => /fixture lost the remote acknowledgement/.test(result.reason?.message)));
+    assert.equal(mutations.length, before + 1);
+    const draft = await invoke(owner.binding, ['reconcile']);
+    assert.equal(draft.draft, true);
+    assert.equal((await invoke(owner.binding, create)).pr, draft.pr);
+    const ready = ['ready', branch, '--pr', String(draft.pr), '--head', heads[branch]];
+    await assert.rejects(invoke(neighbor.binding, ready));
+    await assert.rejects(invoke(late, ready));
+    await assert.rejects(invoke(owner.binding, [...ready.slice(0, -1), 'f'.repeat(40)]), { code: 'REF_UNVERIFIED' });
+    assert.equal(mutations.length, before + 1);
+    const readied = await Promise.allSettled([invoke(owner.binding, ready), invoke(owner.binding, ready)]);
+    assert.ok(readied.some(result => /fixture lost the remote acknowledgement/.test(result.reason?.message)));
+    assert.equal((await invoke(owner.binding, ['reconcile'])).draft, false);
+    assert.equal((await invoke(owner.binding, ready)).pr, draft.pr);
+    assert.deepEqual(mutations.slice(before), [['create', branch, draft.pr], ['ready', branch, draft.pr]]);
+    assert.deepEqual(latest(), untouched);
+  }
+}
+
+function startRetargetFixture(f, pulls) {
+  const file = path.join(f.area, 'pulls.json');
+  const bin = path.join(f.area, 'bin');
+  const preload = path.join(f.area, 'retarget-authority.cjs');
+  const dyingHost = path.join(f.area, 'interrupted-host');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(file, JSON.stringify({ pulls, edits: [] }));
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const file = ${JSON.stringify(file)};
+const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+const endpoint = args.find(arg => arg.startsWith('repos/')) || '';
+const match = /\\/pulls\\/(\\d+)$/.exec(endpoint);
+const answer = value => process.stdout.write(JSON.stringify(value));
+if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef.name')) {
+  process.stdout.write('main');
+} else if (args[0] === 'api' && match) {
+  answer(data.pulls.find(row => row.number === Number(match[1])));
+} else if (args[0] === 'api' && endpoint.includes('/pulls')) {
+  const query = new URLSearchParams(endpoint.split('?')[1]);
+  const head = query.get('head')?.split(':').at(-1);
+  answer([data.pulls.filter(row => (!head || row.head.ref === head)
+    && (query.get('state') !== 'open' || row.state === 'open'))]);
+} else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
+  const name = decodeURIComponent(endpoint.split('/heads/')[1]);
+  const parent = data.pulls.find(row => row.merged && row.base.ref === name);
+  answer({ ref: 'refs/heads/' + name, object: { type: 'commit', sha: parent.base.sha } });
+} else if (args[0] === 'api' && endpoint.includes('/compare/')) {
+  const landing = endpoint.split('/').at(-1).split('...')[0];
+  answer({ status: 'identical', merge_base_commit: { sha: landing } });
+} else if (args[0] === 'pr' && args[1] === 'edit') {
+  const pr = data.pulls.find(row => row.number === Number(args[2]));
+  pr.base.ref = args[args.indexOf('--base') + 1];
+  pr.base.sha = data.pulls.find(row => row.merged && row.base.ref === pr.base.ref).base.sha;
+  data.edits.push(pr.number);
+  fs.writeFileSync(file + '.new', JSON.stringify(data));
+  fs.renameSync(file + '.new', file);
+  if (process.env.T5509_INTERRUPT) {
+    const delay = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 500 && !fs.existsSync(${JSON.stringify(dyingHost)}); i++) Atomics.wait(delay, 0, 0, 10);
+    process.kill(Number(fs.readFileSync(${JSON.stringify(dyingHost)}, 'utf8')), 'SIGKILL');
+  }
+} else process.exit(44);
+`, { mode: 0o700 });
+  return {
+    dyingHost,
+    snapshot: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+      NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: f.graph },
+  };
+}
+
+for (const tracked of [true, false]) {
+  test(`a lost retarget acknowledgement is reconciled in each mode (${tracked ? 'tracked' : 'ignored'})`, async t => {
+    const f = fixture(t, tracked);
+    const repo = 'fixture/disposable';
+    const pairs = [['T-55-01', 'T-55-02'], ['T-56-01', 'T-56-02']];
+    f.rows['T-56-02'] = { phase: 56, branch: 'ticket/b2', epic: 'epic/b' };
+    f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+    f.git('config', 'protocol.allow', 'never');
+    const state = {};
+    const pulls = [];
+    for (const [index, [parent, child]] of pairs.entries()) {
+      const { branch, epic } = f.rows[parent];
+      Object.assign(f.rows[parent], { files: [], pr_base: epic, depends_on: [] });
+      Object.assign(f.rows[child], { files: [], pr_base: branch, primary_parent: parent, depends_on: [parent] });
+      const head = String(3 + index).repeat(40);
+      const landing = String(5 + index).repeat(40);
+      const childHead = String(7 + index).repeat(40);
+      const number = 10 + index * 10;
+      const ref = (ref, sha) => ({ ref, sha, repo: { full_name: repo } });
+      const row = (id, pr, sha, base, extra) => ({ ready: true, branch: f.rows[id].branch, epic,
+        matched_by: 'head', pr, head_sha: sha, pr_base: base, base,
+        pr_binding: { ticket: id, repo, branch: f.rows[id].branch, number: pr }, ...extra });
+      state[parent] = row(parent, number, head, epic, { status: 'merged', merged_into: epic, merge_sha: landing });
+      state[child] = row(child, number + 1, childHead, branch, { status: 'pr-open' });
+      pulls.push({ number, state: 'closed', merged: true, head: ref(branch, head), base: ref(epic, landing),
+        merge_commit_sha: landing, title: parent + ': Parent', body: 'Ticket: ' + parent });
+      pulls.push({ number: number + 1, state: 'open', head: ref(f.rows[child].branch, childHead), base: ref(branch, head),
+        title: child + ': Child', body: 'Ticket: ' + child });
+    }
+    fs.writeFileSync(path.join(f.graph, 'tickets.json'), JSON.stringify({ tickets: f.rows }));
+    fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+    const ctl = createRunController();
+    const a = ctl.beginEpic(bindEpic({ graphDir: f.graph, phase: 55 }));
+    transitionGitGuard(f.root, prompt => ({ ...prompt, intakeClosed: true, inventoryComplete: true, processes: [] }));
+    const b = bindLegacyFixture(f, ctl, state);
+    const remote = startRetargetFixture(f, pulls);
+    const command = path.resolve(__dirname, scripts, 'sentinel.cjs');
+    const readEpic = owner => createGraphRunStore(f.graph).read().epics[epicKey(owner.binding)];
+    for (const [[parent, child], owner, neighbor] of [[pairs[0], a, b], [pairs[1], b, a]]) {
+      const args = [command, 'merge', parent, '--graph', f.graph, '--epic-binding', JSON.stringify(owner.binding), '--json'];
+      const env = { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner.binding) };
+      const before = remote.snapshot();
+      const untouched = structuredClone(readEpic(neighbor));
+      const aborted = spawn(process.execPath, args, { cwd: f.root, env: { ...env, T5509_INTERRUPT: 'yes' },
+        stdio: ['ignore', 'pipe', 'pipe'] });
+      let diagnostics = '';
+      aborted.stderr.on('data', chunk => { diagnostics += chunk; });
+      aborted.stdout.on('data', chunk => { diagnostics += chunk; });
+      fs.writeFileSync(remote.dyingHost, String(aborted.pid));
+      assert.equal((await once(aborted, 'exit'))[1], 'SIGKILL', diagnostics);
+      const paused = readEpic(owner).checkpoint;
+      assert.equal(paused.handoff[parent].children[child].status, 'pending');
+      assert.equal(remote.snapshot().pulls.find(row => row.number === state[child].pr).base.ref, f.rows[parent].epic);
+      const { effectProcessPresent } = require(scripts + 'run-controller.cjs');
+      const group = paused.recovery.sentinel_actions?.[paused.handoff[parent].children[child].intentId]?.group;
+      const deadline = Date.now() + 5000;
+      while (group && effectProcessPresent(-group) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      const recovered = JSON.parse(execFileSync(process.execPath, args, { cwd: f.root, env, encoding: 'utf8' })).results[0];
+      assert.equal(recovered.merged, true, recovered.blockers.join(' '));
+      assert.equal(recovered.handoff.children[child].observedBase, f.rows[parent].epic);
+      assert.deepEqual(remote.snapshot().edits, [...before.edits, state[child].pr]);
+      assert.deepEqual(remote.snapshot().pulls.filter(row => row.number !== state[child].pr),
+        before.pulls.filter(row => row.number !== state[child].pr));
+      assert.deepEqual(readEpic(neighbor), untouched);
+    }
+  });
+}
+
+for (const tracked of [true, false]) {
+  test(`Step 4 and its fallback admit only the current open PR in both modes (${tracked ? 'tracked' : 'ignored'})`, async t => {
+    const f = fixture(t, tracked);
+    t.mock.method(os, 'homedir', () => f.area);
+    const checkout = key => path.resolve(__dirname, scripts, key + '.cjs');
+    const dispatch = require(checkout('deliver-dispatch'));
+    const admission = require(checkout('epic-admission'));
+    const boundary = require(checkout('dispatch-boundary'));
+    const repo = 'fixture/disposable';
+    const tickets = ['T-55-01', 'T-56-01'];
+    const worktrees = path.join(f.area, 'tickets');
+    const statuses = {};
+    fs.mkdirSync(path.join(f.root, '.planning', 'architecture'));
+    fs.writeFileSync(path.join(f.root, '.planning', 'architecture', 'ADR-014-native.md'),
+      '# ADR-014\n\nUse the selected runtime and effort.\n');
+    for (const [id, row] of Object.entries(f.rows)) {
+      Object.assign(row, { title: id, pr_base: row.epic, depends_on: row.depends_on || [],
+        plan: `.planning/${id}.md`, files: ['ticket-source.txt'], risk: 'low', human_checkpoint: false });
+      fs.writeFileSync(path.join(f.root, row.plan), '# ' + id
+        + '\n\n## Context\nFollows ADR-014.\n\n## Acceptance criteria\n\n- Bind the exact PR.\n'
+        + '\n## Verification commands\n\n- `node --version`\n');
+    }
+    fs.writeFileSync(path.join(f.graph, 'tickets.json'), JSON.stringify({ tickets: f.rows }));
+    fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({
+      git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
+      pipeline: { integration_mode: 'epic-stacked', max_concurrent_agents: 2 },
+    }));
+    if (tracked) {
+      f.git('add', '.planning');
+      f.git('commit', '-qm', 'Fixture plans');
+    }
+    f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+    f.git('config', 'protocol.allow', 'never');
+    const head = f.git('rev-parse', 'HEAD');
+    f.git('update-ref', 'refs/remotes/origin/main', head);
+    for (const [index, ticket] of tickets.entries()) {
+      const { branch, epic } = f.rows[ticket];
+      f.git('branch', epic);
+      f.git('update-ref', `refs/remotes/origin/${epic}`, head);
+      f.git('worktree', 'add', '-qb', branch, path.join(worktrees, ticket));
+      const pr = index + 31;
+      statuses[ticket] = { status: 'pr-open', matched_by: 'head', branch, pr, head_sha: head, draft: false,
+        base: epic, pr_base: epic, pr_base_sha: head, merge_state: 'CLEAN',
+        checks: { total: 1, failing: 1, pending: 0 }, pr_binding: { ticket, repo, branch, number: pr } };
+    }
+    f.admission = { oid: head };
+    const ctl = createRunController({ leaseTtlMs: 120_000 });
+    const active = ctl.beginEpic(bindEpic({ graphDir: f.graph, phase: 55 }));
+    transitionGitGuard(f.root, prompt => ({ ...prompt, intakeClosed: true, inventoryComplete: true, processes: [] }));
+    const legacy = bindLegacyFixture(f, ctl, statuses);
+    const live = (_repo, number) => {
+      const row = Object.values(statuses).find(item => item.pr === number);
+      if (!row) throw new Error('unexpected fixture PR');
+      return { number, state: 'OPEN', headRefName: row.branch, headRefOid: row.head_sha,
+        baseRefName: row.base, baseRefOid: row.pr_base_sha, isCrossRepository: false };
+    };
+    const [activeRuntime, legacyRuntime] = tracked ? ['codex', 'claude'] : ['claude', 'codex'];
+    const members = [[tickets[0], active, activeRuntime, legacy], [tickets[1], legacy, legacyRuntime, active]];
+    const view = owner => createGraphRunStore(f.graph).read().epics[epicKey(owner.binding)];
+    for (const [ticket, owner, runtime, neighbor] of members) {
+      const provider = runtime === 'codex' ? 'openai' : 'anthropic';
+      const env = { ...process.env, SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_RUNTIME: runtime,
+        SHIPYARD_EPIC_BINDING: JSON.stringify(owner.binding), SHIPYARD_WORKTREE_ROOT: worktrees,
+        SHIPYARD_CAPACITY_STORE: path.join(f.area, 'capacity'), SHIPYARD_CAPACITY_PROVIDER: provider,
+        SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture' };
+      delete env.SHIPYARD_EPIC_ATTEMPT;
+      delete env.SHIPYARD_EPIC_DUTY;
+      if (runtime === 'claude') {
+        env.CODEX_SANDBOX = '';
+        env.CODEX_SANDBOX_NETWORK_DISABLED = '';
+      }
+      const options = { cwd: f.root, env, observePr: live, stateDir: path.join(f.area, 'dispatch'),
+        preflightStderr: { write() {} },
+        preflightRound({ guard }) {
+          assert.deepEqual(admission.verifyGuard({ graphDir: f.graph, guard }, options).members.map(row => row.ticket), [ticket]);
+        },
+      };
+      const untouched = structuredClone(view(neighbor));
+      const worktree = path.join(worktrees, ticket);
+      const nativeRequest = { ticket, runtime, role: 'ci-fix', worktree, graphDir: f.graph };
+      assert.throws(() => boundary.consumeEpicAdmission(nativeRequest, options), { code: 'NATIVE_ADMISSION_REQUIRED' });
+      let output = '';
+      await dispatch.main(['guard-admit', ticket, '--graph-dir', f.graph, '--action', 'ci-fix'],
+        { write(value) { output += value; } }, options);
+      const fallback = JSON.parse(output);
+      const request = { ...nativeRequest, duty: fallback.duty };
+      assert.throws(() => boundary.consumeEpicAdmission(request, { ...options,
+        env: { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(neighbor.binding) } }), { code: 'SESSION_FENCED' });
+      assert.equal(boundary.consumeEpicAdmission(request, options).checked.pr, statuses[ticket].pr);
+      assert.throws(() => boundary.consumeEpicAdmission(request, { ...options,
+        observePr: (...args) => ({ ...live(...args), baseRefOid: 'f'.repeat(40) }) }), { code: 'GUARD_CHANGED' });
+      admission.reconcileAttempt({ graphDir: f.graph, duty: fallback.duty }, { ...options, observeReceipt: () => ({
+        attempt: fallback.duty, disposition: 'not_applied', quiescent: true, receipt_digest: digest(fallback),
+      }) });
+      let invoked;
+      const launch = id => dispatch.launch(['--ticket', id, '--role', 'pr-sentinel', '--runtime', runtime,
+        '--graph-dir', f.graph], { ...options, spawn(_node, [script, ...args], child) {
+        invoked = { script, args, env: child.env };
+        return { pid: process.pid, on() {}, unref() {} };
+      } });
+      const foreign = tickets.find(id => id !== ticket);
+      await assert.rejects(launch(foreign), { code: 'EPIC_MEMBERSHIP_MISMATCH' });
+      assert.equal(invoked, undefined);
+      const { attempt } = await launch(ticket);
+      assert.equal(invoked.env.SHIPYARD_EPIC_ATTEMPT, attempt);
+      assert.equal(invoked.env.SHIPYARD_EPIC_BINDING, undefined);
+      assert.equal(invoked.script, checkout(runtime === 'codex' ? 'codex-delivery-host' : 'claude-role-host'));
+      const native = boundary.consumeEpicAdmission({ graphDir: f.graph, ticket: runtime === 'codex' ? ticket : undefined,
+        phase: owner.binding.phase, role: 'pr-sentinel', runtime, worktree: f.root }, { ...options, env: invoked.env });
+      assert.deepEqual(native.checked.members.map(row => [row.ticket, row.pr]), [[ticket, statuses[ticket].pr]]);
+      const storageRoot = path.join(f.area, 'host-' + runtime);
+      const recorder = boundary.createDurableRecorder(path.join(storageRoot, 'receipts'));
+      const offline = { ...options, env: invoked.env, graphDir: f.graph, storageRoot,
+        recorder, probe: { status: 'available' } };
+      const requested = { requested_duties: [] };
+      let nativeEffects = 0;
+      if (runtime === 'codex') {
+        const policy = require(checkout('model-policy'));
+        const argsFile = invoked.args[invoked.args.indexOf('--args-file') + 1];
+        const request = JSON.parse(fs.readFileSync(argsFile, 'utf8'));
+        const selection = policy.resolveDispatch({ runtime, role: request.role, signals: request.signals });
+        const agentDir = path.join(storageRoot, 'agents');
+        fs.mkdirSync(agentDir, { recursive: true });
+        const agent = [
+          `# shipyard-policy-id = "${policy.POLICY.id}"`,
+          `# shipyard-policy-version = "${selection.policy_version}"`,
+          `# shipyard-policy-hash = "${selection.policy_hash}"`,
+          '# shipyard-policy-runtime = "codex"',
+          '# shipyard-policy-role = "pr-sentinel"',
+          `# shipyard-policy-rung = "${selection.rung}"`,
+          `name = "${selection.agent_file.replace(/\.toml$/, '')}"`,
+          `model = "${selection.model}"`,
+          `model_reasoning_effort = "${selection.effort}"`,
+          'sandbox_mode = "read-only"',
+          "developer_instructions = '''\nOffline guard\n'''\n",
+        ].join('\n');
+        fs.writeFileSync(path.join(agentDir, selection.agent_file), agent);
+        fs.writeFileSync(path.join(agentDir, '.shipyard-manifest.json'), JSON.stringify({
+          policy_id: policy.POLICY.id, policy_version: selection.policy_version, policy_hash: selection.policy_hash,
+          agent_files: [selection.agent_file],
+          agent_digests: { [selection.agent_file]: createHash('sha256').update(agent).digest('hex') },
+        }));
+        const host = { scope: request.scope, recorder, capabilities: {
+          supportedModels: ['gpt-6.2-sol', 'gpt-6-luna'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+        }, launchStatic(applied, context) {
+          nativeEffects++;
+          context.onCompleted({ launch_id: 'codex-offline', last_agent_message: JSON.stringify(requested) });
+          return { launch_id: 'codex-offline', applied_model: applied.model, observed_model: applied.model,
+            applied_effort: applied.reasoning_effort, observed_effort: applied.reasoning_effort,
+            agent_file_digest: applied.agent_file_digest };
+        } };
+        await require(invoked.script).runCli(invoked.args, { write() {} }, { ...offline, host, agentDir });
+      } else {
+        assert.equal(f.git('status', '--porcelain'), '');
+        const result = await require(invoked.script).runClaudeRoleCli(invoked.args, { write() {} }, { ...offline,
+          preflightEnv: invoked.env, getPullRequest: ({ pr }) => ({ ...live(repo, pr), isDraft: false }),
+          defaultBranch: 'main',
+          preflightRound() { throw new Error('an installed guard must use its verified round'); },
+          listPullRequests() { throw new Error('a bound guard must not enumerate the whole board'); },
+          createRuntimeHost(runtimeOptions) {
+            let evidence;
+            return { ...runtimeOptions, scope: { worktree: f.root }, recorder, capabilities: {
+              supportedModels: Object.values(require(checkout('claude-dispatch-adapter')).CLAUDE_MODEL_ALIASES),
+              supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], observedModel: true, observedEffort: true,
+            }, agent(_prompt, applied) {
+              nativeEffects++;
+              evidence = require('./claude-test-evidence.cjs').transcriptEvidence({ launch_id: 'claude-offline',
+                applied_model: applied.model, observed_model: applied.model, applied_effort: applied.effort,
+                observed_effort: applied.effort });
+              return { output: requested };
+            }, applicationEvidence: () => evidence };
+          },
+        });
+        assert.deepEqual(result.round.tickets, [ticket]);
+      }
+      assert.equal(nativeEffects, 1);
+      assert.equal(recorder.getVerifiedRecord(native.dispatchId).epic.attempt, attempt);
+      assert.equal(view(owner).checkpoint.recovery.admission.attempts[attempt].status, 'settled');
+      assert.deepEqual(view(neighbor), untouched);
+      assert.equal(view(owner).mode, owner.mode);
+    }
+    await rehearseCodexRepairGate(f, active, legacy, worktrees, statuses, live);
+    await rehearseAggregate(f, repo, members);
+  });
+}
+
+for (const tracked of [true, false]) {
+  test(`cutover resumes after the publication window and rollback uses newer facts (${tracked ? 'tracked' : 'ignored'})`, async t => {
+    const f = fixture(t, tracked);
+    const repo = 'fixture/disposable';
+    f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+    f.git('config', 'protocol.allow', 'never');
+    f.git('branch', 'epic/a');
+    f.git('branch', 'epic/b');
+    fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+    const aggregate = aggregateFixture(f, repo, ['epic/a', 'epic/b']);
+    const reconciled = [];
+    let interruptRollback = false;
+    const statuses = {};
+    const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    const exited = once(old, 'exit');
+    t.after(() => { if (old.exitCode === null && old.signalCode === null) process.kill(-old.pid, 'SIGKILL'); });
+    let interrupt = false;
+    const io = { async step(script, args, options) {
+      if (script === 'base-merge.cjs') {
+        assert.deepEqual(args, ['--publish-capabilities']);
+        return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      }
+      if (script === 'git') {
+        assert.deepEqual(args.slice(0, -1), ['ls-remote', '--exit-code', '--refs', 'origin']);
+        assert.ok(['refs/heads/epic/a', 'refs/heads/epic/b'].includes(args.at(-1)));
+        return true;
+      }
+      if (script === 'deliver-dispatch.cjs') {
+        assert.deepEqual(args.slice(0, 2), ['aggregate-pr', 'reconcile']);
+        assert.equal(options.cwd, f.root);
+        const result = await aggregate.run(args.slice(1), options);
+        reconciled.push({ binding: JSON.parse(options.env.SHIPYARD_EPIC_BINDING), result });
+        if (interruptRollback) {
+          interruptRollback = false;
+          throw new Error('injected interruption after aggregate reconciliation');
+        }
+        return result;
+      }
+      assert.equal(script, 'state-sync.cjs');
+      assert.deepEqual(args, ['--graph', f.graph]);
+      if (interrupt && Object.values(createGraphRunStore(f.graph).read().epics).some(epic =>
+        epic.restart?.direction === 'activate' && epic.restart.stage === 'publishing')) {
+        interrupt = false;
+        throw new Error('injected interruption before rebuilt publication');
+      }
+      return publishFixture(f, statuses);
+    } };
+    const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: old.pid, fixtureIO: io });
+    const proof = approval(start.status().identity, Date.now());
+    publishFixture(f, statuses, ['T-55-01', 'T-55-02', 'T-56-01']);
+    const escalations = { tickets: { 'T-55-03': { reason: 'needs a human decision' } } };
+    fs.writeFileSync(path.join(f.graph, 'escalations.json'), JSON.stringify(escalations));
+    const drained = start.request('activate', proof);
+    const { parkFingerprint } = require(scripts + 'escalation-record.cjs');
+    const owned = { identity: proof.approval.identity,
+      fingerprint: parkFingerprint(publication.readPublished({ graphDir: f.graph }).state['T-55-01']),
+      reference: 'owned fixture park' };
+    let evidence = inventory(f, drained, proof, { parks: { 'T-55-01': owned } });
+    const unmockedRestart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: old.pid });
+    const liveRemoteHold = await unmockedRestart.reconcile(evidence);
+    assert.equal(liveRemoteHold.restart.stage, 'draining');
+    assert.equal(liveRemoteHold.restart.holds[0].code, 'ROLLOUT_DISABLED');
+    const ambiguity = await start.reconcile(evidence);
+    assert.equal(ambiguity.restart.holds[0].code, 'RESTART_PARKS');
+    assert.deepEqual(ambiguity.restart.holds[0].subjects, ['T-55-02']);
+    const parks = { 'T-55-01': owned,
+      'T-55-02': { identity: proof.approval.identity, fingerprint: parkFingerprint(publishFixture(f, statuses).state['T-55-02']), reference: 'reviewed fixture park' } };
+    evidence = inventory(f, drained, proof, { parks });
+    interrupt = true;
+    const interrupted = await start.reconcile(evidence);
+    assert.equal(interrupted.restart.stage, 'publishing');
+    assert.match(interrupted.restart.holds[0].message, /injected interruption/);
+    assert.throws(() => coordinatorView({ graphDir: f.graph, phase: 55 }), { code: 'EFFECT_HELD' });
+    const republished = await start.reconcile(evidence);
+    assert.equal(republished.restart.stage, 'publishing');
+    assert.deepEqual(republished.restart.holds, []);
+    const active = start.complete(evidence);
+    assert.equal(active.mode, 'active');
+    assert.equal(active.owner.epoch, republished.owner.epoch);
+    assert.equal(active.checkpoint.parks['T-55-01'].reference, 'owned fixture park');
+    assert.equal(active.checkpoint.parks['T-55-03'].kind, 'escalation');
+    assert.equal(active.restart.prior_checkpoint.parks['T-55-01'], undefined);
+
+    const neighbor = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, fixtureIO: io });
+    const neighborProof = approval(neighbor.status().identity, Date.now());
+    const neighborDrain = neighbor.request('bind-legacy', neighborProof);
+    const neighborEvidence = inventory(f, neighborDrain, neighborProof);
+    const neighborPrepared = await neighbor.reconcile(neighborEvidence);
+    assert.deepEqual(neighborPrepared.restart.holds, []);
+    const legacy = neighbor.complete(neighborEvidence);
+    assert.equal(legacy.mode, 'legacy');
+    const legacyView = coordinatorView({ graphDir: f.graph, phase: 56, reference: legacy.binding });
+    assert.deepEqual(legacyView.authorizedIds, ['T-56-01']);
+    assert.throws(() => authenticateEpicBinding(f.graph, legacy.binding), { code: 'EPIC_OWNER_REQUIRED' });
+    const bObserver = authenticateEpicObserver(f.graph, legacy.binding);
+    const aObserver = authenticateEpicObserver(f.graph, active.binding);
+    assert.deepEqual(Object.keys(readEpicView({ graphDir: f.graph, epicBinding: bObserver }).state), ['T-56-01']);
+    assert.ok(!readEpicView({ graphDir: f.graph, epicBinding: aObserver }).state['T-56-01']);
+    assert.throws(() => coordinatorView({ graphDir: f.graph, phase: 56, reference: active.binding }),
+      { code: 'EPIC_OWNER_REQUIRED' });
+
+    const preload = path.join(f.area, 'fixture-authority.cjs');
+    fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
+    const stop = session => {
+      const env = { ...process.env, SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_STOP_GATE: 'on', NODE_OPTIONS: '--require=' + preload };
+      return execFileSync(process.execPath, [path.resolve(__dirname, scripts, 'stop-gate.cjs')], {
+        cwd: f.root, env, input: JSON.stringify({ session_id: session, cwd: f.root, stop_hook_active: false }), encoding: 'utf8',
+      });
+    };
+    const previousGraph = process.env.SHIPYARD_GRAPH_DIR;
+    process.env.SHIPYARD_GRAPH_DIR = f.graph;
+    try {
+      arm(f.root, 'active-session', { graphDir: f.graph, epicBinding: active.binding });
+      arm(f.root, 'legacy-session', { graphDir: f.graph, epicBinding: legacy.binding });
+    } finally {
+      if (previousGraph === undefined) delete process.env.SHIPYARD_GRAPH_DIR;
+      else process.env.SHIPYARD_GRAPH_DIR = previousGraph;
+    }
+    assert.doesNotMatch(stop('active-session'), /T-56-01|scope is pending/);
+    const bStop = stop('legacy-session');
+    assert.match(bStop, /T-56-01/);
+    assert.doesNotMatch(bStop, /T-55-/);
+    const ctl = createRunController();
+    const bOwner = ctl.attachEpic(f.graph, legacy.binding, { publication: true });
+    const ownAggregate = bindEffectTarget({ worktree: f.root, branch: 'epic/b' });
+    const foreignAggregate = bindEffectTarget({ worktree: f.root, branch: 'epic/a' });
+    assert.equal(ctl.assertTargetOwner(bOwner, ownAggregate).mode, 'active');
+    assert.throws(() => ctl.assertTargetOwner(bOwner, foreignAggregate), { code: 'EPIC_MEMBERSHIP_MISMATCH' });
+    const untouched = createGraphRunStore(f.graph).read().epics[epicKey(legacy.binding)];
+
+    await assert.rejects(aggregate.invoke(active.binding, ['create', 'epic/a', 'main']), /lost the remote acknowledgement/);
+    const draft = await aggregate.invoke(active.binding, ['reconcile']);
+    const ready = ['ready', 'epic/a', '--pr', String(draft.pr), '--head', aggregate.heads['epic/a']];
+    await assert.rejects(aggregate.invoke(active.binding, ready), /lost the remote acknowledgement/);
+    const readyIntent = 'aggregate-ready-' + digest(['github:' + repo, 'refs/heads/epic/a', 'refs/heads/main',
+      draft.pr, aggregate.heads['epic/a']]);
+    const pending = Object.values(createGraphRunStore(f.graph).read().epics[epicKey(active.binding)].checkpoint.intents)
+      .find(effect => effect.operation.action === 'aggregate-ready');
+    assert.equal(pending.intent_id, readyIntent);
+    assert.equal(pending.status, 'linked');
+
+    process.kill(-old.pid, 'SIGTERM');
+    await exited;
+    const back = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: io });
+    const rollbackProof = approval(back.status().identity, Date.now());
+    const closed = back.request('rollback', rollbackProof);
+    assert.throws(() => ctl.attachEpic(f.graph, active.binding, { publication: true }), { code: 'EFFECT_HELD' });
+    const rollbackEvidence = inventory(f, closed, rollbackProof);
+    statuses['T-56-01'] = 'merged';
+    interruptRollback = true;
+    const heldRollback = await back.reconcile(rollbackEvidence);
+    assert.equal(heldRollback.restart.stage, 'reconciling');
+    assert.match(heldRollback.restart.holds[0].message, /after aggregate reconciliation/);
+    assert.throws(() => coordinatorView({ graphDir: f.graph, phase: 55 }), { code: 'EFFECT_HELD' });
+    const rebuilt = await back.reconcile(rollbackEvidence);
+    assert.deepEqual(rebuilt.restart.holds, []);
+    const rolledBack = back.complete(rollbackEvidence);
+    assert.equal(rolledBack.mode, 'legacy');
+    assert.equal(rolledBack.owner.epoch, active.owner.epoch + 1);
+    assert.equal(reconciled.length, 2);
+    for (const { binding, result } of reconciled) {
+      assert.equal(binding.epoch, rolledBack.owner.epoch);
+      assert.equal(result.pr, draft.pr);
+      assert.equal(result.draft, false);
+    }
+    await assert.rejects(aggregate.invoke(active.binding, ready), { code: 'SESSION_FENCED' });
+    assert.equal((await aggregate.invoke(rolledBack.binding, ready)).pr, draft.pr);
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr], ['ready', 'epic/a', draft.pr]]);
+    assert.equal(publication.readPublished({ graphDir: f.graph }).state['T-56-01'].status, 'merged');
+    assert.equal(gitGuardStatus(f.root).mode, 'active');
+    assert.throws(() => ctl.attachEpic(f.graph, active.binding, { publication: true }), { code: 'SESSION_FENCED' });
+    assert.equal(readEpicView({ graphDir: f.graph, epicBinding: aObserver }).ok, false);
+    assert.equal(readEpicView({ graphDir: f.graph, epicBinding: bObserver }).front.fixpoint, true);
+    assert.deepEqual(createGraphRunStore(f.graph).read().epics[epicKey(legacy.binding)], untouched);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.graph, 'escalations.json'), 'utf8')), escalations);
+  });
+}
+
+for (const tracked of [true, false]) {
+  test(`cold start initializes only the caller's aggregate ref (${tracked ? 'tracked' : 'ignored'})`, t => {
+    const f = fixture(t, tracked);
+    const remote = path.join(f.area, 'origin.git');
+    f.git('push', '-q', remote, 'main');
+    f.git('remote', 'set-url', 'origin', 'git@github.com:fixture/disposable.git');
+    f.git('config', 'protocol.allow', 'never');
+    f.git('config', 'protocol.ssh.allow', 'always');
+    fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+    const head = f.git('rev-parse', 'HEAD');
+    const ctl = createRunController({ leaseTtlMs: 120_000 });
+    const active = ctl.beginEpic(bindEpic({ graphDir: f.graph, phase: 55 }));
+    transitionGitGuard(f.root, prompt => ({ ...prompt, intakeClosed: true, inventoryComplete: true, processes: [] }));
+    const legacy = bindLegacyFixture(f, ctl, {});
+    const store = createGraphRunStore(f.graph);
+    const trace = path.join(f.area, 'transport.log');
+    const ssh = path.join(f.area, 'fixture-ssh');
+    const preload = path.join(f.area, 'fixture-authority.cjs');
+    fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
+    fs.writeFileSync(ssh, `#!${process.execPath}
+const command = /^(git-upload-pack|git-receive-pack) 'fixture\\/disposable\\.git'$/.exec(process.argv.at(-1));
+if (!command) process.exit(65);
+require('node:fs').appendFileSync(${JSON.stringify(trace)}, command[1] + '\\n');
+const child = require('node:child_process').spawnSync(command[1], [${JSON.stringify(remote)}], { stdio: 'inherit' });
+process.exit(child.status ?? 1);
+`, { mode: 0o700 });
+    const env = { ...process.env, GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', NODE_OPTIONS: '--require=' + preload };
+    delete env.SHIPYARD_EPIC_BINDING;
+    const options = { cwd: f.root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 };
+    const invoke = (binding, branch) => execFileSync(process.execPath, [path.resolve(__dirname, scripts, 'epic-restart.cjs'),
+      'git-effect', '--graph', f.graph, '--phase', String(binding.phase), '--binding', JSON.stringify(binding),
+      '--action', 'ensure', '--branch', branch, '--worktree', f.root], options);
+
+    for (const [owner, branch, neighbor, foreign] of [[active, 'epic/a', legacy, 'epic/b'], [legacy, 'epic/b', active, 'epic/a']]) {
+      const before = store.read().epics[epicKey(neighbor.binding)];
+      assert.throws(() => execFileSync('bash', [path.resolve(__dirname, scripts, 'epic-branch.sh'), 'ensure', branch, 'main'], options),
+        error => error.status === 75 && error.stderr.includes('requires an authenticated reservation'));
+      assert.throws(() => invoke(owner.binding, foreign), error => error.status === 75 && error.stderr.includes('TARGET_UNVERIFIED'));
+      const result = JSON.parse(invoke(owner.binding, branch));
+      assert.equal(result.action, 'ensure');
+      assert.equal(f.git('rev-parse', 'refs/heads/' + branch), head);
+      assert.equal(f.git('--git-dir=' + remote, 'rev-parse', 'refs/heads/' + branch), head);
+      assert.equal(JSON.parse(invoke(owner.binding, branch)).intent, result.intent);
+      assert.deepEqual(store.read().epics[epicKey(neighbor.binding)], before);
+    }
+    assert.equal(fs.readFileSync(trace, 'utf8').split('\n').filter(line => line === 'git-receive-pack').length, 2);
+    assert.equal(store.read().epics[epicKey(legacy.binding)].mode, 'legacy');
+  });
+}
+
+test('upgraded legacy cleanup uses its current Git reservation and preserves the active worktree', t => {
+  const f = fixture(t);
+  const repo = 'fixture/disposable';
+  f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+  f.git('config', 'protocol.allow', 'never');
+  const wtRoot = path.join(f.area, '.wt-project');
+  const a = 'T-55-01';
+  const b = 'T-56-01';
+  const wtA = path.join(wtRoot, a);
+  const wtB = path.join(wtRoot, b);
+  f.git('worktree', 'add', '-qb', 'ticket/a', wtA);
+  f.git('worktree', 'add', '-qb', 'ticket/b', wtB);
+  const head = f.git('rev-parse', 'HEAD');
+  const ctl = createRunController();
+  const active = ctl.beginEpic(bindEpic({ graphDir: f.graph, phase: 55 }));
+  const scope = bindEpic({ graphDir: f.graph, phase: 56 });
+  const proof = rolloutProof(approval(ctl.readEpic(scope).identity, Date.now()), ctl.readEpic(scope).identity, 'bind-legacy', Date.now());
+  const requested = ctl.requestRestart(scope, 'bind-legacy', proof);
+  const guard = transitionGitGuard(f.root, challenge => ({
+    ...challenge, intakeClosed: true, inventoryComplete: true, processes: [],
+  }));
+  assert.equal(guard.mode, 'active');
+  const id = requested.restart.id;
+  const owner = ctl.takeRestart(scope, id, { quiescence: { transition: id, generation: guard.generation }, ownerPid: process.pid });
+  const inventory = ctl.restartInventory(scope, id);
+  ctl.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {}, inventory });
+  publishFixture(f, {
+    [a]: { status: 'merged', reapable: true, pr: 1, head_sha: head, pr_binding: { number: 1, branch: 'ticket/a', repo } },
+    [b]: { status: 'merged', reapable: true, pr: 2, head_sha: head, pr_binding: { number: 2, branch: 'ticket/b', repo } },
+  });
+  ctl.recordRestartPublication(scope, id, createGraphRunStore(f.graph).readPublicationHead());
+  const { binding } = ctl.finishRestart(scope, id, () => {});
+
+  const bin = path.join(f.area, 'bin');
+  const preload = path.join(f.area, 'fixture-authority.cjs');
+  const trace = path.join(f.area, 'gh-trace.jsonl');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + '\\n');
+const endpoint = args.find(arg => arg.startsWith('repos/'));
+if (endpoint === 'repos/${repo}/pulls/2') {
+  console.log(JSON.stringify({ number: 2, merged: true, head: { ref: 'ticket/b', sha: '${head}', repo: { full_name: '${repo}' } } }));
+} else if (endpoint === 'repos/${repo}/pulls?state=open&per_page=100') {
+  console.log('[[]]');
+} else process.exit(1);
+`, { mode: 0o700 });
+  const invoke = ticket => execFileSync(process.execPath, [path.resolve(__dirname, scripts, 'epic-restart.cjs'),
+    'git-effect', '--graph', f.graph, '--phase', '56', '--binding', JSON.stringify(binding), '--action',
+    'cleanup', '--ticket', ticket, '--worktree', f.root], { cwd: f.root, encoding: 'utf8',
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+      SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_WORKTREE_ROOT: wtRoot }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const before = createGraphRunStore(f.graph).read().epics[epicKey(active.binding)];
+  assert.throws(() => invoke(a), error => error.status === 75 && error.stderr.includes('TARGET_UNVERIFIED'));
+  assert.equal(fs.existsSync(trace), false);
+  assert.equal(JSON.parse(invoke(b)).action, 'cleanup');
+  assert.equal(fs.existsSync(wtB), false);
+  assert.equal(f.git('branch', '--list', 'ticket/b'), '');
+  assert.equal(f.git('-C', wtA, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.git('rev-parse', 'ticket/a'), head);
+  assert.deepEqual(createGraphRunStore(f.graph).read().epics[epicKey(active.binding)], before);
+  assert.equal(ctl.readEpic(scope).mode, 'legacy');
+  const remoteReads = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(remoteReads.length, 2);
+  assert.ok(remoteReads.every(args => args[0] === 'api' && !args.includes('repos/' + repo + '/pulls/1')));
+});
+
+test('coordinator Jira decoding keeps null, assigned, missing and malformed observations distinct', () => {
+  assert.deepEqual(decodeTrackerIssue({ fields: { status: { name: 'To Do' }, assignee: null } }), { status: 'To Do', assignee: 'none' });
+  assert.deepEqual(decodeTrackerIssue({ status: { name: 'To Do' }, assignee: { accountId: 'owner' } }), { status: 'To Do', assignee: 'owner' });
+  assert.ok(decodeTrackerIssue({ status: { statusCategory: { key: 'new' } }, assignee: null }).unknown);
+  assert.ok(decodeTrackerIssue({ fields: { status: { name: 'To Do' } } }).unknown);
+  assert.ok(decodeTrackerIssue({ fields: { status: { name: 'To Do' }, assignee: {} } }).unknown);
+});
+
+test('coordinator runs three fresh Jira stages and a setup revocation never reaches the native host', async t => {
+  const f = fixture(t);
+  for (const [ticket, row] of Object.entries(f.rows)) {
+    Object.assign(row, { depends_on: row.depends_on || [], pr_base: row.epic,
+      jira: `DEMO-${row.phase === 55 ? ticket.slice(-2) : '5601'}`,
+      files: ['ticket-source.txt'], plan: `.planning/${ticket}.md` });
+    fs.writeFileSync(path.join(f.root, row.plan), `# ${ticket}\n`);
+  }
+  fs.writeFileSync(path.join(f.graph, 'tickets.json'), JSON.stringify({ tickets: f.rows }));
+  fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({
+    git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false }, pipeline: { jira_todo_statuses: 'To Do' },
+  }));
+  f.git('branch', 'epic/a');
+  f.git('push', '-q', 'origin', 'epic/a');
+  f.git('remote', 'set-url', 'origin', 'git@github.com:fixture-t5509/demo.git');
+  const preload = path.join(f.area, 'fixture-authority.cjs');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });\n`);
+  const ssh = path.join(f.area, 'offline-ssh');
+  fs.writeFileSync(ssh, '#!/bin/sh\nexec git upload-pack "$T5509_TEST_ORIGIN"\n', { mode: 0o700 });
+  const now = Date.now();
+  const ctl = createRunController({ now: () => now });
+  const scope = bindEpic({ graphDir: f.graph, phase: 55 });
+  rolloutProof(approval(ctl.readEpic(scope).identity, now), ctl.readEpic(scope).identity, 'activate', now);
+  const epic = ctl.beginEpic(scope);
+  assert.equal(transitionGitGuard(f.root, challenge => ({ ...challenge, intakeClosed: true, inventoryComplete: true, processes: [] })).mode, 'active');
+  f.admission = { now, oid: f.git('rev-parse', 'HEAD') };
+  const env = { ...process.env, NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: JSON.stringify(epic.binding),
+    GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5509_TEST_ORIGIN: path.join(f.area, 'origin.git'),
+    SHIPYARD_WORKTREE_ROOT: path.join(f.area, 'worktrees'), SHIPYARD_CAPACITY_STORE: path.join(f.area, 'capacity'),
+    SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test' };
+  const dispatch = require(scripts + 'deliver-dispatch.cjs');
+  const options = { cwd: f.root, env, now: () => now, ensureDependencies() {} };
+  const statuses = {};
+  const reads = [];
+  async function host(command, ...args) {
+    let output = '';
+    await dispatch.main([command, ...args, '--graph-dir', f.graph], { write: chunk => { output += chunk; } }, options);
+    return JSON.parse(output);
+  }
+  function readJira(challenge, assignee = null) {
+    reads.push([challenge.jira_key, challenge.stage]);
+    return decodeTrackerIssue({ fields: { status: { name: 'To Do' }, assignee } });
+  }
+  const record = (ticket, challenge, reply) => host('record-tracker', ticket, '--claim', challenge.claim,
+    '--challenge', challenge.challenge, '--status', reply.status, '--assignee', reply.assignee);
+  const first = 'T-55-01';
+  publishFixture(f, statuses);
+  const claim = await host('tracker-challenge', first, '--stage', 'claim');
+  const issue = readJira(claim);
+  for (const change of ['B2', 'B3', 'B4']) {
+    fs.writeFileSync(path.join(f.root, f.rows['T-56-01'].plan), change);
+    publishFixture(f, statuses);
+  }
+  assert.equal((await record(first, claim, issue)).eligible, true);
+  await assert.rejects(record(first, claim, issue), { code: 'TRACKER_STALE' });
+  const prepared = await host('prepare', first, '--claim', claim.claim, '--runtime', 'codex');
+  const setup = await host('tracker-challenge', first, '--stage', 'setup', '--claim', prepared.claim);
+  assert.equal((await record(first, setup, readJira(setup))).eligible, true);
+  assert.equal((await host('confirm-setup', first, '--claim', prepared.claim)).status, 'prepared');
+  const native = await host('tracker-challenge', first, '--stage', 'native', '--claim', prepared.claim);
+  assert.equal((await record(first, native, readJira(native))).eligible, true);
+  const { inspectNative } = require(scripts + 'epic-admission.cjs');
+  assert.equal(inspectNative({ graphDir: f.graph, ticket: first, claim: prepared.claim,
+    worktree: prepared.worktree, runtime: 'codex' }, options).status, 'prepared');
+  assert.deepEqual(reads, [['DEMO-01', 'claim'], ['DEMO-01', 'setup'], ['DEMO-01', 'native']]);
+
+  const second = 'T-55-02';
+  const fresh = await host('tracker-challenge', second, '--stage', 'claim');
+  assert.equal((await record(second, fresh, readJira(fresh))).eligible, true);
+  const worktree = await host('prepare', second, '--claim', fresh.claim, '--runtime', 'codex');
+  const freshSetup = await host('tracker-challenge', second, '--stage', 'setup', '--claim', fresh.claim);
+  assert.equal((await record(second, freshSetup, readJira(freshSetup, { accountId: 'new-owner' }))).eligible, false);
+  await assert.rejects(host('confirm-setup', second, '--claim', fresh.claim), { code: 'TRACKER_REQUIRED' });
+  let nativeEffects = 0;
+  await assert.rejects(dispatch.launch(['--ticket', second, '--role', 'executor', '--runtime', 'codex',
+    '--claim', fresh.claim, '--graph-dir', f.graph], { ...options, cwd: worktree.worktree,
+    spawn() { nativeEffects++; } }), { code: 'TRACKER_REQUIRED' });
+  assert.equal(nativeEffects, 0);
+});

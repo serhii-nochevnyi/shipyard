@@ -115,3 +115,64 @@ command names one exact ticket, the operator may then run `override` for it; a s
 scope never does, and the front accepts an override only alongside a known
 `eligible` or `ineligible` verdict. An unavailable Jira MCP is a per-ticket
 `unknown`, not permission to proceed and not a reason to stop other tickets.
+
+## Independent epic admission
+
+Use the canonical graph and `SHIPYARD_EPIC_BINDING` from the active coordinator.
+`deliver-dispatch.cjs epic-front --graph-dir "$GRAPH"` returns
+`tracker_candidates` for the scoped front. For one selected ticket, request the
+claim challenge from the coordinator before worktree preparation.
+
+```sh
+node "$SCRIPTS/deliver-dispatch.cjs" tracker-challenge "$TICKET" --graph-dir "$GRAPH" --stage claim
+```
+
+The host returns `{claim, stage, challenge, jira_key, expires_at, tracker_required}`.
+Retain `claim` and the exact `challenge` for that stage. When `tracker_required`
+is true, call Jira MCP `getJiraIssue` for `jira_key`, using the Jira connection's
+required identifiers. Request the same issue fields as the eligibility read.
+Pass that single JSON response to `epic-restart.cjs tracker-decode` on standard
+input. The decoder uses the eligibility reader's status and assignee
+normalizers. It accepts a status name with a literal null assignee or an
+observed assignee identity. A failed, missing or malformed response yields an
+`unknown` reason. Pass each value as its own argv entry.
+
+```sh
+node "$SCRIPTS/deliver-dispatch.cjs" record-tracker "$TICKET" --graph-dir "$GRAPH" --claim "$CLAIM" \
+  --challenge "$CHALLENGE" --status "$STATUS_NAME" --assignee "$ASSIGNEE_ID"
+node "$SCRIPTS/deliver-dispatch.cjs" record-tracker "$TICKET" --graph-dir "$GRAPH" --claim "$CLAIM" \
+  --challenge "$CHALLENGE" --unknown "$TRACKER_ERROR"
+```
+
+Use the first form for decoded `status` and `assignee`. Use the second form for
+`unknown`, including an unavailable MCP. The host returns `{claim, stage,
+eligible, expires_at}`. An ineligible or unknown observation parks that candidate
+for this coordinator round. Other candidates stay eligible for their own reads.
+
+Use the same claim in each subsequent host operation. Issue a new Jira read for
+both `setup` and `native` and record it against the challenge returned for that
+stage. Wait for `eligible: true` before continuing past each configured gate.
+
+```sh
+node "$SCRIPTS/epic-restart.cjs" prepare --graph "$GRAPH" --phase "$PHASE" --ticket "$TICKET" \
+  --runtime "$RUNTIME" --claim "$CLAIM"
+node "$SCRIPTS/deliver-dispatch.cjs" tracker-challenge "$TICKET" --graph-dir "$GRAPH" --stage setup --claim "$CLAIM"
+```
+
+After recording the setup read, run the setup confirmation. Use the resulting
+worktree. Immediately before launch, request the native challenge, perform the
+third read and record it through the same command.
+
+```sh
+node "$SCRIPTS/deliver-dispatch.cjs" confirm-setup "$TICKET" --graph-dir "$GRAPH" --claim "$CLAIM"
+node "$SCRIPTS/deliver-dispatch.cjs" tracker-challenge "$TICKET" --graph-dir "$GRAPH" --stage native --claim "$CLAIM"
+node "$SCRIPTS/deliver-dispatch.cjs" launch --graph-dir "$GRAPH" --ticket "$TICKET" --role executor \
+  --runtime "$RUNTIME" --claim "$CLAIM"
+```
+
+When `tracker_required` is false, the host confirms each challenge without a
+Jira read or record command. For a relevant change, expiry or unverifiable
+lineage, follow the bounded refresh result. Recompute the scoped front, reconcile
+an outstanding claim, and request a fresh challenge when the host admits it.
+Unrelated phase publications preserve a valid challenge. An already-recorded
+challenge cannot accept a second response.
