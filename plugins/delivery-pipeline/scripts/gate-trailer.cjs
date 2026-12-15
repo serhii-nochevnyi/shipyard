@@ -315,15 +315,18 @@ async function postGate({ authority, description, cwd, duty, graphDir, review, v
 }
 
 function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), graphDir, getPullRequest }) {
-  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(require('node:child_process').execFileSync('gh',
+  const { execFileSync } = require('node:child_process');
+  const execGitHub = (file, args, options) => execFileSync(file, args, { ...options, env: githubEnvironment() });
+  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(execGitHub('gh',
     ['pr', 'view', String(pr), ...(repo ? ['--repo', repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName,baseRefOid'],
-    { cwd: worktreePath, env: githubEnvironment(), encoding: 'utf8', timeout: 30000, maxBuffer: 65536 }));
+    { cwd: worktreePath, encoding: 'utf8', timeout: 30000, maxBuffer: 65536 }));
   const live = read();
   if (live.number !== pr || live.state !== 'OPEN' || !TREE_SHA.test(live.headRefOid || '')
       || !TREE_SHA.test(live.baseRefOid || '') || typeof live.baseRefName !== 'string' || typeof live.headRefName !== 'string')
     throw new Error('live current review PR identity is incomplete');
   const target = require('./architecture-target.cjs');
-  const integrationBranch = target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+  const resolveTarget = () => target.resolveIntegrationBranch({ projectRoot: worktreePath, repo, exec: execGitHub });
+  const integrationBranch = resolveTarget();
   const architecture = target.architectureTarget({ base: live.baseRefName, integrationBranch });
   if (!architecture.required) return { architecture: { ...architecture, ready: true, pr, head: live.headRefOid } };
   const directory = graphDir || require('node:path').join(worktreePath, '.planning/graph');
@@ -346,7 +349,7 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
   const fields = ['number', 'state', 'headRefName', 'headRefOid', 'baseRefName', 'baseRefOid'];
   const unchanged = fields.every(field => after[field] === live[field])
     && JSON.stringify(before) === JSON.stringify(membership())
-    && integrationBranch === target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+    && integrationBranch === resolveTarget();
   if (!unchanged) verdict = null;
   return { architecture: { ...architecture, ready: !!verdict, pr, head: live.headRefOid,
     base_commit: live.baseRefOid, verdict } };

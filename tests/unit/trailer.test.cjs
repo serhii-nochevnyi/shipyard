@@ -1345,7 +1345,8 @@ os.userInfo = () => ({ homedir: os.homedir() });\n`);
         '--graph', graphDir, '--ticket', ticket, '--duty', duty, '--arch-review', 'conform', '--drift-check', 'fresh',
         '--degenerate-green', 'clean', '--base-tree', completed.result.base_tree], { cwd: f.root, encoding: 'utf8',
         env: { ...process.env, PATH: temp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
-          ARCHITECTURE_REMOTE: remotePath, SHIPYARD_EPIC_BINDING: JSON.stringify(owner), ...extra } });
+          ARCHITECTURE_REMOTE: remotePath, SHIPYARD_EPIC_BINDING: JSON.stringify(owner),
+          GH_HOST: 'enterprise.example.invalid', GH_REPO: 'other/repo', ...extra } });
       assert.match(invoke().stderr, /durable member duty/);
       controller.settleEffect(owner, duty);
       controller.updateEpic(owner, checkpoint => { checkpoint.recovery.admission.attempts[duty].status = 'settled'; });
