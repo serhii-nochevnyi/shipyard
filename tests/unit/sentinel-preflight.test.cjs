@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
+const { mock } = require('node:test');
 
 const SCRIPT = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/sentinel-preflight.cjs');
 const pre = require(SCRIPT);
@@ -385,6 +386,105 @@ for (const form of ['missing', 'monolithic', 'split']) test(`protected preflight
   for (const command of commands) assert.ok(allowedCommands.has(command), command);
   assert.ok(commands.includes('index-pack') || commands.includes('unpack-objects'));
   assert.ok(!events.some(event => /unbundle|download-bundle/.test(event.label || '')));
+});
+
+test('guarded preflight checks the fetched pin and authority before conditionally publishing the tracking ref', () => {
+  const scripts = path.dirname(SCRIPT);
+  const admission = require(path.join(scripts, 'epic-admission.cjs'));
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore, createRepositoryEffectStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { loadConfig } = require(path.join(scripts, 'pipeline-config.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
+  const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+  const publication = require(path.join(scripts, 'wait-events.cjs'));
+  const mocked = mock.method(os, 'userInfo', () => ({ homedir: ROOT }));
+  try {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    for (const change of ['remote', 'authority', 'tracking', 'none']) {
+      const f = fixture();
+      const other = path.join(f.dir, 'other');
+      const original = git(f.wt, 'rev-parse', 'main');
+      git(f.dir, 'clone', '--quiet', f.origin, other);
+      git(other, 'commit', '--allow-empty', '-qm', 'next base');
+      git(other, 'push', '-q', 'origin', 'main');
+      const next = git(other, 'rev-parse', 'main');
+      const pinned = change === 'remote' ? original : next;
+      const ticket = 'T-55-19';
+      const repo = 'fixture/disposable';
+      const branch = 'ticket/preflight';
+      const tickets = { [ticket]: { phase: 55, title: 'Preflight fixture', branch, epic: 'main', pr_base: 'main' } };
+      const put = (name, value) => fs.writeFileSync(path.join(f.graphDir, name), JSON.stringify(value));
+      put('tickets.json', { tickets });
+      const ctl = createRunController();
+      const scope = bindEpic({ graphDir: f.graphDir, phase: 55 });
+      const owner = ctl.beginEpic(scope);
+      const projection = projectPhaseDependencies(tickets, new Set([ctl.readEpic(scope)])).tickets;
+      const state = { [ticket]: {
+        status: 'pr-open', matched_by: 'head', branch, ready: true, base: 'main', base_oid: pinned,
+        pr_base: 'main', pr_base_sha: pinned, pr: 19, head_sha: original, draft: false, merge_state: 'CLEAN',
+        dependency_mode: 'independent', dependency_epoch: owner.binding.epoch,
+        dependency_digest: dependencyDigest(projection[ticket]),
+        checks: { total: 1, failing: 1, pending: 0 }, pr_binding: { ticket, repo, branch, number: 19 },
+      } };
+      const observation = {
+        scheduling: { maxConcurrentAgents: 4, admission_policy: admission.policyFingerprint(loadConfig(f.wt).config) },
+        tickets: { [ticket]: { status: 'pr-open', pr: 19, head: original } },
+      };
+      observation.admission = publication.candidateRevisions(undefined, admission.candidateDigests({
+        graphDir: f.graphDir, tickets: projection, state, observation, ids: [ticket],
+      }));
+      const front = { actionable: {}, waiting: {}, parked_by_run: [] };
+      put('delivery-state.json', state);
+      put('delivery-front.json', front);
+      const now = new Date().toISOString();
+      put('delivery-state-meta.json', { schema_version: 1, generation: 1, observation_generation: 1,
+        generated_at: now, observed_at: now, observation_projection: observation,
+        binding: { schema_version: 1, observation_generation: 1, state_digest: publication.digest(JSON.stringify(state)),
+          front_digest: publication.digest(JSON.stringify(front)), observation_digest: publication.digest(observation) } });
+      assert.equal(createGraphRunStore(f.graphDir).compareAndSetPublicationHead(null, publication.publicationHead(f.graphDir)), true);
+
+      const bin = path.join(f.dir, 'bin');
+      const trace = path.join(f.dir, 'fetch');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, 'git'), [
+        '#!/bin/sh',
+        'for arg do if [ "$arg" = fetch ]; then printf "%s\\n" "$@" > "$TEST_FETCH"; fi; done',
+        'exec "$TEST_GIT" "$@"',
+      ].join('\n'), { mode: 0o700 });
+      const tracking = 'refs/remotes/origin/main';
+      let updated = false;
+      const options = { env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+        SHIPYARD_EPIC_BINDING: JSON.stringify(owner.binding), SHIPYARD_CAPACITY_STORE: path.join(f.dir, 'capacity'),
+        SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture', TEST_FETCH: trace, TEST_GIT: realGit,
+      }, observePr() {
+        const fetched = fs.existsSync(trace);
+        if (fetched && change === 'tracking' && !updated) {
+          git(f.wt, 'update-ref', '-d', tracking, original);
+          updated = true;
+        }
+        return { number: 19, state: 'OPEN', headRefName: branch, headRefOid: original,
+          baseRefName: 'main', baseRefOid: fetched && change === 'authority' ? original : pinned, isCrossRepository: false };
+      } };
+      const { guard } = admission.guardAttempt({ graphDir: f.graphDir, ticket, runtime: 'codex' }, options);
+      const invoke = () => pre.preflight({ ...options, worktree: f.wt, base: 'main', graphDir: f.graphDir, guard, ticket, run: noopRun });
+      if (change === 'none') assert.equal(invoke().base_oid, next);
+      else if (change === 'remote') assert.throws(invoke, /authorized base changed during fetch/);
+      else if (change === 'authority') assert.throws(invoke, { code: 'GUARD_CHANGED' });
+      else assert.throws(invoke, /cannot lock ref/);
+      const claims = Object.values(createRepositoryEffectStore().read().intents);
+      const effect = claims.find(row => row.operation.action === 'preflight' && row.operation.details.parent === guard);
+      assert.ok(effect);
+      assert.ok(fs.readFileSync(trace, 'utf8').includes('refs/heads/main:refs/shipyard/preflight/' + effect.intent_id));
+      assert.equal(git(f.wt, 'for-each-ref', '--format=%(refname)', 'refs/shipyard/preflight'), '');
+      assert.equal(git(f.wt, 'rev-parse', 'main'), change === 'none' ? next : original);
+      if (change === 'tracking') {
+        assert.equal(git(f.wt, 'for-each-ref', '--format=%(refname)', tracking), '');
+      } else {
+        assert.equal(git(f.wt, 'rev-parse', tracking), change === 'none' ? next : original);
+        assert.equal(effect.settlement.disposition, change === 'none' ? 'applied' : 'not_applied');
+      }
+    }
+  } finally { mocked.mock.restore(); }
 });
 
 done();

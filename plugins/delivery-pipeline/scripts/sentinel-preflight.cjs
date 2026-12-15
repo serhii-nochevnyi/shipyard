@@ -99,13 +99,13 @@ function assertFetchControls(worktree, env) {
   }
 }
 
-function fetchBase(worktree, base, env, target, retry) {
+function fetchBase(worktree, base, destination, env, target, retry) {
   assertFetchControls(worktree, env);
   const transport = target.slug ? [] : ['--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack'];
   try {
     runGit(worktree, ['fetch', '--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
       '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', ...transport,
-      'origin', `refs/heads/${base}:refs/remotes/origin/${base}`], env, { fetch: true, timeout: FETCH_TIMEOUT_MS });
+      'origin', `refs/heads/${base}:${destination}`], env, { fetch: true, timeout: FETCH_TIMEOUT_MS, killSignal: 'SIGKILL' });
   } catch (error) {
     const failure = new Error(`sentinel-preflight: fetch of ${base} from origin failed; retry through ${retry}`);
     failure.code = 'BASE_FETCH_FAILED';
@@ -114,14 +114,23 @@ function fetchBase(worktree, base, env, target, retry) {
   }
 }
 
-function originOid(worktree, base, env) {
-  return git(worktree, ['rev-parse', '--verify', `refs/remotes/origin/${base}^{commit}`], env);
+function exactRefOid(worktree, ref, env) {
+  return git(worktree, ['for-each-ref', '--format=%(refname) %(objectname)', ref], env)
+    .split('\n').find(line => line.startsWith(ref + ' '))?.slice(ref.length + 1) ?? null;
 }
 
-function trackingRef(worktree, base, env) {
-  const ref = 'refs/remotes/origin/' + base;
-  return git(worktree, ['for-each-ref', '--format=%(refname) %(objectname)', ref], env)
-    .split('\n').find(line => line.startsWith(ref + ' ')) ?? null;
+function fetchGuardedBase(worktree, base, scratch, pin, env, target, retry) {
+  if (exactRefOid(worktree, scratch, env) !== null) refuse('the reserved fetch ref already exists');
+  fetchBase(worktree, base, scratch, env, target, retry);
+  const fetched = exactRefOid(worktree, scratch, env);
+  try {
+    if (fetched !== pin || tryRevParse(worktree, scratch, env) !== pin) {
+      refuse('the authorized base changed during fetch; reconcile the guard');
+    }
+    return fetched;
+  } finally {
+    if (fetched) git(worktree, ['update-ref', '--no-deref', '-d', scratch, fetched], env);
+  }
 }
 
 // @invariant: fast-forward a checked-out base with merge --ff-only, not update-ref, or the tree goes stale.
@@ -194,7 +203,7 @@ function runSync(projectRoot, graphDir, run, env) {
 }
 
 function gitLifetime(worktree, common, action) {
-  const before = gitGuardStatus(worktree);
+  const before = gitGuardStatus(worktree, { recoverAbandoned: true });
   if (before.common !== common || before.mode === 'migrating' || before.lock) {
     refuse('shared Git lifetime guard is held or unavailable', 'GIT_GUARD_HELD');
   }
@@ -271,38 +280,37 @@ function authorizedBase(params, worktree, base, graphDir, env, member, guard, up
     }
   };
   const target = authorize();
+  const authorizeCurrent = () => {
+    const current = authorize();
+    if (current.common !== target.common || current.repository !== target.repository) {
+      refuse('the repository changed during preflight');
+    }
+    return current;
+  };
   let disposition = 'not_applied';
   try {
     if (guard) effect = reserveGuardRef(input, options);
     return gitLifetime(worktree, target.common, () => {
-      const current = authorize();
-      if (current.common !== target.common || current.repository !== target.repository) {
-        refuse('the repository changed before the guarded fetch');
-      }
+      const current = authorizeCurrent();
       git(worktree, ['check-ref-format', `refs/heads/${base}`], env);
-      const previous = guard ? trackingRef(worktree, base, env) : null;
-      try {
-        fetchBase(worktree, base, env, current, retry);
-      } catch (error) {
-        disposition = null;
-        if (!error.uncertainGit && guard) {
-          try {
-            if (trackingRef(worktree, base, env) === previous) disposition = 'not_applied';
-          } catch { /* @invariant: Ref inspection failure leaves the effect unresolved. */ }
+      const tracking = `refs/remotes/origin/${base}`;
+      let oid;
+      if (guard) {
+        const previous = exactRefOid(worktree, tracking, env);
+        try {
+          oid = fetchGuardedBase(worktree, base, `refs/shipyard/preflight/${effect}`, member.base_oid, env, current, retry);
+        } catch (error) {
+          if (error.uncertainGit) disposition = null;
+          throw error;
         }
-        throw error;
+        authorizeCurrent();
+        disposition = null;
+        git(worktree, ['update-ref', '--no-deref', tracking, oid, previous ?? '0'.repeat(oid.length)], env);
+      } else {
+        fetchBase(worktree, base, tracking, env, current, retry);
+        oid = git(worktree, ['rev-parse', '--verify', `${tracking}^{commit}`], env);
       }
-      disposition = null;
-      const oid = originOid(worktree, base, env);
-      if (guard && oid !== member.base_oid) refuse('the authorized base changed during fetch; reconcile the guard');
-      if (updateLocal) {
-        fastForward(worktree, base, oid, env, () => {
-          const checked = authorize();
-          if (checked.common !== target.common || checked.repository !== target.repository) {
-            refuse('the repository changed before the guarded fast-forward');
-          }
-        }, guard ? retry : null);
-      }
+      if (updateLocal) fastForward(worktree, base, oid, env, authorizeCurrent, guard ? retry : null);
       disposition = 'applied';
       return oid;
     });

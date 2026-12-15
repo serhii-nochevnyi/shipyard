@@ -6,7 +6,44 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const scope = require('../../plugins/delivery-pipeline/scripts/run-scope.cjs');
-const { bindEpic, bindEffectTarget, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const controllerScript = require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const { bindEpic, bindEffectTarget, createRunController, effectProcessPresent } = require(controllerScript);
+
+test('a detached effect deadline survives loss of its dispatcher', { timeout: 10000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const root = tempDir();
+  const ready = path.join(root, 'started');
+  const command = `require('node:fs').writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const parent = spawn(process.execPath, ['-e', `
+    const { runEffectCommand } = require(${JSON.stringify(controllerScript)});
+    runEffectCommand(process.execPath, ['-e', ${JSON.stringify(command)}], {
+      deadline: Date.now() + 2000,
+      authorize(group) { console.log(group); },
+    }).then(console.log, error => { console.error(error.message); process.exitCode = 1; });
+  `], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let group;
+  t.after(() => {
+    parent.kill('SIGKILL');
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const exited = once(parent, 'exit');
+  const readline = require('node:readline').createInterface({ input: parent.stdout });
+  [group] = (await once(readline, 'line')).map(Number);
+  assert.ok(group > 1);
+  // The effect writes a readiness file so the dispatcher can be killed after submission.
+  const startedBy = Date.now() + 1500;
+  while (!fs.existsSync(ready) && Date.now() < startedBy) await delay(10);
+  assert.ok(fs.existsSync(ready));
+  assert.ok(effectProcessPresent(Number(fs.readFileSync(ready, 'utf8'))));
+  parent.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  const end = Date.now() + 4000;
+  while (effectProcessPresent(-group) && Date.now() < end) await delay(20);
+  assert.equal(effectProcessPresent(-group), false);
+});
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-run-controller-'));

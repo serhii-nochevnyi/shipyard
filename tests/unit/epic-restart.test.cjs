@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
@@ -9,8 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const scripts = '../../plugins/delivery-pipeline/scripts/';
-const { bindEpic, bindEffectTarget, createRunController, digest } = require(scripts + 'run-controller.cjs');
-const { createGraphRunStore, epicKey } = require(scripts + 'run-store.cjs');
+const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent } = require(scripts + 'run-controller.cjs');
+const { createGraphRunStore, createRepositoryEffectStore, epicKey } = require(scripts + 'run-store.cjs');
 const { createRestart, rolloutProof, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
 const { gitGuardStatus, transitionGitGuard } = require(scripts + 'lock.cjs');
 const { authenticateEpicBinding, authenticateEpicObserver, dependencyDigest, readEpicView } = require(scripts + 'front.cjs');
@@ -206,6 +206,57 @@ function bindLegacyFixture(f, controller, statuses) {
   controller.recordRestartPublication(scope, id, createGraphRunStore(f.graph).readPublicationHead());
   return controller.finishRestart(scope, id, () => {});
 }
+
+test('bind-legacy renews an expired coordinator through a reconciled legacy transition', async t => {
+  const f = fixture(t);
+  const old = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const exited = once(old, 'exit');
+  t.after(() => old.kill('SIGKILL'));
+  const oldClock = Date.now() - 10_000;
+  const original = createRunController({ now: () => oldClock, leaseTtlMs: 1000 });
+  const scope = f.bound;
+  const identity = original.readEpic(scope).identity;
+  const proof = rolloutProof(approval(identity, oldClock), identity, 'bind-legacy', oldClock);
+  const { restart: { id } } = original.requestRestart(scope, 'bind-legacy', proof);
+  const owner = original.takeRestart(scope, id, { quiescence: { transition: id }, ownerPid: old.pid });
+  original.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {},
+    inventory: original.restartInventory(scope, id) });
+  const statuses = {};
+  publishFixture(f, statuses);
+  original.recordRestartPublication(scope, id, createGraphRunStore(f.graph).readPublicationHead());
+  const { binding: previousBinding } = original.finishRestart(scope, id, () => {});
+  const prior = original.updateEpic(owner, checkpoint => { checkpoint.recovery.retained = { receipt: 'first legacy lease' }; });
+  assert.equal(original.requestRestart(scope, 'bind-legacy', proof).restart.id, id);
+
+  const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: {
+    step(script) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      assert.equal(script, 'state-sync.cjs');
+      return publishFixture(f, statuses);
+    },
+  } });
+  const renewedProof = approval(identity, Date.now());
+  const requested = restart.request('bind-legacy', renewedProof);
+  assert.notEqual(requested.restart.id, id);
+  assert.equal(requested.mode, 'draining');
+  assert.equal(requested.owner.epoch, prior.owner.epoch);
+  assert.deepEqual(requested.restart.prior_checkpoint, prior.checkpoint);
+  const observed = inventory(f, requested, renewedProof);
+  const held = await restart.reconcile(observed);
+  assert.equal(held.restart.stage, 'draining');
+  assert.equal(held.restart.holds[0].code, 'RESTART_QUIESCENCE');
+  old.kill('SIGTERM');
+  await exited;
+  const publishing = await restart.reconcile(inventory(f, requested, renewedProof));
+  assert.equal(publishing.restart.stage, 'publishing', JSON.stringify(publishing.restart.holds));
+  const renewed = restart.complete(inventory(f, requested, renewedProof));
+  assert.equal(renewed.mode, 'legacy');
+  assert.equal(renewed.owner.epoch, prior.owner.epoch + 1);
+  assert.notEqual(renewed.binding.lease_id, previousBinding.lease_id);
+  assert.deepEqual(renewed.checkpoint, prior.checkpoint);
+  assert.equal(restart.request('bind-legacy', renewedProof).restart.id, renewed.restart.id);
+  assert.throws(() => authenticateEpicObserver(f.graph, previousBinding), { code: 'EPIC_OWNER_REQUIRED' });
+});
 
 function aggregateFixture(f, repo, branches) {
   const { aggregatePr } = require(scripts + 'deliver-dispatch.cjs');
@@ -409,13 +460,13 @@ async function rehearseAggregate(f, repo, members) {
   }
 }
 
-function startRetargetFixture(f, pulls) {
+function startRetargetFixture(f, pulls, workflow = null) {
   const file = path.join(f.area, 'pulls.json');
   const bin = path.join(f.area, 'bin');
   const preload = path.join(f.area, 'retarget-authority.cjs');
   const dyingHost = path.join(f.area, 'interrupted-host');
   fs.mkdirSync(bin);
-  fs.writeFileSync(file, JSON.stringify({ pulls, edits: [] }));
+  fs.writeFileSync(file, JSON.stringify({ pulls, edits: [], workflow, reruns: [] }));
   fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
   fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
 const fs = require('node:fs');
@@ -441,6 +492,14 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
 } else if (args[0] === 'api' && endpoint.includes('/compare/')) {
   const landing = endpoint.split('/').at(-1).split('...')[0];
   answer({ status: 'identical', merge_base_commit: { sha: landing } });
+} else if (data.workflow && args[0] === 'api' && endpoint.endsWith('/actions/runs/' + data.workflow.id)) {
+  answer(data.workflow);
+} else if (data.workflow && args[0] === 'pr' && args[1] === 'checks') {
+  answer([{ name: 'CI', bucket: 'fail', link: 'https://github.com/fixture/disposable/actions/runs/' + data.workflow.id }]);
+} else if (data.workflow && args[0] === 'run' && args[1] === 'rerun') {
+  data.reruns.push(args[2]);
+  fs.writeFileSync(file, JSON.stringify(data));
+  setInterval(() => {}, 1000);
 } else if (args[0] === 'pr' && args[1] === 'edit') {
   const pr = data.pulls.find(row => row.number === Number(args[2]));
   pr.base.ref = args[args.indexOf('--base') + 1];
@@ -456,12 +515,63 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
 } else process.exit(44);
 `, { mode: 0o700 });
   return {
-    dyingHost,
+    dyingHost, file,
     snapshot: () => JSON.parse(fs.readFileSync(file, 'utf8')),
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
       NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: f.graph },
   };
 }
+
+test('a stalled Sentinel rerun returns with its reservation and requires live evidence before settlement', { timeout: 20000 }, t => {
+  const f = fixture(t);
+  const ticket = 'T-55-02';
+  const { branch, epic } = f.rows[ticket];
+  const repo = 'fixture/disposable';
+  f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+  f.git('config', 'protocol.allow', 'never');
+  fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const remoteRepo = { id: 8, full_name: repo };
+  const pr = { number: 42, state: 'open', title: ticket + ': Rerun', body: 'Ticket: ' + ticket,
+    head: { ref: branch, sha: head, repo: remoteRepo }, base: { ref: epic, sha: base, repo: remoteRepo } };
+  const ctl = createRunController();
+  const scope = bindEpic({ graphDir: f.graph, phase: 55 });
+  const { binding } = ctl.beginEpic(scope);
+  publishFixture(f, { [ticket]: { status: 'pr-open', matched_by: 'head', branch, pr: pr.number,
+    pr_binding: { ticket, repo, branch, number: pr.number }, head_sha: head, pr_base: epic, pr_base_sha: base,
+    checks: { total: 1, failing: 1, pending: 0 } } });
+  const remote = startRetargetFixture(f, [pr], { id: 17, head_sha: head, head_branch: branch,
+    repository: remoteRepo, head_repository: remoteRepo, run_attempt: 1, status: 'completed', conclusion: 'failure' });
+  const args = [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'act', ticket, '--graph', f.graph, '--action', 'rerun'];
+  const invoke = () => spawnSync(process.execPath, args, { cwd: f.root, encoding: 'utf8', timeout: 7000, killSignal: 'SIGKILL',
+    env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding), SHIPYARD_GH_TIMEOUT_MS: '1500' } });
+  const read = () => Object.values(createRepositoryEffectStore().read().intents)
+    .find(claim => claim.operation.action === 'sentinel-rerun');
+  const stopped = invoke();
+  const claim = read();
+  const group = ctl.readEpic(scope).checkpoint.recovery.sentinel_actions?.[claim?.intent_id]?.group;
+  t.after(() => {
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+  });
+  assert.equal(stopped.error, undefined);
+  assert.equal(stopped.status, 3, stopped.stderr);
+  assert.match(stopped.stderr, /deadline reached/);
+  assert.equal(claim?.status, 'linked');
+  assert.equal(createRepositoryEffectStore().read().reruns[claim.operation.details.rerun_key].status, 'claimed');
+  assert.deepEqual(remote.snapshot().reruns, ['17']);
+  const retry = invoke();
+  assert.equal(retry.status, 3, retry.stderr);
+  assert.match(retry.stderr, /requires live reconciliation/);
+  assert.deepEqual(remote.snapshot().reruns, ['17']);
+  const observed = remote.snapshot();
+  observed.workflow.run_attempt = 2;
+  fs.writeFileSync(remote.file, JSON.stringify(observed));
+  const settled = invoke();
+  assert.equal(settled.status, 0, settled.stderr);
+  assert.equal(read().status, 'settled');
+  assert.deepEqual(remote.snapshot().reruns, ['17']);
+});
 
 for (const tracked of [true, false]) {
   test(`a lost retarget acknowledgement is reconciled in each mode (${tracked ? 'tracked' : 'ignored'})`, async t => {

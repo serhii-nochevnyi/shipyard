@@ -12,6 +12,7 @@ const { GIT_SCOPE_KEYS, repositoryIdentity } = require('./architecture-target.cj
 const { normalizeOrigin, REPO_SLUG } = require('./repo-resolve.cjs');
 const { validOid } = require('./ticket-pr-match.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
+const { timeoutFromEnv } = require('./command-runner.cjs');
 const { createRunStore, createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, resourceKey,
   EPIC_SCHEMA, EPIC_CHECKPOINT_SCHEMA, CHECKPOINT_FIELDS } = require('./run-store.cjs');
 
@@ -872,7 +873,8 @@ function createRunController(options = {}) {
         return;
       }
       if (record?.restart?.direction === direction && record.mode === (independentRestart(direction) ? 'active' : 'legacy')
-          && (direction !== 'resume' || effectProcessPresent(record.owner.pid))) return;
+          && (direction !== 'resume' || effectProcessPresent(record.owner.pid))
+          && (direction !== 'bind-legacy' || record.owner.expires_at > now)) return;
       if ((record?.mode || 'legacy') !== from || record?.requested_mode) {
         refuse('EFFECT_HELD', 'the epic is in a different mode or has an unresolved activation');
       }
@@ -1300,6 +1302,21 @@ function createRunController(options = {}) {
         refuse('EFFECT_HELD', 'the legacy effect is no longer admitted by the repository authority');
       }
     });
+  }
+
+  function registerLegacySentinelRunner(binding, id, group) {
+    integer(group, 'effect process group');
+    return withEffectOwner(binding, (scope, record, current) => effects().transact(shared => {
+      const claim = shared.intents[intentKey(scope.identity, id)];
+      if (group <= 1 || record || restartPending(current) || current && current.mode !== 'legacy'
+          || claim?.status !== 'linked' || claim.epoch !== null || claim.owner_id !== ownerId || claim.runner
+          || !['sentinel-undraft', 'sentinel-rerun'].includes(claim.operation.action)
+          || claim.operation.details.submitter_pid !== process.pid
+          || Object.values(shared.protections).some(marker => marker.mode !== 'legacy' && intersects(marker.targets, claim.resources))) {
+        refuse('EFFECT_HELD', 'the Sentinel command lacks its original legacy reservation');
+      }
+      claim.runner = { pid: process.pid, group };
+    }));
   }
 
   function pendingStagedEffects(binding, targetBinding, actions) {
@@ -2278,6 +2295,7 @@ function createRunController(options = {}) {
     assertTargetOwner,
     assertPrEffectOwner,
     assertLegacyEffect,
+    registerLegacySentinelRunner,
     stagedEffect,
     reviewerReservation,
     sentinelReviewBinding,
@@ -2324,11 +2342,20 @@ function effectProcessPresent(pid) {
   }
 }
 
-function runEffectCommand(file, args, { cwd, env, authorize, grant }) {
+function runEffectCommand(file, args, { cwd, env, authorize, grant,
+  deadline = file === 'gh' ? Date.now() + timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000) : null } = {}) {
+  const timeoutError = () => Object.assign(new Error('effect command deadline reached; reconcile the reserved effect'),
+    { code: 'ETIMEDOUT' });
+  if (deadline !== null && (!Number.isSafeInteger(deadline) || deadline <= Date.now())) {
+    return Promise.reject(timeoutError());
+  }
   // @contract: the detached group waits for durable registration and stays observable after the dispatcher exits.
   const worker = `
     process.once('disconnect', () => process.exit(1));
-    process.once('message', ({ file, args, grant }) => {
+    process.once('message', ({ file, args, grant, deadline }) => {
+      // The group leader enforces the deadline even if the dispatcher exits.
+      const terminate = () => process.kill(-process.pid, 'SIGKILL');
+      const timer = deadline === null ? null : setTimeout(terminate, Math.max(0, deadline - Date.now()));
       if (grant) {
         try {
           const controller = require(${JSON.stringify(__filename)}).createRunController();
@@ -2339,11 +2366,15 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant }) {
           process.exit(1);
         }
       }
+      if (deadline !== null && Date.now() >= deadline) return terminate();
       process.removeAllListeners('disconnect');
-      const result = require('node:child_process').spawnSync(file, args, { stdio: 'inherit' });
-      process.exitCode = result.status ?? 1;
-      if (result.error) console.error(result.error.message);
-      if (process.connected) process.disconnect();
+      const command = require('node:child_process').spawn(file, args, { stdio: 'inherit' });
+      command.once('error', error => console.error(error.message));
+      command.once('close', status => {
+        clearTimeout(timer);
+        process.exitCode = status ?? 1;
+        if (process.connected) process.disconnect();
+      });
     });
   `;
   return new Promise((resolve, reject) => {
@@ -2353,6 +2384,40 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant }) {
     const limit = 16 * 1024 * 1024;
     let size = 0;
     let failure;
+    let timer;
+    let cleanup;
+    let closed = false;
+    let groupGone = false;
+    let finished = false;
+    const groupPresent = () => Boolean(!groupGone && child.pid && effectProcessPresent(-child.pid));
+    const finish = (status, signal) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(cleanup);
+      const stdout = Buffer.concat(chunks.stdout).toString('utf8');
+      const stderr = Buffer.concat(chunks.stderr).toString('utf8');
+      const quiescent = closed && !groupPresent();
+      if (failure || status !== 0 || !quiescent) {
+        reject(Object.assign(failure || new Error('effect command did not finish cleanly'),
+          { status, signal, stdout, stderr, group: child.pid, quiescent }));
+      } else {
+        resolve(stdout);
+      }
+    };
+    const expire = () => {
+      failure = timeoutError();
+      try { if (groupPresent()) process.kill(-child.pid, 'SIGKILL'); }
+      catch (error) { if (error.code !== 'ESRCH') failure.cause = error; }
+      // Inherited output or a surviving group must not keep the dispatcher waiting.
+      cleanup = setTimeout(() => {
+        if (child.connected) child.disconnect();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.unref();
+        finish(null, child.signalCode);
+      }, 200);
+    };
     for (const stream of ['stdout', 'stderr']) {
       child[stream].on('data', chunk => {
         size += chunk.length;
@@ -2361,23 +2426,22 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant }) {
       });
     }
     child.on('error', error => { failure ||= error; });
-    child.on('close', (status, signal) => {
-      const stdout = Buffer.concat(chunks.stdout).toString('utf8');
-      const stderr = Buffer.concat(chunks.stderr).toString('utf8');
-      if (failure || status !== 0 || child.pid && effectProcessPresent(-child.pid)) {
-        reject(failure || Object.assign(new Error('effect command did not finish cleanly'), { status, signal, stdout, stderr }));
-      } else {
-        resolve(stdout);
-      }
+    child.once('exit', () => { groupGone = !groupPresent(); });
+    child.once('close', (status, signal) => {
+      closed = true;
+      if (deadline !== null && Date.now() >= deadline && failure?.code !== 'ETIMEDOUT') failure = timeoutError();
+      if (deadline === null || !groupPresent()) finish(status, signal);
     });
     try {
       if (!child.pid) throw new Error('effect command supervisor failed to start');
       authorize(child.pid);
-      child.send({ file, args, grant }, error => { if (error) failure ||= error; });
+      if (deadline !== null && Date.now() >= deadline) throw timeoutError();
+      child.send({ file, args, grant, deadline }, error => { if (error) failure ||= error; });
     } catch (error) {
       failure = error;
       if (child.connected) child.disconnect();
     }
+    if (deadline !== null) timer = setTimeout(expire, Math.max(0, deadline - Date.now()));
   });
 }
 
