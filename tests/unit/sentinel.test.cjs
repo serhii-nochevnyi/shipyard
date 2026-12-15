@@ -2447,6 +2447,33 @@ function handoffRemote() {
     if (query.get('state') === 'open' && remote.discoveryUnavailable) process.exit(1);
     answer([Object.values(remote.prs).filter(pr => (!head || pr.head.ref === head)
       && (query.get('state') === 'all' || pr.state === 'open'))]);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/files')) {
+    answer([[{ filename: 'src/thing.js' }]]);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/issues/9/comments')) {
+    answer(args.includes('--slurp') ? [remote.comments || []] : remote.comments || []);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/reviews')) {
+    answer(args.includes('--slurp') ? [remote.reviews] : remote.reviews);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/requested_reviewers')) {
+    if (args.includes('POST')) {
+      remote.calls.push(args);
+      remote.requested = [{ login: 'copilot-pull-request-reviewer[bot]' }];
+      save();
+    }
+    answer({ users: remote.requested || [] });
+  } else if (remote.rerequest && operation === 'pr comment') {
+    remote.calls.push(args);
+    const lost = remote.lostReview;
+    delete remote.lostReview;
+    remote.comments ??= [];
+    if (lost !== 'absent') remote.comments.push({ id: 21, body: args[args.indexOf('--body') + 1] });
+    save();
+    if (lost) process.exit(61);
+  } else if (remote.workflowRuns && args[0] === 'api' && endpoint.includes('/actions/runs/')) {
+    answer(remote.workflowRuns[endpoint.split('/').at(-1)]);
+  } else if (remote.workflowRuns && operation === 'run rerun') {
+    remote.calls.push(args);
+    remote.workflowRuns[args[2]].run_attempt++;
+    save();
   } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/files')) {
     answer([[{ filename: 'child.txt' }]]);
   } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/issues/10/comments')) {
@@ -2461,7 +2488,7 @@ function handoffRemote() {
     answer({ users: remote.reviewers || [] });
   } else if (remote.realGit && operation === 'pr comment') {
     remote.comments ??= [];
-    remote.comments.push({ body: args[args.indexOf('--body') + 1], created_at: new Date().toISOString(),
+    remote.comments.push({ id: remote.comments.length + 1, body: args[args.indexOf('--body') + 1], created_at: new Date().toISOString(),
       user: { login: 'shipyard' } });
     save();
   } else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
@@ -2473,7 +2500,8 @@ function handoffRemote() {
   } else if (operation === 'pr view' && remote.prs[number]) {
     const pr = remote.prs[number];
     answer({ number, state: pr.state.toUpperCase(), headRefName: pr.head.ref, headRefOid: pr.head.sha,
-      baseRefName: pr.base.ref, mergeStateStatus: 'CLEAN' });
+      baseRefName: pr.base.ref, baseRefOid: pr.base.sha, mergeStateStatus: 'CLEAN',
+      ...(remote.rerequest ? { reviewDecision: 'APPROVED' } : {}) });
   } else if (operation === 'pr merge') {
     remote.calls.push(args);
     if (remote.mergeMode !== 'queued') {
@@ -2630,6 +2658,64 @@ test('merge handoff records a queued submission and releases only after the actu
   assert.strictEqual(JSON.parse(f.invoke(['report']).stdout).merged[0].intent_id, submitted.intentId);
   assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge', 'edit']);
   assert.ok(f.remote().calls[0].includes(handoffHead));
+});
+
+for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an interrupted ${lostReview} reviewer request`, () => {
+  const f = handoffFixture({ childCount: 0 });
+  f.env.STUB_RULES_FAIL = '1';
+  f.change(remote => {
+    Object.assign(remote.prs[9], { draft: false, title: `${handoffParent}: change`, body: `Ticket: ${handoffParent}`,
+      html_url: `https://github.com/${handoffRepo}/pull/9` });
+    remote.prs[9].base.sha = handoffTargetHead;
+    Object.assign(remote, { rerequest: true, lostReview, reviews: [{
+      id: 20, state: 'APPROVED', commit_id: 'f'.repeat(40), user: { login: 'coderabbitai[bot]', type: 'Bot' },
+    }] });
+  });
+  const act = () => {
+    const response = f.invoke(['act', handoffParent, '--action', 'rerequest']);
+    assert.equal(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout);
+  };
+  assert.ok(act().error);
+  assert.deepStrictEqual(f.remote().calls.map(args => args[1]), ['comment']);
+  f.change(remote => { remote.prs[9].base.sha = 'e'.repeat(40); });
+  assert.match(act().error, /another PR base/);
+  f.change(remote => { remote.prs[9].base.sha = handoffTargetHead; });
+  assert.deepStrictEqual(act(), { confirmed: true, reviewers: ['coderabbitai', 'copilot'] });
+  assert.deepStrictEqual(act(), { already: true, confirmed: true });
+  assert.equal(f.remote().comments.length, 1);
+  assert.equal(f.remote().calls.filter(args => args[1] === 'comment').length, lostReview === 'accepted' ? 1 : 2);
+  assert.equal(f.remote().calls.filter(args => args.includes('POST')).length, 1);
+  const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepStrictEqual(journal.filter(row => row.event === 'review_rerequest').map(row => row.reviewers), [['coderabbitai', 'copilot']]);
+});
+
+test('Sentinel reruns only the selected workflow and refuses another run on the same head', () => {
+  const f = handoffFixture({ childCount: 0 });
+  const checksFor = runs => JSON.stringify(runs.map(id => ({
+    name: `workflow ${id}`, state: 'FAILURE', bucket: 'fail',
+    link: `https://github.com/${handoffRepo}/actions/runs/${id}/job/44`,
+  })));
+  f.env.STUB_CHECKS = checksFor([41, 42]);
+  f.change(remote => {
+    remote.prs[9].base.sha = handoffTargetHead;
+    remote.workflowRuns = Object.fromEntries([41, 42].map(id => [id, {
+      id, head_sha: handoffHead, head_branch: f.branch, run_attempt: 1, status: 'completed', conclusion: 'failure',
+      repository: { id: 10, full_name: handoffRepo }, head_repository: { full_name: handoffRepo },
+    }]));
+  });
+  const act = run => f.invoke(['act', handoffParent, '--action', 'rerun', '--run', String(run)]);
+  const first = act(41);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).details.run, '41');
+  f.env.STUB_CHECKS = checksFor([42]);
+  const other = act(42);
+  assert.equal(other.status, 3, other.stderr);
+  assert.match(other.stderr, /different workflow run/);
+  const replay = act(41);
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.deepStrictEqual(JSON.parse(replay.stdout), JSON.parse(first.stdout));
+  assert.deepStrictEqual(f.remote().calls.map(args => args.slice(0, 3)), [['run', 'rerun', '41']]);
 });
 
 test('merge handoff reopens after squash and after editing the first of two children', () => {

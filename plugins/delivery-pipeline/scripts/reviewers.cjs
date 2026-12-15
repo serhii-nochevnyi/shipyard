@@ -86,7 +86,9 @@ if (require.main === module && (!['reinit', 'request', 'comment', 'reply', 'unre
 
 function gh(args, { tolerate = false } = {}) {
   try {
-    return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = { ...process.env, GH_HOST: 'github.com' };
+    delete env.GH_REPO;
+    return execFileSync('gh', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     const detail = e.stderr ? String(e.stderr).trim() : e.message;
     const msg = `gh ${args.join(' ')} failed: ${detail}`;
@@ -264,9 +266,10 @@ if (require.main !== module) {
   return;
 }
 
-function prActivity() {
-  const comments = ghJson(['api', `repos/${OWNER_REPO}/issues/${pr}/comments`, '--paginate'], []);
-  const reviews = ghJson(['api', `repos/${OWNER_REPO}/pulls/${pr}/reviews`, '--paginate'], []);
+function prActivity(repo = OWNER_REPO) {
+  const host = repo === '{owner}/{repo}' ? [] : ['--hostname', 'github.com'];
+  const comments = ghJson(['api', `repos/${repo}/issues/${pr}/comments`, '--paginate', ...host], []);
+  const reviews = ghJson(['api', `repos/${repo}/pulls/${pr}/reviews`, '--paginate', ...host], []);
 
   return {
     comments,
@@ -323,15 +326,15 @@ if (cmd === 'status') {
   process.exit(0);
 }
 
-function legacyReinit(context) {
-  const changedFiles = ghJson(['pr', 'view', String(pr), ...REPO_ARG, '--json', 'files'], null);
+function legacyReinit(repo, repoArgs, write) {
+  const changedFiles = ghJson(['pr', 'view', String(pr), ...repoArgs, '--json', 'files'], null);
   if (changedFiles && Array.isArray(changedFiles.files) && changedFiles.files.length
       && changedFiles.files.every(file => isDevelopmentArtifact(file.path))) {
     report({ pr, coderabbit: { requested: false }, copilot: { requested: false },
       lines: ['Development artifacts are excluded from review requests.'] });
     return;
   }
-  const a = prActivity();
+  const a = prActivity(repo);
   const lines = [];
   const result = { pr, coderabbit: {}, copilot: {}, lines };
 
@@ -341,7 +344,7 @@ function legacyReinit(context) {
   const shouldAsk = force || a.lastRequest === 0 || a.lastCodeRabbit > a.lastRequest;
   if (shouldAsk) {
     // tolerated: a repo that rejects PR comments must not abort the babysit round
-    const posted = context.write(['pr', 'comment', String(pr), ...REPO_ARG, '--body', REVIEW_MARKER], { tolerate: true });
+    const posted = write(['pr', 'comment', String(pr), ...repoArgs, '--body', REVIEW_MARKER]);
     if (typeof posted === 'string') {
       result.coderabbit = { requested: true, reason: force ? 'forced' : a.lastRequest === 0 ? 'first request' : 'bot responded to the previous request' };
       lines.push(`PR #${pr}: requested CodeRabbit full review`);
@@ -354,11 +357,8 @@ function legacyReinit(context) {
     lines.push(`PR #${pr}: CodeRabbit request skipped — the previous one is still unanswered${a.lastCodeRabbit === 0 ? ' (CodeRabbit has never responded on this PR — is it installed?)' : ''}`);
   }
 
-  const copilot = context.write(
-    ['api', '-X', 'POST', `repos/${OWNER_REPO}/pulls/${pr}/requested_reviewers`,
-     '-f', `reviewers[]=${COPILOT_BOT}`],
-    { tolerate: true }
-  );
+  const copilot = write(['api', '-X', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`,
+    '-f', `reviewers[]=${COPILOT_BOT}`, '--hostname', 'github.com']);
   if (typeof copilot === 'string') {
     result.copilot = { requested: true };
     lines.push(`PR #${pr}: re-requested Copilot review`);
@@ -405,7 +405,7 @@ function mutationOptions() {
 function reviewerEffects(options) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { createRunController, runEffectCommand, digest } = require('./run-controller.cjs');
+  const { createRunController, runEffectCommand, effectProcessPresent, digest } = require('./run-controller.cjs');
   const { timeoutFromEnv } = require('./command-runner.cjs');
   const { bindingReference, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
   const crypto = require('node:crypto');
@@ -413,7 +413,7 @@ function reviewerEffects(options) {
   const repo = targetRepository();
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('the reviewer pull request repository is unavailable');
   delete env.GH_REPO;
-  const repoArgs = ['--repo', repo];
+  const repoArgs = ['--repo', `github.com/${repo}`];
   const timeoutMs = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 30_000, 5 * 60_000);
   const raw = (_file, args) => execFileSync('gh', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }).trim();
@@ -458,8 +458,10 @@ function reviewerEffects(options) {
   }
   const actionDigest = digest([cmd, repo.toLowerCase(), pr, subject.head, subject.base, subject.baseOid,
     options.threads, options.reviewer ?? null, options.comment ?? null, options.body ?? null, force]);
-  let legacy = { digest: actionDigest, steps: {} };
+  const legacy = { digest: actionDigest, steps: {} };
   const child = kind === 'ticket-publish';
+  const sentinel = kind === 'review-rerequest';
+  const singleAction = child || sentinel;
   const review = (callback, mutate = false) => {
     if (!owner) {
       if (mutate && lookup(reload()).status !== 'legacy') {
@@ -468,39 +470,45 @@ function reviewerEffects(options) {
       return callback(legacy, { mode: 'active' });
     }
     const change = (claim, context) => {
-      if (claim.epoch !== context.epoch && kind === 'review-rerequest' || mutate && context.mode !== 'active') {
+      if (sentinel && claim.review_helper_group !== process.ppid) throw new Error('the Sentinel review submitter changed');
+      if (mutate && (context.mode !== 'active' || claim.epoch !== context.epoch)) {
         throw new Error('the current reviewer authority can only reconcile observations');
       }
-      if (claim.status !== 'linked' && !claim.progress?.review?.complete) throw new Error('the reviewer effect is no longer linked');
-      claim.progress ??= {};
-      claim.progress.review ??= { digest: actionDigest, steps: {} };
-      const entry = claim.progress.review;
+      const previous = claim.progress?.review;
+      let entry = singleAction || previous?.digest === actionDigest ? previous : claim.progress?.review_actions?.[actionDigest];
+      if (claim.status !== 'linked' && !entry?.complete) throw new Error('the reviewer effect is no longer linked');
+      if (!entry) {
+        entry = { digest: actionDigest, steps: {} };
+        if (context.mode === 'active' && claim.epoch === context.epoch) {
+          claim.progress ??= {};
+          if (singleAction) claim.progress.review = entry;
+          else (claim.progress.review_actions ??= {})[actionDigest] = entry;
+        }
+      }
       if (entry.digest !== actionDigest) throw new Error('the reviewer selector was already bound to another action or input');
-      return callback(entry, context);
+      return callback(entry, { writable: claim.epoch === context.epoch && context.mode === 'active' });
     };
-    if (kind === 'review-rerequest') {
-      return controller.stagedEffect(owner, id, kind, (claim, context) => {
-        if (claim.submitter_pid !== process.ppid) throw new Error('the Sentinel review submitter changed');
-        return change(claim, context);
-      });
-    }
     if (!child && !runner) {
       return controller.stagedEffect(owner, id, kind, (claim, context) => {
-        if (claim.status !== 'settled' || !claim.progress?.review?.complete) throw new Error('a reviewer action needs a live effect runner');
+        if (claim.status !== 'settled') throw new Error('a reviewer action needs a live effect runner');
         return change(claim, context);
       });
     }
     return controller.withEffectRunner(owner, id, kind, runner, change, { mutate, child });
   };
   const submit = args => {
-    if (!owner || child || kind === 'review-rerequest') {
+    if (!owner || child) {
       review(() => {}, true);
       return raw('gh', args);
     }
     return runEffectCommand('gh', args, { cwd: process.cwd(), env, deadline: Date.now() + timeoutMs,
       grant: { graphDir, reference, id, action: kind, runner },
       authorize(group) {
-        controller.withEffectRunner(owner, id, kind, runner, claim => { claim.runner.group = group; }, { mutate: true });
+        reload();
+        controller.withEffectRunner(owner, id, kind, runner, claim => {
+          if (claim.runner.group && effectProcessPresent(-claim.runner.group)) throw new Error('the prior reviewer command is still active');
+          claim.runner.group = group;
+        }, { mutate: true });
       },
     });
   };
@@ -514,7 +522,7 @@ function reviewerEffects(options) {
   const issueComments = () => pages(`repos/${repo}/issues/${pr}/comments`);
   const prComments = () => pages(`repos/${repo}/pulls/${pr}/comments`);
   const prReviews = () => pages(`repos/${repo}/pulls/${pr}/reviews`);
-  const permitted = () => !options.observe && review((_entry, context) => context.mode === 'active');
+  const permitted = () => !options.observe && review((_entry, context) => !owner || context.writable);
   async function stage(key, { baseline = () => null, observe, submitArgs, skip = () => false, optional = false }) {
     const existing = review(entry => structuredClone(entry.steps[key]));
     if (existing?.done) return existing.result;
@@ -529,43 +537,51 @@ function reviewerEffects(options) {
       pending = { before: initial, marker: `<!-- shipyard-review:${crypto.randomUUID()} -->` };
       review(entry => { entry.steps[key] = pending; }, true);
     }
-    if (!observe(pending)) {
+    let observation = observe(pending);
+    if (!observation) {
       if (!permitted()) return null;
       reload();
-      if (!observe(pending)) {
-        // @invariant: a protected submission without remote acknowledgement stays reserved for reconciliation.
-        if (pending.submitted) throw new Error('the prior reviewer command requires live reconciliation');
+      observation = observe(pending);
+      if (!observation) {
+        if (pending.submitted && !pending.tracked) throw new Error('the prior reviewer command lacks a quiescence record');
         if (owner) {
-          pending = { ...pending, submitted: true };
+          pending = { ...pending, submitted: true, tracked: true };
           review(entry => { entry.steps[key] = pending; }, true);
         }
-        try { await submit(submitArgs(pending)); }
+        try {
+          await submit(submitArgs(pending));
+          observation = observe(pending);
+        }
         catch (error) {
           const message = error.stderr?.toString().trim() || error.message;
           if (!optional || error.code === 'ETIMEDOUT' || error.signal || error.quiescent === false
               || !/\(HTTP (?:403|404|422)\)/.test(message)) throw error;
-          if (!observe(pending)) {
+          observation = observe(pending);
+          if (!observation) {
             review(entry => { entry.steps[key] = { ...pending, done: true, result: false, error: message.slice(0, 512) }; });
             return false;
           }
         }
       }
-      if (!observe(pending)) throw new Error('the reviewer mutation has no verified live result');
+      if (!observation) throw new Error('the reviewer mutation has no verified live result');
     }
-    review(entry => { entry.steps[key] = { ...pending, done: true, result: true }; });
+    reload();
+    review(entry => { entry.steps[key] = { ...pending, done: true, result: true, observation }; });
     return true;
   }
-  const targetedComment = (list, parent = null) => record => {
+  const targetedComment = (list, body, parent = null) => record => {
     const matches = list().filter(comment => typeof comment.body === 'string'
       && comment.body.split('\n').includes(record.marker));
-    if (matches.length > 1 || matches.some(comment => parent !== null && comment.in_reply_to_id !== parent)) {
-      throw new Error('reviewer comment identity is ambiguous or has the wrong parent');
+    if (matches.length > 1 || matches.some(comment => !Number.isSafeInteger(comment.id) || comment.id < 1
+        || comment.body !== `${body}\n\n${record.marker}` || parent !== null && comment.in_reply_to_id !== parent)) {
+      throw new Error('reviewer comment identity, body or parent is unverified');
     }
-    return matches.length === 1;
+    return matches.length ? { comment_id: matches[0].id } : null;
   };
   async function requestReviewer(login, optional = false) {
     const isLogin = row => row?.login?.toLowerCase() === login.toLowerCase();
-    const reviewed = () => prReviews().filter(row => isLogin(row.user) && row.commit_id === subject.head).map(row => row.id);
+    const reviewed = () => prReviews().filter(row => isLogin(row.user) && row.commit_id === subject.head
+      && Number.isSafeInteger(row.id) && row.id > 0).map(row => row.id);
     return stage('request', {
       optional,
       baseline: reviewed,
@@ -574,13 +590,14 @@ function reviewerEffects(options) {
         if (!Array.isArray(requested?.users) || requested.users.some(row => typeof row?.login !== 'string')) {
           throw new Error('the current requested reviewers are unreadable');
         }
-        return requested.users.some(isLogin) || reviewed().some(request => request != null && !before.includes(request));
+        if (requested.users.some(isLogin)) return { requested: login };
+        const reviewId = reviewed().find(id => !before.includes(id));
+        return reviewId ? { review_id: reviewId } : null;
       },
       submitArgs: () => ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`, '-f', `reviewers[]=${login}`],
     });
   }
   function loadThread(id) {
-    const [owner, name] = repo.split('/');
     const query = 'query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number headRefOid repository{nameWithOwner}}}}}';
     const result = api(['api', 'graphql', '-f', `query=${query}`, '-f', `id=${id}`]);
     const thread = result?.data?.node;
@@ -609,7 +626,7 @@ function reviewerEffects(options) {
           };
         },
         skip: ({ lastRequest, lastBot }) => !force && lastRequest > 0 && lastBot <= lastRequest,
-        observe: targetedComment(issueComments),
+        observe: targetedComment(issueComments, REVIEW_MARKER),
         submitArgs: ({ marker }) => ['pr', 'comment', String(pr), ...repoArgs, '--body', `${REVIEW_MARKER}\n\n${marker}`],
       });
       const copilot = await requestReviewer(COPILOT_BOT, true);
@@ -626,7 +643,7 @@ function reviewerEffects(options) {
       let resolved = 0;
       for (const id of options.threads) {
         const result = await stage(id, {
-          observe: () => loadThread(id),
+          observe: () => loadThread(id) ? { thread_id: id } : null,
           submitArgs: () => ['api', 'graphql', '-f',
             'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}', '-f', `id=${id}`],
         });
@@ -639,7 +656,7 @@ function reviewerEffects(options) {
       throw new Error('the reply parent is not a root comment on the verified PR');
     }
     const sent = await stage(cmd, {
-      observe: parent === null ? targetedComment(issueComments) : targetedComment(prComments, parent),
+      observe: targetedComment(parent === null ? issueComments : prComments, options.body, parent),
       submitArgs: ({ marker }) => parent === null
         ? ['pr', 'comment', String(pr), ...repoArgs, '--body', `${options.body}\n\n${marker}`]
         : ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/comments/${parent}/replies`, '-f', `body=${options.body}\n\n${marker}`],
@@ -647,15 +664,14 @@ function reviewerEffects(options) {
     return { pr, pending: sent === null };
   }
   return async () => {
-    if (owner && !child && kind !== 'review-rerequest') ({ runner } = controller.acquireEffectRunner(owner, id, kind));
+    if (owner && !child) ({ runner } = controller.acquireEffectRunner(owner, id, kind));
     try {
       if (!owner && cmd === 'reinit') {
-        legacyReinit({ write(args) {
+        legacyReinit(repo, repoArgs, args => {
           reload();
           review(() => {}, true);
-          return gh(args.map(value => value.replace('{owner}/{repo}', repo)).concat(
-            args[0] === 'pr' && !args.includes('--repo') ? repoArgs : []), { tolerate: true });
-        } });
+          return gh(args, { tolerate: true });
+        });
         return null;
       }
       const retained = review(entry => entry.complete ? structuredClone(entry.result) : null);
@@ -663,10 +679,9 @@ function reviewerEffects(options) {
       const result = await execute();
       if (!result.pending) {
         reload();
-        review((entry, context) => {
+        review(entry => {
           entry.complete = true;
           entry.result = result;
-          if (owner && !child && kind !== 'review-rerequest') context.settle({ pr, head: subject.head, action: cmd });
         });
       }
       return result;
