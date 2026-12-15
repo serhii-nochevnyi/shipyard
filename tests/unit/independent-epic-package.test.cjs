@@ -61,7 +61,10 @@ function inventory(root, dir = root, files = new Map(), filter = () => true) {
   return files;
 }
 
-const git = (args, encoding = 'utf8') => execFileSync('git', args, { cwd: ROOT, encoding, maxBuffer: 8 * 1024 * 1024 });
+const gitIn = (cwd, env) => (args, encoding = 'utf8') => execFileSync('git', args, {
+  cwd, env, encoding, maxBuffer: 8 * 1024 * 1024,
+});
+const git = gitIn(ROOT);
 
 function sameMember(a, b) {
   return Boolean(a && b && a.executable === b.executable && a.bytes.equals(b.bytes));
@@ -72,9 +75,9 @@ function delta(expected, actual) {
     .filter(file => !sameMember(expected.get(file), actual.get(file))).sort();
 }
 
-function trackedTree(ref, files) {
+function trackedTree(ref, files, readGit = git) {
   const prefix = PACKAGE + '/';
-  const entries = git(['ls-tree', '-r', '-z', ref, '--', PACKAGE]).split('\0').filter(Boolean);
+  const entries = readGit(['ls-tree', '-r', '-z', ref, '--', PACKAGE]).split('\0').filter(Boolean);
   return new Map(entries.flatMap(entry => {
     const tab = entry.indexOf('\t');
     const [mode, type, object] = entry.slice(0, tab).split(' ');
@@ -82,8 +85,13 @@ function trackedTree(ref, files) {
     if (files && !files.has(relative)) return [];
     assert.equal(type, 'blob', relative);
     assert.ok(['100644', '100755'].includes(mode), relative);
-    return [[relative, { bytes: git(['cat-file', 'blob', object], 'buffer'), executable: mode === '100755' }]];
+    return [[relative, { bytes: readGit(['cat-file', 'blob', object], 'buffer'), executable: mode === '100755' }]];
   }));
+}
+
+function assertTrackedPackage(expected, root, readGit) {
+  assert.deepEqual(delta(expected, inventory(path.join(root, PACKAGE))), [], 'working package membership, bytes and mode');
+  assert.deepEqual(delta(expected, trackedTree('HEAD', undefined, readGit)), [], 'committed package membership, blob bytes and Git executable bit');
 }
 
 function assertIdentity(dir) {
@@ -128,11 +136,42 @@ test('isolated package preserves canonical source bytes, executable modes, manif
 test('tracked Phase 55 package equals the clean generation', {
   skip: process.env.SHIPYARD_PHASE55_ASSERT_TRACKED_PACKAGE !== '1',
 }, t => {
-  const expected = assertIdentity(scratch(t));
-  assert.deepEqual(delta(expected, inventory(path.join(ROOT, PACKAGE))), [], 'working package membership, bytes and mode');
-  if (git(['status', '--porcelain', '--untracked-files=all', '--', PACKAGE]).trim() === '') {
-    assert.deepEqual(delta(expected, trackedTree('HEAD')), [], 'committed package membership, blob bytes and Git executable bit');
-  }
+  assertTrackedPackage(assertIdentity(scratch(t)), ROOT, git);
+});
+
+test('committed package must match the generation even when the working package matches', t => {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase55-committed-package-')));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const fixtureGit = gitIn(repo, {
+    PATH: process.env.PATH, HOME: repo,
+    GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Package fixture', GIT_AUTHOR_EMAIL: 'package@example.invalid', GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+    GIT_COMMITTER_NAME: 'Package fixture', GIT_COMMITTER_EMAIL: 'package@example.invalid', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+  });
+  fixtureGit(['init', '-q', '--template=']);
+  fixtureGit(['config', 'core.filemode', 'true']);
+
+  const generated = path.join(repo, 'generation');
+  write(path.join(generated, 'package.txt'), 'current package\n');
+  write(path.join(generated, 'run.sh'), '#!/bin/sh\n', 0o755);
+  const expected = inventory(generated);
+  const working = path.join(repo, PACKAGE);
+  write(path.join(working, 'package.txt'), 'stale package\n');
+  write(path.join(working, 'run.sh'), '#!/bin/sh\n', 0o644);
+  fixtureGit(['add', '--', PACKAGE]);
+  fixtureGit(['commit', '-qm', 'Stale package']);
+
+  fs.cpSync(generated, working, { recursive: true });
+  assert.throws(() => assertTrackedPackage(expected, repo, fixtureGit), {
+    code: 'ERR_ASSERTION',
+    message: /^committed package membership, blob bytes and Git executable bit/,
+    actual: ['package.txt', 'run.sh'],
+    expected: [],
+  });
+
+  fixtureGit(['add', '--', PACKAGE]);
+  fixtureGit(['commit', '-qm', 'Current package']);
+  assertTrackedPackage(expected, repo, fixtureGit);
 });
 
 for (const stage of [13, 15]) {
