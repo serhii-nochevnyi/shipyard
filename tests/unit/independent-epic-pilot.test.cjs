@@ -1545,6 +1545,31 @@ if (require.main === module) for (const tracked of [true, false]) {
     });
 }
 
+function assertPreflightFetch(f, trace, guard) {
+  const fetches = lines(trace).filter(row => row.event === 'start' && row.argv.includes('fetch'));
+  assert.equal(fetches.length, 1);
+  const { argv } = fetches[0];
+  const [remote, refspec] = argv.slice(-2);
+  assert.equal(remote, 'origin');
+  const [source, scratch] = refspec.split(':');
+  assert.equal(source, 'refs/heads/' + EPIC_A);
+  const destination = /^refs\/shipyard\/preflight\/(duty-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(scratch);
+  assert.ok(destination, refspec);
+  assert.equal(refspec, source + ':' + scratch);
+  assert.ok(argv.every(arg => !arg.includes(EPIC_B)));
+  const { intentKey } = f.mod('run-store');
+  const intent = f.owner().checkpoint.intents[intentKey(f.bindings.a, destination[1])];
+  assert.equal(intent?.operation.action, 'preflight');
+  assert.equal(intent.operation.details.parent, guard);
+  assert.equal(intent.operation.branch, source);
+  assert.equal(intent.operation.base, f.oid);
+  assert.equal(intent.settlement?.disposition, 'applied');
+  assert.equal(f.git('rev-parse', '--verify', 'refs/remotes/origin/' + EPIC_A), f.oid);
+  assert.equal(f.git('for-each-ref', '--format=%(refname)', 'refs/shipyard/preflight'), '');
+}
+
+module.exports.assertPreflightFetch = assertPreflightFetch;
+
 if (require.main === module) for (const tracked of [true, false]) {
   const layout = tracked ? 'tracked' : 'ignored';
   test('pilot Step 4 ' + layout + ' | fallback and direct preflight use only the authorized A PR',
@@ -1571,10 +1596,7 @@ if (require.main === module) for (const tracked of [true, false]) {
       const preflight = output(f.cli('sentinel-preflight', ['--round', '--worktree', f.board, '--graph-dir', f.graph,
         '--guard', enrolled.guard, '--json'], { env: { GIT_TRACE2_EVENT: trace } }));
       assert.deepEqual(preflight.repos.map(row => [row.root, row.base, row.base_oid]), [[f.board, EPIC_A, f.oid]]);
-      const fetches = lines(trace).filter(row => row.event === 'start' && row.argv.includes('fetch'));
-      assert.equal(fetches.length, 1);
-      assert.ok(fetches[0].argv.some(arg => arg.endsWith(':refs/remotes/origin/' + EPIC_A)));
-      assert.ok(fetches[0].argv.every(arg => !arg.includes(EPIC_B)));
+      assertPreflightFetch(f, trace, enrolled.guard);
       assert.equal(output(f.dispatch(['guard-reconcile', '--guard', enrolled.guard])).status, 'settled');
       const fallback = output(f.dispatch(['guard-admit', A, '--action', 'ci-fix']));
       const durable = attempt(f, fallback.duty);
