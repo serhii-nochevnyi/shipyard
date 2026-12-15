@@ -2668,7 +2668,8 @@ for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an inter
       html_url: `https://github.com/${handoffRepo}/pull/9` });
     remote.prs[9].base.sha = handoffTargetHead;
     Object.assign(remote, { rerequest: true, lostReview, reviews: [{
-      id: 20, state: 'APPROVED', commit_id: 'f'.repeat(40), user: { login: 'coderabbitai[bot]', type: 'Bot' },
+      id: 20, state: 'APPROVED', commit_id: 'f'.repeat(40), submitted_at: '2026-09-07T09:00:00Z',
+      user: { login: 'coderabbitai[bot]', type: 'Bot' },
     }] });
   });
   const act = () => {
@@ -2677,13 +2678,17 @@ for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an inter
     return JSON.parse(response.stdout);
   };
   assert.ok(act().error);
-  assert.deepStrictEqual(f.remote().calls.map(args => args[1]), ['comment']);
+  const first = f.remote();
+  assert.deepStrictEqual(first.calls.map(args => args[1]), ['comment']);
+  const body = first.calls[0][first.calls[0].indexOf('--body') + 1];
+  assert.match(body, /^@coderabbitai full review\n\n<!-- shipyard-review:[0-9a-f-]{36} -->$/);
+  assert.deepStrictEqual(first.comments.map(comment => comment.body), lostReview === 'accepted' ? [body] : []);
   f.change(remote => { remote.prs[9].base.sha = 'e'.repeat(40); });
   assert.match(act().error, /another PR base/);
   f.change(remote => { remote.prs[9].base.sha = handoffTargetHead; });
   assert.deepStrictEqual(act(), { confirmed: true, reviewers: ['coderabbitai', 'copilot'] });
   assert.deepStrictEqual(act(), { already: true, confirmed: true });
-  assert.equal(f.remote().comments.length, 1);
+  assert.deepStrictEqual(f.remote().comments.map(comment => comment.body), [body]);
   assert.equal(f.remote().calls.filter(args => args[1] === 'comment').length, lostReview === 'accepted' ? 1 : 2);
   assert.equal(f.remote().calls.filter(args => args.includes('POST')).length, 1);
   const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
