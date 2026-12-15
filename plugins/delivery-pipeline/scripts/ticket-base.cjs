@@ -104,11 +104,15 @@ function requireAuthority(ticket, graphDir, row, board, authority) {
   }
 }
 
-function pinnedRef(ticket, base, git, expected = null) {
+function originRef(ticket, base) {
   if (!/^[\w./-]+$/.test(base) || base.startsWith('-') || base.includes('..')) {
     throw refusal('BOARD_MISMATCH', `ticket ${ticket} has an invalid base branch`);
   }
-  const ref = `refs/remotes/origin/${base}`;
+  return `refs/remotes/origin/${base}`;
+}
+
+function pinnedRef(ticket, base, git, expected = null) {
+  const ref = originRef(ticket, base);
   const oid = git?.resolveRef?.(ref);
   if (!validOid(oid) || (expected !== null && oid !== expected)) {
     throw refusal('BASE_REF_MISMATCH', `ticket ${ticket} base ${ref} does not resolve to the verified commit`);
@@ -125,19 +129,15 @@ function boundPr(ticket, id, canonical, board, repo) {
   return { ticket: id, number: board.pr, branch: board.pr_binding.branch };
 }
 
-function proveStackLanding({
-  ticket, row, board, parentId, parent, parentState, landing, tickets, state, authority, git,
+function selectStackLanding({
+  ticket, row, board, parentId, parent, parentState, landing, tickets, state, authority, strict,
 }) {
-  const handoff = authority.handoff;
   const parentPr = boundPr(ticket, parentId, parent, parentState, authority.repo);
   const carrier = landing.via;
   const carrierRow = tickets[carrier];
   const carrierBoard = state[carrier];
   const branch = landing.branch;
-  if (!handoff || handoff.parent?.ticket !== parentPr.ticket || handoff.parent.number !== parentPr.number
-      || handoff.parent.branch !== parentPr.branch || !validOid(handoff.landingOid) || handoff.landingOid !== parentState.merge_sha
-      || handoff.target !== branch || parentState.merged_into !== branch
-      || !Object.hasOwn(handoff.childBases ?? {}, ticket) || handoff.childBases[ticket] !== branch
+  if (!validOid(parentState.merge_sha) || parentState.merged_into !== branch
       || (board.status === 'pr-open' && board.pr_base !== branch) || carrier === ticket
       || !nonEmpty(String(row.phase ?? '')) || String(row.phase) !== String(parent.phase)
       || String(row.phase) !== String(carrierRow.phase)
@@ -146,28 +146,34 @@ function proveStackLanding({
     throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no confirmed handoff onto its open same-phase stack`);
   }
   const carrierPr = boundPr(ticket, carrier, carrierRow, carrierBoard, authority.repo);
-  const confirmed = handoff.carrier;
-  if (confirmed?.ticket !== carrier || confirmed.number !== carrierPr.number || confirmed.branch !== carrierPr.branch
-      || confirmed.branch !== branch || confirmed.headOid !== carrierBoard.head_sha || !validOid(confirmed.headOid)
-      || !nonEmpty(confirmed.base) || confirmed.base !== carrierBoard.pr_base
-      || confirmed.base !== (carrierBoard.base ?? carrierRow.pr_base)) {
-    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} handoff conflicts with the current carrier PR`);
+  const headOid = carrierBoard.head_sha;
+  const base = carrierBoard.pr_base;
+  if (carrierPr.branch !== branch || !validOid(headOid) || !nonEmpty(base) || base === branch
+      || base !== (carrierBoard.base ?? carrierRow.pr_base)) {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no verified open carrier head and base`);
   }
-  const pinned = pinnedRef(ticket, branch, git, confirmed.headOid);
-  if (git?.isAncestor?.(handoff.landingOid, pinned.oid) !== true) {
-    throw refusal('BASE_ANCESTRY_MISMATCH', `ticket ${ticket} landing commit is missing from the verified carrier`);
+  if (strict || !authority.legacyPublication) {
+    const handoff = authority.handoff;
+    const confirmed = handoff?.carrier;
+    if (handoff?.parent?.ticket !== parentPr.ticket || handoff.parent.number !== parentPr.number
+        || handoff.parent.branch !== parentPr.branch || handoff.landingOid !== parentState.merge_sha
+        || handoff.target !== branch || !Object.hasOwn(handoff.childBases ?? {}, ticket) || handoff.childBases[ticket] !== branch
+        || confirmed?.ticket !== carrier || confirmed.number !== carrierPr.number || confirmed.branch !== branch
+        || confirmed.headOid !== headOid || confirmed.base !== base) {
+      throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} handoff conflicts with the current carrier PR`);
+    }
   }
   return {
-    ...pinned,
+    base: branch, ref: originRef(ticket, branch), oid: headOid,
     proof: {
-      kind: 'stack-landing', repo: authority.repo, parent: parentPr, landingOid: handoff.landingOid,
-      carrier: { ...carrierPr, headOid: pinned.oid, base: confirmed.base },
+      kind: 'stack-landing', repo: authority.repo, parent: parentPr, landingOid: parentState.merge_sha,
+      carrier: { ...carrierPr, headOid, base },
     },
   };
 }
 
 // @contract: Strict callers supply authority and Git observations from the bound graph and fenced claim.
-function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, authority, git, strict = false }) {
+function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, authority, git, strict = false, forCreate = false }) {
   if (typeof ticket !== 'string' || !ticket.trim()) {
     throw refusal('TICKET_REQUIRED', 'ticket id is required');
   }
@@ -180,7 +186,7 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
   const row = graph.tickets[ticket];
   if (!object(row) || typeof row.branch !== 'string' || typeof row.pr_base !== 'string') {
     if (strict) throw refusal('GRAPH_UNAVAILABLE', `ticket ${ticket} has no canonical branch and base`);
-    return requestedBase;
+    return forCreate ? { base: requestedBase } : requestedBase;
   }
 
   const board = object(state) && object(state.tickets) ? state.tickets[ticket] : state && state[ticket];
@@ -223,8 +229,8 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
       }
       if (landing?.branch) {
         requireAuthority(ticket, graphDir, row, board, authority);
-        resolution = proveStackLanding({
-          ticket, row, board, parentId, parent, parentState, landing, tickets: graph.tickets, state: stateMap, authority, git,
+        resolution = selectStackLanding({
+          ticket, row, board, parentId, parent, parentState, landing, tickets: graph.tickets, state: stateMap, authority, strict,
         });
       } else if (strict) {
         boundPr(ticket, parentId, parent, parentState, authority.repo);
@@ -241,7 +247,7 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
           throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} has no verified same-phase parent head commit`);
         }
         resolution = {
-          ...pinnedRef(ticket, base, git, parentState.head_sha),
+          base, ref: originRef(ticket, base), oid: parentState.head_sha,
           proof: { kind: 'open-parent', repo: authority.repo, ...identity },
         };
       }
@@ -251,6 +257,14 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
   } else if (strict) {
     if ((parent && row.pr_base === parent.branch) || board.base !== rootTicketBase(row, board)) {
       throw refusal('BOARD_MISMATCH', `ticket ${ticket} live base does not match its canonical root base in this repository`);
+    }
+  }
+  // @contract: The guarded create must fetch the selected branch and verify its pin and ancestry.
+  if (forCreate && !strict) return resolution || { base: board.base };
+  if (resolution) {
+    pinnedRef(ticket, resolution.base, git, resolution.oid);
+    if (resolution.proof.kind === 'stack-landing' && git?.isAncestor?.(resolution.proof.landingOid, resolution.oid) !== true) {
+      throw refusal('BASE_ANCESTRY_MISMATCH', `ticket ${ticket} landing commit is missing from the verified carrier`);
     }
   }
   if (!strict) return board.base;
@@ -278,13 +292,13 @@ function parseArgs(argv) {
   const values = {};
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
-    if (!['--graph-dir', '--ticket', '--requested-base', '--strict', '--claim'].includes(flag)) {
+    if (!['--graph-dir', '--ticket', '--requested-base', '--strict', '--claim', '--for-create'].includes(flag)) {
       throw refusal('USAGE', `unknown argument ${flag}`);
     }
     const key = flag.slice(2).replace(/-/g, '_');
     if (Object.hasOwn(values, key)) throw refusal('USAGE', `repeated argument ${flag}`);
-    if (flag === '--strict') {
-      values.strict = true;
+    if (flag === '--strict' || flag === '--for-create') {
+      values[key] = true;
       continue;
     }
     const value = argv[index + 1];
@@ -298,13 +312,15 @@ function parseArgs(argv) {
 function cli() {
   try {
     const [command, ...argv] = process.argv.slice(2);
-    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref> [--strict | --claim <attempt>]');
+    if (command !== 'resolve') throw refusal('USAGE', 'usage: ticket-base.cjs resolve --graph-dir <dir> --ticket <id> --requested-base <ref> [--strict | --claim <attempt> | --for-create]');
     const values = parseArgs(argv);
     if (!values.graph_dir || !values.ticket || !values.requested_base) {
       throw refusal('USAGE', 'resolve requires --graph-dir, --ticket and --requested-base');
     }
+    if (values.for_create && (values.strict || values.claim) || values.strict && values.claim) {
+      throw refusal('USAGE', 'base verification modes are mutually exclusive');
+    }
     if (values.claim) {
-      if (values.strict) throw refusal('USAGE', '--claim implies strict base verification');
       const { resolveClaimBase } = require('./epic-admission.cjs');
       const selected = resolveClaimBase({
         graphDir: values.graph_dir, ticket: values.ticket, requestedBase: values.requested_base, claim: values.claim,
@@ -316,15 +332,19 @@ function cli() {
     const graph = readJson(path.join(graphDir, 'tickets.json'), 'ticket graph');
     const row = object(graph) && object(graph.tickets) && graph.tickets[values.ticket];
     if (!values.strict && (!object(row) || typeof row.branch !== 'string' || typeof row.pr_base !== 'string')) {
-      process.stdout.write(`${values.requested_base}\n`);
+      process.stdout.write(`${values.for_create ? JSON.stringify({ base: values.requested_base }) : values.requested_base}\n`);
       return;
     }
     let state = readJson(path.join(graphDir, 'delivery-state.json'), 'delivery board');
-    const parentState = (state.tickets || state)[row?.primary_parent];
+    const stateMap = state.tickets || state;
+    const parent = graph.tickets?.[row?.primary_parent];
+    const parentState = stateMap[row?.primary_parent];
     let authority;
     let git;
-    if (values.strict || (parentState?.status === 'pr-open' && parentState.pr_branch !== undefined
-        && parentState.pr_branch !== parentState.branch)) {
+    const needsStackProof = object(parent) && repoOf(parent) === repoOf(row)
+      && (parentState?.status === 'merged' && stackLanding(row.primary_parent, row, graph.tickets, stateMap)?.branch
+        || parentState?.status === 'pr-open' && parentState.pr_branch !== undefined && parentState.pr_branch !== parentState.branch);
+    if (values.strict || needsStackProof) {
       graphDir = fs.realpathSync(graphDir);
       const { readPublished } = require('./wait-events.cjs');
       const published = readPublished({ graphDir });
@@ -345,7 +365,7 @@ function cli() {
       if (!repo || !sameRepo(repo, expectedRepo)) {
         throw refusal('BASE_PROOF_REQUIRED', `ticket ${values.ticket} worktree repository differs from the selected graph`);
       }
-      authority = { graphDir, ticket: values.ticket, repo };
+      authority = { graphDir, ticket: values.ticket, repo, legacyPublication: !values.strict };
       git = {
         resolveRef(ref) {
           const result = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
@@ -358,8 +378,9 @@ function cli() {
     }
     const resolved = resolveTicketBase({
       ticket: values.ticket, requestedBase: values.requested_base, graph, state, graphDir, authority, git, strict: values.strict,
+      forCreate: values.for_create,
     });
-    process.stdout.write(`${values.strict ? JSON.stringify(resolved) : resolved}\n`);
+    process.stdout.write(`${values.strict || values.for_create ? JSON.stringify(resolved) : resolved}\n`);
   } catch (error) {
     process.stderr.write(`ticket-base: ${error.code || 'ERROR'}: ${error.message}\n`);
     process.exitCode = error.code === 'USAGE' ? 2 : 1;

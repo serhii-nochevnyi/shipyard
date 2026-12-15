@@ -1467,7 +1467,8 @@ test('epic view waiter refreshes its explicit linked graph and ignores foreign p
     fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const { digest } = require(${JSON.stringify(path.join(scripts, 'wait-events.cjs'))});
+const { digest, publicationHead } = require(${JSON.stringify(path.join(scripts, 'wait-events.cjs'))});
+const { createGraphRunStore } = require(${JSON.stringify(path.join(scripts, 'run-store.cjs'))});
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify([process.cwd(), args]) + '\\n');
 const write = value => process.stdout.write(value);
@@ -1481,8 +1482,9 @@ function checks() {
       return write('[{"name":"Tests","state":"SUCCESS","bucket":"pass"}]');
     }
     if (stage === 'cancellation-observed') {
-      const stateFile = path.join(${JSON.stringify(graph)}, 'delivery-state.json');
-      const metaFile = path.join(${JSON.stringify(graph)}, 'delivery-state-meta.json');
+      const graphDir = ${JSON.stringify(graph)};
+      const stateFile = path.join(graphDir, 'delivery-state.json');
+      const metaFile = path.join(graphDir, 'delivery-state-meta.json');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
       const id = ${JSON.stringify(a)};
@@ -1492,6 +1494,8 @@ function checks() {
       meta.binding.observation_digest = digest(meta.observation_projection);
       fs.writeFileSync(stateFile, stateBody);
       fs.writeFileSync(metaFile, JSON.stringify(meta));
+      const store = createGraphRunStore(graphDir);
+      if (!store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graphDir))) process.exit(1);
       fs.unlinkSync(race);
       return write(${JSON.stringify(JSON.stringify([cancelRow('2020-01-01T00:00:00Z')]))});
     }

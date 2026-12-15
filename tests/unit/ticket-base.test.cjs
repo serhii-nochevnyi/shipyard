@@ -284,6 +284,22 @@ test('strict preparation pins an independently confirmed same-phase landing carr
   assert.deepEqual(result.proof.carrier, value.authority.handoff.carrier);
 });
 
+test('legacy create selects a committed carrier before inspecting its local tracking ref', () => {
+  const value = boundFixture(true);
+  const { handoff, ...authority } = value.authority;
+  const input = { ticket: CHILD, requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+    graphDir: GRAPH_DIR, authority: { ...authority, legacyPublication: true }, forCreate: true };
+  const selected = resolveTicketBase(input);
+  assert.equal(selected.oid, CARRIER_HEAD);
+  assert.equal(selected.proof.landingOid, LANDING);
+  assert.deepEqual(selected.proof.carrier, handoff.carrier);
+  assert.throws(() => resolveTicketBase({ ...input, forCreate: false, git: { resolveRef: () => HEAD } }),
+    { code: 'BASE_REF_MISMATCH' });
+  assert.throws(() => resolveTicketBase({ ...input, authority }), { code: 'BASE_PROOF_REQUIRED' });
+  value.state[CARRIER].pr_binding.repo = 'other/shipyard';
+  assert.throws(() => resolveTicketBase(input), { code: 'BASE_PROOF_REQUIRED' });
+});
+
 test('strict preparation retains the local root base for a foreign dependency', () => {
   const value = boundFixture();
   value.graph.tickets[PARENT].repo = 'other/shipyard';
