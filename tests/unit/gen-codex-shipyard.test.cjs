@@ -189,15 +189,22 @@ test('checked-in marketplace package matches a fresh build', () => withFixture({
 
 test('CI observation joins one current provider job to the live PR check', () => withFixture({}, async f => {
   const worktree = fs.realpathSync(f.proj);
+  const globalConfig = path.join(f.dir, 'fixture-global.gitconfig');
+  write(globalConfig, '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = nonexistent-fixture-signer\n');
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_AUTHOR_NAME: 'Provider Fixture', GIT_AUTHOR_EMAIL: 'provider@example.test',
+    GIT_COMMITTER_NAME: 'Fixture Committer', GIT_COMMITTER_EMAIL: 'committer@example.test' };
   const git = (...args) => {
-    const run = spawnSync('git', args, { cwd: worktree, encoding: 'utf8' });
+    const run = spawnSync('git', args, { cwd: worktree, encoding: 'utf8', env: gitEnv });
     assert.strictEqual(run.status, 0, run.stderr);
     return run.stdout.trim();
   };
   git('init', '-q', '-b', 'main');
   git('remote', 'add', 'origin', 'https://github.com/example/project.git');
-  git('commit', '-qm', 'Fixture', '--allow-empty');
+  git('commit', '-qm', 'Fixture', '--allow-empty', '--no-gpg-sign');
   const head = git('rev-parse', 'HEAD');
+  assert.strictEqual(git('show', '-s', '--format=%an <%ae>%n%cn <%ce>%n%G?', head),
+    'Provider Fixture <provider@example.test>\nFixture Committer <committer@example.test>\nN');
   const branch = 'ticket/T-01-01';
   git('checkout', '-qb', branch);
   const plan = '.planning/PLAN.md';
