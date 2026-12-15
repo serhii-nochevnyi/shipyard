@@ -733,6 +733,25 @@ test('pre-dispatch recovery accepts only release of the original claim with no n
   assert.equal(h.verifications.length, 0);
 });
 
+test('a terminal outer dispatch can release the original claim with positive no-launch settlement', async () => {
+  const original = action('launch_successor', { epoch: EPOCH - 1 });
+  original.attempt.process_group = 'outer-group';
+  const outstanding = recovery(original, 'outer_no_spawn', { claim_sha256: 'a'.repeat(64) });
+  const h = harness({ snapshot: { unresolved: [outstanding], eligible: [work(action('launch_successor'))] } });
+  const released = { claim_sha256: outstanding.claim_sha256,
+    evidence: evidence('owner_quiescence', 'local_quiescence', 'disposition', 'claim_released') };
+  for (const mismatch of [{ kind: 'applied' }, { local_effects_quiescent: false },
+    { lineage: { ...original.attempt, native_dispatch_id: 'uncertain-native' } }]) {
+    h.ports.reconcile = context => disposition(context, { ...released, ...mismatch });
+    assert.equal((await h.iterate()).kind, 'effect_uncertain');
+  }
+  h.ports.reconcile = context => disposition(context, released);
+  const result = await h.iterate();
+  assert.equal(result.kind, 'verified');
+  assert.deepEqual(result.progress, { kind: 'released', lineage: original.attempt });
+  assert.equal(h.requests.length, 0);
+});
+
 test('post-spawn death holds missing process and receipt lineage then reuses authenticated linkage', async (t) => {
   const launch = action('launch_successor', { epoch: EPOCH - 1 });
   const linked = { ...launch.attempt, process_group: 'fixture-process-group', run_id: 'fixture-run',
