@@ -483,6 +483,11 @@ function fixtureMain(dir) {
       });
       return { ok: true, publication: 'committed', quiescent: true };
     } };
+    function pauseBeforeInterrupt() {
+      fs.writeFileSync(path.join(dir, 'interrupt-ready-' + process.pid), '');
+      // @invariant: Freeze the worker outside store locks until the test kills its process group.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+    }
     const claimScenario = scenario().recoverClaim;
     if (claimScenario) {
       const { stage, claim, dispatch } = claimScenario;
@@ -491,7 +496,7 @@ function fixtureMain(dir) {
       const base = { base: 'epic/57', ref: 'refs/remotes/origin/epic/57', oid: oid('b') };
       const plan = sha('c');
       const store = path.join(dir, 'outer');
-      const current = row => row.checkpoint.recovery.admission.attempts[claim];
+      const current = row => row.checkpoint.recovery.admission?.attempts[claim];
       let challengeStage;
       const actual = runtime.productionRuntime(info, controller, grant, {
         executor: true, sync,
@@ -576,15 +581,18 @@ function fixtureMain(dir) {
           statusOnce: (id, options) => dispatcher.statusOnce(id, { ...options, stateDir: store }),
         },
       });
-      return { ...actual, probe: () => ({}), inventory };
+      return {
+        ...actual, probe: () => ({}), inventory,
+        wait(context) {
+          const entry = current(controller.read());
+          const retained = stage === 'linked' ? entry?.dispatch_id === dispatch : entry?.status === stage;
+          if (context.binding.epoch === 0 && retained) return pauseBeforeInterrupt();
+          return actual.wait(context);
+        },
+      };
     }
     const observed = (fields, facts) => ({ kind: 'ready',
       evidence: Object.fromEntries(fields.map(key => [key, 'fixture-exact-observation'])), facts });
-    function pauseBeforeInterrupt() {
-      fs.writeFileSync(path.join(dir, 'interrupt-ready-' + process.pid), '');
-      // @invariant: Freeze the worker outside store locks until the test kills its process group.
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
-    }
     return runtime.driveRuntime(info, {
       owner: controller.read, inventory,
       wait({ deadline }) {
@@ -718,7 +726,13 @@ if (require.main === module) {
       assert.equal(started.kind, 'started', JSON.stringify(started));
       const state = () => readState(f.dir, 57);
       const entry = () => state()?.checkpoint.recovery.admission?.attempts?.[claim];
-      const original = await until(() => (stage === 'linked' ? entry()?.dispatch_id === dispatch : entry()?.status === stage) && entry());
+      await until(() => fs.existsSync(path.join(f.dir, 'interrupt-ready-' + started.owner.pid)));
+      const original = entry();
+      if (stage === 'linked') assert.equal(original.dispatch_id, dispatch);
+      else assert.equal(original.status, stage);
+      for (const store of ['locks-57', 'runs-57']) {
+        assert.equal(fs.existsSync(path.join(f.dir, store, '.locks', 'runs.lock')), false, store);
+      }
       process.kill(-started.owner.pid, 'SIGKILL');
       await until(async () => (await call(f, 'status')).owner?.state === 'dead');
       await delay(Math.max(0, state().owner.expires_at - Date.now() + 15));
