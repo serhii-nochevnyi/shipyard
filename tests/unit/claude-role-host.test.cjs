@@ -1345,7 +1345,9 @@ test('integrator refuses a stale local base when refreshing origin fails', async
 test('arch-review refuses a fetch failure even when the local base already matches the expected oid', async () => {
   const fixture = setupRepository('arch-review');
   try {
-    git(fixture.root, ['remote', 'add', 'origin', path.join(fixture.root, 'missing-remote.git')]);
+    const remote = path.join(git(fixture.root, ['rev-parse', '--absolute-git-dir']), 'empty-remote.git');
+    git(fixture.root, ['init', '--bare', remote]);
+    git(fixture.root, ['remote', 'add', 'origin', remote]);
     const options = hostOptions(fixture);
     options.refreshGit = true;
     await assert.rejects(createClaudeRoleHost(options).run(request(fixture)), /cannot refresh live base branch/);

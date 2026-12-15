@@ -1124,7 +1124,7 @@ const FIX_TICKET_SCHEMA = Object.freeze({
   },
 });
 
-function roleOutputSchema(role) {
+function roleOutputSchema(role, epicGuard = false) {
   if (role === 'code-review') {
     const schema = roleOutputSchema('arch-review');
     schema.properties.review_contract.const = require('./codex-arch-review-context.cjs').CODE_REVIEW_CONTRACT;
@@ -1174,10 +1174,10 @@ function roleOutputSchema(role) {
     head: { type: 'string' }, head_tree: { type: 'string' },
     performed: { type: 'array', items: SENTINEL_DUTY_SCHEMA('performed') },
     refused: { type: 'array', items: SENTINEL_DUTY_SCHEMA('refused') },
-    requested_duties: { type: 'array', maxItems: 32, items: {
+    ...(epicGuard && { requested_duties: { type: 'array', maxItems: 32, items: {
       type: 'object', additionalProperties: false, required: ['ticket', 'duty'],
       properties: { ticket: { type: 'string' }, duty: { type: 'string' }, evidence: { type: 'string', maxLength: 1024 } },
-    } },
+    } } }),
     summary: { type: 'string' },
   });
   return { type: 'object', properties,
@@ -1347,7 +1347,8 @@ function buildBoundary(prepared, runtime, dispatchId, ownerId, options) {
         const child = await runtime.agent(prepared.prompt, {
           model: selection.model,
           effort: selection.effort,
-          schema: prepared.part ? require('./code-review-core.cjs').PART_SCHEMA : roleOutputSchema(prepared.role),
+          schema: prepared.part ? require('./code-review-core.cjs').PART_SCHEMA
+            : roleOutputSchema(prepared.role, prepared.epic?.kind === 'guard'),
           ...(prepared.readOnlySmoke ? { readOnly: true } : {}),
         });
         launched = child;
