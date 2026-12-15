@@ -1335,7 +1335,8 @@ test('scoped epic arm governs the ordinary installed Stop session payload', () =
   const graph = fs.realpathSync(path.join(phase, '.planning', 'graph'));
   const scripts = path.dirname(SCRIPT);
   const { bindEpic, bindEffectTarget } = require(path.join(scripts, 'run-controller.cjs'));
-  const { digest } = require(path.join(scripts, 'wait-events.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { digest, publicationHead } = require(path.join(scripts, 'wait-events.cjs'));
   const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
   const preload = path.join(root, 'test-authority.cjs');
   fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(root)} });`);
@@ -1371,6 +1372,7 @@ test('scoped epic arm governs the ordinary installed Stop session payload', () =
     { cwd: main, env: { ...process.env, ...env }, encoding: 'utf8' });
     assert.equal(arm.status, 0, arm.stderr);
     const stop = (payload = {}, extra = {}) => runIn(main, { session_id, ...payload }, { ...env, ...extra }, false, hook);
+    const store = createGraphRunStore(graph);
     let generation = 0;
     const publish = (status, otherStatus = 'pending') => {
       generation++;
@@ -1389,6 +1391,7 @@ test('scoped epic arm governs the ordinary installed Stop session payload', () =
         observation_projection: observation, binding: { schema_version: 1, observation_generation: generation,
           state_digest: digest(state), front_digest: digest(front), observation_digest: digest(observation) },
       }));
+      assert.equal(store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graph)), true);
     };
     publish('pr-open');
     const waiting = stop();
