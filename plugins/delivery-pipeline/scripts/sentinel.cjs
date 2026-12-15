@@ -53,7 +53,7 @@ const { classify, runIdOf, stateBucket, unavailableNote, CHECK_FIELDS } = requir
 const {
   needsHuman, checkpointParentOf: checkpointParentIn, noCiHold, NO_CI_WHY,
   reviewStandsAlone, REVIEW_STANDS_WHY, baseMoved, baseMergeWhy, dependencyDigest,
-  authenticateEpicBinding, graphEpicRecords, readEpicView, requiresEpicBinding,
+  authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding,
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
 const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent } = require('./run-controller.cjs');
@@ -153,6 +153,7 @@ const epicReference = argv.includes('--epic-binding') ? valueFlag('epic-binding'
 let epicBinding;
 let epicScope;
 let owner;
+let upgradedLegacy = false;
 let epicView;
 let tickets;
 let state;
@@ -168,16 +169,18 @@ if (cmd !== 'legacy-retarget') try {
     if (observing) {
       owner = controller.attachEpic(GRAPH_DIR, epicReference, { publication: true });
       epicBinding = owner;
-    } else epicBinding = authenticateEpicBinding(GRAPH_DIR, epicReference);
+    } else epicBinding = authenticateEpicObserver(GRAPH_DIR, epicReference);
     if (argv.includes('--epic-binding') && process.env.SHIPYARD_EPIC_BINDING) {
       const inherited = observing
         ? controller.attachEpic(GRAPH_DIR, process.env.SHIPYARD_EPIC_BINDING, { publication: true })
-        : authenticateEpicBinding(GRAPH_DIR, process.env.SHIPYARD_EPIC_BINDING);
-      if (inherited.lease_id !== epicBinding.lease_id) throw new Error('conflicting epic bindings');
+        : authenticateEpicObserver(GRAPH_DIR, process.env.SHIPYARD_EPIC_BINDING);
+      if (digest(inherited) !== digest(epicBinding)) throw new Error('conflicting epic bindings');
     }
     epicScope = bindEpic({ graphDir: GRAPH_DIR, phase: epicBinding.phase });
-    if (observing && controller.readEpic(epicScope).mode !== 'active') {
-      epicView = { authorizedIds: controller.readEpic(epicScope).membership,
+    const stored = controller.readEpic(epicScope);
+    upgradedLegacy = stored.mode === 'legacy' && stored.restart?.stage === 'complete';
+    if (observing && stored.mode !== 'active' && !upgradedLegacy) {
+      epicView = { authorizedIds: stored.membership,
         front: { parked: { blocked: [] }, actionable: {} } };
       state = readJson(STATE, 'the delivery state');
       ledger = readLedger(GRAPH_DIR).entries;
@@ -193,7 +196,9 @@ if (cmd !== 'legacy-retarget') try {
       tickets = projection.tickets;
       state = epicView.state;
       ledger = readLedger(GRAPH_DIR).entries;
-      if (['merge', 'act'].includes(cmd) && !dryRun && !owner) owner = controller.attachEpic(GRAPH_DIR, epicBinding);
+      if (['merge', 'act'].includes(cmd) && !dryRun && !owner) {
+        owner = controller.attachEpic(GRAPH_DIR, epicBinding, { publication: upgradedLegacy });
+      }
     }
   } else {
     state = readJson(STATE, 'the delivery state');
@@ -581,7 +586,7 @@ async function epicReceived({ t, pr, repo, epic, ticket, handoff }) {
       const authorize = () => {
         const observed = handoffOf(ticket);
         const live = exactPr(handoff.repository, handoff.parent.number);
-        if (controller.assertTargetOwner(owner, effectTarget(live, ticket)).mode !== 'active'
+        if (!effectAuthority(live, ticket)
             || observed?.intentId !== handoff.intentId || observed.epic !== epic
             || observed.landingOid !== handoff.landingOid || live.state !== 'MERGED'
             || !sameSubject(live, handoff.parent, handoff.target) || live.mergeCommit?.oid !== observed.landingOid) {
@@ -746,7 +751,7 @@ function journal(rec, once = false) {
     })) return;
     const append = () => fs.appendFileSync(JOURNAL, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n');
     if (owner) controller.updateEpic(owner, (_checkpoint, epic) => {
-      if (epic.mode !== 'active' || !epic.membership.includes(rec.ticket)) throw new Error('the Sentinel journal duty was fenced');
+      if (!currentMode(epic) || !epic.membership.includes(rec.ticket)) throw new Error('the Sentinel journal duty was fenced');
       append();
     });
     else append();
@@ -759,7 +764,8 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
   function current() {
     const row = exactPr(live.repo, pr);
     if (row.state !== 'OPEN' || row.headRefOid !== head
-        || row.headRefName !== live.headRefName || row.baseRefName !== live.baseRefName) {
+        || row.headRefName !== live.headRefName || row.baseRefName !== live.baseRefName
+        || upgradedLegacy && row.baseRefOid !== live.baseRefOid) {
       throw new Error('the PR changed before review reconsideration');
     }
     return row;
@@ -771,6 +777,7 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
   }
   if (owner) {
     current();
+    if (upgradedLegacy) effectAuthority(live, ticket);
     const existing = controller.readEffect(owner, intentId).claim;
     if (existing?.status === 'settled') return { already: true, confirmed: true };
     if (existing?.status === 'linked') {
@@ -789,6 +796,7 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
     if (attempts().length) return { error: 'an earlier review request has no protected receipt' };
     if (!effectAttempt(intentId, effectTarget(live, ticket), {
       action: 'review-rerequest', head, base: live.baseRefName,
+      details: { ticket, ...(upgradedLegacy ? { base_oid: live.baseRefOid } : {}) },
     }, () => Boolean(current()))) return { error: 'the review request reservation changed' };
   } else assertLegacyPr(live, tickets[ticket]?.branch);
   const reserved = withLock(lockDirFor(ROOT), 'state', () => {
@@ -798,7 +806,7 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
       ts: new Date().toISOString(), event: 'review_rerequest_attempt', ticket, pr, head, ...(owner ? { intent_id: intentId } : {}),
     }) + '\n');
     if (owner) controller.updateEpic(owner, (_checkpoint, epic) => {
-      if (epic.mode !== 'active' || !epic.membership.includes(ticket)) throw new Error('the review journal duty was fenced');
+      if (!currentMode(epic) || !epic.membership.includes(ticket)) throw new Error('the review journal duty was fenced');
       write();
     });
     else write();
@@ -1073,9 +1081,25 @@ function knownPr(id, repo) {
   return pr;
 }
 
-function effectTarget(pr, id) {
+function effectTarget(pr, id, destination) {
   return bindRemotePrTarget({ repo: pr.repo, number: pr.number, branch: pr.headRefName,
-    ...(id ? { ticket: id, canonicalBranch: tickets[id].branch } : {}) });
+    ...(id ? { ticket: id, canonicalBranch: tickets[id].branch } : {}),
+    ...(upgradedLegacy ? { relatedBranches: [pr.baseRefName, destination].filter(Boolean) } : {}) });
+}
+
+function currentMode(epic) {
+  return epic.mode === 'active' || upgradedLegacy && epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+}
+
+function effectAuthority(pr, id, destination) {
+  if (upgradedLegacy) {
+    const checkout = localCheckout(pr.repo, id);
+    if (!checkout || require('./lock.cjs').gitGuardStatus(checkout).mode !== 'active') {
+      throw new Error('the legacy PR requires its upgraded repository guard');
+    }
+    return controller.assertPrEffectOwner(owner, effectTarget(pr, id, destination));
+  }
+  return controller.assertTargetOwner(owner, effectTarget(pr, id)).mode === 'active';
 }
 
 function assertLegacyPr(pr, canonicalBranch, destination, { includeOutstanding = true } = {}) {
@@ -1112,14 +1136,14 @@ function handoffOf(id) {
 
 function handoffCheckpoint() {
   const epic = controller.readEpic(epicScope);
-  if (epic.mode !== 'active' || epic.owner?.expires_at <= Date.now() || epic.owner?.epoch !== epicBinding.epoch
+  if (!currentMode(epic) || epic.owner?.expires_at <= Date.now() || epic.owner?.epoch !== epicBinding.epoch
       || epic.owner.lease_id !== epicBinding.lease_id) throw new Error('the Sentinel epic view was fenced');
   return epic.checkpoint.handoff;
 }
 
 function writeHandoff(id, intentId, update) {
   return controller.updateEpic(owner, (cp, epic) => {
-    if (epic.mode !== 'active' || !epic.membership.includes(id)) throw new Error('the ticket is outside the active epic');
+    if (!currentMode(epic) || !epic.membership.includes(id)) throw new Error('the ticket is outside the current epic');
     const current = cp.handoff[id];
     if (current && current.intentId !== intentId) throw new Error('the merge handoff belongs to a different PR identity');
     cp.handoff[id] = update(current);
@@ -1132,12 +1156,41 @@ function sameSubject(pr, subject, base) {
 }
 
 function effectAttempt(id, target, request, confirm) {
+  if (upgradedLegacy) controller.assertPrEffectOwner(owner, target);
   let { claim } = controller.readEffect(owner, id);
   if (!claim) {
     ({ claim } = controller.reserveEffect(owner, { ...request, intentId: id, target, resumePrepared: true }));
   }
   if (claim.status !== 'reserved' || !confirm()) return false;
   return controller.linkEffect(owner, id, { resumeReserved: true }).granted;
+}
+
+async function submitPrEffect(effect, id, args, current, expected, destination) {
+  if (!upgradedLegacy) return gh(args, { tolerate: true });
+  const env = { ...gitEnv, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
+  try {
+    return await runEffectCommand('gh', args, { cwd: ROOT, env, authorize(group) {
+      const live = current();
+      if (live.state !== 'OPEN' || !sameSubject(live, expected, expected.base)
+          || expected.baseOid && live.baseRefOid !== expected.baseOid || !effectAuthority(live, id, destination)) {
+        throw new Error('the live head, base or owner changed after reservation');
+      }
+      const { claim, local } = controller.readEffect(owner, effect);
+      if (claim?.status !== 'linked' || local?.status !== 'linked' || claim.fingerprint !== local.fingerprint
+          || claim.submission_epoch !== owner.epoch || claim.submitter_pid !== process.pid) {
+        throw new Error('the PR submitter lacks the original reservation');
+      }
+      controller.updateEpic(owner, (cp, epic) => {
+        if (!currentMode(epic) || !epic.membership.includes(id)) throw new Error('the PR effect owner changed');
+        cp.recovery.sentinel_actions ??= {};
+        if (cp.recovery.sentinel_actions[effect]) throw new Error('the PR effect already has a runner');
+        cp.recovery.sentinel_actions[effect] = { group, pid: process.pid, epoch: owner.epoch };
+      });
+    } });
+  } catch (error) {
+    return { error: error.stderr?.trim() || error.message };
+  }
 }
 
 function settleObservedEffect(id, evidence) {
@@ -1148,6 +1201,8 @@ function settleObservedEffect(id, evidence) {
       && processIsPresent(claim.submitter_pid)) {
     throw new Error('the process that submitted the PR effect is still active');
   }
+  const runner = controller.readEpic(epicScope).checkpoint.recovery.sentinel_actions?.[id];
+  if (runner?.group && effectProcessPresent(-runner.group)) throw new Error('the PR submitter still has live descendants');
   const disposition = claim ? 'applied' : 'not_applied';
   effectEvidence.set(id, { disposition, evidence, owner_quiescent: true });
   try { controller.settleEffect(owner, id); }
@@ -1252,13 +1307,14 @@ function childInventory(id, handoff) {
     const formerBase = prior?.formerBase || (live.baseRefName === target ? parent.branch : live.baseRefName);
     if (live.baseRefName !== target && live.baseRefName !== formerBase) throw new Error(`${child} has a different former base`);
     inventory[child] = { number: live.number, branch: live.headRefName, headOid: live.headRefOid, formerBase,
+      ...(upgradedLegacy && live.baseRefName === formerBase ? { formerBaseOid: live.baseRefOid } : {}),
       intentId: prior?.intentId || `retarget-${digest([handoff.intentId, child, live.number, live.headRefOid, formerBase])}`,
       status: prior?.status === 'absent' || !prior ? 'pending' : prior.status, observedBase: live.baseRefName };
   }
   return inventory;
 }
 
-function verifyChild(id, child, handoff, res) {
+async function verifyChild(id, child, handoff, res) {
   const { repository: repo, target } = handoff;
   const entry = handoff.children[child];
   if (entry.status === 'absent') return;
@@ -1269,19 +1325,25 @@ function verifyChild(id, child, handoff, res) {
   }
   if (live.baseRefName !== target) {
     if (entry.status === 'verified') throw new Error(`${child} moved after its child retarget was verified`);
-    const grant = effectAttempt(entry.intentId, effectTarget(live, child), {
+    if (upgradedLegacy) effectAuthority(live, child, target);
+    const formerBaseOid = entry.formerBaseOid || live.baseRefOid;
+    const grant = effectAttempt(entry.intentId, effectTarget(live, child, target), {
       action: 'retarget', head: live.headRefOid, base: entry.formerBase,
-      details: { parentIntentId: handoff.intentId, destination: target },
+      details: { ticket: child, parentIntentId: handoff.intentId, destination: target,
+        ...(upgradedLegacy ? { base_oid: formerBaseOid } : {}) },
     }, () => {
       const current = exactPr(repo, entry.number);
       if (current.state === 'OPEN' && sameSubject(current, entry, target)) return false;
-      if (current.state !== 'OPEN' || !sameSubject(current, entry, entry.formerBase)) {
+      if (current.state !== 'OPEN' || !sameSubject(current, entry, entry.formerBase)
+          || upgradedLegacy && current.baseRefOid !== formerBaseOid) {
         throw new Error(`${child} changed before its reserved retarget`);
       }
       return true;
     });
     if (grant) {
-      const edit = gh(['pr', 'edit', String(entry.number), '--repo', `github.com/${repo}`, '--base', target], { tolerate: true });
+      const args = ['pr', 'edit', String(entry.number), '--repo', `github.com/${repo}`, '--base', target];
+      const edit = await submitPrEffect(entry.intentId, child, args, () => exactPr(repo, entry.number),
+        { ...entry, base: entry.formerBase, ...(upgradedLegacy ? { baseOid: formerBaseOid } : {}) }, target);
       writeHandoff(id, handoff.intentId, current => {
         const row = current.children[child];
         if (row.status !== 'verified') row.status = typeof edit === 'string' ? 'submitted' : 'uncertain';
@@ -1294,6 +1356,7 @@ function verifyChild(id, child, handoff, res) {
     }
     if (grant) res.retargeted.push({ ticket: child, pr: live.number, base: target, ok: true, from: 'live' });
   }
+  if (upgradedLegacy) effectAuthority(live, child, target);
   settleObservedEffect(entry.intentId, { repo, number: live.number, head: live.headRefOid, base: live.baseRefName });
   writeHandoff(id, handoff.intentId, current => {
     current.children[child] = { ...current.children[child], status: 'verified', observedBase: target };
@@ -1310,7 +1373,8 @@ function mergeIdentity(id, pr, repo, target) {
   if (pr.state === 'OPEN') stackDestination(id, repo, epic, target);
   const parent = { ticket: id, number: pr.number, branch: pr.headRefName, headOid: pr.headRefOid };
   const intentId = `merge-${digest([repo, epic, parent, target])}`;
-  return { intentId, repository: repo, epic, parent, target, epoch: epicBinding.epoch, status: 'pending', children: {} };
+  return { intentId, repository: repo, epic, parent, target, epoch: epicBinding.epoch, status: 'pending', children: {},
+    ...(upgradedLegacy ? { sourceBaseOid: pr.baseRefOid } : {}) };
 }
 
 async function finishHandoff(id, handoff, pr, res) {
@@ -1341,7 +1405,7 @@ async function finishHandoff(id, handoff, pr, res) {
     }
     return current;
   });
-  for (const child of Object.keys(handoff.children)) verifyChild(id, child, handoff, res);
+  for (const child of Object.keys(handoff.children)) await verifyChild(id, child, handoff, res);
   handoff = handoffOf(id);
   if (handoff.preauthorized) res.preauthorized = true;
   if (handoff.checkpoint) res.checkpoint = handoff.checkpoint;
@@ -1363,7 +1427,7 @@ async function finishHandoff(id, handoff, pr, res) {
     const childBases = Object.fromEntries(Object.entries(current.children).map(([child]) => [child, target]));
     return { ...current, ...finalProof, childBases, reachability, status: 'verified' };
   });
-  const verified = controller.readMergeHandoff(owner, id);
+  const verified = controller.readMergeHandoff(owner, id, undefined, { publication: upgradedLegacy });
   if (!verified) throw new Error('the finished handoff does not have matching authority and child proofs');
   res.cascade = await repairChildren(id, verified);
   res.merged = true;
@@ -1794,7 +1858,7 @@ async function mergeTicket(id, reconcileOnly) {
       if (dryRun) return block('live PR is merged; the merge handoff requires reconciliation');
       if (handoff?.status === 'verified') {
         if (live.mergeCommit?.oid !== handoff.landingOid) return block('the live merge commit differs from the verified handoff');
-        const verified = controller.readMergeHandoff(owner, id);
+        const verified = controller.readMergeHandoff(owner, id, undefined, { publication: upgradedLegacy });
         if (verified) {
           const cascade = await repairChildren(id, verified);
           return { ...res, pr: live.number, merged: true, base: verified.target, cascade,
@@ -1802,6 +1866,7 @@ async function mergeTicket(id, reconcileOnly) {
         }
       }
       const intent = handoff || mergeIdentity(id, live, repository, target);
+      if (upgradedLegacy) effectAuthority(live, id);
       controller.protectEpicTargets(owner, [effectTarget(live, id)]);
       handoff = writeHandoff(id, intent.intentId, current => current || intent);
       res.pr = live.number;
@@ -2014,7 +2079,7 @@ async function mergeTicket(id, reconcileOnly) {
         const reason = `stale bot approval remains after one re-request on this head — ${remedy}`;
         if (owner) {
           controller.updateEpic(owner, (cp, epic) => {
-            if (epic.mode !== 'active' || !epic.membership.includes(id)) throw new Error('the ticket is outside the active epic');
+            if (!currentMode(epic) || !epic.membership.includes(id)) throw new Error('the ticket is outside the current epic');
             cp.parks[id] = { reason, head_sha: pr.headRefOid };
           });
         } else if (!ESCALATED[id]) {
@@ -2063,17 +2128,23 @@ async function mergeTicket(id, reconcileOnly) {
     const intent = handoff || { ...mergeIdentity(id, live, repo, pr.baseRefName),
       ...(res.preauthorized ? { preauthorized: true } : {}), ...(res.checkpoint ? { checkpoint: res.checkpoint } : {}) };
     if (!sameSubject(current, intent.parent, intent.target)) return block('the live PR changed before merge submission');
+    if (upgradedLegacy) effectAuthority(current, id);
     controller.protectEpicTargets(owner, [effectTarget(current, id)]);
     handoff = writeHandoff(id, intent.intentId, prior => prior || intent);
     if (current.state === 'OPEN' && effectAttempt(intent.intentId, effectTarget(current, id), {
-      action: 'merge', head: intent.parent.headOid, base: intent.target, details: { ticket: id, epic: intent.epic },
+      action: 'merge', head: intent.parent.headOid, base: intent.target,
+      details: { ticket: id, epic: intent.epic, ...(upgradedLegacy ? { base_oid: intent.sourceBaseOid } : {}) },
     }, () => {
       const observed = exactPr(repo, s.pr);
-      if (!sameSubject(observed, intent.parent, intent.target)) throw new Error('the live PR changed before its reserved merge');
+      if (!sameSubject(observed, intent.parent, intent.target)
+          || upgradedLegacy && observed.state === 'OPEN' && observed.baseRefOid !== intent.sourceBaseOid) {
+        throw new Error('the live PR changed before its reserved merge');
+      }
       return observed.state === 'OPEN';
     })) {
-      const out = gh(['pr', 'merge', String(s.pr), '--repo', `github.com/${repo}`, '--squash', '--match-head-commit', intent.parent.headOid],
-        { tolerate: true });
+      const out = await submitPrEffect(intent.intentId, id,
+        ['pr', 'merge', String(s.pr), '--repo', `github.com/${repo}`, '--squash', '--match-head-commit', intent.parent.headOid],
+        () => exactPr(repo, s.pr), { ...intent.parent, base: intent.target, baseOid: intent.sourceBaseOid });
       handoff = writeHandoff(id, intent.intentId, current => current.status === 'verified' ? current : {
         ...current, status: typeof out === 'string' ? 'submitted' : 'uncertain',
         submission: typeof out === 'string' ? 'acknowledged' : 'ambiguous',
@@ -2309,11 +2380,12 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
   const before = evidence(claim?.operation.details);
   const observe = () => {
     const live = exactPr(repo, number);
-    if (live.state !== 'OPEN' || !sameSubject(live, { number, branch, headOid: head }, base)) {
+    if (live.state !== 'OPEN' || !sameSubject(live, { number, branch, headOid: head }, base)
+        || upgradedLegacy && live.baseRefOid !== (claim?.operation.details.base_oid || pr.baseRefOid)) {
       throw new Error('the live PR moved during the reserved Sentinel action');
     }
     if (owner) {
-      if (controller.assertTargetOwner(owner, target).mode !== 'active') throw new Error('the epic is draining');
+      if (!effectAuthority(live, id)) throw new Error('the epic is draining');
     } else assertLegacyPr(live, tickets[id].branch, undefined, { includeOutstanding: !claim });
     return evidence(claim?.operation.details || before.details);
   };
@@ -2324,7 +2396,8 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
   if (!claim) {
     if (before.applied) return { applied: true, details: before.details };
     const made = controller.reserveEffect(reference, { intentId: effect, target, action: `sentinel-${action}`, head, base,
-      details: { ticket: id, submitter_pid: process.pid, ...before.details } });
+      details: { ticket: id, submitter_pid: process.pid, ...before.details,
+        ...(upgradedLegacy ? { base_oid: pr.baseRefOid } : {}) } });
     if (!made.created || owner && !controller.linkEffect(owner, effect).granted) throw new Error('the Sentinel action is already reserved');
     claim = controller.readEffect(reference, effect).claim;
     const env = { ...gitEnv, GH_HOST: 'github.com' };
@@ -2334,7 +2407,7 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
       authorize(group) {
         if (observe().applied) throw new Error('the action changed before submission; reconcile it');
         if (owner) controller.updateEpic(owner, (cp, epic) => {
-          if (epic.mode !== 'active') throw new Error('the epic is draining');
+          if (!currentMode(epic)) throw new Error('the epic is draining');
           cp.recovery.sentinel_actions ??= {};
           if (cp.recovery.sentinel_actions[effect]) throw new Error('the action already has an attributed runner');
           cp.recovery.sentinel_actions[effect] = { group, pid: process.pid, epoch: owner.epoch };
@@ -2387,7 +2460,7 @@ async function act(id, action) {
     const worktree = registeredCheckout(repo, id, pr.headRefName);
     if (!worktree) throw new Error('the ticket branch has no verified worktree');
     const parent = tickets[id].primary_parent;
-    const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id);
+    const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id, { publication: upgradedLegacy });
     let duty = valueFlag('duty');
     if (owner && !duty && !handoff) {
       if (action !== 'base-merge' || !['base-merge', 'ci-fix'].includes(item?.action)) throw new Error('repair requires the exact durable duty');

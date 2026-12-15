@@ -202,7 +202,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const runWaker = require('./run-waker.cjs');
 const { readMarker } = require('./stop-gate-arm.cjs');
-const { authenticateEpicBinding, readEpicView, requiresEpicBinding } = require('./front.cjs');
+const { authenticateEpicObserver, readEpicView, requiresEpicBinding } = require('./front.cjs');
 const { repositoryIdentity } = require('./architecture-target.cjs');
 
 // Older than this and the front no longer describes the board as it stands.
@@ -540,11 +540,11 @@ if (epicMarker) {
         throw new Error('a graph selector conflicts with the persisted epic marker');
       }
     }
-    const binding = authenticateEpicBinding(board, scopedMarker.epic_binding);
+    const binding = authenticateEpicObserver(board, scopedMarker.epic_binding);
     if (binding.repository !== repositoryIdentity(cwd)) throw new Error('the epic marker names another repository');
     for (const selector of [payload.epic_binding, process.env.SHIPYARD_EPIC_BINDING]) {
       if (selector == null || selector === '') continue;
-      const selected = authenticateEpicBinding(board, selector);
+      const selected = authenticateEpicObserver(board, selector);
       if (selected.phase !== binding.phase || selected.lease_id !== binding.lease_id) {
         throw new Error('an epic selector conflicts with the persisted epic marker');
       }
@@ -558,7 +558,7 @@ if (epicMarker) {
       front: { ...scopedEpicView.front, scope_tickets: scopedEpicView.observedIds, scope_fingerprint: scopedEpicView.relevantDigest } }];
   } catch (error) { pendingScope(error.message); }
 } else if (process.env.SHIPYARD_EPIC_BINDING || payload.epic_binding != null) {
-  pendingScope('an authenticated session marker is required for independent epic delivery');
+  pendingScope('an authenticated session marker is required for a bound epic');
 } else if (scopedMode) {
   if (!requestedRunId) pendingScope('run_id is missing from the stop payload');
   let scoped;

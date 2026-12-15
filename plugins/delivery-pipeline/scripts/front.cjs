@@ -1706,7 +1706,7 @@ const { repositoryIdentity } = require('./architecture-target.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey: storeEpicKey, digest } = require('./run-store.cjs');
 const { normalizeTicketId, samePhase, projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
-const { readPublished } = require('./wait-events.cjs');
+const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
 const epicBindings = new WeakMap();
 
 function epicError(code, reason) {
@@ -1730,7 +1730,8 @@ function graphEpicRecords(graphDir) {
 }
 
 function requiresEpicBinding(graphDir, { includeWorktrees = false } = {}) {
-  if (graphEpicRecords(graphDir).some(record => record.requested_mode || record.mode !== 'legacy')) return true;
+  if (graphEpicRecords(graphDir).some(record => record.requested_mode || record.mode !== 'legacy'
+      || record.restart?.stage === 'complete')) return true;
   let repository;
   try { repository = repositoryIdentity(graphDir); }
   catch { return false; }
@@ -1740,18 +1741,23 @@ function requiresEpicBinding(graphDir, { includeWorktrees = false } = {}) {
 }
 
 function checkEpicOwner(context, records, now = Date.now()) {
-  const { reference, key } = context;
+  const { reference, key, observer } = context;
   const record = records[key];
   const owner = record?.owner;
-  if (!owner || record.requested_mode || record.mode !== 'active'
+  const legacy = observer && record?.mode === 'legacy' && record.restart?.stage === 'complete';
+  if (!owner || record.requested_mode || record.restart && record.restart.stage !== 'complete'
+      || (record.mode !== 'active' && !legacy)
       || owner.epoch !== reference.epoch || owner.lease_id !== reference.lease_id
       || owner.heartbeat_at > now || owner.expires_at <= now) {
-    throw epicError('EPIC_OWNER_REQUIRED', 'the epic binding does not name a current active owner');
+    throw epicError('EPIC_OWNER_REQUIRED', legacy
+      ? 'the epic binding does not name a current upgraded legacy owner'
+      : 'the epic binding does not name a current active owner');
   }
   const shared = createRepositoryEffectStore().read();
   const marker = shared.protections[key];
-  const protectedTargets = new Set(marker?.targets.map(target => digest(target)));
-  if (!marker || marker.epoch !== owner.epoch || marker.lease_id !== owner.lease_id || marker.mode !== record.mode
+  const protectedTargets = new Set((legacy ? marker?.legacy_targets : marker?.targets)?.map(target => digest(target)));
+  if (!marker || marker.epoch !== owner.epoch || marker.lease_id !== owner.lease_id
+      || marker.mode !== 'active' || Boolean(marker.legacy_targets) !== Boolean(legacy)
       || record.targets.some(target => !protectedTargets.has(digest(target)))) {
     throw epicError('EPIC_RECONCILIATION_REQUIRED', 'the epic owner and repository protection disagree');
   }
@@ -1759,6 +1765,14 @@ function checkEpicOwner(context, records, now = Date.now()) {
 }
 
 function authenticateEpicBinding(graphDir, input) {
+  return authenticateEpicReference(graphDir, input, false);
+}
+
+function authenticateEpicObserver(graphDir, input) {
+  return authenticateEpicReference(graphDir, input, true);
+}
+
+function authenticateEpicReference(graphDir, input, observer) {
   let reference = input;
   if (typeof input === 'string') {
     try { reference = JSON.parse(input); }
@@ -1772,8 +1786,9 @@ function authenticateEpicBinding(graphDir, input) {
   }
   const { repository, phase, epoch, lease_id } = reference;
   const canonical = Object.freeze({ repository, graph_dir: graph, phase, epoch, lease_id });
-  const context = { reference: canonical, key: storeEpicKey(canonical), store: createGraphRunStore(graph) };
-  checkEpicOwner(context, context.store.read().epics || {});
+  const context = { reference: canonical, key: storeEpicKey(canonical), store: createGraphRunStore(graph), observer };
+  const { record } = checkEpicOwner(context, context.store.read().epics || {});
+  context.mode = record.mode;
   epicBindings.set(canonical, context);
   return canonical;
 }
@@ -1796,6 +1811,7 @@ function updateEpicWait(epicBinding, watched, update, lockWaitMs) {
   const store = createGraphRunStore(context.reference.graph_dir, { lockWaitMs });
   return store.transact((facts, now) => {
     const { record } = checkEpicOwner(context, facts.epics || {}, now);
+    if (record.mode !== 'active') throw epicError('EPIC_OWNER_REQUIRED', 'legacy observers do not update epic checkpoints');
     if (watched.some(id => !record.membership.includes(id))) {
       throw epicError('EPIC_MEMBERSHIP_MISMATCH', 'the wait update includes an unapproved ticket');
     }
@@ -1803,13 +1819,14 @@ function updateEpicWait(epicBinding, watched, update, lockWaitMs) {
   });
 }
 
-function epicWaitTargets(front, state, scoped = false) {
+function epicWaitTargets(front, state, scoped = false, allowed) {
   const targets = new Map();
   const wanted = [
     ...(front.waiting.ci || []).map(id => ({ id, via: null })),
     ...(front.waiting.parent || []).map(via => ({ id: front.parent_of[via], via })),
   ];
   for (const { id, via } of wanted) {
+    if (allowed && !allowed.has(id)) continue;
     const row = state[id];
     const head = row?.head_sha;
     const repo = row?.pr_binding?.repo || row?.repo || null;
@@ -1829,10 +1846,13 @@ function epicWaitTargets(front, state, scoped = false) {
   return [...targets.values()];
 }
 
-function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
+function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = false } = {}) {
   try {
     const context = epicContext(epicBinding, graphDir);
-    const facts = published === undefined ? readPublished({ graphDir }) : published;
+    const anchor = context.mode === 'legacy' ? context.store.readPublicationHead() : null;
+    const facts = published === undefined
+      ? stateLocked ? require('./wait-events.cjs').readPublishedUnlocked(graphDir) : readPublished({ graphDir })
+      : published;
     if (!facts?.ok) return facts || { ok: false, code: 'RESYNC_REQUIRED', reason: 'committed publication is unavailable' };
     const generatedAt = facts.metadata?.generated_at;
     if (!Number.isFinite(Date.parse(generatedAt || '')) || !facts.observation?.tickets || !facts.state) {
@@ -1840,8 +1860,13 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
     }
     const records = context.store.read().epics || {};
     const { record, shared } = checkEpicOwner(context, records);
+    const legacy = record.mode === 'legacy';
+    if (legacy && (published !== undefined || !matchesPublicationHead(graphDir, anchor))) {
+      throw epicError('RESYNC_REQUIRED', 'the scoped legacy publication is not anchored');
+    }
     const declared = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json'), 'utf8')).tickets;
-    const projection = projectPhaseDependencies(declared, new Set(Object.values(records).filter(epic => epic.mode === 'active')));
+    const active = new Set(Object.values(records).filter(epic => epic.mode === 'active'));
+    const projection = active.size ? projectPhaseDependencies(declared, active) : { tickets: declared, errors: [] };
     if (projection.errors.length) throw epicError('RESYNC_REQUIRED', projection.errors.join('; '));
     const requested = scope === undefined ? null : new Set(scope.map(id => normalizeTicketId(id, record.identity.phase)));
     const authorizedIds = record.membership.map(id => normalizeTicketId(id)).filter(id =>
@@ -1849,8 +1874,8 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
     if (!authorizedIds.length) throw epicError('EPIC_MEMBERSHIP_MISMATCH', 'no approved phase tickets match the requested scope');
     const observed = new Set(authorizedIds);
     for (const id of observed) {
-      for (const dep of projection.tickets[id].depends_on) {
-        if (samePhase(projection.tickets[dep], record.identity)) observed.add(dep);
+      for (const dep of projection.tickets[id].depends_on || []) {
+        if (samePhase(projection.tickets[dep], record.identity) && (!legacy || record.membership.includes(dep))) observed.add(dep);
       }
     }
     const observedIds = [...observed].sort();
@@ -1876,9 +1901,17 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
             || observedRepo && observedRepo.toLowerCase() !== expectedRepo)) {
         throw epicError('EPIC_MEMBERSHIP_MISMATCH', `${id} differs from its approved branch or repository`);
       }
-      if (row.dependency_mode !== 'independent' || row.dependency_epoch !== record.owner.epoch
+      if (row.dependency_mode !== (legacy ? 'legacy' : 'independent')
+          || row.dependency_epoch !== (legacy ? null : record.owner.epoch)
           || row.dependency_digest !== dependencyDigest(projection.tickets[id])) {
         throw epicError('RESYNC_REQUIRED', `${id} needs a publication for its current effective dependencies and owner epoch`);
+      }
+      if (legacy && Object.entries(shared.protections).some(([key, marker]) => key !== context.key
+          && (marker.legacy_targets || marker.targets).some(target => target.repository === member.repository
+            && (target.kind === 'ticket' && target.value === id
+              || target.kind === 'pr' && target.value === row.pr
+              || target.kind === 'ref' && [member.branch, ref(row.pr_branch), ref(row.pr_base), member.epic].includes(target.value))))) {
+        throw epicError('EPIC_MEMBERSHIP_MISMATCH', `${id} has a target registered to another epic`);
       }
     }
     const root = path.resolve(graphDir, '..', '..');
@@ -1894,7 +1927,8 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
     const parks = Object.entries(record.checkpoint.parks).filter(([id, park]) =>
       state[id]?.status !== 'merged' && (!park?.head_sha || park.head_sha === state[id]?.head_sha)
       && (!park?.fingerprint || park.fingerprint === fingerprint(state[id] || {})));
-    const front = computeFront(projection.tickets, state, { ...scheduling,
+    const front = computeFront(projection.tickets, legacy ? facts.state : state, { ...scheduling,
+      ...(legacy ? { dispatched: activeDispatches(root, facts.state) } : {}),
       parked: parks.map(([id]) => id), ownedTickets: authorizedIds });
     const targetKeys = new Set(record.targets.map(target => digest(target)));
     const pendingReruns = Object.entries(shared.reruns || {}).filter(([, claim]) => claim.status === 'claimed'
@@ -1907,11 +1941,12 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
       ...pendingReruns.map(([id]) => id),
     ])].sort();
     if (outstandingEffects.length) front.fixpoint = false;
-    const waitTargets = epicWaitTargets(front, state, true);
+    const waitTargets = epicWaitTargets(front, state, true, legacy ? observed : undefined);
     const relevantObservations = Object.fromEntries(observedIds.map(id => [id, facts.observation.tickets[id]]));
     const { capacity, ...decision } = front;
-    return { ok: true, authorizedIds, observedIds, waitTargets, front, state, outstandingEffects, pendingReruns, generatedAt,
-      ciEstimates: facts.observation.scheduling.ci_estimates || {},
+    const ciEstimates = facts.observation.scheduling.ci_estimates || {};
+    return { ok: true, mode: record.mode, authorizedIds, observedIds, waitTargets, front, state, outstandingEffects, pendingReruns, generatedAt,
+      ciEstimates: Object.fromEntries(observedIds.filter(id => Object.hasOwn(ciEstimates, id)).map(id => [id, ciEstimates[id]])),
       relevantDigest: digest({ decision, waitTargets, relevantObservations, outstandingEffects }) };
   } catch (error) {
     return { ok: false, code: error.code || 'RESYNC_REQUIRED', reason: error.message };
@@ -1919,7 +1954,7 @@ function readEpicView({ graphDir, epicBinding, published, scope } = {}) {
 }
 
 module.exports = {
-  computeFront, readEpicView, authenticateEpicBinding, requiresEpicBinding, graphEpicRecords,
+  computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
   updateEpicWait, epicWaitTargets, dependencyDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
   // reads: one key function, so a phase's epic cannot be filed under one name
@@ -1955,7 +1990,13 @@ if (require.main === module) {
   if (reference || argv.includes('--epic-binding')) {
     try {
       if (value('--run-id') || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
-      const epicBinding = authenticateEpicBinding(dir, reference);
+      const epicBinding = authenticateEpicObserver(dir, reference);
+      if (argv.includes('--epic-binding') && process.env.SHIPYARD_EPIC_BINDING) {
+        const inherited = authenticateEpicObserver(dir, process.env.SHIPYARD_EPIC_BINDING);
+        if (inherited.phase !== epicBinding.phase || inherited.lease_id !== epicBinding.lease_id) {
+          throw new Error('conflicting epic bindings');
+        }
+      }
       const view = readEpicView({ graphDir: dir, epicBinding });
       if (!view.ok) throw new Error(view.reason);
       if (argv.includes('--json')) console.log(JSON.stringify(view.front, null, 2));
@@ -2037,7 +2078,8 @@ if (require.main === module) {
       'state',
       () => {
         const declared = (read('tickets.json') || {}).tickets || {};
-        const records = graphEpicRecords(dir).filter(epic => epic.requested_mode || epic.mode !== 'legacy');
+        const records = graphEpicRecords(dir).filter(epic => epic.requested_mode || epic.mode !== 'legacy'
+          || epic.restart?.stage === 'complete');
         const protectedTickets = new Set(records.flatMap(epic => epic.membership.map(id => normalizeTicketId(id))));
         const active = new Set(records.filter(epic => epic.mode === 'active'));
         const projection = active.size ? projectPhaseDependencies(declared, active) : null;

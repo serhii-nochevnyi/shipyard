@@ -90,7 +90,7 @@ let activeSharedLockDeadline = Number.POSITIVE_INFINITY;
 let scopedLockBudget = false;
 let publicationReadLockMs = 0;
 const lockModule = require(path.join(__dirname, 'lock.cjs'));
-const { withLock, lockDirFor, writeAtomic } = lockModule;
+const { withLock, lockDirFor, writeAtomic, epicProcessLockDir } = lockModule;
 const sharedWithLock = lockModule.withLock;
 lockModule.withLock = (dir, name, fn, options = {}) => {
   const waitLock = ['wait-events', 'state', 'run-waker-events'].includes(name);
@@ -120,7 +120,7 @@ const { classify, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const waitEvents = require(path.join(__dirname, 'wait-events.cjs'));
 const runWaker = require(path.join(__dirname, 'run-waker.cjs'));
-const { authenticateEpicBinding, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
+const { authenticateEpicObserver, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
 const { createRepositoryEffectStore, digest } = require('./run-store.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
 const { runScopedStateSync } = require('./state-sync.cjs');
@@ -264,14 +264,14 @@ function recoverEpic(reason, details = {}) {
 try {
   if (epicReference || epicAt !== -1) {
     if (SCOPED_RUN || RUN_ID_FLAG || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
-    epicBinding = authenticateEpicBinding(GRAPH, epicReference);
+    epicBinding = authenticateEpicObserver(GRAPH, epicReference);
     GRAPH = epicBinding.graph_dir;
     scopedLockBudget = true;
-    if (scopedChildActive(lockDirFor(path.resolve(GRAPH, '..', '..')))) {
+    if (scopedChildActive(epicProcessLockDir(GRAPH, epicBinding.phase))) {
       recoverEpic('a scoped child may still be active', { stage: 'refresh', recovery_hold: true, quiescent: false });
     }
     if (epicAt !== -1 && process.env.SHIPYARD_EPIC_BINDING) {
-      const inherited = authenticateEpicBinding(GRAPH, process.env.SHIPYARD_EPIC_BINDING);
+      const inherited = authenticateEpicObserver(GRAPH, process.env.SHIPYARD_EPIC_BINDING);
       if (inherited.lease_id !== epicBinding.lease_id) throw new Error('conflicting epic bindings');
     }
     const initialWindow = TIMEOUT_S_EXPLICIT ? TIMEOUT_S : ENV_TIMEOUT_S ?? TIMEOUT_S;
@@ -562,6 +562,7 @@ function recordOutcome(settledId, watched, goodEver) {
 }
 
 function recordOutcomeInner(settledId, watched, goodEver) {
+  if (epicView?.mode === 'legacy') return [];
   const escalations = [];
   const until = waitWallDeadline();
   function recordTickets(tickets, owned, now, parks) {
@@ -827,7 +828,7 @@ async function runWaitGh(args, timeoutMs, mutation = false) {
   const cwd = path.resolve(GRAPH, '..', '..');
   if (!epicBinding) return runBounded('gh', args, { cwd, timeoutMs });
   const result = await runScoped('gh', args, { cwd, deadline, timeoutMs,
-    ...(mutation ? { guardDir: lockDirFor(cwd) } : {}) });
+    ...(mutation ? { guardDir: epicProcessLockDir(GRAPH, epicBinding.phase) } : {}) });
   if (result.group) cost.active_remote_calls += 1;
   if (result.timedOut) cost.active_remote_timeouts += 1;
   if (!result.quiescent) {
@@ -1387,6 +1388,7 @@ function updateBoundWait(watched, until, update) {
 }
 
 function saveEpicWindow(status) {
+  if (epicView.mode === 'legacy') return;
   updateBoundWait([], waitWallDeadline(), (checkpoint, now) => {
     checkpoint.wait.ci_window = { window_id: WAIT_WINDOW_ID, status, relevant_digest: epicView.relevantDigest,
       observed_at: new Date(now).toISOString(), deadline: new Date(deadline).toISOString(),
@@ -1485,6 +1487,9 @@ function frontInterruptsWait() {
 
 if (epicBinding) {
   await reconcileEpic('restart');
+  if (epicView.pendingReruns.length && epicView.mode === 'legacy') {
+    recoverEpic('a legacy rerun reservation requires reconciliation by its effect owner');
+  }
   if (epicView.pendingReruns.length) {
     try {
       for (const [key, entry] of epicView.pendingReruns) {
@@ -1545,7 +1550,7 @@ for (;;) {
     if (c) goodEver.add(w.id);
     let rerun;
     if (!epicBinding) rerun = await handleCancelled(w, c);
-    else if (c?.cancelled && epicView.authorizedIds.includes(w.id)) {
+    else if (epicView.mode === 'active' && c?.cancelled && epicView.authorizedIds.includes(w.id)) {
       const digest = waitEvents.digest([reading.digest, c.cancelled_runs]);
       const previous = cancelledChecks.get(key);
       if (previous?.digest === digest) rerun = previous.rerun;

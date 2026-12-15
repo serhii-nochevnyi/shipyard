@@ -28,6 +28,12 @@ const epicScopes = new WeakMap();
 const effectTargets = new WeakMap();
 const STAGED_ACTIONS = new Set(['ticket-publish', 'aggregate-create', 'aggregate-ready', 'review-fix', 'finalize', 'review-rerequest']);
 const RECONCILABLE_PR_ACTIONS = new Set(['merge', 'retarget', 'review-rerequest']);
+const AGGREGATE_ACTIONS = new Set(['aggregate-create', 'aggregate-ready']);
+const independentRestart = direction => direction === 'activate' || direction === 'resume';
+const restartPending = record => record?.restart && record.restart.stage !== 'complete';
+const fencedMode = record => record.restart?.direction === 'rollback' ? 'rollback' : 'draining';
+const legacyLifecycleAction = action => ['ensure', 'refresh', 'cleanup'].includes(action);
+const legacyPrActions = new Set(['merge', 'retarget', 'base-repair', 'review-rerequest', 'sentinel-undraft', 'sentinel-rerun']);
 
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -495,6 +501,7 @@ function viewEpic(scope, record) {
     membership: record ? record.membership.slice() : [],
     owner: record ? clone(record.owner) : null,
     checkpoint: record ? clone(record.checkpoint) : null,
+    ...(record?.restart ? { restart: clone(record.restart) } : {}),
   };
 }
 
@@ -503,11 +510,16 @@ function outstandingEffects(shared, targets, exceptKey = null) {
     && (entry.epoch === null || epicKey(entry.identity) !== exceptKey) && intersects(entry.resources, targets));
 }
 
-function targetProtection(shared, target) {
-  const entries = Object.values(shared.protections);
+function admitsContinuation(shared, target) {
+  return outstandingEffects(shared, target.resources).some(entry => entry.operation.action === 'ticket-publish'
+    && entry.epoch !== null && shared.protections[epicKey(entry.identity)]?.legacy_targets);
+}
+
+function targetProtection(shared, target, { includeLegacy = false } = {}) {
+  const entries = Object.values(shared.protections).filter(entry => includeLegacy || !entry.legacy_targets);
   const known = new Map();
   for (const entry of entries) {
-    for (const owned of entry.targets) {
+    for (const owned of entry.legacy_targets || entry.targets) {
       if (owned.repository !== target.repository) continue;
       const key = resourceKey(owned);
       if (!known.has(key)) known.set(key, []);
@@ -541,15 +553,21 @@ function writeProtection(shared, scope, record, { allowLegacyEffects = false } =
     || existing.epoch === record.owner.epoch && existing.lease_id !== record.owner.lease_id)) {
     refuse('SESSION_FENCED', 'repository protection names a different owner at this or a later epoch');
   }
-  const targets = distinctResources([...record.targets, ...(existing?.targets || [])]);
-  if (Object.entries(shared.protections).some(([key, entry]) => key !== scope.key && intersects(entry.targets, targets))) {
+  const targets = distinctResources([...record.targets, ...(existing?.legacy_targets || existing?.targets || [])]);
+  if (Object.entries(shared.protections).some(([key, entry]) => key !== scope.key
+      && intersects(entry.legacy_targets || entry.targets, targets))) {
     refuse('EFFECT_HELD', 'another epic protects a target in the approved membership');
   }
   const pending = outstandingEffects(shared, targets, scope.key);
   if (pending.some(entry => !(allowLegacyEffects && entry.epoch === null))) {
     refuse('EFFECT_HELD', 'an outstanding repository effect intersects the approved membership');
   }
-  shared.protections[scope.key] = { identity: record.identity, mode: record.mode, targets,
+  const compatibility = record.mode === 'legacy' ? {
+    mode: 'active', legacy_targets: targets,
+    targets: [resource('git:' + path.join(scope.identity.graph_dir, 'runs', '.legacy-binding'),
+      'ref', 'refs/shipyard/legacy/' + digest(record.identity))],
+  } : { mode: record.mode, targets };
+  shared.protections[scope.key] = { identity: record.identity, ...compatibility,
     epoch: record.owner.epoch, lease_id: record.owner.lease_id };
 }
 
@@ -637,6 +655,9 @@ function createRunController(options = {}) {
       const session = { scope, owner_id: current?.owner.owner_id, lease_id: verified.lease_id, epoch: verified.epoch };
       const record = currentEpic(state, session, now);
       checkProtection(effects().read(), scope, record);
+      if (restartPending(record) && record.restart.stage !== 'reconciling') {
+        refuse('EFFECT_HELD', 'the restart has closed epic intake');
+      }
       if (record.owner.heartbeat_at > now || record.requested_mode || (!publication && record.mode !== 'active')) {
         refuse('EFFECT_HELD', 'the epic does not admit effects through this binding');
       }
@@ -669,6 +690,7 @@ function createRunController(options = {}) {
     if (!Array.isArray(targets)) refuse('INVALID_INPUT', 'verified targets must be an array');
     const observed = targets.map(verifiedTarget);
     const before = epicRecord(graph.read(), scope);
+    if (before?.restart) refuse('EFFECT_HELD', 'resume this epic through the controlled restart');
     let reconciliation;
     if (before) {
       if (before.owner.expires_at > nowValue(clock)) refuse('EPIC_LEASE_HELD', 'the epic has a live controller');
@@ -721,6 +743,7 @@ function createRunController(options = {}) {
       refuse('INVALID_INPUT', 'epic update must be a synchronous callback');
     }
     return withEpicOwner(binding, (record, scope, now) => {
+      if (restartPending(record)) refuse('EFFECT_HELD', 'the restart has closed checkpoint intake');
       const checkpoint = clone(record.checkpoint);
       const outcome = update(checkpoint, viewEpic(scope, record));
       if (outcome && typeof outcome.then === 'function') refuse('INVALID_INPUT', 'epic updates must be synchronous');
@@ -736,55 +759,79 @@ function createRunController(options = {}) {
 
   function checkProtection(shared, scope, record) {
     const marker = shared.protections[scope.key];
+    const mode = restartPending(record) && record.restart.stage !== 'closing' ? fencedMode(record) : record.mode;
     if (!marker || marker.epoch !== record.owner.epoch || marker.lease_id !== record.owner.lease_id
-        || marker.mode !== record.mode) refuse('EFFECT_HELD', 'repository protection has not been reconciled with the current epic owner');
+        || (marker.legacy_targets ? 'legacy' : marker.mode) !== mode) {
+      refuse('EFFECT_HELD', 'repository protection has not been reconciled with the current epic owner');
+    }
     return marker;
   }
 
+  function verifyMergeHandoff(record, scope, parent, child, publication) {
+    const shared = effects().read();
+    checkProtection(shared, scope, record);
+    const id = canonicalTicket(parent);
+    const childId = child == null ? null : canonicalTicket(child);
+    const handoff = record.checkpoint.handoff[id];
+    const source = handoff?.parent;
+    const member = record.members.find(row => row.ticket === id);
+    if ((!publication && record.mode !== 'active') || !member || handoff?.status !== 'verified' || source?.ticket !== id
+        || member.repository !== `github:${handoff.repository}` || member.epic !== `refs/heads/${handoff.epic}`
+        || !Number.isSafeInteger(source.number) || source.number < 1 || typeof source.branch !== 'string'
+        || !validOid(source.headOid) || !validOid(handoff.landingOid) || !validOid(handoff.targetOid)
+        || !handoff.target || handoff.targetRef !== `refs/remotes/origin/${handoff.target}`
+        || !object(handoff.children) || !object(handoff.childBases)
+        || childId && !Object.hasOwn(handoff.children, childId)) return null;
+    const attempts = [{ ...source, intentId: handoff.intentId, formerBase: handoff.target, action: 'merge' }];
+    for (const [ticket, row] of Object.entries(handoff.children)) {
+      if (!record.membership.includes(ticket) || handoff.childBases[ticket] !== handoff.target) return null;
+      if (row?.status === 'absent') continue;
+      if (row?.status !== 'verified' || row.observedBase !== handoff.target || !row.intentId) return null;
+      attempts.push({ ...row, action: 'retarget' });
+    }
+    for (const attempt of attempts) {
+      const key = intentKey(scope.identity, attempt.intentId);
+      const local = record.checkpoint.intents[key];
+      const claim = shared.intents[key];
+      if (!claim && (!local || local.status === 'settled' && local.settlement.disposition === 'not_applied')) {
+        if (attempt.action === 'merge' && handoff.outcome !== 'external') return null;
+        continue;
+      }
+      if (!sameIntent(local, claim) || local.status !== 'settled' || claim.status !== 'settled'
+          || claim.settlement.disposition !== 'applied' || claim.operation.action !== attempt.action
+          || claim.operation.head !== attempt.headOid || claim.operation.base !== attempt.formerBase
+          || !claim.resources.some(target => target.kind === 'pr' && target.repository === member.repository
+            && target.value === attempt.number)) return null;
+    }
+    return clone(handoff);
+  }
+
   function readMergeHandoff(binding, parent, child, { publication = false } = {}) {
+    return withEpicOwner(binding, (record, scope) => verifyMergeHandoff(record, scope, parent, child, publication));
+  }
+
+  function recordRestartRepair(binding, id, claimFingerprint, previous, observation) {
     return withEpicOwner(binding, (record, scope) => {
       const shared = effects().read();
       checkProtection(shared, scope, record);
-      const id = canonicalTicket(parent);
-      const childId = child == null ? null : canonicalTicket(child);
-      const handoff = record.checkpoint.handoff[id];
-      const source = handoff?.parent;
-      const member = record.members.find(row => row.ticket === id);
-      if ((!publication && record.mode !== 'active') || !member || handoff?.status !== 'verified' || source?.ticket !== id
-          || member.repository !== `github:${handoff.repository}` || member.epic !== `refs/heads/${handoff.epic}`
-          || !Number.isSafeInteger(source.number) || source.number < 1 || typeof source.branch !== 'string'
-          || !validOid(source.headOid) || !validOid(handoff.landingOid) || !validOid(handoff.targetOid)
-          || !handoff.target || handoff.targetRef !== `refs/remotes/origin/${handoff.target}`
-          || !object(handoff.children) || !object(handoff.childBases)
-          || childId && !Object.hasOwn(handoff.children, childId)) return null;
-      const attempts = [{ ...source, intentId: handoff.intentId, formerBase: handoff.target, action: 'merge' }];
-      for (const [ticket, row] of Object.entries(handoff.children)) {
-        if (!record.membership.includes(ticket) || handoff.childBases[ticket] !== handoff.target) return null;
-        if (row?.status === 'absent') continue;
-        if (row?.status !== 'verified' || row.observedBase !== handoff.target || !row.intentId) return null;
-        attempts.push({ ...row, action: 'retarget' });
+      const key = intentKey(scope.identity, id);
+      const claim = shared.intents[key];
+      const local = record.checkpoint.intents[key];
+      const repairs = record.checkpoint.recovery.base_repairs ??= {};
+      if (record.restart?.stage !== 'reconciling' || claim?.operation.action !== 'base-repair'
+          || !sameIntent(local, claim) || claim.status !== 'linked' || local.status !== 'linked'
+          || claim.fingerprint !== claimFingerprint || digest(repairs[id] || null) !== previous
+          || observation.adopted_epoch !== null) {
+        refuse('EFFECT_HELD', 'the restart has no matching cascade repair observation');
       }
-      for (const attempt of attempts) {
-        const key = intentKey(scope.identity, attempt.intentId);
-        const local = record.checkpoint.intents[key];
-        const claim = shared.intents[key];
-        if (!claim && (!local || local.status === 'settled' && local.settlement.disposition === 'not_applied')) {
-          if (attempt.action === 'merge' && handoff.outcome !== 'external') return null;
-          continue;
-        }
-        if (!sameIntent(local, claim) || local.status !== 'settled' || claim.status !== 'settled'
-            || claim.settlement.disposition !== 'applied' || claim.operation.action !== attempt.action
-            || claim.operation.head !== attempt.headOid || claim.operation.base !== attempt.formerBase
-            || !claim.resources.some(target => target.kind === 'pr' && target.repository === member.repository
-              && target.value === attempt.number)) return null;
-      }
-      return clone(handoff);
+      repairs[id] = checkpointData(observation);
     });
   }
 
   function setEpicMode(binding, mode) {
     const { scope } = ownerBinding(binding);
     const before = withEpicOwner(binding, clone);
+    if (before.restart) refuse('EFFECT_HELD', 'the controlled restart owns this epic mode');
     if (mode !== before.mode && mode !== EPIC_TRANSITIONS[before.mode]) {
       refuse('INVALID_INPUT', 'epic mode transition is unavailable');
     }
@@ -813,12 +860,252 @@ function createRunController(options = {}) {
     });
   }
 
+  function requestRestart(binding, direction, approval) {
+    const scope = scopeFor(binding);
+    const graph = graphStore(scope);
+    if (!['activate', 'resume', 'rollback', 'bind-legacy'].includes(direction)) refuse('INVALID_INPUT', 'unknown restart direction');
+    const from = ['rollback', 'resume'].includes(direction) ? 'active' : 'legacy';
+    graph.transact((state, now) => {
+      let record = epicRecord(state, scope);
+      if (restartPending(record)) {
+        if (record.restart.direction !== direction) refuse('EFFECT_HELD', 'another transition has closed intake for this epic');
+        return;
+      }
+      if (record?.restart?.direction === direction && record.mode === (independentRestart(direction) ? 'active' : 'legacy')
+          && (direction !== 'resume' || effectProcessPresent(record.owner.pid))) return;
+      if ((record?.mode || 'legacy') !== from || record?.requested_mode) {
+        refuse('EFFECT_HELD', 'the epic is in a different mode or has an unresolved activation');
+      }
+      if (record && stable(record.members) !== stable(scope.members)) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'the phase membership changed since the epic was bound');
+      }
+      const priorOwner = record ? clone(record.owner) : null;
+      if (!record) {
+        assertNoOrphanEpic(effects().read(), scope);
+        const owner = { owner_id: ownerId, lease_id: leaseId(), epoch: 0,
+          pid: process.pid, acquired_at: now, heartbeat_at: now, expires_at: now + leaseTtlMs };
+        record = { schema: EPIC_SCHEMA, version: VERSION, identity: scope.identity, owner,
+          mode: 'legacy', members: scope.members, membership: scope.members.map(({ ticket }) => ticket),
+          targets: membershipTargets(scope.members),
+          checkpoint: { schema: EPIC_CHECKPOINT_SCHEMA, version: VERSION,
+            ...Object.fromEntries(CHECKPOINT_FIELDS.map(field => [field, {}])) } };
+        state.epics ??= {};
+        state.epics[scope.key] = record;
+      }
+      if (record.restart) (record.restart_history ??= []).push(record.restart);
+      record.restart = { id: crypto.randomUUID(), direction, stage: 'closing', requested_at: now,
+        prior_owner: priorOwner,
+        prior_writer: record.coordinator_writer ? clone(record.coordinator_writer) : null,
+        prior_checkpoint: clone(record.checkpoint), approval: checkpointData(approval), holds: [] };
+    });
+    return graph.transact(state => {
+      const record = epicRecord(state, scope);
+      if (record.restart.stage === 'closing') {
+        record.mode = fencedMode(record);
+        effects().transact(shared => writeProtection(shared, scope, record, { allowLegacyEffects: true }));
+        record.restart.stage = 'draining';
+      }
+      return viewEpic(scope, record);
+    });
+  }
+
+  function changeRestart(binding, id, operation) {
+    const scope = scopeFor(binding);
+    const graph = graphStore(scope);
+    return graph.transact((state, now) => {
+      const record = epicRecord(state, scope);
+      if (!record?.restart || record.restart.id !== id || stable(record.members) !== stable(scope.members)) {
+        refuse('EPIC_RECONCILIATION_REQUIRED', 'the restart or its approved members changed');
+      }
+      return operation({ record, scope, state, now, restart: record.restart });
+    });
+  }
+
+  function restartHold(binding, id, holds) {
+    return changeRestart(binding, id, ({ record, scope, restart }) => {
+      if (restart.stage !== 'complete') restart.holds = checkpointData(holds);
+      return viewEpic(scope, record);
+    });
+  }
+
+  function takeRestart(binding, id, { quiescence, ownerPid } = {}) {
+    return changeRestart(binding, id, ({ record, scope, restart, now }) => {
+      if (!['draining', 'reconciling', 'publishing'].includes(restart.stage)) {
+        refuse('EFFECT_HELD', 'the restart has no closed intake to take over');
+      }
+      if (!object(quiescence) || quiescence.transition !== id || !Number.isSafeInteger(ownerPid) || ownerPid < 2
+          || !effectProcessPresent(ownerPid)) {
+        refuse('EPIC_RECONCILIATION_REQUIRED', 'a bound quiescence receipt and coordinator PID are required');
+      }
+      const interrupted = record.owner.pid !== ownerPid && quiescence.interrupted_epoch === record.owner.epoch
+        && quiescence.interrupted_lease === record.owner.lease_id;
+      const newEpoch = restart.stage === 'draining' || record.owner.expires_at <= now || interrupted;
+      if (!newEpoch && record.owner.pid !== ownerPid) refuse('EPIC_LEASE_HELD', 'the restart is held by another coordinator');
+      if (newEpoch) {
+        const previous = record.owner;
+        if (restart.stage === 'draining' && restart.prior_owner && effectProcessPresent(restart.prior_owner.pid)
+            || restart.stage !== 'draining' && effectProcessPresent(previous.pid)) {
+          refuse('EFFECT_HELD', 'the prior coordinator still exists');
+        }
+        record.owner = { owner_id: ownerId, lease_id: leaseId(), epoch: previous.epoch + 1,
+          pid: ownerPid, acquired_at: now, heartbeat_at: now, expires_at: now + leaseTtlMs,
+          reconciliation: { lease_id: previous.lease_id, epoch: previous.epoch, evidence: checkpointData(quiescence) } };
+        restart.stage = 'reconciling';
+        delete record.coordinator_writer;
+        delete restart.publication;
+        record.mode = fencedMode(record);
+      }
+      effects().transact(shared => writeProtection(shared, scope, { ...record, mode: fencedMode(record) }, { allowLegacyEffects: true }));
+      restart.quiescence = checkpointData(quiescence);
+      restart.holds = [];
+      const reference = Object.freeze({ ...clone(scope.identity), lease_id: record.owner.lease_id, epoch: record.owner.epoch });
+      epicOwners.set(reference, { scope, owner_id: record.owner.owner_id, ...reference });
+      return reference;
+    });
+  }
+
+  function restartInventory(binding, id) {
+    return changeRestart(binding, id, ({ record, scope }) => clone(restartInventoryData(record, scope)));
+  }
+
+  function protectRestartTargets(binding, id, reference, targets) {
+    return changeRestart(binding, id, ({ record, scope, restart, now }) => {
+      currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
+      if (restart.stage !== 'reconciling') refuse('EFFECT_HELD', 'the restart is not reconciling');
+      const verified = targets.map(verifiedTarget);
+      if (verified.some(target => !memberAllowsTarget(record.members, target))) {
+        refuse('EPIC_MEMBERSHIP_MISMATCH', 'an observed PR is outside the restart scope');
+      }
+      record.targets = distinctResources([...record.targets, ...verified.flatMap(target => target.resources)]);
+      effects().transact(shared => writeProtection(shared, scope, record, { allowLegacyEffects: true }));
+    });
+  }
+
+  function prepareRestartPublication(binding, id, reference, { parks, continuations, observation, inventory }) {
+    return changeRestart(binding, id, ({ record, scope, restart, now }) => {
+      currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
+      if (restart.stage !== 'reconciling' || stable(restartInventoryData(record, scope)) !== stable(inventory)) {
+        refuse('EFFECT_HELD', 'an epic receipt changed during restart reconciliation');
+      }
+      record.checkpoint.parks = checkpointData(parks);
+      restart.reconciled = checkpointData({ observation, continuations });
+      restart.stage = 'publishing';
+      if (independentRestart(restart.direction)) record.mode = 'active';
+      return viewEpic(scope, record);
+    });
+  }
+
+  function restartInventoryData(record, scope) {
+    const shared = effects().read();
+    const targets = checkProtection(shared, scope, record).targets;
+    const claims = Object.fromEntries(Object.entries(shared.intents).filter(([, effect]) =>
+      epicKey(effect.identity) === scope.key || intersects(effect.resources, targets)));
+    const reruns = Object.fromEntries(Object.entries(shared.reruns || {}).filter(([, claim]) =>
+      claim.scope ? epicKey(claim.scope) === scope.key : record.membership.includes(claim.ticket)
+        || targets.some(target => target.kind === 'pr' && target.repository === 'github:' + claim.repo
+          && (target.value === claim.pr || claim.pr_aliases?.includes(target.value)))));
+    return { stage: record.restart.stage, checkpoint: record.checkpoint, claims, reruns, targets, members: record.members };
+  }
+
+  function recordRestartAttempt(binding, id, reference, selector, before) {
+    return changeRestart(binding, id, ({ record, scope, restart, now }) => {
+      currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
+      if (restart.stage !== 'reconciling') refuse('EFFECT_HELD', 'the restart is not reconciling');
+      const admission = record.checkpoint.recovery.admission;
+      const attempt = admission?.attempts[selector];
+      if (!attempt || digest(attempt) !== before) refuse('EFFECT_HELD', 'the admission attempt changed before settlement');
+      const key = intentKey(scope.identity, selector);
+      const local = record.checkpoint.intents[key];
+      const shared = effects().read().intents[key];
+      if (local && local.status !== 'settled' || shared && shared.status !== 'settled') {
+        refuse('EFFECT_HELD', 'the admission attempt still has a reservation');
+      }
+      attempt.status = 'settled';
+    });
+  }
+
+  function recordRestartHandoff(binding, id, reference, parent, before, proof) {
+    return changeRestart(binding, id, ({ record, scope, restart, now }) => {
+      currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
+      if (restart.stage !== 'reconciling' || !record.membership.includes(parent)
+          || digest(record.checkpoint.handoff[parent] ?? null) !== before || proof.status !== 'verified') {
+        refuse('EFFECT_HELD', 'the parent handoff changed during observation');
+      }
+      record.checkpoint.handoff[parent] = checkpointData(proof);
+      if (!verifyMergeHandoff(record, scope, parent, undefined, true)) {
+        refuse('EFFECT_HELD', 'the observed landing and retargets disagree with their reservations');
+      }
+    });
+  }
+
+  function recordRestartPublication(binding, id, anchor, { legacyFront } = {}) {
+    return changeRestart(binding, id, ({ record, state, scope, restart }) => {
+      if (restart.stage !== 'publishing' || !anchor || stable(state.publication_head) !== stable(anchor)) {
+        refuse('RESYNC_REQUIRED', 'the rebuilt publication does not match the current graph anchor');
+      }
+      restart.publication = checkpointData({ anchor, legacyFront: legacyFront || null });
+      restart.inventory_digest = digest(restartInventoryData(record, scope));
+      restart.holds = [];
+      return viewEpic(scope, record);
+    });
+  }
+
+  function finishRestart(binding, id, verify) {
+    const scope = scopeFor(binding);
+    const before = changeRestart(binding, id, ({ record, state }) => ({ epic: clone(record), anchor: clone(state.publication_head) }));
+    if (before.epic.restart.stage !== 'complete') verify(before.epic.restart, before.anchor);
+    return changeRestart(binding, id, ({ record, scope: current, state, restart, now }) => {
+      if (restart.stage !== 'complete') {
+        if (stable(record) !== stable(before.epic) || stable(state.publication_head) !== stable(before.anchor)
+            || restart.stage !== 'publishing' || !restart.publication
+            || restart.inventory_digest !== digest(restartInventoryData(record, current))
+            || stable(restart.publication.anchor) !== stable(state.publication_head) || record.owner.expires_at <= now) {
+          refuse('RESYNC_REQUIRED', 'the verified publication, restart owner or reconciliation changed before completion');
+        }
+        const mode = independentRestart(restart.direction) ? 'active' : 'legacy';
+        effects().transact(shared => writeProtection(shared, scope, { ...record, mode }, { allowLegacyEffects: false }));
+        record.mode = mode;
+        restart.stage = 'complete';
+        restart.completed_at = now;
+      }
+      if (record.owner.expires_at <= now) refuse('LEASE_EXPIRED', 'the coordinator lease must be renewed under host control');
+      return { ...viewEpic(scope, record),
+        binding: { ...clone(scope.identity), lease_id: record.owner.lease_id, epoch: record.owner.epoch } };
+    });
+  }
+
+  async function withEpicWriter(binding, operation, { action } = {}) {
+    const writer = crypto.randomUUID();
+    withEpicOwner(binding, (record, scope) => {
+      checkProtection(effects().read(), scope, record);
+      const legacy = record.mode === 'legacy' && record.restart?.stage === 'complete' && legacyLifecycleAction(action);
+      if ((!legacy && record.mode !== 'active') || restartPending(record) || record.coordinator_writer) {
+        refuse('EFFECT_HELD', 'the coordinator has no free Git writer for this action');
+      }
+      record.coordinator_writer = { id: writer, coordinator_pid: record.owner.pid, pid: process.pid, ...(legacy ? { action } : {}) };
+      record.owner.pid = process.pid;
+    });
+    try { return await operation(); }
+    finally {
+      withEpicOwner(binding, record => {
+        if (record.coordinator_writer?.id === writer) {
+          record.owner.pid = record.coordinator_writer.coordinator_pid;
+          delete record.coordinator_writer;
+        }
+      });
+    }
+  }
+
   function protectEpicTargets(binding, bindings) {
     if (!Array.isArray(bindings) || !bindings.length) refuse('INVALID_INPUT', 'verified targets are required');
     const targets = bindings.map(verifiedTarget);
     return withEpicOwner(binding, (record, scope) => {
-      if (record.mode === 'legacy' || targets.some(target => !memberAllowsTarget(record.members, target))) {
+      if (restartPending(record) || targets.some(target => !memberAllowsTarget(record.members, target))) {
         refuse('EPIC_MEMBERSHIP_MISMATCH', 'target cannot be associated with an approved epic member');
+      }
+      if (record.mode === 'legacy') {
+        const shared = effects().read();
+        for (const target of targets) assertLegacyPrTarget(record, scope, shared, target);
       }
       record.targets = distinctResources([...record.targets, ...targets.flatMap(target => target.resources)]);
       effects().transact(shared => writeProtection(shared, scope, record, { allowLegacyEffects: record.mode !== 'active' }));
@@ -830,6 +1117,9 @@ function createRunController(options = {}) {
     const target = verifiedTarget(binding);
     const shared = effects().read();
     const protection = targetProtection(shared, target);
+    if (protection.status === 'legacy' && admitsContinuation(shared, target)) {
+      return targetProtection(shared, target, { includeLegacy: true });
+    }
     return includeOutstanding && protection.status === 'legacy' && outstandingEffects(shared, target.resources).length
       ? { status: 'hold' } : protection;
   }
@@ -868,6 +1158,16 @@ function createRunController(options = {}) {
       }
     }
     const result = targetProtection(shared, target);
+    if (result.status === 'legacy' && (admitsContinuation(shared, target)
+        || Object.values(shared.intents).some(claim => claim.epoch !== null
+          && ['review-rerequest', 'review-fix', 'finalize'].includes(claim.operation.action)
+          && (claim.status === 'linked' || claim.progress?.review?.complete)
+          && claim.operation.base === base && claim.resources.some(item => item.repository === target.repository
+            && item.kind === 'pr' && item.value === number)
+          && claim.resources.some(item => item.repository === target.repository && item.kind === 'ref' && item.value === target.branch)
+          && shared.protections[epicKey(claim.identity)]?.legacy_targets))) {
+      return targetProtection(shared, target, { includeLegacy: true });
+    }
     if (result.status === 'legacy' && outstandingEffects(shared, target.resources).length) return { status: 'hold' };
     return result;
   }
@@ -877,13 +1177,97 @@ function createRunController(options = {}) {
     return withEpicOwner(binding, (record, scope) => {
       const shared = effects().read();
       checkProtection(shared, scope, record);
-      const actual = targetProtection(shared, target);
+      const actual = targetProtection(shared, target, { includeLegacy: record.mode === 'legacy' });
       if (actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key
           || !memberAllowsTarget(record.members, target)) {
         refuse('EPIC_MEMBERSHIP_MISMATCH', 'the verified target is outside the current epic owner');
       }
+      const view = viewEpic(scope, record);
+      if (!restartPending(record) && record.mode === 'legacy') {
+        const aggregate = !target.ticket && record.members.some(member =>
+          member.repository === target.repository && member.epic === target.graphBranch);
+        const continuation = Object.values(record.checkpoint.intents).some(intent =>
+          intent.operation.action === 'ticket-publish' && intent.operation.details.ticket === target.ticket
+          && record.restart?.reconciled?.continuations?.[intent.intent_id]);
+        if (aggregate || continuation) view.mode = 'active';
+      }
+      return view;
+    });
+  }
+
+  function assertLegacyPrTarget(record, scope, shared, target) {
+    checkProtection(shared, scope, record);
+    const actual = targetProtection(shared, target, { includeLegacy: true });
+    if (record.mode !== 'legacy' || record.restart?.stage !== 'complete' || record.requested_mode
+        || !target.ticket || !target.branch || !target.resources.some(item => item.kind === 'pr')
+        || !memberAllowsTarget(record.members, target)
+        || actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key
+        || outstandingEffects(shared, target.resources, scope.key).length) {
+      refuse('EPIC_MEMBERSHIP_MISMATCH', 'the PR is outside the verified upgraded legacy owner and effect scope');
+    }
+  }
+
+  function assertPrEffectOwner(binding, targetBinding) {
+    const target = verifiedTarget(targetBinding);
+    return withEpicOwner(binding, (record, scope) => {
+      if (record.mode === 'legacy') assertLegacyPrTarget(record, scope, effects().read(), target);
+      else {
+        const shared = effects().read();
+        checkProtection(shared, scope, record);
+        const actual = targetProtection(shared, target);
+        if (record.mode !== 'active' || restartPending(record) || record.requested_mode
+            || actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key
+            || !memberAllowsTarget(record.members, target)) {
+          refuse('EPIC_MEMBERSHIP_MISMATCH', 'the PR is outside the active owner and effect scope');
+        }
+      }
       return viewEpic(scope, record);
     });
+  }
+
+  function checkLegacyPrEffect(record, scope, shared, effect, target) {
+    const { action, details, head, base } = effect.operation;
+    const ticket = details.ticket;
+    const member = record.members.find(row => row.ticket === ticket);
+    const pr = effect.resources.find(item => item.kind === 'pr')?.value;
+    assertLegacyPrTarget(record, scope, shared, target || {
+      repository: member?.repository, ticket, branch: effect.operation.branch,
+      graphBranch: effect.operation.canonical_branch, resources: effect.resources,
+    });
+    if (!legacyPrActions.has(action) || !validOid(head) || !base || !member
+        || !effect.resources.some(item => item.repository === member.repository && item.kind === 'ref'
+          && item.value === member.branch) || !pr) {
+      refuse('EFFECT_HELD', 'the legacy PR effect has no exact member and observation');
+    }
+    const handoff = record.checkpoint.handoff;
+    if (action === 'merge') {
+      const current = handoff[ticket];
+      if (current?.intentId !== effect.intent_id || current.parent?.number !== pr
+          || current.parent.headOid !== head || current.target !== base || !validOid(details.base_oid)
+          || current.sourceBaseOid !== details.base_oid) {
+        refuse('EFFECT_HELD', 'the legacy merge has no matching handoff');
+      }
+    } else if (action === 'retarget') {
+      const parent = Object.values(handoff).find(row => row.intentId === details.parentIntentId);
+      const child = parent?.children[ticket];
+      if (!validOid(parent?.landingOid) || child?.intentId !== effect.intent_id || child.number !== pr
+          || child.headOid !== head || child.formerBase !== base || parent.target !== details.destination
+          || !validOid(details.base_oid) || child.formerBaseOid && child.formerBaseOid !== details.base_oid
+          || !effect.resources.some(item => item.repository === member.repository && item.kind === 'ref'
+            && item.value === 'refs/heads/' + details.destination)) {
+        refuse('EFFECT_HELD', 'the legacy retarget has no matching landed parent and child');
+      }
+    } else if (action === 'base-repair') {
+      const parent = details.parent && verifyMergeHandoff(record, scope, details.parent, ticket, true);
+      const child = parent?.children[ticket];
+      if (child?.number !== pr || child.status !== 'verified' || child.headOid !== head
+          || child.branch !== details.branch || child.observedBase !== details.base
+          || !validOid(base) || !effect.resources.some(item => item.kind === 'worktree' && item.value === details.worktree)) {
+        refuse('EFFECT_HELD', 'the legacy cascade repair has no exact retarget and worktree proof');
+      }
+    } else if (!validOid(details.base_oid)) {
+      refuse('EFFECT_HELD', 'the legacy Sentinel action requires its exact live base OID');
+    }
   }
 
   function effectScope(binding) {
@@ -912,7 +1296,7 @@ function createRunController(options = {}) {
       const claim = shared.intents[intentKey(scope.identity, id)];
       if (record || current && current.mode !== 'legacy' || !claim || claim.status !== 'linked'
           || claim.epoch !== null || claim.owner_id !== ownerId
-          || Object.values(shared.protections).some(marker => intersects(marker.targets, claim.resources))) {
+          || Object.values(shared.protections).some(marker => marker.mode !== 'legacy' && intersects(marker.targets, claim.resources))) {
         refuse('EFFECT_HELD', 'the legacy effect is no longer admitted by the repository authority');
       }
     });
@@ -958,7 +1342,14 @@ function createRunController(options = {}) {
       lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
     };
     function checkAdmission(record, current) {
-      if (record ? record.mode !== 'active' : current && current.mode !== 'legacy') {
+      const compatibleAggregate = record?.mode === 'legacy' && AGGREGATE_ACTIONS.has(kind) && !target.ticket
+        && record.members.some(member => member.repository === target.repository && member.epic === target.graphBranch);
+      const legacyGit = record?.mode === 'legacy' && record.restart?.stage === 'complete'
+        && legacyLifecycleAction(kind) && record.coordinator_writer?.action === kind
+        && record.owner.pid === process.pid;
+      const legacyPr = record?.mode === 'legacy' && legacyPrActions.has(kind);
+      if (legacyPr) checkLegacyPrEffect(record, scope, effects().read(), entry, target);
+      if (restartPending(current) || (record ? record.mode !== 'active' && !compatibleAggregate && !legacyGit && !legacyPr : current && current.mode !== 'legacy')) {
         refuse('EFFECT_HELD', 'the graph mode does not admit new effects through this binding');
       }
       if (!memberAllowsTarget(record?.members || scope.members, target)) {
@@ -984,7 +1375,7 @@ function createRunController(options = {}) {
       return effects().transact(shared => {
         const marker = record ? checkProtection(shared, scope, record) : null;
         if (!current) assertNoOrphanEpic(shared, scope);
-        if (!record && shared.protections[scope.key]) {
+        if (!record && shared.protections[scope.key] && !shared.protections[scope.key].legacy_targets) {
           refuse('EFFECT_HELD', 'repository protection has already closed legacy intake for this epic');
         }
         const existing = shared.intents[key];
@@ -997,7 +1388,7 @@ function createRunController(options = {}) {
         if (record && (!local || local.status !== 'prepared' || local.epoch !== entry.epoch || local.lease_id !== entry.lease_id)) {
           refuse('EFFECT_HELD', 'a prior epic intent needs reconciliation before it can be retried');
         }
-        const protection = targetProtection(shared, target);
+        const protection = targetProtection(shared, target, { includeLegacy: Boolean(marker) });
         const predecessor = predecessorKey && shared.intents[predecessorKey];
         if (successor && (!predecessor || !(predecessor.status === 'linked' || predecessor.settlement?.disposition === 'applied')
             || !sameIntent(record.checkpoint.intents[predecessorKey], predecessor)
@@ -1018,7 +1409,10 @@ function createRunController(options = {}) {
             Object.assign(effect, { status: 'settled', settlement });
           }
         }
-        if (marker) marker.targets = distinctResources([...marker.targets, ...target.resources]);
+        if (marker) {
+          const field = marker.legacy_targets ? 'legacy_targets' : 'targets';
+          marker[field] = distinctResources([...marker[field], ...target.resources]);
+        }
         return { created: true, claim: clone(claim) };
       });
     });
@@ -1042,8 +1436,14 @@ function createRunController(options = {}) {
         const fresh = newReservations.has(key) && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id;
         const resumable = resumeReserved && RECONCILABLE_PR_ACTIONS.has(claim.operation.action);
         const staged = resumeReserved && STAGED_ACTIONS.has(claim.operation.action);
+        const legacyGit = record.mode === 'legacy' && record.restart?.stage === 'complete'
+          && legacyLifecycleAction(claim.operation.action) && record.coordinator_writer?.action === claim.operation.action
+          && record.owner.pid === process.pid;
+        const legacyPr = record.mode === 'legacy' && legacyPrActions.has(claim.operation.action);
+        if (legacyPr) checkLegacyPrEffect(record, scope, shared, claim);
         const granted = claim.status === 'reserved' && local.status === 'prepared'
-          && (staged || record.mode === 'active' && (fresh || resumable));
+          && (staged || !restartPending(record) && (record.mode === 'active' && (fresh || resumable) || legacyGit && fresh
+            || legacyPr && (fresh || resumable && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id)));
         if (granted && resumable) {
           claim.submitter_pid = process.pid;
           claim.submission_epoch = record.owner.epoch;
@@ -1083,17 +1483,21 @@ function createRunController(options = {}) {
           refuse('EFFECT_HELD', 'the typed effect lacks a matching linked reservation');
         }
         const update = {
-          mode: record.mode,
+          mode: restartPending(record) ? fencedMode(record)
+            : record.mode === 'legacy' && (AGGREGATE_ACTIONS.has(action)
+              || action === 'ticket-publish' && record.restart?.reconciled?.continuations?.[id]
+              || legacyReviewerEffect(record, scope, shared, claim)) ? 'active' : record.mode,
           epoch: record.owner.epoch,
           bindPr(repository, number) {
             const item = resource(repository, 'pr', integer(number, 'pull request'));
             const next = distinctResources([...claim.resources, item]);
             const otherEpic = Object.entries(shared.protections).some(([key, protection]) =>
-              key !== scope.key && intersects(protection.targets, [item]));
+              key !== scope.key && intersects(protection.legacy_targets || protection.targets, [item]));
             if (otherEpic || outstandingEffects(shared, [item]).some(effect => effect !== claim)) {
               refuse('EFFECT_HELD', 'another owner holds the observed pull request');
             }
-            marker.targets = distinctResources([...marker.targets, item]);
+            const field = marker.legacy_targets ? 'legacy_targets' : 'targets';
+            marker[field] = distinctResources([...marker[field], item]);
             record.targets = distinctResources([...record.targets, item]);
             if (claim.discovered_pr && claim.discovered_pr !== number) {
               refuse('EFFECT_HELD', 'the reservation already names a different pull request');
@@ -1111,6 +1515,26 @@ function createRunController(options = {}) {
         return callback(claim, update);
       });
     });
+  }
+
+  function legacyReviewerEffect(record, scope, shared, claim) {
+    if (record.mode !== 'legacy' || record.restart?.stage !== 'complete' || record.requested_mode
+        || !['review-fix', 'finalize', 'review-rerequest'].includes(claim.operation.action)
+        || claim.epoch !== record.owner.epoch || claim.lease_id !== record.owner.lease_id) return false;
+    if (claim.operation.action === 'review-rerequest') {
+      checkLegacyPrEffect(record, scope, shared, claim);
+      return true;
+    }
+    const duty = record.checkpoint.recovery.admission?.attempts[claim.intent_id];
+    const member = duty?.member;
+    if (duty?.fingerprint !== claim.fingerprint || duty.epoch !== claim.epoch || duty.action !== claim.operation.action
+        || !member || !claim.resources.some(item => item.repository === member.repository && item.kind === 'pr'
+          && item.value === member.pr)) return false;
+    assertLegacyPrTarget(record, scope, shared, {
+      repository: member.repository, ticket: member.ticket, branch: claim.operation.branch,
+      graphBranch: claim.operation.canonical_branch, resources: claim.resources,
+    });
+    return true;
   }
 
   function sentinelReviewBinding({ repo, number, branch, head, base }) {
@@ -1133,12 +1557,13 @@ function createRunController(options = {}) {
       const repository = `github:${repo.toLowerCase()}`;
       const target = { repository, graphBranch: canonicalRef(branch, 'live reviewer head'),
         resources: [resource(repository, 'pr', number), resource(repository, 'ref', canonicalRef(branch, 'live reviewer head'))] };
-      const actual = targetProtection(shared, target);
+      const claim = shared.intents[intentKey(scope.identity, id)];
+      const local = record.checkpoint.intents[intentKey(scope.identity, id)];
+      const actual = targetProtection(shared, target, { includeLegacy: record.mode === 'legacy'
+        && (admitsContinuation(shared, target) || sameIntent(local, claim) && legacyReviewerEffect(record, scope, shared, claim)) });
       if (actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key) {
         refuse('EPIC_MEMBERSHIP_MISMATCH', 'the reviewer target does not belong to this epic');
       }
-      const claim = shared.intents[intentKey(scope.identity, id)];
-      const local = record.checkpoint.intents[intentKey(scope.identity, id)];
       if (!sameIntent(local, claim) || !claim.resources.some(target => target.kind === 'pr'
           && target.repository === repository && target.value === number)) {
         refuse('EFFECT_HELD', 'the reviewer action has no exact pull request reservation');
@@ -1155,7 +1580,8 @@ function createRunController(options = {}) {
       } else if (kind === 'review-rerequest') {
         if (action !== 'reinit' || claim.status !== 'linked' || claim.submitter_pid !== process.ppid
             || claim.epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
-            || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')) {
+            || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')
+            || record.mode === 'legacy' && claim.operation.details.base_oid !== baseOid) {
           refuse('EFFECT_HELD', 'the Sentinel review reservation does not grant this reinit');
         }
       } else {
@@ -1831,13 +2257,26 @@ function createRunController(options = {}) {
     readEpic,
     beginEpic,
     attachEpic,
+    requestRestart,
+    restartHold,
+    takeRestart,
+    restartInventory,
+    protectRestartTargets,
+    recordRestartAttempt,
+    recordRestartHandoff,
+    prepareRestartPublication,
+    recordRestartPublication,
+    finishRestart,
+    withEpicWriter,
     updateEpic,
     readMergeHandoff,
+    recordRestartRepair,
     setEpicMode,
     protectEpicTargets,
     lookupProtectedTarget,
     lookupReviewerTarget,
     assertTargetOwner,
+    assertPrEffectOwner,
     assertLegacyEffect,
     stagedEffect,
     reviewerReservation,

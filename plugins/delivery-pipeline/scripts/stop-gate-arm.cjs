@@ -6,7 +6,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { writeAtomic } = require('./lock.cjs');
 const { GIT_SCOPE_KEYS, repositoryIdentity } = require('./architecture-target.cjs');
-const { authenticateEpicBinding } = require('./front.cjs');
+const { authenticateEpicObserver } = require('./front.cjs');
 
 // @security: the id becomes a file name; anything outside this set (e.g. "../x", "${...}") is refused.
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
@@ -95,7 +95,7 @@ function arm(cwd, sessionId, opts = {}) {
     if (process.env.SHIPYARD_GRAPH_DIR && boardOf(path.resolve(cwd, process.env.SHIPYARD_GRAPH_DIR)) !== board) {
       throw new Error('inherited graph selector conflicts with the epic graph');
     }
-    const reference = authenticateEpicBinding(board, opts.epicBinding);
+    const reference = authenticateEpicObserver(board, opts.epicBinding);
     if (reference.repository !== repositoryIdentity(cwd)) throw new Error('the session and epic belong to different repositories');
     if (previous?.epic_binding && (previous.epic_binding.graph_dir !== board
         || previous.epic_binding.phase !== reference.phase)) {

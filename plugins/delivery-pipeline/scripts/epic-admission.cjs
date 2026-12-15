@@ -9,7 +9,7 @@ const { execFileSync } = require('node:child_process');
 const { withLock, lockDirFor, runReservedGit, sleepSync } = require('./lock.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, resourceKey, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, matchesPublicationHead } = require('./wait-events.cjs');
-const { authenticateEpicBinding, graphEpicRecords, readEpicView, trackerJiraKey, trackerPolicyEnabled } = require('./front.cjs');
+const { authenticateEpicBinding, authenticateEpicObserver, graphEpicRecords, readEpicView, trackerJiraKey, trackerPolicyEnabled } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId } = require('./phase-dependencies.cjs');
 const { loadConfig } = require('./pipeline-config.cjs');
 const { repositoryIdentity, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
@@ -148,7 +148,7 @@ function shellQuote(value) {
   return "'" + String(value).replaceAll("'", "'\\''") + "'";
 }
 
-function context(input, options = {}) {
+function context(input, options = {}, guardScope = false) {
   const graphDir = fs.realpathSync(input.graphDir);
   const env = { ...process.env, ...options.env };
   const store = createGraphRunStore(graphDir, { now: options.now });
@@ -172,7 +172,7 @@ function context(input, options = {}) {
     const [record] = matches;
     reference = { ...record.identity, epoch: record.owner.epoch, lease_id: record.owner.lease_id };
   }
-  const binding = authenticateEpicBinding(graphDir, reference);
+  const binding = (guardScope ? authenticateEpicObserver : authenticateEpicBinding)(graphDir, reference);
   const root = path.resolve(graphDir, '..', '..');
   return {
     graphDir, root, binding, env, key: epicKey(binding),
@@ -207,7 +207,8 @@ function withView(ctx, operation, { proof, relaxedTracker = false } = {}) {
           drifted: activeDrift(ctx.root), dispatched: activeDispatches(ctx.root, published.state),
           ...(relaxedTracker ? { trackerStatuses: [] } : {}) },
       } };
-      const view = readEpicView({ graphDir: ctx.graphDir, epicBinding: ctx.binding, published: forView });
+      const view = readEpicView({ graphDir: ctx.graphDir, epicBinding: ctx.binding,
+        ...(record.mode === 'legacy' ? { stateLocked: true } : { published: forView }) });
       if (!view.ok) hold(view.code, view.reason);
       const recovery = record.checkpoint.recovery;
       recovery.admission ??= { attempts: {} };
@@ -374,11 +375,51 @@ function effectEntry(ctx, snapshot, entry, resources, action, { head, base, bran
   return { effect, key };
 }
 
-function assertProtection(ctx, snapshot, shared) {
+function guardOwnerMode(record, binding, marker) {
+  const legacy = record?.mode === 'legacy' && record.restart?.stage === 'complete';
+  return (record?.mode === 'active' || legacy) && !record.requested_mode
+    && (!record.restart || record.restart.stage === 'complete')
+    && record.owner.epoch === binding.epoch && record.owner.lease_id === binding.lease_id
+    && marker?.mode === 'active' && Boolean(marker.legacy_targets) === legacy
+    && marker.epoch === binding.epoch && marker.lease_id === binding.lease_id;
+}
+
+function assertProtection(ctx, snapshot, shared, kind) {
   const marker = shared.protections[ctx.key];
-  if (marker?.mode !== 'active' || marker.epoch !== ctx.binding.epoch
-      || marker.lease_id !== snapshot.record.owner.lease_id) hold('SESSION_FENCED', 'repository protection changed');
+  if (!guardOwnerMode(snapshot.record, ctx.binding, marker)
+      || snapshot.record.mode === 'legacy' && !['guard', 'duty'].includes(kind)) {
+    hold('SESSION_FENCED', 'repository protection changed');
+  }
   return marker;
+}
+
+function checkGuardTargets(ctx, snapshot, shared, members) {
+  const marker = shared.protections[ctx.key];
+  for (const member of members) {
+    const refs = new Set([member.head, member.canonical_branch, member.base].map(branch => 'refs/heads/' + branch));
+    if (!snapshot.record.members.some(item => item.repository === member.repository && item.ticket === member.ticket
+      && item.branch === 'refs/heads/' + member.canonical_branch)) {
+      hold('EPIC_MEMBERSHIP_MISMATCH', 'the guard PR is outside the registered epic membership');
+    }
+    if (snapshot.record.mode === 'legacy') {
+      if (!marker?.legacy_targets?.some(item => item.repository === member.repository && item.kind === 'ticket'
+          && item.value === member.ticket) || require('./lock.cjs').gitGuardStatus(member.checkout).mode !== 'active') {
+        hold('EFFECT_HELD', 'the legacy guard requires its registered member and upgraded Git lifetime guard');
+      }
+      if (Object.values(shared.intents).some(effect => effect.status !== 'settled'
+          && (effect.epoch === null || epicKey(effect.identity) !== ctx.key)
+          && effect.resources.some(item => item.repository === member.repository
+            && (item.kind === 'pr' && item.value === member.pr || item.kind === 'ref' && refs.has(item.value))))) {
+        hold('EFFECT_HELD', 'another effect reserves the legacy PR or branch');
+      }
+    }
+    if (Object.entries(shared.protections).some(([key, marker]) => key !== ctx.key
+        && (marker.legacy_targets || marker.targets).some(item => item.repository === member.repository
+          && (item.kind === 'ref' && refs.has(item.value) || item.kind === 'pr' && item.value === member.pr
+            || item.kind === 'ticket' && item.value === member.ticket)))) {
+      hold('EFFECT_HELD', 'the guard PR or branch is registered to another epic');
+    }
+  }
 }
 
 function reserve(ctx, snapshot, entry, resources, action, observed, nativeSlot) {
@@ -387,9 +428,10 @@ function reserve(ctx, snapshot, entry, resources, action, observed, nativeSlot) 
   const intersects = targets => targets.some(item => requested.has(resourceKey(item)));
   const admission = nativeSlot ? capacity(ctx, snapshot.config, entry.runtime) : null;
   return ctx.effects.transact(shared => {
-    assertProtection(ctx, snapshot, shared);
+    assertProtection(ctx, snapshot, shared, entry.kind);
+    checkGuardTargets(ctx, snapshot, shared, entry.members || (entry.member ? [entry.member] : []));
     if (shared.intents[key] || snapshot.record.checkpoint.intents[key]) hold('RECONCILE_REQUIRED', 'the attempt has an unresolved repository reservation');
-    if (Object.entries(shared.protections).some(([identity, marker]) => identity !== ctx.key && intersects(marker.targets))
+    if (Object.entries(shared.protections).some(([identity, marker]) => identity !== ctx.key && intersects(marker.legacy_targets || marker.targets))
         || Object.values(shared.intents).some(other => other.status !== 'settled' && intersects(other.resources))) {
       hold('EFFECT_HELD', 'the repository target is already reserved');
     }
@@ -406,11 +448,13 @@ function reserve(ctx, snapshot, entry, resources, action, observed, nativeSlot) 
 function checkReservation(ctx, snapshot, entry) {
   const key = intentKey(ctx.binding, entry.attempt);
   const shared = ctx.effects.read();
-  assertProtection(ctx, snapshot, shared);
+  assertProtection(ctx, snapshot, shared, entry.kind);
+  checkGuardTargets(ctx, snapshot, shared, entry.members || (entry.member ? [entry.member] : []));
   const claim = shared.intents[key];
   const local = snapshot.record.checkpoint.intents[key];
   if (!claim || claim.status !== 'linked' || local?.status !== 'linked' || digest(claim) !== digest(local)
-      || entry.epoch !== ctx.binding.epoch || claim.epoch !== entry.epoch || claim.fingerprint !== entry.fingerprint) {
+      || entry.epoch !== ctx.binding.epoch || claim.epoch !== entry.epoch || claim.lease_id !== ctx.binding.lease_id
+      || claim.fingerprint !== entry.fingerprint) {
     hold('RECONCILE_REQUIRED', 'the durable attempt and repository reservation disagree');
   }
   if (entry.runtime && !capacity(ctx, snapshot.config, entry.runtime).hasAttempt(entry.attempt, claim.fingerprint).reserved) {
@@ -799,7 +843,13 @@ function targetMode(graphDir, ticket, row, board, executionWorktree, { allowGrap
     const mode = controller.lookupProtectedTarget(target, { includeOutstanding: true }).status;
     if (mode !== 'legacy') return mode;
   }
-  return 'legacy';
+  return hasUpgradedLegacyPr(records, id, board) ? 'legacy-duty' : 'legacy';
+}
+
+function hasUpgradedLegacyPr(records, ticket, board) {
+  return board?.status === 'pr-open' && Number.isSafeInteger(board.pr) && board.pr > 0
+    && records.some(record => record.mode === 'legacy' && record.restart?.stage === 'complete'
+      && record.membership.includes(ticket));
 }
 
 function legacyGuardCapacity({ graphDir, runtime, dispatchId }, env) {
@@ -852,7 +902,7 @@ function checkMemberSet(ctx, rows, members) {
 }
 
 function guardAttempt(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   const rows = withView(ctx, snapshot => guardMembers(ctx, snapshot, input));
   const members = rows.map(row => observeMember(ctx, row));
   const selector = 'guard-' + crypto.randomUUID();
@@ -888,7 +938,7 @@ function guardAttempt(input, options = {}) {
 function consumeGuard(input, options = {}) {
   const nativeOptions = { ...options, native: true };
   const checked = verifyGuard(input, nativeOptions);
-  const ctx = context(input, nativeOptions);
+  const ctx = context(input, nativeOptions, true);
   return withView(ctx, snapshot => {
     const guard = attemptFor(snapshot, input.guard, 'guard');
     checkReservation(ctx, snapshot, guard);
@@ -904,7 +954,7 @@ function baseProtectedByOther(shared, repository, branch, authorizedKey = null) 
   const refs = new Set(['refs/heads/' + branch, 'refs/remotes/origin/' + branch]);
   return Object.entries(shared.protections).some(([key, marker]) => {
     if (key === authorizedKey) return false;
-    const targets = marker.targets.filter(target => target.repository === repository);
+    const targets = (marker.legacy_targets || marker.targets).filter(target => target.repository === repository);
     if (!targets.length) return false;
     if (targets.some(target => target.kind === 'ref' && refs.has(target.value))) return true;
     try {
@@ -912,7 +962,7 @@ function baseProtectedByOther(shared, repository, branch, authorizedKey = null) 
       const facts = createGraphRunStore(graphDir).read();
       const record = facts.epics[key];
       const published = readPublishedUnlocked(graphDir);
-      if (!published.ok || record.mode !== 'active' || record.owner.epoch !== marker.epoch
+      if (!published.ok || record?.mode !== (marker.legacy_targets ? 'legacy' : 'active') || record.owner.epoch !== marker.epoch
           || !matchesPublicationHead(graphDir, facts.publication_head)) return true;
       return targets.some(target => target.kind === 'ticket' && (
         !published.state[target.value] || published.state[target.value].base === branch
@@ -922,7 +972,7 @@ function baseProtectedByOther(shared, repository, branch, authorizedKey = null) 
 }
 
 function verifyGuard(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   const entry = withView(ctx, snapshot => {
     const guard = attemptFor(snapshot, input.guard, 'guard');
     if (!['registered', 'dispatching', 'detached', 'native'].includes(guard.status) || digest(guard.members) !== guard.member_digest
@@ -980,7 +1030,7 @@ function authorizeGuardRef(input, options = {}) {
 
 function reserveGuardRef(input, options = {}) {
   const { target, member } = authorizeGuardRef(input, options);
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   return withView(ctx, snapshot => {
     const parent = attemptFor(snapshot, input.guard, 'guard');
     checkReservation(ctx, snapshot, parent);
@@ -1003,7 +1053,7 @@ function reserveGuardRef(input, options = {}) {
 }
 
 function settleGuardRef(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   withView(ctx, snapshot => {
     const child = attemptFor(snapshot, input.effect, 'duty');
     checkReservation(ctx, snapshot, child);
@@ -1012,7 +1062,7 @@ function settleGuardRef(input, options = {}) {
       hold('RECONCILE_REQUIRED', 'preflight settlement requires the submitting process and a known outcome');
     }
     return ctx.effects.transact(shared => {
-      assertProtection(ctx, snapshot, shared);
+      assertProtection(ctx, snapshot, shared, child.kind);
       const key = intentKey(ctx.binding, child.attempt);
       const claim = shared.intents[key];
       const local = snapshot.record.checkpoint.intents[key];
@@ -1027,7 +1077,7 @@ function settleGuardRef(input, options = {}) {
 }
 
 function guardAdmit(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   const parent = input.guard ? verifyGuard(input, options) : null;
   const rows = withView(ctx, snapshot => guardMembers(ctx, snapshot, { ticket: input.ticket }));
   const member = observeMember(ctx, rows[0]);
@@ -1054,6 +1104,7 @@ function guardAdmit(input, options = {}) {
     const entry = {
       kind: 'duty', attempt, epoch: ctx.binding.epoch, ticket: member.ticket, parent: input.guard || null,
       member, action: input.action, status: 'registered', worktree: worktree ?? null,
+      ...(!parent && { native_runtime: { openai: 'codex', anthropic: 'claude' }[ctx.env.SHIPYARD_CAPACITY_PROVIDER] ?? null }),
     };
     const resources = [
       resource(member.repository, 'pr', member.pr),
@@ -1070,7 +1121,7 @@ function guardAdmit(input, options = {}) {
 }
 
 function verifyDuty(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   const row = withView(ctx, snapshot => {
     const entry = attemptFor(snapshot, input.duty, 'duty');
     checkReservation(ctx, snapshot, entry);
@@ -1095,7 +1146,7 @@ function verifyDuty(input, options = {}) {
 
 function consumeDuty(input, options = {}) {
   const member = verifyDuty(input, options);
-  const ctx = context(input, options);
+  const ctx = context(input, options, true);
   return withView(ctx, snapshot => {
     const entry = attemptFor(snapshot, input.duty, 'duty');
     checkReservation(ctx, snapshot, entry);
@@ -1109,7 +1160,7 @@ function consumeDuty(input, options = {}) {
 }
 
 function advanceDispatch(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, Boolean(input.guard));
   const proof = input.claim && input.pid === undefined ? withView(ctx, snapshot => attemptFor(snapshot, input.claim)) : null;
   return withView(ctx, snapshot => {
     const kind = input.guard ? 'guard' : 'successor';
@@ -1142,7 +1193,7 @@ function advanceDispatch(input, options = {}) {
 }
 
 function reconcileAttempt(input, options = {}) {
-  const ctx = context(input, options);
+  const ctx = context(input, options, Boolean(input.guard || input.duty));
   const selector = input.guard || input.claim || input.duty;
   const kind = input.guard ? 'guard' : input.duty ? 'duty' : 'successor';
   if (!SELECTOR.test(selector) || !selector.startsWith(kind + '-')) hold('ATTEMPT_UNKNOWN', 'invalid recovery selector');
@@ -1152,6 +1203,9 @@ function reconcileAttempt(input, options = {}) {
     local: structuredClone(snapshot.record.checkpoint.intents[key] || null),
     shared: ctx.effects.read().intents[key] || null,
   }));
+  if (kind === 'guard' && before.entry?.native_dispatch && !options.observeReceipt) {
+    return require('./dispatch-record.cjs').reconcileEpicLedger(ctx.root, selector, options);
+  }
   const reservation = before.shared || before.local;
   if (!reservation && !before.entry) hold('ATTEMPT_UNKNOWN', 'the epic has no such attempt');
   const evidence = options.observeReceipt?.(structuredClone(before));
@@ -1165,7 +1219,7 @@ function reconcileAttempt(input, options = {}) {
     hold('RECONCILE_REQUIRED', 'authenticated disposition and child quiescence are required for the existing attempt');
   }
   const release = withView(ctx, snapshot => ctx.effects.transact(shared => {
-    assertProtection(ctx, snapshot, shared);
+    assertProtection(ctx, snapshot, shared, kind);
     const entry = snapshot.attempts[selector];
     const local = snapshot.record.checkpoint.intents[key];
     const claim = shared.intents[key];
@@ -1203,7 +1257,7 @@ function reconcileAttempt(input, options = {}) {
 
 module.exports = Object.freeze({
   advanceDispatch, authorizeGuardRef, baseProtectedByOther, candidateDigests, confirmSetup, consumeDuty, consumeGuard, consumeNative,
-  commonDirectory, guardAdmit, guardAttempt, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
+  checkGuardTargets, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
   recordTracker, repositoryAndRoot, reserveGuardRef, resolveClaimBase, scopedFront, settleGuardRef, shellQuote, targetMode,
   trackerChallenge, verifyDuty, verifyGuard,
 });

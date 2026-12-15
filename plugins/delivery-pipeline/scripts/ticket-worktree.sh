@@ -422,9 +422,11 @@ case "$cmd" in
       [[ "$#" -eq 4 && "$branch" == "$3" && "$4" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&
          "$(git -C "$repo_root" rev-parse --verify "refs/heads/$branch")" == "$4" ]] || {
         echo "cleanup requires the attributed worktree branch and its pinned OID" >&2; exit 75; }
+      git -C "$repo_root" worktree remove -- "$wt_dir" >&2
+      git -C "$repo_root" update-ref -d "refs/heads/$branch" "$4" >&2
+    else
+      git -C "$repo_root" worktree remove --force -- "$wt_dir" >&2
     fi
-    git -C "$repo_root" worktree remove --force -- "$wt_dir" >&2
-    if [[ "$cmd" == cleanup ]]; then git -C "$repo_root" branch -D -- "$branch" >&2; fi
     echo "removed $wt_dir"
     ;;
   path)
