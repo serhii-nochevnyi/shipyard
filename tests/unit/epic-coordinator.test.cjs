@@ -12,6 +12,7 @@ const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts
 const coordinator = require(path.join(scripts, 'epic-coordinator.cjs'));
 const runtime = require(path.join(scripts, 'epic-runtime.cjs'));
 const { runIteration } = require(path.join(scripts, 'epic-runner.cjs'));
+const { phaseBinding, buildSubject } = require(path.join(scripts, 'architecture-target.cjs'));
 
 const oid = character => character.repeat(40);
 const sha = character => character.repeat(64);
@@ -537,7 +538,7 @@ if (require.main === module) {
     const caps = backend.probe();
     for (const key of ['scoped_refresh', 'native_executor_admission', 'step4_guard_consumer', 'linked_receipt',
       'scoped_publication', 'publication_reconciliation', 'recovered_publication', 'open_pr_finalization',
-      'merge_recovery', 'tracker_eligibility', 'aggregate_handoff']) {
+      'merge_recovery', 'tracker_eligibility', 'aggregate_create', 'aggregate_handoff']) {
       assert.equal(caps[key].state, 'unavailable', key);
     }
     assert.throws(() => runtime.refreshScoped({ runScopedStateSync: true }, f.graph, {}, Date.now() + 500),
@@ -550,7 +551,7 @@ if (require.main === module) {
     assert.equal(readState(f.dir, 57), null);
   });
 
-  function scopedAdapter(f, info, state, actionable, attempts = {}, epoch = 0) {
+  function scopedAdapter(f, info, state, actionable, attempts = {}, epoch = 0, grant = { config: {} }) {
     const binding = { repository: info.common, graph_dir: f.graph, phase: 57, lease_id: 'current-owner', epoch };
     const effects = {};
     const checkpoint = { recovery: { admission: { attempts } }, intents: {}, handoff: {} };
@@ -566,7 +567,7 @@ if (require.main === module) {
         front: { actionable },
       }) },
     };
-    const backend = () => runtime.productionRuntime(info, controller, { config: {} }, seams);
+    const backend = () => runtime.productionRuntime(info, controller, grant, seams);
     async function iterate() {
       const deadline = Date.now() + 3000;
       const iteration = backend().iteration({ binding, deadline, intake: true, authorizeNew: () => true });
@@ -574,7 +575,264 @@ if (require.main === module) {
         kind: 'epic', scope: info.scope, epoch, deadline, poll_ms: 50,
       }, iteration.ports));
     }
-    return { binding, effects, checkpoint, seams, iterate, refreshAnchor: () => revision++ };
+    return { binding, effects, checkpoint, controller, seams, iterate, refreshAnchor: () => revision++ };
+  }
+
+  function aggregateFixture(t) {
+    const f = fixture(t);
+    const phaseDir = '57-aggregate-fixture';
+    const branch = 'epic/57', baseRef = 'main', number = 570;
+    const graphFile = path.join(f.graph, 'tickets.json');
+    const graph = JSON.parse(fs.readFileSync(graphFile));
+    graph.epics = { 57: { branch, phaseDir, repos: [null] } };
+    for (const [id, row] of Object.entries(graph.tickets)) if (row.phase === 57) row.plan = `.planning/phases/${phaseDir}/${id}.md`;
+    write(graphFile, graph);
+    let base = f.commit({});
+    const worktree = path.join(f.dir, 'epic');
+    git(f.root, 'worktree', 'add', '-b', branch, worktree, base);
+    const moveHead = () => {
+      git(worktree, 'commit', '--allow-empty', '-m', 'fixture epic revision');
+      return git(worktree, 'rev-parse', 'HEAD');
+    };
+    let head = moveHead();
+    const info = coordinator.resolveScope(f.graph, 57);
+    const state = Object.fromEntries(info.members.map((id, i) => [id, { status: 'merged', pr: 571 + i, merged_into: branch }]));
+    const adapter = scopedAdapter(f, info, state, {}, {}, 1, { branch: baseRef, config: {} });
+    const { binding, effects, checkpoint, controller, seams } = adapter;
+    const repository = 'github:' + info.repository;
+    const ref = 'refs/heads/' + branch, canonicalBase = 'refs/heads/' + baseRef;
+    const url = `https://github.com/${info.repository}/pull/${number}`;
+    const calls = [];
+    const remote = { pr: null, history: 'available', lose: null, noDiff: false };
+    const currentPr = draft => ({ number, state: 'open', draft, merged: false, html_url: url });
+    const codeSubject = () => phaseBinding({ graph, state, phase: 57, repository: info.common, branch, pr: number, head, base }).subject;
+    const roleArchive = path.join(worktree, 'disposable-role-archive');
+    fs.mkdirSync(roleArchive);
+    const manifestName = 'manifest.json';
+    let ci, code, architecture, pins = [];
+    const currentMerge = () => runtime.digest([head, base]).slice(0, 40);
+    function pin(file, value) {
+      write(path.join(roleArchive, file), value);
+      const relative = path.join(path.basename(roleArchive), file);
+      const bytes = fs.readFileSync(path.join(worktree, relative));
+      return { path: relative, bytes: bytes.length, sha256: runtime.digest(bytes) };
+    }
+    const review = {
+      ci() { ci = { head, base, merge: currentMerge() }; },
+      code() { code = { subject: codeSubject(), artifact_ref: 'sealed-code-review', state: 'current', verdict: 'pass',
+        blocking_count: 0, review_completeness: 'complete' }; },
+      integration({ tickets: expected = info.members, outcome = 'passed' } = {}) {
+        const tickets = expected.map(id => ({ id, pr: state[id]?.pr || 580, head: oid('2'), base: branch, branch: graph.tickets[id].branch }));
+        const ticketDigest = runtime.digest(JSON.stringify(tickets));
+        const findings = pin('findings.json', { ticket_set: tickets });
+        const manifest = pin(manifestName, { role: 'integrator', artifact_kind: 'judgment', worktree, phase: phaseDir,
+          repository_identity: info.common, head, base: 'origin/main', base_commit: base, ticket_set_digest: ticketDigest,
+          boundary_subject: buildSubject('integrator', { phase: phaseDir, repository: info.common, tickets: ticketDigest }),
+          files: { findings }, envelope: { outcome, blocking_count: outcome === 'passed' ? 0 : 1 } });
+        pins = [manifest, findings];
+      },
+      architecture() { architecture = { authenticated: true, verdict: 'conform', subject: codeSubject(), pr: number,
+        head, base_commit: base, dispatch_id: 'sealed-architecture-review' }; },
+    };
+    const id = (operation, pr = null, oid = head) => operation + '-' + runtime.digest(operation === 'aggregate-create'
+      ? [repository, ref, canonicalBase] : [repository, ref, canonicalBase, pr, oid]);
+    function record(operation, pr) {
+      const intent_id = id(operation, pr);
+      const details = { repo: info.repository, repository, common: info.common, branch, ref, base: baseRef, baseRef: canonicalBase,
+        head, baseOid: base, ...(pr ? { pr } : { known_pr: null, marker: '<!-- integration-publication:fixture -->' }) };
+      const entry = { intent_id, epoch: binding.epoch, lease_id: binding.lease_id, owner_id: 'fixture-owner', status: 'linked',
+        operation: { action: operation, head, base: baseRef, branch: ref, canonical_branch: ref, details } };
+      entry.fingerprint = runtime.digest(entry.operation);
+      const local = structuredClone(entry), claim = structuredClone(entry);
+      checkpoint.intents[intent_id] = local;
+      effects[intent_id] = { local, claim };
+      return effects[intent_id];
+    }
+    function settle(effect) {
+      const settlement = { disposition: 'applied', evidence: { pr: number, head, draft: remote.pr.draft } };
+      for (const entry of [effect.local, effect.claim]) Object.assign(entry, { status: 'settled', settlement });
+    }
+    const result = state => ({ pr: remote.pr?.number ?? null, draft: remote.pr?.draft ?? null, head, base: baseRef, state });
+    controller.api = {
+      attachEpic(graphDir, owner, options) {
+        assert.deepEqual([graphDir, owner, options], [f.graph, binding, { publication: true }]);
+        return binding;
+      },
+      pendingStagedEffects(owner, target, operations) {
+        assert.deepEqual([owner, target, operations], [binding, { worktree: f.root, branch }, ['aggregate-create', 'aggregate-ready']]);
+        return Object.values(effects).map(({ claim }) => claim).filter(claim => claim.status !== 'settled');
+      },
+    };
+    Object.assign(seams, {
+      aggregate: true,
+      controller: { bindEffectTarget: target => target },
+      phaseReview: {
+        status(input) {
+          assert.deepEqual([input.graphDir, input.phase, input.worktree, input.pr, input.live.headRefOid, input.live.baseRefOid],
+            [f.graph, 57, worktree, number, head, base]);
+          return code;
+        },
+        evaluateGate: () => ({ ok: true }),
+      },
+      artifacts: { MANIFEST_NAME: manifestName, authenticatedArchivePins: () => pins, currentArchitectureVerdict: () => architecture },
+      readRemote(input, endpoint, _deadline, options) {
+        assert.equal(input.repository, info.repository);
+        const side = (name, sha) => ({ ref: name, sha, repo: { full_name: info.repository } });
+        if (endpoint.startsWith('pulls?')) {
+          assert.equal(options.selectHead, branch);
+          if (remote.history === 'unavailable') throw new Error('fixture observation refused');
+          if (remote.history === 'malformed') return [];
+          if (remote.history === 'conflicting') return [[{ number }], [{ number: number + 1 }]];
+          return [remote.pr ? [{ number }] : []];
+        }
+        if (endpoint === 'pulls/' + number) return { ...remote.pr, head: side(branch, head), base: side(baseRef, base), merge_commit_sha: ci?.merge };
+        if (endpoint === 'branches/' + encodeURIComponent(branch)) return { name: branch, commit: { sha: head } };
+        if (endpoint === 'branches/' + baseRef) return { name: baseRef, commit: { sha: base } };
+        if (endpoint === 'git/commits/' + ci?.merge) return { sha: ci.merge, parents: [{ sha: ci.base }, { sha: ci.head }] };
+        if (endpoint === `commits/${ci?.merge}/check-runs?per_page=100`) return { total_count: 1,
+          check_runs: [{ head_sha: ci.merge, status: 'completed', conclusion: 'success' }] };
+        if (endpoint === `commits/${ci?.merge}/status?per_page=100`) return { sha: ci.merge, total_count: 0, statuses: [] };
+        assert.fail('Unexpected remote read ' + endpoint);
+      },
+      dispatcher: { async aggregatePr(args, options) {
+        const [operation] = args;
+        const selectors = ['--graph', f.graph, '--phase', '57', '--binding', JSON.stringify(binding), '--repo', info.repository];
+        assert.equal(options.env.SHIPYARD_EPIC_BINDING, JSON.stringify(binding));
+        calls.push(operation);
+        if (operation === 'reconcile') {
+          assert.deepEqual(args, ['reconcile', ...selectors]);
+          const outstanding = Object.values(effects).filter(({ claim }) => claim.status !== 'settled');
+          assert.equal(outstanding.length, 1);
+          const [effect] = outstanding;
+          if (!remote.pr || (effect.claim.operation.action === 'aggregate-ready' && remote.pr.draft)) return result('pending');
+          settle(effect);
+          return result(effect.claim.operation.action === 'aggregate-create' ? 'open' : 'ready');
+        }
+        if (operation === 'create') {
+          assert.deepEqual(args, ['create', branch, baseRef, ...selectors]);
+          assert.equal(options.cwd, f.root);
+          assert.equal(remote.pr, null);
+          assert.equal(effects[id('aggregate-create')], undefined);
+          if (remote.noDiff) return result('no-diff');
+          const effect = record('aggregate-create');
+          remote.pr = currentPr(true);
+          if (remote.lose === 'create') throw new Error('fixture creation acknowledgement lost');
+          settle(effect);
+          return result('open');
+        }
+        assert.deepEqual(args, ['ready', branch, '--pr', String(number), '--head', head, ...selectors]);
+        assert.equal(options.cwd, worktree);
+        assert.equal(remote.pr.draft, true);
+        const subject = { worktree, graphDir: f.graph, phase: 57, pr: number, live: { headRefName: branch, headRefOid: head,
+          baseRefName: baseRef, baseRefOid: base, state: 'OPEN', number } };
+        assert.equal(options.aggregateReview(subject), true);
+        const effect = record('aggregate-ready', number);
+        assert.equal(options.aggregateReview(subject), true);
+        remote.pr = currentPr(false);
+        if (remote.lose === 'ready') throw new Error('fixture readiness acknowledgement lost');
+        settle(effect);
+        return result('ready');
+      } },
+    });
+    return { ...adapter, remote, calls, review, currentPr, id,
+      moveHead: () => { head = moveHead(); }, moveBase: () => { base = f.commit({ updated: true }); } };
+  }
+
+  test('production aggregate creates one protected draft only from authoritative absence', async t => {
+    const f = aggregateFixture(t);
+    const dispatcher = f.seams.dispatcher;
+    delete f.seams.dispatcher;
+    assert.equal((await f.iterate()).reason, 'aggregate_protected_dispatch_unavailable');
+    f.seams.dispatcher = dispatcher;
+    for (const [history, reason] of [['unavailable', 'aggregate_observation_unavailable'],
+      ['malformed', 'aggregate_observation_unavailable'], ['conflicting', 'aggregate_history_conflicting']]) {
+      f.remote.history = history;
+      assert.equal((await f.iterate()).reason, reason);
+    }
+    f.remote.history = 'available';
+    f.remote.pr = { ...f.currentPr(true), state: 'closed' };
+    assert.equal((await f.iterate()).reason, 'aggregate_history_conflicting');
+    assert.deepEqual(f.calls, []);
+    f.remote.pr = null;
+    f.remote.noDiff = true;
+    assert.equal((await f.iterate()).reason, 'aggregate_no_diff');
+    assert.equal(f.remote.pr, null);
+    f.remote.noDiff = false;
+    const created = await f.iterate();
+    assert.equal(created.kind, 'effect_requested');
+    assert.equal(created.action.kind, 'aggregate_create');
+    assert.equal(created.action.pr, null);
+    assert.equal(created.action.base_ref, 'main');
+    assert.equal(created.reservation.durable_reservation, f.id('aggregate-create'));
+    assert.equal(f.remote.pr.draft, true);
+    assert.equal((await f.iterate()).reason, 'aggregate_ci_unverified');
+    assert.deepEqual(f.calls, ['create', 'create']);
+  });
+
+  test('production aggregate reconciles lost creation acknowledgement and refuses an ambiguous successor', async t => {
+    const f = aggregateFixture(t);
+    f.remote.lose = 'create';
+    assert.equal((await f.iterate()).reason, 'aggregate_request_disposition_unknown');
+    const pr = f.remote.pr;
+    f.remote.pr = null;
+    assert.equal((await f.iterate()).reason, 'aggregate_effect_pending');
+    const { claim } = f.effects[f.id('aggregate-create')];
+    claim.operation.details.branch = 'epic/58';
+    assert.equal((await f.iterate()).reason, 'aggregate_effect_identity_unverified');
+    claim.operation.details.branch = 'epic/57';
+    f.remote.pr = pr;
+    const recovered = await f.iterate();
+    assert.equal(recovered.kind, 'verified');
+    assert.equal(recovered.action.kind, 'aggregate_create');
+    assert.equal(recovered.progress.result.pr, pr.number);
+    assert.equal(recovered.progress.result.draft, true);
+    assert.equal((await f.iterate()).reason, 'aggregate_ci_unverified');
+    assert.deepEqual(f.calls, ['create', 'reconcile', 'reconcile']);
+  });
+
+  test('production draft readiness uses the protected fence and reconciles a lost ready acknowledgement', async t => {
+    const f = aggregateFixture(t);
+    f.remote.pr = f.currentPr(true);
+    for (const attest of Object.values(f.review)) attest();
+    f.remote.lose = 'ready';
+    assert.equal((await f.iterate()).reason, 'aggregate_request_disposition_unknown');
+    assert.equal(f.remote.pr.draft, false);
+    const recovered = await f.iterate();
+    assert.equal(recovered.kind, 'verified');
+    assert.equal(recovered.action.kind, 'aggregate_handoff');
+    assert.equal(recovered.progress.result.base, recovered.action.base);
+    const handoff = await f.iterate();
+    assert.equal(handoff.kind, 'human_action');
+    assert.equal(handoff.reason, 'merge_aggregate_via_existing_policy');
+    assert.deepEqual(f.calls, ['ready', 'reconcile']);
+  });
+
+  for (const moving of ['Head', 'Base']) {
+    test(`production already-ready aggregate re-owes CI and reviews after ${moving.toLowerCase()}-only movement`, async t => {
+      const f = aggregateFixture(t);
+      f.remote.pr = f.currentPr(false);
+      for (const attest of Object.values(f.review)) attest();
+      const original = await f.iterate();
+      assert.equal(original.kind, 'human_action');
+      assert.equal(original.reason, 'merge_aggregate_via_existing_policy');
+      f['move' + moving]();
+      assert.equal((await f.iterate()).reason, 'aggregate_ci_unverified');
+      f.review.ci();
+      assert.equal((await f.iterate()).reason, 'aggregate_code_review_unverified');
+      f.review.code();
+      assert.equal((await f.iterate()).reason, 'aggregate_integration_review_unverified');
+      f.review.integration({ tickets: ['T-57-01', 'T-58-01'] });
+      assert.equal((await f.iterate()).reason, 'aggregate_integration_review_unverified');
+      f.review.integration();
+      assert.equal((await f.iterate()).reason, 'aggregate_architecture_review_unverified');
+      f.review.architecture();
+      const refreshed = await f.iterate();
+      assert.equal(refreshed.reason, 'merge_aggregate_via_existing_policy');
+      const changed = moving.toLowerCase(), stable = changed === 'head' ? 'base' : 'head';
+      assert.notEqual(refreshed.action[changed], original.action[changed]);
+      assert.equal(refreshed.action[stable], original.action[stable]);
+      assert.deepEqual(f.calls, []);
+    });
   }
 
   test('production publication takes the authenticated head from a branch-only board row and verifies PR readback', async t => {

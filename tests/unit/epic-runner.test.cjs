@@ -179,21 +179,24 @@ const LOCATORS = {
   merge: ['ticket_merge', ['owner', 'current_target', 'ci_observation', 'current_review', 'merge_policy', 'branch_protection', 'merge_fence'], 'landing_reachability'],
   retarget: ['child_retarget', ['owner', 'current_target', 'parent_landing', 'child_base', 'retarget_fence'], 'child_base_readback'],
   launch_successor: ['successor_admission', ['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence'], 'authenticated_receipt'],
+  aggregate_create: ['aggregate_create', ['owner', 'current_target', 'aggregate_absence', 'creation_fence'], 'draft_readback'],
   aggregate_handoff: ['aggregate_handoff', ['owner', 'current_target', 'integration_review', 'architecture_review', 'handoff_fence'], 'handoff_readback'],
+  aggregate_merge_handoff: ['aggregate_merge_handoff', ['owner', 'current_target', 'ci_observation', 'code_review',
+    'integration_review', 'architecture_review', 'handoff_fence']],
   integration_landing: ['integration_landing', ['integration_landing', 'target_reachability', 'integration_policy']],
 };
 
 function action(kind, overrides = {}) {
-  const aggregate = ['aggregate_handoff', 'integration_landing'].includes(kind);
+  const aggregate = kind.startsWith('aggregate_') || kind === 'integration_landing';
   const local = ['publish', 'repair', 'launch_successor'].includes(kind);
   const linked = kind === 'publish';
   return {
     kind, scope: SCOPE, epoch: EPOCH, ticket: aggregate ? null : TICKET, runtime: local || kind === 'finalize' ? 'codex' : null,
-    pr: ['publish', 'launch_successor'].includes(kind) ? null : 57,
+    pr: ['publish', 'launch_successor', 'aggregate_create'].includes(kind) ? null : 57,
     head: HEAD, base: BASE, base_ref: aggregate ? 'main' : 'epic/57',
     target: kind === 'retarget' ? LANDING : null, target_ref: kind === 'retarget' ? 'epic/57/retarget' : null,
     issue: kind === 'launch_successor' ? 'SHIP-57' : null,
-    attempt: ['observe_ci', 'integration_landing'].includes(kind) ? null : {
+    attempt: ['observe_ci', 'integration_landing', 'aggregate_merge_handoff'].includes(kind) ? null : {
       intent_id: 'fixture-intent-' + kind, attempt_id: 'fixture-attempt-1', dispatch_id: local ? OUTER : null,
       run_id: linked ? 'fixture-run' : null, native_dispatch_id: linked ? 'fixture-native-dispatch' : null,
       receipt_id: linked ? 'fixture-receipt' : null, process_group: linked ? 'fixture-process-group' : null,
@@ -263,6 +266,7 @@ test('absent scoped capabilities hold by action with zero requests', async () =>
     const subject = action(kind);
     const snapshot = kind === 'integration_landing'
       ? { integration: { kind: 'check_landing', action: subject }, settled: 'fixture:settled' }
+      : kind === 'aggregate_merge_handoff' ? { integration: { kind: 'verify_handoff', action: subject }, settled: 'fixture:settled' }
       : { admitted: [work(subject)], settled: 'fixture:settled' };
     const h = harness({ snapshot, capabilities: { [capability]: null } });
     const result = await h.iterate();
@@ -478,6 +482,59 @@ test('aggregate handoff requires settled obligations and current integration and
   } } });
   assert.equal((await denied.iterate()).evidence_needed, 'architecture_review');
   assert.equal(denied.requests.length, 0);
+});
+
+test('an already-ready aggregate requires every exact handoff proof and never requests a merge', async () => {
+  const readyPr = action('aggregate_merge_handoff');
+  const snapshot = { settled: 'fixture:settled', integration: { kind: 'verify_handoff', action: readyPr } };
+  const h = harness({ snapshot });
+  const port = h.ports.capabilities.aggregate_merge_handoff;
+  for (const key of LOCATORS.aggregate_merge_handoff[1]) {
+    port.verify = context => {
+      const result = ready(context);
+      delete result.evidence[key];
+      return result;
+    };
+    assert.equal((await h.iterate()).evidence_needed, key);
+  }
+  for (const field of ['head', 'base']) {
+    port.verify = context => ready(context, { action: { ...readyPr, [field]: LANDING } });
+    assert.equal((await h.iterate()).reason, 'capability_evidence_unverified');
+  }
+  port.verify = ready;
+  const handoff = await h.iterate();
+  assert.equal(handoff.kind, 'human_action');
+  assert.equal(handoff.reason, 'merge_aggregate_via_existing_policy');
+  assert.deepEqual(handoff.action, readyPr);
+  assert.equal(h.requests.length, 0);
+});
+
+test('aggregate creation reconciles the original head and base before any successor or duplicate', async () => {
+  const create = action('aggregate_create');
+  const successor = action('launch_successor');
+  const snapshot = { settled: 'fixture:settled', eligible: [work(create), work(successor)] };
+  const h = harness({ snapshot });
+  const request = h.ports.capabilities.aggregate_create.request;
+  h.ports.capabilities.aggregate_create.request = context => {
+    request(context);
+    throw new Error('fixture remote acknowledgement lost');
+  };
+  assert.equal((await h.iterate()).reason, 'request_disposition_unknown');
+  assert.equal(h.requests.length, 1);
+  const result = { pr: 57, head: HEAD, base: BASE, base_ref: 'main', draft: true };
+  snapshot.unresolved = [recovery(create, 'remote_requested', { retry: { used: 1, limit: 2, due_at: NOW,
+    action: { ...create, attempt: { ...create.attempt, attempt_id: 'fixture-duplicate' } } } })];
+  h.ports.reconcile = context => disposition(context, { kind: 'not_applied' });
+  assert.equal((await h.iterate()).reason, 'retry_subject_unverified');
+  for (const wrong of [{ head: LANDING }, { base: LANDING }, { base_ref: 'epic/58' }]) {
+    h.ports.reconcile = context => disposition(context, { kind: 'applied', result: { ...result, ...wrong } });
+    assert.equal((await h.iterate()).kind, 'effect_uncertain');
+  }
+  h.ports.reconcile = context => disposition(context, { kind: 'applied', result });
+  const reconciled = await h.iterate();
+  assert.equal(reconciled.kind, 'verified');
+  assert.deepEqual(reconciled.progress.result, result);
+  assert.equal(h.requests.length, 1);
 });
 
 test('quiet front waits or reports human action until independently verified exact integration landing', async (t) => {

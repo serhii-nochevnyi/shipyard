@@ -24,7 +24,9 @@ const ACTIONS = Object.freeze({
   merge: { capability: 'ticket_merge', applied: 'landing_reachability', requires: ['owner', 'current_target', 'ci_observation', 'current_review', 'merge_policy', 'branch_protection', 'merge_fence'] },
   retarget: { capability: 'child_retarget', applied: 'child_base_readback', requires: ['owner', 'current_target', 'parent_landing', 'child_base', 'retarget_fence'] },
   launch_successor: { capability: 'successor_admission', applied: 'authenticated_receipt', requires: ['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence'] },
+  aggregate_create: { capability: 'aggregate_create', applied: 'draft_readback', requires: ['owner', 'current_target', 'aggregate_absence', 'creation_fence'] },
   aggregate_handoff: { capability: 'aggregate_handoff', applied: 'handoff_readback', requires: ['owner', 'current_target', 'integration_review', 'architecture_review', 'handoff_fence'] },
+  aggregate_merge_handoff: { capability: 'aggregate_merge_handoff', requires: ['owner', 'current_target', 'ci_observation', 'code_review', 'integration_review', 'architecture_review', 'handoff_fence'] },
   integration_landing: { capability: 'integration_landing', requires: [] },
 });
 
@@ -37,7 +39,8 @@ const locator = value => typeof value === 'string' && value.length <= 2048 && va
 const absolute = value => locator(value) && path.isAbsolute(value);
 const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const readAction = action => ['observe_ci', 'integration_landing'].includes(action.kind);
+const readAction = action => ['observe_ci', 'integration_landing', 'aggregate_merge_handoff'].includes(action.kind);
+const aggregate = action => action.kind.startsWith('aggregate_');
 const sameScope = (left, right) => object(left) && ['repository_id', 'graph_dir', 'phase'].every(key => left[key] === right[key]);
 const validScope = scope => object(scope) && locator(scope.repository_id) && absolute(scope.graph_dir) && positive(scope.phase);
 
@@ -54,9 +57,8 @@ function validAction(action, scope, epoch, { allowUnreserved = false, beforeDisp
     || !(action.issue === null || id(action.issue))) return false;
   const unselectedBase = beforeDispatch && action.head === null && action.base === null && action.base_ref === null;
   if (!unselectedBase && (!oid(action.head) || !oid(action.base) || !locator(action.base_ref))) return false;
-  const aggregate = ['aggregate_handoff', 'integration_landing'].includes(action.kind);
-  if (aggregate ? action.ticket !== null : !matches(TICKET, action.ticket)) return false;
-  if (['publish', 'launch_successor'].includes(action.kind) ? action.pr !== null
+  if (aggregate(action) || action.kind === 'integration_landing' ? action.ticket !== null : !matches(TICKET, action.ticket)) return false;
+  if (['publish', 'launch_successor', 'aggregate_create'].includes(action.kind) ? action.pr !== null
     : !positive(action.pr) && !(action.kind === 'integration_landing' && action.pr === null)) return false;
   if (action.kind === 'retarget' ? !oid(action.target) || !locator(action.target_ref) || action.target_ref === action.base_ref
     : action.target !== null || action.target_ref !== null) return false;
@@ -305,7 +307,9 @@ function validApplied(action, lineage, result) {
     case 'launch_successor':
     case 'finalize':
     case 'repair': return id(lineage.receipt_id) && id(lineage.process_group);
-    case 'aggregate_handoff': return result.pr === action.pr && result.head === action.head;
+    case 'aggregate_create': return positive(result.pr) && typeof result.draft === 'boolean'
+      && result.head === action.head && result.base === action.base && result.base_ref === action.base_ref;
+    case 'aggregate_handoff': return result.pr === action.pr && result.head === action.head && result.base === action.base;
     default: return false;
   }
 }
@@ -335,7 +339,7 @@ function attemptGap(action, reconciling = false) {
 }
 
 function validRetry(retry, prior, scope, epoch) {
-  if (prior.kind === 'publish' || !validAction(retry.action, scope, epoch) || readAction(retry.action)) return false;
+  if (prior.kind === 'publish' || aggregate(prior) || !validAction(retry.action, scope, epoch) || readAction(retry.action)) return false;
   const action = retry.action;
   if (!ACTION_FIELDS.every(key => key === 'epoch' || action[key] === prior[key])
     || action.attempt.intent_id !== prior.attempt.intent_id || action.attempt.attempt_id === prior.attempt.attempt_id) return false;
@@ -431,7 +435,7 @@ async function runIteration(input, ports = {}) {
   async function act(action, recovery, retryAt) {
     const fields = bound(action);
     const { capability } = ACTIONS[action.kind];
-    if (action.kind === 'aggregate_handoff' && (!locator(snapshot.settled) || snapshot.waits.length)) {
+    if (aggregate(action) && (!locator(snapshot.settled) || snapshot.waits.length)) {
       return waiting('admitted_obligations_unsettled', fields);
     }
     const lineageGap = attemptGap(action);
@@ -532,7 +536,8 @@ async function runIteration(input, ports = {}) {
   if (next.length) {
     const work = next[0];
     const action = work?.action;
-    if (!validAction(action, scope, epoch, { allowUnreserved: work?.kind === 'human_action' }) || action.kind === 'integration_landing') {
+    if (!validAction(action, scope, epoch, { allowUnreserved: work?.kind === 'human_action' })
+        || ['integration_landing', 'aggregate_merge_handoff'].includes(action.kind)) {
       return outcome(unavailable('epic_snapshot', 'committed_action_unverified', 'current_exact_subject'));
     }
     if (work.kind === 'human_action' && locator(work.reason)) {
@@ -549,6 +554,12 @@ async function runIteration(input, ports = {}) {
   const integration = snapshot.integration;
   if (integration?.kind === 'pending') return outcome(waiting('integration_landing_unconfirmed'));
   const action = integration?.action;
+  if (integration?.kind === 'verify_handoff' && action?.kind === 'aggregate_merge_handoff'
+      && validAction(action, scope, epoch)) {
+    const checked = await verify(action);
+    return outcome(checked.result || { kind: 'human_action', reason: 'merge_aggregate_via_existing_policy',
+      ...bound(action), evidence: checked.proof.evidence });
+  }
   if (!validAction(action, scope, epoch) || action.kind !== 'integration_landing') {
     return outcome(unavailable('integration_landing', 'integration_subject_unverified', 'current_integration_target'));
   }
