@@ -40,289 +40,1030 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
+const crypto = require('node:crypto');
+const { gitGuardStatus, writeAtomic } = require('./lock.cjs');
+const admission = require('./epic-admission.cjs');
+const { createRepositoryEffectStore, epicKey, intentKey, resourceKey } = require('./run-store.cjs');
+const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
 
-const argv = process.argv.slice(2);
-const asJson = argv.includes('--json');
-const noFetch = argv.includes('--no-fetch');
-const flag = (n) => { const i = argv.indexOf(`--${n}`); return i === -1 ? null : argv[i + 1]; };
-// `--graph` is in the exclusion list because its VALUE is a path: left out, a
-// flag-first invocation made that path positional[0] and the "ticket" — the same
-// off-by-the-flag trap drift-record documents. Deliberately NOT generalized to
-// "skip any token after any flag": --json/--no-fetch are boolean, and a generic
-// rule would eat the ticket after them.
-const positional = argv.filter((a, i) => !a.startsWith('--') && !['--worktree', '--base', '--graph'].includes(argv[i - 1]));
-const ticket = positional[0];
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
+const REPAIR_DUTIES = new Set(['ci-fix', 'review-fix', 'finalize', 'merge']);
+const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
+const FETCH_CONTROLS = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
+const FETCH_FLAGS = ['--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
+  '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules'];
+const LOCAL_UPLOAD = '--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack';
+const LOCAL_RECEIVE = '--receive-pack=git -c maintenance.auto=false -c gc.auto=0 -c receive.autogc=false receive-pack';
 
-function fail(msg, code = 2) { process.stderr.write(`base-merge: ${msg}\n`); process.exit(code); }
-if (!ticket || !flag('worktree') || !flag('base')) {
-  fail('usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch]');
+function requireFact(condition, message) {
+  if (!condition) throw new Error(message);
 }
-const worktree = path.resolve(flag('worktree'));
-const base = flag('base');
 
-// Resolved, not assumed from cwd: the documented caller is a fixer agent standing
-// IN the worktree, which has no .planning/ of its own when the project keeps it
-// untracked. See graph-dir.cjs for the order and why each step exists.
-const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
-const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
-const t = tickets[ticket];
-if (!t) fail(`ticket ${ticket} is not in the graph`);
-const declared = Array.isArray(t.files) ? t.files : [];
-if (!declared.length) fail(`ticket ${ticket} declares no files — Gate 2 should have rejected that graph`);
-
-// The ONE ownership matcher, shared with Gate 2's overlap check and the scope
-// gate. The old test cut a declaration at its first wildcard and compared the
-// stump as a directory prefix, so `src/foo*.ts` did not own `src/fooBar.ts`: the
-// conflict fell into the branch below, this script took the BASE's edition over
-// the ticket's implementation, committed it and exited 0 reporting `resolved
-// mechanically` (audit F01; ADR-004 D1). An inexact owner here is not a bad
-// message — it is a silent mutation.
-const { parse: parseDecl, owns: ownsPath, isGlob, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
-
-// No certainty, no mutation. Refused BEFORE the merge starts, like the dirty
-// worktree above: the alternative — merging and then leaving every conflict
-// unresolved — hands back a half-merged tree for a graph that was never
-// validated. Gate 2 rejects such an entry, so getting here means it never ran.
-const unanswerable = declared.filter((d) => parseDecl(d).error);
-if (unanswerable.length) {
-  fail(
-    `ticket ${ticket} declares ${unanswerable.length} entr${unanswerable.length === 1 ? 'y' : 'ies'} the ownership ` +
-    `matcher cannot answer exactly: ${unanswerable.map((d) => `"${d}"`).join(', ')} — Gate 2 should have rejected ` +
-    `that graph (run validate-graph.cjs). ${GRAMMAR}. Nothing was merged: which side of a conflict wins is a ` +
-    'mutation, and it is not decided from a declaration nobody can resolve.'
-  );
+function gitEnvironment(input = process.env) {
+  requireFact(!['GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_NAMESPACE',
+    'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_QUARANTINE_PATH', 'GIT_CONFIG',
+    'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE', 'GIT_REPLACE_REF_BASE', 'GIT_EXEC_PATH'].some(key => input[key]),
+  'Git environment redirects the repair target');
+  return { ...input, GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_PARAMETERS: [input.GIT_CONFIG_PARAMETERS, ...[...GIT_CONTROLS, ...FETCH_CONTROLS]
+      .map(admission.shellQuote)].filter(Boolean).join(' ') };
 }
-const owns = (p) => declared.some((d) => ownsPath(d, p));
 
-// Who ELSE in the graph claims this path through a wildcard declaration. A
-// conflict in a file the ticket owns is already left for judgement; when a
-// sibling's glob matches it too, the agent resolving it is looking at a path two
-// tickets claim, and the other side may be that sibling's work rather than a
-// stale snapshot. Gate 2 now rejects such a pair when the two are unordered, so
-// this is the ordered case — and worth saying out loud either way.
-function contestedBy(p) {
-  const out = [];
-  for (const [id, row] of Object.entries(tickets)) {
-    if (id === ticket) continue;
-    // Different repositories are different file systems (state-sync and Gate 2
-    // draw the same boundary): an identical path in two repos is not the same file.
-    if ((row.repo || null) !== (t.repo || null)) continue;
-    for (const d of Array.isArray(row.files) ? row.files : []) {
-      if (isGlob(d) && ownsPath(d, p)) out.push(`${id} via "${d}"`);
-    }
+function gitArgs(worktree, args, fetch = false) {
+  return ['-C', worktree, ...[...GIT_CONTROLS, ...(fetch ? FETCH_CONTROLS : [])]
+    .flatMap(setting => ['-c', setting]), ...args];
+}
+
+function gitProbe(worktree, args, env = gitEnvironment(), fetch = false) {
+  const result = spawnSync('git', gitArgs(worktree, args, fetch),
+    { env, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+  if (result.error) throw result.error;
+  requireFact(result.status === 0, `git ${args[0]} failed: ${result.stderr.trim()}`);
+  return result.stdout;
+}
+
+function isolatedFetch(repo, source, destination, env) {
+  const version = /^git version 2\.(\d+)\./.exec(gitProbe(repo.root, ['version'], env));
+  requireFact(version && Number(version[1]) >= 43, 'Git version cannot verify fetch controls');
+  for (const [key, expected, type] of [['fetch.bundleURI', ''], ['fetch.writeCommitGraph', 'false', '--bool'],
+    ['maintenance.auto', 'false', '--bool'], ['gc.auto', '0', '--int']]) {
+    const actual = gitProbe(repo.root, ['config', '--null', ...(type ? [type] : []), '--get', key], env, true);
+    requireFact(actual === expected + '\0', `cannot verify the effective ${key} setting`);
   }
-  return out;
+  return ['fetch', ...FETCH_FLAGS, ...(!repo.slug ? [LOCAL_UPLOAD] : []), 'origin', `${source}:${destination}`];
 }
 
-const git = (args, { tolerate = false } = {}) => {
-  const r = spawnSync('git', ['-C', worktree, ...args], { encoding: 'utf8' });
-  if (r.status !== 0 && !tolerate) fail(`git ${args.join(' ')} failed: ${(r.stderr || '').trim()}`);
-  return { status: r.status, out: (r.stdout || '').trim(), raw: r.stdout || '', err: (r.stderr || '').trim() };
-};
-
-// THE QUESTION IS ABOUT UNSAVED WORK, AND THAT MEANS TRACKED CONTENT.
-// `--porcelain` alone prints `?? path` for untracked files, and the executor
-// contract writes the files named by conveyor-scratch.cjs into EVERY
-// executor worktree as untracked scratch (T-26-14, on the reasoning that the
-// scope gate reads `git diff` and never sees them — right about the scope gate,
-// wrong about every other reader of `git status`). So this script refused in the
-// one state the conveyor creates for every executed ticket. Reproduced: exit 2
-// with both files present, `merged cleanly` with them moved aside and nothing
-// else changed. Not cosmetic — this script is named as THE remedy for a moved
-// base in deliver.md, references/ci-fix.md, references/review-fix.md and
-// references/pr-sentinel.md, three of them read by dispatched agents, none of
-// which is told what to do about the refusal.
-//
-// The shared scratch definition is used here while the tracked-only question
-// stays unchanged.
-//
-// What the relaxed check stops covering is an untracked path the incoming BASE
-// ADDS at the same path — and that is still refused, by `git merge` itself,
-// with git's own message naming the path (it lands in the "reported no
-// conflicted paths" fail below, which prints git's stderr verbatim). Nothing is
-// matched against that text here: a locale-dependent string match on git output
-// would be a new fragility, and git's own wording is the better message.
-// A `git status` that FAILS prints nothing, and reading that silence as "clean"
-// is the same bug ticket-worktree.sh's GC checks went fail-closed for: a status
-// this script could not establish is never treated as a status of "no changes".
-let dirtyCheck;
-try {
-  dirtyCheck = statusIgnoringScratch(worktree, { untracked: 'no' });
-} catch (error) {
-  fail(`git status failed — cannot confirm the worktree is clean: ${String(error.stderr || error.message).trim() || 'unknown error'}`);
-}
-if (!dirtyCheck.ok) fail(`git status failed — cannot confirm the worktree is clean: ${dirtyCheck.code}`);
-if (dirtyCheck.entries.length) {
-  fail('the worktree has uncommitted changes to tracked files — commit or stash before merging the base in');
+function remoteOid(repo, branch, env) {
+  const ref = `refs/heads/${branch}`;
+  const raw = gitProbe(repo.root, ['ls-remote', '--refs', ...(!repo.slug ? [LOCAL_UPLOAD] : []), 'origin', ref], env);
+  if (!raw) return null;
+  const [oid, name, extra] = raw.trimEnd().split(/\s+/);
+  requireFact(OID.test(oid) && name === ref && extra === undefined, 'origin did not identify one exact ref');
+  return oid;
 }
 
-if (!noFetch) {
-  const fetched = git(['fetch', 'origin', '--prune'], { tolerate: true });
-  if (fetched.status !== 0) fail(`fetch failed; refusing cached origin refs before merge: ${fetched.err || fetched.out}`);
+function ghProbe(cwd, args) {
+  const env = { ...process.env, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
+  const result = spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+  requireFact(!result.error && result.status === 0, `GitHub evidence unavailable: ${result.error?.message || result.stderr?.trim()}`);
+  return result.stdout.trim();
 }
 
-// Resolved AFTER the fetch, because that is when origin/<base> is current. The
-// bare local name is what made this script report "already up to date" while
-// origin's epic carried the parent's squash — see resolveBaseRef for the full
-// account. From here on every git operation and every message uses baseRef; the
-// caller must be able to see which ref was actually measured.
-const baseRef = resolveBaseRef(worktree, base);
-
-function requireAbsent(ref) {
-  const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
-  if (probe.status !== 1 || probe.raw || probe.err) fail(`cannot establish absent ${ref}; refusing merge`);
+function listPulls(cwd, repo) {
+  const pages = JSON.parse(ghProbe(cwd, ['api', '--method', 'GET', `repos/${repo}/pulls`, '--raw-field', 'state=all',
+    '--raw-field', 'per_page=100', '--paginate', '--slurp']));
+  requireFact(Array.isArray(pages) && pages.length && pages.every(Array.isArray), 'complete PR discovery is unavailable');
+  const pulls = pages.flat();
+  requireFact(new Set(pulls.map(row => row?.number)).size === pulls.length && pulls.every(row =>
+    Number.isSafeInteger(row?.number) && row.number > 0 && ['open', 'closed'].includes(row.state)
+      && typeof row.head?.ref === 'string' && typeof row.base?.ref === 'string'
+      && typeof row.title === 'string' && (row.body === null || typeof row.body === 'string')
+      && row.base?.repo?.full_name?.toLowerCase() === repo.toLowerCase()), 'ambiguous or incomplete PR discovery');
+  return pulls;
 }
-requireAbsent('MERGE_HEAD');
-requireAbsent('AUTO_MERGE');
-const preMergeHead = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
-const preMergeBase = git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out;
-const preMergeTree = git(['rev-parse', '--verify', `${preMergeHead}^{tree}`]).out;
-const incomingTree = git(['rev-parse', '--verify', `${preMergeBase}^{tree}`]).out;
 
-function boardPr(id) {
+function ticketPulls(cwd, repo, ticket, branches, numbers = [], marker) {
+  return listPulls(cwd, repo).filter(row => numbers.includes(row.number) || branches.includes(row.head.ref)
+    || row.head.ref.startsWith(`ticket/${ticket}-`) || row.title.startsWith(`${ticket}:`)
+    || row.title.startsWith(`[${ticket}]`) || row.body?.split('\n').includes(`Ticket: ${ticket}`)
+    || marker && row.body?.split('\n').includes(marker));
+}
+
+function livePull(cwd, repo, pr) {
+  const { livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
+  const live = livePullRequest((_file, args) => ghProbe(cwd, args), repo, pr);
+  return checkPullRequest(live, { repo, branch: live.head.ref, head: live.head.sha, base: live.base.ref, baseOid: live.base.sha });
+}
+
+function readBoard(graphDir) {
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8'));
-    const n = Number(((state.tickets || state || {})[id] || {}).pr);
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch { return null; }
-}
-
-function carryVerdict() {
-  const postMergeHead = git(['rev-parse', 'HEAD'], { tolerate: true }).out;
-  if (!preMergeHead || !postMergeHead || preMergeHead === postMergeHead) return null;
-  const pr = boardPr(ticket);
-  if (!pr) return null;
-  const target = require('./architecture-target.cjs');
-  let integrationBranch;
-  try { integrationBranch = target.resolveIntegrationBranch({ projectRoot: path.resolve(graphDir, '../..'), repo: t.repo || null }); }
-  catch {}
-  const architecture = target.architectureTarget({ base, integrationBranch,
-    epic: t.epic, ticketBranches: Object.values(tickets).filter(row => (row.repo || null) === (t.repo || null)).map(row => row.branch) });
-  return { ticket, pr, carried: false, carry: architecture.required ? 're-owed' : 'skipped-by-target',
-    architecture: architecture.status,
-    reason: 'head moved; retained review remains history' };
-}
-
-const carryLine = (c) => (c.carried
-  ? `The architecture verdict CARRIED onto ${c.to.slice(0, 7)} (${c.carry}). `
-    + 'CI still re-runs — a green is measured against a base.'
-  : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
-
-const merge = git(['merge', '--no-edit', baseRef], { tolerate: true });
-if (merge.status === 0) {
-  const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
-  const carry = carryVerdict();
-  if (asJson) console.log(JSON.stringify({ ticket, base: baseRef, requested_base: base, result: msg, taken_from_base: [], unresolved: [], contested: [], carry }, null, 2));
-  else {
-    console.log(`base-merge: ${ticket} — ${msg} with ${baseRef}`);
-    if (carry) console.log(carryLine(carry));
+    const data = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8'));
+    return data.tickets || data;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return {};
   }
-  process.exit(0);
 }
 
-function nulPaths(result) {
-  if (!result.raw) return [];
-  if (!result.raw.endsWith('\0')) fail('unterminated Git path evidence; not guessing');
-  const paths = result.raw.slice(0, -1).split('\0');
-  if (paths.some(p => !p)) fail('empty Git path evidence; not guessing');
-  return paths;
-}
-const conflicted = nulPaths(git(['diff', '--name-only', '-z', '--diff-filter=U']));
-if (!conflicted.length) {
-  const refuse = reason => fail(`git merge failed but reported no conflicted paths — not guessing: ${reason}\n${merge.err || merge.out}`);
-  if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-      || resolveBaseRef(worktree, base) !== baseRef
-      || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase)
-    refuse('merge pins changed');
-  const mergeHeadPath = git(['rev-parse', '--git-path', 'MERGE_HEAD']).out;
-  let pending;
-  try { pending = fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8'); }
-  catch { refuse('missing MERGE_HEAD'); }
-  if (pending !== `${preMergeBase}\n`) refuse('MERGE_HEAD does not match the single pinned base');
-  const automatic = git(['rev-parse', '--verify', 'AUTO_MERGE^{tree}']).out;
-  const index = git(['write-tree']).out;
-  if (index !== preMergeTree) refuse('resolved whole tree changed');
-  const unstaged = git(['diff', '--quiet'], { tolerate: true });
-  if (unstaged.status !== 0) refuse('unstaged tracked changes or failed Git evidence');
-  const history = git(['log', '--skip=1', '--max-count=1000', '--format=%H %T', preMergeHead]).out.split('\n');
-  if (!history.some(row => row.split(' ')[1] === incomingTree)) refuse('incoming full tree absent from bounded candidate ancestry');
-  const paths = nulPaths(git(['diff', '--no-renames', '--name-only', '-z', automatic, index, '--']));
-  if (!paths.length || !paths.every(owns)) refuse('missing or unowned AUTO_MERGE resolution paths');
-  if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-      || resolveBaseRef(worktree, base) !== baseRef
-      || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase
-      || git(['write-tree']).out !== preMergeTree
-      || fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8') !== `${preMergeBase}\n`)
-    refuse('merge evidence moved before commit');
-  git(['commit', '--no-edit']);
-  const actual = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
-  if (git(['show', '-s', '--format=%P', actual]).out !== `${preMergeHead} ${preMergeBase}`
-      || git(['show', '-s', '--format=%T', actual]).out !== preMergeTree)
-    fail(`merge commit ${actual} exists but its tree or parents differ; refused`);
-  let clean;
-  try { clean = statusIgnoringScratch(worktree, { untracked: 'no' }); }
-  catch { fail(`merge commit ${actual} exists but tracked cleanliness failed; refused`); }
-  if (!clean.ok || clean.entries.length) fail(`merge commit ${actual} exists but tracked changes remain; refused`);
-  const carry = carryVerdict();
-  const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved without content changes',
-    taken_from_base: [], unresolved: [], contested: [], carry };
-  if (asJson) console.log(JSON.stringify(payload, null, 2));
-  else console.log(`base-merge: ${ticket} — ${payload.result} with ${baseRef}`);
-  process.exit(0);
+function refAuthority(repo, base, binding, except) {
+  const shared = createRepositoryEffectStore().read();
+  const key = binding && epicKey(binding);
+  const names = [`refs/heads/${base}`, `refs/remotes/origin/${base}`];
+  requireFact(!admission.baseProtectedByOther(shared, repo.repository, base, key)
+    && !Object.entries(shared.intents).some(([id, claim]) => id !== except && claim.status !== 'settled'
+      && claim.resources.some(resource => resource.repository === repo.repository && resource.kind === 'ref'
+        && names.includes(resource.value))), 'the base is protected by another owner or outstanding effect');
 }
 
-const taken = [];
-const real = [];
-const contested = [];
-for (const p of conflicted) {
-  if (owns(p)) {
-    real.push(p);
-    const claims = contestedBy(p);
-    if (claims.length) contested.push({ path: p, also_claimed_by: claims });
-    continue;
+async function gitLifetime(repo, operation, callback) {
+  const before = gitGuardStatus(repo.root);
+  requireFact(before.common === repo.common && before.mode !== 'migrating', 'Git lifetime guard is unavailable');
+  const lock = path.join(repo.common, 'shipyard-git.lock');
+  const latch = path.join(repo.common, 'shipyard-git.control');
+  const file = path.join(lock, 'owner.json');
+  const owner = { protocol: before.protocol || 'shipyard.git-legacy-supervision.v1',
+    generation: before.generation, operation, token: crypto.randomBytes(24).toString('hex'), pid: process.pid,
+    repair_supervisor: true, quiescent: false };
+  const transaction = fn => {
+    fs.mkdirSync(latch, { mode: 0o700 });
+    try { return fn(); }
+    finally { fs.rmdirSync(latch); }
+  };
+  const readOwner = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const gone = pid => Number.isSafeInteger(pid) && pid > 1 && !effectProcessPresent(pid);
+  transaction(() => {
+    const markerFile = path.join(repo.common, 'shipyard-git.generation.json');
+    const marker = fs.existsSync(markerFile) ? JSON.parse(fs.readFileSync(markerFile, 'utf8')) : null;
+    requireFact((marker?.generation ?? null) === before.generation && (marker?.mode ?? 'legacy') === before.mode
+      && (!marker || marker.common === before.common && marker.verification === before.verification),
+    'Git lifetime generation changed');
+    if (before.lock) {
+      const prior = readOwner();
+      requireFact(digest(prior) === digest(before.lock.owner) && prior.repair_supervisor === true
+        && prior.operation === operation && prior.generation === before.generation && gone(prior.pid)
+        && (!prior.group || !effectProcessPresent(-prior.group)), 'Git lifetime guard is held or prior descendants are live');
+      fs.unlinkSync(file);
+      fs.rmdirSync(lock);
+    }
+    fs.mkdirSync(lock, { mode: 0o700 });
+    writeAtomic(file, JSON.stringify(owner));
+  });
+  const checkLock = () => requireFact(digest(readOwner()) === digest(owner), 'Git lifetime ownership changed');
+  const run = async (args, { fetch = false, env = gitEnvironment(), authorize }) => {
+    try {
+      const out = await runEffectCommand('git', gitArgs(repo.root, args, fetch), { cwd: repo.root, env,
+        authorize(group) {
+          transaction(() => {
+            checkLock();
+            requireFact(!owner.group || !effectProcessPresent(-owner.group), 'prior Git process group is still live');
+            owner.group = group;
+            writeAtomic(file, JSON.stringify(owner));
+          });
+          authorize();
+        },
+      });
+      return { status: 0, out: out.trim(), raw: out, err: '' };
+    } catch (error) {
+      if (!Number.isInteger(error.status) || error.signal || owner.group && effectProcessPresent(-owner.group)) throw error;
+      return { status: error.status, out: (error.stdout || '').trim(), raw: error.stdout || '', err: (error.stderr || '').trim() };
+    }
+  };
+  try { return await callback(run); }
+  finally {
+    transaction(() => {
+      checkLock();
+      if (owner.group && effectProcessPresent(-owner.group)) return;
+      fs.unlinkSync(file);
+      fs.rmdirSync(lock);
+    });
   }
-  // Take the base's edition wholesale. `checkout <ref> -- <path>` also covers
-  // add/add, where `--theirs` has no stage to read; a path the base deleted is
-  // removed instead, which is the same rule applied to a file that no longer
-  // exists there.
-  const co = git(['checkout', baseRef, '--', p], { tolerate: true });
-  if (co.status === 0) { git(['add', '--', p], { tolerate: true }); taken.push(p); continue; }
-  const rm = git(['rm', '-q', '--', p], { tolerate: true });
-  if (rm.status === 0) { taken.push(p); continue; }
-  real.push(p); // could not apply the rule — do not pretend it is resolved
 }
 
-if (real.length) {
-  // No carry: nothing was committed, so the head has not moved and there is
-  // nothing to prove about it.
-  const payload = { ticket, base: baseRef, requested_base: base, result: 'conflicts remain', taken_from_base: taken, unresolved: real, contested, carry: null };
-  if (asJson) console.log(JSON.stringify(payload, null, 2));
-  else {
-    console.error(`base-merge: ${ticket} — ${taken.length} path(s) taken from ${baseRef}, ${real.length} REAL conflict(s) left:`);
-    for (const p of real) console.error(`  - ${p}`);
-    console.error('');
-    console.error('These are files the ticket declares, so its side is not a stale snapshot —');
-    console.error('resolve them on their merits, then `git add` and commit the merge.');
-    console.error('The merge is deliberately left in progress; nothing was committed.');
-    if (contested.length) {
-      console.error('');
-      console.error('Ownership of these is CONTESTED — another ticket claims them through a wildcard');
-      console.error('declaration, so the other side of the conflict may be its work and not a stale');
-      console.error('snapshot. Read it before you pick a side:');
-      for (const c of contested) console.error(`  - ${c.path}: also claimed by ${c.also_claimed_by.join(', ')}`);
+function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false } = {}) {
+  const epic = controller.readEpic(bindEpic({ graphDir: owner.graph_dir, phase: owner.phase }));
+  const entry = epic?.checkpoint.recovery.admission?.attempts[id];
+  const { local, claim } = controller.readEffect(owner, id);
+  const shared = createRepositoryEffectStore().read();
+  const marker = shared.protections[epicKey(owner)];
+  const parent = entry?.parent && epic.checkpoint.recovery.admission.attempts[entry.parent];
+  const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
+  requireFact(epic?.owner.epoch === owner.epoch && epic.owner.lease_id === owner.lease_id
+    && epic.owner.expires_at > Date.now() && marker?.epoch === owner.epoch && marker.lease_id === owner.lease_id
+    && (admission.guardOwnerMode(epic, owner, marker) || historical && marker.mode === epic.mode && !epic.requested_mode)
+    && entry?.ticket === ticket && kinds.has(entry.action) && ['registered', 'native', 'settled'].includes(entry.status)
+    && local?.fingerprint === entry.fingerprint && claim?.fingerprint === entry.fingerprint && digest(local) === digest(claim)
+    && claim.operation.action === entry.action && claim.epoch === entry.epoch
+    && claim.resources.some(resource => resource.repository === entry.member?.repository && resource.kind === 'pr'
+      && resource.value === subject.pr)
+    && (!subject.worktree || claim.resources.some(resource => resource.repository === entry.member?.repository
+      && resource.kind === 'worktree' && resource.value === subject.worktree))
+    && (historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
+      && (!entry.parent || parent?.kind === 'guard' && parentClaim?.fingerprint === parent.fingerprint
+        && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
+        && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
+    && entry.member?.slug?.toLowerCase() === subject.repo.toLowerCase() && entry.member.pr === subject.pr
+    && entry.member.head === subject.branch && entry.member.base === subject.base && entry.member.base_oid === subject.baseOid
+    && (!subject.worktree || entry.worktree === subject.worktree && entry.member.common === subject.common),
+  'the durable member duty does not authorize this exact target and epoch');
+  return { entry, claim, mode: epic.mode };
+}
+
+function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allowPostPush = false }) {
+  const controller = createRunController();
+  const live = livePull(cwd, repo, pr);
+  const subject = { repo, pr, branch: live.head.ref, base: live.base.ref, baseOid: live.base.sha };
+  const lookup = (row) => controller.lookupReviewerTarget({ repo, number: pr, branch: row.head.ref,
+    base: row.base.ref, title: row.title, body: row.body });
+  const selected = lookup(live);
+  const reload = () => {
+    const row = livePull(cwd, repo, pr);
+    requireFact(row.head.ref === subject.branch && row.head.sha === live.head.sha
+      && row.base.ref === subject.base && row.base.sha === subject.baseOid, 'live duty PR head or base changed');
+    return row;
+  };
+  if (selected.status === 'legacy' && !duty && !process.env.SHIPYARD_EPIC_BINDING) {
+    return { live, subject, controller, reload, check() {
+      requireFact(lookup(reload()).status === 'legacy', 'the legacy PR now requires its epic owner');
+    } };
+  }
+  requireFact(duty && ticket && graphDir && process.env.SHIPYARD_EPIC_BINDING,
+    'protected PR mutation requires its current member duty and graph');
+  const graph = fs.realpathSync(graphDir);
+  requireFact(!selected.protection || graph === selected.protection.identity.graph_dir, 'the duty graph does not own the actual PR');
+  const owner = controller.attachEpic(graph, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
+  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush });
+  const get = () => {
+    const found = row();
+    if (found.mode === 'legacy') {
+      controller.assertPrEffectOwner(owner, bindRemotePrTarget({ repo, number: pr, ticket, branch: subject.branch,
+        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: [subject.base] }));
+    } else {
+      requireFact(selected.status === 'protected', 'the duty has no protected PR target');
+    }
+    return found;
+  };
+  const check = () => {
+    reload();
+    const row = get();
+    requireFact(head === undefined || head === live.head.sha, 'the journal head differs from the live duty head');
+    if (!allowPostPush) {
+      requireFact(row.entry.member.head_oid === live.head.sha, 'the member duty head moved');
+      if (row.entry.status === 'registered') admission.verifyDuty({ graphDir: graph, ticket, duty, action: row.entry.action });
+    }
+    return row;
+  };
+  check();
+  return { live, subject, controller, owner, check, get };
+}
+
+function verifyFallback(graph, owner, controller, details, ticketRow, cwd) {
+  const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
+  const { createGraphRunStore } = require('./run-store.cjs');
+  const store = createGraphRunStore(graph);
+  const before = store.read().publication_head;
+  const published = readPublished({ graphDir: graph });
+  const row = published.state?.[details.ticket];
+  requireFact(published.ok && matchesPublicationHead(graph, before) && digest(before) === digest(store.read().publication_head)
+    && row?.base === details.base && row.base_oid === details.base_oid, 'the committed fallback base or publication moved');
+  if (details.handoff_digest) {
+    const handoff = controller.readMergeHandoff(owner, ticketRow.primary_parent, undefined, { publication: true });
+    requireFact(handoff && digest(handoff) === details.handoff_digest && handoff.target === details.base,
+      'the publication repair parent handoff changed');
+    const { livePullRequest } = require('./deliver-dispatch.cjs');
+    const parent = livePullRequest((_file, args) => ghProbe(cwd, args), details.repo, handoff.parent.number);
+    requireFact(parent.state === 'closed' && parent.merged === true && parent.merge_commit_sha === handoff.landingOid
+      && parent.head.ref === handoff.parent.branch && parent.head.sha === handoff.parent.headOid
+      && parent.head.repo?.full_name?.toLowerCase() === details.repo.toLowerCase() && parent.base.ref === details.base,
+    'the parent landing no longer proves the epic fallback');
+  }
+}
+
+function verifyNoPr(graphDir, repo, details) {
+  const board = readBoard(graphDir)[details.ticket];
+  const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries[details.ticket];
+  requireFact(!ledger && !board?.pr && !board?.pr_binding && !details.known_pr
+    && !ticketPulls(repo.root, details.repo, details.ticket, [details.branch], [], details.marker).length,
+  'the pre-PR repair has no authoritative PR absence');
+}
+
+function cliOptions(argv) {
+  const options = {};
+  const values = new Set(['worktree', 'base', 'graph', 'duty', 'stage', 'publish-intent', 'parent']);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      requireFact(!options.ticket, 'only one ticket may be selected');
+      options.ticket = arg;
+      continue;
+    }
+    const key = arg.slice(2);
+    requireFact(!Object.hasOwn(options, key), `duplicate ${arg}`);
+    if (values.has(key)) {
+      requireFact(argv[i + 1] && !argv[i + 1].startsWith('--'), `${arg} needs a value`);
+      options[key] = argv[++i];
+    } else {
+      requireFact(['json', 'no-fetch'].includes(key), `unknown option ${arg}`);
+      options[key] = true;
     }
   }
-  process.exit(1);
+  requireFact(options.ticket && options.worktree && options.base,
+    'usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--graph <graph>] [--duty <id>] [--stage <stage>]');
+  options.explicitStage = Object.hasOwn(options, 'stage');
+  options.stage ||= 'merge';
+  const prePr = PRE_PR_STAGES.includes(options.stage);
+  requireFact(prePr === Boolean(options['publish-intent']) && !(options['publish-intent'] && (options.duty || options.parent))
+    && (prePr || ['merge', 'publish', 'reconcile'].includes(options.stage)), 'incompatible repair stage or authority selectors');
+  return options;
 }
 
-git(['commit', '--no-edit']);
-const carry = carryVerdict();
-const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved mechanically', taken_from_base: taken, unresolved: [], contested: [], carry };
-if (asJson) console.log(JSON.stringify(payload, null, 2));
-else {
-  console.log(`base-merge: ${ticket} — merged ${baseRef}; ${taken.length} undeclared path(s) taken from the base:`);
-  for (const p of taken) console.log(`  - ${p}`);
-  console.log('Push without --force. The PR diff now narrows to this ticket\'s own work.');
-  if (carry) console.log(carryLine(carry));
+async function main(argv) {
+  if (argv.length === 1 && argv[0] === '--publish-capabilities') {
+    console.log(JSON.stringify({ stages: PRE_PR_STAGES }));
+    return;
+  }
+  const opts = cliOptions(argv);
+  const { ticket } = opts;
+  const asJson = opts.json;
+  const noFetch = opts['no-fetch'];
+  const worktree = fs.realpathSync(opts.worktree);
+  const base = opts.base;
+  const env = gitEnvironment();
+  process.env.GIT_CONFIG_PARAMETERS = [process.env.GIT_CONFIG_PARAMETERS,
+    ...['maintenance.auto=false', 'gc.auto=0'].map(admission.shellQuote)].filter(Boolean).join(' ');
+  const fail = (message, code = 2) => { throw Object.assign(new Error(message), { exitCode: code }); };
+  const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
+  const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+  const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
+  const t = tickets[ticket];
+  if (!t) fail(`ticket ${ticket} is not in the graph`);
+  const declared = Array.isArray(t.files) ? t.files : [];
+  if (!declared.length) fail(`ticket ${ticket} declares no files — Gate 2 should have rejected that graph`);
+
+  // @invariant: Review and repair use the same path ownership matcher.
+  const { parse: parseDecl, owns: ownsPath, isGlob, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
+
+  const unanswerable = declared.filter((d) => parseDecl(d).error);
+  if (unanswerable.length) {
+    fail(
+      `ticket ${ticket} declares ${unanswerable.length} entr${unanswerable.length === 1 ? 'y' : 'ies'} the ownership ` +
+      `matcher cannot answer exactly: ${unanswerable.map((d) => `"${d}"`).join(', ')} — Gate 2 should have rejected ` +
+      `that graph (run validate-graph.cjs). ${GRAMMAR}. Nothing was merged: which side of a conflict wins is a ` +
+      'mutation, and it is not decided from a declaration nobody can resolve.'
+    );
+  }
+  const owns = (p) => declared.some((d) => ownsPath(d, p));
+
+  function contestedBy(p) {
+    const out = [];
+    for (const [id, row] of Object.entries(tickets)) {
+      if (id === ticket) continue;
+      if ((row.repo || null) !== (t.repo || null)) continue;
+      for (const d of Array.isArray(row.files) ? row.files : []) {
+        if (isGlob(d) && ownsPath(d, p)) out.push(`${id} via "${d}"`);
+      }
+    }
+    return out;
+  }
+
+  const git = (args, { tolerate = false } = {}) => {
+    const r = spawnSync('git', governed ? gitArgs(worktree, args) : ['-C', worktree, ...args],
+      { encoding: 'utf8', env: governed ? env : process.env });
+    if (r.status !== 0 && !tolerate) fail(`git ${args.join(' ')} failed: ${(r.stderr || '').trim()}`);
+    return { status: r.status, out: (r.stdout || '').trim(), raw: r.stdout || '', err: (r.stderr || '').trim() };
+  };
+
+  const prePr = PRE_PR_STAGES.includes(opts.stage);
+  const binding = process.env.SHIPYARD_EPIC_BINDING;
+  const shared = createRepositoryEffectStore().read();
+  const graph = fs.realpathSync(graphDir);
+  const row = readBoard(graph)[ticket] || {};
+  const branchBase = base.replace(/^(?:refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '');
+  requireFact(/^[a-zA-Z0-9._/-]+$/.test(branchBase)
+    && gitProbe(worktree, ['check-ref-format', `refs/heads/${branchBase}`], env) === '', 'invalid exact base');
+  const tracking = `refs/remotes/origin/${branchBase}`;
+  const branch = gitProbe(worktree, ['symbolic-ref', '--short', 'HEAD'], env).trim();
+  const controller = createRunController();
+  let protection;
+  try {
+    protection = controller.lookupProtectedTarget(bindEffectTarget({ worktree, ticket, branch,
+      canonicalBranch: t.branch, managedWorktree: worktree, relatedBranches: [branchBase] }));
+  } catch (error) {
+    if (!noFetch && !binding && !opts.explicitStage && !opts.duty) fail(`fetch failed; refusing cached origin refs before merge: ${error.message}`);
+    throw error;
+  }
+  const common = admission.commonDirectory(worktree, env);
+  const protectedCheckout = Object.values(shared.protections).some(marker => marker.identity.repository === common
+    || marker.identity.graph_dir === graph);
+  const guarded = Boolean(binding || opts.duty || opts.parent || prePr || opts.explicitStage
+    || protection.status !== 'legacy' || protectedCheckout);
+  let repo;
+  try { repo = admission.repositoryAndRoot(worktree, env); }
+  catch (error) {
+    if (guarded || !noFetch) {
+      if (!guarded) fail(`fetch failed; refusing cached origin refs before merge: ${error.message}`);
+      throw error;
+    }
+  }
+  const governed = guarded || Boolean(repo);
+  let owner, scope, selector, initial, expectedBase, subject, claim, dutyEntry, publishDetails, receipt;
+  const oid = ref => {
+    const result = git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { tolerate: true });
+    if (result.status === 1 && !result.err && !result.raw) return null;
+    requireFact(result.status === 0 && OID.test(result.out), `unreadable Git revision ${ref}`);
+    return result.out;
+  };
+  const head = () => oid('HEAD');
+  const lookUpRepo = () => {
+    const checked = admission.repositoryAndRoot(worktree, env);
+    requireFact(digest(checked) === digest(repo) && git(['symbolic-ref', 'HEAD']).out === `refs/heads/${branch}`,
+      'the repair checkout, origin, common directory or branch changed');
+  };
+  const clean = () => {
+    requireFact(!git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw, 'tracked repair worktree is dirty');
+    for (const name of ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer']) {
+      requireFact(!fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out)),
+        `unresolved ${name} in the repair worktree`);
+    }
+  };
+  const subjectForPublish = { stage: opts.stage, ticket, worktree, base };
+  if (guarded) {
+    requireFact(repo && (branch === t.branch || branch === row.pr_binding?.branch) && branch !== branchBase,
+      'the repair is outside the actual ticket branch and checkout');
+    if (binding) {
+      owner = controller.attachEpic(graph, binding, { publication: true });
+      scope = bindEpic({ graphDir: graph, phase: owner.phase });
+      requireFact(owner.phase === Number(/^\d+/.exec(String(t.phase))?.[0]), 'the repair ticket belongs to another phase');
+    }
+    requireFact(!Object.values(shared.protections).some(marker => marker.identity.repository === common
+      && marker.targets.some(item => item.repository !== repo.repository && (item.kind === 'ticket' && item.value === ticket
+        || item.kind === 'ref' && [`refs/heads/${branch}`, `refs/heads/${branchBase}`].includes(item.value)))),
+    'the shared checkout origin differs from the protected target');
+    if (prePr) {
+      requireFact(owner && repo.slug && protection.status === 'protected' && branch === t.branch,
+        'publication repair requires the current epic owner and canonical ticket checkout');
+      selector = opts['publish-intent'];
+      publishDetails = controller.readPublishRepair(owner, selector, subjectForPublish);
+      const epic = controller.assertTargetOwner(owner, bindEffectTarget({ worktree, ticket, branch,
+        managedWorktree: worktree, relatedBranches: [branchBase] }));
+      const attempt = epic.checkpoint.recovery.admission?.attempts[publishDetails.attempt];
+      requireFact(selector === 'publish-' + publishDetails.attempt && attempt?.kind === 'successor'
+        && attempt.ticket === ticket && attempt.worktree === worktree && attempt.checkout?.common === repo.common
+        && attempt.repository === repo.repository && attempt.branch === publishDetails.initial_ref
+        && publishDetails.initial_ref === `refs/heads/${branch}` && attempt.epoch === publishDetails.owner_epoch
+        && publishDetails.graph_dir === graph && publishDetails.phase === owner.phase && publishDetails.repository === repo.repository
+        && publishDetails.common === repo.common && publishDetails.repo.toLowerCase() === repo.slug.toLowerCase()
+        && publishDetails.fallback === true && t.primary_parent && t.epic === branchBase
+        && publishDetails.base_ref === tracking && OID.test(publishDetails.base_oid)
+        && OID.test(publishDetails.initial_head), 'publication repair target does not match the reserved dispatch and fallback');
+      const plan = fs.realpathSync(publishDetails.plan_path);
+      requireFact(plan === publishDetails.plan_path && typeof (t.plan || t.file) === 'string'
+        && path.resolve(graph, '../..', t.plan || t.file) === plan
+        && crypto.createHash('sha256').update(fs.readFileSync(plan)).digest('hex') === attempt.plan,
+      'publication repair dispatch PLAN moved');
+      initial = publishDetails.initial_head;
+      expectedBase = publishDetails.base_oid;
+    } else {
+      const cascade = owner && opts.parent ? controller.readMergeHandoff(owner, opts.parent, ticket, { publication: true }) : null;
+      const child = cascade?.children[ticket];
+      const slug = repo.slug || child && cascade.repository || row.pr_binding?.repo || t.repo;
+      const ledger = require('./pr-ledger.cjs').readLedger(graph).entries[ticket];
+      const pr = child?.number || row.pr_binding?.number || row.pr || ledger?.number;
+      requireFact(slug && Number.isSafeInteger(pr) && pr > 0 && (!row.pr || row.pr === pr)
+        && (!t.repo || t.repo.toLowerCase() === slug.toLowerCase())
+        && (!ledger || ledger.number === pr && ledger.head === branch && ledger.repo?.toLowerCase() === slug.toLowerCase()),
+      'repair requires one verified open ticket PR');
+      const live = livePull(worktree, slug, pr);
+      subject = { repo: slug, pr, branch, base: branchBase, baseOid: live.base.sha, worktree, common: repo.common };
+      requireFact(live.head.ref === branch && live.base.ref === branchBase && branch !== branchBase
+        && ticketPulls(worktree, slug, ticket, [branch, t.branch], [pr]).filter(p => p.state === 'open')
+          .map(p => p.number).join(',') === String(pr), 'the exact ticket PR or base is ambiguous');
+      expectedBase = subject.baseOid;
+      if (owner && opts.duty) {
+        selector = opts.duty;
+        dutyEntry = currentDuty(controller, owner, selector, ticket, REPAIR_DUTIES, subject, { historical: true }).entry;
+        initial = dutyEntry.member.head_oid;
+        requireFact(dutyEntry.member.repository === repo.repository, 'the duty origin changed');
+        if (opts.stage === 'merge' && dutyEntry.epoch === owner.epoch && dutyEntry.status === 'registered') {
+          admission.verifyDuty({ graphDir: graph, ticket, duty: selector, action: dutyEntry.action });
+        }
+      } else {
+        requireFact(!opts.duty && (owner && opts.parent || !owner && protection.status === 'legacy'),
+          'open-PR repair requires the current member duty');
+        if (owner) {
+          requireFact(opts.parent === t.primary_parent && cascade?.repository === slug.toLowerCase()
+            && child?.status === 'verified' && child.number === pr && child.branch === branch
+            && cascade.target === branchBase && child.observedBase === branchBase, 'cascade repair requires the verified parent landing and child retarget');
+          initial = child.headOid;
+        } else {
+          requireFact(row.head_sha && (row.pr_base === branchBase || row.base === branchBase), 'legacy repair has no positively identified ticket head and base');
+          initial = row.head_sha;
+          scope = bindEpic({ graphDir: graph, phase: Number(/^\d+/.exec(String(t.phase))?.[0]) });
+        }
+        selector = 'base-repair-' + digest([ticket, repo.repository, worktree, pr, branch, initial, branchBase, expectedBase]);
+        const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch, pr,
+          managedWorktree: worktree, relatedBranches: [branchBase] });
+        if (owner) controller.assertTargetOwner(owner, target);
+        const prior = controller.readEffect(owner || scope, selector).claim;
+        if (!owner) {
+          const actual = controller.lookupReviewerTarget({ repo: slug, number: pr, branch, base: branchBase,
+            title: live.title, body: live.body });
+          requireFact(actual.status === 'legacy' || actual.status === 'hold' && prior?.status === 'linked'
+            && prior.epoch === null && prior.operation.details.pr === pr && prior.operation.details.worktree === worktree,
+          'the actual PR requires its current owner');
+        }
+        if (!prior) {
+          requireFact(opts.stage === 'merge' && live.head.sha === initial && head() === initial, 'the repair has no verified merge reservation');
+          const result = controller.reserveEffect(owner || scope, { intentId: selector, target, action: 'base-repair',
+            head: initial, base: expectedBase, details: { ticket, repo: slug, common: repo.common, worktree, branch, pr, base: branchBase, parent: opts.parent || null } });
+          requireFact(result.created, 'the repair was reserved by another invocation');
+          if (owner) requireFact(controller.linkEffect(owner, selector).granted, 'the scoped repair reservation was fenced');
+        } else if (owner && prior.status === 'reserved') {
+          requireFact(false, 'the prior cascade repair reservation requires reconciliation');
+        }
+      }
+    }
+    claim = controller.readEffect(owner || scope, selector).claim;
+    requireFact(claim && (claim.status === 'linked' || !prePr && opts.stage !== 'merge' && claim.status === 'settled'),
+      'the repair claim is not linked');
+  }
+
+  if (!governed) {
+    requireFact(branch === t.branch && branch !== branchBase, 'local repair is outside the ticket branch');
+  }
+
+  const receiptFile = guarded && !owner
+    ? path.resolve(worktree, git(['rev-parse', '--git-path', `shipyard-${selector}.json`]).out) : null;
+  const fingerprint = guarded && digest([claim.fingerprint, initial, expectedBase, worktree, branch, subject ?? null]);
+  function readReceipt() {
+    if (owner) return controller.readEpic(scope).checkpoint.recovery.base_repairs?.[selector] || null;
+    if (!receiptFile || !fs.existsSync(receiptFile)) return null;
+    return JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  }
+  function saveReceipt(update) {
+    const next = { ...receipt, fingerprint, ...update };
+    if (owner) {
+      if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
+        controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
+      } else {
+        controller.updateEpic(owner, checkpoint => {
+          checkpoint.recovery.base_repairs ??= {};
+          requireFact(digest(checkpoint.recovery.base_repairs[selector] || null) === digest(receipt || null),
+            'repair progress changed in the durable checkpoint');
+          checkpoint.recovery.base_repairs[selector] = next;
+        });
+      }
+    } else if (receiptFile) writeAtomic(receiptFile, JSON.stringify(next));
+    receipt = next;
+  }
+  function observeOpen() {
+    const live = livePull(worktree, subject.repo, subject.pr);
+    requireFact(live.head.ref === branch && live.base.ref === branchBase && live.base.sha === expectedBase,
+      'the live PR repository, branch or base changed');
+    return live.head.sha;
+  }
+  function authority({ mutation = false, remoteHead = initial } = {}) {
+    lookUpRepo();
+    if (!guarded) {
+      const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch, managedWorktree: worktree,
+        relatedBranches: [branchBase] });
+      requireFact(controller.lookupProtectedTarget(target, { includeOutstanding: true }).status === 'legacy',
+        'the Git target is now protected');
+      refAuthority(repo, branchBase);
+      return;
+    }
+    const current = controller.readEffect(owner || scope, selector).claim;
+    requireFact(current?.fingerprint === claim.fingerprint && (current.status === 'linked' || !mutation && current.status === 'settled'),
+      'the repair reservation changed');
+    if (owner) {
+      const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch,
+        managedWorktree: worktree, relatedBranches: [branchBase], ...(subject ? { pr: subject.pr } : {}) });
+      const epic = controller.assertTargetOwner(owner, target);
+      if (mutation && epic.mode === 'legacy' && !prePr) {
+        controller.assertPrEffectOwner(owner, target);
+        requireFact(gitGuardStatus(worktree).mode === 'active', 'legacy repair requires the upgraded Git lifetime guard');
+      } else {
+        requireFact(!mutation || epic.mode === 'active', 'draining repair can only reconcile observations');
+      }
+      requireFact(!mutation || !claim.lease_id || current.lease_id === claim.lease_id,
+        'the repair reservation lease changed');
+      requireFact(!mutation || current.epoch === owner.epoch || receipt?.adopted_epoch === owner.epoch || prePr,
+        'the repair requires reconciliation in the current owner epoch');
+    } else {
+      requireFact(!Object.values(createRepositoryEffectStore().read().protections).some(marker =>
+        marker.targets.some(item => current.resources.some(target => resourceKey(item) === resourceKey(target)))),
+      'the legacy repair target became protected');
+    }
+    refAuthority(repo, branchBase, owner, intentKey(current.identity, selector));
+    requireFact(remoteOid(repo, branchBase, env) === expectedBase, 'the remote base moved before repair');
+    if (prePr) {
+      controller.readPublishRepair(owner, selector, subjectForPublish);
+      verifyFallback(graph, owner, controller, publishDetails, t, worktree);
+      verifyNoPr(graph, repo, publishDetails);
+    } else {
+      if (dutyEntry) {
+        currentDuty(controller, owner, selector, ticket, REPAIR_DUTIES, subject,
+          { historical: !mutation || current.epoch !== owner.epoch });
+      } else if (owner && opts.parent) {
+        const handoff = controller.readMergeHandoff(owner, opts.parent, ticket, { publication: true });
+        const child = handoff?.children[ticket];
+        requireFact(child?.status === 'verified' && child.headOid === initial && child.branch === branch
+          && child.number === subject.pr && child.observedBase === branchBase,
+        'the cascade handoff no longer proves the reserved child');
+        const { livePullRequest } = require('./deliver-dispatch.cjs');
+        const parent = livePullRequest((_file, args) => ghProbe(worktree, args), subject.repo, handoff.parent.number);
+        requireFact(parent.state === 'closed' && parent.merged === true && parent.merge_commit_sha === handoff.landingOid
+          && parent.head.sha === handoff.parent.headOid && parent.head.ref === handoff.parent.branch
+          && parent.head.repo?.full_name?.toLowerCase() === subject.repo.toLowerCase() && parent.base.ref === branchBase,
+        'the live parent landing differs from the verified handoff');
+      }
+      const observed = observeOpen();
+      requireFact(observed === remoteHead && remoteOid(repo, branch, env) === observed,
+        'the exact live PR and origin head differ from the repair pin');
+    }
+  }
+
+  function ancestor(from, to) {
+    const result = git(['merge-base', '--is-ancestor', from, to], { tolerate: true });
+    requireFact(result.status === 0 || result.status === 1, 'Git ancestry is unreadable');
+    return result.status === 0;
+  }
+
+  function conflictEvidence(excluded, commit) {
+    const raw = commit ? git(['ls-tree', '-r', '-z', commit]).raw : git(['ls-files', '--stage', '-z']).raw;
+    const rows = raw.split('\0').filter(Boolean).map(line => {
+      const tab = line.indexOf('\t');
+      requireFact(tab > 0, 'unreadable conflict index or tree entry');
+      const name = line.slice(tab + 1);
+      const [mode, kind, value] = line.slice(0, tab).split(' ');
+      if (excluded.includes(name)) return null;
+      requireFact(commit || value === '0', 'unresolved index path outside the ticket conflict');
+      const object = commit ? value : kind;
+      requireFact(OID.test(object), 'conflict evidence has no exact blob or gitlink');
+      return [name, mode, object];
+    }).filter(Boolean);
+    return digest(rows.sort((a, b) => a[0].localeCompare(b[0])));
+  }
+
+  function proveResult(result) {
+    clean();
+    requireFact(result && oid(tracking) === expectedBase && ancestor(initial, result) && ancestor(expectedBase, result),
+      'repair result does not contain its exact initial head and pinned base');
+    if (result === initial) return;
+    const parents = git(['show', '-s', '--format=%P', result]).out;
+    requireFact(result === expectedBase || parents === `${initial} ${expectedBase}`, 'repair topology differs from the reserved Git operation');
+    const last = git(['reflog', '-1', '--format=%H %gs', `refs/heads/${branch}`]).out;
+    const resolved = receipt?.conflicts?.length && receipt.conflicts.every(owns) && receipt.conflict_index
+      && receipt.conflict_index === conflictEvidence(receipt.conflicts, result)
+      && last.startsWith(`${result} commit (merge):`);
+    requireFact(receipt?.result === result && receipt.tree === git(['show', '-s', '--format=%T', result]).out
+      || receipt?.merge_started === true && last.startsWith(`${result} shipyard-repair-${selector}:`) || resolved,
+    'completed worktree head has no attributable repair evidence');
+    const delta = git(['diff', '--no-renames', '--name-only', '-z', expectedBase, result]).raw;
+    requireFact(delta.split('\0').filter(Boolean).every(owns), 'the repair result changes paths outside the ticket');
+  }
+
+  function settleRepair(result) {
+    const settler = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'applied',
+      evidence: { ticket, repo: subject.repo, pr: subject.pr, branch, base: branchBase, base_oid: expectedBase, head: result } }) });
+    const session = owner ? settler.attachEpic(graph, binding, { publication: true }) : scope;
+    settler.settleEffect(session, selector);
+  }
+
+  async function protectedRepair(run) {
+    receipt = readReceipt();
+    requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
+    if (!guarded) {
+      authority();
+      initial = head();
+      expectedBase = remoteOid(repo, branchBase, env);
+      requireFact(expectedBase && branch === t.branch && branch !== branchBase, 'legacy repair has no exact branch and base');
+      return mergeWork(run);
+    }
+    if (opts.stage === 'pre-pr-reconcile') {
+      authority();
+      clean();
+      const actual = head();
+      if (actual === initial && !ancestor(expectedBase, actual)) {
+        controller.recordPublishRepair(owner, selector, subjectForPublish, { disposition: 'not_applied', head: initial, base: expectedBase });
+        return;
+      }
+      proveResult(actual);
+      controller.recordPublishRepair(owner, selector, subjectForPublish, { disposition: 'applied', head: actual, base: expectedBase });
+      return;
+    }
+    if (opts.stage === 'reconcile' || opts.stage === 'publish') {
+      requireFact(!prePr && (receipt || opts.stage === 'reconcile' && owner && opts.parent),
+        'publish requires a durable repair result');
+      const actual = head();
+      const liveHead = observeOpen();
+      requireFact(liveHead === initial || receipt?.push_started && liveHead === receipt.result,
+        'the live head is outside the reserved repair');
+      authority({ remoteHead: liveHead });
+      const epic = owner && controller.readEpic(scope);
+      const writable = !owner || epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
+        || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+      if (opts.stage === 'reconcile' && !receipt?.result && actual === initial
+          && (!receipt || !ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
+        clean();
+        saveReceipt({ merge_started: false, adopted_epoch: writable ? owner?.epoch ?? null : null });
+        console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, disposition: 'not_applied', effect: selector }));
+        return;
+      }
+      proveResult(actual);
+      if (opts.stage === 'reconcile') {
+        saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out,
+          adopted_epoch: writable ? owner?.epoch ?? null : null, ...(liveHead === actual ? { pushed: true } : {}) });
+        if (liveHead === actual) settleRepair(actual);
+      } else {
+        requireFact(receipt.result === actual, 'publish requires a verified recorded clean repair result');
+        if (liveHead !== actual) {
+          requireFact(await runRepairGates(actual), 'repair publication gates failed');
+          authority({ mutation: true });
+          saveReceipt({ push_started: true });
+          const url = gitProbe(worktree, ['remote', 'get-url', '--push', 'origin'], env).trim();
+          const push = await run(['push', '--no-follow-tags', '--recurse-submodules=no', ...(!repo.slug ? [LOCAL_RECEIVE] : []),
+            '--', url, `${actual}:refs/heads/${branch}`], {
+            env, authorize() {
+              authority({ mutation: true });
+              requireFact(head() === actual && oid(tracking) === expectedBase, 'local repair pins changed before push');
+              clean();
+            },
+          });
+          requireFact(push.status === 0, `repair push has an uncertain result: ${push.err}`);
+          authority({ remoteHead: actual });
+        }
+        if (!receipt.pushed) saveReceipt({ pushed: true });
+        settleRepair(actual);
+      }
+      console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, previous_head: initial, pushed: receipt.pushed === true, effect: selector,
+        pr: subject.pr, base: branchBase, repo: subject.repo }));
+      return;
+    }
+    authority({ mutation: true });
+    if (receipt?.conflicts?.length && head() === initial) return mergeWork(run, true);
+    requireFact((!receipt?.merge_started || prePr && publishDetails.repair.progress == null) && head() === initial,
+      'an earlier repair must be reconciled before merging again');
+    return mergeWork(run);
+  }
+
+  function requiresSignature() {
+    const value = git(['config', '--bool', '--get', 'commit.gpgsign'], { tolerate: true });
+    requireFact(value.status === 0 || value.status === 1 && !value.err, 'Git signing policy is unreadable');
+    return value.out === 'true';
+  }
+
+  async function runRepairGates(actual) {
+    const scripts = [
+      ['scope-gate', ticket, '--worktree', worktree, '--base', expectedBase, '--graph', graph],
+      ['comment-policy', 'check', ticket, '--worktree', worktree, '--base', expectedBase, '--head', actual,
+        '--project-root', path.resolve(graph, '../..'), '--json'],
+    ];
+    for (const [file, ...args] of scripts) {
+      const gate = spawnSync(process.execPath, [path.join(__dirname, file + '.cjs'), ...args],
+        { cwd: worktree, env, encoding: 'utf8', timeout: 60000 });
+      requireFact(gate.status === 0, gate.stderr?.trim() || gate.stdout?.trim() || `${file} refused the repair head`);
+    }
+    if (requiresSignature()) {
+      const signer = require('./commit-signer.cjs');
+      const observed = signer.verifyCommitSignature(worktree, actual, { env });
+      requireFact(['G', 'U'].includes(observed.code) && observed.signer === signer.signerFingerprint(worktree, { env }),
+        'the repair result lacks the configured host signature');
+    }
+    return true;
+  }
+
+  async function mergeWork(run, resolvePending = false) {
+    const mutate = async (args, stage, tolerate = false) => {
+      if (!governed) return git(args, { tolerate });
+      const authorize = () => {
+        authority({ mutation: true });
+        requireFact(!guarded || head() === initial, 'ticket head moved before completing the reserved repair');
+        if (stage !== 'fetch') requireFact(oid(tracking) === expectedBase, 'the tracking OID moved');
+      };
+      authorize();
+      if (guarded) {
+        if (prePr) controller.recordPublishRepairProgress(owner, selector, subjectForPublish,
+          { mutation_started: true, ...(stage === 'fetch' ? {} : { head: initial }) });
+        saveReceipt({ substage: stage, ...(stage === 'merge' ? { merge_started: true } : {}) });
+      }
+      const result = await run(args, { fetch: stage === 'fetch', authorize, env: guarded
+        ? { ...env, GIT_REFLOG_ACTION: `shipyard-repair-${selector}:${stage}` } : env });
+      if (!tolerate && result.status !== 0) fail(`git ${args[0]} failed: ${result.err}`);
+      return result;
+    };
+    const finishMerge = async () => {
+      if (!guarded) return {};
+      authority();
+      const actual = head();
+      proveResult(actual);
+      saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out });
+      if (prePr) controller.recordPublishRepair(owner, selector, subjectForPublish,
+        { disposition: 'applied', head: actual, base: expectedBase });
+      return { head: actual, effect: selector };
+    };
+    if (resolvePending) {
+      const mergeHead = path.resolve(worktree, git(['rev-parse', '--git-path', 'MERGE_HEAD']).out);
+      requireFact(oid(tracking) === expectedBase && fs.readFileSync(mergeHead, 'utf8') === expectedBase + '\n',
+        'worktree does not hold the reserved conflict');
+      const owned = receipt.conflicts;
+      requireFact(receipt.conflict_index === conflictEvidence(owned), 'the reserved non-conflict index changed');
+      const changed = git(['diff', '--name-only', '-z']).raw.split('\0').filter(Boolean);
+      requireFact(owned.every(owns) && changed.every(name => owned.includes(name)),
+        'the conflict resolution edits paths outside the authorized conflict');
+      const staged = git(['diff', '--cached', '--name-only', '-z']).raw.split('\0').filter(Boolean);
+      const scope = git(['diff', '--name-only', '-z', initial, expectedBase]).raw.split('\0').filter(Boolean);
+      requireFact(staged.every(name => owned.includes(name) || scope.includes(name)), 'conflict resolution staging escaped its scope');
+      await mutate(['add', '--', ...owned], 'resolve');
+      git(['diff', '--cached', '--check']);
+      requireFact(!git(['diff', '--name-only', '-z', '--diff-filter=U']).raw && !git(['diff', '--name-only', '-z']).raw,
+        'conflict resolution is incomplete');
+      await mutate(['commit', '--no-edit'], 'commit');
+      const result = await finishMerge();
+      console.log(JSON.stringify({ ticket, result: 'resolved scoped conflicts', ...result }));
+      return;
+    }
+    // @invariant: A failed status probe cannot establish tracked cleanliness.
+    let dirtyCheck;
+    try {
+      dirtyCheck = statusIgnoringScratch(worktree, { untracked: 'no' });
+    } catch (error) {
+      fail(`git status failed — cannot confirm the worktree is clean: ${String(error.stderr || error.message).trim() || 'unknown error'}`);
+    }
+    if (!dirtyCheck.ok) fail(`git status failed — cannot confirm the worktree is clean: ${dirtyCheck.code}`);
+    if (dirtyCheck.entries.length) {
+      fail('the worktree has uncommitted changes to tracked files — commit or stash before merging the base in');
+    }
+
+    let baseRef;
+    if (governed) {
+      baseRef = tracking;
+      if (noFetch) requireFact(oid(baseRef) === expectedBase, 'no-fetch requires the verified tracking OID');
+      if (!noFetch && (oid(baseRef) !== expectedBase || !receipt && (opts.stage === 'merge' || prePr))) {
+        const fetch = isolatedFetch(repo, `refs/heads/${branchBase}`, tracking, env);
+        await mutate(fetch, 'fetch');
+      }
+      requireFact(oid(tracking) === expectedBase, 'fetched tracking head differs from the reserved base');
+    } else {
+      if (!noFetch) {
+        const fetched = git(['fetch', 'origin', '--prune'], { tolerate: true });
+        if (fetched.status !== 0) fail(`fetch failed; refusing cached origin refs before merge: ${fetched.err || fetched.out}`);
+      }
+      baseRef = resolveBaseRef(worktree, base);
+    }
+
+    function requireAbsent(ref) {
+      const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
+      if (probe.status !== 1 || probe.raw || probe.err) fail(`cannot establish absent ${ref}; refusing merge`);
+    }
+    requireAbsent('MERGE_HEAD');
+    requireAbsent('AUTO_MERGE');
+    const preMergeHead = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
+    const preMergeBase = git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out;
+    const preMergeTree = git(['rev-parse', '--verify', `${preMergeHead}^{tree}`]).out;
+    const incomingTree = git(['rev-parse', '--verify', `${preMergeBase}^{tree}`]).out;
+
+    function boardPr(id) {
+      try {
+        const state = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8'));
+        const n = Number(((state.tickets || state || {})[id] || {}).pr);
+        return Number.isInteger(n) && n > 0 ? n : null;
+      } catch { return null; }
+    }
+
+    function carryVerdict() {
+      const postMergeHead = git(['rev-parse', 'HEAD'], { tolerate: true }).out;
+      if (!preMergeHead || !postMergeHead || preMergeHead === postMergeHead) return null;
+      const pr = boardPr(ticket);
+      if (!pr) return null;
+      const target = require('./architecture-target.cjs');
+      let integrationBranch;
+      try { integrationBranch = target.resolveIntegrationBranch({ projectRoot: path.resolve(graphDir, '../..'), repo: t.repo || null }); }
+      catch {}
+      const architecture = target.architectureTarget({ base, integrationBranch,
+        epic: t.epic, ticketBranches: Object.values(tickets).filter(row => (row.repo || null) === (t.repo || null)).map(row => row.branch) });
+      return { ticket, pr, carried: false, carry: architecture.required ? 're-owed' : 'skipped-by-target',
+        architecture: architecture.status,
+        reason: 'head moved; retained review remains history' };
+    }
+
+    const carryLine = (c) => (c.carried
+      ? `The architecture verdict CARRIED onto ${c.to.slice(0, 7)} (${c.carry}). `
+        + 'CI still re-runs — a green is measured against a base.'
+      : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
+
+    const merge = await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
+      ...(guarded && requiresSignature() ? ['--no-ff'] : []), baseRef], 'merge', true);
+    if (merge.status === 0) {
+      const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
+      const repaired = await finishMerge();
+      const carry = prePr ? null : carryVerdict();
+      if (asJson) console.log(JSON.stringify({ ticket, base: baseRef, requested_base: base, result: msg, taken_from_base: [], unresolved: [], contested: [], ...repaired, carry }, null, 2));
+      else {
+        console.log(`base-merge: ${ticket} — ${msg} with ${baseRef}`);
+        if (carry) console.log(carryLine(carry));
+      }
+      return;
+    }
+
+    function nulPaths(result) {
+      if (!result.raw) return [];
+      if (!result.raw.endsWith('\0')) fail('unterminated Git path evidence; not guessing');
+      const paths = result.raw.slice(0, -1).split('\0');
+      if (paths.some(p => !p)) fail('empty Git path evidence; not guessing');
+      return paths;
+    }
+    const conflicted = nulPaths(git(['diff', '--name-only', '-z', '--diff-filter=U']));
+    if (!conflicted.length) {
+      const refuse = reason => fail(`git merge failed but reported no conflicted paths — not guessing: ${reason}\n${merge.err || merge.out}`);
+      if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
+          || resolveBaseRef(worktree, base) !== baseRef
+          || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase)
+        refuse('merge pins changed');
+      const mergeHeadPath = git(['rev-parse', '--git-path', 'MERGE_HEAD']).out;
+      let pending;
+      try { pending = fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8'); }
+      catch { refuse('missing MERGE_HEAD'); }
+      if (pending !== `${preMergeBase}\n`) refuse('MERGE_HEAD does not match the single pinned base');
+      const automatic = git(['rev-parse', '--verify', 'AUTO_MERGE^{tree}']).out;
+      const index = (await mutate(['write-tree'], 'resolve')).out;
+      if (index !== preMergeTree) refuse('resolved whole tree changed');
+      const unstaged = git(['diff', '--quiet'], { tolerate: true });
+      if (unstaged.status !== 0) refuse('unstaged tracked changes or failed Git evidence');
+      const history = git(['log', '--skip=1', '--max-count=1000', '--format=%H %T', preMergeHead]).out.split('\n');
+      if (!history.some(row => row.split(' ')[1] === incomingTree)) refuse('incoming full tree absent from bounded candidate ancestry');
+      const paths = nulPaths(git(['diff', '--no-renames', '--name-only', '-z', automatic, index, '--']));
+      if (!paths.length || !paths.every(owns)) refuse('missing or unowned AUTO_MERGE resolution paths');
+      if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
+          || resolveBaseRef(worktree, base) !== baseRef
+          || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase
+          || (await mutate(['write-tree'], 'resolve')).out !== preMergeTree
+          || fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8') !== `${preMergeBase}\n`)
+        refuse('merge evidence moved before commit');
+      await mutate(['commit', '--no-edit'], 'commit');
+      const actual = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
+      if (git(['show', '-s', '--format=%P', actual]).out !== `${preMergeHead} ${preMergeBase}`
+          || git(['show', '-s', '--format=%T', actual]).out !== preMergeTree)
+        fail(`merge commit ${actual} exists but its tree or parents differ; refused`);
+      let clean;
+      try { clean = statusIgnoringScratch(worktree, { untracked: 'no' }); }
+      catch { fail(`merge commit ${actual} exists but tracked cleanliness failed; refused`); }
+      if (!clean.ok || clean.entries.length) fail(`merge commit ${actual} exists but tracked changes remain; refused`);
+      const repaired = await finishMerge();
+      const carry = prePr ? null : carryVerdict();
+      const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved without content changes',
+        taken_from_base: [], unresolved: [], contested: [], ...repaired, carry };
+      if (asJson) console.log(JSON.stringify(payload, null, 2));
+      else console.log(`base-merge: ${ticket} — ${payload.result} with ${baseRef}`);
+      return;
+    }
+
+    const taken = [];
+    const real = [];
+    const contested = [];
+    for (const p of conflicted) {
+      if (owns(p)) {
+        real.push(p);
+        const claims = contestedBy(p);
+        if (claims.length) contested.push({ path: p, also_claimed_by: claims });
+        continue;
+      }
+      const co = await mutate(['checkout', baseRef, '--', p], 'resolve', true);
+      if (co.status === 0) { await mutate(['add', '--', p], 'resolve'); taken.push(p); continue; }
+      const rm = await mutate(['rm', '-q', '--', p], 'resolve', true);
+      if (rm.status === 0) { taken.push(p); continue; }
+      real.push(p);
+    }
+
+    if (real.length) {
+      if (guarded) {
+        const conflicts = real.filter(owns);
+        if (conflicts.length === real.length) saveReceipt({ conflicts, conflict_index: conflictEvidence(conflicts) });
+      }
+      const payload = { ticket, base: baseRef, requested_base: base, result: 'conflicts remain', taken_from_base: taken, unresolved: real, contested, carry: null };
+      if (asJson) console.log(JSON.stringify(payload, null, 2));
+      else {
+        console.error(`base-merge: ${ticket} — ${taken.length} path(s) taken from ${baseRef}, ${real.length} REAL conflict(s) left:`);
+        for (const p of real) console.error(`  - ${p}`);
+        console.error('');
+        console.error('These are files the ticket declares, so its side is not a stale snapshot —');
+        console.error('resolve them on their merits, then `git add` and commit the merge.');
+        console.error('The merge is deliberately left in progress; nothing was committed.');
+        if (contested.length) {
+          console.error('');
+          console.error('Ownership of these is CONTESTED — another ticket claims them through a wildcard');
+          console.error('declaration, so the other side of the conflict may be its work and not a stale');
+          console.error('snapshot. Read it before you pick a side:');
+          for (const c of contested) console.error(`  - ${c.path}: also claimed by ${c.also_claimed_by.join(', ')}`);
+        }
+      }
+      return 1;
+    }
+
+    await mutate(['commit', '--no-edit'], 'commit');
+    const repaired = await finishMerge();
+    const carry = prePr ? null : carryVerdict();
+    const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved mechanically', taken_from_base: taken, unresolved: [], contested: [], ...repaired, carry };
+    if (asJson) console.log(JSON.stringify(payload, null, 2));
+    else {
+      console.log(`base-merge: ${ticket} — merged ${baseRef}; ${taken.length} undeclared path(s) taken from the base:`);
+      for (const p of taken) console.log(`  - ${p}`);
+      console.log('Push without --force. The PR diff now narrows to this ticket\'s own work.');
+      if (carry) console.log(carryLine(carry));
+    }
+
+  }
+  if (!governed) return mergeWork();
+  return gitLifetime(repo, selector || `legacy-repair-${ticket}`, protectedRepair);
 }
+
+module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, isolatedFetch,
+  livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe });
+
+if (require.main === module) main(process.argv.slice(2)).then(code => {
+  process.exitCode = code || 0;
+}).catch(error => {
+  console.error(`base-merge: ${error.message}`);
+  process.exitCode = error.exitCode || 2;
+});

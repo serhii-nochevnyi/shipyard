@@ -68,7 +68,7 @@ const { spawnSync } = require('child_process');
 // against the script instead of against a copy of its usage.
 const USAGE = 'gate-trailer.cjs write <pr> [--repo owner/name] --arch-review conform '
   + '--drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> [--checks green] '
-  + '[--base-tree <40-hex>]';
+  + '[--base-tree <40-hex>] [--graph <dir> --ticket <ticket> --duty <id>]';
 // The carry has its own usage because it has its own caller: `base-merge.cjs`,
 // which is the only thing in the conveyor that moves a head WITHOUT adding
 // content and therefore the only place a carry can be proved.
@@ -189,15 +189,97 @@ function readGate({ repo, sha, body, cwd } = {}) {
   return newest ? gateFromStatus(newest, head) : parseGate(body);
 }
 
-function postGate({ repo, sha, description, cwd }) {
+async function postGate({ authority, description, cwd, duty, graphDir }) {
   if (description.length > STATUS_MAX) {
-    return { ok: false, why: `the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}` };
+    throw new Error(`the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}`);
   }
-  const r = spawnSync('gh', ['api', `${apiBase(repo)}/statuses/${normSha(sha)}`, '-f', 'state=success',
-    '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`],
-  { encoding: 'utf8', ...(cwd ? { cwd } : {}) });
-  if (r.status !== 0) return { ok: false, why: (r.stderr || '').trim() || `exit ${r.status}` };
-  return { ok: true };
+  const { live, subject, owner, controller } = authority;
+  const { repo } = subject;
+  const head = live.head.sha;
+  const { bindEpic, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
+  const { ghProbe, requireFact } = require('./base-merge.cjs');
+  const args = ['api', `repos/${repo}/statuses/${head}`, '-f', 'state=success',
+    '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`];
+  const observe = () => {
+    const rows = JSON.parse(ghProbe(cwd, ['api', `repos/${repo}/commits/${head}/statuses`]));
+    requireFact(Array.isArray(rows) && rows.every(row => typeof row?.context === 'string'), 'current status evidence is unreadable');
+    return rows.find(row => row.context === STATUS_CONTEXT);
+  };
+  const matches = row => row?.state === 'success' && row.description === description;
+  const before = observe();
+  authority.check();
+  if (!owner) {
+    if (matches(before)) return;
+    const directory = require('./graph-dir.cjs').resolveGraphDir(graphDir ? ['--graph', graphDir] : [], cwd).dir;
+    const graph = JSON.parse(fs.readFileSync(path.join(directory, 'tickets.json'), 'utf8'));
+    const members = Object.entries(graph.tickets || {}).filter(([, row]) => row.branch === subject.branch
+      && (!row.repo || row.repo.toLowerCase() === repo));
+    const phases = [...new Set(members.length ? members.map(([, row]) => Number(row.phase))
+      : Object.values(graph.tickets || {}).filter(row => row.epic === subject.branch).map(row => Number(row.phase)))];
+    requireFact(members.length <= 1 && phases.length === 1 && Number.isSafeInteger(phases[0]),
+      'legacy architecture status requires a uniquely identified graph target');
+    const scope = bindEpic({ graphDir: directory, phase: phases[0] });
+    const target = bindRemotePrTarget({ repo, number: subject.pr, branch: subject.branch, relatedBranches: [subject.base],
+      ...(members.length ? { ticket: members[0][0] } : {}) });
+    const intent = 'trailer-' + digest([repo, subject.pr, head, subject.base, subject.baseOid, description]);
+    const settlementController = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'applied',
+      evidence: { pr: subject.pr, head, base: subject.base, base_oid: subject.baseOid, description } }) });
+    const granted = settlementController.reserveEffect(scope, { intentId: intent, target, action: 'architecture-status',
+      head, base: subject.baseOid, details: { description, pr: subject.pr, repo, submitter_pid: process.pid,
+        baseline: before?.id ?? null } });
+    requireFact(granted.created, 'the prior legacy status attempt requires reconciliation');
+    const env = { ...process.env, GH_HOST: 'github.com' };
+    delete env.GH_REPO;
+    await runEffectCommand('gh', args, { cwd, env, authorize() {
+      authority.reload();
+      settlementController.assertLegacyEffect(scope, intent);
+      const latest = observe();
+      requireFact(!matches(latest) && (latest?.id ?? null) === (before?.id ?? null), 'the status changed before submission');
+    } });
+    authority.reload();
+    requireFact(matches(observe()), 'the live status does not confirm the requested verdict');
+    settlementController.settleEffect(scope, intent);
+    return;
+  }
+
+  const attempt = { pr: subject.pr, repo, head, base: subject.base, base_oid: subject.baseOid, description };
+  let submit = false;
+  const change = fn => controller.updateEpic(owner, (checkpoint, epic) => {
+    requireFact(epic.mode === 'active',
+      'the current owner cannot write this architecture status');
+    checkpoint.recovery.trailers ??= {};
+    const previous = checkpoint.recovery.trailers[duty];
+    requireFact(!previous || Object.keys(attempt).every(key => previous[key] === attempt[key]),
+      'this duty already names a different verdict or PR');
+    checkpoint.recovery.trailers[duty] = fn(previous);
+  });
+  change(previous => {
+    requireFact(!previous?.group || !effectProcessPresent(-previous.group), 'the prior verdict writer is still live');
+    if (matches(before)) return { ...attempt, confirmed: true };
+    requireFact(!previous?.confirmed && (!previous || previous.baseline === (before?.id ?? null)),
+      'the current status differs from the reserved verdict baseline');
+    if (before) requireFact(Number.isSafeInteger(before.id), 'the prior merge-gate status has no exact identity');
+    requireFact(!previous?.pid || previous.pid === process.pid || !effectProcessPresent(previous.pid),
+      'the prior verdict runner is still live');
+    submit = true;
+    return { ...attempt, baseline: before?.id ?? null, pid: process.pid };
+  });
+  if (submit) {
+    const env = { ...process.env, GH_HOST: 'github.com' };
+    delete env.GH_REPO;
+    await runEffectCommand('gh', args, { cwd, env, authorize(group) {
+      authority.check();
+      const last = observe();
+      requireFact(!matches(last) && (last?.id ?? null) === (before?.id ?? null), 'the status changed before submission');
+      change(previous => {
+        requireFact(previous?.pid === process.pid && !previous?.group, 'the verdict runner changed');
+        return { ...previous, group };
+      });
+    } });
+  }
+  requireFact(matches(observe()), 'the live status does not confirm the requested verdict');
+  authority.check();
+  change(() => ({ ...attempt, confirmed: true }));
 }
 
 function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), graphDir, getPullRequest }) {
@@ -394,14 +476,14 @@ if (require.main === module) {
   if (!Number.isInteger(pr) || pr <= 0) die(`write needs a PR number\nusage: ${USAGE}`, 2);
 
   const given = parseFlags(
-    2, ['repo', 'arch-review', 'drift-check', 'degenerate-green', 'checks', 'base-tree'], USAGE
+    2, ['repo', 'arch-review', 'drift-check', 'degenerate-green', 'checks', 'base-tree', 'graph', 'ticket', 'duty'], USAGE
   );
   const flag = (name) => (given.has(name) ? given.get(name) : null);
 
   // Values are validated HERE, ahead of every `gh` call: a usage error must cost
   // no network round trip, and must never be discovered between reading the body
   // and writing it back.
-  const repo = flag('repo');
+  let repo = flag('repo');
   const repoArg = repo ? ['--repo', repo] : [];
   const archReview = flag('arch-review');
   if (!archReview) die(`--arch-review is required (the verdict IS the gate)\nusage: ${USAGE}`, 2);
@@ -446,7 +528,7 @@ if (require.main === module) {
   if (!head) die(`PR #${pr} reports no headRefOid — refusing to write a trailer that names no diff`);
 
   let architecture;
-  try { architecture = verifyArchitectureTarget({ pr, repo }); }
+  try { architecture = verifyArchitectureTarget({ pr, repo, graphDir: flag('graph') || undefined }); }
   catch (error) { die(error.message); }
   if (!architecture.required) {
     console.log(JSON.stringify(architecture));
@@ -475,14 +557,24 @@ if (require.main === module) {
     + `degenerate-green=${degenerateGreen}, checks=${checks}`
     + (baseTree ? `, base_tree=${normSha(baseTree)}` : '');
   let finalReview;
-  try { finalReview = verifyArchitectureTarget({ pr, repo }); } catch (error) { die(error.message); }
+  try { finalReview = verifyArchitectureTarget({ pr, repo, graphDir: flag('graph') || undefined }); } catch (error) { die(error.message); }
   if (!finalReview.required || !finalReview.ready || finalReview.head !== head
       || finalReview.base_commit !== live.baseRefOid || finalReview.target !== live.baseRefName)
     die('current architecture subject changed before admission; obtain a fresh current review');
-  const posted = postGate({ repo, sha: head, description });
-  if (!posted.ok) die(`could not record the ${STATUS_CONTEXT} status on ${shortSha(head)}: ${posted.why}`);
-
-  console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
+  const { dutyContext, ghProbe } = require('./base-merge.cjs');
+  let authority;
+  try {
+    if (!repo) repo = JSON.parse(ghProbe(process.cwd(), ['repo', 'view', '--json', 'nameWithOwner'])).nameWithOwner;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw new Error('the actual GitHub repository is unknown');
+    repo = repo.toLowerCase();
+    authority = dutyContext({ cwd: process.cwd(), graphDir: flag('graph'), repo, pr, ticket: flag('ticket'),
+      duty: flag('duty'), kinds: new Set(['arch-review']) });
+  } catch (error) { die(error.message); }
+  if (authority.live.head.sha !== head || authority.live.base.ref !== live.baseRefName
+      || authority.live.base.sha !== live.baseRefOid) die('the verified verdict target changed');
+  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), graphDir: flag('graph') }).then(() => {
+    console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
+  }).catch(error => die(error.message));
 
   // @contract: Historical carry proofs cannot authorize a new integration head.
   function runCarry() {
