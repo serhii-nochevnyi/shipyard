@@ -406,6 +406,7 @@ function reviewerEffects(options) {
   const fs = require('node:fs');
   const path = require('node:path');
   const { createRunController, runEffectCommand, digest } = require('./run-controller.cjs');
+  const { timeoutFromEnv } = require('./command-runner.cjs');
   const { bindingReference, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
   const crypto = require('node:crypto');
   const env = { ...process.env, GH_HOST: 'github.com' };
@@ -413,8 +414,9 @@ function reviewerEffects(options) {
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('the reviewer pull request repository is unavailable');
   delete env.GH_REPO;
   const repoArgs = ['--repo', repo];
+  const timeoutMs = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 30_000, 5 * 60_000);
   const raw = (_file, args) => execFileSync('gh', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 30000, maxBuffer: 16 * 1024 * 1024 }).trim();
+    timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }).trim();
   const api = args => JSON.parse(raw('gh', args));
   const live = livePullRequest(raw, repo, pr);
   const subject = { repo, number: pr, branch: live.head.ref, head: live.head.sha, base: live.base.ref, baseOid: live.base.sha };
@@ -495,7 +497,7 @@ function reviewerEffects(options) {
       review(() => {}, true);
       return raw('gh', args);
     }
-    return runEffectCommand('gh', args, { cwd: process.cwd(), env,
+    return runEffectCommand('gh', args, { cwd: process.cwd(), env, deadline: Date.now() + timeoutMs,
       grant: { graphDir, reference, id, action: kind, runner },
       authorize(group) {
         controller.withEffectRunner(owner, id, kind, runner, claim => { claim.runner.group = group; }, { mutate: true });
@@ -531,10 +533,17 @@ function reviewerEffects(options) {
       if (!permitted()) return null;
       reload();
       if (!observe(pending)) {
+        // @invariant: a protected submission without remote acknowledgement stays reserved for reconciliation.
+        if (pending.submitted) throw new Error('the prior reviewer command requires live reconciliation');
+        if (owner) {
+          pending = { ...pending, submitted: true };
+          review(entry => { entry.steps[key] = pending; }, true);
+        }
         try { await submit(submitArgs(pending)); }
         catch (error) {
           const message = error.stderr?.toString().trim() || error.message;
-          if (!optional || !/\(HTTP (?:403|404|422)\)/.test(message)) throw error;
+          if (!optional || error.code === 'ETIMEDOUT' || error.signal || error.quiescent === false
+              || !/\(HTTP (?:403|404|422)\)/.test(message)) throw error;
           if (!observe(pending)) {
             review(entry => { entry.steps[key] = { ...pending, done: true, result: false, error: message.slice(0, 512) }; });
             return false;
@@ -671,7 +680,8 @@ if (['reinit', 'request', 'comment', 'reply', 'resolve'].includes(cmd)) {
     if (cmd === 'reinit') report(result);
     else console.log(JSON.stringify(result, null, 2));
   }).catch(error => {
-    console.error(`reviewers: ${error.stderr?.toString().trim() || error.message}`);
+    const detail = error.code === 'ETIMEDOUT' ? error.message : error.stderr?.toString().trim() || error.message;
+    console.error(`reviewers: ${detail}`);
     process.exitCode = 1;
   });
   return;

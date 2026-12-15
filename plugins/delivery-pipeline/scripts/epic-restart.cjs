@@ -171,8 +171,14 @@ function checkRepositories(graphDir, members, evidence, restart, now, { upgrade,
         return { ...challenge, intakeClosed: true, inventoryComplete: true, processes: repo.observation.processes };
       });
       repo.guard = { ...verified, lock: null };
+    } else if (before.mode === 'active' && before.lock && upgrade) {
+      repo.guard = gitGuardStatus(repo.root, { recoverAbandoned: true, expectedLock: before.lock.identity });
+      if (repo.guard.generation !== before.generation || repo.guard.verification !== before.verification) {
+        hold('GIT_GUARD_HELD', 'the repository guard changed during recovery', [repo.common]);
+      }
     }
     if (repo.guard.mode !== 'active') hold('GIT_GUARD_HELD', repo.guard.reason || 'repository guard migration is incomplete', [repo.common]);
+    if (repo.guard.lock) hold('GIT_GUARD_HELD', 'the repository Git lock still has a live or unverified owner', [repo.common]);
   }
   return checked;
 }
