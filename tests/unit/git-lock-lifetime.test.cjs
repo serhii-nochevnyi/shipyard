@@ -533,27 +533,49 @@ test('late release compares the persisted owner under the same latch', { timeout
   }
 });
 
-test('loss of the supervisor leaves a bounded hold for an unproven Git child', { timeout: 20000 }, async (t) => {
-  const f = project(t);
-  assert.equal(lock.transitionGitGuard(f.root, closedIntake).mode, 'active');
-  const first = f.run('ticket-worktree', ['create', 'T-55-05', 'ticket/first', 'main'], { TEST_PAUSE: 'yes' });
-  try {
-    await until(() => fs.existsSync(f.entered));
-    const owner = JSON.parse(fs.readFileSync(path.join(f.gitLock, 'owner.json'), 'utf8'));
-    const child = Number(fs.readFileSync(f.entered, 'utf8'));
-    process.kill(owner.pid, 'SIGKILL');
-    process.kill(child, 0);
-    const held = await f.run('epic-branch', ['ensure', 'epic/held', 'main']).done;
-    assert.equal(held.status, 75, held.stderr);
-    fs.writeFileSync(f.proceed, '');
-    const retry = await f.run('ticket-worktree', ['create', 'T-55-06', 'ticket/retry', 'main']).done;
-    assert.equal(retry.status, 75, retry.stderr);
-    assert.equal(lock.gitGuardStatus(f.root).lock.owner.quiescent, false);
-  } finally {
-    fs.writeFileSync(f.proceed, '');
-    await first.done;
-  }
-});
+for (const recovery of ['acquire', 'active transition', 'legacy cutover']) {
+  test(`a lost Git supervisor fences its live group before recovery by ${recovery}`, { timeout: 20000 }, async (t) => {
+    const f = project(t);
+    const legacy = recovery === 'legacy cutover';
+    const generation = legacy ? null : lock.transitionGitGuard(f.root, closedIntake).generation;
+    const first = f.run('ticket-worktree', ['create', 'T-55-05', 'ticket/first', 'main'], { TEST_PAUSE: 'yes' });
+    try {
+      await until(() => fs.existsSync(f.entered));
+      const owner = JSON.parse(fs.readFileSync(path.join(f.gitLock, 'owner.json'), 'utf8'));
+      const child = Number(fs.readFileSync(f.entered, 'utf8'));
+      process.kill(owner.pid, 'SIGKILL');
+      process.kill(child, 0);
+      const held = await f.run('epic-branch', ['ensure', 'epic/held', 'main']).done;
+      assert.equal(held.status, 75, held.stderr);
+      const snapshot = lock.gitGuardStatus(f.root);
+      assert.equal(snapshot.lock.owner.quiescent, false);
+      const attempted = lock.transitionGitGuard(f.root, closedIntake);
+      assert.equal(attempted.mode, legacy ? 'migrating' : 'active');
+      assert.equal(lock.gitGuardStatus(f.root).lock.identity, snapshot.lock.identity);
+      fs.writeFileSync(f.proceed, '');
+      await first.done;
+      await until(() => [owner.pid, owner.group, -owner.group].every(id => {
+        try { process.kill(id, 0); return false; }
+        catch (error) { return error.code === 'ESRCH'; }
+      }));
+      if (recovery !== 'acquire') {
+        const active = lock.transitionGitGuard(f.root, prompt => {
+          assert.equal(prompt.legacyLock, snapshot.lock.identity);
+          return closedIntake(prompt);
+        });
+        assert.equal(active.mode, 'active');
+        assert.equal(active.generation, generation ?? attempted.generation);
+        assert.equal(lock.gitGuardStatus(f.root).lock, null);
+      }
+      const retry = await f.run('ticket-worktree', ['create', 'T-55-06', 'ticket/retry', 'main']).done;
+      assert.equal(retry.status, 0, retry.stderr);
+      assert.equal(lock.gitGuardStatus(f.root).lock, null);
+    } finally {
+      fs.writeFileSync(f.proceed, '');
+      await first.done;
+    }
+  });
+}
 
 test('an absent epic is distinguished from a stale tracking tip and a transport error', async (t) => {
   const f = project(t);
