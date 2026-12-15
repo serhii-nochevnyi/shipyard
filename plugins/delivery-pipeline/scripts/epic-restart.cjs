@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent } = require('./run-controller.cjs');
+const { rerunSubmitterStopped, rerunWasUnsubmitted } = require('./ci-wait.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = require('./run-store.cjs');
 const { acquire, gitGuardStatus, lockDirFor, transitionGitGuard, runReservedGit, epicProcessLockDir } = require('./lock.cjs');
 const { resolveIntegrationBranch, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
@@ -444,6 +445,11 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
 }
 
 function stoppedProcesses(inventory) {
+  for (const rerun of Object.values(inventory.reruns)) {
+    if (rerun.status === 'claimed' && !rerunSubmitterStopped(rerun)) {
+      hold('RESTART_QUIESCENCE', 'an existing rerun submitter or native runner can still act', [rerun.ticket || rerun.run_id]);
+    }
+  }
   const processes = [];
   for (const effect of Object.values(inventory.claims)) {
     if (effect.status === 'settled') continue;
@@ -708,15 +714,20 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
   }
 
   for (const [key, rerun] of Object.entries(before.reruns)) {
-    if (rerun.status === 'applied') continue;
+    if (rerun.status === 'applied' || rerun.status === 'released') continue;
     const receipt = observedReceipt(evidence.reruns, key, rerun);
-    if (rerun.status !== 'claimed' || receipt?.disposition !== 'applied') {
+    const applied = receipt?.disposition === 'applied';
+    const unsubmitted = rerunWasUnsubmitted(rerun) || rerun.submission === undefined && receipt?.disposition === 'not_applied';
+    if (rerun.status !== 'claimed' || !applied && !unsubmitted) {
       hold('RESTART_RERUN', 'the outstanding rerun lacks positive outcome evidence', [rerun.ticket || key]);
     }
     effectStore.transact((shared, now) => {
       const current = shared.reruns?.[key];
       if (digest(current ?? null) !== digest(rerun)) hold('RESTART_RERUN', 'the rerun claim changed during recovery', [key]);
-      Object.assign(current, { status: 'applied', applied_at: new Date(now).toISOString(), receipt: receipt.evidence });
+      if (!rerunSubmitterStopped(current)) hold('RESTART_QUIESCENCE', 'the rerun submitter or native runner can still act', [key]);
+      const at = new Date(now).toISOString();
+      Object.assign(current, applied ? { status: 'applied', applied_at: at, receipt: receipt.evidence }
+        : { status: 'released', released_at: at, receipt: receipt?.evidence || { submission: 'unstarted' } });
     });
   }
   for (const update of handoffs.updates) {
