@@ -167,8 +167,6 @@ test('baseline holds a lost dispatch and refuses path selectors', async (t) => {
   assert.deepEqual(fixture.bytes(), before);
 });
 
-// The remaining ports and locators are fixture-only. A request records a
-// reservation in the fixture; a separate observed disposition settles it.
 const SCOPE = Object.freeze({ repository_id: 'fixture-repository', graph_dir: '/fixture/graph', phase: 57 });
 const EPOCH = 4;
 const OUTER = 'dd-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

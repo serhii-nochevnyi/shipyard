@@ -8,88 +8,6 @@ const { repositoryIdentity } = require('./architecture-target.cjs');
 const { readRun } = require('./run-waker.cjs');
 const { statusOnce, phaseNumber } = require('./deliver-dispatch.cjs');
 
-/** @typedef {{repository_id: string, graph_dir: string, phase: number}} Scope */
-/** @typedef {'publish'|'observe_ci'|'repair'|'merge'|'retarget'|'launch_successor'|'aggregate_handoff'|'integration_landing'} ActionKind */
-/**
- * @typedef {{intent_id: string, attempt_id: string, dispatch_id: string|null, run_id: string|null,
- *   native_dispatch_id: string|null, receipt_id: string|null, process_group: string|null}} Attempt
- * The outer dispatch is reserved before spawning. The rest of the native lineage can be absent until linked.
- */
-/**
- * @typedef {{kind: ActionKind, scope: Scope, epoch: number, ticket: string|null, pr: number|null,
- *   runtime: 'codex'|'claude'|null,
- *   head: string, base: string, base_ref: string, attempt: Attempt|null,
- *   target: string|null, target_ref: string|null, issue: string|null}} Action
- */
-/** @typedef {Readonly<Record<string, string>>} Evidence */
-/**
- * @typedef {{action: Action, checked_at: number, valid_until: number, evidence: Evidence}} Checked
- * Only a scoped host verifier supplies Checked records. The locators identify already verified evidence.
- * The lifecycle must also revalidate current scope, policy and authority at its actual fence.
- */
-/** @typedef {{issue: string, assignee: null, status: string, checked_at: number, noninteractive: true}} TrackerRead */
-/** @typedef {{ci?: 'green'|'red'|'pending'|'cancelled', review?: 'approved'|'not_required'|'changes_requested'|'pending',
- *   destination?: 'stack'|'integration', tracker?: TrackerRead, integration?: 'landed'|'not_required',
- *   landing_oid?: string}} Facts */
-/**
- * @typedef {Checked & (
- *   {kind: 'ready', facts?: Facts} |
- *   {kind: 'waiting'|'human_action'|'unavailable', reason: string, next_observation_at?: number}
- * )} CapabilityResult
- */
-/** @typedef {Checked & {kind: 'reserved'}} Reservation */
-/** @typedef {{stage: 'reserved'|'spawned'|'linked'|'remote_requested', action: Action,
- *   retry?: {used: number, limit: number, due_at: number, action?: Action}}} Outstanding */
-/**
- * @typedef {Checked & {original: Action, stage: Outstanding['stage'], kind: 'applied'|'not_applied',
- *   prior_owner_quiescent: true, local_effects_quiescent: true, lineage: Attempt, result?: Applied}} Disposition
- */
-/** @typedef {{pr?: number, head?: string, landing_oid?: string, target?: string, target_ref?: string}} Applied */
-/** @typedef {{id: string, action: Action, due_at: number}} WaitTarget */
-/** @typedef {{id: string, wait_id: string, action: Action}} Wake */
-/** @typedef {{kind: 'action', action: Action} | {kind: 'human_action', action: Action, reason: string}} Work */
-/** @typedef {{kind: 'disabled'} | {kind: 'required', statuses: string[], max_age_ms: number}} TrackerPolicy */
-/**
- * @typedef {{
- *   scope: Scope, epoch: number, checked_at: number, valid_until: number, evidence: string,
- *   unresolved: Outstanding[], admitted: Work[], eligible: Work[], waits: WaitTarget[], acknowledged_wakes: string[],
- *   tracker: TrackerPolicy, settled: string|null,
- *   integration: {kind: 'pending'} |
- *     {kind: 'human_action', action: Action, reason: string} |
- *     {kind: 'check_landing'|'not_required', action: Action}
- * }} Snapshot
- * The host supplies committed front order in admitted and eligible. Settled is the verified membership/obligation locator.
- */
-/** @typedef {{ticket: string, runtime: 'codex'|'claude', role: 'executor', worktree: string, run_store: string,
- *   state_dir: string, run_id: string, dispatch_id: string, native_dispatch_id: string}} Dispatch */
-/** @typedef {{scope: Scope, clock?: () => number, deadline: number, poll_ms: number}} IterationTiming */
-/** @typedef {IterationTiming & ({kind: 'dispatch', dispatch: Dispatch} |
- *   {kind: 'epic', epoch: number, wakes?: Wake[]})} IterationInput */
-/** @typedef {{scope: Scope, epoch: number, now: number, deadline: number, signal: AbortSignal}} ReadContext */
-/** @typedef {ReadContext & {action: Action, snapshot_evidence: string, tracker?: TrackerPolicy}} ActionContext */
-/**
- * @typedef {{
- *   observe?: (context: ReadContext) => Snapshot|Promise<Snapshot>,
- *   reconcile?: (context: ActionContext & {outstanding: Outstanding}) => Disposition|Promise<Disposition>,
- *   capabilities?: Partial<Record<string, {
- *     verify: (context: ActionContext) => CapabilityResult|Promise<CapabilityResult>,
- *     request?: (context: ActionContext & {proof: CapabilityResult, recovery?: Disposition}) => Reservation|Promise<Reservation>
- *   }>>
- * }} Ports
- */
-/**
- * @typedef {{
- *   scope: Scope, epoch?: number, ticket?: string, action?: Action, next_observation_at?: number,
- *   acknowledge_wake?: string, observation?: object, evidence?: Evidence, evidence_needed?: string, retry_at?: number
- * } & (
- *   {kind: 'waiting'|'human_action'|'effect_uncertain'|'retry_exhausted', reason: string} |
- *   {kind: 'capability_unavailable', reason: string, capability: string, evidence_needed?: string} |
- *   {kind: 'effect_requested', reservation: Evidence, retry_at?: number} |
- *   {kind: 'verified', evidence: Evidence, progress: {kind: 'reused', result: Applied, lineage: Attempt}|{kind: 'ci', status: string}} |
- *   {kind: 'complete', evidence: Evidence, landing_oid: string|null}
- * )} Outcome
- */
-
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const TICKET = /^T-[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DISPATCH_ID = /^dd-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -282,7 +200,7 @@ function observeDispatch(input, bounds, clock, waiting) {
     return uncertain(error.code === 'RUN_NOT_FOUND' ? 'run_missing' : 'run_unreadable', link);
   }
   const { run } = info;
-  // Claude's stored repository identity is the worktree path on this base.
+  // @contract: Claude run records use the real worktree path as the repository identity.
   const storedRepository = dispatch.runtime === 'codex' ? repository : worktree;
   if (run.run_id !== link.run_id || run.repository.repository_id !== storedRepository
     || realPath(run.repository.worktree) !== worktree || realPath(run.worktree.path) !== worktree
@@ -299,7 +217,7 @@ function observeDispatch(input, bounds, clock, waiting) {
   if (!record) return uncertain('dispatch_missing', link);
   const resultFile = path.join(dir, 'result.jsonl');
   const requested = readJson(path.join(dir, dispatch.runtime === 'codex' ? 'args.json' : 'request.json'), 8 * 1024 * 1024);
-  // The actual outer record has no run ID. Its saved launch request is the link to the native run.
+  // @invariant: The saved launch request binds the outer dispatch to the native run.
   if (record.dispatch_id !== link.dispatch_id || record.ticket !== dispatch.ticket || realPath(record.graph_dir) !== graph
     || record.runtime !== dispatch.runtime || record.role !== dispatch.role || record.result !== resultFile
     || requested?.scope?.run_id !== link.run_id || requested.scope.ticket !== dispatch.ticket
@@ -321,8 +239,6 @@ function observeDispatch(input, bounds, clock, waiting) {
     return hold('dispatch_scope_mismatch', 'recorded_dispatch_linkage', observation);
   }
   if (status.status === 'running') return waiting('dispatch_running', { observation });
-  // statusOnce can report exited-ok for arbitrary parseable stdout. A lifecycle
-  // must authenticate the receipt/artifact and supply a publication fence.
   return hold('dispatch_result_unverified', 'authenticated_receipt', observation);
 }
 
@@ -430,13 +346,7 @@ function unavailable(capability, reason, evidence_needed, fields = {}) {
   return { kind: 'capability_unavailable', capability, reason, ...(evidence_needed && { evidence_needed }), ...fields };
 }
 
-/**
- * Observe the current iteration, select one subject and ask at most one effect port.
- * The host persists progress, wake acknowledgements and retry deadlines through its controller.
- * @param {IterationInput} input
- * @param {Ports} [ports]
- * @returns {Promise<Outcome>}
- */
+// @contract: Select at most one action. The host revalidates exact proof and authority at the effect fence.
 async function runIteration(input, ports = {}) {
   if (!object(input) || (input.clock !== undefined && typeof input.clock !== 'function')) {
     return unavailable('iteration_input', 'invalid_iteration_input', 'scope_and_deadline', { scope: input?.scope });
@@ -468,7 +378,6 @@ async function runIteration(input, ports = {}) {
   if (!observed.ok || !validSnapshot(observed.value, scope, epoch, observed.now, clock())) {
     return outcome(unavailable('epic_snapshot', 'scoped_snapshot_unverified', 'committed_epic_view'));
   }
-  // Pin the observed subject and policy before calling any additional host port.
   let snapshot;
   try { snapshot = structuredClone(observed.value); } catch {
     return outcome(unavailable('epic_snapshot', 'scoped_snapshot_unverified', 'committed_epic_view'));
