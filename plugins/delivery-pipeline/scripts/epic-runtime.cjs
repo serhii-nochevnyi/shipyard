@@ -579,10 +579,20 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       runtime: kind === 'repair' ? 'codex' : null, attempt });
   }
 
-  function pendingWork(view, binding) {
-    const current = attempts();
-    const handoffs = owner().checkpoint?.handoff || {};
-    const intents = Object.values(owner().checkpoint?.intents || {});
+  function pendingWork(view) {
+    const checkpoint = owner().checkpoint;
+    const current = checkpoint?.recovery?.admission?.attempts || {};
+    const release = checkpoint?.recovery?.pre_dispatch_release;
+    if (release) {
+      const entry = releaseEntry(current[release.attempt], release);
+      if (entry?.attempt === release.attempt && preDispatchClaim(entry) && digest(entry) === release.claim_sha256) {
+        return { stage: 'pre_dispatch', claim_sha256: release.claim_sha256, action: preDispatchAction(entry) };
+      }
+      return { hold: hold('pre_dispatch_recovery', 'pre_dispatch_disposition_unverified',
+        'verify_original_claim_and_capacity_release', { attempt: release.attempt }) };
+    }
+    const handoffs = checkpoint?.handoff || {};
+    const intents = Object.values(checkpoint?.intents || {});
     const guards = Object.values(current).filter(entry => entry.kind === 'guard' && entry.status !== 'settled');
     const outstandingEffects = intents.filter(item => item.status !== 'settled'
       || (item.operation?.action === 'merge' && Object.values(handoffs).some(handoff => handoff.intentId === item.intent_id
@@ -652,6 +662,10 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     });
   }
 
+  function releaseEntry(entry, release) {
+    return release && entry?.status === 'settled' ? { ...entry, status: 'prepared' } : entry;
+  }
+
   function preDispatchClaim(entry) {
     const repository = 'github:' + info.repository;
     const row = info.tickets[entry?.ticket];
@@ -691,6 +705,13 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       && claim.resources.some(item => item.repository === entry.repository && item.kind === 'worktree' && item.value === entry.worktree);
   }
 
+  function matchesSettledRelease(effect, release) {
+    if (effect.local?.status !== 'settled' || digest(effect.local) !== digest(effect.claim ?? null)) return false;
+    const { settlement, ...original } = effect.local;
+    return settlement?.disposition === 'not_applied' && settlement.evidence?.receipt_digest === release.claim_sha256
+      && digest({ ...original, status: 'linked' }) === release.reservation_sha256;
+  }
+
   async function reconcilePreDispatch(outstanding, context) {
     const original = outstanding.action;
     const claim = original.attempt.attempt_id;
@@ -703,7 +724,10 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const { binding, deadline } = context;
     const held = owner();
     const lease = held.owner;
-    const entry = held.checkpoint?.recovery?.admission?.attempts?.[claim];
+    const recovery = held.checkpoint?.recovery;
+    const retained = recovery?.pre_dispatch_release;
+    const persisted = recovery?.admission?.attempts?.[claim];
+    const entry = releaseEntry(persisted, retained);
     const actualDigest = digest(entry ?? null);
     if (binding.repository !== info.common || binding.graph_dir !== graphDir || binding.phase !== info.scope.phase
         || held.mode !== 'active' || lease?.pid !== process.pid || lease.epoch !== binding.epoch
@@ -713,18 +737,40 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         || (entry.epoch < binding.epoch && lease.reconciliation?.epoch !== binding.epoch - 1)) throw uncertain();
 
     const before = controller.readEffect(claim);
-    if (entry.status === 'pending' ? before.local || before.claim : !matchesPreparedEffect(entry, before, binding, lease)) {
-      throw uncertain();
+    const options = admissionOptions(info, context);
+    let release;
+    if (entry.status === 'pending') {
+      if (retained || before.local || before.claim) throw uncertain();
+      // @invariant: A pristine pending claim has no capacity reservation identity.
+      options.env.SHIPYARD_CAPACITY_PROVIDER = '';
+    } else {
+      const { SHIPYARD_CAPACITY_PROVIDER: provider, SHIPYARD_CAPACITY_STORE: store } = options.env;
+      const account = options.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE || options.env.SHIPYARD_ACCOUNT_SCOPE;
+      if (provider !== 'openai' || !account?.trim() || /[\x00-\x1f\x7f]/.test(account) || !store?.trim()) throw uncertain();
+      const capacityDigest = digest([provider, account.trim(), path.resolve(store), graphDir]);
+      if (persisted.status === 'settled') {
+        if (!matchesSettledRelease(before, retained)) throw uncertain();
+      } else if (!matchesPreparedEffect(entry, before, binding, lease)) throw uncertain();
+      release = { attempt: claim, claim_sha256: actualDigest, capacity_sha256: capacityDigest,
+        reservation_sha256: persisted.status === 'settled' ? retained.reservation_sha256 : digest(before.local) };
+      if (retained) {
+        if (digest(retained) !== digest(release)) throw uncertain();
+      } else {
+        // @invariant: Admission settles the ledger before releasing shared capacity.
+        controller.update(binding, checkpoint => {
+          if (checkpoint.recovery.pre_dispatch_release
+              || digest(checkpoint.recovery.admission?.attempts?.[claim] ?? null) !== actualDigest) throw uncertain();
+          checkpoint.recovery.pre_dispatch_release = release;
+        });
+      }
     }
-    // Phase 55 rereads the claim and both reservations under its scoped fence before settling them.
-    // Its receipt_digest field also carries positive absence evidence when there is no native receipt.
     let observed = false;
     let released;
     try {
       released = await seams.admission.reconcileAttempt({ graphDir, claim }, {
-        ...admissionOptions(info, context),
+        ...options,
         observeReceipt(current) {
-          if (Date.now() >= deadline || digest(current.entry ?? null) !== actualDigest
+          if (Date.now() >= deadline || digest(current.entry ?? null) !== digest(persisted)
               || digest(current.local ?? null) !== digest(before.local ?? null)
               || digest(current.shared ?? null) !== digest(before.claim ?? null)) throw uncertain();
           observed = true;
@@ -736,10 +782,14 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const settled = attempts()[claim];
     if (!observed || released?.attempt !== claim || released.status !== 'settled'
         || settled?.status !== 'settled' || digest({ ...settled, status: entry.status }) !== actualDigest
-        || (entry.status === 'pending' ? after.local || after.claim
-          : after.local?.status !== 'settled' || digest(after.local) !== digest(after.claim ?? null)
-            || after.local.settlement?.disposition !== 'not_applied'
-            || after.local.settlement.evidence?.receipt_digest !== actualDigest)) throw uncertain();
+        || (release ? !matchesSettledRelease(after, release) : after.local || after.claim)) throw uncertain();
+    if (release) {
+      controller.update(binding, checkpoint => {
+        if (digest(checkpoint.recovery.pre_dispatch_release ?? null) !== digest(release)
+            || digest(checkpoint.recovery.admission?.attempts?.[claim] ?? null) !== digest(settled)) throw uncertain();
+        delete checkpoint.recovery.pre_dispatch_release;
+      });
+    }
     const result = recoveryProof(outstanding, 'claim:' + actualDigest, undefined, {}, 'not_applied');
     result.claim_sha256 = actualDigest;
     result.evidence.claim_released = result.evidence.disposition;
@@ -861,7 +911,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const { binding } = context;
     const epoch = binding.epoch;
     const base = { ok: true, epoch, anchor, observed_at };
-    const pending = pendingWork(view, binding);
+    const pending = pendingWork(view);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
     const scoped = exact(seams.admission, ['scopedFront'])

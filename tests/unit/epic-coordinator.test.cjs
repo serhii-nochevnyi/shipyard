@@ -668,15 +668,39 @@ if (require.main === module) {
         lease_id: 'first-lease', expires_at: Date.now() + 60_000 },
         checkpoint: { recovery: { admission: { attempts } }, intents: {}, handoff: {} } };
       const effects = { local: null, claim: null };
+      const capacityStore = path.join(f.dir, 'capacity');
+      if (interruptedStage === 'prepared') {
+        const capacityEnv = { SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture-account',
+          SHIPYARD_CAPACITY_STORE: capacityStore };
+        for (const [key, value] of Object.entries(capacityEnv)) {
+          const previous = process.env[key];
+          process.env[key] = value;
+          t.after(() => {
+            if (previous === undefined) delete process.env[key];
+            else process.env[key] = previous;
+          });
+        }
+      }
+      const foreignClaim = 'successor-' + randomUUID();
+      const foreignReservation = { attempt: foreignClaim, phase: 58, fingerprint: sha('9') };
+      const capacity = new Map([[foreignClaim, foreignReservation]]);
+      const releasedCapacity = [];
       let heldCapacity = false;
       let launchCount = 0;
       let releaseCalls = 0;
       let linkedCalls = 0;
+      let settlementCount = 0;
+      let interruptRelease = false;
       let disposition = 'unknown';
       let trackerStage;
       const controller = { read: () => structuredClone(row), readEffect(id) {
         assert.equal(id, claim);
         return structuredClone(effects);
+      }, update(binding, update) {
+        assert.deepEqual(binding, { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch });
+        const checkpoint = structuredClone(row.checkpoint);
+        update(checkpoint);
+        row.checkpoint.recovery.pre_dispatch_release = checkpoint.recovery.pre_dispatch_release;
       } };
       const anchor = { publication: 'committed' };
       const reservation = { epic: { graph_dir: graphDir, attempt: claim, epoch: 0, ticket,
@@ -729,6 +753,7 @@ if (require.main === module) {
               epoch: 0, lease_id: row.owner.lease_id, owner_id: row.owner.owner_id, operation, resources };
             Object.assign(attempts[claim], { status: 'setup', head: oid('a'), base, branch, runtime: 'codex',
               fingerprint, worktree: pickup, checkout: { repository, common: info.common, root: f.root } });
+            if (interruptedStage === 'prepared') capacity.set(claim, { attempt: claim, phase: 57, fingerprint });
             heldCapacity = true;
             return { claim, graph_dir: graphDir, worktree: pickup, base };
           },
@@ -745,11 +770,25 @@ if (require.main === module) {
             if (disposition === 'unknown') entry.dispatcher_pid = 42;
             const before = { entry, local: structuredClone(effects.local), shared: structuredClone(effects.claim) };
             const proof = options.observeReceipt(before);
+            const original = entry.status === 'settled' ? { ...entry, status: 'prepared' } : entry;
             assert.deepEqual(proof, { attempt: claim, quiescent: true, disposition: 'not_applied',
-              receipt_digest: runtime.digest(entry) });
-            attempts[claim].status = 'settled';
-            if (effects.claim) Object.assign(effects.claim, { status: 'settled',
-              settlement: { disposition: proof.disposition, evidence: { receipt_digest: proof.receipt_digest } } });
+              receipt_digest: runtime.digest(original) });
+            if (entry.status !== 'settled') {
+              settlementCount++;
+              attempts[claim].status = 'settled';
+              if (effects.claim) Object.assign(effects.claim, { status: 'settled',
+                settlement: { disposition: proof.disposition, evidence: { receipt_digest: proof.receipt_digest } } });
+            }
+            if (effects.claim) {
+              assert.equal(options.env.SHIPYARD_CAPACITY_PROVIDER, 'openai');
+              assert.equal(options.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE, 'fixture-account');
+              assert.equal(options.env.SHIPYARD_CAPACITY_STORE, capacityStore);
+              const slot = capacity.get(input.claim);
+              assert.deepEqual(slot, { attempt: claim, phase: 57, fingerprint: before.shared.fingerprint });
+              if (interruptRelease) throw new Error('interrupted after settlement and before shared capacity release');
+              releasedCapacity.push(slot);
+              capacity.delete(input.claim);
+            } else assert.equal(options.env.SHIPYARD_CAPACITY_PROVIDER, '');
             heldCapacity = false;
             return { attempt: claim, status: 'settled' };
           },
@@ -782,10 +821,10 @@ if (require.main === module) {
         },
       };
       const production = () => runtime.productionRuntime(info, controller, { config: {} }, seams);
-      async function iterate(backend) {
+      async function iterate(backend, intake = true) {
         const binding = { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch };
         const deadline = Date.now() + 2000;
-        const iteration = backend.iteration({ binding, deadline, intake: true, authorizeNew: () => true });
+        const iteration = backend.iteration({ binding, deadline, intake, authorizeNew: () => true });
         assert.equal(await iteration.prepare(), null);
         return iteration.outcome(await runIteration({ kind: 'epic', scope: info.scope, epoch: binding.epoch,
           deadline, poll_ms: 50 }, iteration.ports));
@@ -820,7 +859,32 @@ if (require.main === module) {
       }
 
       disposition = 'known';
-      const verified = await iterate(resumed);
+      let recovery = resumed;
+      if (interruptedStage === 'prepared') {
+        interruptRelease = true;
+        assert.equal((await iterate(resumed)).reason, 'pre_dispatch_disposition_unverified');
+        assert.deepEqual(attempts[claim], { ...retained, status: 'settled' });
+        assert.equal(heldCapacity, true);
+        assert.equal(settlementCount, 1);
+        assert.equal(releaseCalls, 2);
+        assert.deepEqual(releasedCapacity, []);
+        assert.equal(row.checkpoint.recovery.pre_dispatch_release.attempt, claim);
+
+        Object.assign(row.owner, { epoch: 2, lease_id: 'recovery-lease', owner_id: 'recovery-owner',
+          reconciliation: { epoch: 1, lease_id: 'next-lease' } });
+        recovery = production();
+        const originalSettlement = effects.local.settlement;
+        effects.local.settlement = { ...originalSettlement, evidence: { receipt_digest: sha('1') } };
+        assert.equal((await iterate(recovery)).reason, 'pre_dispatch_disposition_unverified');
+        effects.local.settlement = originalSettlement;
+        process.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE = 'foreign-account';
+        assert.equal((await iterate(recovery)).reason, 'pre_dispatch_disposition_unverified');
+        process.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE = 'fixture-account';
+        assert.equal(releaseCalls, 2);
+        assert.equal(heldCapacity, true);
+        interruptRelease = false;
+      }
+      const verified = await iterate(recovery);
       assert.equal(verified.kind, 'verified');
       assert.equal(verified.progress.lineage.attempt_id, claim);
       assert.equal(attempts[claim].status, 'settled');
@@ -835,10 +899,19 @@ if (require.main === module) {
         assert.equal(attempts[claim].native_dispatch.receipt_digest, originalReceipt);
       } else {
         assert.equal(launchCount, 0);
-        assert.equal(releaseCalls, 2);
+        assert.equal(settlementCount, 1);
+        assert.equal(releaseCalls, interruptedStage === 'prepared' ? 3 : 2);
         assert.equal(verified.reason, 'pre_dispatch_claim_released');
         assert.equal(verified.progress.lineage.dispatch_id, null);
         assert.equal(verified.progress.lineage.receipt_id, null);
+        if (interruptedStage === 'prepared') {
+          assert.deepEqual(releasedCapacity, [{ attempt: claim, phase: 57, fingerprint: retained.fingerprint }]);
+          assert.deepEqual([...capacity.values()], [foreignReservation]);
+          assert.equal(row.checkpoint.recovery.pre_dispatch_release, undefined);
+          assert.notEqual((await iterate(recovery, false)).reason, 'pre_dispatch_claim_released');
+          assert.equal(releaseCalls, 3);
+          assert.equal(launchCount, 0);
+        }
       }
     });
   }
