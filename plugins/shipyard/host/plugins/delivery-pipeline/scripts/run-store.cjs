@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { withLock, writeAtomic } = require('./lock.cjs');
@@ -15,6 +16,12 @@ const DEFAULT_RETRY_LIMIT = 5;
 const DEFAULT_RETRY_BACKOFF_MS = 1000;
 const MAX_HISTORY = 512;
 const MAX_IDEMPOTENCY = 512;
+const EPIC_SCHEMA = 'shipyard.epic-record.v1';
+const EPIC_CHECKPOINT_SCHEMA = 'shipyard.epic-checkpoint.v1';
+const PUBLICATION_HEAD_SCHEMA = 'shipyard.publication-head.v1';
+const EFFECT_SCHEMA = 'shipyard.repository-effects.v1';
+const EPIC_MODES = Object.freeze(['legacy', 'draining', 'active', 'rollback']);
+const CHECKPOINT_FIELDS = Object.freeze(['recovery', 'parks', 'wait', 'handoff', 'successor', 'intents']);
 const FORBIDDEN_KEYS = new Set([
   'authority', 'host_authority', 'serialized_authority', 'owner_token', 'session_token',
   'launch_token', 'token', 'inherited_model', 'inherited_effort', 'parent_session',
@@ -264,6 +271,181 @@ function normalizeRecord(input) {
 
 const RETIRED_POLICY_VERSIONS = new Set(['adr-014.v6', 'adr-014.v7', 'adr-014.v8']);
 
+function absolute(value, field) {
+  const result = contract.normalizeWorktreeIdentity(value).path;
+  if (value !== result) refuse('INVALID_STORE', `${field} is not a canonical path`);
+  return result;
+}
+
+function sha256(value, field) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) {
+    refuse('INVALID_STORE', `${field} must identify a SHA-256 digest`);
+  }
+  return value;
+}
+
+function versioned(input, schema) {
+  if (!object(input) || input.schema !== schema || input.version !== VERSION) {
+    refuse('INVALID_STORE', `${schema} has an unknown schema`);
+  }
+}
+
+function normalizeEpicIdentity(input) {
+  if (!object(input)) refuse('INVALID_STORE', 'epic identity is missing');
+  const phase = integer(input.phase, 'epic.phase');
+  return { repository: absolute(input.repository, 'epic.repository'), graph_dir: absolute(input.graph_dir, 'epic.graph_dir'), phase };
+}
+
+function epicKey(identity) {
+  return digest(normalizeEpicIdentity(identity));
+}
+
+function resourceKey(resource) {
+  return stable([resource.repository, resource.kind, resource.value]);
+}
+
+function validateResources(resources) {
+  if (!Array.isArray(resources) || !resources.length) refuse('INVALID_STORE', 'target resources are missing');
+  const keys = new Set();
+  for (const resource of resources) {
+    if (!object(resource)) refuse('INVALID_STORE', 'unknown target resource');
+    const repository = resource.repository;
+    if (typeof repository !== 'string' || !/^(?:github:[a-z0-9._-]+\/[a-z0-9._-]+|git:\/[^\u0000-\u001f\u007f]+)$/.test(repository)) {
+      refuse('INVALID_STORE', 'target resource repository is unknown');
+    }
+    const value = resource.value;
+    switch (resource.kind) {
+      case 'ticket':
+        if (contract.normalizeTicketIdentity(value).ticket.toUpperCase() !== value) refuse('INVALID_STORE', 'ticket key is not canonical');
+        break;
+      case 'ref':
+        if (typeof value !== 'string' || !value.startsWith('refs/')) refuse('INVALID_STORE', 'ref key is not canonical');
+        safeId(value, 'ref');
+        break;
+      case 'pr':
+        integer(value, 'pull request');
+        break;
+      case 'worktree':
+        absolute(value, 'managed worktree');
+        break;
+      default:
+        refuse('INVALID_STORE', 'unknown target resource kind');
+    }
+    const key = resourceKey(resource);
+    if (keys.has(key)) refuse('INVALID_STORE', 'duplicate target resource');
+    keys.add(key);
+  }
+}
+
+function validateEffect(entry, key, local = false) {
+  if (!object(entry) || intentKey(entry.identity, entry.intent_id) !== key
+      || !(local ? ['prepared', 'linked', 'settled'] : ['reserved', 'linked', 'settled']).includes(entry.status)) {
+    refuse('INVALID_STORE', 'effect intent is inconsistent');
+  }
+  if (entry.epoch !== null || entry.lease_id !== null) {
+    integer(entry.epoch, 'effect.epoch', { zero: true });
+    safeId(entry.lease_id, 'effect.lease_id');
+  } else if (local) {
+    refuse('INVALID_STORE', 'local intent has no epic owner');
+  }
+  safeId(entry.owner_id, 'effect.owner_id');
+  validateResources(entry.resources);
+  if (!object(entry.operation)) refuse('INVALID_STORE', 'effect observation is missing');
+  safeId(entry.operation.action, 'effect.action');
+  if (entry.fingerprint !== digest({ resources: entry.resources, operation: entry.operation })) {
+    refuse('INVALID_STORE', 'effect fingerprint is inconsistent');
+  }
+  if (entry.status === 'settled' && (!object(entry.settlement)
+      || !['applied', 'not_applied'].includes(entry.settlement.disposition) || !object(entry.settlement.evidence)
+      || !Object.keys(entry.settlement.evidence).length)) {
+    refuse('INVALID_STORE', 'settled effect has no disposition evidence');
+  }
+  if (entry.status !== 'settled' && Object.hasOwn(entry, 'settlement')) {
+    refuse('INVALID_STORE', 'unsettled effect contains a disposition');
+  }
+}
+
+function intentKey(identity, id) {
+  return digest([epicKey(identity), safeId(id, 'intent_id')]);
+}
+
+function validateEpic(record, key) {
+  versioned(record, EPIC_SCHEMA);
+  rejectAuthority(record, 'epic');
+  if (epicKey(record.identity) !== key || !EPIC_MODES.includes(record.mode)) refuse('INVALID_STORE', 'epic record identity or mode is inconsistent');
+  if (Object.hasOwn(record, 'requested_mode') && (record.mode !== 'legacy' || !['active', 'draining'].includes(record.requested_mode))) {
+    refuse('INVALID_STORE', 'epic activation request is inconsistent');
+  }
+  const owner = record.owner;
+  if (!object(owner)) refuse('INVALID_STORE', 'epic owner is unknown');
+  safeId(owner.owner_id, 'epic.owner_id');
+  safeId(owner.lease_id, 'epic.lease_id');
+  integer(owner.epoch, 'epic.epoch', { zero: true });
+  integer(owner.pid, 'epic.pid');
+  integer(owner.acquired_at, 'epic.acquired_at', { zero: true });
+  integer(owner.heartbeat_at, 'epic.heartbeat_at', { zero: true });
+  integer(owner.expires_at, 'epic.expires_at', { zero: true });
+  if (owner.acquired_at > owner.heartbeat_at || owner.heartbeat_at >= owner.expires_at) {
+    refuse('INVALID_STORE', 'epic owner timeline is inconsistent');
+  }
+  if (owner.epoch > 0) {
+    const proof = owner.reconciliation;
+    if (!object(proof) || proof.epoch !== owner.epoch - 1 || !object(proof.evidence) || !Object.keys(proof.evidence).length) {
+      refuse('INVALID_STORE', 'epic owner continuity has no reconciliation evidence');
+    }
+    if (safeId(proof.lease_id, 'prior epic lease_id') === owner.lease_id) {
+      refuse('INVALID_STORE', 'epic takeover reused its prior lease');
+    }
+  }
+  if (!Array.isArray(record.membership) || !record.membership.length
+      || new Set(record.membership).size !== record.membership.length) {
+    refuse('INVALID_STORE', 'epic membership is missing or ambiguous');
+  }
+  validateResources(record.targets);
+  const tickets = new Set(record.targets.filter(({ kind }) => kind === 'ticket').map(({ value }) => value));
+  if (tickets.size !== record.membership.length || record.membership.some((id) => !tickets.has(id))) {
+    refuse('INVALID_STORE', 'epic target tickets differ from approved membership');
+  }
+  if (!Array.isArray(record.members) || record.members.length !== record.membership.length) {
+    refuse('INVALID_STORE', 'approved member targets are missing');
+  }
+  const keys = new Set(record.targets.map(resourceKey));
+  for (const [index, member] of record.members.entries()) {
+    if (!object(member) || member.ticket !== record.membership[index] || ![
+      { repository: member.repository, kind: 'ticket', value: member.ticket },
+      { repository: member.repository, kind: 'ref', value: member.branch },
+      ...(member.epic === null ? [] : [{ repository: member.repository, kind: 'ref', value: member.epic }]),
+    ].every(entry => keys.has(resourceKey(entry)))) {
+      refuse('INVALID_STORE', 'approved member identity contradicts its protected targets');
+    }
+  }
+  const checkpoint = record.checkpoint;
+  versioned(checkpoint, EPIC_CHECKPOINT_SCHEMA);
+  if (CHECKPOINT_FIELDS.some((field) => !object(checkpoint[field]))
+      || Object.keys(checkpoint).some((field) => !['schema', 'version', ...CHECKPOINT_FIELDS].includes(field))) {
+    refuse('INVALID_STORE', 'epic checkpoint fields are malformed');
+  }
+  for (const id of Object.keys(checkpoint.parks)) {
+    if (!tickets.has(id)) refuse('EPIC_MEMBERSHIP_MISMATCH', 'park belongs to an unapproved ticket');
+  }
+  for (const [intent, entry] of Object.entries(checkpoint.intents)) {
+    validateEffect(entry, intent, true);
+    if (epicKey(entry.identity) !== key || entry.epoch > owner.epoch) {
+      refuse('INVALID_STORE', 'checkpoint intent belongs to another epic or a later epoch');
+    }
+  }
+}
+
+function normalizePublicationHead(head) {
+  versioned(head, PUBLICATION_HEAD_SCHEMA);
+  return {
+    schema: PUBLICATION_HEAD_SCHEMA,
+    version: VERSION,
+    graph_dir: absolute(head.graph_dir, 'publication_head.graph_dir'),
+    metadata_digest: sha256(head.metadata_digest, 'publication_head.metadata_digest'),
+  };
+}
+
 function normalizeStore(input, { dropRetiredPolicy = false } = {}) {
   if (!object(input) || input.schema !== SCHEMA || input.version !== VERSION || !object(input.runs)) {
     refuse('INVALID_STORE', 'run store has an unknown schema');
@@ -282,13 +464,57 @@ function normalizeStore(input, { dropRetiredPolicy = false } = {}) {
     if (record.run.run_id !== runId) refuse('SCOPE_MISMATCH', 'run store key does not match run_id');
     runs[runId] = record;
   }
-  return {
+  const state = {
     schema: SCHEMA,
     version: VERSION,
     generation,
     updated_at: input.updated_at === null || input.updated_at === undefined ? null : safeString(input.updated_at, 'store.updated_at', { whitespace: true }),
     runs,
   };
+  if (Object.hasOwn(input, 'epics')) {
+    if (!object(input.epics)) refuse('INVALID_STORE', 'epic collection is malformed');
+    for (const [key, record] of Object.entries(input.epics)) validateEpic(record, key);
+    state.epics = clone(input.epics);
+  }
+  if (Object.hasOwn(input, 'publication_head')) state.publication_head = normalizePublicationHead(input.publication_head);
+  return state;
+}
+
+function stateFile({ storeFile, lockDir, lockName, clock, waitMs, empty, normalize, validatePaths = () => {} }) {
+  function readState() {
+    validatePaths();
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(storeFile, 'utf8')); }
+    catch (cause) {
+      if (cause.code === 'ENOENT') return empty();
+      refuse('INVALID_STORE', `store is not readable JSON: ${cause.message}`);
+    }
+    return normalize(parsed, { dropRetiredPolicy: true });
+  }
+
+  function transact(fn) {
+    if (typeof fn !== 'function' || fn.constructor.name === 'AsyncFunction') {
+      refuse('INVALID_INPUT', 'store transaction needs a synchronous callback');
+    }
+    validatePaths();
+    return withLock(lockDir, lockName, () => {
+      const state = readState();
+      const before = stable(state);
+      const now = nowValue(clock);
+      const value = fn(state, now);
+      if (value && typeof value.then === 'function') refuse('INVALID_INPUT', 'store transactions must be synchronous');
+      const normalized = normalize(state);
+      if (stable(normalized) !== before) {
+        normalized.generation = integer(normalized.generation + 1, 'store.generation');
+        normalized.updated_at = new Date(now).toISOString();
+        validatePaths();
+        writeAtomic(storeFile, `${JSON.stringify(normalized, null, 2)}\n`);
+      }
+      return value;
+    }, { label: 'run-store', waitMs });
+  }
+
+  return { readState, transact };
 }
 
 function createRunStore(options = {}) {
@@ -298,37 +524,9 @@ function createRunStore(options = {}) {
   const lockDir = path.resolve(options.lockDir || path.join(storeDir, '.locks'));
   const clock = options.now || options.clock || (() => Date.now());
   const waitMs = Number.isSafeInteger(options.lockWaitMs) && options.lockWaitMs > 0 ? options.lockWaitMs : 5000;
-
-  function readState() {
-    if (!fs.existsSync(storeFile)) return emptyStore();
-    let parsed;
-    try { parsed = JSON.parse(fs.readFileSync(storeFile, 'utf8')); }
-    catch (cause) { refuse('INVALID_STORE', `run store is not readable JSON: ${cause.message}`); }
-    return normalizeStore(parsed, { dropRetiredPolicy: true });
-  }
-
-  function writeState(state) {
-    const normalized = normalizeStore(state);
-    fs.mkdirSync(storeDir, { recursive: true, mode: 0o700 });
-    writeAtomic(storeFile, `${JSON.stringify(normalized, null, 2)}\n`);
-    return normalized;
-  }
-
-  function transact(fn) {
-    if (typeof fn !== 'function') refuse('INVALID_INPUT', 'store transaction needs a callback');
-    return withLock(lockDir, 'runs', () => {
-      const state = readState();
-      const before = stable(state);
-      const value = fn(state, nowValue(clock));
-      const normalized = normalizeStore(state);
-      if (stable(normalized) !== before) {
-        normalized.generation += 1;
-        normalized.updated_at = new Date(nowValue(clock)).toISOString();
-        writeState(normalized);
-      }
-      return value;
-    }, { label: 'run-store', waitMs });
-  }
+  const { readState, transact } = stateFile({
+    storeFile, lockDir, lockName: 'runs', clock, waitMs, empty: emptyStore, normalize: normalizeStore,
+  });
 
   function transaction(runId, fn, optionsForTransaction = {}) {
     const id = safeId(runId, 'run_id');
@@ -402,6 +600,134 @@ function createRunStore(options = {}) {
   });
 }
 
+function pathEntry(file, directory, required = false) {
+  let stat;
+  try { stat = fs.lstatSync(file); }
+  catch (error) {
+    if (error.code === 'ENOENT' && !required) return;
+    throw error;
+  }
+  if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1) {
+    refuse('INVALID_STORE', `store path has an unexpected type or alias: ${file}`);
+  }
+}
+
+function createGraphRunStore(graphDir, options = {}) {
+  const graph = fs.realpathSync(graphDir);
+  require('./plan-delivery.cjs').assertCanonicalGraph({ graphDir: graph });
+  pathEntry(path.join(graph, 'tickets.json'), false, true);
+  const storeDir = path.join(graph, 'runs');
+  const storeFile = path.join(storeDir, 'runs.json');
+  const lockDir = path.join(storeDir, '.locks');
+  for (const [name, canonicalPath] of Object.entries({ storeDir, storeFile, lockDir })) {
+    if (options[name] === undefined) continue;
+    const relative = path.relative(path.resolve(graphDir), path.resolve(options[name]));
+    let selected = path.resolve(options[name]);
+    while (true) {
+      try {
+        const real = fs.realpathSync(selected);
+        selected = path.join(real, path.relative(selected, path.resolve(options[name])));
+        break;
+      } catch (error) {
+        const parent = path.dirname(selected);
+        if (error.code !== 'ENOENT' || parent === selected) throw error;
+        selected = parent;
+      }
+    }
+    if (path.resolve(graph, relative) !== canonicalPath && selected !== canonicalPath) {
+      refuse('EPIC_STORE_MISMATCH', `${name} conflicts with the canonical graph runs store`);
+    }
+  }
+  if (options.store !== undefined) refuse('EPIC_STORE_MISMATCH', 'injected run stores cannot supply epic authority');
+
+  function normalize(state, config) {
+    const normalized = normalizeStore(state, config);
+    if (Object.values(normalized.epics || {}).some(({ identity }) => identity.graph_dir !== graph)
+      || normalized.publication_head && normalized.publication_head.graph_dir !== graph) {
+      refuse('SCOPE_MISMATCH', 'epic record or publication head belongs to another graph');
+    }
+    return normalized;
+  }
+  const { readState, transact } = stateFile({
+    storeFile, lockDir, lockName: 'runs', clock: options.now || options.clock, waitMs: options.lockWaitMs || 5000,
+    empty: emptyStore, normalize,
+    validatePaths() {
+      if (fs.realpathSync(graph) !== graph) refuse('EPIC_STORE_MISMATCH', 'canonical graph path moved');
+      pathEntry(storeDir, true);
+      pathEntry(lockDir, true);
+      pathEntry(storeFile, false);
+    },
+  });
+
+  function compareAndSetPublicationHead(expected, next) {
+    const predecessor = expected === null ? null : normalizePublicationHead(expected);
+    const head = normalizePublicationHead(next);
+    if (head.graph_dir !== graph || predecessor && predecessor.graph_dir !== graph) {
+      refuse('SCOPE_MISMATCH', 'publication head belongs to another graph');
+    }
+    return transact((state) => {
+      if (stable(state.publication_head || null) !== stable(predecessor)) return false;
+      pathEntry(path.join(graph, 'delivery-state-meta.json'), false);
+      const identity = require('./tracker-record.cjs').metadataIdentity(graph);
+      if (!identity || identity === 'missing' || digest(identity) !== head.metadata_digest) {
+        refuse('PUBLICATION_METADATA_MISMATCH', 'the proposed head does not match the committed graph metadata');
+      }
+      state.publication_head = head;
+      return true;
+    });
+  }
+
+  return Object.freeze({
+    read: readState,
+    transact,
+    readPublicationHead: () => readState().publication_head || null,
+    compareAndSetPublicationHead,
+  });
+}
+
+function normalizeEffects(state) {
+  versioned(state, EFFECT_SCHEMA);
+  rejectAuthority(state, 'repository effects');
+  integer(state.generation, 'effects.generation', { zero: true });
+  if (!object(state.protections) || !object(state.intents)) refuse('INVALID_STORE', 'repository effect collections are missing');
+  for (const [key, record] of Object.entries(state.protections)) {
+    if (!object(record) || epicKey(record.identity) !== key || !EPIC_MODES.includes(record.mode)
+        || record.mode === 'legacy') refuse('INVALID_STORE', 'protected epic identity or mode is inconsistent');
+    validateResources(record.targets);
+    integer(record.epoch, 'protection.epoch', { zero: true });
+    safeId(record.lease_id, 'protection.lease_id');
+  }
+  const reserved = new Set();
+  for (const [key, entry] of Object.entries(state.intents)) {
+    validateEffect(entry, key);
+    if (entry.status === 'settled') continue;
+    for (const resource of entry.resources) {
+      const key = resourceKey(resource);
+      if (reserved.has(key)) refuse('INVALID_STORE', 'competing repository intents hold the same resource');
+      reserved.add(key);
+    }
+  }
+  return clone(state);
+}
+
+function createRepositoryEffectStore({ now, lockWaitMs = 5000 } = {}) {
+  const home = fs.realpathSync(os.userInfo().homedir);
+  const directories = ['.local', 'state', 'shipyard', 'delivery-effects']
+    .map((_, index, parts) => path.join(home, ...parts.slice(0, index + 1)));
+  const directory = directories.at(-1);
+  const storeFile = path.join(directory, 'effects.json');
+  const { readState, transact } = stateFile({
+    storeFile, lockDir: directory, lockName: 'repository-effects', clock: now, waitMs: lockWaitMs,
+    empty: () => ({ schema: EFFECT_SCHEMA, version: VERSION, generation: 0, updated_at: null, protections: {}, intents: {} }),
+    normalize: normalizeEffects,
+    validatePaths() {
+      for (const dir of directories) pathEntry(dir, true);
+      pathEntry(storeFile, false);
+    },
+  });
+  return Object.freeze({ read: readState, transact });
+}
+
 module.exports = Object.freeze({
   SCHEMA,
   RECORD_SCHEMA,
@@ -411,7 +737,17 @@ module.exports = Object.freeze({
   DEFAULT_RETRY_BACKOFF_MS,
   MAX_HISTORY,
   MAX_IDEMPOTENCY,
+  EPIC_SCHEMA,
+  EPIC_CHECKPOINT_SCHEMA,
+  EPIC_MODES,
+  PUBLICATION_HEAD_SCHEMA,
+  CHECKPOINT_FIELDS,
   createRunStore,
+  createGraphRunStore,
+  createRepositoryEffectStore,
+  epicKey,
+  intentKey,
+  resourceKey,
   normalizeRecord,
   normalizeStore,
   digest,
