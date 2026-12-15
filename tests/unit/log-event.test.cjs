@@ -450,7 +450,7 @@ test('epic duty fences standalone verdicts and accepts one authenticated post-pu
   const { dir, project, graph } = scratch();
   const original = os.userInfo;
   const scripts = path.dirname(SCRIPT);
-  const { bindEpic, bindRemotePrTarget, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { bindEpic, bindRemotePrTarget, createRunController, digest } = require(path.join(scripts, 'run-controller.cjs'));
   const child = 'T-55-14', legacy = 'T-56-01';
   const protectedPrePr = 'T-55-15', legacyPrePr = 'T-56-02';
   const prePrBranch = ticket => `ticket/${ticket}-pending`;
@@ -463,6 +463,13 @@ test('epic duty fences standalone verdicts and accepts one authenticated post-pu
     .map(([number, ticket, branch, head]) => ({ number, title: `${ticket}: tests`, state: 'open', draft: false,
       html_url: `https://github.com/${repo}/pull/${number}`, body: 'Ticket: ' + ticket,
       head: { ref: branch, sha: head, repo: { full_name: repo } }, base: { ref: 'main', sha: baseOid, repo: { full_name: repo } } }));
+  const reviews = prs.map(pr => ({
+    authenticated: true, verdict: 'conform', pr: pr.number, head: pr.head.sha, base: pr.base.ref,
+    base_commit: pr.base.sha, subject: pr.title.split(':')[0], dispatch_id: 'fixture-arch-' + pr.number,
+  }));
+  const [review] = reviews;
+  const receipt = { dispatch_id: review.dispatch_id, role: 'arch-review' };
+  const receiptDigest = digest(receipt);
   const bin = path.join(dir, 'bin'), posted = path.join(dir, 'statuses.json');
   fs.mkdirSync(bin);
   fs.writeFileSync(posted, '[]');
@@ -483,7 +490,8 @@ else if (args[0] === 'pr' && args[1] === 'view') {
 } else if (endpoint.includes('/pulls/')) result(prs.find(row => row.number === Number(ref)));
 else if (endpoint.includes('/statuses/')) {
   const description = args.find(value => value.startsWith('description=')).slice('description='.length);
-  rows.unshift({ id: rows.length + 1, sha: ref, context: 'merge-gate', state: 'success', description });
+  const targetUrl = args.find(value => value.startsWith('target_url='))?.slice('target_url='.length);
+  rows.unshift({ id: rows.length + 1, sha: ref, context: 'merge-gate', state: 'success', description, target_url: targetUrl });
   fs.writeFileSync(status, JSON.stringify(rows));
 } else if (endpoint.includes('/commits/')) result(rows.filter(row => row.sha === endpoint.split('/').at(-2)));
 else process.exit(1);
@@ -496,8 +504,14 @@ const Module = require('node:module');
 const load = Module._load;
 Module._load = function(request, parent, ...args) {
   const loaded = load.call(this, request, parent, ...args);
-  if (parent?.filename === ${JSON.stringify(gate)} && request === './role-artifact.cjs')
-    return { ...loaded, currentArchitectureVerdict: () => ({ verdict: 'conform' }) };
+  if (parent?.filename === ${JSON.stringify(gate)} && request === './role-artifact.cjs') {
+    const prs = ${JSON.stringify(prs)};
+    const reviews = ${JSON.stringify(reviews)};
+    return { ...loaded, currentArchitectureVerdict: ({ repo, pr, head, headBranch, baseName, baseCommit }) =>
+      repo === ${JSON.stringify(repo)} && reviews.find(review => review.pr === pr && review.head === head
+        && prs.find(row => row.number === pr)?.head.ref === headBranch
+        && review.base === baseName && review.base_commit === baseCommit) || null };
+  }
   if (parent?.filename === ${JSON.stringify(gate)} && request === 'child_process') return {
     ...loaded,
     spawnSync(file, argv, options) {
@@ -553,6 +567,15 @@ Module._load = function(request, parent, ...args) {
     { cwd: project, env: { ...process.env, ...binding }, encoding: 'utf8', timeout: 30000 });
     registration(arch, 'arch-review');
     const selector = ['--graph', graph, '--ticket', child, '--duty', arch];
+    controller.updateEpic(owner, checkpoint => {
+      checkpoint.recovery.admission.attempts[arch].native_dispatch = {
+        dispatch_id: review.dispatch_id, receipt_digest: receiptDigest,
+        result_digest: digest({ dispatch: receipt, result: review }), quiescent: true,
+      };
+    });
+    observed = { owner_quiescent: true, disposition: 'applied', evidence: { receipt_digest: receiptDigest } };
+    controller.settleEffect(owner, arch);
+    controller.updateEpic(owner, checkpoint => { checkpoint.recovery.admission.attempts[arch].status = 'settled'; });
     assert.notStrictEqual(verdict(14).status, 0);
     assert.notStrictEqual(verdict(14, stale, selector).status, 0);
     assert.notStrictEqual(verdict(15, current, selector).status, 0);
@@ -561,8 +584,6 @@ Module._load = function(request, parent, ...args) {
       assert.strictEqual(result.status, 0, result.stderr);
     }
     assert.deepStrictEqual(JSON.parse(fs.readFileSync(posted, 'utf8')).map(row => row.sha), ['c'.repeat(40), FULL]);
-    observed = { owner_quiescent: true, disposition: 'applied', evidence: { pr: 14, head: FULL } };
-    controller.settleEffect(owner, arch);
     registration(fix, 'ci-fix');
     const row = ['base_merge', 'ticket=' + child, 'pr=14', 'repo=' + repo, 'base=main', 'head=' + FULL, '--graph', graph];
     assert.notStrictEqual(run(project, row, env).status, 0);

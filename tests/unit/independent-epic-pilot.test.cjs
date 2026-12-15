@@ -153,7 +153,10 @@ function fakeGh() {
     return answer(row.html_url + '\n');
   }
   if (operation === 'pr comment' && pr) {
-    pr.comments.push({ body: flag('--body'), user: { login: 'fixture' }, created_at: new Date().toISOString() });
+    remote.lastCommentId = (remote.lastCommentId ?? 0) + 1;
+    pr.comments.push({
+      id: remote.lastCommentId, body: flag('--body'), user: { login: 'fixture' }, created_at: new Date().toISOString(),
+    });
     record('comment', pr);
     return save();
   }

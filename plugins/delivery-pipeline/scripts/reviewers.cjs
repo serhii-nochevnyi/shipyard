@@ -471,7 +471,9 @@ function reviewerEffects(options) {
     }
     const change = (claim, context) => {
       if (sentinel && claim.review_helper_group !== process.ppid) throw new Error('the Sentinel review submitter changed');
-      if (mutate && (context.mode !== 'active' || claim.epoch !== context.epoch)) {
+      const writable = context.mode === 'active' && !options.observe
+        && (claim.epoch === context.epoch || child && claim.epoch < context.epoch);
+      if (mutate && !writable) {
         throw new Error('the current reviewer authority can only reconcile observations');
       }
       const previous = claim.progress?.review;
@@ -479,14 +481,14 @@ function reviewerEffects(options) {
       if (claim.status !== 'linked' && !entry?.complete) throw new Error('the reviewer effect is no longer linked');
       if (!entry) {
         entry = { digest: actionDigest, steps: {} };
-        if (context.mode === 'active' && claim.epoch === context.epoch) {
+        if (writable) {
           claim.progress ??= {};
           if (singleAction) claim.progress.review = entry;
           else (claim.progress.review_actions ??= {})[actionDigest] = entry;
         }
       }
       if (entry.digest !== actionDigest) throw new Error('the reviewer selector was already bound to another action or input');
-      return callback(entry, { writable: claim.epoch === context.epoch && context.mode === 'active' });
+      return callback(entry, { writable });
     };
     if (!child && !runner) {
       return controller.stagedEffect(owner, id, kind, (claim, context) => {
