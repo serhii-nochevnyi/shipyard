@@ -2503,7 +2503,8 @@ function handoffFixture({ historical = false, carrier = false, childCount = 1, m
   const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
   const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
   const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
-  const { SCHEMA_VERSION, digest } = require(path.join(scripts, 'wait-events.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { SCHEMA_VERSION, digest, publicationHead } = require(path.join(scripts, 'wait-events.cjs'));
   const canonical = 'ticket/parent';
   const branch = historical ? 'ticket/old-parent' : canonical;
   const carrierBranch = 'ticket/carrier';
@@ -2568,6 +2569,10 @@ function handoffFixture({ historical = false, carrier = false, childCount = 1, m
       observation_projection: observation, binding: { schema_version: SCHEMA_VERSION, observation_generation: 1,
         state_digest: digest(stateBody), front_digest: digest(front), observation_digest: digest(observation) },
     }));
+    scoped(() => {
+      const store = createGraphRunStore(graphDir);
+      assert.equal(store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graphDir)), true);
+    });
   };
   publish();
   const file = sharedRemote || path.join(root, 'remote.json');

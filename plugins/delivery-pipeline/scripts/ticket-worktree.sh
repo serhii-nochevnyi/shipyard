@@ -309,8 +309,8 @@ case "$cmd" in
       base_sha="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin.sha))')"
       proven=true
     else
-      proven=false
       proof_status=$?
+      proven=false
       proof_code="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).reason.code||"")}catch{}})')"
       reusable=false
       [[ -e "$wt_dir" ]] && reusable=true
