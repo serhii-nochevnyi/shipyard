@@ -2408,6 +2408,70 @@ test('a review comment body evolves only through a complete edit history authore
     /not a review thread comment/);
 });
 
+function installedPolicyFixture(home, project, pilot = false) {
+  const parent = path.dirname(home);
+  const stage = fs.mkdtempSync(path.join(parent, 'policy-stage-'));
+  const shellHome = path.join(stage, 'shell-home');
+  fs.mkdirSync(home);
+  fs.mkdirSync(shellHome);
+  const converter = path.join(stage, 'converter.cjs');
+  fs.writeFileSync(converter, 'module.exports = { convertClaudeCommandToCodexSkill: x => x, convertClaudeToCodexMarkdown: x => x };\n');
+  const capabilities = codexCapabilities();
+  if (pilot) {
+    capabilities.supportedModels.push('gpt-6.3-astra');
+    capabilities.supportedSelections.push({ model: 'gpt-6.3-astra', effort: 'high' });
+  }
+  const capFile = path.join(stage, 'capabilities.json');
+  fs.writeFileSync(capFile, JSON.stringify(capabilities));
+  const output = path.join(stage, 'out');
+  const bin = path.join(stage, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf "codex-fixture\n"\n', { mode: 0o755 });
+  const env = { HOME: shellHome, CODEX_HOME: home, PATH: bin + ':/usr/bin:/bin' };
+  const generated = spawnSync(process.execPath, [path.join(__dirname, '../../scripts/gen-codex-shipyard.cjs'),
+    '--out', output, '--codex-home', home, '--phase', '2', '--project-dir', project,
+    '--capabilities', capFile, '--gsd-lib', converter, ...(pilot ? ['--dogfood-root', home, '--ci-fix-astra-pilot'] : [])],
+  { cwd: stage, env, encoding: 'utf8' });
+  assert.equal(generated.status, 0, generated.stderr);
+  const agents = path.join(home, 'agents');
+  const scripts = path.join(home, 'shipyard/scripts');
+  fs.cpSync(path.join(output, 'agents'), agents, { recursive: true });
+  fs.cpSync(path.join(output, 'bundle'), path.dirname(scripts), { recursive: true });
+  fs.copyFileSync(path.join(output, 'config.fragment.toml'), path.join(home, 'config.toml'));
+  const manifest = path.join(agents, '.shipyard-manifest.json');
+  fs.copyFileSync(path.join(output, 'manifest.json'), manifest);
+  return { env, agents, scripts, manifest, capabilities,
+    host: require(path.join(scripts, 'codex-delivery-host.cjs')),
+    policy: require(path.join(scripts, 'model-policy.cjs')) };
+}
+
+for (const pilot of [false, true]) {
+  test('installed drift builder and generic runner agree under the ' + (pilot ? 'Astra pilot' : 'Sol control'), async () => {
+    const f = driftBuilderFixture();
+    try {
+      const installed = installedPolicyFixture(path.join(fs.realpathSync(temporary), crypto.randomUUID()), f.root, pilot);
+      const { file, request } = builtDriftRequest(f);
+      const options = driftCliOptions(f, request.scope);
+      const recorder = require(path.join(installed.scripts, 'dispatch-boundary.cjs'))
+        .createDurableRecorder(path.join(options.storageRoot, 'receipts'));
+      const result = await installed.host.runCli(['--args-file', file], { write() {} }, {
+        ...options, env: installed.env, agentDir: installed.agents, agentManifest: installed.manifest,
+        host: { ...options.host, recorder, capabilities: installed.capabilities },
+        probe: { status: 'available', executable: 'codex', capabilities: installed.capabilities },
+        preflightStderr: { write() {} },
+      });
+      const selected = spawnSync(process.execPath, [path.join(installed.scripts, 'codex-agent.cjs'),
+        'select', 'drift-check', '--json', '--project-dir', f.root], { env: installed.env, cwd: temporary, encoding: 'utf8' });
+      assert.equal(selected.status, 0, selected.stderr);
+      const expected = JSON.parse(selected.stdout);
+      assert.equal(expected.policy_hash, installed.policy.POLICY_HASH);
+      assert.equal(expected.policy_hash, result.receipt.policy_hash);
+      assert.deepEqual([result.receipt.applied_model, result.receipt.applied_effort], ['gpt-6.2-sol', 'low']);
+      assert.equal(f.calls.length, 1);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  });
+}
+
 async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null) {
   const f = fixture({ physicalPaths: true });
   const ci = mutation?.startsWith('ci-');
@@ -2431,10 +2495,25 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   f.base = git(f.root, 'rev-parse', 'HEAD'); git(f.root, 'update-ref', 'refs/heads/main', f.base);
   approvedPlan(f, ['node check.cjs']);
   const verificationAllowList = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 600 }];
-  const agentManifest = agentManifestFor(f.agentDir, fixerRole);
+  const pilot = mutation?.startsWith('ci-pilot-');
+  const ciRepeat = pilot || ['ci-repeat', 'ci-change', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing',
+    'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed'].includes(mutation);
+  const installed = ciRepeat ? installedPolicyFixture(home, f.root, pilot) : null;
+  if (installed) f.agentDir = installed.agents;
+  const agentManifest = installed?.manifest || agentManifestFor(f.agentDir, fixerRole);
+  const ciLog = 'AssertionError: original check failed\n  at src/owned.txt:12:8\n';
+  let diagnostic = ciLog;
+  let checkId = 210, jobId = 310, ciRun = 410, ciAttempt = 1;
+  const ciLogReads = [];
+  const locator = (ids = {}) => JSON.stringify({ check_run_id: checkId, job_id: jobId, ...ids });
   const evidenceFile = path.join(f.root, '.shipyard-review-input.md');
   fs.appendFileSync(path.join(f.root, '.git/info/exclude'), '\n.shipyard-review-input.md\n');
-  fs.writeFileSync(evidenceFile, 'Complete original review evidence.');
+  fs.writeFileSync(evidenceFile, ci ? locator({
+    ...(mutation === 'ci-cross-job' ? { job_id: jobId + 1 } : {}),
+    ...(mutation === 'ci-cross-check' ? { check_run_id: checkId + 1 } : {}),
+    ...(mutation === 'ci-injected-log' ? { log: ciLog } : {}),
+    ...(mutation === 'ci-injected-digest' ? { log_digest: '0'.repeat(64) } : {}),
+  }) : 'Complete original review evidence.');
   const boardFile = path.join(f.graphDir, 'delivery-state.json');
   const board = JSON.parse(fs.readFileSync(boardFile)); board['T-38-04'].pr = 501;
   fs.writeFileSync(boardFile, JSON.stringify(board));
@@ -2537,6 +2616,37 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         || (pushes > 0 && ['post-push-base-change', 'post-push-stale-head-and-base'].includes(mutation)) ? '2'.repeat(40) : f.base };
   };
   const gh = (_program, args) => {
+    if (ci && _program === 'gh') {
+      const prefix = 'repos/fixture/repository';
+      const link = id => 'https://github.com/fixture/repository/actions/runs/' + ciRun + '/job/' + id;
+      const check = (id, job, name) => ({ id, name, head_sha: publishedHead,
+        app: { slug: 'github-actions' }, check_suite: { id: 510 }, status: 'completed',
+        conclusion: 'failure', details_url: link(job), started_at: '2026-10-19T07:31:21Z' });
+      const job = (id, checkId) => ({ id, run_id: ciRun, head_sha: publishedHead, status: 'completed',
+        conclusion: 'failure', check_run_url: 'https://api.github.com/' + prefix + '/check-runs/' + checkId });
+      const siblingName = mutation === 'ci-duplicate-name' ? 'fixture CI' : 'Sibling CI';
+      const checks = [check(checkId, jobId, 'fixture CI'), check(checkId + 1, jobId + 1, siblingName)];
+      if (args[0] === 'pr' && args[1] === 'checks') return JSON.stringify(checks.map(row => ({
+        name: row.name, link: row.details_url, state: 'FAILURE', bucket: 'fail', startedAt: row.started_at,
+      })));
+      const endpoint = args[1]?.split('?')[0];
+      if (endpoint === prefix + '/commits/' + publishedHead + '/check-runs')
+        return JSON.stringify({ total_count: 2, check_runs: checks });
+      if (endpoint === prefix + '/actions/runs/' + ciRun) return JSON.stringify({
+        id: ciRun, head_sha: publishedHead, check_suite_id: 510, run_attempt: ciAttempt,
+        repository: { full_name: 'fixture/repository' }, status: 'completed',
+      });
+      if (endpoint === prefix + '/actions/runs/' + ciRun + '/attempts/' + ciAttempt + '/jobs') {
+        const jobs = [job(jobId, checkId), job(jobId + 1, checkId + 1)];
+        if (mutation === 'ci-superseded') jobs.shift();
+        return JSON.stringify({ total_count: jobs.length, jobs });
+      }
+      if (endpoint?.endsWith('/logs')) {
+        ciLogReads.push(endpoint);
+        return Buffer.from(endpoint === prefix + '/actions/jobs/' + jobId + '/logs'
+          ? diagnostic : 'TypeError: sibling job failed in sibling.js');
+      }
+    }
     if (_program === 'git' && args[0] === 'push') {
       pushes++; publishedHead = git(f.root, 'rev-parse', 'HEAD');
       if (publishedMove && pushes === 1) {
@@ -2694,6 +2804,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       delete output.schema; delete output.review_dispositions;
       if (mutation === 'ci-evidence') fs.appendFileSync(evidenceFile, 'tampered');
       if (mutation === 'ci-pr') nativeRequest.context.pr++;
+      if (mutation === 'ci-unknown') diagnostic = 'No deterministically classified job diagnosis';
       if (mutation === 'ci-plan') fs.appendFileSync(f.plan, 'tampered');
       if (mutation === 'ci-head') nativeRequest.context.expected_head = '0'.repeat(40);
     }
@@ -2707,8 +2818,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       pause(ms) { pauses++; pauseLog.push(ms); },
       ...(mutation === 'stale-exhausted-default-delays' ? {} : { repairLiveRetryDelaysMs: [1, 1, 1] }),
       probe: { status: 'available', executable: 'codex', runtime_version: 'fixture',
-        capabilities: { supportedModels: [selected.model], supportedEfforts: ['low', 'high', 'xhigh'] } },
-      env: { CODEX_HOME: home },
+        capabilities: installed ? {
+          ...installed.capabilities, supportedSelections: installed.capabilities.supportedSelections.filter(pair =>
+            !(mutation === 'ci-pilot-capability' && launches > 0 && pair.model === 'gpt-6.3-astra')),
+        } : { supportedModels: [selected.model], supportedEfforts: ['low', 'high', 'xhigh'] } },
+      env: installed?.env || { CODEX_HOME: home },
       spawn(_executable, _args, options) {
         launches++;
         if (defaultOsHome) assert.equal(options.env.CODEX_HOME, undefined);
@@ -2717,6 +2831,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         const applied = { model: _args[_args.indexOf('--model') + 1], effort,
           agent_file: !launchRole.agent_file || effort === 'low' ? launchRole.agent_file
             : launchRole.agent_file.replace('.toml', effort === 'high' ? '-repeat.toml' : '-deep.toml') };
+        if (mutation === 'ci-pilot-native-mismatch' && launches > 1) applied.model = 'gpt-6.2-sol';
         if (executing) assert.equal(applied.agent_file, null, 'executor uses the original dynamic native launch');
         const final = JSON.stringify(executing
           ? { id: f.scope.ticket, status: 'ready', summary: 'Implemented the covered source correction.', blocking_count: 0 } : output);
@@ -2808,7 +2923,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         child.stdout = new EventEmitter(); child.stderr = new EventEmitter();
         child.stdin = { write(prompt) {
           if (executing) assert.ok(String(prompt).includes('executor already dispatched'));
-          else if (ci) assert.ok(String(prompt).includes('authenticated log'));
+          else if (ci) {
+            assert.ok(String(prompt).includes('authenticated log'));
+            assert.ok(String(prompt).includes(diagnostic.split('\n')[0]));
+            assert.ok(!String(prompt).includes('sibling job failed'));
+          }
           else {
           assert.ok(String(prompt).includes('full feedback') || String(prompt).includes('complete feedback'));
           if (mutation === 'journal-only-context') journalPrompts.push(String(prompt));
@@ -2867,9 +2986,139 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         return runCli(['--args-file', requestFile], { write(chunk) { written.push(chunk); } }, hostOptions)
           .then(result => { assert.equal(JSON.parse(written.join('')).receipt.dispatch_id, result.receipt.dispatch_id); return result; });
       }
+      if (installed) {
+        const requestFile = path.join(home, 'ci-' + crypto.randomUUID() + '.json');
+        fs.writeFileSync(requestFile, JSON.stringify({ scope: f.scope, graph_dir: f.graphDir, ...request }));
+        return installed.host.runCli(['--args-file', requestFile], { write() {} },
+          { ...hostOptions, preflightStderr: { write() {} } });
+      }
       return createCodexDeliveryHost(hostOptions).run(request);
     };
     if (ci) {
+      if (ciRepeat) {
+        const buildNext = ({ rerun = false, log = ciLog, markRed = false } = {}) => {
+          checkId += 10;
+          jobId += 10;
+          if (rerun) ciAttempt++;
+          else { ciRun++; ciAttempt = 1; }
+          diagnostic = log;
+          fs.writeFileSync(evidenceFile, locator());
+          if (markRed) fs.appendFileSync(journalFile, JSON.stringify({ ticket: f.scope.ticket,
+            event: 'flake_rerun', outcome: 'red', by: 'failure-signature', ts: new Date().toISOString(),
+            head: publishedHead, signature: first.ci_outcome.signature }) + '\n');
+          const second = require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs').build(['ci-fix', f.scope.ticket,
+            '--runtime', 'codex', '--pr', '501', '--failure-file', evidenceFile, '--graph', f.graphDir], { cwd: f.root });
+          assert.notEqual(f.scope.run_id, second.scope.run_id);
+          f.scope = { ...f.scope, ...second.scope };
+          const { scope: _secondScope, graph_dir: _secondGraph, ...launch } = second;
+          return launch;
+        };
+        const first = await run();
+        assert.equal(first.receipt.applied_model, 'gpt-6.2-sol');
+        assert.equal(first.receipt.applied_effort, 'low');
+        assert.equal(first.publication.status, 'confirmed');
+        assert.equal(first.ci_outcome.signature,
+          require('../../plugins/delivery-pipeline/scripts/failure-signature.cjs').computeSignature(ciLog, 'fixture CI').signature);
+        assert.equal(first.ci_outcome.log_sha256, crypto.createHash('sha256').update(ciLog).digest('hex'));
+        output.status = 'no-op';
+        if (mutation === 'ci-legacy-intervening' || mutation === 'ci-green-reset') {
+          fs.appendFileSync(journalFile, JSON.stringify({ ticket: f.scope.ticket, pr: 501, role: 'ci-fix', event: 'attempt',
+            outcome: mutation === 'ci-green-reset' ? 'green' : 'red', head: publishedHead,
+            ...(mutation === 'ci-green-reset' ? {} : { signature: first.ci_outcome.signature }) }) + '\n');
+        }
+        const launch = buildNext({ ...(mutation === 'ci-change' ? { log: 'TypeError: a different failure in sibling.js' } : {}) });
+        if (mutation === 'ci-pilot-capability' || mutation === 'ci-pilot-native-mismatch') {
+          await assert.rejects(() => run(launch));
+          assert.equal(pushes, 1);
+          assert.equal(launches, mutation === 'ci-pilot-capability' ? 1 : 2);
+          return;
+        }
+        if (mutation === 'ci-predecessor-consumed') {
+          const boundary = require(path.join(installed.scripts, 'dispatch-boundary.cjs'));
+          const recorder = boundary.createDurableRecorder(first.boundary_store);
+          const consumer = 'another-repair';
+          const claim = recorder.claim(first.receipt.dispatch_id, consumer);
+          assert.equal(claim.claimed, true);
+          assert.equal(recorder.consume(first.receipt.dispatch_id, consumer, claim).consumed, true);
+          await assert.rejects(() => run(launch), { code: 'UNVERIFIED_RECEIPT' });
+          assert.equal(launches, 1);
+          return;
+        }
+        if (mutation === 'ci-receipt-missing') {
+          fs.rmSync(first.boundary_store, { recursive: true });
+          await assert.rejects(() => run(launch), { code: 'MISSING_RECEIPT' });
+          assert.equal(launches, 1);
+          return;
+        }
+        if (mutation === 'ci-seal-tampered') {
+          const directory = path.join(stateRoot(f), 'ci-lineage');
+          const file = path.join(directory, fs.readdirSync(directory)[0]);
+          const broken = JSON.parse(fs.readFileSync(file, 'utf8'));
+          broken.payload.attempts[0].head = 'f'.repeat(40);
+          fs.writeFileSync(file, JSON.stringify(broken));
+          await assert.rejects(() => run(launch), { code: 'STATE_RECORD_INVALID' });
+          assert.equal(launches, 1);
+          return;
+        }
+        if (mutation === 'ci-repeat' || mutation === 'ci-pilot-chain') {
+          const foreign = installedPolicyFixture(path.join(fs.realpathSync(temporary), crypto.randomUUID()), f.root, !pilot);
+          const boundary = require(path.join(foreign.scripts, 'dispatch-boundary.cjs'));
+          const foreignRecorder = boundary.createDurableRecorder(first.boundary_store);
+          assert.equal(foreignRecorder.isConsumed(first.receipt.dispatch_id), false);
+          assert.throws(() => boundary.createDispatchBoundary().resolve({
+            runtime: 'codex', role: 'ci-fix', dispatch_id: 'cross-profile-' + crypto.randomUUID(),
+            previous_dispatch_id: first.receipt.dispatch_id,
+            signals: { signatureState: 'repeat', priorApplied: first.receipt },
+          }, foreignRecorder, f.scope.ticket), { code: 'UNVERIFIED_RECEIPT' });
+        }
+        const baseAgain = ['ci-change', 'ci-legacy-intervening', 'ci-green-reset'].includes(mutation);
+        let successor;
+        if (mutation === 'ci-competing') {
+          const started = run(launch);
+          f.scope = { ...f.scope, run_id: 'competing-' + crypto.randomUUID() };
+          const results = await Promise.allSettled([started, run(launch)]);
+          const accepted = results.filter(row => row.status === 'fulfilled' && row.value.receipt);
+          assert.equal(accepted.length, 1);
+          successor = accepted[0].value;
+        } else {
+          successor = await run(launch);
+        }
+        assert.equal(successor.receipt.applied_model, pilot ? 'gpt-6.3-astra' : 'gpt-6.2-sol');
+        assert.equal(successor.receipt.applied_effort, baseAgain ? 'low' : 'high');
+        assert.equal(successor.ci_outcome.previous_dispatch_id, baseAgain ? undefined : first.receipt.dispatch_id);
+        if (!baseAgain) assert.equal(successor.boundary_store, first.boundary_store);
+        assert.equal(launches, 2);
+        assert.ok(ciLogReads.length > 1);
+        assert.ok(ciLogReads.every(endpoint => /\/jobs\/(310|320)\/logs$/.test(endpoint)));
+        if (mutation === 'ci-pilot-chain') {
+          const final = await run(buildNext({ rerun: true, markRed: true }));
+          assert.deepEqual([final.receipt.applied_model, final.receipt.applied_effort], ['gpt-6.2-sol', 'xhigh']);
+          assert.equal(final.ci_outcome.previous_dispatch_id, successor.receipt.dispatch_id);
+          assert.equal(final.boundary_store, first.boundary_store);
+          const exhausted = await run(buildNext({ rerun: true, markRed: true }));
+          assert.equal(exhausted.ci_outcome.outcome, 'escalate');
+          assert.equal(launches, 3);
+        } else if (mutation === 'ci-forged-rerun') {
+          const refused = await run(buildNext({ markRed: true }));
+          assert.equal(refused.ci_outcome.outcome, 'flake_candidate');
+          assert.equal(launches, 2);
+        } else if (mutation === 'ci-consumed') {
+          const replay = await run(launch);
+          assert.equal(replay.ci_outcome.outcome, 'already_observed');
+          assert.equal(launches, 2);
+        } else if (mutation === 'ci-change') {
+          const originalAgain = await run(buildNext());
+          assert.equal(originalAgain.receipt.applied_effort, 'low');
+          assert.equal(originalAgain.ci_outcome.previous_dispatch_id, undefined);
+        }
+        return;
+      }
+      if (mutation === 'ci-unknown') {
+        const response = await run();
+        assert.equal(response.ci_outcome.outcome, 'unknown_signature');
+        assert.equal(launches, 0);
+        return;
+      }
       if (mutation === 'ci-pending-publication' || mutation === 'ci-foreign-publication') {
         let refused;
         await assert.rejects(run, error => { refused = error; return error.code === 'REPAIR_PUBLICATION_PENDING'; });
@@ -2899,6 +3148,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       } else {
         await assert.rejects(run, { code: mutation === 'ci-foreign-callback' ? 'MISSING_RECEIPT' : 'CI_FIX_SUBJECT_CHANGED' });
         assert.equal(launches, mutation === 'ci-foreign-callback' ? 1 : 0);
+        if (['ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded'].includes(mutation))
+          assert.deepEqual(ciLogReads, []);
       }
       return;
     }
@@ -5287,7 +5538,9 @@ assert.equal(entrySelected, 43, 'exact code-review entry registration');
 assert.equal(entryVariants, 7, 'all original CLI variants');
 
 
-for (const mutation of ['ci-source', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
+for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
+  'ci-change', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
+  'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
 

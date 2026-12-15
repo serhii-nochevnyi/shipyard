@@ -99,7 +99,8 @@ const CODEX_ROLE_RUNG_DEFINITIONS = Object.freeze({
   ]),
   'ci-fix': Object.freeze([
     Object.freeze({ name: 'base', model_key: 'sol', logical_model: 'sol', effort: 'low' }),
-    Object.freeze({ name: 'repeat', model_key: 'sol', logical_model: 'sol', effort: 'high' }),
+    Object.freeze({ name: 'repeat', model_key: runtimeAdapters.ciFixAstraPilot ? 'astra63' : 'sol',
+      logical_model: runtimeAdapters.ciFixAstraPilot ? 'astra63' : 'sol', effort: 'high' }),
     Object.freeze({ name: 'repeat_exhausted', model_key: 'sol', logical_model: 'sol', effort: 'xhigh' }),
   ]),
   'review-fix': Object.freeze([

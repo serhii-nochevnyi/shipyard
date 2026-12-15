@@ -40,16 +40,29 @@ GSD_TOOLS="$CODEX_HOME/gsd-core/bin/gsd-tools.cjs"
 CAPABILITIES_FILE="${SHIPYARD_CODEX_CAPABILITIES_FILE:-}"
 AGENTS_MD="${CODEX_AGENTS_MD:-$CODEX_HOME/AGENTS.md}"
 DOGFOOD_ROOT="${SHIPYARD_DOGFOOD_ROOT:-}"
+EXPLICIT_DOGFOOD_ROOT=0
+ASTRA_PILOT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --phase) PHASE="${2:?}"; shift 2 ;;
     --project-dir) PROJECT_DIR="${2:?}"; shift 2 ;;
-    --dogfood-root) DOGFOOD_ROOT="${2:?}"; shift 2 ;;
+    --dogfood-root) DOGFOOD_ROOT="${2:?}"; EXPLICIT_DOGFOOD_ROOT=1; shift 2 ;;
+    --ci-fix-astra-pilot) ASTRA_PILOT=1; shift ;;
     -h | --help) sed -n '3,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ "$ASTRA_PILOT" == 1 ]]; then
+  if [[ "$PHASE" != 2 || "$EXPLICIT_DOGFOOD_ROOT" != 1 || "$DOGFOOD_ROOT" != /* \
+        || "${SHIPYARD_CODEX_MARKETPLACE:-}" == 1 \
+        || ( "$CODEX_HOME" != "$HOME/.codex" && "$CODEX_HOME" != "$DOGFOOD_ROOT" ) \
+        || ( -n "${SHIPYARD_ISOLATION_ROOT:-}" && "$SHIPYARD_ISOLATION_ROOT" != "$DOGFOOD_ROOT" ) ]]; then
+    echo "error: --ci-fix-astra-pilot requires a direct phase-2 install into an explicit isolated dogfood root" >&2
+    exit 3
+  fi
+fi
 
 source "$REPO_ROOT/scripts/ensure-gsd-core.sh" --library
 if [[ -n "${SHIPYARD_ISOLATION_ROOT+x}" || -n "$DOGFOOD_ROOT" || "${SHIPYARD_INSTALL_KIND:-}" == dogfood || "$CODEX_HOME" != "$HOME/.codex" ]]; then
@@ -79,7 +92,7 @@ fi
 if [[ -n "$DOGFOOD_ROOT" ]]; then
   [[ -f "$PROVENANCE" ]] || { echo "error: host-provenance.cjs not found under $PLUGIN_DIR" >&2; exit 1; }
   export SHIPYARD_DOGFOOD_ROOT="$DOGFOOD_ROOT"
-  DOGFOOD_ROOT="$(TARGET="$DOGFOOD_ROOT" ACTIVE_HOME="$CODEX_HOME" DEFAULT_HOME="$HOME/.codex" node - <<'NODE'
+  DOGFOOD_ROOT="$(TARGET="$DOGFOOD_ROOT" ACTIVE_HOME="$CODEX_HOME" DEFAULT_HOME="$HOME/.codex" PILOT_REQUEST="$ASTRA_PILOT" node - <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
 function real(p) {
@@ -91,6 +104,8 @@ function real(p) {
 const target = real(process.env.TARGET);
 for (const home of [process.env.ACTIVE_HOME, process.env.DEFAULT_HOME]) {
   const rel = path.relative(real(home), target);
+  if (rel === '' && process.env.PILOT_REQUEST === '1' && home === process.env.ACTIVE_HOME
+      && target !== real(process.env.DEFAULT_HOME)) continue;
   if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
     console.error(`error: refusing dogfood root at or inside the Codex home ${real(home)}: ${target}`);
     process.exit(3);
@@ -110,6 +125,24 @@ NODE
 fi
 source "$REPO_ROOT/scripts/ensure-gsd-core.sh" --library
 export CODEX_HOME
+# @security: A drifted pilot still blocks replacement by the control installer.
+node - "$CODEX_HOME" "$ASTRA_PILOT" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [home, pilot] = process.argv.slice(2);
+let manifest;
+try { manifest = JSON.parse(fs.readFileSync(path.join(home, 'agents/.shipyard-manifest.json'), 'utf8')); }
+catch (error) { if (error.code !== 'ENOENT') throw error; }
+const marker = 'scripts/ci-fix-astra-pilot.json';
+let marked = false;
+try { fs.lstatSync(path.join(home, 'shipyard', marker)); marked = true; }
+catch (error) { if (error.code !== 'ENOENT') throw error; }
+const installedPilot = marked || manifest?.profile === 'ci-fix-astra-pilot'
+  || manifest?.bundle_files?.includes(marker) || Object.hasOwn(manifest?.bundle_digests || {}, marker);
+if ((pilot === '0' && installedPilot) || (pilot === '1' && !installedPilot
+    && (manifest || fs.existsSync(path.join(home, 'config.toml')))))
+  throw new Error('select a separate Codex home for the Astra CI pilot and the pinned Sol control');
+NODE
 [[ -z "$DOGFOOD_ROOT" ]] || export SHIPYARD_DOGFOOD_ROOT="${SHIPYARD_DOGFOOD_ROOT-$DOGFOOD_ROOT}"
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 AGENTS_SKILLS="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
@@ -323,15 +356,18 @@ mkdir -p "$RUNTIME_BACKUP"
 echo "→ generating Codex bundle (phase $PHASE)…"
 # Keep the runtime in the process context. Do not persist it into the shared
 # project/global GSD config: the same checkout may be driven by Claude next.
+PILOT_ARGS=()
+if [[ "$ASTRA_PILOT" == 1 ]]; then
+  PILOT_ARGS=(--ci-fix-astra-pilot --dogfood-root "$CODEX_HOME")
+fi
 GSD_RUNTIME=codex SHIPYARD_RUNTIME=codex node "$REPO_ROOT/scripts/gen-codex-shipyard.cjs" \
   --plugin "$PLUGIN_DIR" --out "$OUT" \
   --codex-home "$CODEX_HOME" --bundle-root "$BUNDLE_ROOT" --phase "$PHASE" \
-  --project-dir "$PROJECT_DIR" --capabilities "$CAPABILITIES_FILE"
+  --project-dir "$PROJECT_DIR" --capabilities "$CAPABILITIES_FILE" ${PILOT_ARGS[@]+"${PILOT_ARGS[@]}"}
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 
-# Validate the staged generation against the source policy and host evidence
-# before any destination replacement (including agents/config/capabilities).
-node "$PLUGIN_DIR/scripts/gsd-tune.cjs" --validate-codex-bundle "$OUT" \
+# @invariant: Validate the staged bundle with its own policy before replacing installed files.
+node "$OUT/bundle/scripts/gsd-tune.cjs" --validate-codex-bundle "$OUT" \
   --codex-home "$CODEX_HOME" --phase "$PHASE" --capabilities "$CAPABILITIES_FILE"
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 
@@ -676,28 +712,6 @@ else text = (text.trimEnd() + '\n\n' + block + '\n').replace(/^\n+/, '');
 fs.writeFileSync(p, text);
 NODE
 
-# ── GSD's global defaults for this runtime ───────────────────────────────────
-# See install-shipyard-claude-hook.sh for the full reasoning. In short:
-# ~/.gsd/defaults.json is inherited by any directory with no `.planning/`. Runtime
-# is deliberately not written there: GSD's Codex install marker and this process
-# handshake select Codex without overwriting Claude's context. Only model-shaped
-# keys belong there — conveyor settings stay per-project.
-GSD_TUNE="$REPO_ROOT/plugins/delivery-pipeline/scripts/gsd-tune.cjs"
-GSD_DEFAULTS="${GSD_DEFAULTS_PATH:-$HOME/.gsd/defaults.json}"
-snapshot_runtime_path gsd-defaults defaults.json "$GSD_DEFAULTS"
-[[ -f "$GSD_TUNE" ]] || GSD_TUNE="$BUNDLE_ROOT/scripts/gsd-tune.cjs"
-if [[ -f "$GSD_TUNE" ]]; then
-  echo "→ GSD global defaults (~/.gsd/defaults.json)"
-  # gsd-tune --global writes the machine-wide file but reads the conveyor
-  # policy from the active project. Keep that read anchored to --project-dir;
-  # the installer may have been launched from a ticket worktree or another
-  # checkout entirely.
-  (cd "$PROJECT_DIR" && GSD_RUNTIME=codex SHIPYARD_RUNTIME=codex \
-    run_isolated_tuner "$GSD_TUNE" --global --runtime codex --apply) 2>&1 | sed 's/^/  /' || { [[ -z "${SHIPYARD_ISOLATION_ROOT:-}" ]] || exit 1; }
-fi
-
-prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
-
 # ── skills → ~/.agents/skills (only our own shipyard-* dirs are touched) ──────
 echo "→ installing skills → $AGENTS_SKILLS"
 mkdir -p "$AGENTS_SKILLS"
@@ -795,6 +809,19 @@ node "$REPO_ROOT/scripts/configure-codex-notify.cjs" \
   --config "$CODEX_HOME/config.toml" \
   --wrapper "$BUNDLE_ROOT/scripts/codex-notify.cjs" \
   --delegate-file "$NOTIFY_DELEGATE"
+prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
+
+# @contract: GSD global defaults contain model settings. Runtime and conveyor policy resolve separately.
+GSD_TUNE="$BUNDLE_ROOT/scripts/gsd-tune.cjs"
+GSD_DEFAULTS="${GSD_DEFAULTS_PATH:-$HOME/.gsd/defaults.json}"
+snapshot_runtime_path gsd-defaults defaults.json "$GSD_DEFAULTS"
+if [[ -f "$GSD_TUNE" ]]; then
+  echo "→ GSD global defaults (~/.gsd/defaults.json)"
+  # @invariant: Global tuning reads conveyor policy from the selected project.
+  (cd "$PROJECT_DIR" && GSD_RUNTIME=codex SHIPYARD_RUNTIME=codex \
+    run_isolated_tuner "$GSD_TUNE" --global --runtime codex --apply) 2>&1 | sed 's/^/  /' || { [[ -z "${SHIPYARD_ISOLATION_ROOT:-}" ]] || exit 1; }
+fi
+
 prepare_isolation codex "$CODEX_HOME" "${SHIPYARD_ISOLATION_ROOT-$CODEX_HOME}"
 
 # Nothing installer-owned remains to roll back after this point. Keeping the

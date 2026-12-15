@@ -180,7 +180,29 @@ guessing, but the message names a missing graph, which is not what went wrong.
 
 `duty` gives each PR exactly one action. Serve it:
 
-**`ci-fix`** — failing checks. **Sign the failure before you touch it.** A red
+**Codex `ci-fix`** — select the terminal red check run and its corresponding
+Actions job from the current attempt at the exact open PR head. Write a regular
+JSON locator on an untracked scratch path under the ticket worktree's
+`.shipyard-role-artifacts/` directory. Include only positive `check_run_id`
+and `job_id` values. Build the selector request and submit it to the installed host
+using the same bundle.
+
+```bash
+node "$SHIPYARD_ROOT/scripts/deliver-dispatch.cjs" build ci-fix <T> \
+  --runtime codex --graph <project>/.planning/graph --pr <N> --failure-file <locator.json> > <request.json>
+node "$SHIPYARD_ROOT/scripts/codex-delivery-host.cjs" --args-file <request.json>
+```
+
+The host obtains the exact job log and derives the verdict and predecessor.
+Follow its `ci_outcome` for quarantine, a single observed rerun, PLAN defect or
+human escalation. Record the rerun outcome with the returned head and signature.
+Use a fresh locator after a red rerun. Hold missing, ambiguous or unknown
+observations, repeated selectors and uncertain publication. Resume the original
+candidate when publication is uncertain. Use the host's verified receipt, store
+and confirmed publication to resync the PR and continue through the existing
+gates.
+
+**Claude `ci-fix`** — failing checks. **Sign the failure before you touch it.** A red
 check is not yet a reason to fix anything: the verdict decides, and for three of
 its six values the right move is NOT a fix.
 
@@ -236,9 +258,8 @@ node $SHIPYARD_ROOT/scripts/failure-signature.cjs verdict <T> --signature <sig> 
   On `repeat`, the strategy is `rethink`: a different hypothesis at the next
   receipt-verified rung. On `repeat_exhausted`, only the receipt-verified ceiling
   rung is allowed; one more failure is a human escalation, not another launch.
-  Codex resolves and validates `shipyard-ci-fix.toml` →
-  `shipyard-ci-fix-repeat.toml` → `shipyard-ci-fix-deep.toml`; the Workflow runtime resolves
-  Sonnet/high → Sonnet/xhigh → Opus/high with explicit native effort. The boundary refuses a
+  The Workflow runtime resolves Sonnet/high → Sonnet/xhigh → Opus/high with
+  explicit native effort. The boundary refuses a
   missing predecessor receipt, undocumented escalation, literal model, omitted
   effort, inline callback, or inherited session.
 
