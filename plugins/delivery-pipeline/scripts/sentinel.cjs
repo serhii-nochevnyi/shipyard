@@ -1170,7 +1170,7 @@ async function submitPrEffect(effect, id, args, current, expected, destination) 
   const env = { ...gitEnv, GH_HOST: 'github.com' };
   delete env.GH_REPO;
   try {
-    return await runEffectCommand('gh', args, { cwd: ROOT, env, authorize(group) {
+    return await runEffectCommand('gh', args, { cwd: ROOT, env, deadline: Date.now() + GH_TIMEOUT_MS, authorize(group) {
       const live = current();
       if (live.state !== 'OPEN' || !sameSubject(live, expected, expected.base)
           || expected.baseOid && live.baseRefOid !== expected.baseOid || !effectAuthority(live, id, destination)) {
@@ -1189,7 +1189,7 @@ async function submitPrEffect(effect, id, args, current, expected, destination) 
       });
     } });
   } catch (error) {
-    return { error: error.stderr?.trim() || error.message };
+    return { error: error.code === 'ETIMEDOUT' ? error.message : error.stderr?.trim() || error.message };
   }
 }
 
@@ -2403,7 +2403,7 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
     const env = { ...gitEnv, GH_HOST: 'github.com' };
     delete env.GH_REPO;
     await runEffectCommand('gh', submitArgs(before.details), {
-      cwd: ROOT, env,
+      cwd: ROOT, env, deadline: Date.now() + GH_TIMEOUT_MS,
       authorize(group) {
         if (observe().applied) throw new Error('the action changed before submission; reconcile it');
         if (owner) controller.updateEpic(owner, (cp, epic) => {
@@ -2412,11 +2412,12 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
           if (cp.recovery.sentinel_actions[effect]) throw new Error('the action already has an attributed runner');
           cp.recovery.sentinel_actions[effect] = { group, pid: process.pid, epoch: owner.epoch };
         });
+        else controller.registerLegacySentinelRunner(reference, effect, group);
       },
     });
   } else if (claim.operation.details.submitter_pid !== process.pid
       && effectProcessPresent(claim.operation.details.submitter_pid)) throw new Error('the prior Sentinel submitter is still active');
-  const runner = owner && controller.readEpic(epicScope).checkpoint.recovery.sentinel_actions?.[effect];
+  const runner = owner ? controller.readEpic(epicScope).checkpoint.recovery.sentinel_actions?.[effect] : claim.runner;
   if (runner?.group && effectProcessPresent(-runner.group)) throw new Error('the prior Sentinel action still has live descendants');
   const after = observe();
   if (!after.applied) throw new Error('the prior Sentinel action requires live reconciliation');
@@ -2563,7 +2564,7 @@ if (cmd === 'act') {
     console.log(JSON.stringify(result, null, 2));
     return;
   } catch (error) {
-    fail(error.stderr?.trim() || error.message, 3);
+    fail(error.code === 'ETIMEDOUT' ? error.message : error.stderr?.trim() || error.message, 3);
   }
 }
 

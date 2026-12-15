@@ -6,7 +6,127 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const scope = require('../../plugins/delivery-pipeline/scripts/run-scope.cjs');
-const { bindEpic, bindEffectTarget, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const controllerScript = require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const { bindEpic, bindEffectTarget, createRunController, effectProcessPresent } = require(controllerScript);
+
+test('a detached effect deadline survives loss of its dispatcher', { timeout: 10000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const root = tempDir();
+  const ready = path.join(root, 'started');
+  const command = `require('node:fs').writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const parent = spawn(process.execPath, ['-e', `
+    const { runEffectCommand } = require(${JSON.stringify(controllerScript)});
+    runEffectCommand(process.execPath, ['-e', ${JSON.stringify(command)}], {
+      deadline: Date.now() + 2000,
+      authorize(group) { console.log(group); },
+    }).then(console.log, error => { console.error(error.message); process.exitCode = 1; });
+  `], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let group;
+  t.after(() => {
+    parent.kill('SIGKILL');
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const exited = once(parent, 'exit');
+  const readline = require('node:readline').createInterface({ input: parent.stdout });
+  [group] = (await once(readline, 'line')).map(Number);
+  assert.ok(group > 1);
+  const startedBy = Date.now() + 1500;
+  while (!fs.existsSync(ready) && Date.now() < startedBy) await delay(10);
+  assert.ok(fs.existsSync(ready));
+  assert.ok(effectProcessPresent(Number(fs.readFileSync(ready, 'utf8'))));
+  parent.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  const end = Date.now() + 4000;
+  while (effectProcessPresent(-group) && Date.now() < end) await delay(20);
+  assert.equal(effectProcessPresent(-group), false);
+});
+
+test('a detached effect accounts for descendants after the direct command exits', { timeout: 15000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createInterface } = require('node:readline');
+  const { setTimeout: delay } = require('node:timers/promises');
+  for (const dispatcherLost of [false, true]) {
+    await t.test(dispatcherLost ? 'deadline after dispatcher loss' : 'normal completion', async t => {
+      const root = tempDir();
+      const ready = path.join(root, 'started');
+      const release = path.join(root, 'release');
+      const descendant = `
+        const fs = require('node:fs');
+        setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 10);
+        setTimeout(() => process.exit(0), 8000);
+      `;
+      const command = `
+        const fs = require('node:fs');
+        const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}],
+          { stdio: 'ignore' });
+        const ready = ${JSON.stringify(ready)};
+        fs.writeFileSync(ready + '.tmp', JSON.stringify({ commandPid: process.pid, descendantPid: child.pid }));
+        fs.renameSync(ready + '.tmp', ready);
+        child.unref();
+        console.log('command output');
+      `;
+      const parent = spawn(process.execPath, ['-e', `
+        const { runEffectCommand } = require(${JSON.stringify(controllerScript)});
+        const deadline = Date.now() + 3000;
+        runEffectCommand(process.execPath, ['-e', ${JSON.stringify(command)}], {
+          deadline,
+          authorize(group) { console.log(JSON.stringify({ group, deadline })); },
+        }).then(output => process.stdout.write(output), error => {
+          console.error(error.message);
+          process.exitCode = 1;
+        });
+      `], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let group;
+      t.after(() => {
+        parent.kill('SIGKILL');
+        try {
+          if (Number.isSafeInteger(group) && group > 1 && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
+      const closed = once(parent, 'close');
+      let stdout = '';
+      let stderr = '';
+      parent.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+      parent.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      const [registration] = await once(createInterface({ input: parent.stdout }), 'line');
+      const { group: registeredGroup, deadline } = JSON.parse(registration);
+      assert.ok(Number.isSafeInteger(registeredGroup) && registeredGroup > 1);
+      group = registeredGroup;
+
+      while (!fs.existsSync(ready) && Date.now() < deadline - 500) await delay(10);
+      assert.ok(fs.existsSync(ready));
+      const { commandPid, descendantPid } = JSON.parse(fs.readFileSync(ready, 'utf8'));
+      while (effectProcessPresent(commandPid) && Date.now() < deadline - 500) await delay(10);
+      assert.equal(effectProcessPresent(commandPid), false);
+      assert.ok(effectProcessPresent(descendantPid));
+      assert.ok(effectProcessPresent(-group));
+      assert.ok(Date.now() < deadline);
+
+      if (dispatcherLost) {
+        assert.ok(parent.kill('SIGKILL'));
+        assert.deepEqual(await closed, [null, 'SIGKILL']);
+        while (effectProcessPresent(-group) && Date.now() < deadline + 1500) await delay(20);
+        assert.equal(effectProcessPresent(-group), false);
+        assert.equal(effectProcessPresent(descendantPid), false);
+      } else {
+        const waiting = await Promise.race([closed.then(() => false), delay(100, true)]);
+        assert.ok(waiting, 'the dispatcher returned while the descendant was live');
+        fs.writeFileSync(release, '');
+        assert.deepEqual(await closed, [0, null], stderr);
+        assert.equal(stdout, registration + '\ncommand output\n');
+        assert.equal(effectProcessPresent(-group), false);
+      }
+    });
+  }
+});
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-run-controller-'));

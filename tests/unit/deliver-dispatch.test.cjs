@@ -1471,8 +1471,24 @@ epicDispatchTest('epic guard protected preflight uses the scoped front and advan
     const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const fetches = events.filter(event => event.event === 'start' && event.argv.includes('fetch'));
     assert.equal(fetches.length, 3);
-    for (const { argv, sid } of fetches) {
-      assert.deepEqual(argv.slice(-2), ['origin', 'refs/heads/epic/a:refs/remotes/origin/epic/a']);
+    const { createGraphRunStore, epicKey, intentKey } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
+    const binding = fixture.ownerA.binding;
+    const { intents } = createGraphRunStore(fixture.graphDir).read().epics[epicKey(binding)].checkpoint;
+    const scratchRefs = new Set();
+    for (const [index, { argv, sid }] of fetches.entries()) {
+      const [remote, refspec] = argv.slice(-2);
+      assert.equal(remote, 'origin');
+      const destination = /^refs\/heads\/epic\/a:(refs\/shipyard\/preflight\/(duty-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}))$/.exec(refspec);
+      assert.ok(destination, refspec);
+      const [, scratchRef, dutyId] = destination;
+      assert.ok(!scratchRefs.has(scratchRef), scratchRef);
+      scratchRefs.add(scratchRef);
+      const intent = intents[intentKey(binding, dutyId)];
+      assert.equal(intent?.operation.action, 'preflight');
+      assert.equal(intent.operation.details.parent, index === 0 ? unresolved : result.attempt);
+      assert.equal(intent.operation.branch, 'refs/heads/epic/a');
+      assert.equal(intent.operation.base, next);
+      assert.equal(intent.settlement?.disposition, index === 0 ? 'not_applied' : 'applied');
       for (const flag of ['--refmap=', '--no-tags', '--no-prune', '--no-prune-tags', '--no-write-fetch-head',
         '--no-recurse-submodules', '--no-auto-maintenance', 'fetch.bundleURI=', 'fetch.writeCommitGraph=false']) {
         assert.ok(argv.includes(flag), flag);
@@ -1483,6 +1499,7 @@ epicDispatchTest('epic guard protected preflight uses the scoped front and advan
         'fetch.bundleuri': '', 'fetch.writecommitgraph': 'false', 'maintenance.auto': 'false', 'gc.auto': '0',
       });
     }
+    assert.equal(git(root, 'for-each-ref', '--format=%(refname)', 'refs/shipyard/preflight'), '');
     assert.ok(!events.some(event => ['maintenance', 'gc', 'bundle', 'commit-graph'].includes(event.name)));
     await assert.rejects(() => deliverDispatch.launch(args, options), { code: 'RECONCILE_REQUIRED' });
     await assert.rejects(() => deliverDispatch.launch(args.map(arg => arg === 'claude' ? 'codex' : arg), {
