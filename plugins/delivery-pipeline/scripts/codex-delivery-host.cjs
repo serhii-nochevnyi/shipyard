@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { createCodexRuntimeHost, normalizeScope, parseCodexStream, probeCodexRuntime } = require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
 const { repoRootOf, resolveBaseRef } = require('./graph-dir.cjs');
-const { mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
+const { resolveTicketBase, mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
 const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
 const codeReviewContext = require('./codex-code-review-context.cjs');
@@ -19,7 +19,8 @@ const { recordedPolicyFor } = require('./runtime-adapters.cjs');
 const { sealResearch, researchLineFailure, verifySealedLine, assertContained, captureContainmentBaseline } = require('./planning-result-sealer.cjs');
 const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
-const { newDispatchId, createDurableRecorder } = require('./dispatch-boundary.cjs');
+const { newDispatchId, createDurableRecorder, consumeEpicAdmission, withEpicAdmission,
+  nativeTarget, epicNativeSpawn, epicProtectedPaths, applyGuardRequests } = require('./dispatch-boundary.cjs');
 const { createVerificationRunner } = require('./command-runner.cjs');
 const hostVerification = require('./host-verification.cjs');
 const { retryableFailure: retryableVerificationFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
@@ -219,7 +220,8 @@ function graphSnapshot(file, ticket) {
     sha256: crypto.createHash('sha256').update(raw).digest('hex') });
 }
 
-function effectiveBaseRef(worktree, file, ticket, snapshot) {
+function effectiveBaseRef(worktree, file, ticket, snapshot, epic) {
+  if (epic?.kind === 'successor') return epic.entry.base.ref;
   const boardFile = path.join(path.dirname(file), 'delivery-state.json');
   let board;
   try {
@@ -231,39 +233,53 @@ function effectiveBaseRef(worktree, file, ticket, snapshot) {
   } catch (error) {
     fail('BOARD_UNAVAILABLE', 'cannot read canonical delivery board: ' + error.message);
   }
-  const row = snapshot.row;
-  const live = board && board[ticket];
-  if (!object(live) || live.branch !== row.branch || typeof live.base !== 'string' || !live.base.trim()) {
-    fail('BASE_MISMATCH', `ticket ${ticket} has no matching live delivery base`);
+  const live = (board.tickets || board)[ticket];
+  if ((!snapshot.row.primary_parent && live?.base !== rootTicketBase(snapshot.row, live))
+      || (live?.epic && snapshot.row.epic && snapshot.row.epic !== live.epic)) {
+    fail('BASE_MISMATCH', 'the live base or epic differs from the canonical ticket graph');
   }
-  if (typeof row.epic === 'string' && row.epic.trim()
-      && typeof live.epic === 'string' && live.epic !== row.epic) {
-    fail('BASE_MISMATCH', `ticket ${ticket} live epic differs from the canonical ticket graph`);
-  }
-
-  let base = row.pr_base;
-  if (row.primary_parent) {
-    const parent = snapshot.tickets[row.primary_parent];
-    const parentState = board[row.primary_parent];
-    if (!object(parent) || parent.branch !== row.pr_base || !object(parentState)
-        || parentState.branch !== parent.branch) {
-      fail('BASE_MISMATCH', `ticket ${ticket} primary parent does not match the canonical delivery board`);
-    }
-    if (parentState.status === 'merged') {
-      if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
-          || live.base !== mergedParentBase(row, live, parentState)) {
-        fail('BASE_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
-      }
-      base = live.base;
-    } else if (live.base !== row.pr_base) {
+  let base;
+  try {
+    base = resolveTicketBase({ ticket, requestedBase: snapshot.row.pr_base,
+      graph: { tickets: snapshot.tickets }, state: board, graphDir: path.dirname(file) });
+  } catch (error) {
+    if (error.code === 'BOARD_MISMATCH'
+        && error.message === `ticket ${ticket} live base does not match its available primary parent`) {
       fail('BASE_MISMATCH', `ticket ${ticket} live base is neither its open primary parent nor its merged destination`);
     }
-  } else if (live.base !== rootTicketBase(row, live)) {
-    fail('BASE_MISMATCH', `ticket ${ticket} live base differs from its canonical plan base`);
-  } else {
-    base = live.base;
+    throw error;
   }
   return resolveBaseRef(worktree, base);
+}
+
+function codexEpicAdmission(options, scope, request) {
+  const duty = scope.run_id?.startsWith('duty-') ? scope.run_id : (options.env || process.env).SHIPYARD_EPIC_DUTY;
+  return consumeEpicAdmission({ ...scope, graphDir: options.graphDir, runtime: 'codex',
+    role: request.role, plan: request.context?.plan_sha256, duty }, options);
+}
+
+function assertResumeTarget(options, scope, request) {
+  const target = nativeTarget({ worktree: scope.worktree, ticket: scope.ticket, phase: scope.phase,
+    graphDir: options.graphDir || process.env.SHIPYARD_GRAPH_DIR });
+  if (target.status === 'legacy') return options;
+  const graphDir = target.graphDir || options.graphDir;
+  require('./front.cjs').authenticateEpicBinding(graphDir, (options.env || process.env).SHIPYARD_EPIC_BINDING);
+  if (!request) return { ...options, graphDir };
+  const epicAdmission = consumeEpicAdmission({ ...scope, ...request, graphDir, runtime: 'codex' }, options);
+  return { ...options, graphDir, epicAdmission };
+}
+
+function repairEffect(options, stage, prepared, fn) {
+  const epic = options.epicAdmission;
+  if (epic?.kind === 'duty') return epic.mutateRepair(stage, prepared.commit.expectedHead, fn);
+  if (epic) {
+    return epic.mutate(stage, () => { epic.liveSuccessor(); return prepared.commit.expectedHead; }, fn);
+  }
+  if (nativeTarget({ worktree: prepared.commit.worktree, ticket: prepared.commit.ticket,
+    graphDir: options.graphDir || prepared.commit.graphDir || process.env.SHIPYARD_GRAPH_DIR }).status !== 'legacy') {
+    fail('NATIVE_ADMISSION_REQUIRED', 'the actual commit or repair target now requires its epic authority');
+  }
+  return fn();
 }
 
 function signerFingerprint(worktree) {
@@ -684,7 +700,7 @@ function verifySignedCommit(worktree, candidate, commit) {
 
 function finalizeCandidate(candidate, stateRoot, key, options) {
   const finalizeCommit = finalizer(options);
-  const committed = finalizeCommit({
+  const committed = repairEffect(options, 'sign', { commit: candidateCommit(candidate) }, () => finalizeCommit({
     ticket: candidate.ticket, worktree: candidate.worktree, expectedBranch: candidate.branch,
     expectedBase: candidate.expected_base, expectedHead: candidate.expected_head,
     expectedSigner: candidate.signer, files_modified: [...candidate.files_modified],
@@ -693,7 +709,7 @@ function finalizeCandidate(candidate, stateRoot, key, options) {
     caseOnlyRenames: candidate.case_only_renames || [],
     graphDir: candidate.graph_dir || options.graphDir,
     verificationEvidenceDigest: candidate.verification.evidence_digest,
-  });
+  }));
   const artifact = signedArtifact(candidate.worktree, candidate, committed);
   atomicWrite(finalizationFile(stateRoot, candidate.candidate_id), JSON.stringify(seal({
     schema: FINALIZATION_SCHEMA, version: 1, candidate_id: candidate.candidate_id,
@@ -1075,10 +1091,16 @@ function executorPreflight(options, scope, expectedPlanSha256) {
     .split('\n').filter(Boolean).filter((entry) =>
       !(entry.startsWith('?? ') && isScratch(entry.slice(3), { forJudge: false })));
   if (dirty.length) fail('WORKTREE_NOT_READY', 'executor worktree already has changes');
-    const baseRef = effectiveBaseRef(worktree, file, scope.ticket, snapshot);
+  const epic = options.epicAdmission;
+  if (epic?.kind === 'successor') epic.inspect();
+  const baseRef = effectiveBaseRef(worktree, file, scope.ticket, snapshot, epic);
   const plan = planSnapshot(file, snapshot.row);
   if (typeof expectedPlanSha256 === 'string' && expectedPlanSha256 && expectedPlanSha256 !== plan.sha256) {
     fail('PLAN_DIGEST_MISMATCH', 'delivered plan digest differs from the canonical source PLAN');
+  }
+  if (epic?.kind === 'successor' && (epic.entry.plan !== plan.sha256 || epic.entry.base.ref !== baseRef
+      || git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]) !== epic.entry.base.oid)) {
+    fail('BASE_MISMATCH', 'executor PLAN and tracking ref must match the prepared successor');
   }
   const delivery = deliverPlan({ graphDir: path.dirname(file), row: snapshot.row, worktree });
   const verificationAllowList = configuredAllowList({ graphFile: file, repo: snapshot.row.repo || null }, options);
@@ -2652,11 +2674,14 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
       repairLive(options, livePrepared, subject.selector.pr, { stage: 'ci-pre-push' });
       atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'pending' }, key)) + '\n', { exclusive: true });
       try {
-        (options.execFileSync || execFileSync)('git', ['push', '--porcelain', 'origin',
-          artifact.commit + ':refs/heads/' + candidate.branch], { cwd: root, encoding: 'utf8', timeout: 120000 });
+        repairEffect(options, 'push', livePrepared, () =>
+          (options.execFileSync || execFileSync)('git', ['push', '--porcelain',
+            ...(options.epicAdmission ? [`--force-with-lease=refs/heads/${candidate.branch}:${candidate.expected_head}`] : []),
+            'origin', artifact.commit + ':refs/heads/' + candidate.branch], { cwd: root, encoding: 'utf8', timeout: 120000 }));
       } catch (_) { /* @contract: an uncertain push is resolved only by a live remote read below. */ }
     }
     try {
+      options.epicAdmission?.liveRepair(artifact.commit);
       repairLive(options, { ...livePrepared, commit: { ...livePrepared.commit, expectedHead: artifact.commit } },
         subject.selector.pr, { stage: 'ci-post-push', staleHead: candidate.expected_head });
       ci.recheck({ ...subject.selector, expected_head: artifact.commit },
@@ -2666,6 +2691,10 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
         'signed CI publication needs independent confirmation; resume candidate ' + candidateId + ': ' + error.message, candidate);
       throw refusal;
     }
+    options.epicAdmission?.confirmMutation('push', () => {
+      options.epicAdmission.liveRepair(artifact.commit);
+      return artifact.commit;
+    });
     atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'confirmed' }, key)) + '\n', { exclusive: false });
     return Object.freeze({ status: 'confirmed', pushed: true, commit: artifact.commit,
       previous_head: candidate.expected_head, pr: subject.selector.pr, candidate_id: candidateId });
@@ -2704,6 +2733,10 @@ function performSignedRepairPublication(prepared, signed, options) {
         candidate_id: artifact.candidate_id, from: prepared.commit.expectedHead,
         to: artifact.commit, tree: artifact.tree, signer: artifact.signer } } };
       recheckRepair(restored, options, { clean: true });
+      options.epicAdmission?.confirmMutation('push', () => {
+        options.epicAdmission.liveRepair(artifact.commit);
+        return artifact.commit;
+      });
       atomicWrite(publicationFile, JSON.stringify(seal({ candidate_id: candidate.candidate_id,
         commit: artifact.commit, status: 'confirmed', subject: restored.repair }, prepared.key)) + String.fromCharCode(10), { exclusive: false });
       return Object.freeze(restored);
@@ -2725,8 +2758,10 @@ function performSignedRepairPublication(prepared, signed, options) {
   atomicWrite(publicationFile, JSON.stringify(seal({ candidate_id: candidate.candidate_id,
     commit: artifact.commit, status: 'pending', subject: prepared.repair }, prepared.key)) + String.fromCharCode(10), { exclusive: true });
   const runner = options.execFileSync || execFileSync;
-  try { runner('git', ['push', '--porcelain', 'origin', 'HEAD:refs/heads/' + prepared.commit.expectedBranch],
-    { cwd: prepared.commit.worktree, encoding: 'utf8', timeout: 120000, maxBuffer: MAX_REPAIR_RESPONSE_BYTES }); }
+  try { repairEffect(options, 'push', prepared, () => runner('git', ['push', '--porcelain',
+    ...(options.epicAdmission ? [`--force-with-lease=refs/heads/${prepared.commit.expectedBranch}:${prepared.commit.expectedHead}`] : []),
+    'origin', 'HEAD:refs/heads/' + prepared.commit.expectedBranch],
+    { cwd: prepared.commit.worktree, encoding: 'utf8', timeout: 120000, maxBuffer: MAX_REPAIR_RESPONSE_BYTES })); }
   catch (error) { fail('REPAIR_PUBLICATION_PENDING', 'signed publication requires independent recovery: ' + error.message); }
   let live;
   try { live = repairLive(options, transitioned, prepared.repair.pr, { stage: 'post-push', staleHead: prepared.commit.expectedHead }); }
@@ -2739,6 +2774,7 @@ function performSignedRepairPublication(prepared, signed, options) {
     signed_transition: { candidate_id: artifact.candidate_id, from: prepared.commit.expectedHead,
       to: artifact.commit, tree: artifact.tree, signer: artifact.signer } }) });
   recheckRepair(next, options, { clean: true });
+  options.epicAdmission?.liveRepair(artifact.commit);
   atomicWrite(publicationFile, JSON.stringify(seal({ candidate_id: candidate.candidate_id,
     commit: artifact.commit, status: 'confirmed', subject: next.repair }, prepared.key)) + String.fromCharCode(10), { exclusive: false });
   return next;
@@ -2829,6 +2865,15 @@ function performRepairActions(prepared, output, options, dispatchId) {
       confirmed: [...state.confirmed.filter(item => item.feedback_id !== disposition.id),
         { feedback_id: disposition.id, reply_id: reply.id, resolved, ...(relation ? { reply_review: relation } : {}) }] };
     atomicWrite(file, JSON.stringify(seal(state, prepared.key)) + String.fromCharCode(10), { exclusive: false });
+    const epic = options.epicAdmission;
+    if (epic) {
+      const observed = () => {
+        epic.liveRepair(prepared.commit.expectedHead);
+        return reply.id;
+      };
+      epic.confirmMutation('reply-' + sha256(original.id), observed);
+      if (resolved) epic.confirmMutation('resolve-' + sha256(threadId), observed);
+    }
   };
   if (state.pending) {
     const disposition = output.review_dispositions.find(item => item.id === state.pending.feedback_id);
@@ -2889,8 +2934,9 @@ function performRepairActions(prepared, output, options, dispatchId) {
       if (!threadId && (typeof prNode !== 'string' || !prNode)) fail('REPAIR_ACTION_PENDING', 'original PR node is unavailable');
       state = { ...state, pending: { feedback_id: entry.id, action: 'reply', body_sha256: sha256(disposition.reply) } };
       atomicWrite(file, JSON.stringify(seal(state, prepared.key)) + String.fromCharCode(10), { exclusive: false });
-      const reply = repairCommand(options, prepared.commit.worktree, ['api', 'graphql', '-f', 'query=' + query,
-        '-f', 'id=' + (threadId || prNode), '-f', 'body=' + disposition.reply]);
+      const reply = repairEffect(options, 'reply-' + sha256(entry.id), prepared, () =>
+        repairCommand(options, prepared.commit.worktree, ['api', 'graphql', '-f', 'query=' + query,
+          '-f', 'id=' + (threadId || prNode), '-f', 'body=' + disposition.reply]));
       posted = threadId ? reply.data?.addPullRequestReviewThreadReply?.comment : reply.data?.addComment?.commentEdge?.node;
       if (!object(posted) || typeof posted.id !== 'string' || !posted.id || posted.body !== disposition.reply)
         fail('REPAIR_ACTION_PENDING', 'original reply response did not confirm actual body and ID');
@@ -2907,8 +2953,9 @@ function performRepairActions(prepared, output, options, dispatchId) {
       state = { ...state, feedback, pending: { feedback_id: entry.id, action: 'resolve', reply_id: posted.id,
         body_sha256: sha256(posted.body), ...(relation ? { reply_review: relation } : {}) } };
       atomicWrite(file, JSON.stringify(seal(state, prepared.key)) + String.fromCharCode(10), { exclusive: false });
-      const resolution = repairCommand(options, prepared.commit.worktree, ['api', 'graphql',
-        '-f', 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}', '-f', 'id=' + threadId]);
+      const resolution = repairEffect(options, 'resolve-' + sha256(threadId), prepared, () =>
+        repairCommand(options, prepared.commit.worktree, ['api', 'graphql',
+          '-f', 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}', '-f', 'id=' + threadId]));
       if (resolution.data?.resolveReviewThread?.thread?.id !== threadId || resolution.data.resolveReviewThread.thread.isResolved !== true)
         fail('REPAIR_ACTION_PENDING', 'original resolve response did not confirm actual thread');
       const resolved = completeRepairFeedback(options, prepared, prepared.repair.pr);
@@ -2936,6 +2983,7 @@ function signedPublicationOf(stateRoot, key, dispatchId) {
 }
 
 function resumeRepairActions(options, dispatchId, liveScopeInput) {
+  options = assertResumeTarget(options, liveScopeInput, { role: 'review-fix', recoveryDispatchId: dispatchId });
   const scope = canonicalCliScope(liveScopeInput);
   const root = hostStateRoot(options, scope), key = hostKey(root);
   const graphPath = graphFile(options, scope.worktree), graph = graphSnapshot(graphPath, scope.ticket);
@@ -3162,6 +3210,8 @@ function finalizedArtifact(result, prepared, options) {
   }
   if (prepared.repair) recheckRepair(prepared, options);
   if (prepared.ciSubject) require('./ci-fix-context.cjs').recheck(prepared.ciSubject.selector, prepared.ciSubject.prepared, options);
+  if (options.epicAdmission?.kind === 'duty') options.epicAdmission.liveRepair();
+  else options.epicAdmission?.fence(['native']);
   const candidate = admitCandidate(staged, prepared.verification, records, tree);
   options.controller?.assertOwner(options.scope.run_id);
   let artifact;
@@ -3208,6 +3258,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     fail('INVALID_INPUT', 'candidate id must be a 64-character hex digest');
   }
   const liveScope = normalizeScope({ ...liveScopeInput, runtime: 'codex', provider: 'openai' });
+  options = assertResumeTarget(options, liveScope);
   const worktree = fs.realpathSync(liveScope.worktree);
   const stateRoot = hostStateRoot(options, { worktree });
   const key = hostKey(stateRoot);
@@ -3230,6 +3281,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     throw candidateRefusal('IDENTITY_CHANGED', 'recovery scope differs from the candidate at ' + scopeMismatch.join(', '),
       candidate, scopeMismatch);
   }
+  options = assertResumeTarget(options, liveScope, { role: candidate.expected_role || 'executor',
+    recoveryDispatchId: candidate.dispatch_id, plan: candidate.plan_sha256 });
   const recorder = options.recorder || createDurableRecorder(candidate.receipt_store || path.join(storageRootOf(options, { worktree }),
     sha256(`${candidate.run_id}\0${worktree}`), 'receipts'));
   let original;
@@ -3253,15 +3306,18 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
         throw candidateRefusal('RECONCILIATION_REQUIRED', 'finalization record no longer matches HEAD; reconcile by hand', candidate);
       }
       verifySignedCommit(worktree, candidate, finalized.commit);
+      options.epicAdmission?.confirmMutation('sign', () => finalized.commit);
       const artifact = Object.freeze({ schema: 'shipyard.codex-delivery-artifact.v1', status: 'committed', ticket: candidate.ticket,
         commit: finalized.commit, signer: finalized.signer, changed: Object.freeze([...finalized.changed]),
         candidate_id: candidateId, tree: candidate.scoped_tree,
         gates: Object.freeze({ pre_commit: 'passed', downstream: Object.freeze(pendingGates()) }) });
-      return Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: true,
+      const result = Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: true,
         candidate_id: candidateId, artifact, ...sealExecutorPublication(candidate, artifact, recorder), ...(candidate.expected_role === 'review-fix'
           ? finishRepairRecovery(candidate, artifact, options, stateRoot, key, recorder)
           : candidate.expected_role === 'ci-fix' ? { publication: publishSignedCiRepair(candidateId, artifact,
             { ...options, recorder }, stateRoot, key) } : {}) });
+      options.epicAdmission?.complete(result);
+      return result;
     }
 
     const liveHead = git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
@@ -3284,7 +3340,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     check('branch', () => git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']) === candidate.branch);
     check('head', () => git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']) === candidate.expected_head);
     check('base', () => {
-      const baseRef = effectiveBaseRef(worktree, graph.file, candidate.ticket, graph.snapshot);
+      const baseRef = effectiveBaseRef(worktree, graph.file, candidate.ticket, graph.snapshot, options.epicAdmission);
       return baseRef === candidate.base_ref
         && git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]) === candidate.expected_base;
     });
@@ -3342,11 +3398,13 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     }
     options.controller?.assertOwner(liveScope.run_id);
     const artifact = finalizeCandidate(candidate, stateRoot, key, { ...options, recorder });
-    return Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: false,
+    const result = Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: false,
       candidate_id: candidateId, artifact, ...sealExecutorPublication(candidate, artifact, recorder), ...(candidate.expected_role === 'review-fix'
         ? finishRepairRecovery(candidate, artifact, options, stateRoot, key, recorder)
           : candidate.expected_role === 'ci-fix' ? { publication: publishSignedCiRepair(candidateId, artifact,
             { ...options, recorder }, stateRoot, key) } : {}) });
+    options.epicAdmission?.complete(result);
+    return result;
   } finally {
     lock.release();
   }
@@ -3404,12 +3462,16 @@ function createCodexDeliveryHost(options = {}) {
     recorderDir: boundaryStoreFor(scope, options),
     transcriptDir: options.transcriptDir || path.join(storage, 'transcripts'),
     env: options.env,
-    spawn: options.spawn,
+    spawn: (...args) => epicNativeSpawn('codex', options.spawn)(...args),
     ephemeral: options.ephemeral,
     approveForMe: options.approveForMe,
-    additionalProtectedPaths: [stateRoot, roleArtifact.archiveAuthorityDirectory(scope.worktree)],
-    sandboxExtensions: executorSandboxExtensions(options, scope, [storage, stateRoot,
-      roleArtifact.archiveAuthorityDirectory(scope.worktree)]),
+    additionalProtectedPaths: [stateRoot, roleArtifact.archiveAuthorityDirectory(scope.worktree),
+      ...(options.epicAdmission ? [...epicProtectedPaths(options.epicAdmission, scope.worktree),
+        boundaryStoreFor(scope, options),
+        ...(options.epicAdmission.kind === 'guard' ? [scope.worktree] : [])] : [])],
+    sandboxExtensions: options.epicAdmission?.kind === 'guard' || options.epicAdmission?.kind === 'duty'
+      ? { allowWrite: [] } : executorSandboxExtensions(options, scope, [storage, stateRoot,
+        roleArtifact.archiveAuthorityDirectory(scope.worktree)]),
   });
   const writerSession = options.writerSession;
   if (writerSession && (typeof writerSession.lease?.snapshotTree !== 'function'
@@ -3473,13 +3535,18 @@ function createCodexDeliveryHost(options = {}) {
     resumeRepairActions: (dispatchId, liveScope) => resumeRepairActions(options, dispatchId, liveScope),
     async run(rawRequest) {
       const request = requestValue(rawRequest);
+      const epic = options.epicAdmission || codexEpicAdmission(options, scope, request);
+      if (epic && !options.epicAdmission) {
+        return createCodexDeliveryHost({ ...options, epicAdmission: epic, graphDir: epic.graphDir }).run(rawRequest);
+      }
+      if (epic) epic.inspect();
       if (request.role === 'integrator' && !options.codeReviewContext)
         return runReview({ launch: request }, scope, options, null);
       if (request.gsd_role !== undefined && GSD_DELIVERY_ROLES[request.gsd_role] !== request.role) {
         fail('UNSUPPORTED_ROLE', 'typed GSD role does not match the delivery role');
       }
       options.controller?.assertOwner(scope.run_id);
-      request.dispatch_id = request.dispatch_id || newDispatchId();
+      request.dispatch_id = epic?.dispatchId || request.dispatch_id || newDispatchId();
       if (request.role === 'ci-fix' && (Object.keys(request.context).some(key => !['pr', 'expected_head', 'plan_sha256', 'evidence_path', 'evidence_sha256'].includes(key))
           || Object.keys(request.signals).length)) fail('INVALID_INPUT', 'CI repair context and signals are host-owned');
       const ciSelector = request.role === 'ci-fix' ? {
@@ -3492,7 +3559,7 @@ function createCodexDeliveryHost(options = {}) {
         + 'Reproduce the failure and fix only PLAN-declared paths. Leave changes uncommitted and pushed=false. '
         + 'Return only JSON {id,pr,status:"fixed"|"no-op"|"escalate",pushed:false,notes,hypothesis}.\n'
         + JSON.stringify({ failure: ciPrepared.evidence.text }) };
-      let ciCompleted, ciNativeCustody;
+      let ciCompleted, ciNativeCustody, guardCompleted;
       let repairPrepared = request.role === 'review-fix' ? options.repairContext || prepareRepair(options, scope, request.context) : null;
       if (repairPrepared) {
         if (!repairPredecessors.has(repairPrepared) || repairPrepared.commit.worktree !== scope.worktree
@@ -3538,6 +3605,14 @@ function createCodexDeliveryHost(options = {}) {
         request.context.prompt = codeReviewContext.admittedPrompt(prepared);
       }
       const context = request.context;
+      if (epic?.kind === 'guard') {
+        const [member] = epic.checked.members;
+        context.prompt = 'Review the scoped open PR and return one JSON object with requested_duties as '
+          + 'an array of {ticket,duty,evidence?}. Evidence is a relative path to an existing scoped failure or review file. '
+          + 'The host owns PR actions and dispatch. Use only this member and intent.\n'
+          + JSON.stringify({ member: { ticket: member.ticket, pr: member.pr, repo: member.slug,
+            head: member.head_oid, base: member.base_oid, duty: member.duty }, guard: epic.link.attempt });
+      }
       if (request.role === 'code-review' || request.role === 'integrator') context.review_prepared = options.codeReviewContext;
       if (request.role === 'arch-review') context.focused_prepared = options.archReviewContext;
       const prompt = context.prompt || context.task_prompt || context.input;
@@ -3580,11 +3655,18 @@ function createCodexDeliveryHost(options = {}) {
         if (request.role === 'drift-check') context.prompt = (block ? context.prompt : originalPrompt) + driftResultPrompt(scope.ticket);
       }
       const reviewHost = committing || repairPrepared || request.role === 'arch-review' || request.role === 'code-review' || request.role === 'integrator'
-        || request.role === 'drift-check' ? { ...runtimeHost } : runtimeHost;
+        || request.role === 'drift-check' || epic?.kind === 'guard' ? { ...runtimeHost } : runtimeHost;
       if (reviewHost !== runtimeHost) {
         for (const method of ['launch', 'launchStatic']) {
           if (typeof runtimeHost[method] !== 'function') continue;
           reviewHost[method] = (...args) => {
+            if (epic?.kind === 'guard') {
+              const [selection, launchContext] = args;
+              return runtimeHost[method](selection, { ...launchContext, onCompleted(completed) {
+                if (guardCompleted) fail('INVALID_RESULT', 'guard completed more than once');
+                guardCompleted = completed;
+              } });
+            }
             if (ciPrepared) {
               require('./ci-fix-context.cjs').recheck(ciSelector, ciPrepared, options);
               const [selection, launchContext] = args;
@@ -3699,12 +3781,36 @@ function createCodexDeliveryHost(options = {}) {
       };
       if (request.role === 'code-review' || request.role === 'integrator') codeReviewContext.recheckInstalledLaunch(options.codeReviewContext);
       if (request.role === 'arch-review') archReviewContext.recheckInstalledLaunch(options.archReviewContext);
-      let result = await dispatchAgent(request.dispatch_id, context);
+      let result = await withEpicAdmission(epic, () => dispatchAgent(request.dispatch_id, context));
+      if (epic) epic.fence(['native']);
       options.controller?.assertOwner(scope.run_id);
+      if (epic?.kind === 'guard') {
+        const receipt = epic.receipt().receipt;
+        if (!guardCompleted || guardCompleted.launch_id !== receipt.launch_id
+            || guardCompleted.session_id !== receipt.runtime_evidence?.session_id
+            || typeof guardCompleted.last_agent_message !== 'string'
+            || Buffer.byteLength(guardCompleted.last_agent_message) > 32768) {
+          fail('MISSING_RECEIPT', 'guard duty request has no matching native completion');
+        }
+        let output;
+        try { output = JSON.parse(guardCompleted.last_agent_message); }
+        catch { fail('INVALID_RESULT', 'guard duty requests must be complete JSON'); }
+        const observed = await applyGuardRequests(epic, output?.requested_duties, options);
+        require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+        epic.complete(observed, observed.pending_duties);
+        return Object.freeze({ ...result, result: observed });
+      }
       if (request.role === 'code-review' || request.role === 'integrator')
         return codeReviewContext.finish(options.codeReviewContext, result, runtimeHost.recorder);
-      if (request.role === 'arch-review')
-        return archReviewContext.finish(options.archReviewContext, result, runtimeHost.recorder);
+      if (request.role === 'arch-review') {
+        const verdict = archReviewContext.finish(options.archReviewContext, result, runtimeHost.recorder);
+        if (epic) {
+          epic.liveRepair();
+          require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+          epic.complete(verdict);
+        }
+        return verdict;
+      }
       if (repairPrepared) {
         const repairRecorder = request.signals.signatureState === 'first' ? runtimeHost.recorder : repairPredecessors.get(repairPrepared).selected.recorder;
         recheckRepair(repairPrepared, options);
@@ -3724,6 +3830,10 @@ function createCodexDeliveryHost(options = {}) {
         if (signed.status === 'verification_failed') return signed;
         const actionSubject = delta.length ? publishSignedRepair(repairPrepared, signed, options) : repairPrepared;
         const actions = applyRepairActions(actionSubject, output, options, result.receipt.dispatch_id);
+        if (epic) {
+          require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+          epic.complete({ output, actions });
+        }
         return Object.freeze({ ...signed, repair: sealed, repair_result: output, actions,
           ...(delta.length ? { publication: { status: 'confirmed', transition: actionSubject.repair.signed_transition } } : {}) });
       }
@@ -3750,12 +3860,17 @@ function createCodexDeliveryHost(options = {}) {
           fail('INVALID_RESULT', 'CI repair result differs from canonical subject');
         if (output.status !== 'fixed') {
           if (scopedTreeOf(prepared, options).changed.length) fail('INVALID_RESULT', 'only fixed CI repairs may change source');
+          if (epic) epic.complete(output);
           return Object.freeze({ ...result, repair_result: output });
         }
         const artifact = finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder });
         if (!artifact.artifact) return Object.freeze({ ...artifact, repair_result: output });
         const publication = publishSignedCiRepair(artifact.artifact.candidate_id, artifact.artifact,
           { ...options, recorder: runtimeHost.recorder }, prepared.stateRoot, prepared.key);
+        if (epic) {
+          require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+          epic.complete({ output, publication });
+        }
         return Object.freeze({ ...artifact, repair_result: output, publication });
       }
       if (request.role === 'drift-check')
@@ -3763,7 +3878,7 @@ function createCodexDeliveryHost(options = {}) {
       if (!committing) return result;
       let artifact = finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder,
         executorCompleted: completedExecutors.get(result.receipt?.dispatch_id) });
-      if (retryableVerificationFailure(artifact)) {
+      if (!epic && retryableVerificationFailure(artifact)) {
         const failure = verificationFailureContext(artifact);
         if (scheduleVerificationRetry(options.controller, scope.run_id, failure)) {
           const retryContext = { ...originalContext };
@@ -3786,6 +3901,7 @@ function createCodexDeliveryHost(options = {}) {
             executorCompleted: completedExecutors.get(result.receipt?.dispatch_id) });
         }
       }
+      if (epic && artifact.artifact?.status === 'committed') epic.complete(artifact.artifact);
       return artifact;
     },
   });
@@ -3904,6 +4020,7 @@ function runHostPreflight(options, scope, { report = false, ...extra } = {}) {
 async function runResumeCli(argv, stdout, options) {
   const parsed = parseResumeArguments(argv);
   const scope = canonicalCliScope(readResumeScope(parsed.scopeFile));
+  options = assertResumeTarget(options, scope);
   const gate = runHostPreflight(options, scope, { scope: 'environment' });
   if (gate.code !== 0) return gate.result;
   const stateDir = storageDirectory(options, scope);
@@ -3989,6 +4106,7 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
   if (Array.isArray(argv) && argv[0] === '--resume-repair-actions') {
     const parsed = parseRepairActionResumeArguments(argv);
     const resumeScope = readResumeScope(parsed.scopeFile);
+    options = assertResumeTarget(options, resumeScope);
     const gate = runHostPreflight(options, canonicalCliScope(resumeScope), { scope: 'environment' });
     if (gate.code !== 0) return gate.result;
     const result = resumeRepairActions(options, parsed.dispatchId, resumeScope);
@@ -4009,6 +4127,10 @@ async function runCli(argv = process.argv.slice(2), stdout = process.stdout, opt
     if (options.graphDir && path.resolve(options.graphDir) !== path.resolve(parsed.graphDir))
       fail('INVALID_INPUT', 'conflicting canonical graph selectors');
     options = { ...options, graphDir: parsed.graphDir };
+  }
+  if (parsed && !checkOnly) {
+    const epic = codexEpicAdmission(options, scope, parsed.launch);
+    if (epic) options = { ...options, epicAdmission: epic, graphDir: epic.graphDir, refreshGit: false };
   }
   // @contract: a state refusal met while gathering preflight inputs is reported as a finding, not thrown.
   const stateInputs = () => {
@@ -4058,7 +4180,9 @@ async function runReview(parsed, scope, options, stdout) {
 }
 
 async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
-  const archDispatchId = parsed.launch.role === 'arch-review' ? parsed.launch.dispatch_id || newDispatchId() : null;
+  const epic = options.epicAdmission;
+  if (epic) epic.inspect();
+  const archDispatchId = parsed.launch.role === 'arch-review' ? epic?.dispatchId || parsed.launch.dispatch_id || newDispatchId() : null;
   const preparedArchReview = parsed.launch.role === 'arch-review'
     ? archReviewContext.prepare(scope, parsed.launch, {
       graphDir: options.graphDir || process.env.SHIPYARD_GRAPH_DIR,
@@ -4070,7 +4194,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
   const preparedReview = preparedArchReview || preparedCodeReview;
   const request = preparedReview ? { ...preparedReview.launch, signals: { ...preparedReview.launch.signals },
     context: { ...preparedReview.launch.context }, dispatch_id: archDispatchId || codeDispatchId } : parsed.launch;
-  request.dispatch_id = request.dispatch_id || newDispatchId();
+  request.dispatch_id = epic?.dispatchId || request.dispatch_id || newDispatchId();
   const preparedRepair = request.role === 'review-fix' ? prepareRepair(options, scope, request.context) : null;
   const archReviewSignals = preparedArchReview ? admitArchitectureInput(preparedArchReview, request, options,
     options.host?.capabilities || options.capabilities || {}) : null;
@@ -4138,7 +4262,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
     catch (error) { heartbeatError = error; clearInterval(heartbeat); }
   }, heartbeatMs);
   heartbeat.unref?.();
-  const inflightDir = inflightGraphDir(options, scope.worktree);
+  const inflightDir = !epic && inflightGraphDir(options, scope.worktree);
   const inflight = inflightDir ? { graphDir: inflightDir, worktree: scope.worktree, dispatch_id: dispatchId, pid: process.pid,
     ...(preparedReview && path.resolve(inflightDir, '../..') === fs.realpathSync(scope.worktree)
       ? { refreshBoard: false } : {}) } : null;
@@ -4165,6 +4289,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
       agentDir: options.agentDir,
       agentManifest: options.agentManifest,
       graphDir: options.graphDir,
+      epicAdmission: epic,
       storageRoot: options.storageRoot,
       finalizeCommit: options.finalizeCommit,
       verification: options.verification,
@@ -4233,6 +4358,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
 }
 
 module.exports = Object.freeze({
+  consumeEpicAdmission,
   SCHEMA,
   MAX_ARGS_BYTES,
   normalizedRepairFeedback,
