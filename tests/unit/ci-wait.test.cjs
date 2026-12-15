@@ -886,6 +886,8 @@ function stubGhRerun(dir, options = {}) {
   const head = options.head || HEAD;
   const runId = options.runId || 777;
   const authorityHome = options.authorityHome || dir;
+  const liveRepo = { id: 42, full_name: 'acme/widgets' };
+  const branch = 'ticket/live';
   fs.writeFileSync(path.join(bin, 'authority.cjs'),
     `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome)} });`);
   const barrier = options.barrier
@@ -896,19 +898,28 @@ function stubGhRerun(dir, options = {}) {
     ? `sleep ${Number(options.rerunDelaySeconds)}; ` : '';
   const journalFailure = options.journalDirectoryAfterRerun
     ? `mkdir ${JSON.stringify(options.journalDirectoryAfterRerun)}; ` : '';
+  const acknowledge = path.join(dir, 'show-rerun-attempt');
+  const visible = options.delayedAttempt ? ` && [ -f ${JSON.stringify(acknowledge)} ]` : '';
+  const afterClaim = options.protectAfterClaim ? `    if [ -f .planning/graph/ci-waits.json ]; then
+      node ${JSON.stringify(options.protectAfterClaim)} || exit 1
+    fi\n` : '';
   fs.writeFileSync(path.join(bin, 'gh'),
     '#!/bin/sh\n' +
     'case "$1 $2" in\n' +
     `  "pr checks") ${barrier}cat ${JSON.stringify(rows)}; exit 8 ;;\n` +
-    '  "api repos/"*)\n' +
-    `    attempt=1; [ ! -s ${JSON.stringify(log)} ] || attempt=2\n` +
-    `    printf '{"id":${runId},"head_sha":"${head}","repository":{"id":42,"full_name":"acme/widgets"},"run_attempt":%s,"status":"completed","conclusion":"cancelled"}\\n' "$attempt"; exit 0 ;;\n` +
+    '  "api repos/"*"/pulls/"*)\n' +
+    afterClaim +
+    '    pr=${2##*/}\n' +
+    `    printf '{"number":%s,"state":"open","head":{"sha":"${head}","ref":"${branch}","repo":${JSON.stringify(liveRepo)}},"base":{"ref":"main","repo":${JSON.stringify(liveRepo)}}}\\n' "$pr"; exit 0 ;;\n` +
+    '  "api repos/"*"/actions/runs/"*)\n' +
+    `    attempt=1; if [ -s ${JSON.stringify(log)} ]${visible}; then attempt=2; fi\n` +
+    `    printf '{"id":${runId},"head_sha":"${head}","repository":${JSON.stringify(liveRepo)},"head_repository":${JSON.stringify(liveRepo)},"head_branch":"${branch}","run_attempt":%s,"status":"completed","conclusion":"cancelled"}\\n' "$attempt"; exit 0 ;;\n` +
     `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${rerunDelay}${journalFailure}exit ${options.lostAck ? 1 : 0} ;;\n` +
     '  *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;\n' +
     'esac\n', { mode: 0o755 });
   const setRows = (r) => fs.writeFileSync(rows, JSON.stringify(r));
   const reruns = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
-  return { bin, setRows, reruns };
+  return { bin, setRows, reruns, showAttempt: () => fs.writeFileSync(acknowledge, '') };
 }
 
 function stubGhSlowChecks(dir, delayMs) {
@@ -930,6 +941,57 @@ const cancelRow = (startedAt, runId = 777) => ({
   name: 'publish', state: 'CANCELLED', bucket: 'cancel', startedAt,
   link: `https://github.com/acme/widgets/actions/runs/${runId}/job/1`,
 });
+
+for (const timing of ['before reservation', 'before submission']) {
+  test(`an unbound waiter cannot rerun the live PR of another graph protected ${timing}`, () => {
+    const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+    const dir = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+    const owned = project(null, null);
+    const graph = path.join(owned, '.planning', 'graph');
+    const scripts = path.dirname(SCRIPT);
+    const { createRepositoryEffectStore } = require(path.join(scripts, 'run-store.cjs'));
+    const git = (...args) => {
+      const result = spawnSync('git', args, { cwd: owned, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const userInfo = os.userInfo;
+    try {
+      git('init', '-q');
+      git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+      fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+        'T-01-02': { phase: 1, branch: 'ticket/registered' },
+      } }));
+      os.userInfo = () => ({ homedir: dir });
+      const protection = path.join(dir, 'protect.cjs');
+      fs.writeFileSync(protection, `
+const { bindEpic, bindRemotePrTarget, createRunController } = require(${JSON.stringify(path.join(scripts, 'run-controller.cjs'))});
+const target = bindRemotePrTarget({ repo: 'acme/widgets', number: 101, branch: 'ticket/registered', ticket: 'T-01-02' });
+createRunController().beginEpic(bindEpic({ graphDir: ${JSON.stringify(graph)}, phase: 1 }), { targets: [target] });
+  `);
+      const gh = stubGhRerun(dir, timing === 'before submission' ? { protectAfterClaim: protection } : {});
+      if (timing === 'before reservation') {
+        const protect = spawnSync(process.execPath, ['--require', path.join(gh.bin, 'authority.cjs'), protection], { encoding: 'utf8' });
+        assert.equal(protect.status, 0, protect.stderr);
+      }
+      gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+      const outcome = asJson(null, null, shortWait, { dir, bin: gh.bin });
+      assert.equal(outcome.code, 0);
+      assert.match(outcome.json.watched[0].checks.rerun.error, /repository effect authority/);
+      assert.deepEqual(gh.reruns(), []);
+      const { reruns } = createRepositoryEffectStore().read();
+      if (timing === 'before reservation') assert.equal(reruns, undefined);
+      else {
+        const [claim] = Object.values(reruns);
+        assert.equal(claim.status, 'claimed');
+        assert.equal(claim.submission, null);
+        assert.ok(claim.runner.pid > 1);
+      }
+    } finally {
+      os.userInfo = userInfo;
+      for (const root of [dir, owned]) fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test('a lone cancel is rerun once and journalled; a second cancel on the head is failing, no second rerun', () => {
   const dir = project(ciOnly(), stateWith({ 'T-01-01': { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD } }));
@@ -1375,7 +1437,7 @@ test('a remote rerun claim survives contention and a lost acknowledgement across
   const b = project(ciOnly(), stateWith({ 'T-01-01': { ...subject, pr: 102, repo: 'ACME/Widgets' } }));
   const barrier = path.join(a, 'barrier');
   fs.mkdirSync(barrier);
-  const gh = stubGhRerun(a, { rerunDelaySeconds: 0.3, lostAck: true, barrier });
+  const gh = stubGhRerun(a, { rerunDelaySeconds: 0.3, lostAck: true, barrier, delayedAttempt: true });
   gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
   const args = ['--json', ...shortWait];
   const options = { bin: gh.bin };
@@ -1393,6 +1455,11 @@ test('a remote rerun claim survives contention and a lost acknowledgement across
     const result = replay.json.watched[0].checks.rerun;
     assert.equal(result.awaiting_rerun, '777');
     assert.equal(result.error, undefined);
+    gh.showAttempt();
+    const observed = asJson(null, null, shortWait, { dir: b, ...options });
+    assert.equal(observed.code, 0);
+    assert.equal(waits(b).reruns[`T-01-01:${HEAD}`].status, 'applied');
+    assert.deepEqual(gh.reruns(), ['777']);
   } finally {
     fs.rmSync(a, { recursive: true, force: true });
     fs.rmSync(b, { recursive: true, force: true });

@@ -5,10 +5,15 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const test = require('node:test');
-const { bindEpic, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
-const { acquire } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
+const { bindEpic, createRunController, digest } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const { acquire, gitGuardStatus } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
+const { createRestart } = require('../../plugins/delivery-pipeline/scripts/epic-restart.cjs');
+const { dependencyDigest } = require('../../plugins/delivery-pipeline/scripts/front.cjs');
+const { createGraphRunStore, createRepositoryEffectStore } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
+const publication = require('../../plugins/delivery-pipeline/scripts/wait-events.cjs');
 const observer = require('../../plugins/delivery-pipeline/scripts/session-observer.cjs');
 
 const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
@@ -47,6 +52,17 @@ function fixturePreload() {
       }
       return read(file, ...args);
     };
+    if (process.env.EPIC_FIXTURE_MODE === 'rerun-deadline') {
+      const lock = require(path.join(process.env.EPIC_FIXTURE_SCRIPTS, 'lock.cjs'));
+      const writeAtomic = lock.writeAtomic;
+      lock.writeAtomic = (file, content, ...args) => {
+        writeAtomic(file, content, ...args);
+        if (path.basename(file) === 'ci-waits.json'
+            && Object.values(JSON.parse(content).reruns || {}).some(entry => entry.status === 'claimed')) {
+          fs.writeFileSync(path.join(root, 'clock'), String(Number(process.env.EPIC_FIXTURE_CLOCK) + 4600));
+        }
+      };
+    }
   }
   if (program === 'gsd-sync.cjs') {
     record({ kind: 'projection', at: Date.now(), deadline: Number(process.env.SHIPYARD_STATE_SYNC_DEADLINE_MS) });
@@ -72,6 +88,9 @@ function offlineGitHub() {
   const afterFirstPoll = at > Number(process.env.EPIC_FIXTURE_CLOCK);
   const merged = mode === 'merge' && afterFirstPoll;
   const baseMoved = mode === 'integration' && afterFirstPoll;
+  const cancelled = mode === 'rerun' || mode === 'rerun-deadline';
+  const repository = { id: 42, full_name: 'acme/widgets' };
+  const rerunLog = path.join(root, 'reruns');
   const prs = [101, 102, 103].map((number, index) => {
     const id = `T-55-0${index + 1}`;
     return {
@@ -101,18 +120,31 @@ function offlineGitHub() {
   } else if (kind === 'pr checks' && pr) {
     if (mode === 'outage' && scope === 'active') {
       process.exitCode = 1;
+    } else if (cancelled && pr.number === 101) {
+      output([{ name: 'CI', state: 'CANCELLED', bucket: 'cancel', startedAt: '2020-01-01T00:00:00Z',
+        link: 'https://github.com/acme/widgets/actions/runs/777/job/1' }]);
+      process.exitCode = 8;
     } else {
       const pass = pr.number === 103 || pr.number === 101 && (mode === 'checks' && afterFirstPoll || mode === 'partial-state');
       output([{ name: 'CI', state: pass ? 'SUCCESS' : 'IN_PROGRESS', bucket: pass ? 'pass' : 'pending' }]);
       process.exitCode = pass ? 0 : 8;
     }
+  } else if (kind === 'run rerun') {
+    fs.appendFileSync(rerunLog, args[2] + '\n');
   } else if (kind === 'repo view') output({ owner: { login: 'acme' }, name: 'widgets' });
   else if (args[1]?.endsWith('/branches')) {
     process.stdout.write(['main', 'epic/current', ...prs.map(row => row.headRefName)].join('\n'));
   } else if (args[1]?.includes('/compare/')) {
     process.stdout.write(args[1].endsWith('main...epic/current') ? '1' : '0');
   } else if (args[1]?.includes('/statuses')) output([]);
-  else if (args[1]?.endsWith('/pulls/101')) output({ state: merged ? 'closed' : 'open', merged, head: { sha: prs[0].headRefOid } });
+  else if (args[1]?.endsWith('/actions/runs/777')) {
+    output({ id: 777, head_sha: prs[0].headRefOid, repository, head_repository: repository, head_branch: prs[0].headRefName,
+      run_attempt: fs.existsSync(rerunLog) ? 2 : 1, status: 'completed', conclusion: 'cancelled' });
+  } else if (args[1]?.endsWith('/pulls/101')) {
+    output({ number: 101, state: merged ? 'closed' : 'open', merged,
+      head: { sha: prs[0].headRefOid, ref: prs[0].headRefName, repo: repository },
+      base: { ref: prs[0].baseRefName, repo: repository } });
+  }
   else process.exitCode = 1;
 }
 
@@ -135,7 +167,8 @@ function project(t, history = 10) {
   fs.chmodSync(gh, 0o755);
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !/^(?:SHIPYARD_|GSD_|CLAUDE_|CODEX_|NODE_OPTIONS$|NODE_PATH$|GIT_)/.test(name)));
-  Object.assign(env, { PATH: `${bin}:${process.env.PATH}`, NODE_OPTIONS: `--require=${preload}`, EPIC_FIXTURE_ROOT: root });
+  Object.assign(env, { PATH: `${bin}:${process.env.PATH}`, NODE_OPTIONS: `--require=${preload}`,
+    EPIC_FIXTURE_ROOT: root, EPIC_FIXTURE_SCRIPTS: scripts });
   function git(...args) {
     const result = spawnSync('git', args, { cwd: root, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -397,4 +430,120 @@ test('restart repairs a snapshot interrupted before its commit marker', (t) => {
   assert.equal(repaired.body.timed_out, true);
   assert.equal(fixture.read('delivery-state.json')[parent].checks.pending, 1);
   assert.equal(fixture.read('delivery-state-meta.json').generation, before + 1);
+});
+
+test('a later bound waiter retries a reservation whose deadline ran out before submission', t => {
+  const fixture = project(t, 0);
+  const shared = path.join(fixture.root, '.local', 'state', 'shipyard', 'delivery-effects', 'effects.json');
+  const claim = () => Object.values(JSON.parse(fs.readFileSync(shared, 'utf8')).reruns)[0];
+  const first = fixture.wait({ mode: 'rerun-deadline' });
+  assert.equal(first.result.status, 0, first.result.stdout);
+  assert.equal(first.body.timed_out, true);
+  assert.ok(first.events.every(event => event.args?.slice(0, 2).join(' ') !== 'run rerun'));
+  const abandoned = claim();
+  assert.equal(abandoned.status, 'claimed');
+  assert.equal(abandoned.runner, null);
+  assert.equal(abandoned.submission, null);
+  assert.equal(fixture.read('ci-waits.json').reruns[`${parent}:${abandoned.head}`].status, 'claimed');
+
+  const second = fixture.wait({ mode: 'rerun' });
+  assert.equal(second.result.status, 0, second.result.stdout);
+  assert.equal(second.body.timed_out, true);
+  const applied = claim();
+  assert.equal(applied.status, 'applied');
+  assert.notEqual(applied.reservation_id, abandoned.reservation_id);
+  assert.ok(applied.runner.pid > 1);
+  assert.ok(applied.submission.started_at);
+  assert.equal(fs.readFileSync(path.join(fixture.root, 'reruns'), 'utf8'), '777\n');
+});
+
+test('epic restart releases a verified unsubmitted rerun only after its runner stops', async t => {
+  const area = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'shipyard-epic-restart-'));
+  t.after(() => fs.rmSync(area, { force: true, recursive: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: area }));
+  const root = path.join(area, 'project');
+  fs.mkdirSync(root);
+  for (const [key, value] of Object.entries({ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' })) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  for (const args of [['init', '-q', '-b', 'main'], ['remote', 'add', 'origin', `https://github.com/${repo}.git`],
+    ['config', 'protocol.allow', 'never']]) {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const graph = path.join(root, '.planning', 'graph');
+  const ticket = { phase: 55, branch: `ticket/${parent}` };
+  fs.mkdirSync(graph, { recursive: true });
+  const write = (file, value) => fs.writeFileSync(path.join(graph, file), JSON.stringify(value));
+  write('tickets.json', { tickets: { [parent]: ticket } });
+  const store = createGraphRunStore(graph);
+  let generation = 0;
+  const remoteCalls = [];
+  const restart = createRestart({ graphDir: graph, phase: 55, fixtureIO: {
+    step(script, args) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      if (script !== 'state-sync.cjs') {
+        remoteCalls.push([script, args]);
+        throw new Error('unexpected remote command');
+      }
+      const state = { [parent]: { status: 'pending', branch: ticket.branch, dependency_mode: 'legacy',
+        dependency_epoch: null, dependency_digest: dependencyDigest(ticket) } };
+      const front = { actionable: {}, waiting: {} };
+      const observation = { scheduling: { maxConcurrentAgents: 1 }, tickets: {
+        [parent]: { status: 'pending', pr: null, head: null },
+      } };
+      const previous = store.readPublicationHead();
+      write('delivery-state.json', state);
+      write('delivery-front.json', front);
+      generation++;
+      write('delivery-state-meta.json', { schema_version: 1, generation, observation_generation: generation,
+        generated_at: new Date().toISOString(), observed_at: new Date().toISOString(), observation_projection: observation,
+        binding: { schema_version: 1, observation_generation: generation, state_digest: publication.digest(JSON.stringify(state)),
+          front_digest: publication.digest(JSON.stringify(front)), observation_digest: publication.digest(observation) } });
+      assert.equal(store.compareAndSetPublicationHead(previous, publication.publicationHead(graph)), true);
+    },
+  } });
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+  const exited = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  const identity = restart.status().identity;
+  const now = Date.now();
+  const proof = { approval: { kind: 'fixture', identity, approved_at: now, approved_by: 'fixture',
+    abort_by: 'fixture', reference: 'rerun restart' }, deadline_at: now + 60_000, grace_ms: 1000 };
+  const effects = createRepositoryEffectStore();
+  const key = digest(['github.com', 42, '777', landing]);
+  const reservation = { scope: identity, ticket: parent, repository_id: 42, repo, pr: 101, head: landing,
+    run_id: '777', attempt: 1, at: new Date(now).toISOString(), status: 'claimed',
+    runner: { pid: child.pid, group: child.pid } };
+  effects.transact(shared => { shared.reruns = { [key]: reservation }; });
+  const transition = restart.request('bind-legacy', proof).restart.id;
+  const evidence = reruns => {
+    const guard = gitGuardStatus(root);
+    const inventory = { intake_closed: true, complete: true, processes: [], observed_at: Date.now() };
+    return { ...proof, transition, epic: inventory, reruns, repositories: [{
+      ...inventory, checkout: root, common: guard.common, worktrees: [root],
+      generation: guard.generation, legacy_lock: guard.lock?.identity ?? null,
+    }] };
+  };
+  const receipt = { [key]: { digest: digest(reservation), disposition: 'not_applied', reference: 'offline submission audit' } };
+  const live = await restart.reconcile(evidence(receipt));
+  assert.equal(live.restart.holds[0]?.code, 'RESTART_QUIESCENCE', JSON.stringify(live.restart.holds));
+  assert.equal(effects.read().reruns[key].status, 'claimed');
+
+  child.kill('SIGTERM');
+  await exited;
+  const unknown = await restart.reconcile(evidence({}));
+  assert.equal(unknown.restart.holds[0]?.code, 'RESTART_RERUN', JSON.stringify(unknown.restart.holds));
+  assert.equal(effects.read().reruns[key].status, 'claimed');
+
+  const recovered = await restart.reconcile(evidence(receipt));
+  assert.deepEqual(recovered.restart.holds, []);
+  assert.equal(recovered.restart.stage, 'publishing');
+  assert.equal(effects.read().reruns[key].status, 'released');
+  assert.deepEqual(remoteCalls, []);
 });
