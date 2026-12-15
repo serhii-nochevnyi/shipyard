@@ -18,7 +18,7 @@ const {
 
 const ROOT = path.resolve(__dirname, '../..');
 const PACKAGE = 'plugins/shipyard';
-const BASE = '7733e2d80b6737dc098d94f8223296722fe4d97e';
+const BASE = '7204693e06bb6b1de76421e4b716b1d6c2a23cfc';
 const MANIFEST = '.codex-plugin/plugin.json';
 const IDENTITY = 'package-build.json';
 const MIRROR = 'host/plugins/delivery-pipeline';

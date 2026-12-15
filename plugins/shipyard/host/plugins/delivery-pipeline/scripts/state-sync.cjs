@@ -21,8 +21,7 @@
 //   direct-to-main — legacy: dependents wait for parents to MERGE; base is main
 //     (or the deepest unmerged dependency branch under stacking).
 //
-// Ticket↔PR matching is branch-first with a ticket-ID-marker fallback
-// (ticket-pr-match.cjs). `since` records when a ticket entered its status;
+// `since` records when a ticket entered its status;
 // transitions are appended to delivery-log.jsonl (pipeline-stats.cjs input).
 //
 // MULTI-REPO. A ticket may carry `repo: owner/name` (from `delivery.repo`) and
@@ -42,19 +41,27 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const {
-  diagnostic, runBounded, timeoutFromEnv,
+  deadlineError, diagnostic, isScopedChild, remainingDeadlineMs, runBounded, runScoped,
+  timeoutFromEnv, withDeadlineLock,
 } = require(path.join(__dirname, 'command-runner.cjs'));
-const { matchTicketPr } = require(path.join(__dirname, 'ticket-pr-match.cjs'));
-const { readLedger, recordPr } = require(path.join(__dirname, 'pr-ledger.cjs'));
+const {
+  matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber, validOid, verifiesPriorLandedPr,
+} = require(path.join(__dirname, 'ticket-pr-match.cjs'));
+const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
 const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
-const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight } = require(path.join(__dirname, 'front.cjs'));
+const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
+  authenticateEpicObserver, dependencyDigest, readEpicView } = require('./front.cjs');
+const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
+const { createGraphRunStore, digest } = require('./run-store.cjs');
+const { readPublishedUnlocked, candidateRevisions, publicationHead,
+  matchesPublicationHead } = require('./wait-events.cjs');
 const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
 // The park RECORDS, never the flat `activeEscalations` view: the board's lifting
 // sentence is chosen from the park's KIND, and the flat map keeps the kind only
 // as a text prefix. front.cjs's CLI and dispatch-record's refreshFront already
 // read it this way; this file was the last caller that did not.
-const { activeParks } = require(path.join(__dirname, 'escalation-record.cjs'));
+const { activeParks, fingerprint: escalationFingerprint } = require(path.join(__dirname, 'escalation-record.cjs'));
 // "An agent is holding this one" — the third durable fact GitHub cannot know, and
 // the one this writer used to drop. See the comment at DISPATCHED below.
 const { activeDispatches } = require(path.join(__dirname, 'dispatch-record.cjs'));
@@ -64,12 +71,12 @@ const { activeDispatches } = require(path.join(__dirname, 'dispatch-record.cjs')
 const {
   activeTrackersForPublishLocked, metadataIdentity,
 } = require(path.join(__dirname, 'tracker-record.cjs'));
-const { withLock, writeAtomic, lockDirFor } = require(path.join(__dirname, 'lock.cjs'));
+const { writeAtomic, lockDirFor, epicProcessLockDir } = require(path.join(__dirname, 'lock.cjs'));
 const { classify, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
 const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resolve.cjs'));
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
 // verdict the board and the guard must agree on cannot be held by three copies.
-const { readGate } = require(path.join(__dirname, 'gate-trailer.cjs'));
+const { readGate, parseGate, gateFromStatus, STATUS_CONTEXT } = require(path.join(__dirname, 'gate-trailer.cjs'));
 const { nonPrimaryParents, cascadeCarrier } = require(path.join(__dirname, 'diamond-parents.cjs'));
 const { retiredEpicProof, retiredEpicBase } = require(path.join(__dirname, 'ticket-base.cjs'));
 const { readCapacitySnapshot } = require(path.join(__dirname, 'capacity-lease.cjs'));
@@ -78,13 +85,95 @@ function currentReviewAdmission(input) {
   return require('./gate-trailer.cjs').verifyCurrentReviews(input);
 }
 
-module.exports = Object.freeze({ currentReviewAdmission });
+const SYNC_DEADLINE_ENV = 'SHIPYARD_STATE_SYNC_DEADLINE_MS';
 
-if (require.main === module) {
+function syncOwner(graphDir, argv) {
+  const at = argv.indexOf('--epic-binding');
+  const inherited = process.env.SHIPYARD_EPIC_BINDING;
+  if (at === -1 && !inherited) return null;
+  const owner = authenticateEpicObserver(graphDir, at === -1 ? inherited : argv[at + 1]);
+  if (at !== -1 && inherited) {
+    const other = authenticateEpicObserver(graphDir, inherited);
+    if (owner.phase !== other.phase || owner.lease_id !== other.lease_id) throw new Error('conflicting epic bindings');
+  }
+  return owner;
+}
+
+async function runScopedStateSync(graphDir, argv, deadline) {
+  const cwd = path.resolve(graphDir, '..', '..');
+  const owner = syncOwner(graphDir, argv);
+  const result = await runScoped(process.execPath, [__filename, ...argv], {
+    cwd,
+    deadline,
+    guardDir: owner ? epicProcessLockDir(owner.graph_dir, owner.phase) : lockDirFor(cwd),
+    captureProgress: true,
+    env: { ...process.env, [SYNC_DEADLINE_ENV]: String(deadline) },
+  });
+  let stage = 'refresh';
+  let publication = null;
+  let timedOut = result.timedOut;
+  const metrics = {};
+  for (const line of result.progress.split('\n').slice(0, -1)) {
+    const progress = JSON.parse(line);
+    stage = progress.stage;
+    publication = progress.publication ?? publication;
+    timedOut ||= progress.timed_out === true;
+    Object.assign(metrics, progress.metrics);
+  }
+  const ok = result.quiescent && !result.error && result.status === 0;
+  if (!ok && !publication && stage === 'publication' && result.quiescent && result.group && Date.now() < deadline) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state-meta.json'), 'utf8'));
+      const canonical = fs.realpathSync(graphDir);
+      const needsAnchor = Boolean(meta.observation_projection?.admission) || fs.existsSync(path.join(canonical, 'runs'));
+      const anchored = !needsAnchor || matchesPublicationHead(canonical, createGraphRunStore(canonical).readPublicationHead());
+      if (meta.pid === result.group && meta.by === 'state-sync' && anchored) {
+        publication = 'committed';
+      }
+    } catch { publication = null; }
+  }
+  return { ...result, ok, timedOut, stage, publication, metrics,
+    projectionLag: !ok && (stage === 'projection' || publication === 'committed' && stage === 'publication') };
+}
+
+module.exports = Object.freeze({ currentReviewAdmission, runScopedStateSync });
+
+function syncState(argv, graphSelection, wallDeadline) {
+const workDeadline = wallDeadline - 125;
+let stage = 'refresh';
+let remoteCalls = 0;
+let overrun;
+function progress(nextStage, fields = {}) {
+  stage = nextStage;
+  if (Number.isFinite(wallDeadline)) {
+    fs.writeSync(3, JSON.stringify({ stage, ...fields }) + '\n');
+  }
+}
+
+function requireBudget(limit = Infinity) {
+  const remaining = remainingDeadlineMs(workDeadline, limit);
+  if (overrun || !remaining) {
+    progress(overrun || stage, { timed_out: true });
+    throw deadlineError(overrun || stage);
+  }
+  return remaining;
+}
+
+function stateLock(dir, name, fn, options) {
+  try {
+    requireBudget();
+    return withDeadlineLock(dir, name, workDeadline, fn, options);
+  } catch (error) {
+    if (error.code === 'ETIMEDOUT') progress(stage, { timed_out: true });
+    throw error;
+  }
+}
+
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const PROJECTION_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GSD_SYNC_TIMEOUT_MS', 120_000, 10 * 60_000);
-const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
+const GRAPH_DIR = fs.realpathSync(graphSelection.dir);
 const ROOT = path.resolve(GRAPH_DIR, '..', '..');
+const GH_CWD = graphSelection.how === 'flag' ? ROOT : process.cwd();
 const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
 const STATE = path.join(GRAPH_DIR, 'delivery-state.json');
 const FRONT = path.join(GRAPH_DIR, 'delivery-front.json');
@@ -170,10 +259,9 @@ function observationProjection(state) {
 // Tickets the RUN parked (an agent returned `escalate`, attempts > max). GitHub
 // cannot know this, and a front that keeps re-offering an escalated PR is an
 // infinite babysit loop — so the caller passes them in.
-const argv = process.argv.slice(2);
 const FULL_SYNC = argv.includes('--full');
 const parkedArg = argv.indexOf('--parked');
-const RUN_PARKED = parkedArg === -1
+const requestedParks = parkedArg === -1
   ? []
   : String(argv[parkedArg + 1] || '').split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -182,7 +270,7 @@ const RUN_PARKED = parkedArg === -1
 // 7s without — and it is only ever read for OPEN PRs. So the bulk window skips
 // it and a second, open-only pass fills it in (a handful of rows, ~1s). state-sync
 // runs on every babysit round, so its wall time is the conveyor's tick rate.
-const PR_FIELDS = 'number,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title';
+const PR_FIELDS = 'number,state,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergedAt,createdAt,url,title,isCrossRepository';
 const FULL_PR_FIELDS = `${PR_FIELDS},mergeCommit`;
 const PR_LOOKUP_FIELDS = `${PR_FIELDS},mergeCommit,reviewDecision,body,mergeStateStatus`;
 
@@ -242,8 +330,24 @@ function mergeShaOf(pr) {
 const REVIEW_FIELDS = 'number,reviewDecision,body,mergeStateStatus,author';
 
 function fail(msg) {
-  console.error(`state-sync: ${msg}`);
-  process.exit(1);
+  throw new Error(msg);
+}
+
+function runGh(args) {
+  const timeoutMs = requireBudget(GH_TIMEOUT_MS);
+  remoteCalls += 1;
+  const result = runBounded('gh', args, {
+    cwd: GH_CWD,
+    timeoutMs,
+    ...(Number.isFinite(wallDeadline) ? { killSignal: 'SIGKILL' } : {}),
+  });
+  if (Number.isFinite(wallDeadline) && result.timedOut) {
+    overrun = stage;
+    progress(stage, { timed_out: true, metrics: { refresh_remote_calls: remoteCalls } });
+    throw deadlineError(stage);
+  }
+  requireBudget();
+  return result;
 }
 
 // SHIPYARD_TIME=1 prints how long each gh call took. state-sync runs on every
@@ -255,7 +359,7 @@ function gh(args, { tolerate = false } = {}) {
   const done = () => {
     if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   };
-  const result = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const result = runGh(args);
   if (!result.error && result.status === 0) {
     done();
     return result.stdout;
@@ -274,7 +378,7 @@ function gh(args, { tolerate = false } = {}) {
 // conveyor's tick rate is untouched.
 function ghTry(args) {
   const t0 = TIME ? process.hrtime.bigint() : null;
-  const r = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const r = runGh(args);
   if (TIME) process.stderr.write(`  ${Number(process.hrtime.bigint() - t0) / 1e9}s  gh ${args.slice(0, 4).join(' ')}\n`);
   const why = (r.error || r.status !== 0) ? diagnostic(r) : '';
   return { status: r.error ? null : r.status, stdout: (r.stdout || '').trim(), stderr: why };
@@ -327,10 +431,10 @@ function ghTry(args) {
 function ghChecks(prNumber, repo) {
   const args = ['pr', 'checks', String(prNumber), '--json', CHECK_FIELDS];
   if (repo) args.push('--repo', repo);
-  const r = runBounded('gh', args, { timeoutMs: GH_TIMEOUT_MS });
+  const r = runGh(args);
   const stdout = (r.stdout || '').trim();
   let rows = null;
-  if (stdout) {
+  if (!r.error && stdout) {
     try {
       const parsed = JSON.parse(stdout);
       if (Array.isArray(parsed)) rows = parsed;
@@ -373,7 +477,22 @@ try {
 } catch (e) {
   fail(`.planning/graph/tickets.json is not valid JSON (${e.message}) — re-run validate-graph`);
 }
-const tickets = graph.tickets || {};
+function publicationEpics() {
+  const local = graphEpicRecords(GRAPH_DIR);
+  return local.filter(record => record.requested_mode || record.mode !== 'legacy' || record.restart?.stage === 'complete');
+}
+function dependencyOwners(records) {
+  return digest(records.map(({ identity, membership, mode, owner, requested_mode }) =>
+    [identity, membership, mode, owner.epoch, owner.lease_id, requested_mode ?? null]));
+}
+const publicationOwners = publicationEpics();
+const epicBinding = syncOwner(GRAPH_DIR, argv);
+const independent = new Set(publicationOwners.filter(record => record.mode === 'active'));
+const projection = independent.size ? projectPhaseDependencies(graph.tickets || {}, independent) : null;
+if (projection?.errors.length) fail(projection.errors.join('; '));
+const tickets = projection?.tickets || graph.tickets || {};
+const controllerTickets = new Set(publicationOwners.flatMap(record => record.membership.map(id => normalizeTicketId(id))));
+let runParked = requestedParks.filter(id => !controllerTickets.has(normalizeTicketId(id)));
 const epics = graph.epics || {};
 if (!Object.keys(tickets).length) fail('tickets.json contains no tickets — re-run validate-graph');
 
@@ -421,17 +540,27 @@ const notices = [];
 // invokes, and it releases the state lock before gsd-sync takes it.
 function publishGsdProjection() {
   if (cfg.gsd_sync === false) return { skipped: true };
-  const result = runBounded(process.execPath, [GSD_SYNC, '--json'], {
+  progress('projection');
+  const timeoutMs = requireBudget(PROJECTION_TIMEOUT_MS);
+  const result = runBounded(process.execPath, [GSD_SYNC, '--json', '--graph', GRAPH_DIR], {
     cwd: ROOT,
-    timeoutMs: PROJECTION_TIMEOUT_MS,
+    env: { ...process.env, SHIPYARD_GRAPH_DIR: GRAPH_DIR,
+      ...(Number.isFinite(wallDeadline) ? { [SYNC_DEADLINE_ENV]: String(wallDeadline) } : {}) },
+    timeoutMs,
+    ...(Number.isFinite(wallDeadline) ? { killSignal: 'SIGKILL' } : {}),
   });
-  if (result.error) fail(`could not run gsd-sync.cjs: ${diagnostic(result)}`);
+  if (result.error) {
+    progress('projection', { timed_out: result.timedOut });
+    fail(`could not run gsd-sync.cjs: ${diagnostic(result)}`);
+  }
   let payload;
   try {
     payload = JSON.parse((result.stdout || '').trim());
   } catch {
     fail(`gsd-sync.cjs returned non-JSON output: ${diagnostic(result)}`);
   }
+  progress('projection', { metrics: payload.metrics, timed_out: payload.timed_out });
+  requireBudget();
   if (result.status !== 0 || payload.ok !== true) {
     const blockers = payload.applicable === false
       ? 'gsd-sync reported that the delivery project is not applicable'
@@ -488,6 +617,15 @@ if (!REPO_IDS.includes(null)) REPO_IDS.unshift(null); // the project's own repo 
 
 const repoArg = (repo) => (repo ? ['--repo', repo] : []);
 const apiBase = (repo) => (repo ? `repos/${repo}` : 'repos/{owner}/{repo}');
+function readArchitectureGate(repo, sha, body) {
+  if (!Number.isFinite(wallDeadline)) return readGate({ repo, sha, body, cwd: GH_CWD });
+  if (!validMergeSha(sha)) return parseGate(body);
+  const raw = gh(['api', `${apiBase(repo)}/commits/${sha.toLowerCase()}/statuses`], { tolerate: true });
+  let rows;
+  try { rows = JSON.parse(raw); } catch { return parseGate(body); }
+  const newest = Array.isArray(rows) && rows.find(row => row?.context === STATUS_CONTEXT);
+  return newest ? gateFromStatus(newest, sha.toLowerCase()) : parseGate(body);
+}
 let ownRepositorySlug;
 function repositorySlug(repo) {
   if (repo) return repo;
@@ -546,14 +684,17 @@ function reviewCheckpointObservation(pr, repo) {
 }
 const listingStats = { listedOpen: 0, lookedUp: 0, skippedLanded: 0 };
 
+function validPr(pr) {
+  return pr && typeof pr === 'object' && !Array.isArray(pr)
+    && Number.isSafeInteger(pr.number) && pr.number > 0 && ['OPEN', 'CLOSED', 'MERGED'].includes(pr.state)
+    && typeof pr.headRefName === 'string' && typeof pr.baseRefName === 'string' && typeof pr.title === 'string';
+}
+
 function parsePRList(raw) {
   if (raw === null || raw === undefined) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.some((pr) => !pr || typeof pr !== 'object' || Array.isArray(pr)
-        || !Number.isSafeInteger(pr.number) || !['OPEN', 'CLOSED', 'MERGED'].includes(pr.state)
-        || typeof pr.headRefName !== 'string' || typeof pr.baseRefName !== 'string'
-        || typeof pr.title !== 'string')) return null;
+    if (!Array.isArray(parsed) || !parsed.every(validPr)) return null;
     return parsed;
   } catch {
     return null;
@@ -599,17 +740,20 @@ function loadRepo(repo) {
       }
     }
   }
-  const branchesRaw = gh(['api', `${apiBase(repo)}/branches`, '--paginate', '--jq', '.[].name'], { tolerate: !!repo });
+  const branchesRaw = gh(['api', `${apiBase(repo)}/branches`, '--paginate', '--jq',
+    publicationOwners.length ? '.[] | [.name, .commit.sha] | @tsv' : '.[].name'], { tolerate: !!repo });
   const branchesAvailable = typeof branchesRaw === 'string';
-  const branches = new Set((branchesAvailable ? branchesRaw : '').split('\n').filter(Boolean));
+  const branchHeads = new Map((branchesAvailable ? branchesRaw : '').split('\n').filter(Boolean).map(line => line.split('\t')));
+  const branches = new Set(branchHeads.keys());
   // git.base_branch is the PROJECT's integration branch, so it only applies to
   // the project's own repo; a sibling repo keeps its own default.
   const defaultBranch = repo
     ? resolveIntegrationBranch({ projectRoot: ROOT, repo, config: cfg, exec: (_exe, args) => gh(args, { tolerate: true }) })
     : DEFAULT_BRANCH;
-  return { repo, available: true, openListAvailable, prs, branches, branchesAvailable, truncated, defaultBranch };
+  return { repo, available: true, openListAvailable, prs, branches, branchHeads, branchesAvailable, truncated, defaultBranch };
 }
 
+progress('github');
 const repoData = new Map();
 for (const r of REPO_IDS) repoData.set(r, loadRepo(r));
 
@@ -620,6 +764,7 @@ for (const r of REPO_IDS) repoData.set(r, loadRepo(r));
 // not a reason to abort the project's board.
 const localResolutions = new Map();
 for (const repo of REPO_IDS) {
+  requireBudget();
   if (!repo) continue;
   try {
     localResolutions.set(repo, resolveAndPersistRepository({
@@ -664,12 +809,12 @@ function prForNumber(repo, number) {
   if (!out) return [];
   try {
     const pr = JSON.parse(out);
-    return pr && typeof pr === 'object' && !Array.isArray(pr) ? [pr] : [];
+    return validPr(pr) && pr.number === number ? [pr] : [];
   } catch { return []; }
 }
 
 function immutableLandedSnapshot(ticket, before, integrationBranch) {
-  if (FULL_SYNC || mode !== 'epic-stacked' || !before || before.status !== 'merged'
+  if (mode !== 'epic-stacked' || !before || before.status !== 'merged'
       || !Number.isSafeInteger(before.pr) || !validMergeSha(before.merge_sha)
       || before.merged_into !== ticket.epic) return false;
   const phase = String(ticket.phase ?? '');
@@ -684,10 +829,8 @@ function isImmutableLandedTicket(ticket, before, recorded, repo, integrationBran
   if (!immutableLandedSnapshot(ticket, before, integrationBranch)
       || !recorded || recorded.number !== before.pr
       || (before.recorded_pr !== undefined && recorded.number !== before.recorded_pr)
-      || (recorded.repo || null) !== repo) return false;
-  if (before.branch !== ticket.branch && before.pr_branch !== ticket.branch) return false;
-  const historicalBranch = before.pr_branch || before.branch;
-  return recorded.head === historicalBranch || recorded.head === ticket.branch;
+      || !sameRepo(recorded.repo, repo)) return false;
+  return before.branch === ticket.branch && recorded.head === (before.pr_branch || before.branch);
 }
 
 function hasOpenTicketPr(ticketId, prs, epicBranch) {
@@ -695,13 +838,6 @@ function hasOpenTicketPr(ticketId, prs, epicBranch) {
   const marker = new RegExp(`(^|[^\\w-])${escaped}([^\\w-]|$)`);
   return prs.some((pr) => pr.state === 'OPEN' && pr.headRefName !== epicBranch
     && (String(pr.headRefName || '').startsWith(`ticket/${ticketId}-`) || marker.test(pr.title || '')));
-}
-
-function verifiesPriorLandedPr(before, candidate) {
-  const historicalBranch = before && (before.pr_branch || before.branch);
-  return !!(candidate && before && candidate.number === before.pr && candidate.state === 'MERGED'
-    && candidate.headRefName === historicalBranch && candidate.baseRefName === before.merged_into
-    && mergeShaOf(candidate) === before.merge_sha);
 }
 
 function previousEpicProof(phase, repo, branch) {
@@ -728,100 +864,97 @@ function previousEpicProof(phase, repo, branch) {
 }
 
 const prLedger = readLedger(GRAPH_DIR);
+const recoveredBindings = new Map();
 const state = {};
 const skippedLanded = new Set();
 for (const [id, t] of Object.entries(tickets)) {
+  requireBudget();
   const repo = repoOf(t);
   const rd = repoData.get(repo);
   const prs = rd.prs;
   const remoteBranches = rd.branches;
   const before = prev[id];
-  const historicalBranch = before && (before.pr_branch || before.branch);
-  const canonicalBranchChanged = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch);
-  const currentBranchSupersedesHistorical = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch && remoteBranches.has(t.branch));
-  const branchObservationUnknown = !!(before && typeof historicalBranch === 'string'
-    && t.branch !== historicalBranch && !rd.branchesAvailable);
   const recorded = prLedger.entries[id];
+  const repository = rd.available ? repositorySlug(repo) : null;
   const integrationBranch = rd.defaultBranch || DEFAULT_BRANCH;
-  let match = rd.available ? matchTicketPr(id, t, prs, recorded) : null;
+  const priorIdentity = hasPriorPrIdentity(before, id, repo, repository);
+  const priorLanded = priorIdentity && immutableLandedSnapshot(t, before, integrationBranch);
+  const priorVerified = priorIdentity && before.pr_binding && (before.status === 'pr-open'
+    || (before.status === 'merged' && validMergeSha(before.merge_sha) && before.merged_into));
+  const mayRecover = Boolean(priorLanded || priorVerified);
   const openEpicPr = prs.some((candidate) => candidate.state === 'OPEN' && candidate.headRefName === t.epic);
   const openTicketPr = hasOpenTicketPr(id, prs, t.epic);
-  if (match && match.pr.state !== 'OPEN' && openTicketPr) match = null;
-  if (match && match.pr.state !== 'OPEN' && currentBranchSupersedesHistorical
-      && match.pr.headRefName !== t.branch) match = null;
+  const canonicalWork = remoteBranches.has(t.branch) || !rd.branchesAvailable;
+  const mayUseLanding = (match) => match && (match.pr.state === 'OPEN'
+    || (!openTicketPr && (match.pr.headRefName === t.branch || !canonicalWork)));
+  const matchOptions = { id, ticket: t, repo, repository, recorded, previous: before, allowHistorical: mayRecover };
+  let headPrs = [];
+  let numberPrs = [];
+  const choose = () => {
+    const selected = matchPositiveTicketPr({ ...matchOptions, prs, headPrs, numberPrs });
+    if (mayUseLanding(selected)) return selected;
+    const exact = matchPositiveTicketPr({ ticket: t, repo, repository, prs, headPrs });
+    return mayUseLanding(exact) ? exact : null;
+  };
+  let match = rd.available ? choose() : null;
   let branchLookupAttempted = false;
   let branchLookupComplete = false;
-  if (!match && rd.available && !FULL_SYNC && rd.truncated) {
+  function lookupCanonicalHead() {
     branchLookupAttempted = true;
     listingStats.lookedUp += 1;
     const branchLookup = prsForBranchResult(repo, t.branch);
-    const extra = branchLookup.prs;
+    headPrs = branchLookup.prs;
     branchLookupComplete = branchLookup.available && !branchLookup.truncated;
-    const branchMatch = matchTicketPr(id, t, prs.concat(extra), null);
-    if (branchMatch) match = branchMatch;
   }
-  if (!match && rd.available && rd.openListAvailable && !rd.truncated && !openEpicPr
-      && rd.branchesAvailable && !openTicketPr && !currentBranchSupersedesHistorical && !branchObservationUnknown
+  const completeOpenListing = rd.openListAvailable && !rd.truncated;
+  if (!match && rd.available && !FULL_SYNC && rd.truncated) {
+    lookupCanonicalHead();
+    match = choose();
+  }
+  if (!FULL_SYNC && !match && rd.available && completeOpenListing && !openEpicPr && rd.branchesAvailable
+      && !openTicketPr && (!canonicalWork || before?.pr_branch === undefined)
+      && priorIdentity
       && isImmutableLandedTicket(t, before, recorded, repo, integrationBranch)) {
-    state[id] = prev[id];
+    const cached = { ...before };
+    if (!validOid(cached.head_sha)) delete cached.head_sha;
+    if (controllerTickets.has(id) && repository && (!cached.head_sha || !cached.pr_binding)) {
+      listingStats.lookedUp += 1;
+      const observed = matchPositiveTicketPr({ ...matchOptions, prs, numberPrs: prForNumber(repo, recorded.number) });
+      const pr = observed?.pr;
+      if (verifiesPriorLandedPr(before, pr) && validOid(pr.headRefOid)) {
+        cached.head_sha = pr.headRefOid;
+        if (!cached.pr_binding) {
+          cached.pr_binding = { ticket: id, repo: repository, number: pr.number, branch: pr.headRefName };
+          cached.matched_by = observed.matchedBy;
+        }
+      }
+    }
+    state[id] = cached;
     skippedLanded.add(id);
     listingStats.skippedLanded += 1;
     continue;
   }
-  let ledgerLookupMiss = false;
-  if (!match && !openTicketPr && !canonicalBranchChanged && !currentBranchSupersedesHistorical && !branchObservationUnknown
-      && rd.available && !FULL_SYNC && recorded && Number.isSafeInteger(recorded.number)) {
+  const lookupNumber = recorded?.number ?? (mayRecover && completeOpenListing && rd.branchesAvailable
+    ? before.pr : null);
+  const lookupHead = recorded?.head ?? (before?.pr_branch || before?.branch);
+  if (!match && rd.available && !openTicketPr && Number.isSafeInteger(lookupNumber)
+      && lookupNumber > 0 && (!recorded || sameRepo(recorded.repo, repo))
+      && (!canonicalWork || lookupHead === t.branch)) {
     listingStats.lookedUp += 1;
-    const extra = prForNumber(repo, recorded.number);
-    if (extra.length) match = matchTicketPr(id, t, prs.concat(extra), recorded);
-    ledgerLookupMiss = !match;
+    numberPrs = prForNumber(repo, lookupNumber);
+    match = choose();
   }
-  const staleLedgerMatchWithUnknownList = !rd.openListAvailable && match && match.pr.state !== 'OPEN';
-  if (rd.available && !branchLookupAttempted && (FULL_SYNC
-    ? (!match && rd.truncated)
-    : ((!match && (!recorded || !Number.isSafeInteger(recorded.number) || rd.truncated || ledgerLookupMiss))
-      || staleLedgerMatchWithUnknownList))) {
-    branchLookupAttempted = true;
-    listingStats.lookedUp += 1;
-    const branchLookup = prsForBranchResult(repo, t.branch);
-    const extra = branchLookup.prs;
-    branchLookupComplete = branchLookup.available && !branchLookup.truncated;
-    const branchMatch = matchTicketPr(id, t, prs.concat(extra), null);
-    if (branchMatch) match = branchMatch;
-    else if (!match && extra.length) match = matchTicketPr(id, t, extra, recorded);
+  const needsOpenCheck = !completeOpenListing && match
+    && (match.pr.state !== 'OPEN' || match.pr.headRefName !== t.branch);
+  if (rd.available && !branchLookupAttempted && (needsOpenCheck || (!match && (!FULL_SYNC
+      || rd.truncated || recorded)))) {
+    lookupCanonicalHead();
+    match = choose();
   }
-  if (match && match.pr.state !== 'OPEN' && (rd.truncated || !rd.openListAvailable) && !branchLookupComplete) {
-    match = null;
-  }
-  if (match && match.pr.state !== 'OPEN' && currentBranchSupersedesHistorical
-      && match.pr.headRefName !== t.branch) match = null;
-  const ledgerMatchesPrior = !recorded || (recorded.number === before?.pr
-    && recorded.head === historicalBranch && (recorded.repo || null) === repo
-    && (before.recorded_pr === undefined || recorded.number === before.recorded_pr));
-  if (!match && rd.available && rd.openListAvailable && !rd.truncated && !openEpicPr
-      && rd.branchesAvailable && !openTicketPr && !currentBranchSupersedesHistorical
-      && !branchObservationUnknown && ledgerMatchesPrior
-      && immutableLandedSnapshot(t, before, integrationBranch)) {
-    listingStats.lookedUp += 1;
-    const priorPr = prForNumber(repo, before.pr).find((candidate) => verifiesPriorLandedPr(before, candidate));
-    if (priorPr) {
-      let ledgerRecorded = recorded;
-      if (!ledgerRecorded) {
-        try {
-          ledgerRecorded = recordPr({
-            graphDir: GRAPH_DIR, ticket: id, number: before.pr, head: historicalBranch, repo,
-          });
-        } catch {
-          ledgerRecorded = null;
-        }
-      }
-      if (ledgerRecorded && ledgerRecorded.number === before.pr && ledgerRecorded.head === historicalBranch
-          && (ledgerRecorded.repo || null) === repo) {
-        match = { pr: priorPr, matchedBy: 'previous-merged' };
-      }
-    }
+  if (match && !completeOpenListing && !branchLookupComplete
+      && (match.pr.state !== 'OPEN' || match.pr.headRefName !== t.branch)) match = null;
+  if ((match?.matchedBy === 'previous-merged' || match?.matchedBy === 'previous-open') && !recorded) {
+    recoveredBindings.set(id, { number: match.pr.number, head: match.pr.headRefName, repo, created_at: nowIso });
   }
   const pr = match ? match.pr : null;
   /** @type {Record<string, any>} */
@@ -838,24 +971,28 @@ for (const [id, t] of Object.entries(tickets)) {
       };
     }
   }
-  if (recorded) entry.recorded_pr = recorded.number;
-  else if (match && match.matchedBy === 'previous-merged') entry.recorded_pr = match.pr.number;
-  if (match && match.matchedBy === 'legacy-marker') {
-    entry.matched_by = 'marker';
-    entry.pr_branch = pr.headRefName;
-  } else if (match && match.matchedBy === 'previous-merged') {
-    entry.matched_by = 'previous-merged';
-    entry.pr_branch = pr.headRefName;
-  }
+  const weakNumber = unverifiedPrNumber(before);
+  if (weakNumber && !(match?.matchedBy === 'head' && pr.number === weakNumber)) entry.unverified_pr = weakNumber;
   if (pr) {
+    if (recoveredBindings.has(id)
+        || (recorded?.number === pr.number && recorded.head === pr.headRefName && sameRepo(recorded.repo, repo))) {
+      entry.recorded_pr = pr.number;
+    }
+    entry.matched_by = match.matchedBy;
+    if (pr.headRefName !== t.branch) entry.pr_branch = pr.headRefName;
+    if (repository) entry.pr_binding = { ticket: id, repo: repository, number: pr.number, branch: pr.headRefName };
     if (pr.state === 'MERGED') {
       entry.status = 'merged';
       entry.url = pr.url;
+      if (validOid(pr.headRefOid)) entry.head_sha = pr.headRefOid;
       const prior = prev[id];
       const mergeSha = mergeShaOf(pr)
-        || (prior && prior.status === 'merged' && prior.pr === pr.number && validMergeSha(prior.merge_sha)
+        || (priorIdentity && prior.status === 'merged' && prior.pr === pr.number
+          && (prior.pr_branch || prior.branch) === pr.headRefName && prior.merged_into === pr.baseRefName
+          && validMergeSha(prior.merge_sha)
           ? prior.merge_sha : null);
       if (mergeSha) entry.merge_sha = mergeSha;
+      if (pr.mergedAt) entry.merged_at = pr.mergedAt;
       if (mode === 'epic-stacked') entry.merged_into = pr.baseRefName;
     } else if (pr.state === 'OPEN') {
       entry.status = 'pr-open';
@@ -920,7 +1057,7 @@ for (const [id, t] of Object.entries(tickets)) {
         const behind = typeof cmp === 'string' && /^\d+$/.test(cmp.trim()) ? parseInt(cmp.trim(), 10) : null;
         if (behind !== null) entry.behind_by = behind;
       }
-      const gate = entry.architecture.required ? readGate({ repo, sha: entry.head_sha, body: pr.body }) : require('./gate-trailer.cjs').parseGate(pr.body);
+      const gate = entry.architecture.required ? readArchitectureGate(repo, entry.head_sha, pr.body) : parseGate(pr.body);
       if (gate) entry.gate = gate;
       const { rows, note } = ghChecks(pr.number, repo);
       // check-state.cjs classifies; this file only records. The KEYS are the
@@ -954,6 +1091,12 @@ for (const [id, t] of Object.entries(tickets)) {
   }
   state[id] = entry;
 }
+
+const stackTickets = Object.fromEntries(Object.entries(tickets).map(([id, ticket]) => {
+  const entry = state[id];
+  return [id, entry.pr_branch && (entry.status === 'pr-open' || entry.status === 'merged')
+    ? { ...ticket, branch: entry.pr_branch } : ticket];
+}));
 
 // ── epic state (needed BEFORE readiness: a cross-phase dependency is only
 //    satisfied once its own phase's epic has landed on the default branch) ────
@@ -1148,7 +1291,7 @@ for (const [id, t] of Object.entries(tickets)) {
     for (const d of deps) {
       if (!state[d]) continue;
       const sameRepo = repoOf(tickets[d]) === repoOf(t);
-      const samePhase = tickets[d] && tickets[d].phase === t.phase;
+      const sameTicketPhase = tickets[d] && samePhase(tickets[d], t);
       if (!sameRepo) {
         // A branch in another repository cannot be cascaded from at all, so the
         // parent has to be MERGED there (its contract is then in that repo's
@@ -1158,7 +1301,7 @@ for (const [id, t] of Object.entries(tickets)) {
           blockers.push(d);
           reasons[d] = `cross-repo parent in ${repoOf(tickets[d]) || 'this repo'} must be MERGED first (branches do not cascade across repos)`;
         }
-      } else if (samePhase) {
+      } else if (sameTicketPhase) {
         // cascade: a parent only needs a BRANCH to stack off — no merge wait
         if (state[d].status === 'pending') {
           blockers.push(d);
@@ -1214,7 +1357,7 @@ for (const [id, t] of Object.entries(tickets)) {
     const diamond = nonPrimaryParents(id, tickets).filter((d) => state[d]);
     const cascade = [];
     for (const d of diamond) {
-      const carrier = cascadeCarrier(d, tickets, state, t.epic);
+      const carrier = cascadeCarrier(d, stackTickets, state, t.epic);
       if (carrier.landed) continue;
       if (carrier.branch) {
         cascade.push({ parent: d, branch: carrier.branch });
@@ -1224,15 +1367,16 @@ for (const [id, t] of Object.entries(tickets)) {
         `and receives ${d} through ${t.epic} or a live branch carrying it; neither exists yet (${carrier.reason})`);
     }
     const ppState = pp ? state[pp] : null;
-    const ppBranch = pp && tickets[pp] ? tickets[pp].branch : null;
+    const ppBranch = pp && stackTickets[pp] ? stackTickets[pp].branch : null;
     const ppRepoOk = pp ? (repoData.get(repoOf(tickets[pp])) || {}).available === true : false;
     if (!pp) {
       s.base = t.epic;
       s.base_reason = `no primary parent — a root ticket PRs into ${t.epic}`;
     } else if (ppState && ppState.status === 'merged') {
       const intoTicket = Boolean(ppState.merged_into) && ppState.merged_into !== t.epic
-        && Object.values(tickets).some((o) => o && o.branch === ppState.merged_into && repoOf(o) === repoOf(t));
-      const landing = intoTicket ? cascadeCarrier(pp, tickets, state, t.epic) : { landed: true };
+        && Object.entries(tickets).some(([otherId, other]) => other && repoOf(other) === repoOf(t)
+          && (other.branch === ppState.merged_into || stackTickets[otherId].branch === ppState.merged_into));
+      const landing = intoTicket ? cascadeCarrier(pp, stackTickets, state, t.epic) : { landed: true };
       if (landing.branch) {
         s.base = landing.branch;
         s.base_reason = `${pp} is MERGED into ${ppState.merged_into}, whose ticket ${landing.via} is still ${state[landing.via].status} — the base is ${landing.branch}; the sentinel retargets this PR onward when that one lands`;
@@ -1296,7 +1440,7 @@ for (const [id, t] of Object.entries(tickets)) {
       const integ = (repoData.get(repoOf(t)) || {}).defaultBranch || DEFAULT_BRANCH;
       const stackable = new Set([t.epic]);
       for (const [otherId, other] of Object.entries(tickets)) {
-        if (otherId !== id && repoOf(other) === repoOf(t)) stackable.add(other.branch);
+        if (otherId !== id && repoOf(other) === repoOf(t)) stackable.add(stackTickets[otherId].branch);
       }
       s.integration_branch = integ;
       s.architecture = architectureTarget({ base: s.pr_base, integrationBranch: integ });
@@ -1314,12 +1458,12 @@ for (const [id, t] of Object.entries(tickets)) {
       .filter((d) => state[d] && state[d].status !== 'merged' && tickets[d] && repoOf(tickets[d]) === repoOf(t))
       .sort((a, b) => (tickets[b].wave || 0) - (tickets[a].wave || 0))[0];
     const integ = repoData.get(repoOf(t)).defaultBranch || DEFAULT_BRANCH;
-    s.base = unmergedDep ? tickets[unmergedDep].branch : integ;
+    s.base = unmergedDep ? stackTickets[unmergedDep].branch : integ;
     // Same field, same obligation to say why it holds that value — direct-to-main
     // waits for the MERGE, so an unmerged dependency is the only thing that can
     // move the base off the integration branch here.
     s.base_reason = unmergedDep
-      ? `direct-to-main: ${unmergedDep} is not merged yet — stacking on ${tickets[unmergedDep].branch}`
+      ? `direct-to-main: ${unmergedDep} is not merged yet — stacking on ${s.base}`
       : `direct-to-main: no unmerged dependency in this repo — the base is ${integ}`;
   }
 
@@ -1345,8 +1489,9 @@ for (const [id, t] of Object.entries(tickets)) {
   // nothing about whether this branch is safe to force-delete
   const rd = repoData.get(repoOf(t));
   const pool = rd.prs;
-  const openFromBranch = pool.filter((p) => p.state === 'OPEN' && p.headRefName === t.branch).map((p) => p.number);
-  const openOntoBranch = pool.filter((p) => p.state === 'OPEN' && p.baseRefName === t.branch).map((p) => p.number);
+  const heads = new Set([t.branch, stackTickets[id].branch]);
+  const openFromBranch = pool.filter((p) => p.state === 'OPEN' && heads.has(p.headRefName)).map((p) => p.number);
+  const openOntoBranch = pool.filter((p) => p.state === 'OPEN' && heads.has(p.baseRefName)).map((p) => p.number);
   const completeOpenListing = rd.openListAvailable && !rd.truncated;
   s.reapable = completeOpenListing && s.status === 'merged' && openFromBranch.length === 0 && openOntoBranch.length === 0;
   if (s.status === 'merged' && !s.reapable) {
@@ -1436,7 +1581,17 @@ const DRIFTED = activeDrift(ROOT);
 // hash: pushing to the PR lifts nothing, and the human told otherwise waits for an
 // event that cannot come. escalation-record says the bare string must not be
 // rendered; this was the one caller that still did.
-const ESCALATED = activeParks(ROOT, state);
+const ESCALATED = Object.fromEntries(Object.entries(activeParks(ROOT, state))
+  .filter(([id]) => !controllerTickets.has(id)));
+for (const id of controllerTickets) {
+  if (!state[id]) continue;
+  const ticket = tickets[id];
+  state[id].dependency_mode = ticket.dependency_mode ?? 'legacy';
+  state[id].dependency_epoch = ticket.dependency_epoch ?? null;
+  state[id].dependency_digest = dependencyDigest(ticket);
+  const oid = repoData.get(repoOf(ticket))?.branchHeads?.get(state[id].base);
+  if (validMergeSha(oid)) state[id].base_oid = oid;
+}
 
 // Hold the tracker-record lock for the complete snapshot publish. Tracker
 // writers commit their cache under that lock, so this prevents state-sync from
@@ -1444,7 +1599,25 @@ const ESCALATED = activeParks(ROOT, state);
 // observation in between. The tracker lock is outermost because tracker writers
 // also acquire `state` after it; keeping the shared tracker-record -> state order
 // avoids a deadlock.
-const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lockDirFor(ROOT), 'state', () => {
+const lockDir = lockDirFor(ROOT);
+progress('tracker-lock', { metrics: { refresh_remote_calls: remoteCalls } });
+const published = stateLock(lockDir, 'tracker-record', () => {
+  progress('state-lock');
+  return stateLock(lockDir, 'state', () => {
+    const lockedAt = process.hrtime.bigint();
+    try {
+      if (!publicationOwners.length && !fs.existsSync(path.join(GRAPH_DIR, 'runs'))) return publishState();
+      const store = createGraphRunStore(GRAPH_DIR);
+      return store.transact(facts => publishState(facts));
+    }
+    finally {
+      progress('publication', { metrics: { publication_state_lock_ms: Number(process.hrtime.bigint() - lockedAt) / 1e6 } });
+    }
+  }, { label: 'state-sync' });
+}, { label: 'state-sync tracker snapshot' });
+
+function publishState(runFacts) {
+  progress('publication');
   // FIRST inside the lock, ahead of the journal append and every write. Nothing
   // this run holds was read under the lock — `prev`, the timestamps and every
   // `gh` observation were gathered minutes ago, because they have to be — so a
@@ -1455,20 +1628,54 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // were computed against a `prev` that is now the snapshot before last, so
   // appending them would journal changes that either already landed or never
   // happened.
+  if (dependencyOwners(publicationEpics()) !== dependencyOwners(publicationOwners)) {
+    throw new Error('epic ownership or dependency mode changed during synchronization; retry with the current owner');
+  }
+  if (epicBinding) authenticateEpicObserver(GRAPH_DIR, epicBinding);
   const onDisk = readMeta();
+  const anchored = runFacts && matchesPublicationHead(GRAPH_DIR, runFacts.publication_head);
+  const previous = anchored ? readPublishedUnlocked(GRAPH_DIR) : null;
+  if (publicationOwners.length && (epicBinding || parkedArg === -1)) {
+    runParked = (previous?.front?.parked_by_run || []).filter(id => !controllerTickets.has(normalizeTicketId(id)));
+  }
   const diskObserved = onDisk && onDisk.observed_at ? Date.parse(onDisk.observed_at) : NaN;
   const ourObserved = Date.parse(OBSERVED_AT);
-  if (Number.isFinite(diskObserved) && Number.isFinite(ourObserved) && diskObserved > ourObserved) {
+  const coherentPredecessor = previous?.ok && Number.isFinite(diskObserved)
+    && Number.isFinite(Date.parse(previous.metadata.generated_at))
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$|^[a-f0-9]{32}$/.test(previous.metadata.generation_identity || '');
+  if ((!runFacts || coherentPredecessor) && Number.isFinite(diskObserved)
+      && Number.isFinite(ourObserved) && diskObserved > ourObserved) {
     return { stale: onDisk };
+  }
+  if (recoveredBindings.size) {
+    stateLock(lockDir, 'pr-ledger', () => {
+      const ledger = readLedger(GRAPH_DIR);
+      let changed = false;
+      for (const [id, binding] of recoveredBindings) {
+        const existing = ledger.entries[id];
+        if (existing) {
+          if (existing.number !== binding.number || existing.head !== binding.head || !sameRepo(existing.repo, binding.repo)) {
+            throw new Error(`PR ledger binding for ${id} changed during synchronization; retry with the current ledger`);
+          }
+          continue;
+        }
+        ledger.entries[id] = binding;
+        changed = true;
+      }
+      requireBudget();
+      if (changed) writeAtomic(path.join(GRAPH_DIR, PR_LEDGER_STORE), JSON.stringify(ledger, null, 2) + '\n');
+    }, { label: 'state-sync PR ledger recovery' });
   }
   // One counter for the whole trio, bumped once per PUBLISHED snapshot — so
   // "state, yaml and front were written together" is a fact a reader can check
   // rather than a property of this file it has to trust.
-  const generation = (onDisk && Number.isInteger(onDisk.generation) ? onDisk.generation : 0) + 1;
+  const generation = (onDisk && Number.isSafeInteger(onDisk.generation) && onDisk.generation > 0
+    ? onDisk.generation : 0) + 1;
   // A refused publication must break the predecessor bridge. If the config is
   // repaired before the next sync, the invalid snapshot is still the current
   // boundary and must not resurrect an observation from before it.
-  const previousGenerationIdentity = onDisk && CFG_VALID ? metadataIdentity(GRAPH_DIR) : null;
+  const previousGenerationIdentity = onDisk && CFG_VALID && (!runFacts || coherentPredecessor)
+    ? metadataIdentity(GRAPH_DIR) : null;
   const generationIdentity = typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : crypto.randomBytes(16).toString('hex');
@@ -1481,11 +1688,12 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     ? activeTrackersForPublishLocked(GRAPH_DIR, TRACKER_STATUSES)
     : {};
 
+  const dispatchedNow = activeDispatches(ROOT, state);
+  const sharedCapacity = sharedCapacityFor(dispatchedNow);
+  requireBudget();
   if (transitions.length) {
     fs.appendFileSync(JOURNAL, transitions.map((t) => JSON.stringify(t)).join('\n') + '\n');
   }
-  const dispatchedNow = activeDispatches(ROOT, state);
-  const sharedCapacity = sharedCapacityFor(dispatchedNow);
   // Computed AFTER the append, in the SAME locked section, so THIS run's own
   // newly observed status_change events (a ticket that just reached `merged`,
   // say) feed ciEstimates immediately. Reading the journal before the append
@@ -1494,9 +1702,11 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // state, yaml and front still land in one locked section, so a concurrent
   // reader still never catches the trio half-updated. Found by Copilot's
   // review of this PR.
-  const front = computeFront(tickets, state, {
-    parked: RUN_PARKED, autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
+  const scheduling = {
+    autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
     configInvalid: !CFG_VALID,
+    mergeWithoutCi: CFG_VALID && cfg.merge_without_ci === true,
+    maxConcurrentAgents: CFG_VALID ? cfg.max_concurrent_agents : 0,
     trackerStatuses: TRACKER_STATUSES,
     trackerRecords,
     // The dispatches still in force — the tickets an agent is holding RIGHT NOW.
@@ -1538,17 +1748,46 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
     // is the only one that has asked GitHub, so it is the only one that can
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
-  });
+  };
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
+    ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
     front.fixpoint = false;
   }
   const statePayload = JSON.stringify(state, null, 2) + '\n';
   const projectedObservation = observationProjection(state);
-  const observationDigest = sha256(canonicalJson(projectedObservation));
+  if (runFacts) {
+    const { candidateDigests, policyFingerprint } = require('./epic-admission.cjs');
+    scheduling.admission_policy = policyFingerprint(cfg);
+    scheduling.admission_eligibility = {};
+    for (const owner of Object.values(runFacts?.epics || {})) {
+      for (const id of owner.membership) {
+        const row = state[id];
+        const park = owner.checkpoint.parks[id];
+        const parent = tickets[id]?.primary_parent;
+        const handoff = owner.checkpoint.handoff[parent];
+        const parked = Boolean(row && park && row.status !== 'merged' && (!park.head_sha || park.head_sha === row.head_sha)
+          && (!park.fingerprint || park.fingerprint === escalationFingerprint(row)));
+        if (parked || handoff) {
+          scheduling.admission_eligibility[id] = { parked, handoff: handoff ? digest(handoff) : null };
+        }
+      }
+    }
+    projectedObservation.scheduling = scheduling;
+    projectedObservation.admission = candidateRevisions(CFG_VALID && coherentPredecessor && Number.isFinite(ourObserved)
+      && !previous.observation.scheduling?.configInvalid ? previous.observation.admission : null,
+    CFG_VALID ? candidateDigests({
+      graphDir: GRAPH_DIR, tickets, state, observation: projectedObservation, ids: controllerTickets,
+    }) : {});
+  }
+  const observationBody = canonicalJson(projectedObservation);
+  const observationDigest = sha256(observationBody);
+  requireBudget();
   writeAtomic(STATE, statePayload);
   failAfterPublish('state');
   // @invariant: no `#` line — generation rides delivery-state-meta.json and the stdout line below instead
+  requireBudget();
   writeAtomic(path.join(GRAPH_DIR, 'delivery-state.yaml'), yaml.join('\n') + '\n');
   failAfterPublish('yaml');
   // `dispatches_applied_at` is stamped the way `refreshFront` stamps it, and
@@ -1564,7 +1803,8 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // them and the board carries no generation until the next sync. That is fine
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
-  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: RUN_PARKED, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
   // Written LAST, and that ordering is the publish itself: the generation on disk
@@ -1572,7 +1812,7 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
   // dies mid-write leaves the previous generation standing and the next run
   // rewrites everything rather than trusting a half-published board.
   failAfterPublish('metadata');
-  writeAtomic(META, JSON.stringify({
+  const metadata = {
     schema_version: PUBLISH_SCHEMA_VERSION,
     generation,
     generation_identity: generationIdentity,
@@ -1590,20 +1830,40 @@ const published = withLock(lockDirFor(ROOT), 'tracker-record', () => withLock(lo
       observation_digest: observationDigest,
       observation_generation: generation,
     },
-  }, null, 2) + '\n');
-  return { front, generation };
-}, { label: 'state-sync' }), { label: 'state-sync tracker snapshot' });
+  };
+  const metadataBody = JSON.stringify(metadata, null, 2) + '\n';
+  requireBudget();
+  writeAtomic(META, metadataBody);
+  failAfterPublish('anchor');
+  if (runFacts) runFacts.publication_head = publicationHead(GRAPH_DIR);
+  return { front, generation, metrics: {
+    publication_observation_rows: Object.keys(state).length,
+    publication_observation_bytes: Buffer.byteLength(observationBody),
+  } };
+}
+
+if (!published.stale) progress('publication', { publication: 'committed', metrics: published.metrics });
+if (epicBinding && !published.stale) {
+  requireBudget();
+  const view = readEpicView({ graphDir: GRAPH_DIR, epicBinding });
+  if (!view.ok) throw new Error(view.reason);
+  published.front = view.front;
+}
 
 for (const w of cfgWarnings) console.log(`⚠ config: ${w}`);
 const gsdSyncDeprecation = cfgWarnings.find((warning) => warning.startsWith('pipeline.gsd_sync is deprecated'));
 const gsdSyncSummary = gsdSyncDeprecation ? ` — ${gsdSyncDeprecation}` : '';
+
+if (published.stale) progress('publication', { publication: 'retained' });
+publishGsdProjection();
+progress('finalization');
+requireBudget();
 
 // A refusal is an OUTCOME, not a failure: the board on disk is the better of the
 // two snapshots and the run that has it is the one driving. Exit 0 before any
 // board line — printing a summary built from facts we just declined to publish is
 // how a run acts on a rollback it decided against.
 if (published.stale) {
-  publishGsdProjection();
   const m = published.stale;
   console.log(
     `state-sync: a newer snapshot (generation ${Number.isInteger(m.generation) ? m.generation : '?'}, ` +
@@ -1613,10 +1873,36 @@ if (published.stale) {
     `  this run observed ${OBSERVED_AT} and wrote nothing. Nothing is lost: the newer board already ` +
     `reflects GitHub more recently than this read does. Re-run state-sync for the current front.${gsdSyncSummary}`
   );
-  process.exit(0);
+  return;
 }
 const front = published.front;
-publishGsdProjection();
+if (epicBinding) {
+  for (const info of Object.values(epicInfo)) {
+    if (Number(/^\d+/.exec(info.phase)?.[0]) === epicBinding.phase) printMissingEpicPr(info);
+  }
+  for (const line of formatFront(front)) console.log(line);
+  console.log(`state-sync: published generation ${published.generation} for epic phase ${epicBinding.phase}`);
+  return;
+}
+
+function printMissingEpicPr(info) {
+  if (!info.exists || info.ahead === null || info.ahead <= 0 || info.pr) return;
+  const { shellQuote } = require('./epic-admission.cjs');
+  const phase = Number(/^\d+/.exec(info.phase)?.[0]);
+  const protectedEpic = publicationOwners.some(record => record.identity.phase === phase);
+  const where = info.repo ? ` [${info.repo}]` : '';
+  let remedy;
+  if (protectedEpic || epicBinding?.phase === phase) {
+    const directory = info.repo ? localResolutions.get(info.repo)?.repository_root : ROOT;
+    const selector = '"${SHIPYARD_EPIC_BINDING:?current epic owner binding required}"';
+    remedy = epicBinding?.phase === phase && directory
+      ? `from ${shellQuote(directory)} run epic-branch.sh pr ${shellQuote(info.branch)} ${shellQuote(info.base)} --graph ${shellQuote(GRAPH_DIR)} --phase ${phase} --binding ${selector}${info.repo ? ` --repo ${shellQuote(info.repo)}` : ''}`
+      : 'recover the current epic owner and its repository checkout before retrying';
+  } else {
+    remedy = `open it: epic-branch.sh pr ${info.branch}${info.repo ? ` (run it inside the ${info.repo} checkout)` : ''}`;
+  }
+  console.log(`⚠ epic ${info.branch}${where} has ${info.ahead} commit(s) but no PR into ${info.base} — ${remedy}`);
+}
 
 // ── board summary on stdout for the /shipyard:deliver skill ──
 function ageH(sinceIso) { return (Date.parse(nowIso) - Date.parse(sinceIso)) / 3_600_000; }
@@ -1647,6 +1933,7 @@ if (cfg.gsd.base_branch) {
 
 const buckets = {};
 for (const [id, s] of Object.entries(state)) {
+  if (controllerTickets.has(id)) continue;
   let b = s.status;
   if (s.status === 'pending') b = s.ready ? 'ready' : 'blocked';
   else if (s.status === 'branched') b = s.ready ? 'branched-needs-pr' : 'blocked';
@@ -1680,9 +1967,7 @@ if (mode === 'epic-stacked') {
         ? `integration state unknown (${info.landed_reason}) — cross-phase dependents parked, retried next sync`
         : `${info.ahead} ahead of ${info.base}`);
     console.log(`epic phase ${info.phase}${where}: ${info.branch} — ${aheadPart}, ${prPart}${info.pr?.state === 'OPEN' ? `, architecture=${info.architecture.status}${info.architecture.required ? (info.authenticated_architecture ? ' (authenticated)' : ' (review owed)') : ''}` : ''}`);
-    if (info.exists && info.ahead !== null && info.ahead > 0 && !info.pr) {
-      console.log(`⚠ epic ${info.branch}${where} has ${info.ahead} commit(s) but no PR into ${info.base} — open it: epic-branch.sh pr ${info.branch}${info.repo ? ` (run it inside the ${info.repo} checkout)` : ''}`);
-    }
+    printMissingEpicPr(info);
   }
 }
 
@@ -1723,9 +2008,8 @@ for (const [id, s] of Object.entries(state)) {
 }
 for (const [id, s] of Object.entries(state)) {
   if (skippedLanded.has(id)) continue;
-  if (s.matched_by === 'marker') {
-    const how = s.status === 'merged' ? `merged as PR #${s.pr}` : 'matched by title marker';
-    console.log(`⚠ branch drift: ${id} ${how} (PR head ${s.pr_branch} ≠ canonical ${s.branch})`);
+  if (s.pr_branch) {
+    console.log(`⚠ branch drift: ${id} is bound to PR #${s.pr} (PR head ${s.pr_branch} ≠ canonical ${s.branch})`);
   }
   if (s.status === 'merged' && !s.reapable) {
     const b = s.reap_blocked_by;
@@ -1741,7 +2025,7 @@ for (const [id, s] of Object.entries(state)) {
 // Printed last because it is the only line that decides whether the run may
 // end. Prose could not hold this rule: runs serialized on a CI watch and called
 // it a fixpoint while a dozen tickets were executable.
-if (RUN_PARKED.length) console.log(`parked by this run: ${RUN_PARKED.join(', ')}`);
+if (runParked.length) console.log(`parked by this run: ${runParked.join(', ')}`);
 for (const line of formatFront(front)) console.log(line);
 console.log(
   `wrote .planning/graph/delivery-state.json, delivery-state.yaml, delivery-front.json ` +
@@ -1749,3 +2033,21 @@ console.log(
 );
 
 }
+
+async function main(argv) {
+  const graphSelection = require('./gsd-sync.cjs').resolveSyncGraph(argv);
+  const owner = syncOwner(graphSelection.dir, argv);
+  const inherited = Number(process.env[SYNC_DEADLINE_ENV]);
+  if (!owner) return syncState(argv, graphSelection, Infinity);
+  const guard = epicProcessLockDir(owner.graph_dir, owner.phase);
+  if (Number.isFinite(inherited) && isScopedChild(guard)) return syncState(argv, graphSelection, inherited);
+  if (!argv.includes('--graph')) argv = [...argv, '--graph', graphSelection.dir];
+  const result = await runScopedStateSync(graphSelection.dir, argv, Date.now() + 10 * 60_000);
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (!result.ok) throw new Error(`${result.stage}: ${diagnostic(result)}`);
+}
+
+if (require.main === module) main(process.argv.slice(2)).catch(error => {
+  console.error(`state-sync: ${error.message}`);
+  process.exitCode = 1;
+});
