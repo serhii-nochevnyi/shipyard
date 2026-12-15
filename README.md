@@ -189,6 +189,76 @@ was installed from a different one. A dogfood host is refused by the sentinel
 the same way every host is when a PR targets the repository's default
 integration branch, so dogfooding cannot reach a default-branch merge.
 
+### Operator activation for the isolated Astra CI pilot
+
+Install the phase-2 pilot into its own absolute dogfood root using the direct
+installer. Use a current Codex CLI and measured capability evidence with the exact
+Astra 6.3 High pair. The installer uses `codex debug models` or the supported
+`SHIPYARD_CODEX_CAPABILITIES_FILE` JSON with measured `supportedSelections`.
+
+```bash
+bash scripts/install-shipyard-codex.sh --phase 2 \
+  --dogfood-root "$pilot_codex_home" --project-dir "$pilot_project" --ci-fix-astra-pilot
+```
+
+Record the canonical Codex home reported by the installer as `pilot_codex_home`,
+its effective home as `pilot_home`, and the directory printed by `installing skills`
+as `pilot_skills`. The usual paths are the isolated root, its `.shipyard-home`,
+and `.shipyard-home/.agents/skills`. Set `pilot_project` to the approved project's
+absolute path. From that project, start a fresh session with the direct install's
+environment.
+
+```bash
+(cd "$pilot_project" && env -u SHIPYARD_SCRIPTS HOME="$pilot_home" \
+  CODEX_HOME="$pilot_codex_home" AGENTS_SKILLS_DIR="$pilot_skills" codex)
+```
+
+Before enrolling an epic, capture the `shipyard-deliver` discovery from the
+session's skill picker or from `skills/list` in a fresh Codex app-server process
+with the same environment and project. Use no extra discovery roots. Require one
+enabled match at `$pilot_skills/shipyard-deliver/SKILL.md` and compare its SHA-256
+with `skill_digests["shipyard-deliver"]` in
+`$pilot_codex_home/agents/.shipyard-manifest.json`. Treat a missing, disabled,
+ambiguous or different path or digest as a hold. Setting only `CODEX_HOME` can
+leave an ambient copy discoverable. [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)
+and [Codex app-server discovery](https://learn.chatgpt.com/docs/app-server).
+
+For a saved `skills/list` response, run the installed check from `$pilot_project`
+under that same environment. Compare host preflight, the generic drift-check
+selection and the manifest from separate installed processes.
+
+```bash
+node "$pilot_codex_home/shipyard/scripts/runtime-context.cjs" --verify-ci-pilot-skill "$discovery_json"
+node "$pilot_codex_home/shipyard/scripts/codex-delivery-host.cjs" --preflight
+node "$pilot_codex_home/shipyard/scripts/codex-agent.cjs" select drift-check --json --project-dir "$pilot_project"
+```
+
+Invoke `$shipyard-deliver` by name in the fresh interactive session. For the
+activation smoke, stop after the read-only runtime selection and before enrollment
+or dispatch. Capture the selected skill path and the session tool trace of its
+`$pilot_codex_home/shipyard/scripts/pipeline-config.cjs resolve --json` invocation.
+Require `config.gsd.runtime` to be `codex` and the executable to be in the same
+verified bundle. Marketplace SessionStart refuses a selected pilot home. Use the
+direct launch above for that home.
+
+The pilot applies Sol/low to a first or changed CI failure, Astra 6.3 High to
+an authenticated repeat, and Sol/xhigh after a qualifying Astra repair. The
+live gate stays pending until an approved real epic produces a natural repeat
+with a verified applied Astra 6.3 High receipt and an attributable terminal CI
+result. Record the repository, epic, ticket, PR, checked head, check run, Actions
+run and attempt, job, log digest, signature, predecessor/current dispatch and
+receipt IDs, policy/package identity, and applied model and effort. Include
+verification and signed publication identity where applicable and the terminal
+CI result at the resulting head or the verified unchanged head. An attributable
+terminal red result records the outcome. Keep raw logs and credentials out of
+the rollout report.
+
+To roll back, drain in-flight work or reconcile its original signed candidate,
+then start a fresh session with the separate pinned Sol-only installation and
+its own effective home and skills. Resume that control installation's original
+receipt chain or start a clean one. Keep the pilot installation and its receipts
+for review. Production activation requires separate authorization.
+
 ### Launch and upgrade
 
 Hosts locate their own installed bundle, its Codex home and its capability

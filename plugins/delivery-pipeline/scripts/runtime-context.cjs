@@ -285,6 +285,59 @@ function readBundleManifest(home, bundleRoot) {
   return { file, manifest };
 }
 
+// A pilot is defined by this executable's bundle and a matching installed manifest.
+function verifyBundleProfile(home, bundleRoot, manifest) {
+  const { CI_FIX_ASTRA_PROFILE, CI_FIX_ASTRA_MARKER, CI_FIX_ASTRA_BYTES, ciFixAstraPilot } =
+    require('./runtime-adapters.cjs');
+  const relative = 'scripts/' + CI_FIX_ASTRA_MARKER;
+  const file = path.join(bundleRoot, relative);
+  const marker = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!marker && !ciFixAstraPilot && manifest.profile === undefined
+      && !(Array.isArray(manifest.bundle_files) && manifest.bundle_files.includes(relative)) && !Object.hasOwn(manifest.bundle_digests || {}, relative)) return;
+  const policy = require('./model-policy.cjs');
+  const hash = value => require('node:crypto').createHash('sha256').update(value).digest('hex');
+  if (!ciFixAstraPilot || manifest.profile !== CI_FIX_ASTRA_PROFILE || manifest.phase !== 2
+      || manifest.codexHome !== home || manifest.scriptsRoot !== bundleRoot
+      || manifest.policy_id !== policy.POLICY.id || manifest.policy_version !== policy.POLICY_VERSION
+      || manifest.policy_hash !== policy.POLICY_HASH
+      || !Array.isArray(manifest.bundle_files) || manifest.bundle_files.filter(name => name === relative).length !== 1
+      || !marker?.isFile() || marker.size !== Buffer.byteLength(CI_FIX_ASTRA_BYTES)
+      || fs.realpathSync(file) !== file || fs.readFileSync(file, 'utf8') !== CI_FIX_ASTRA_BYTES
+      || manifest.bundle_digests?.[relative] !== hash(CI_FIX_ASTRA_BYTES)) {
+    throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'isolated Astra CI pilot marker, destination or policy differs from its manifest');
+  }
+  // Check all three CI files even if startup is for an unaffected role.
+  const agents = path.join(home, 'agents');
+  let config;
+  try { config = fs.readFileSync(path.join(home, 'config.toml'), 'utf8'); }
+  catch { throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'isolated Astra CI pilot has no registered agents'); }
+  for (const variant of require('./gsd-tune.cjs').codexStaticVariants(2).filter(row => row.role === 'ci-fix')) {
+    const target = path.join(agents, variant.file);
+    try {
+      const bytes = fs.readFileSync(target, 'utf8');
+      const name = variant.file.slice(0, -5);
+      const table = config.split(/^\s*\[agents\./m).slice(1)
+        .filter(section => section.startsWith(name + ']'));
+      const registration = table[0]?.split(/^\s*\[/m)[0] || '';
+      const header = bytes.split('developer_instructions = ')[0].split('\n');
+      const declares = (name, value) => header.filter(line => line.startsWith(name + ' = ')).length === 1
+        && header.includes(name + ' = ' + JSON.stringify(value));
+      const location = registration.match(/^\s*config_file\s*=\s*(".*")\s*$/m);
+      if (fs.realpathSync(target) !== target || !manifest.agent_files?.includes(variant.file)
+          || hash(bytes) !== manifest.agent_digests?.[variant.file] || table.length !== 1
+          || !location || JSON.parse(location[1]) !== target
+          || !declares('# shipyard-policy-id', policy.POLICY.id)
+          || !declares('# shipyard-policy-version', policy.POLICY_VERSION) || !declares('# shipyard-policy-hash', policy.POLICY_HASH)
+          || !declares('# shipyard-policy-runtime', 'codex') || !declares('# shipyard-policy-role', variant.role)
+          || !declares('# shipyard-policy-rung', variant.rung) || !declares('name', name)
+          || !declares('model', variant.model) || !declares('model_reasoning_effort', variant.effort))
+        throw new Error('registration or policy stamp differs');
+    } catch (error) {
+      throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'isolated Astra CI pilot ' + variant.file + ': ' + error.message);
+    }
+  }
+}
+
 // @security: bundle evidence is trusted only after its installer digest and the capability grid both agree.
 function readBundleCapabilities(bundleRoot, manifest) {
   const file = path.join(bundleRoot, CODEX_CAPABILITIES_BUNDLE_FILE);
@@ -303,6 +356,8 @@ function readBundleCapabilities(bundleRoot, manifest) {
   let capabilities;
   try {
     capabilities = JSON.parse(raw.toString('utf8'));
+    if (manifest.profile && !Array.isArray(capabilities?.supportedSelections))
+      throw new Error('the Astra CI pilot requires measured model/effort selections');
     require('./gsd-tune.cjs').validateCodexCapabilities(capabilities, manifest.phase);
   } catch (error) {
     throw hostEnvironmentError('CAPABILITY_EVIDENCE_STALE', `${file} does not satisfy the ADR-014 grid: ${error.message}`);
@@ -373,14 +428,38 @@ function resolveHostEnvironment({ scriptDir, runtime, env = process.env, flags =
   const home = path.dirname(bundleRoot);
   // @invariant: an installer manifest beside the bundle makes it installed even when its evidence file is gone.
   if (!fs.existsSync(path.join(bundleRoot, CODEX_CAPABILITIES_BUNDLE_FILE))
-      && !fs.existsSync(path.join(home, 'agents', '.shipyard-manifest.json'))) return source;
+      && !fs.existsSync(path.join(home, 'agents', '.shipyard-manifest.json'))
+      && !require('./runtime-adapters.cjs').ciFixAstraPilot) return source;
   const { file: manifestFile, manifest } = readBundleManifest(home, bundleRoot);
+  verifyBundleProfile(home, bundleRoot, manifest);
   const { file: capabilitiesFile, capabilities } = readBundleCapabilities(bundleRoot, manifest);
   checkExplicitSources(env, flags, home, capabilitiesFile, manifest);
   return Object.freeze({
     mode: 'installed', runtime, home, bundleRoot, manifestFile, manifest, capabilitiesFile, capabilities,
     agentsDir: path.join(home, 'agents'),
   });
+}
+
+function verifyCiPilotDiscovery(discovery, project, { env = process.env } = {}) {
+  const installed = resolveHostEnvironment({ scriptDir: __dirname, runtime: 'codex', env });
+  const expectedHome = path.join(installed.home || '', '.shipyard-home');
+  const skills = nonEmpty(env.AGENTS_SKILLS_DIR);
+  const target = skills && path.join(skills, 'shipyard-deliver', 'SKILL.md');
+  if (installed.manifest?.profile !== require('./runtime-adapters.cjs').CI_FIX_ASTRA_PROFILE
+      || physicalPath(env.HOME) !== expectedHome || !target || !path.isAbsolute(target))
+    throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'activate from the isolated pilot HOME and installer skill directory');
+  const data = discovery?.result?.data;
+  const [entry] = Array.isArray(data) && data.length === 1 ? data : [];
+  const matches = Array.isArray(entry?.skills) ? entry.skills.filter(skill => skill?.name === 'shipyard-deliver') : [];
+  if (entry?.cwd !== fs.realpathSync(project) || !Array.isArray(entry.errors) || entry.errors.length
+      || matches.length !== 1 || matches[0].enabled !== true || matches[0].path !== target
+      || physicalPath(target) !== target)
+    throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'Codex must discover one enabled shipyard-deliver skill at ' + target);
+  const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(target)).digest('hex');
+  if (digest !== installed.manifest.skill_digests?.['shipyard-deliver'])
+    throw hostEnvironmentError('BUNDLE_MANIFEST_INVALID', 'discovered shipyard-deliver bytes differ from the installed manifest');
+  return { path: target, sha256: digest, scripts: path.join(installed.bundleRoot, 'scripts'),
+    policy_hash: installed.manifest.policy_hash };
 }
 
 function resolveCodexHome({ scriptDir, env = process.env, flags = {} } = {}) {
@@ -696,6 +775,7 @@ function emitPreflight(result, streams = {}) {
 }
 
 module.exports = {
+  verifyCiPilotDiscovery,
   KNOWN_RUNTIMES,
   TRANSFER_CAPABILITY_SCHEMA,
   TRANSFER_PROOF_CATEGORIES,
@@ -718,3 +798,18 @@ module.exports = {
   reportTransferCapability,
   readInheritedConfig,
 };
+
+if (require.main === module) {
+  try {
+    if (process.argv.length !== 4 || process.argv[2] !== '--verify-ci-pilot-skill')
+      throw new Error('usage: runtime-context.cjs --verify-ci-pilot-skill <skills/list-response.json>');
+    const file = process.argv[3];
+    if (!fs.statSync(file).isFile() || fs.statSync(file).size > 4 * 1024 * 1024)
+      throw new Error('a bounded skills/list JSON response file is required');
+    const result = verifyCiPilotDiscovery(JSON.parse(fs.readFileSync(file, 'utf8')), process.cwd());
+    process.stdout.write(JSON.stringify(result) + '\n');
+  } catch (error) {
+    process.stderr.write('runtime-context: ' + error.message + '\n');
+    process.exitCode = 1;
+  }
+}

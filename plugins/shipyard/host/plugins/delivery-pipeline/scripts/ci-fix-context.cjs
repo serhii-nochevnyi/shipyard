@@ -4,62 +4,238 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { computeSignature } = require('./failure-signature.cjs');
+const { CHECK_FIELDS, stateBucket, runIdOf } = require('./check-state.cjs');
+const { resolveBaseRef } = require('./graph-dir.cjs');
+const { repositoryIdentity, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
+
+const LIMITS = Object.freeze({ locator: 256, log: 256 * 1024, page: 2 * 1024 * 1024, pages: 10 });
+const RED = new Set(['failure', 'timed_out', 'startup_failure', 'action_required']);
+const id = value => Number.isSafeInteger(value) && value > 0;
+const repoName = value => typeof value === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value);
+
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 function refuseFor(message, role = 'ci-fix') {
   const error = new Error(role + ': ' + message);
   error.code = role === 'review-fix' ? 'REVIEW_FIX_SUBJECT_CHANGED' : 'CI_FIX_SUBJECT_CHANGED';
   throw error;
 }
-function readEvidence(file, expected, worktree, role) {
+function readEvidence(file, expected, worktree, role, maxBytes = 8 * 1024 * 1024) {
   if (typeof file !== 'string' || !path.isAbsolute(file) || !file.startsWith(worktree + path.sep)
       || !/^[0-9a-f]{64}$/.test(expected || '')) refuseFor('canonical evidence path and SHA256 required', role);
   let fd;
   try {
     const before = fs.lstatSync(file);
     if (!before.isFile() || before.isSymbolicLink() || fs.realpathSync(file) !== file
-        || before.size < 1 || before.size > 8 * 1024 * 1024) refuseFor('evidence must be a bounded regular file inside worktree', role);
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    const bytes = fs.readFileSync(fd);
+        || before.size < 1 || before.size > maxBytes) refuseFor('evidence must be a bounded regular file inside worktree', role);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size)
+      refuseFor('evidence changed before open', role);
+    const bytes = Buffer.alloc(before.size + 1);
+    const count = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    if (count !== before.size) refuseFor('evidence changed during read', role);
+    const content = bytes.subarray(0, count);
     const after = fs.fstatSync(fd), current = fs.lstatSync(file);
     if ([after, current].some(stat => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some(key => stat[key] !== before[key]))
-        || digest(bytes) !== expected) refuseFor('evidence changed', role);
+        || digest(content) !== expected) refuseFor('evidence changed', role);
     return Object.freeze({ path: file, sha256: expected, dev: before.dev, ino: before.ino,
-      text: bytes.toString('utf8') });
+      text: content.toString('utf8') });
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
-function prepare({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' }, options = {}) {
-  const refuse = (message) => refuseFor(message, role);
-  const git = args => execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8', timeout: 10000 }).trim();
+function locatorFor(evidence) {
+  // A deliberately narrow grammar also rejects duplicate JSON keys, which
+  // JSON.parse alone would silently collapse.
+  if (!/^\s*\{\s*(?:"check_run_id"\s*:\s*[1-9]\d*\s*,\s*"job_id"|"job_id"\s*:\s*[1-9]\d*\s*,\s*"check_run_id")\s*:\s*[1-9]\d*\s*\}\s*$/.test(evidence.text))
+    refuseFor('expected a JSON locator with only check_run_id and job_id');
+  let locator;
+  try { locator = JSON.parse(evidence.text); } catch { refuseFor('invalid CI locator JSON'); }
+  if (!id(locator.check_run_id) || !id(locator.job_id)) refuseFor('CI locator ids must be positive safe integers');
+  return locator;
+}
+
+function provider(worktree, options, refuse) {
+  const run = options.execFileSync || execFileSync;
+  const deadline = Date.now() + 90000;
+  function read(args, { maxBuffer = LIMITS.page, raw = false, checks = false } = {}) {
+    const timeout = Math.min(30000, deadline - Date.now());
+    if (timeout <= 0) refuse('GitHub observation timed out');
+    let bytes;
+    try {
+      bytes = run('gh', args, { cwd: worktree, timeout, maxBuffer, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      // gh uses these exit statuses to report red or pending checks with JSON.
+      if (!checks || ![1, 8].includes(error.status) || error.signal || error.code) refuse('GitHub observation unavailable');
+      bytes = error.stdout;
+    }
+    const value = Buffer.from(bytes || '');
+    if (value.length < 1 || value.length > maxBuffer) refuse('GitHub response exceeds the available evidence bounds');
+    if (raw) return value;
+    try { return JSON.parse(value.toString('utf8')); } catch { refuse('GitHub response is not complete JSON'); }
+  }
+
+  function api(endpoint, options) {
+    return read(['api', endpoint, '--hostname', 'github.com'], options);
+  }
+  function all(endpoint, field, query = '') {
+    const rows = [];
+    let total;
+    for (let page = 1; page <= LIMITS.pages; page++) {
+      const result = api(endpoint + '?per_page=100&page=' + page + query);
+      const batch = result?.[field];
+      if (!Number.isSafeInteger(result?.total_count) || result.total_count < 0
+          || result.total_count > LIMITS.pages * 100 || !Array.isArray(batch) || batch.length > 100
+          || (total !== undefined && total !== result.total_count))
+        refuse('GitHub metadata pagination is inconsistent or exceeds its bound');
+      total = result.total_count;
+      rows.push(...batch);
+      if (rows.length === total) {
+        if (rows.some(row => !id(row?.id)) || new Set(rows.map(row => row.id)).size !== rows.length)
+          refuse('GitHub metadata contains missing or duplicate identities');
+        return rows;
+      }
+      if (rows.length > total || batch.length !== 100) refuse('GitHub metadata pagination is incomplete');
+    }
+    refuse('GitHub metadata pagination exceeds its bound');
+  }
+  return { read, api, all };
+}
+
+function observeFailure(gh, repo, pr, head, locator, refuse) {
+  const prefix = 'repos/' + repo;
+  const checks = gh.read(['pr', 'checks', String(pr), '--repo', 'github.com/' + repo, '--json', CHECK_FIELDS], { checks: true });
+  const exact = gh.all(prefix + '/commits/' + head + '/check-runs', 'check_runs', '&filter=all');
+  const check = exact.find(row => row.id === locator.check_run_id);
+  const links = typeof check?.details_url === 'string' && check.details_url.match(
+    /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/([1-9]\d*)\/job\/([1-9]\d*)$/);
+  const runId = Number(links?.[2]);
+  if (!check || !Array.isArray(checks) || check.head_sha !== head || check.app?.slug !== 'github-actions'
+      || check.status !== 'completed' || !RED.has(check.conclusion) || !id(check.check_suite?.id)
+      || typeof check.name !== 'string' || !check.name.trim() || check.name.length > 512
+      || links?.[1].toLowerCase() !== repo.toLowerCase() || !id(runId) || Number(links?.[3]) !== locator.job_id)
+    refuse('selected check does not identify this red Actions job at the exact head');
+  const named = checks.filter(row => row?.name === check.name);
+  const live = named[0];
+  if (named.length !== 1 || stateBucket(live) !== 'fail' || live.link !== check.details_url
+      || runIdOf(live) !== String(runId) || String(live.state).toLowerCase() !== check.conclusion)
+    refuse('selected check is absent, ambiguous or superseded on the live PR');
+  const started = Date.parse(check.started_at);
+  if (!Number.isFinite(started) || exact.some(row => row.id !== check.id && row.name === check.name
+    && !(Date.parse(row.started_at) < started))) refuse('exact-head check is ambiguous or superseded');
+
+  const endpoint = prefix + '/actions/runs/' + runId;
+  const run = gh.api(endpoint);
+  if (run?.id !== runId || run.head_sha !== head || run.check_suite_id !== check.check_suite.id
+      || run.repository?.full_name?.toLowerCase() !== repo.toLowerCase() || !id(run.run_attempt)) refuse('Actions run is unavailable, unrelated or still in progress');
+  const jobs = gh.all(endpoint + '/attempts/' + run.run_attempt + '/jobs', 'jobs');
+  const job = jobs.find(row => row.id === locator.job_id);
+  const checkUrl = 'https://api.github.com/' + prefix.toLowerCase() + '/check-runs/' + check.id;
+  if (!job || job.run_id !== runId || job.head_sha !== head || job.status !== 'completed'
+      || job.conclusion !== check.conclusion || job.check_run_url?.toLowerCase() !== checkUrl
+      || jobs.filter(row => row.check_run_url?.toLowerCase() === checkUrl).length !== 1)
+    refuse('Actions job is unavailable, unrelated or superseded in the current attempt');
+
+  // gh handles the authenticated provider download and its normal redirect.
+  const bytes = gh.api(prefix + '/actions/jobs/' + job.id + '/logs', { raw: true, maxBuffer: LIMITS.log });
+  const confirmedRun = gh.api(endpoint);
+  if (confirmedRun?.id !== runId || confirmedRun.head_sha !== head || confirmedRun.check_suite_id !== check.check_suite.id
+      || confirmedRun.run_attempt !== run.run_attempt
+      || confirmedRun.repository?.full_name?.toLowerCase() !== repo.toLowerCase())
+    refuse('Actions attempt changed during job log authentication');
+  const text = bytes.toString('utf8');
+  if (Buffer.byteLength(JSON.stringify(text)) > LIMITS.log * 2) refuse('job diagnostics cannot fit the native prompt');
+  const failure = computeSignature(text, check.name);
+  return Object.freeze({ check_run_id: check.id, check_name: check.name, check_suite_id: check.check_suite.id,
+    conclusion: check.conclusion, run_id: runId, run_attempt: run.run_attempt, job_id: job.id,
+    log_sha256: digest(bytes), ...failure, text });
+}
+
+function canonicalRepository(git, gh, options, refuse) {
+  function fromRemote(url) {
+    return url.match(/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i)?.[1];
+  }
+  let fetchUrl, pushUrls;
+  try {
+    fetchUrl = git(['remote', 'get-url', 'origin']);
+    pushUrls = git(['remote', 'get-url', '--push', '--all', 'origin']).split('\n');
+  } catch {
+    // Programmatic fixtures may provide a repository transport without a remote.
+    if (options.getPullRequest && options.execFileSync)
+      return gh.read(['repo', 'view', '--json', 'nameWithOwner'])?.nameWithOwner;
+    refuse('canonical GitHub origin is unavailable');
+  }
+  const repo = fromRemote(fetchUrl);
+  if (!repoName(repo) || pushUrls.length !== 1 || fromRemote(pushUrls[0])?.toLowerCase() !== repo.toLowerCase())
+    refuse('GitHub fetch and push repositories must agree with the selected origin');
+  return repo.toLowerCase();
+}
+
+function prepare({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
+  options = {}, published = false) {
+  const refuse = message => refuseFor(message, role);
+  const gitEnv = { ...process.env };
+  for (const key of GIT_SCOPE_KEYS) delete gitEnv[key];
+  const git = args => execFileSync('git', ['-C', worktree, ...args],
+    { encoding: 'utf8', env: gitEnv, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   if (fs.realpathSync(worktree) !== worktree || git(['rev-parse', '--show-toplevel']) !== worktree) refuse('worktree differs');
   const graphFile = path.join(graphDir, 'tickets.json');
   const graphBytes = fs.readFileSync(graphFile);
   const row = JSON.parse(graphBytes).tickets?.[ticket];
-  const boardRaw = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json')));
-  const board = (boardRaw.tickets || boardRaw)[ticket];
-  if (!row || !board || !Number.isSafeInteger(pr) || pr < 1 || board.pr !== pr
-      || board.branch !== row.branch || git(['symbolic-ref', '--short', 'HEAD']) !== row.branch) refuse('ticket or canonical PR differs');
-  const planPath = path.resolve(graphDir, '../..', row.plan);
+  const boardFile = path.join(graphDir, 'delivery-state.json');
+  const boardKey = () => {
+    const raw = JSON.parse(fs.readFileSync(boardFile));
+    const board = (raw.tickets || raw)[ticket];
+    return { pr: board?.pr, branch: board?.branch, base: board?.base || row?.pr_base };
+  };
+  const board = boardKey();
+  if (!row || !id(pr) || board.pr !== pr || board.branch !== row.branch
+      || git(['symbolic-ref', '--short', 'HEAD']) !== row.branch) refuse('ticket or canonical PR differs');
   const project = path.resolve(graphDir, '../..');
+  const planPath = path.resolve(project, row.plan);
   if (!planPath.startsWith(project + path.sep) || fs.realpathSync(planPath) !== planPath
       || !fs.lstatSync(planPath).isFile() || !/^[0-9a-f]{64}$/.test(plan_sha256 || '')
       || digest(fs.readFileSync(planPath)) !== plan_sha256) refuse('PLAN changed');
   const head = git(['rev-parse', 'HEAD']);
-  if (!expected_head || head !== (options.expectedLocalHead || expected_head)) refuse('HEAD changed');
-  const base = board.base || row.pr_base;
-  const live = options.getPullRequest ? options.getPullRequest({ worktree, pr, repo: row.repo || null })
-    : JSON.parse((options.execFileSync || execFileSync)('gh', ['pr', 'view', String(pr),
-      ...(row.repo ? ['--repo', row.repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName'],
-    { cwd: worktree, encoding: 'utf8', timeout: 30000 }));
-  if (live.number !== pr || live.state !== 'OPEN' || live.headRefName !== row.branch
-      || live.headRefOid !== expected_head || live.baseRefName !== base) refuse('live OPEN PR differs');
-  const evidence = readEvidence(evidence_path, evidence_sha256, worktree, role);
+  if (!/^[0-9a-f]{40}$/.test(expected_head || '') || head !== (options.expectedLocalHead || expected_head)) refuse('HEAD changed');
+  const base = board.base;
+  const baseRef = resolveBaseRef(worktree, base);
+  const baseHead = git(['rev-parse', '--verify', baseRef + '^{commit}']);
+  const evidence = published ? null : readEvidence(evidence_path, evidence_sha256, worktree, role, LIMITS.locator);
+  const gh = provider(worktree, options, refuse);
+  const repository = repositoryIdentity(worktree);
+  const repo = canonicalRepository(git, gh, options, refuse);
+  if (!repoName(repo) || (row.repo && (!repoName(row.repo) || row.repo.toLowerCase() !== repo.toLowerCase())))
+    refuse('canonical GitHub repository differs');
+
+  const readLive = () => options.getPullRequest ? options.getPullRequest({ worktree, pr, repo })
+    : gh.read(['pr', 'view', String(pr), '--repo', 'github.com/' + repo, '--json',
+      'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,url']);
+  const assertLive = live => {
+    if (live?.number !== pr || live.state !== 'OPEN' || live.headRefName !== row.branch
+        || live.headRefOid !== expected_head || live.baseRefName !== base || live.baseRefOid !== baseHead
+        || (!options.getPullRequest && (live.isCrossRepository !== false
+          || live.url?.toLowerCase() !== ('https://github.com/' + repo + '/pull/' + pr).toLowerCase())))
+      refuse('live OPEN PR differs');
+  };
+  assertLive(readLive());
+  const failure = published ? null : observeFailure(gh, repo, pr, expected_head, locatorFor(evidence), refuse);
+  if (!published) assertLive(readLive());
   if (git(['rev-parse', 'HEAD']) !== head || git(['symbolic-ref', '--short', 'HEAD']) !== row.branch
-      || digest(fs.readFileSync(planPath)) !== plan_sha256 || digest(fs.readFileSync(graphFile)) !== digest(graphBytes))
-    refuse('canonical inputs changed during live PR authentication');
-  return Object.freeze({ ticket, pr, worktree, head: expected_head, base, plan_sha256, graph_sha256: digest(graphBytes), evidence });
+      || git(['rev-parse', '--verify', baseRef + '^{commit}']) !== baseHead
+      || digest(fs.readFileSync(planPath)) !== plan_sha256 || digest(fs.readFileSync(graphFile)) !== digest(graphBytes)
+      || JSON.stringify(boardKey()) !== JSON.stringify(board)) refuse('canonical inputs changed during live PR authentication');
+  return Object.freeze({ repository, repo, ticket, pr, worktree, branch: row.branch, head: expected_head,
+    base, base_head: baseHead, plan_path: planPath, plan_sha256, graph_dir: graphDir,
+    graph_sha256: digest(graphBytes), evidence, failure });
 }
 function recheck(selector, prepared, options) {
   const current = prepare(selector, options);
   if (JSON.stringify(current) !== JSON.stringify(prepared)) refuseFor('launch subject changed', selector.role);
 }
-module.exports = { prepare, recheck, readEvidence };
+function recheckPublication(selector, original, commit, options) {
+  const { evidence, failure, ...current } = prepare({ ...selector, expected_head: commit }, options, true);
+  const { evidence: oldEvidence, failure: oldFailure, ...prior } = original;
+  if (JSON.stringify(current) !== JSON.stringify({ ...prior, head: commit }))
+    refuseFor('signed resulting head belongs to a different CI publication subject');
+}
+module.exports = { prepare, recheck, recheckPublication, readEvidence };

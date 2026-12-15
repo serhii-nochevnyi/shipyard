@@ -967,6 +967,46 @@ The loop below IS the sentinel's contract (`references/pr-sentinel.md` states th
 same rules for the agent); you run it YOURSELF only on the fallback path, as a
 duty pass at the top of each round, never as a place to camp.
 
+### Codex CI duty
+
+From the canonical ticket worktree, identify the terminal red Actions check on
+the open PR's exact head. Use the repository's exact-head check runs and the
+current workflow run attempt's jobs to locate the check run ID and corresponding
+job ID. If the check or job is ambiguous, keep the duty on HOLD. Put just the
+two numeric IDs in a bounded regular JSON file in the ticket worktree, for
+example `{"check_run_id":123,"job_id":456}`. Use an untracked scratch path under
+`.shipyard-role-artifacts/` so the locator stays outside the candidate tree.
+Place the request outside the worktree. Run the builder and host from the same
+installed bundle.
+
+```bash
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs" build ci-fix <T> \
+  --runtime codex --pr <N> --graph <project>/.planning/graph --failure-file <locator.json> > <request.json>
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/codex-delivery-host.cjs" --args-file <request.json>
+```
+
+Continue only when the builder succeeds. The selector file carries no logs,
+digest claims, signals or predecessor data. The host resolves the job, downloads
+its own log, binds the repair lineage and returns `ci_outcome`. Use that result
+for the rerun, quarantine, PLAN-defect and escalation actions below. For
+`flake_candidate`, request a single rerun and record the observed red or green
+result with the host's signature and head. A red result needs a fresh locator
+from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
+request and uncertain publication as holds. Reconcile a pending signed
+publication through its candidate before dispatching again. When a verified
+no-source repair leaves its checked job red, use the same one-shot rerun
+procedure. An explicit `repair_result.status=escalate` follows the human path.
+
+Use the returned verified receipt and `boundary_store` for telemetry.
+A source repair is publishable only after the host verifies and signs it and
+reports `publication.status=confirmed`. Resync the board at the published head
+and apply the existing CI, review and human gates. For a verified no-source
+completion use the host's checked head. Keep live logs out of the journal.
+
+The aggregate log signing and caller-assembled fix-round instructions in the
+loop apply to Claude CI only. Send each Codex CI duty through the entry above,
+including on the mechanical fallback pass.
+
 Attempt number per PR: **read it, never keep it.** `attempt-history.cjs <T> --json`
 → `next_n` is the number this round logs as `n=`, `attempts` the rounds already
 charged; both derive from the journal, so a resumed session continues at N+1.
@@ -982,7 +1022,8 @@ stops the repair decision.
 ```text
 loop:
   a. state-sync.cjs → this PR's checks
-     failing → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
+     failing on Codex → follow Codex CI duty above.
+     failing on Claude → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
        the right move. Never dispatch straight off a red check.
        a1. gh run view <run-id> --log-failed
              | failure-signature.cjs compute --job <check name> --json
@@ -1019,7 +1060,7 @@ loop:
 
          ```text
          node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build ci-fix <T> \
-           --runtime <r> --pr <p.pr> --failure-file <failure-evidence-path>
+           --runtime claude --pr <p.pr> --failure-file <failure-evidence-path>
          ```
 
          The evidence must be a nonempty regular file inside the canonical ticket
@@ -1032,9 +1073,7 @@ loop:
          Derive the caller-owned fixer strategy as `first` → `fix`, `progress` →
          `continue`, and `repeat`/`repeat_exhausted` → `rethink`; strategy and receipt-chain facts
          remain host inputs, never boundary results. The boundary validates the
-         ordered receipt chain (Codex `shipyard-ci-fix.toml` →
-         `shipyard-ci-fix-repeat.toml` → `shipyard-ci-fix-deep.toml`; Claude
-         Sonnet/high → Sonnet/xhigh → Opus/high); a repeat is refused without the
+         ordered Claude receipt chain (Sonnet/high → Sonnet/xhigh → Opus/high); a repeat is refused without the
          prior receipt, and another failure after the ceiling is a human
          escalation, not a third launch.
 
@@ -1279,9 +1318,11 @@ log-event refuses the bare events).
 
 1. `state-sync.cjs` → per open PR `needsCiFix` (checks failing) and `needsReviewFix`
    (`reviewers.cjs unresolved` > 0); skip PRs waiting on pending checks.
-2. Sign each failing PR and take its verdict FIRST (a1–a3): `flake`,
+2. For Codex CI, use the per-ticket locator builder and host above. Use the host
+   outcome and publication evidence before returning to the front. For Claude CI,
+   sign each failing PR and take its verdict first (a1–a3): `flake`,
    `flake_candidate` and `plan_defect` are served THERE and do not enter the round.
-   Pass the remaining ci-fix/review-fix items to the mandatory boundary with
+   Pass the remaining Claude ci-fix and review-fix items to the mandatory boundary with
    complete signals and evidence through the fix-round args literal above.
    `needsBaseMerge` is a MEASUREMENT off the board, not a judgement: true when
    `state[T].merge_state` is `BEHIND` or `DIRTY`, or `state[T].behind_by > 0`;

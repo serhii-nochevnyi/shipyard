@@ -63,6 +63,20 @@ function migrationCandidates(skillsDir, previous) {
 
 function bootstrap({ packageRoot = path.resolve(__dirname, '../..'), projectDir = process.cwd() } = {}) {
   const selectedHome = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+  const pilotMarker = 'scripts/ci-fix-astra-pilot.json';
+  let selectedManifest;
+  let marked = false;
+  try { fs.lstatSync(path.join(selectedHome, 'shipyard', pilotMarker)); marked = true; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try { selectedManifest = read(path.join(selectedHome, 'agents/.shipyard-manifest.json')); }
+  catch (error) { if (!marked && error.code !== 'ENOENT') throw error; }
+  if (marked || selectedManifest?.profile === 'ci-fix-astra-pilot'
+      || selectedManifest?.bundle_files?.includes(pilotMarker)
+      || Object.hasOwn(selectedManifest?.bundle_digests || {}, pilotMarker)) {
+    throw new Error('Marketplace SessionStart cannot use the isolated Astra CI pilot. Start a fresh Codex session '
+      + 'from the approved project with CODEX_HOME set to the pilot root, HOME to its .shipyard-home, and '
+      + 'AGENTS_SKILLS_DIR to the direct installer skill directory. Verify the discovered shipyard-deliver skill.');
+  }
   let env = isolatedEnvironment('codex', process.env, selectedHome);
   const home = path.resolve(env.CODEX_HOME || selectedHome);
   Object.assign(process.env, env);

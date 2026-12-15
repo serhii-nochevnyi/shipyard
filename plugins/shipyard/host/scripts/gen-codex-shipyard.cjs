@@ -125,9 +125,11 @@ function resolveGsdLib(explicit, codexHome) {
 // remain compatibility settings for other callers; they cannot tune this bundle.
 const policy = require('../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const {
-  codexSkillNames, codexStaticVariants, validateCodexCapabilities, validateCodexBundle,
+  codexSkillNames, codexStaticVariants, validateCodexBundle,
   payloadFiles, payloadDigests, CODEX_CAPABILITIES_BUNDLE_FILE,
 } = require('../plugins/delivery-pipeline/scripts/gsd-tune.cjs');
+const { CI_FIX_ASTRA_PROFILE, CI_FIX_ASTRA_MARKER, CI_FIX_ASTRA_BYTES } =
+  require('../plugins/delivery-pipeline/scripts/runtime-adapters.cjs');
 const digest = (content) => require('crypto').createHash('sha256').update(content).digest('hex');
 
 // Compatibility exports use generated reference names (research is inv-research)
@@ -244,6 +246,28 @@ function main() {
   const scriptsRoot = expandHome(args['bundle-root']) || path.join(codexHome, 'shipyard');
 
   if (!fs.existsSync(pluginDir)) fail(`plugin dir not found: ${pluginDir}`);
+  const pilot = Object.hasOwn(args, CI_FIX_ASTRA_PROFILE);
+  const marker = path.join('scripts', CI_FIX_ASTRA_MARKER);
+  try {
+    fs.lstatSync(path.join(pluginDir, marker));
+    fail('generator input contains an inherited pilot marker');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (pilot) {
+    const originalHome = process.env.SHIPYARD_ORIGINAL_HOME || require('os').homedir();
+    const defaultHome = path.join(originalHome, '.codex');
+    if (args[CI_FIX_ASTRA_PROFILE] !== 'true' || phase !== 2 || !args['codex-home']
+        || args['dogfood-root'] !== codexHome || !path.isAbsolute(codexHome)
+        || fs.realpathSync(codexHome) !== codexHome || scriptsRoot !== path.join(codexHome, 'shipyard')
+        || [defaultHome, process.env.CODEX_HOME].filter(Boolean).some(home => {
+          const selected = fs.existsSync(home) ? fs.realpathSync(home) : path.resolve(home);
+          return selected !== codexHome && (codexHome.startsWith(selected + path.sep) || selected.startsWith(codexHome + path.sep))
+            || selected === codexHome && home === defaultHome;
+        })) fail('the Astra CI pilot requires an explicit canonical isolated phase-2 dogfood root');
+    if (process.env.CODEX_HOME && ![defaultHome, codexHome].includes(process.env.CODEX_HOME))
+      fail('CODEX_HOME conflicts with the isolated Astra CI pilot root');
+  }
   const gsdLib = resolveGsdLib(args['gsd-lib'], codexHome);
   // Capture the converter before loading or generating anything. Validation
   // compares this exact pre-generation snapshot with the live file again, so a
@@ -261,11 +285,6 @@ function main() {
   // payload copy cannot erase the previous valid stage.
   const loaded = require(path.resolve(pluginDir, 'scripts/pipeline-config.cjs')).loadConfig(projectDir);
   if (!loaded.valid) fail('cannot read project config: ' + loaded.error.message);
-  const variants = codexStaticVariants(phase);
-  for (const { reference } of variants) {
-    const source = path.join(pluginDir, 'references', reference + '.md');
-    if (!fs.existsSync(source)) fail('required reference missing: ' + source);
-  }
   const capabilitiesFile = args.capabilities || process.env.SHIPYARD_CODEX_CAPABILITIES_FILE;
   let capabilities;
   let capabilitiesRaw;
@@ -279,13 +298,45 @@ function main() {
     capabilities = readCodexCliCapabilities();
     capabilitiesRaw = JSON.stringify(capabilities, null, 2) + '\n';
   }
-  validateCodexCapabilities(capabilities, phase);
 
   fs.mkdirSync(path.dirname(outDir), { recursive: true });
   const stageDir = fs.mkdtempSync(`${outDir}.stage-`);
   activeStageDir = stageDir;
   process.once('exit', cleanupStage);
 
+  // ── CLAUDE_PLUGIN_ROOT payload (scripts/references/templates/workflows) ────
+  // `workflows` is included even though Codex has no Workflow tool: the deliver
+  // skill's ${CLAUDE_PLUGIN_ROOT} references are rewritten to the bundle root, and
+  // leaving the directory out pointed those paths at files that do not exist.
+  for (const sub of ['scripts', 'references', 'templates', 'workflows']) {
+    const s = path.join(pluginDir, sub);
+    if (fs.existsSync(s)) copyDir(s, path.join(stageDir, 'bundle', sub));
+  }
+  // gsd-tune uses one project-relative delivery-rules projection for both
+  // runtimes. Keep the canonical, runtime-neutral source beside the Codex
+  // bundle so the installed copy can generate that projection without reading
+  // the checkout it was built from.
+  const neutralRules = path.join(pluginDir, 'skills', 'delivery-rules');
+  if (fs.existsSync(path.join(neutralRules, 'SKILL.md'))) {
+    copyDir(neutralRules, path.join(stageDir, 'bundle', 'skills', 'delivery-rules'));
+  }
+  // Preserve the exact, explicitly supplied host-evidence document beside the
+  // installed selector. A policy-derived copy would claim support that was
+  // never measured; this file is only a durable copy of the caller's input.
+  writeFile(path.join(stageDir, 'bundle', CODEX_CAPABILITIES_BUNDLE_FILE), capabilitiesRaw);
+
+  if (pilot) writeFile(path.join(stageDir, 'bundle', marker), CI_FIX_ASTRA_BYTES);
+  const stagedScripts = path.resolve(stageDir, 'bundle', 'scripts');
+  const policy = require(path.join(stagedScripts, 'model-policy.cjs'));
+  const tune = require(path.join(stagedScripts, 'gsd-tune.cjs'));
+  if (pilot && !Array.isArray(capabilities?.supportedSelections))
+    fail('the Astra CI pilot requires measured model/effort selections');
+  tune.validateCodexCapabilities(capabilities, phase);
+  const variants = tune.codexStaticVariants(phase);
+  for (const { reference } of variants) {
+    const source = path.join(pluginDir, 'references', reference + '.md');
+    if (!fs.existsSync(source)) fail('required reference missing: ' + source);
+  }
   // ── commands → Codex skills ───────────────────────────────────────────────
   // route (entry router) and bench (off-conveyor) are meta / no ticket graph —
   // always available in both phases
@@ -354,33 +405,13 @@ function main() {
     writeFile(path.join(stageDir, 'config.fragment.toml'), frag);
   }
 
-  // ── CLAUDE_PLUGIN_ROOT payload (scripts/references/templates/workflows) ────
-  // `workflows` is included even though Codex has no Workflow tool: the deliver
-  // skill's ${CLAUDE_PLUGIN_ROOT} references are rewritten to the bundle root, and
-  // leaving the directory out pointed those paths at files that do not exist.
-  for (const sub of ['scripts', 'references', 'templates', 'workflows']) {
-    const s = path.join(pluginDir, sub);
-    if (fs.existsSync(s)) copyDir(s, path.join(stageDir, 'bundle', sub));
-  }
-  // gsd-tune uses one project-relative delivery-rules projection for both
-  // runtimes. Keep the canonical, runtime-neutral source beside the Codex
-  // bundle so the installed copy can generate that projection without reading
-  // the checkout it was built from.
-  const neutralRules = path.join(pluginDir, 'skills', 'delivery-rules');
-  if (fs.existsSync(path.join(neutralRules, 'SKILL.md'))) {
-    copyDir(neutralRules, path.join(stageDir, 'bundle', 'skills', 'delivery-rules'));
-  }
-  // Preserve the exact, explicitly supplied host-evidence document beside the
-  // installed selector. A policy-derived copy would claim support that was
-  // never measured; this file is only a durable copy of the caller's input.
-  writeFile(path.join(stageDir, 'bundle', CODEX_CAPABILITIES_BUNDLE_FILE), capabilitiesRaw);
-
   // The manifest binds ownership, policy identity, files and registrations.
   const skillFiles = payloadFiles(path.join(stageDir, 'skills'));
   const bundleFiles = payloadFiles(path.join(stageDir, 'bundle'));
   const manifest = {
     shipyard_version: readShipyardVersion(pluginDir),
     phase,
+    ...(pilot ? { profile: CI_FIX_ASTRA_PROFILE } : {}),
     policy_id: policy.POLICY.id,
     policy_version: policy.POLICY_VERSION,
     policy_hash: policy.POLICY_HASH,
@@ -409,7 +440,7 @@ function main() {
   };
   writeFile(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
-  validateCodexBundle(stageDir, { codexHome, phase, capabilities });
+  tune.validateCodexBundle(stageDir, { codexHome, phase, capabilities });
   let previousDir = null;
   const outExists = fs.existsSync(outDir) || (() => {
     try { return fs.lstatSync(outDir) !== undefined; } catch { return false; }
