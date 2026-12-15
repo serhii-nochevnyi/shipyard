@@ -320,6 +320,7 @@ function validLineage(outstanding, proof) {
   if (!validAttempt(recovered) || recovered.intent_id !== recorded.intent_id || recovered.attempt_id !== recorded.attempt_id
     || ATTEMPT_FIELDS.some(key => recorded[key] !== null && recovered[key] !== recorded[key])) return false;
   if (outstanding.stage === 'pre_dispatch') return ATTEMPT_FIELDS.slice(2).every(key => recovered[key] === null);
+  if (outstanding.stage === 'outer_no_spawn') return ['run_id', 'native_dispatch_id', 'receipt_id'].every(key => recovered[key] === null);
   if (outstanding.stage === 'spawned' || outstanding.stage === 'linked') {
     if (recovered.dispatch_id === null || recovered.process_group === null) return false;
   }
@@ -479,11 +480,15 @@ async function runIteration(input, ports = {}) {
   async function reconcile(outstanding) {
     const original = outstanding?.action;
     const beforeDispatch = outstanding?.stage === 'pre_dispatch';
-    const stages = ['pre_dispatch', 'reserved', 'spawned', 'linked', 'remote_requested'];
+    const outerNoSpawn = outstanding?.stage === 'outer_no_spawn';
+    const releaseClaim = beforeDispatch || outerNoSpawn;
+    const stages = ['pre_dispatch', 'outer_no_spawn', 'reserved', 'spawned', 'linked', 'remote_requested'];
     if (!nonnegative(original?.epoch) || original.epoch > epoch || !validAction(original, scope, original.epoch, { beforeDispatch })
       || readAction(original) || !stages.includes(outstanding.stage)
-      || (beforeDispatch ? original.kind !== 'launch_successor' || !matches(SHA, outstanding.claim_sha256)
-        || ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original, true))) {
+      || (releaseClaim && (original.kind !== 'launch_successor' || !matches(SHA, outstanding.claim_sha256)))
+      || (beforeDispatch ? ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original, true))
+      || (outerNoSpawn && (original.attempt.process_group === null
+        || ['run_id', 'native_dispatch_id', 'receipt_id'].some(key => original.attempt[key] !== null)))) {
       return { kind: 'effect_uncertain', reason: 'original_intent_unverified' };
     }
     const fields = bound(original);
@@ -502,12 +507,13 @@ async function runIteration(input, ports = {}) {
     if (proof.prior_owner_quiescent !== true || proof.local_effects_quiescent !== true) {
       return { kind: 'effect_uncertain', reason: 'predecessor_not_quiescent', ...fields };
     }
-    if (beforeDispatch) {
+    if (releaseClaim) {
       if (proof.kind !== 'not_applied' || proof.claim_sha256 !== outstanding.claim_sha256
         || missingEvidence(proof.evidence, ['claim_released'])) {
         return { kind: 'effect_uncertain', reason: 'original_intent_disposition_unknown', ...fields };
       }
-      return { kind: 'verified', reason: 'pre_dispatch_claim_released', ...fields, evidence: proof.evidence,
+      return { kind: 'verified', reason: outerNoSpawn ? 'outer_dispatch_claim_released' : 'pre_dispatch_claim_released',
+        ...fields, evidence: proof.evidence,
         progress: { kind: 'released', lineage: proof.lineage } };
     }
     if (proof.kind === 'applied' && validApplied(original, proof.lineage, proof.result)

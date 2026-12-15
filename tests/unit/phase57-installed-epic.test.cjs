@@ -20,6 +20,7 @@ const SOURCE_PATHS = ['scripts', 'plugins/delivery-pipeline', 'capabilities/deli
 const MIRRORS = [
   `${HOST_PLUGIN}/scripts/epic-runner.cjs`, `${HOST_PLUGIN}/scripts/epic-coordinator.cjs`,
   `${HOST_PLUGIN}/scripts/epic-runtime.cjs`, `${HOST_PLUGIN}/commands/deliver.md`,
+  `${HOST_PLUGIN}/scripts/role-artifact.cjs`,
   '.codex-plugin/plugin.json', 'package-build.json',
 ];
 const DELIVERY_SKILL = 'shipyard-deliver/SKILL.md';
@@ -438,7 +439,7 @@ function testAuthority(directory, scripts, options, info) {
       });
     },
     setMode(binding, mode) {
-      return transact(row => {
+      const updated = transact(row => {
         assertCurrent(row, binding);
         assert.equal(mode, { legacy: 'draining', draining: 'active', active: 'rollback', rollback: 'legacy' }[row.mode]);
         const reason = { active: 'activate', legacy: 'rollback-complete' }[mode];
@@ -449,6 +450,10 @@ function testAuthority(directory, scripts, options, info) {
         }
         row.mode = mode;
       });
+      if (mode === 'rollback' && readOptional(signalFile(directory, phase, 'interrupt-rollback'))) {
+        process.kill(process.pid, 'SIGKILL');
+      }
+      return updated;
     },
   };
 }
@@ -974,6 +979,12 @@ function compatibleCutoverFixture() {
 
     const shared = readOptional(signalFile(directory, scope.phase, 'protected-inventory'));
     if (!shared || digest(shared.scope) !== digest(scope)) return null;
+    if (reason === 'rollback-complete') {
+      const observed = signalFile(directory, scope.phase, 'rollback-observations');
+      const history = readOptional(observed) || [];
+      writeJson(observed, [...history, { subject, intake: view.checkpoint.recovery.coordinator.intake }]);
+      if (!history.length) throw new Error('transient rollback inventory failure');
+    }
     const refs = Object.values(members).map(({ epic }) => epic);
     const heads = [...new Set(refs)].map(ref => [ref, git(path.join(directory, 'origin.git'), process.env, 'rev-parse', 'refs/heads/' + ref)]);
     const local = Object.values(view.checkpoint?.intents || {});
@@ -1073,7 +1084,7 @@ console.log(pid, pid, fs.readFileSync(identity, 'utf8'));
 `, 0o755);
 }
 
-async function testInstalledProtectedCutover(t) {
+async function installedProtectedCutover(t, interrupted) {
   const fixture = withPackage(t);
   const f = projectFixture(fixture.directory, fixture.env);
   buildCompatibleFixture(fixture);
@@ -1143,18 +1154,44 @@ console.log(JSON.stringify(result));
     owner()?.checkpoint.recovery.coordinator?.outcome?.reason === 'cutover_inventory_unverified');
   assert.equal(owner().mode, 'active');
   assert.equal(owner().checkpoint.recovery.coordinator.intake, false);
+  if (interrupted) writeJson(signalFile(fixture.directory, 57, 'interrupt-rollback'), true);
   writeJson(shared, { ...hostInventory, effects: [{ status: 'settled' }] });
+  if (interrupted) {
+    const pending = await until('rollback mode persisted before the worker exited', () => {
+      const row = owner();
+      return row?.mode === 'rollback' && absent(row.owner.pid) && absent(-row.owner.pid) && row;
+    });
+    assert.equal(pending.checkpoint.recovery.coordinator.intake, false);
+    await delay(Math.max(0, pending.owner.expires_at - Date.now() + 25));
+    const ownerPath = ownerFile(fixture.directory, 57);
+    writeJson(ownerPath, { ...pending, owner: { ...pending.owner, owner_id: 'unknown-owner' },
+      checkpoint: { ...pending.checkpoint, recovery: { ...pending.checkpoint.recovery,
+        coordinator: { ...pending.checkpoint.recovery.coordinator, process: null } } } });
+    assert.equal(call('resume', 57).result.reason, 'rollback_authority_unverified');
+    writeJson(ownerPath, { ...pending, membership: [...pending.membership, 'T-58-01'] });
+    assert.equal(call('resume', 57).result.reason, 'controller_membership_mismatch');
+    writeJson(ownerPath, pending);
+    const resumedRollback = call('resume', 57).result;
+    assert.equal(resumedRollback.kind, 'withdrawn', JSON.stringify(resumedRollback));
+    assert.equal(owner().owner.epoch, pending.owner.epoch + 1);
+  }
   await until('protected rollback to legacy', () => owner()?.checkpoint.recovery.coordinator?.outcome?.kind === 'withdrawn');
   const rolledBack = owner();
   assert.equal(rolledBack.mode, 'legacy');
   assert.equal(rolledBack.checkpoint.recovery.coordinator.ready, false);
   assert.equal(rolledBack.cutover['rollback-complete'].subject.lease_id, rolledBack.owner.lease_id);
   assert.equal(rolledBack.cutover['rollback-complete'].subject.integration_oid, approved);
+  const observations = readOptional(signalFile(fixture.directory, 57, 'rollback-observations'));
+  assert.ok(observations.length >= 2);
+  assert.ok(observations.every(({ subject, intake }) => subject.integration_oid === approved && intake === false));
   assert.equal(call('start').result.reason, 'approval_withdrawn');
   assert.equal(readOptional(ownerFile(fixture.directory, 58)), null);
   assert.equal(git(f.remote, installed.env, 'rev-parse', 'refs/heads/epic/57'), heads[0][1]);
   assert.equal(git(f.remote, installed.env, 'rev-parse', 'refs/heads/epic/58'), f.base);
 }
+
+const testInstalledProtectedCutover = t => installedProtectedCutover(t, false);
+const testInstalledInterruptedRollback = t => installedProtectedCutover(t, true);
 
 async function offlineMergeOrder(t, layout, first) {
   const fixture = withPackage(t);
@@ -1421,12 +1458,13 @@ const CASES = [
   ['generated installed skill preserves ordinary delivery with enrollment disabled by default', testGeneratedRoute],
   ['actual installed enrolled probe refuses absent production capabilities without mutations', testProductionRefusal],
   ['installed production cutover requires protected evidence and supports takeover and rollback', testInstalledProtectedCutover],
+  ['installed production cutover completes an interrupted rollback under its original grant', testInstalledInterruptedRollback],
   ...['tracked', 'ignored'].flatMap(layout => [57, 58].map(first => [
     `offline executor and CI client closure, ${layout} graph, phase ${first} merges first and later merger verifies combined head`,
     t => offlineMergeOrder(t, layout, first),
   ])),
   ['offline explicit resume uses the original native attempt after coordinator death', explicitResume],
-  ['six literal generated mirrors match clean membership, bytes, executable modes, manifest and package digest', testScopedMirrors],
+  ['generated mirrors match clean membership, bytes, executable modes, manifest and package digest', testScopedMirrors],
   ['strict aggregate verifies exact clean package and resolved installation with absent source stamp', testAggregateMatching],
   ['strict aggregate rejects tracked and supplied package membership, byte, mode, version and digest tampering', testAggregatePackageTamper],
   ['strict aggregate rejects absent, replaced or redirected installed launcher, generated skill and role files', testAggregateEntrypoints],
