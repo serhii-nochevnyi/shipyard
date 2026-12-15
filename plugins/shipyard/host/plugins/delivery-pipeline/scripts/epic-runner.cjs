@@ -12,6 +12,7 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/;
 const TICKET = /^T-[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const DISPATCH_ID = /^dd-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const SHA = /^[a-f0-9]{64}$/;
 const ACTION_FIELDS = ['kind', 'epoch', 'ticket', 'pr', 'runtime', 'head', 'base', 'base_ref', 'target', 'target_ref', 'issue'];
 const ATTEMPT_FIELDS = ['intent_id', 'attempt_id', 'dispatch_id', 'run_id', 'native_dispatch_id', 'receipt_id', 'process_group'];
 const NATIVE_ACTIONS = new Set(['launch_successor', 'repair']);
@@ -46,11 +47,12 @@ function validAttempt(attempt) {
     && (attempt.receipt_id === null || (attempt.run_id !== null && attempt.native_dispatch_id !== null));
 }
 
-function validAction(action, scope, epoch, allowUnreserved = false) {
+function validAction(action, scope, epoch, { allowUnreserved = false, beforeDispatch = false } = {}) {
   if (!object(action) || typeof action.kind !== 'string' || !Object.hasOwn(ACTIONS, action.kind)
     || !sameScope(action.scope, scope) || action.epoch !== epoch
-    || !oid(action.head) || !oid(action.base) || !locator(action.base_ref)
     || !(action.issue === null || id(action.issue))) return false;
+  const unselectedBase = beforeDispatch && action.head === null && action.base === null && action.base_ref === null;
+  if (!unselectedBase && (!oid(action.head) || !oid(action.base) || !locator(action.base_ref))) return false;
   const aggregate = ['aggregate_handoff', 'integration_landing'].includes(action.kind);
   if (aggregate ? action.ticket !== null : !matches(TICKET, action.ticket)) return false;
   if (['publish', 'launch_successor'].includes(action.kind) ? action.pr !== null
@@ -305,6 +307,7 @@ function validLineage(outstanding, proof) {
   const recovered = proof.lineage;
   if (!validAttempt(recovered) || recovered.intent_id !== recorded.intent_id || recovered.attempt_id !== recorded.attempt_id
     || ATTEMPT_FIELDS.some(key => recorded[key] !== null && recovered[key] !== recorded[key])) return false;
+  if (outstanding.stage === 'pre_dispatch') return ATTEMPT_FIELDS.slice(2).every(key => recovered[key] === null);
   if (outstanding.stage === 'spawned' || outstanding.stage === 'linked') {
     if (recovered.dispatch_id === null || recovered.process_group === null) return false;
   }
@@ -462,9 +465,12 @@ async function runIteration(input, ports = {}) {
 
   async function reconcile(outstanding) {
     const original = outstanding?.action;
-    const stages = ['reserved', 'spawned', 'linked', 'remote_requested'];
-    if (!nonnegative(original?.epoch) || original.epoch > epoch || !validAction(original, scope, original.epoch)
-      || readAction(original) || attemptGap(original) || !stages.includes(outstanding.stage)) {
+    const beforeDispatch = outstanding?.stage === 'pre_dispatch';
+    const stages = ['pre_dispatch', 'reserved', 'spawned', 'linked', 'remote_requested'];
+    if (!nonnegative(original?.epoch) || original.epoch > epoch || !validAction(original, scope, original.epoch, { beforeDispatch })
+      || readAction(original) || !stages.includes(outstanding.stage)
+      || (beforeDispatch ? original.kind !== 'launch_successor' || !matches(SHA, outstanding.claim_sha256)
+        || ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original))) {
       return { kind: 'effect_uncertain', reason: 'original_intent_unverified' };
     }
     const fields = bound(original);
@@ -482,6 +488,14 @@ async function runIteration(input, ports = {}) {
     }
     if (proof.prior_owner_quiescent !== true || proof.local_effects_quiescent !== true) {
       return { kind: 'effect_uncertain', reason: 'predecessor_not_quiescent', ...fields };
+    }
+    if (beforeDispatch) {
+      if (proof.kind !== 'not_applied' || proof.claim_sha256 !== outstanding.claim_sha256
+        || missingEvidence(proof.evidence, ['claim_released'])) {
+        return { kind: 'effect_uncertain', reason: 'original_intent_disposition_unknown', ...fields };
+      }
+      return { kind: 'verified', reason: 'pre_dispatch_claim_released', ...fields, evidence: proof.evidence,
+        progress: { kind: 'released', lineage: proof.lineage } };
     }
     if (proof.kind === 'applied' && validApplied(original, proof.lineage, proof.result)
       && !missingEvidence(proof.evidence, [ACTIONS[original.kind].applied])) {
@@ -509,7 +523,7 @@ async function runIteration(input, ports = {}) {
   if (next.length) {
     const work = next[0];
     const action = work?.action;
-    if (!validAction(action, scope, epoch, work?.kind === 'human_action') || action.kind === 'integration_landing') {
+    if (!validAction(action, scope, epoch, { allowUnreserved: work?.kind === 'human_action' }) || action.kind === 'integration_landing') {
       return outcome(unavailable('epic_snapshot', 'committed_action_unverified', 'current_exact_subject'));
     }
     if (work.kind === 'human_action' && locator(work.reason)) {

@@ -16,6 +16,8 @@ const SHA = /^[a-f0-9]{64}$/;
 const LIMIT = 1024 * 1024;
 const MAX_LEASE_MS = 15 * 60_000;
 const AUTHORITY_TIMEOUT_MS = 15_000;
+const OWNER_PREFIX = 'epic-coordinator-v1-';
+const PROCESS_OWNER = /^epic-coordinator-v1-([1-9][0-9]*)-([a-f0-9]{64})$/;
 
 const { object, digest, readRegular, hold, refusal } = runtime;
 const safeId = value => typeof value === 'string' && ID.test(value)
@@ -265,22 +267,37 @@ function present(pid) {
   catch (error) { return error.code !== 'ESRCH'; }
 }
 
+function processOwnerId(identity, pid) {
+  if (!identity || identity.pid !== pid || identity.group !== pid
+      || typeof identity.started !== 'string' || !identity.started) return null;
+  return OWNER_PREFIX + pid + '-' + digest(identity.started);
+}
+
+function coordinatorRecovery(view) {
+  const row = view.checkpoint?.recovery?.coordinator;
+  const owner = view.owner;
+  const id = processOwnerId(row?.process, owner.pid);
+  if (id && (!String(owner.owner_id).startsWith(OWNER_PREFIX) || id === owner.owner_id)) return row;
+  return null;
+}
+
 function ownerDisposition(view, identify) {
   if (!view?.owner) return 'absent';
   const { owner } = view;
-  const identity = view.checkpoint?.recovery?.coordinator?.process;
   if (!boundedInt(owner.pid, 2, Number.MAX_SAFE_INTEGER)) return 'unknown';
-  if (!present(owner.pid) && !present(-owner.pid)) {
-    return identity?.pid === owner.pid && identity.group === owner.pid && typeof identity.started === 'string' ? 'dead' : 'unknown';
-  }
-  const current = identify(owner.pid);
-  if (!current || identity?.pid !== owner.pid || current.group !== identity.group || current.started !== identity.started) return 'unknown';
+  const leaseIdentity = PROCESS_OWNER.exec(owner.owner_id || '');
+  const recorded = String(owner.owner_id).startsWith(OWNER_PREFIX)
+    ? (leaseIdentity?.[1] === String(owner.pid) ? owner.owner_id : null)
+    : processOwnerId(coordinatorRecovery(view)?.process, owner.pid);
+  if (!recorded) return 'unknown';
+  if (!present(owner.pid) && !present(-owner.pid)) return 'dead';
+  if (processOwnerId(identify(owner.pid), owner.pid) !== recorded) return 'unknown';
   return owner.expires_at > Date.now() ? 'live' : 'expired_live';
 }
 
 function outcomeFor(view, identify) {
-  const row = view?.checkpoint?.recovery?.coordinator;
   if (!view?.owner) return { kind: 'idle' };
+  const row = coordinatorRecovery(view);
   const state = ownerDisposition(view, identify);
   return {
     kind: 'status', mode: view.mode, owner: { pid: view.owner.pid, epoch: view.owner.epoch, state, expires_at: view.owner.expires_at },
@@ -337,13 +354,17 @@ async function worker(request, info, grant, dependencies) {
   const { scope } = info;
   const limits = grant.approval;
   const identity = dependencies.identifyProcess(process.pid);
-  if (!identity) throw refusal('epic_owner', 'worker_process_identity_unverified', 'verify_detached_process_group');
+  const ownerId = processOwnerId(identity, process.pid);
+  if (!ownerId) throw refusal('epic_owner', 'worker_process_identity_unverified', 'verify_detached_process_group');
   let proof;
   const controller = makeController(info, dependencies, {
+    ownerId,
     leaseTtlMs: Math.min(MAX_LEASE_MS, 2 * limits.retry_timeout_ms + 2 * limits.poll_ms + 2 * AUTHORITY_TIMEOUT_MS),
     reconcileEpic(view) {
       if (!proof || view.owner.epoch !== proof.epoch || view.owner.lease_id !== proof.lease_id || view.reason !== proof.reason
-          || digest(view.checkpoint) !== proof.checkpoint_sha256) return null;
+          || digest(view.checkpoint) !== proof.checkpoint_sha256
+          || (view.reason === 'takeover' && (view.owner.expires_at > Date.now()
+            || ownerDisposition(view, dependencies.identifyProcess) !== 'dead'))) return null;
       return proof;
     },
   });
@@ -384,8 +405,10 @@ async function worker(request, info, grant, dependencies) {
   }
   const acquired = requireView(controller.begin({ mode: 'draining', targets: cutover.targets }), info);
   const binding = acquired.binding;
+  const owner = acquired.owner;
   if (!object(binding) || binding.graph_dir !== scope.graph_dir || binding.repository !== info.common || binding.phase !== scope.phase
-      || binding.lease_id !== acquired.owner.lease_id || binding.epoch !== acquired.owner.epoch || acquired.owner.pid !== process.pid) {
+      || !owner || binding.lease_id !== owner.lease_id || binding.epoch !== owner.epoch
+      || owner.pid !== process.pid || owner.owner_id !== ownerId) {
     throw refusal('epic_controller', 'epic_binding_unverified', 'verify_current_controller_binding');
   }
   const epoch = binding.epoch;
@@ -554,7 +577,7 @@ async function client(request, info, grant, dependencies, controller) {
       const view = readView(controller, info);
       const winner = attachment(view, grant, identify);
       if (winner) return { ...winner, kind: child?.pid === winner.owner.pid ? 'started' : 'attached' };
-      const row = view.checkpoint?.recovery?.coordinator;
+      const row = view.owner && coordinatorRecovery(view);
       if (row && view.owner?.pid === child?.pid && row.intake === false && row.outcome?.kind === 'hold') {
         return { ...safeOutcome(row.outcome), owner: outcomeFor(view, identify).owner };
       }
