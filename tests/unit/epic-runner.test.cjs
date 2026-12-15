@@ -631,6 +631,34 @@ test('before-spawn reservation requires positive non-application and waits for a
   assert.equal(h.requests[0].recovery.kind, 'not_applied');
 });
 
+test('pre-dispatch recovery accepts only release of the original claim with no native lineage', async () => {
+  const original = action('launch_successor', { epoch: EPOCH - 1, head: null, base: null, base_ref: null });
+  original.attempt.dispatch_id = null;
+  const claim_sha256 = 'a'.repeat(64);
+  const outstanding = recovery(original, 'pre_dispatch', { claim_sha256 });
+  const snapshot = { unresolved: [outstanding], eligible: [work(action('launch_successor'))] };
+  const confirmed = {
+    claim_sha256, evidence: evidence('owner_quiescence', 'local_quiescence', 'disposition', 'claim_released'),
+  };
+  const h = harness({ snapshot });
+  for (const mismatch of [
+    { claim_sha256: 'b'.repeat(64) },
+    { evidence: evidence('owner_quiescence', 'local_quiescence', 'disposition') },
+    { kind: 'applied' },
+    { prior_owner_quiescent: false },
+    { lineage: { ...original.attempt, dispatch_id: OUTER } },
+  ]) {
+    h.ports.reconcile = context => disposition(context, { ...confirmed, ...mismatch });
+    assert.equal((await h.iterate()).kind, 'effect_uncertain');
+  }
+  h.ports.reconcile = context => disposition(context, confirmed);
+  const result = await h.iterate();
+  assert.equal(result.kind, 'verified');
+  assert.deepEqual(result.progress, { kind: 'released', lineage: original.attempt });
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.verifications.length, 0);
+});
+
 test('post-spawn death holds missing process and receipt lineage then reuses authenticated linkage', async (t) => {
   const launch = action('launch_successor', { epoch: EPOCH - 1 });
   const linked = { ...launch.attempt, process_group: 'fixture-process-group', run_id: 'fixture-run',

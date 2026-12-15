@@ -198,6 +198,7 @@ function probeCapabilities(seams) {
     candidate('scoped_refresh', exact(seams.sync, ['runScopedStateSync']) && exact(seams.front, ['readEpicView']), 'verify_committed_current_epoch_publication'),
     candidate('native_executor_admission', seams.executor, 'qualify_protected_native_executor_consumer'),
     candidate('step4_guard_consumer', seams.guard, 'qualify_protected_step4_native_guard_consumer'),
+    candidate('pre_dispatch_recovery', exact(seams.admission, ['reconcileAttempt']), 'verify_original_claim_and_capacity_release'),
     candidate('linked_receipt', exact(seams.boundary, ['reconcileEpicNative']), 'verify_exact_reservation_receipt_and_group'),
     candidate('scoped_publication', seams.publish, 'qualify_bound_publish_and_journal'),
     candidate('publication_reconciliation', seams.publish, 'qualify_bound_publish_reconcile'),
@@ -544,8 +545,7 @@ function checkDisposition(checks) {
   return isGreen(checks) ? 'green' : null;
 }
 
-function productionRuntime(info, controller, grant) {
-  const seams = productionSeams();
+function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const graphDir = info.scope.graph_dir;
   const capabilities = probeCapabilities(seams);
   const inventory = () => { throw refusal('cutover', capabilities.cutover.reason, capabilities.cutover.next_observation); };
@@ -579,10 +579,20 @@ function productionRuntime(info, controller, grant) {
       runtime: kind === 'repair' ? 'codex' : null, attempt });
   }
 
-  function pendingWork(view, binding) {
-    const current = attempts();
-    const handoffs = owner().checkpoint?.handoff || {};
-    const intents = Object.values(owner().checkpoint?.intents || {});
+  function pendingWork(view) {
+    const checkpoint = owner().checkpoint;
+    const current = checkpoint?.recovery?.admission?.attempts || {};
+    const release = checkpoint?.recovery?.pre_dispatch_release;
+    if (release) {
+      const entry = releaseEntry(current[release.attempt], release);
+      if (entry?.attempt === release.attempt && preDispatchClaim(entry) && digest(entry) === release.claim_sha256) {
+        return { stage: 'pre_dispatch', claim_sha256: release.claim_sha256, action: preDispatchAction(entry) };
+      }
+      return { hold: hold('pre_dispatch_recovery', 'pre_dispatch_disposition_unverified',
+        'verify_original_claim_and_capacity_release', { attempt: release.attempt }) };
+    }
+    const handoffs = checkpoint?.handoff || {};
+    const intents = Object.values(checkpoint?.intents || {});
     const guards = Object.values(current).filter(entry => entry.kind === 'guard' && entry.status !== 'settled');
     const outstandingEffects = intents.filter(item => item.status !== 'settled'
       || (item.operation?.action === 'merge' && Object.values(handoffs).some(handoff => handoff.intentId === item.intent_id
@@ -615,8 +625,12 @@ function productionRuntime(info, controller, grant) {
         }) };
       }
     }
-    for (const entry of Object.values(current)) {
+    for (const [id, entry] of Object.entries(current)) {
       if (['settled', 'invalid'].includes(entry.status) || !info.members.includes(entry.ticket)) continue;
+      if (id === entry.attempt && preDispatchClaim(entry)) {
+        return { stage: 'pre_dispatch', claim_sha256: digest(entry),
+          action: preDispatchAction(entry) };
+      }
       const dispatch = entry.dispatch_id;
       const native = entry.native_dispatch;
       const lineage = { ...emptyLineage(entry.attempt, DISPATCH.test(dispatch || '') ? dispatch : null),
@@ -641,6 +655,147 @@ function productionRuntime(info, controller, grant) {
     return null;
   }
 
+  function preDispatchAction(entry) {
+    return actionFor(info, 'launch_successor', entry.epoch, {
+      ticket: entry.ticket, head: entry.head ?? null, base: entry.base?.oid ?? null, base_ref: entry.base?.base ?? null,
+      runtime: 'codex', attempt: emptyLineage(entry.attempt),
+    });
+  }
+
+  function releaseEntry(entry, release) {
+    return release && entry?.status === 'settled' ? { ...entry, status: 'prepared' } : entry;
+  }
+
+  function preDispatchClaim(entry) {
+    const repository = 'github:' + info.repository;
+    const row = info.tickets[entry?.ticket];
+    if (entry?.kind !== 'successor' || !ATTEMPT.test(entry.attempt) || !entry.attempt.startsWith('successor-')
+        || !row || !info.members.includes(entry.ticket) || entry.repository !== repository
+        || !SHA.test(entry.digest || '') || !SHA.test(entry.plan || '') || !SHA.test(entry.policy || '')
+        || entry.dispatch_id != null || entry.dispatched != null || entry.dispatcher_pid != null
+        || entry.detached_pid != null || entry.native_dispatch != null || entry.reserving) return false;
+    if (entry.status === 'pending') {
+      return entry.runtime == null && entry.fingerprint == null && entry.base == null
+        && entry.head == null && entry.worktree == null && entry.checkout == null;
+    }
+    return entry.status === 'prepared' && entry.runtime === 'codex' && SHA.test(entry.fingerprint || '')
+      && entry.checkout?.common === info.common && entry.checkout.repository === repository
+      && typeof row.branch === 'string' && row.branch.length > 0
+      && entry.branch === (row.branch.startsWith('refs/heads/') ? row.branch : 'refs/heads/' + row.branch)
+      && path.isAbsolute(entry.worktree || '') && OID.test(entry.head || '') && OID.test(entry.base?.oid || '')
+      && typeof entry.base.base === 'string' && entry.base.base.length > 0
+      && entry.base.ref === 'refs/remotes/origin/' + entry.base.base;
+  }
+
+  function matchesPreparedEffect(entry, effect, binding, lease) {
+    const { claim, local } = effect;
+    const op = claim?.operation;
+    const details = op?.details;
+    return claim?.status === 'linked' && digest(claim) === digest(local ?? null)
+      && claim.intent_id === entry.attempt && claim.fingerprint === entry.fingerprint && claim.epoch === entry.epoch
+      && claim.identity?.repository === binding.repository && claim.identity.graph_dir === graphDir
+      && claim.identity.phase === binding.phase
+      && (entry.epoch === binding.epoch ? claim.lease_id === binding.lease_id && claim.owner_id === lease.owner_id
+        : entry.epoch !== lease.reconciliation?.epoch || claim.lease_id === lease.reconciliation.lease_id)
+      && op?.action === 'create' && op.head === null && op.base === entry.base.oid && op.branch === entry.branch
+      && op.canonical_branch === entry.branch && details?.ref === entry.base.ref && details.worktree === entry.worktree
+      && details.plan === entry.plan && details.runtime === entry.runtime
+      && claim.resources?.some(item => item.repository === entry.repository && item.kind === 'ticket' && item.value === entry.ticket)
+      && claim.resources.some(item => item.repository === entry.repository && item.kind === 'ref' && item.value === entry.branch)
+      && claim.resources.some(item => item.repository === entry.repository && item.kind === 'worktree' && item.value === entry.worktree);
+  }
+
+  function matchesSettledRelease(effect, release) {
+    if (effect.local?.status !== 'settled' || digest(effect.local) !== digest(effect.claim ?? null)) return false;
+    const { settlement, ...original } = effect.local;
+    return settlement?.disposition === 'not_applied' && settlement.evidence?.receipt_digest === release.claim_sha256
+      && digest({ ...original, status: 'linked' }) === release.reservation_sha256;
+  }
+
+  async function reconcilePreDispatch(outstanding, context) {
+    const original = outstanding.action;
+    const claim = original.attempt.attempt_id;
+    const fields = { action: original, attempt: claim };
+    const next = 'verify_original_claim_and_capacity_release';
+    const uncertain = () => refusal('pre_dispatch_recovery', 'pre_dispatch_disposition_unverified', next, fields);
+    if (!exact(seams.admission, ['reconcileAttempt'])) {
+      throw refusal('pre_dispatch_recovery', 'pre_dispatch_recovery_unavailable', next, fields);
+    }
+    const { binding, deadline } = context;
+    const held = owner();
+    const lease = held.owner;
+    const recovery = held.checkpoint?.recovery;
+    const retained = recovery?.pre_dispatch_release;
+    const persisted = recovery?.admission?.attempts?.[claim];
+    const entry = releaseEntry(persisted, retained);
+    const actualDigest = digest(entry ?? null);
+    if (binding.repository !== info.common || binding.graph_dir !== graphDir || binding.phase !== info.scope.phase
+        || held.mode !== 'active' || lease?.pid !== process.pid || lease.epoch !== binding.epoch
+        || lease.lease_id !== binding.lease_id || lease.expires_at <= Date.now() || !ttl(context)
+        || !preDispatchClaim(entry) || actualDigest !== outstanding.claim_sha256
+        || digest(preDispatchAction(entry)) !== digest(original)
+        || (entry.epoch < binding.epoch && lease.reconciliation?.epoch !== binding.epoch - 1)) throw uncertain();
+
+    const before = controller.readEffect(claim);
+    const options = admissionOptions(info, context);
+    let release;
+    if (entry.status === 'pending') {
+      if (retained || before.local || before.claim) throw uncertain();
+      // @invariant: A pristine pending claim has no capacity reservation identity.
+      options.env.SHIPYARD_CAPACITY_PROVIDER = '';
+    } else {
+      const { SHIPYARD_CAPACITY_PROVIDER: provider, SHIPYARD_CAPACITY_STORE: store } = options.env;
+      const account = options.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE || options.env.SHIPYARD_ACCOUNT_SCOPE;
+      if (provider !== 'openai' || !account?.trim() || /[\x00-\x1f\x7f]/.test(account) || !store?.trim()) throw uncertain();
+      const capacityDigest = digest([provider, account.trim(), path.resolve(store), graphDir]);
+      if (persisted.status === 'settled') {
+        if (!matchesSettledRelease(before, retained)) throw uncertain();
+      } else if (!matchesPreparedEffect(entry, before, binding, lease)) throw uncertain();
+      release = { attempt: claim, claim_sha256: actualDigest, capacity_sha256: capacityDigest,
+        reservation_sha256: persisted.status === 'settled' ? retained.reservation_sha256 : digest(before.local) };
+      if (retained) {
+        if (digest(retained) !== digest(release)) throw uncertain();
+      } else {
+        // @invariant: Admission settles the ledger before releasing shared capacity.
+        controller.update(binding, checkpoint => {
+          if (checkpoint.recovery.pre_dispatch_release
+              || digest(checkpoint.recovery.admission?.attempts?.[claim] ?? null) !== actualDigest) throw uncertain();
+          checkpoint.recovery.pre_dispatch_release = release;
+        });
+      }
+    }
+    let observed = false;
+    let released;
+    try {
+      released = await seams.admission.reconcileAttempt({ graphDir, claim }, {
+        ...options,
+        observeReceipt(current) {
+          if (Date.now() >= deadline || digest(current.entry ?? null) !== digest(persisted)
+              || digest(current.local ?? null) !== digest(before.local ?? null)
+              || digest(current.shared ?? null) !== digest(before.claim ?? null)) throw uncertain();
+          observed = true;
+          return { attempt: claim, quiescent: true, disposition: 'not_applied', receipt_digest: actualDigest };
+        },
+      });
+    } catch { throw uncertain(); }
+    const after = controller.readEffect(claim);
+    const settled = attempts()[claim];
+    if (!observed || released?.attempt !== claim || released.status !== 'settled'
+        || settled?.status !== 'settled' || digest({ ...settled, status: entry.status }) !== actualDigest
+        || (release ? !matchesSettledRelease(after, release) : after.local || after.claim)) throw uncertain();
+    if (release) {
+      controller.update(binding, checkpoint => {
+        if (digest(checkpoint.recovery.pre_dispatch_release ?? null) !== digest(release)
+            || digest(checkpoint.recovery.admission?.attempts?.[claim] ?? null) !== digest(settled)) throw uncertain();
+        delete checkpoint.recovery.pre_dispatch_release;
+      });
+    }
+    const result = recoveryProof(outstanding, 'claim:' + actualDigest, undefined, {}, 'not_applied');
+    result.claim_sha256 = actualDigest;
+    result.evidence.claim_released = result.evidence.disposition;
+    return result;
+  }
+
   function publishLineage(entry, intentId) {
     if (!entry || !ATTEMPT.test(entry.attempt) || !DISPATCH.test(entry.dispatch_id)
         || entry.dispatched !== 'linked' || !entry.native_dispatch?.receipt_digest || !entry.detached_pid) return null;
@@ -661,6 +816,7 @@ function productionRuntime(info, controller, grant) {
 
   async function reconcile(outstanding, context) {
     const original = outstanding.action;
+    if (outstanding.stage === 'pre_dispatch') return reconcilePreDispatch(outstanding, context);
     if (original.kind === 'merge') {
       const result = await reconcileMerge(original, {
         repository: info.repository,
@@ -711,6 +867,10 @@ function productionRuntime(info, controller, grant) {
     }
     const entryId = original.attempt.attempt_id;
     const initial = attempts()[entryId];
+    if (initial?.dispatched !== 'linked' || initial.native_dispatch?.spawn_started !== true) {
+      throw refusal('linked_receipt', 'linked_native_disposition_unverified',
+        'verify_canonical_linked_receipt_group_and_handback', { action: original, attempt: entryId });
+    }
     const settled = await reconcileLinked(original, entryId, {
       boundary: seams.boundary, graphDir, options: admissionOptions(info, context),
       settlementAllowed: context.intake || (initial?.native_dispatch?.quiescent === true
@@ -751,7 +911,7 @@ function productionRuntime(info, controller, grant) {
     const { binding } = context;
     const epoch = binding.epoch;
     const base = { ok: true, epoch, anchor, observed_at };
-    const pending = pendingWork(view, binding);
+    const pending = pendingWork(view);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
     const scoped = exact(seams.admission, ['scopedFront'])

@@ -422,7 +422,7 @@ function testAuthority(directory, scripts, options, info) {
         row.membership = info.members;
         row.checkpoint ??= { recovery: {}, intents: {}, handoff: {} };
         row.mode = previous ? row.mode : mode;
-        row.owner = { pid: process.pid, epoch: previous ? previous.epoch + 1 : 0,
+        row.owner = { pid: process.pid, owner_id: options.ownerId, epoch: previous ? previous.epoch + 1 : 0,
           lease_id: randomUUID(), expires_at: Date.now() + 2200 };
         return { ...row, binding: { ...identity, epoch: row.owner.epoch, lease_id: row.owner.lease_id } };
       });

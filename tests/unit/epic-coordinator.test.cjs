@@ -11,6 +11,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
 const coordinator = require(path.join(scripts, 'epic-coordinator.cjs'));
 const runtime = require(path.join(scripts, 'epic-runtime.cjs'));
+const { runIteration } = require(path.join(scripts, 'epic-runner.cjs'));
 
 const oid = character => character.repeat(40);
 const sha = character => character.repeat(64);
@@ -36,7 +37,7 @@ function fixture(t, layout = 'tracked') {
   git(root, 'config', 'user.name', 'Fixture');
   git(root, 'config', 'user.email', 'fixture@example.com');
   git(root, 'config', 'commit.gpgsign', 'false');
-  git(root, 'remote', 'add', 'origin', 'https://github.com/example/project.git');
+  git(root, 'remote', 'add', 'origin', 'ssh://git@github.com/example/project.git');
   const graph = path.join(root, '.planning', 'graph');
   fs.mkdirSync(graph, { recursive: true });
   const tickets = {};
@@ -127,6 +128,14 @@ async function until(read, timeout = 7000) {
 }
 
 if (require.main === module) {
+  test('canonical origin rejects an effective Git URL rewrite', async t => {
+    const f = fixture(t);
+    f.approve();
+    git(f.root, 'config', 'url.ssh://git@github.com/other/.insteadOf', 'ssh://git@github.com/example/');
+    assert.equal((await call(f, 'probe')).reason, 'canonical_origin_unverified');
+    assert.equal(readState(f.dir, 57), null);
+  });
+
   test('protected config permits exact approval and denies local, foreign and unreachable grants', async t => {
     const f = fixture(t);
     const head = f.approve();
@@ -166,10 +175,60 @@ if (require.main === module) {
     assert.equal(one.scope.graph_dir, f.graph);
     assert.doesNotThrow(() => process.kill(-one.owner.pid, 0));
     assert.equal((await call(f, 'resume')).reason, 'predecessor_not_quiescent');
+    const identity = path.join(f.dir, 'process-' + one.owner.pid + '.json');
+    const previous = JSON.parse(fs.readFileSync(identity));
+    write(identity, { ...previous, started: randomUUID() });
+    assert.equal((await call(f, 'status')).owner.state, 'unknown');
+    assert.equal((await call(f, 'resume')).reason, 'predecessor_not_quiescent');
+    write(identity, previous);
     const other = await call(f, 'start', { phase: 58, id: 'other' });
     assert.equal(other.kind, 'started');
     assert.notEqual(other.owner.pid, one.owner.pid);
     assert.equal(other.owner.epoch, 0);
+  });
+
+  test('recovers owners interrupted after initial acquisition and again after takeover', async t => {
+    const f = fixture(t);
+    f.approve({ pilot: f.grant(57, { startup_timeout_ms: 2500 }) });
+    write(f.scenario, { interruptAcquire: true });
+
+    async function interrupted(verb, epoch) {
+      const callResult = call(f, verb);
+      const retained = await until(async () => {
+        const row = readState(f.dir, 57);
+        if (row?.owner.epoch === epoch && (await call(f, 'status')).owner?.state === 'dead') return row;
+      });
+      assert.equal((await callResult).reason, 'owner_readiness_unconfirmed');
+      assert.match(retained.owner.owner_id, new RegExp('^epic-coordinator-v1-' + retained.owner.pid + '-[a-f0-9]{64}$'));
+      return retained;
+    }
+
+    const first = await interrupted('start', 0);
+    assert.equal(first.checkpoint.recovery.coordinator, undefined);
+    assert.equal((await call(f, 'start')).reason, 'resume_required');
+    assert.equal((await call(f, 'resume')).reason, 'predecessor_lease_unexpired');
+    await delay(Math.max(0, first.owner.expires_at - Date.now() + 30));
+
+    write(f.scenario, {});
+    assert.equal((await call(f, 'resume')).owner.epoch, 1);
+    const active = readState(f.dir, 57);
+    assert.equal(active.checkpoint.recovery.coordinator.ready, true);
+    process.kill(-active.owner.pid, 'SIGKILL');
+    await until(async () => (await call(f, 'status')).owner?.state === 'dead');
+    const frozen = readState(f.dir, 57);
+    await delay(Math.max(0, frozen.owner.expires_at - Date.now() + 30));
+
+    write(f.scenario, { interruptAcquire: true });
+    const successor = await interrupted('resume', 2);
+    assert.deepEqual(successor.checkpoint.recovery, frozen.checkpoint.recovery);
+    assert.equal((await call(f, 'status')).ready, undefined);
+    assert.equal((await call(f, 'resume')).reason, 'predecessor_lease_unexpired');
+    await delay(Math.max(0, successor.owner.expires_at - Date.now() + 30));
+    write(f.scenario, {});
+    const resumed = await call(f, 'resume');
+    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.owner.epoch, 3);
+    assert.equal(readState(f.dir, 57).successors ?? 0, 0);
   });
 
   test('status is read-only and the actual base refuses the missing epic controller', async t => {
@@ -214,7 +273,7 @@ function fixtureMain(dir) {
     const file = path.join(dir, phase + '.json');
     const store = require(path.join(scripts, 'run-store.cjs')).createRunStore({ storeDir: path.join(dir, 'locks-' + phase) });
     const native = require(path.join(scripts, 'run-controller.cjs')).createRunController({
-      storeDir: path.join(dir, 'runs-' + phase), leaseTtlMs: 2000,
+      storeDir: path.join(dir, 'runs-' + phase), leaseTtlMs: 2000, ownerId: options.ownerId,
     });
     const { createRunScope } = require(path.join(scripts, 'run-scope.cjs'));
     const runId = 'fixture-epic-' + phase;
@@ -237,7 +296,7 @@ function fixtureMain(dir) {
     return {
       read, transact,
       begin(input) {
-        return transact(row => {
+        const acquired = transact(row => {
           assert.equal(input.mode, 'draining');
           const previous = row.owner;
           if (previous?.expires_at > Date.now()) throw Object.assign(new Error('held'), { code: 'EPIC_LEASE_HELD' });
@@ -256,12 +315,15 @@ function fixtureMain(dir) {
           row.membership = info.members;
           row.mode = previous ? row.mode : 'draining';
           row.owner = { pid: process.pid, epoch: previous ? previous.epoch + 1 : 0,
-            lease_id: ticket.owner.lease_id, expires_at: Date.now() + 2000 };
+            owner_id: ticket.owner.owner_id, lease_id: ticket.owner.lease_id,
+            expires_at: Date.now() + (scenario().interruptAcquire ? 5000 : 2000) };
           row.checkpoint ??= { recovery: {}, intents: {}, handoff: {} };
           row.events ??= [];
           row.events.push('acquired:' + row.owner.epoch);
           return { ...row, binding: { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch } };
         });
+        if (scenario().interruptAcquire) process.kill(process.pid, 'SIGKILL');
+        return acquired;
       },
       update(binding, fn) {
         return transact(row => {
@@ -587,6 +649,272 @@ if (require.main === module) {
       err => err.epicHold.reason === 'tracker_provider_unavailable');
     assert.deepEqual(calls, ['claim']);
   });
+
+  for (const interruptedStage of ['pending', 'prepared', 'linked']) {
+    test('production runtime recovers the original ' + interruptedStage + ' successor after takeover', async t => {
+      const f = fixture(t);
+      const info = coordinator.resolveScope(f.graph, 57);
+      const graphDir = f.graph;
+      const [ticket] = info.members;
+      const claim = 'successor-' + randomUUID();
+      const dispatch = 'dd-' + randomUUID();
+      const repository = 'github:' + info.repository;
+      const identity = { repository: info.common, graph_dir: graphDir, phase: 57 };
+      const base = { base: 'epic/57', ref: 'refs/remotes/origin/epic/57', oid: oid('b'), handoff_digest: null };
+      const plan = sha('c');
+      const pickup = path.join(f.root, 'worktree');
+      const attempts = {};
+      const row = { mode: 'active', identity, owner: { pid: process.pid, epoch: 0, owner_id: 'first-owner',
+        lease_id: 'first-lease', expires_at: Date.now() + 60_000 },
+        checkpoint: { recovery: { admission: { attempts } }, intents: {}, handoff: {} } };
+      const effects = { local: null, claim: null };
+      const capacityStore = path.join(f.dir, 'capacity');
+      if (interruptedStage === 'prepared') {
+        const capacityEnv = { SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture-account',
+          SHIPYARD_CAPACITY_STORE: capacityStore };
+        for (const [key, value] of Object.entries(capacityEnv)) {
+          const previous = process.env[key];
+          process.env[key] = value;
+          t.after(() => {
+            if (previous === undefined) delete process.env[key];
+            else process.env[key] = previous;
+          });
+        }
+      }
+      const foreignClaim = 'successor-' + randomUUID();
+      const foreignReservation = { attempt: foreignClaim, phase: 58, fingerprint: sha('9') };
+      const capacity = new Map([[foreignClaim, foreignReservation]]);
+      const releasedCapacity = [];
+      let heldCapacity = false;
+      let launchCount = 0;
+      let releaseCalls = 0;
+      let linkedCalls = 0;
+      let settlementCount = 0;
+      let interruptRelease = false;
+      let disposition = 'unknown';
+      let trackerStage;
+      const controller = { read: () => structuredClone(row), readEffect(id) {
+        assert.equal(id, claim);
+        return structuredClone(effects);
+      }, update(binding, update) {
+        assert.deepEqual(binding, { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch });
+        const checkpoint = structuredClone(row.checkpoint);
+        update(checkpoint);
+        row.checkpoint.recovery.pre_dispatch_release = checkpoint.recovery.pre_dispatch_release;
+      } };
+      const anchor = { publication: 'committed' };
+      const reservation = { epic: { graph_dir: graphDir, attempt: claim, epoch: 0, ticket,
+        dispatch_id: 'native-1', fingerprint: sha('f') } };
+      const record = { epic: reservation.epic, run_id: 'first-run' };
+      function checkBinding(options) {
+        assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), {
+          ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch,
+        });
+      }
+      const seams = {
+        executor: true,
+        sync: { runScopedStateSync: () => ({ ok: true, quiescent: true, publication: 'committed' }) },
+        store: { createGraphRunStore: () => ({ read: () => ({ publication_head: anchor }) }), digest: runtime.digest },
+        wait: { readPublished: () => ({ ok: true }), matchesPublicationHead: () => true },
+        front: { readEpicView: () => ({
+          ok: true, authorizedIds: info.members, generatedAt: new Date().toISOString(),
+          state: Object.fromEntries(info.members.map(id => [id, {
+            dependency_epoch: row.owner.epoch, base: base.base, base_oid: base.oid,
+          }])), front: { actionable: {} },
+        }) },
+        tracker: issue => {
+          if (interruptedStage === 'pending' || (interruptedStage === 'prepared' && trackerStage === 'native')) {
+            throw new Error('coordinator interrupted before dispatch');
+          }
+          return { authenticated: true, issue, status: 'Ready', assignee: null, checked_at: Date.now() };
+        },
+        admission: {
+          scopedFront: () => ({ candidates: [ticket] }),
+          trackerChallenge(input, options) {
+            checkBinding(options);
+            assert.equal(input.ticket, ticket);
+            trackerStage = input.stage;
+            attempts[claim] ??= { kind: 'successor', attempt: claim, ticket, repository, epoch: 0,
+              status: 'pending', digest: sha('d'), policy: sha('e'), plan, revision: 1, reset_epoch: 0 };
+            return { claim, stage: input.stage, tracker_required: true, challenge: 'nonce-' + input.stage,
+              jira_key: 'EPIC-57', expires_at: Date.now() + 1000 };
+          },
+          recordTracker: () => ({ eligible: true }),
+          prepare(input, options) {
+            checkBinding(options);
+            assert.equal(input.claim, claim);
+            const branch = 'refs/heads/' + info.tickets[ticket].branch;
+            const resources = [['ticket', ticket], ['ref', branch], ['worktree', pickup]]
+              .map(([kind, value]) => ({ repository, kind, value }));
+            const operation = { action: 'create', branch, canonical_branch: branch, base: base.oid,
+              head: null, details: { ref: base.ref, worktree: pickup, plan, runtime: 'codex' } };
+            const fingerprint = runtime.digest({ resources, operation });
+            effects.local = effects.claim = { identity, intent_id: claim, fingerprint, status: 'linked',
+              epoch: 0, lease_id: row.owner.lease_id, owner_id: row.owner.owner_id, operation, resources };
+            Object.assign(attempts[claim], { status: 'setup', head: oid('a'), base, branch, runtime: 'codex',
+              fingerprint, worktree: pickup, checkout: { repository, common: info.common, root: f.root } });
+            if (interruptedStage === 'prepared') capacity.set(claim, { attempt: claim, phase: 57, fingerprint });
+            heldCapacity = true;
+            return { claim, graph_dir: graphDir, worktree: pickup, base };
+          },
+          confirmSetup(input, options) {
+            checkBinding(options);
+            attempts[claim].status = 'prepared';
+            return { claim, graph_dir: graphDir, worktree: pickup, base, status: 'prepared' };
+          },
+          reconcileAttempt(input, options) {
+            checkBinding(options);
+            assert.deepEqual(input, { graphDir, claim });
+            releaseCalls++;
+            const entry = structuredClone(attempts[claim]);
+            if (disposition === 'unknown') entry.dispatcher_pid = 42;
+            const before = { entry, local: structuredClone(effects.local), shared: structuredClone(effects.claim) };
+            const proof = options.observeReceipt(before);
+            const original = entry.status === 'settled' ? { ...entry, status: 'prepared' } : entry;
+            assert.deepEqual(proof, { attempt: claim, quiescent: true, disposition: 'not_applied',
+              receipt_digest: runtime.digest(original) });
+            if (entry.status !== 'settled') {
+              settlementCount++;
+              attempts[claim].status = 'settled';
+              if (effects.claim) Object.assign(effects.claim, { status: 'settled',
+                settlement: { disposition: proof.disposition, evidence: { receipt_digest: proof.receipt_digest } } });
+            }
+            if (effects.claim) {
+              assert.equal(options.env.SHIPYARD_CAPACITY_PROVIDER, 'openai');
+              assert.equal(options.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE, 'fixture-account');
+              assert.equal(options.env.SHIPYARD_CAPACITY_STORE, capacityStore);
+              const slot = capacity.get(input.claim);
+              assert.deepEqual(slot, { attempt: claim, phase: 57, fingerprint: before.shared.fingerprint });
+              if (interruptRelease) throw new Error('interrupted after settlement and before shared capacity release');
+              releasedCapacity.push(slot);
+              capacity.delete(input.claim);
+            } else assert.equal(options.env.SHIPYARD_CAPACITY_PROVIDER, '');
+            heldCapacity = false;
+            return { attempt: claim, status: 'settled' };
+          },
+        },
+        dispatcher: {
+          launch(argv, options) {
+            checkBinding(options);
+            assert.equal(interruptedStage, 'linked');
+            assert.equal(argv.at(-1), claim);
+            launchCount++;
+            Object.assign(attempts[claim], { status: 'native', dispatch_id: dispatch,
+              dispatched: 'linked', detached_pid: 1234, native_dispatch: { dispatch_id: 'native-1', run_id: 'first-run' } });
+            record.epic.fingerprint = attempts[claim].fingerprint;
+            return { dispatch_id: dispatch };
+          },
+        },
+        boundary: {
+          reconcileEpicNative(input, options) {
+            checkBinding(options);
+            assert.deepEqual(input, { graphDir, attempt: claim });
+            linkedCalls++;
+            if (disposition === 'unknown') throw new Error('native group is live');
+            attempts[claim].status = 'settled';
+            Object.assign(attempts[claim].native_dispatch, { quiescent: true, receipt_store: 'fixture-store',
+              receipt_digest: runtime.digest(record) });
+            Object.assign(effects.claim, { status: 'settled', settlement: { disposition: 'applied' } });
+            heldCapacity = false;
+          },
+          createDurableRecorder: () => ({ getVerifiedRecord: () => record, getReservation: () => reservation }),
+        },
+      };
+      const production = () => runtime.productionRuntime(info, controller, { config: {} }, seams);
+      async function iterate(backend, intake = true) {
+        const binding = { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch };
+        const deadline = Date.now() + 2000;
+        const iteration = backend.iteration({ binding, deadline, intake, authorizeNew: () => true });
+        assert.equal(await iteration.prepare(), null);
+        return iteration.outcome(await runIteration({ kind: 'epic', scope: info.scope, epoch: binding.epoch,
+          deadline, poll_ms: 50 }, iteration.ports));
+      }
+
+      const first = await iterate(production());
+      assert.equal(first.kind, interruptedStage === 'linked' ? 'effect_requested' : 'hold');
+      const originalReceipt = runtime.digest(record);
+      let retained = structuredClone(attempts[claim]);
+      assert.equal(retained.status, interruptedStage === 'linked' ? 'native' : interruptedStage);
+      Object.assign(row.owner, { epoch: 1, lease_id: 'next-lease', owner_id: 'next-owner',
+        reconciliation: { epoch: 0, lease_id: 'first-lease' } });
+      const resumed = production();
+      if (interruptedStage === 'linked') {
+        assert.equal((await iterate(resumed)).reason, 'linked_native_disposition_unverified');
+        assert.equal(linkedCalls, 0);
+        assert.deepEqual(attempts[claim], retained);
+        attempts[claim].native_dispatch.spawn_started = true;
+        retained = structuredClone(attempts[claim]);
+      }
+      const unknown = await iterate(resumed);
+      assert.equal(unknown.reason, interruptedStage === 'linked'
+        ? 'linked_native_disposition_unverified' : 'pre_dispatch_disposition_unverified');
+      assert.deepEqual(attempts[claim], retained);
+      assert.equal(heldCapacity, interruptedStage !== 'pending');
+      if (interruptedStage === 'prepared') {
+        effects.claim = { ...effects.local, operation: { ...effects.local.operation, base: oid('e') } };
+        assert.equal((await iterate(resumed)).reason, 'pre_dispatch_disposition_unverified');
+        assert.equal(releaseCalls, 1);
+        assert.equal(heldCapacity, true);
+        effects.claim = effects.local;
+      }
+
+      disposition = 'known';
+      let recovery = resumed;
+      if (interruptedStage === 'prepared') {
+        interruptRelease = true;
+        assert.equal((await iterate(resumed)).reason, 'pre_dispatch_disposition_unverified');
+        assert.deepEqual(attempts[claim], { ...retained, status: 'settled' });
+        assert.equal(heldCapacity, true);
+        assert.equal(settlementCount, 1);
+        assert.equal(releaseCalls, 2);
+        assert.deepEqual(releasedCapacity, []);
+        assert.equal(row.checkpoint.recovery.pre_dispatch_release.attempt, claim);
+
+        Object.assign(row.owner, { epoch: 2, lease_id: 'recovery-lease', owner_id: 'recovery-owner',
+          reconciliation: { epoch: 1, lease_id: 'next-lease' } });
+        recovery = production();
+        const originalSettlement = effects.local.settlement;
+        effects.local.settlement = { ...originalSettlement, evidence: { receipt_digest: sha('1') } };
+        assert.equal((await iterate(recovery)).reason, 'pre_dispatch_disposition_unverified');
+        effects.local.settlement = originalSettlement;
+        process.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE = 'foreign-account';
+        assert.equal((await iterate(recovery)).reason, 'pre_dispatch_disposition_unverified');
+        process.env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE = 'fixture-account';
+        assert.equal(releaseCalls, 2);
+        assert.equal(heldCapacity, true);
+        interruptRelease = false;
+      }
+      const verified = await iterate(recovery);
+      assert.equal(verified.kind, 'verified');
+      assert.equal(verified.progress.lineage.attempt_id, claim);
+      assert.equal(attempts[claim].status, 'settled');
+      assert.equal(heldCapacity, false);
+      if (interruptedStage === 'linked') {
+        assert.equal(launchCount, 1);
+        assert.equal(releaseCalls, 0);
+        assert.equal(linkedCalls, 2);
+        assert.equal(verified.progress.kind, 'reused');
+        assert.equal(verified.progress.lineage.dispatch_id, dispatch);
+        assert.equal(verified.progress.lineage.receipt_id, originalReceipt);
+        assert.equal(attempts[claim].native_dispatch.receipt_digest, originalReceipt);
+      } else {
+        assert.equal(launchCount, 0);
+        assert.equal(settlementCount, 1);
+        assert.equal(releaseCalls, interruptedStage === 'prepared' ? 3 : 2);
+        assert.equal(verified.reason, 'pre_dispatch_claim_released');
+        assert.equal(verified.progress.lineage.dispatch_id, null);
+        assert.equal(verified.progress.lineage.receipt_id, null);
+        if (interruptedStage === 'prepared') {
+          assert.deepEqual(releasedCapacity, [{ attempt: claim, phase: 57, fingerprint: retained.fingerprint }]);
+          assert.deepEqual([...capacity.values()], [foreignReservation]);
+          assert.equal(row.checkpoint.recovery.pre_dispatch_release, undefined);
+          assert.notEqual((await iterate(recovery, false)).reason, 'pre_dispatch_claim_released');
+          assert.equal(releaseCalls, 3);
+          assert.equal(launchCount, 0);
+        }
+      }
+    });
+  }
 
   test('linked receipt uncertainty holds the attempt and confirmed recovery uses the exact active binding', async t => {
     const f = fixture(t);
