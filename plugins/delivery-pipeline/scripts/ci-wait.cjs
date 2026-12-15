@@ -83,6 +83,7 @@ const callStartedAt = Date.now();
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 const { deadlineError, diagnostic, runBounded, runScoped, scopedChildActive,
   timeoutFromEnv, withDeadlineLock } = require(path.join(__dirname, 'command-runner.cjs'));
@@ -92,7 +93,7 @@ let publicationReadLockMs = 0;
 const lockModule = require(path.join(__dirname, 'lock.cjs'));
 const { withLock, lockDirFor, writeAtomic, epicProcessLockDir } = lockModule;
 const sharedWithLock = lockModule.withLock;
-lockModule.withLock = (dir, name, fn, options = {}) => {
+if (require.main === module) lockModule.withLock = (dir, name, fn, options = {}) => {
   const waitLock = ['wait-events', 'state', 'run-waker-events'].includes(name);
   const epicLock = scopedLockBudget && ['runs', 'repository-effects'].includes(name);
   if ((!waitLock && !epicLock) || !Number.isFinite(activeSharedLockDeadline)) {
@@ -121,7 +122,8 @@ const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const waitEvents = require(path.join(__dirname, 'wait-events.cjs'));
 const runWaker = require(path.join(__dirname, 'run-waker.cjs'));
 const { authenticateEpicObserver, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
-const { createRepositoryEffectStore, digest } = require('./run-store.cjs');
+const { createRepositoryEffectStore, digest, epicKey } = require('./run-store.cjs');
+const { bindRemotePrTarget, canonicalRef, createRunController, effectProcessPresent } = require('./run-controller.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
 const { runScopedStateSync } = require('./state-sync.cjs');
 
@@ -134,6 +136,76 @@ const RECONCILE_INTERVAL_MS = 60_000;
 function remainingTimeoutMs(limit, deadlineAt, marginMs = 25) {
   const remaining = Math.floor(deadlineAt - Date.now() - marginMs);
   return remaining > 0 ? Math.min(limit, remaining) : 0;
+}
+
+function validPid(pid) {
+  return Number.isSafeInteger(pid) && pid > 1;
+}
+
+function rerunSubmitterStopped({ submitter_pid, runner }) {
+  return (submitter_pid === undefined || validPid(submitter_pid) && !effectProcessPresent(submitter_pid))
+    && (runner === undefined || runner === null || validPid(runner.pid) && validPid(runner.group)
+      && !effectProcessPresent(runner.pid) && !effectProcessPresent(-runner.group));
+}
+
+function rerunWasUnsubmitted(entry) {
+  return typeof entry.reservation_id === 'string' && validPid(entry.submitter_pid)
+    && Object.hasOwn(entry, 'runner') && entry.submission === null;
+}
+
+function assertRerunTarget(controller, binding, target, shared) {
+  const actual = controller.lookupProtectedTarget(bindRemotePrTarget(target), { includeOutstanding: !binding });
+  const refs = [target.branch, ...target.relatedBranches].map(ref => canonicalRef(ref, 'live PR ref'));
+  const legacyOwner = !binding && Object.values(shared.protections).some(marker => marker.legacy_targets?.some(
+    resource => resource.repository === 'github:' + target.repo && (resource.kind === 'pr' && resource.value === target.number
+      || resource.kind === 'ref' && refs.includes(resource.value))));
+  if (binding ? actual.status !== 'protected' || actual.protection.legacy_targets
+      || actual.protection.mode !== 'active' || epicKey(actual.protection.identity) !== epicKey(binding)
+      || actual.protection.lease_id !== binding.lease_id || actual.protection.epoch !== binding.epoch
+    : actual.status !== 'legacy' || legacyOwner) {
+    throw new Error('the live pull request is outside the waiter\'s repository effect authority');
+  }
+}
+
+function submitRemoteRerun({ key, reservation, binding, target, deadline }) {
+  const lockWaitMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, deadline);
+  if (lockWaitMs <= 0) throw deadlineError('rerun runner');
+  const store = createRepositoryEffectStore({ lockWaitMs });
+  const controller = createRunController({ lockWaitMs });
+  const runner = { pid: process.pid, group: process.pid };
+  const targetDigest = digest([target, binding]);
+  const currentClaim = shared => {
+    if (Date.now() >= deadline) throw deadlineError('rerun submission');
+    const entry = shared.reruns?.[key];
+    if (entry?.status !== 'claimed' || entry.reservation_id !== reservation || entry.submission !== null
+        || entry.target_digest !== targetDigest) {
+      throw new Error('the repository rerun reservation changed before submission');
+    }
+    return entry;
+  };
+  store.transact(shared => {
+    const entry = currentClaim(shared);
+    if (entry.runner !== null) throw new Error('the reservation already has a native runner');
+    entry.runner = runner;
+  });
+  if (binding) {
+    const owner = controller.attachEpic(binding.graph_dir, binding);
+    controller.assertPrEffectOwner(owner, bindRemotePrTarget(target));
+  }
+  // @invariant: the runner persists the submission fence before starting gh.
+  const entry = store.transact((shared, now) => {
+    const entry = currentClaim(shared);
+    if (entry.runner?.pid !== runner.pid || entry.runner?.group !== runner.group) {
+      throw new Error('the native rerun runner lost its reservation');
+    }
+    assertRerunTarget(controller, binding, target, shared);
+    if (Date.now() >= deadline) throw deadlineError('rerun submission');
+    entry.submission = { started_at: new Date(now).toISOString() };
+    return entry;
+  });
+  const result = spawnSync('gh', ['run', 'rerun', entry.run_id, '--repo', `github.com/${entry.repo}`], { stdio: 'inherit' });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
 }
 
 async function main() {
@@ -456,7 +528,7 @@ async function checksOf({ pr, repo }) {
   if (repo) args.push('--repo', repo);
   const timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline);
   if (timeoutMs <= 0) return null;
-  const r = await runWaitGh(args, timeoutMs);
+  const r = await runWaitCommand('gh', args, timeoutMs);
   if (epicBinding && r.error) return null;
   const stdout = (r.stdout || '').trim();
   let rows;
@@ -824,11 +896,12 @@ function reconcileLocalRerun(w, head, remote) {
   }, { waitMs: timeoutMs });
 }
 
-async function runWaitGh(args, timeoutMs, mutation = false) {
+async function runWaitCommand(file, args, timeoutMs, mutation = false) {
   const cwd = path.resolve(GRAPH, '..', '..');
-  if (!epicBinding) return runBounded('gh', args, { cwd, timeoutMs });
-  const result = await runScoped('gh', args, { cwd, deadline, timeoutMs,
-    ...(mutation ? { guardDir: epicProcessLockDir(GRAPH, epicBinding.phase) } : {}) });
+  if (!epicBinding && !mutation) return runBounded(file, args, { cwd, timeoutMs });
+  const result = await runScoped(file, args, { cwd, deadline, timeoutMs,
+    ...(mutation && epicBinding ? { guardDir: epicProcessLockDir(GRAPH, epicBinding.phase) } : {}) });
+  if (!epicBinding) return result;
   if (result.group) cost.active_remote_calls += 1;
   if (result.timedOut) cost.active_remote_timeouts += 1;
   if (!result.quiescent) {
@@ -840,7 +913,7 @@ async function runWaitGh(args, timeoutMs, mutation = false) {
 
 async function readRemoteJson(args, timeoutMs) {
   if (timeoutMs <= 0) throw new Error('wait call deadline reached before the workflow receipt');
-  const result = await runWaitGh(args, timeoutMs);
+  const result = await runWaitCommand('gh', args, timeoutMs);
   if (result.status !== 0 || result.error) throw new Error(diagnostic(result));
   return JSON.parse(result.stdout);
 }
@@ -850,6 +923,32 @@ function livePullRequest(repo, pr) {
     remainingTimeoutMs(GH_TIMEOUT_MS, deadline));
 }
 
+async function liveRerunSubject(w, head, repo, runId) {
+  const number = Number(w.pr);
+  if (!REPO_SLUG.test(repo || '') || !Number.isSafeInteger(number) || number < 1) {
+    throw new Error('the cancelled workflow has no verified pull request and repository');
+  }
+  repo = repo.toLowerCase();
+  const pr = await livePullRequest(repo, number);
+  const live = await liveWorkflow(repo, runId, head);
+  if (pr?.number !== number || pr.state !== 'open' || pr.head?.sha?.toLowerCase() !== head.toLowerCase()
+      || pr.base?.repo?.id !== live.repository.id || pr.base.repo.full_name?.toLowerCase() !== repo
+      || !Number.isSafeInteger(pr.head.repo?.id) || pr.head.repo.id < 1
+      || !REPO_SLUG.test(pr.head.repo.full_name || '') || pr.head.repo.id !== live.head_repository?.id
+      || pr.head.repo.full_name.toLowerCase() !== live.head_repository.full_name?.toLowerCase()
+      || !pr.head.ref || pr.head.ref !== live.head_branch || !pr.base.ref) {
+    throw new Error('the live pull request and workflow do not establish the same repository, ref and head');
+  }
+  const row = state[w.id];
+  if (epicBinding && ((row.pr_binding?.branch || row.pr_branch || row.branch) !== pr.head.ref
+      || row.pr_base && row.pr_base !== pr.base.ref)) {
+    throw new Error('the live pull request differs from the committed wait target');
+  }
+  const target = { repo, number, branch: pr.head.ref, relatedBranches: [pr.base.ref],
+    ...(epicBinding ? { ticket: w.id, canonicalBranch: row.branch } : {}) };
+  return { live, target };
+}
+
 async function liveWorkflow(repo, runId, head, timeoutMs = remainingTimeoutMs(GH_TIMEOUT_MS, deadline)) {
   if (!REPO_SLUG.test(repo || '') || !/^\d+$/.test(String(runId)) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(head)) {
     throw new Error('the cancelled workflow has no canonical repository, run or head');
@@ -857,7 +956,7 @@ async function liveWorkflow(repo, runId, head, timeoutMs = remainingTimeoutMs(GH
   const run = await readRemoteJson(['api', `repos/${repo}/actions/runs/${runId}`, '--hostname', 'github.com'], timeoutMs);
   if (String(run?.id) !== String(runId) || run.head_sha?.toLowerCase() !== head.toLowerCase()
       || !Number.isSafeInteger(run.repository?.id) || run.repository.id < 1
-      || !REPO_SLUG.test(run.repository?.full_name || '') || !Number.isSafeInteger(run.run_attempt)
+      || run.repository.full_name?.toLowerCase() !== repo.toLowerCase() || !Number.isSafeInteger(run.run_attempt)
       || run.run_attempt < 1 || typeof run.status !== 'string') {
     throw new Error('the live workflow receipt does not establish its repository, run, attempt and head');
   }
@@ -874,14 +973,15 @@ function remoteRerunStore(until = waitWallDeadline()) {
   return createRepositoryEffectStore({ lockWaitMs });
 }
 
-function claimRemoteRerun(w, head, live, local) {
+function claimRemoteRerun(w, head, live, local, target) {
   const repoId = live.repository.id;
   const runId = String(local?.run_id ?? live.id);
   const pr = Number(w.pr);
-  if (!Number.isSafeInteger(pr) || pr < 1) throw new Error('the cancelled workflow has no verified pull request number');
   const key = repositoryRerunKey(repoId, runId, head);
   const store = remoteRerunStore();
+  const controller = createRunController();
   const reserve = () => store.transact((shared, now) => {
+    assertRerunTarget(controller, epicBinding, target, shared);
     shared.reruns ??= {};
     if (!isRecord(shared.reruns)) throw new Error('repository rerun claims are unreadable');
     const matches = Object.entries(shared.reruns).filter(([id, entry]) => id === key ||
@@ -890,12 +990,14 @@ function claimRemoteRerun(w, head, live, local) {
           || Array.isArray(entry.pr_aliases) && entry.pr_aliases.includes(pr)
           || Array.isArray(entry.run_aliases) && entry.run_aliases.includes(String(live.id))));
     if (matches.length > 1) throw new Error('multiple repository claims name the same workflow or pull request');
+    const firstCancelled = live.status === 'completed' && live.conclusion === 'cancelled' && live.run_attempt === 1;
+    let retry;
     if (matches.length) {
       const [id, prior] = matches[0];
       if (!prior || prior.repository_id !== repoId || prior.head !== head.toLowerCase()
           || !/^\d+$/.test(prior.run_id) || repositoryRerunKey(repoId, prior.run_id, head) !== id
           || !Number.isFinite(Date.parse(prior.at)) || !REPO_SLUG.test(prior.repo)
-          || !['claimed', 'applied'].includes(prior.status)
+          || !['claimed', 'applied', 'released'].includes(prior.status)
           || prior.pr_aliases !== undefined && (!Array.isArray(prior.pr_aliases)
             || prior.pr_aliases.some(number => !Number.isSafeInteger(number) || number < 1))
           || prior.run_aliases !== undefined && (!Array.isArray(prior.run_aliases)
@@ -906,27 +1008,40 @@ function claimRemoteRerun(w, head, live, local) {
       if (local && (String(local.run_id) !== prior.run_id || local.at !== prior.at)) {
         throw new Error('the prior repository rerun claim conflicts with local evidence');
       }
-      if (prior.pr !== pr) prior.pr_aliases = [...new Set([...(prior.pr_aliases || []), pr])];
-      if (prior.run_id !== String(live.id)) {
-        prior.run_aliases = [...new Set([...(prior.run_aliases || []), String(live.id)])];
+      if (id === key && prior.pr === pr && prior.run_id === String(live.id) && firstCancelled
+          && (prior.attempt === live.run_attempt || prior.status === 'released' && prior.attempt === null)
+          && (!local || local.status !== 'applied' && !local.journalled)
+          && (prior.status === 'released' || prior.status === 'claimed'
+            && rerunWasUnsubmitted(prior) && rerunSubmitterStopped(prior))) {
+        retry = prior;
+      } else {
+        if (prior.pr !== pr) prior.pr_aliases = [...new Set([...(prior.pr_aliases || []), pr])];
+        if (prior.run_id !== String(live.id)) {
+          prior.run_aliases = [...new Set([...(prior.run_aliases || []), String(live.id)])];
+        }
+        return { key: id, claimed: false, entry: prior };
       }
-      return { key: id, claimed: false, entry: prior };
     }
-    if (!local && (live.status !== 'completed' || live.conclusion !== 'cancelled' || live.run_attempt !== 1)) {
+    if (!local && !firstCancelled) {
       throw new Error('the live workflow does not establish a first cancelled attempt');
     }
-    const at = local?.at ?? new Date(now).toISOString();
+    const at = retry?.at ?? local?.at ?? new Date(now).toISOString();
+    const claimed = !local || Boolean(retry);
     const entry = {
       repository_id: repoId, repo: live.repository.full_name.toLowerCase(), pr, head: head.toLowerCase(),
-      run_id: runId, attempt: local ? null : live.run_attempt, at,
+      run_id: runId, attempt: claimed ? live.run_attempt : null, at,
       status: local?.status === 'applied' || local?.journalled ? 'applied' : 'claimed',
+      ...(claimed ? { reservation_id: randomUUID(), target_digest: digest([target, epicBinding]),
+        submitter_pid: process.pid, runner: null, submission: null } : {}),
+      ...(retry?.pr_aliases ? { pr_aliases: retry.pr_aliases } : {}),
+      ...(retry?.run_aliases ? { run_aliases: retry.run_aliases } : {}),
       ...(local?.unknown_time ? { unknown_time: true } : {}),
       ...(local?.status === 'applied' || local?.journalled ? { applied_at: local.applied_at || local.journalled_at || at } : {}),
       ...(epicBinding ? { scope: { repository: epicBinding.repository, graph_dir: epicBinding.graph_dir,
         phase: epicBinding.phase }, ticket: w.id } : {}),
     };
     shared.reruns[key] = entry;
-    return { key, claimed: !local, entry };
+    return { key, claimed, entry };
   });
   return epicBinding ? updateBoundWait([w.id], deadline, reserve) : reserve();
 }
@@ -935,7 +1050,8 @@ function markRemoteRerunApplied(claim, receipt, until = waitWallDeadline()) {
   const update = () => remoteRerunStore(until).transact((shared, now) => {
     if (epicBinding && Date.now() >= until) throw deadlineError('rerun receipt');
     const entry = shared.reruns?.[claim.key];
-    if (!entry || entry.at !== claim.entry.at || entry.run_id !== claim.entry.run_id) {
+    if (!entry || entry.at !== claim.entry.at || entry.run_id !== claim.entry.run_id
+        || entry.reservation_id !== claim.entry.reservation_id) {
       throw new Error('the repository rerun claim changed before settlement');
     }
     if (entry.status !== 'applied') {
@@ -955,7 +1071,8 @@ async function recoverRemoteRerun(claim, live, until = deadline) {
   if (observed.repository.id !== entry.repository_id) throw new Error('the workflow receipt names another repository');
   const applied = entry.attempt !== null ? observed.run_attempt > entry.attempt
     : observed.run_attempt > 1 && Date.parse(observed.run_started_at || '') > Date.parse(entry.at);
-  return applied ? markRemoteRerunApplied(claim, { run_attempt: observed.run_attempt }, until) : entry;
+  return applied ? markRemoteRerunApplied(claim, { run_attempt: observed.run_attempt }, until)
+    : entry.status === 'released' ? { ...entry, status: 'claimed' } : entry;
 }
 
 function updateRerun(id, head, runId, update) {
@@ -1024,7 +1141,7 @@ async function handleCancelled(w, c) {
   }
 
   let claim;
-  let live;
+  let target;
   try {
     if (epicBinding) {
       const current = readEpicPublication();
@@ -1035,27 +1152,26 @@ async function handleCancelled(w, c) {
     const local = reconcileLocalRerun(w, head);
     const repo = w.repo || (await readRemoteJson(['repo', 'view', '--json', 'nameWithOwner'],
       remainingTimeoutMs(GH_TIMEOUT_MS, deadline))).nameWithOwner;
-    live = await liveWorkflow(repo, runId, head);
+    const observed = await liveRerunSubject(w, head, repo, runId);
+    const { live } = observed;
+    target = observed.target;
     if (local && String(local.run_id) !== String(runId)) {
       const previous = await liveWorkflow(repo, local.run_id, head);
       if (previous.repository.id !== live.repository.id) throw new Error('local and live workflows name different repositories');
     }
-    claim = claimRemoteRerun(w, head, live, local);
+    claim = claimRemoteRerun(w, head, live, local, target);
     if (!claim.claimed) {
       const prior = reconcileLocalRerun(w, head, await recoverRemoteRerun(claim, live));
       return priorRerunOutcome(c, w, prior, head, runId);
     }
     reconcileLocalRerun(w, head, claim.entry);
-    if (epicBinding) {
-      const pr = await livePullRequest(claim.entry.repo, w.pr);
-      if (pr?.state !== 'open' || pr.head?.sha !== head || pr.base?.repo?.id !== claim.entry.repository_id) {
-        throw new Error('the live pull request no longer matches the bound head and repository');
-      }
-    }
-    live = await liveWorkflow(claim.entry.repo, runId, head);
-    if (live.repository.id !== claim.entry.repository_id || live.run_attempt !== claim.entry.attempt
-        || live.status !== 'completed' || live.conclusion !== 'cancelled') {
+    const fresh = await liveRerunSubject(w, head, repo, runId);
+    if (fresh.live.repository.id !== claim.entry.repository_id || fresh.live.run_attempt !== claim.entry.attempt
+        || fresh.live.status !== 'completed' || fresh.live.conclusion !== 'cancelled') {
       throw new Error('the workflow attempt changed before rerun');
+    }
+    if (digest(fresh.target) !== digest(target)) {
+      throw new Error('the live pull request changed before rerun');
     }
     if (epicBinding) {
       const current = readEpicPublication();
@@ -1073,8 +1189,11 @@ async function handleCancelled(w, c) {
     return holdCancelled(c, { rerun: false, run_id: String(runId), awaiting_rerun: String(runId),
       error: 'wait call deadline reached after rerun claim' });
   }
-  const args = ['run', 'rerun', String(runId), '--repo', `github.com/${claim.entry.repo}`];
-  const r = await runWaitGh(args, timeoutMs, true);
+  const submission = { key: claim.key, reservation: claim.entry.reservation_id, binding: epicBinding, target,
+    deadline: Math.min(deadline, Date.now() + timeoutMs) - 100 };
+  const args = ['-e', 'require(process.argv[1]).submitRemoteRerun(JSON.parse(process.argv[2]))', __filename,
+    JSON.stringify(submission)];
+  const r = await runWaitCommand(process.execPath, args, timeoutMs, true);
   if (r.error || r.status !== 0) {
     return holdCancelled(c, { rerun: false, run_id: String(runId), awaiting_rerun: String(runId),
       error: diagnostic(r) });
@@ -1677,7 +1796,11 @@ for (;;) {
 
 }
 
-main().catch(error => {
-  process.stderr.write(`ci-wait: ${error.message}\n`);
-  process.exitCode = 3;
-});
+module.exports = { rerunSubmitterStopped, rerunWasUnsubmitted, submitRemoteRerun };
+
+if (require.main === module) {
+  main().catch(error => {
+    process.stderr.write(`ci-wait: ${error.message}\n`);
+    process.exitCode = 3;
+  });
+}
