@@ -167,8 +167,8 @@ function canonicalRepository(git, gh, options, refuse) {
   return repo.toLowerCase();
 }
 
-function prepare({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
-  options = {}, published = false) {
+function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
+  options, codex, published = false) {
   const refuse = message => refuseFor(message, role);
   const gitEnv = { ...process.env };
   for (const key of GIT_SCOPE_KEYS) delete gitEnv[key];
@@ -195,44 +195,64 @@ function prepare({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, e
   const head = git(['rev-parse', 'HEAD']);
   if (!/^[0-9a-f]{40}$/.test(expected_head || '') || head !== (options.expectedLocalHead || expected_head)) refuse('HEAD changed');
   const base = board.base;
-  const baseRef = resolveBaseRef(worktree, base);
-  const baseHead = git(['rev-parse', '--verify', baseRef + '^{commit}']);
-  const evidence = published ? null : readEvidence(evidence_path, evidence_sha256, worktree, role, LIMITS.locator);
+  const baseRef = codex ? resolveBaseRef(worktree, base) : null;
+  const baseHead = codex ? git(['rev-parse', '--verify', baseRef + '^{commit}']) : null;
+  const codexEvidence = codex && !published
+    ? readEvidence(evidence_path, evidence_sha256, worktree, role, LIMITS.locator) : null;
   const gh = provider(worktree, options, refuse);
-  const repository = repositoryIdentity(worktree);
-  const repo = canonicalRepository(git, gh, options, refuse);
-  if (!repoName(repo) || (row.repo && (!repoName(row.repo) || row.repo.toLowerCase() !== repo.toLowerCase())))
+  const repository = codex ? repositoryIdentity(worktree) : null;
+  const repo = codex ? canonicalRepository(git, gh, options, refuse) : row.repo || null;
+  if (codex && (!repoName(repo) || (row.repo && (!repoName(row.repo) || row.repo.toLowerCase() !== repo.toLowerCase()))))
     refuse('canonical GitHub repository differs');
 
-  const readLive = () => options.getPullRequest ? options.getPullRequest({ worktree, pr, repo })
-    : gh.read(['pr', 'view', String(pr), '--repo', 'github.com/' + repo, '--json',
+  const readLive = () => {
+    if (options.getPullRequest) return options.getPullRequest({ worktree, pr, repo });
+    if (codex) return gh.read(['pr', 'view', String(pr), '--repo', 'github.com/' + repo, '--json',
       'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,url']);
+    return JSON.parse((options.execFileSync || execFileSync)('gh', ['pr', 'view', String(pr),
+      ...(repo ? ['--repo', repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName'],
+    { cwd: worktree, encoding: 'utf8', timeout: 30000 }));
+  };
   const assertLive = live => {
     if (live?.number !== pr || live.state !== 'OPEN' || live.headRefName !== row.branch
-        || live.headRefOid !== expected_head || live.baseRefName !== base || live.baseRefOid !== baseHead
-        || (!options.getPullRequest && (live.isCrossRepository !== false
-          || live.url?.toLowerCase() !== ('https://github.com/' + repo + '/pull/' + pr).toLowerCase())))
+        || live.headRefOid !== expected_head || live.baseRefName !== base
+        || (codex && (live.baseRefOid !== baseHead || (!options.getPullRequest && (live.isCrossRepository !== false
+          || live.url?.toLowerCase() !== ('https://github.com/' + repo + '/pull/' + pr).toLowerCase())))))
       refuse('live OPEN PR differs');
   };
   assertLive(readLive());
-  const failure = published ? null : observeFailure(gh, repo, pr, expected_head, locatorFor(evidence), refuse);
-  if (!published) assertLive(readLive());
+  const evidence = codex ? codexEvidence : readEvidence(evidence_path, evidence_sha256, worktree, role);
+  const failure = codex && !published ? observeFailure(gh, repo, pr, expected_head, locatorFor(evidence), refuse) : null;
+  if (codex && !published) assertLive(readLive());
   if (git(['rev-parse', 'HEAD']) !== head || git(['symbolic-ref', '--short', 'HEAD']) !== row.branch
-      || git(['rev-parse', '--verify', baseRef + '^{commit}']) !== baseHead
+      || (codex && git(['rev-parse', '--verify', baseRef + '^{commit}']) !== baseHead)
       || digest(fs.readFileSync(planPath)) !== plan_sha256 || digest(fs.readFileSync(graphFile)) !== digest(graphBytes)
       || JSON.stringify(boardKey()) !== JSON.stringify(board)) refuse('canonical inputs changed during live PR authentication');
+  if (!codex) return Object.freeze({ ticket, pr, worktree, head: expected_head, base, plan_sha256,
+    graph_sha256: digest(graphBytes), evidence });
   return Object.freeze({ repository, repo, ticket, pr, worktree, branch: row.branch, head: expected_head,
     base, base_head: baseHead, plan_path: planPath, plan_sha256, graph_dir: graphDir,
     graph_sha256: digest(graphBytes), evidence, failure });
 }
-function recheck(selector, prepared, options) {
-  const current = prepare(selector, options);
+function prepare(selector, options = {}) {
+  return prepareSubject(selector, options, false);
+}
+function prepareCodex(selector, options = {}) {
+  return prepareSubject(selector, options, true);
+}
+function assertUnchanged(selector, prepared, current) {
   if (JSON.stringify(current) !== JSON.stringify(prepared)) refuseFor('launch subject changed', selector.role);
 }
-function recheckPublication(selector, original, commit, options) {
-  const { evidence, failure, ...current } = prepare({ ...selector, expected_head: commit }, options, true);
+function recheck(selector, prepared, options) {
+  assertUnchanged(selector, prepared, prepare(selector, options));
+}
+function recheckCodex(selector, prepared, options) {
+  assertUnchanged(selector, prepared, prepareCodex(selector, options));
+}
+function recheckCodexPublication(selector, original, commit, options = {}) {
+  const { evidence, failure, ...current } = prepareSubject({ ...selector, expected_head: commit }, options, true, true);
   const { evidence: oldEvidence, failure: oldFailure, ...prior } = original;
   if (JSON.stringify(current) !== JSON.stringify({ ...prior, head: commit }))
     refuseFor('signed resulting head belongs to a different CI publication subject');
 }
-module.exports = { prepare, recheck, recheckPublication, readEvidence };
+module.exports = { prepare, recheck, prepareCodex, recheckCodex, recheckCodexPublication, readEvidence };

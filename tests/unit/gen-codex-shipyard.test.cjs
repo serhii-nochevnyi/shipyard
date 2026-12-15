@@ -211,7 +211,7 @@ test('CI observation joins one current provider job to the live PR check', () =>
   write(path.join(worktree, '.git/info/exclude'), '\n.planning/\nlocator.json\n');
   const prefix = 'repos/example/project';
   const diagnostics = Buffer.from('TypeError: selected failure at src/chosen.js:12:8\n');
-  const { prepare } = require(path.join(PLUGIN, 'scripts', 'ci-fix-context.cjs'));
+  const { prepareCodex } = require(path.join(PLUGIN, 'scripts', 'ci-fix-context.cjs'));
   const { computeSignature } = require(path.join(PLUGIN, 'scripts', 'failure-signature.cjs'));
   const checkLink = job => 'https://github.com/example/project/actions/runs/50/job/' + job;
   const checks = [41, 42].map((check, index) => ({ id: check, head_sha: head, status: 'completed', conclusion: 'failure',
@@ -244,7 +244,7 @@ test('CI observation joins one current provider job to the live PR check', () =>
   } };
   const observe = input => {
     writeJson(file, input);
-    return prepare({ graphDir, ticket: 'T-01-01', worktree, pr: 7, expected_head: head,
+    return prepareCodex({ graphDir, ticket: 'T-01-01', worktree, pr: 7, expected_head: head,
       plan_sha256: hash(read(path.join(worktree, plan))), evidence_path: file, evidence_sha256: hash(read(file)) }, options);
   };
   const observed = observe({ check_run_id: 41, job_id: 61 });

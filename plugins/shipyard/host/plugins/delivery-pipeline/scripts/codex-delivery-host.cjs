@@ -2765,7 +2765,7 @@ function ciDecision(subject, ledger, journal, configuration) {
 function inspectCi(options, scope, selector, priorSubject) {
   const graph = path.join(selector.graphDir, 'tickets.json');
   const baseRef = effectiveBaseRef(scope.worktree, graph, scope.ticket, graphSnapshot(graph, scope.ticket));
-  const subject = priorSubject || ciContext.prepare(selector, options);
+  const subject = priorSubject || ciContext.prepareCodex(selector, options);
   if (subject.base_head !== git(scope.worktree, ['rev-parse', '--verify', baseRef + '^{commit}']))
     fail('CI_FIX_SUBJECT_CHANGED', 'selected CI base is outside the canonical ticket scope');
   const loaded = loadConfig(scope.worktree, { runtime: 'codex', env: options.env || process.env, routed: true });
@@ -2808,7 +2808,7 @@ function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key) {
 }
 
 function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
-  ciContext.recheck(observed.selector, observed.subject, options);
+  ciContext.recheckCodex(observed.selector, observed.subject, options);
   const lock = observed.lineage.lock();
   try {
     const current = inspectCi(options, scope, observed.selector, observed.subject);
@@ -2886,7 +2886,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
       fail('CI_PREDECESSOR_INVALID', 'signed CI publication differs from its protected reservation');
     const livePrepared = { commit: candidateCommit(candidate), baseRef: candidate.base_ref, repo: subject.prepared.repo };
     if (!stored) {
-      ciContext.recheck(subject.selector, subject.prepared, { ...options, expectedLocalHead: artifact.commit });
+      ciContext.recheckCodex(subject.selector, subject.prepared, { ...options, expectedLocalHead: artifact.commit });
       repairLive(options, livePrepared, subject.selector.pr, { stage: 'ci-pre-push' });
       if (!atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'pending' }, key)) + '\n', { exclusive: true }))
         fail('REPAIR_PUBLICATION_PENDING', 'original signed CI candidate already has a publication reservation');
@@ -2901,7 +2901,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
     try {
       repairLive(options, { ...livePrepared, commit: { ...livePrepared.commit, expectedHead: artifact.commit } },
         subject.selector.pr, { stage: 'ci-post-push', staleHead: candidate.expected_head });
-      ciContext.recheckPublication(subject.selector, subject.prepared, artifact.commit, options);
+      ciContext.recheckCodexPublication(subject.selector, subject.prepared, artifact.commit, options);
     } catch (error) {
       const refusal = candidateRefusal('REPAIR_PUBLICATION_PENDING',
         'signed CI publication needs independent confirmation; resume candidate ' + candidateId + ': ' + error.message, candidate);
@@ -3404,7 +3404,7 @@ function finalizedArtifact(result, prepared, options) {
       summary: error.message.slice(0, 500) });
   }
   if (prepared.repair) recheckRepair(prepared, options);
-  if (prepared.ciSubject) ciContext.recheck(prepared.ciSubject.selector, prepared.ciSubject.prepared, options);
+  if (prepared.ciSubject) ciContext.recheckCodex(prepared.ciSubject.selector, prepared.ciSubject.prepared, options);
   const candidate = admitCandidate(staged, prepared.verification, records, tree);
   options.controller?.assertOwner(options.scope.run_id);
   let artifact;
@@ -3521,7 +3521,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     const currentAllowList = graph
       ? configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options) : null;
     if (candidate.expected_role === 'ci-fix') check('ci-subject', () => {
-      ciContext.recheck(candidate.ci_subject.selector, candidate.ci_subject.prepared, options);
+      ciContext.recheckCodex(candidate.ci_subject.selector, candidate.ci_subject.prepared, options);
       return true;
     });
     check('branch', () => git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']) === candidate.branch);
@@ -3830,7 +3830,7 @@ function createCodexDeliveryHost(options = {}) {
           if (typeof runtimeHost[method] !== 'function') continue;
           reviewHost[method] = (...args) => {
             if (ciPrepared) {
-              ciContext.recheck(ciSelector, ciPrepared, options);
+              ciContext.recheckCodex(ciSelector, ciPrepared, options);
               const [selection, launchContext] = args;
               if (method !== 'launchStatic') fail('UNSUPPORTED_ROLE', 'CI repair requires its native static agent');
               if (selection.model !== ciDispatch.selection.model || selection.reasoning_effort !== ciDispatch.selection.effort
@@ -3990,7 +3990,7 @@ function createCodexDeliveryHost(options = {}) {
           ...(delta.length ? { publication: { status: 'confirmed', transition: actionSubject.repair.signed_transition } } : {}) });
       }
       if (ciPrepared) {
-        ciContext.recheck(ciSelector, ciPrepared, options);
+        ciContext.recheckCodex(ciSelector, ciPrepared, options);
         const { recorder, selection } = ciDispatch;
         const evidence = authenticatedReceipt(recorder, request.dispatch_id, 'ci-fix');
         const original = evidence.receipt;
@@ -4038,7 +4038,7 @@ function createCodexDeliveryHost(options = {}) {
             return Object.freeze({ ...result, ...terminal, status: 'verification_failed', command: error.command,
               evidence_digest: error.evidence_digest, retryable: false, summary: error.message.slice(0, 500) });
           }
-          ciContext.recheck(ciSelector, ciPrepared, options);
+          ciContext.recheckCodex(ciSelector, ciPrepared, options);
           if (scopedTreeOf(prepared, options).tree !== before) fail('INVALID_RESULT', 'no-source verification changed the worktree');
           const verification_sha256 = records.evidenceDigest || sha256(canonical(records));
           complete({ status: 'confirmed', outcome: 'no-op', receipt_sha256: evidence.digest, result_head: ciPrepared.head,
