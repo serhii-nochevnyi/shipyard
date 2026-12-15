@@ -190,7 +190,9 @@ function collect(scope, options) {
   const packet = packets.buildContextPacket({ root: project, role: 'code-review', subject: binding.subject,
     sourceRevision: head, policy: modelPolicy.POLICY, policyHash: modelPolicy.POLICY_HASH,
     scope: { files_modified: [...new Set(binding.rows.flatMap(item => item.row.files || []))] },
-    requiredRefs: plans.map(plan => plan.path), roleContext, tokenCeiling: CODE_REVIEW_PACKET_TOKENS });
+    requiredRefs: plans.map(plan => plan.path), roleContext, tokenCeiling: CODE_REVIEW_PACKET_TOKENS,
+    selectedBacklogIds: [], backlogInventory: 'selected',
+    backlogWhySelected: 'The canonical phase plans and product diff define the aggregate code-review scope.' });
   packets.validateContextPacket(packet, { role: 'code-review', subject: binding.subject, sourceRevision: head });
   const serialized = JSON.stringify(packets.encodeUniqueContent(packet));
   for (const pin of [graphFile, stateFile, ...plans])

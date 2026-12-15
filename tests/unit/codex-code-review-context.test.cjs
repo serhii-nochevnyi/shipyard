@@ -25,6 +25,7 @@ const context = require(path.join(scripts, 'codex-code-review-context.cjs'));
 const artifact = require(path.join(scripts, 'role-artifact.cjs'));
 const target = require(path.join(scripts, 'architecture-target.cjs'));
 const policy = require(path.join(scripts, 'model-policy.cjs'));
+const packets = require(path.join(scripts, 'context-packet.cjs'));
 const partitions = require(path.join(scripts, 'codex-arch-review-context.cjs'));
 const { fixture: archFixture, git, write } = require('./helpers/codex-arch-review-fixtures.cjs');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -661,6 +662,56 @@ function twoPartFixture() {
   git(f.root, ['add', '.']); git(f.root, ['commit', '-m', 'two directories']); f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
   return f;
 }
+
+test('aggregate Codex review stays within the launch bound with a large unrelated backlog', () => {
+  const f = twoPartFixture();
+  try {
+    const count = 214;
+    for (let i = 0; i < count; i++) {
+      write(f.project, `.planning/backlog/unrelated-${i}.md`, `# Unrelated item ${i}\n\n${i}: ${'x'.repeat(4400)}\n`);
+    }
+    git(f.project, ['add', '.planning/backlog']);
+    git(f.project, ['commit', '-m', 'seed unrelated backlog']);
+
+    const value = f.prepare({ partBudget: 3 });
+    const prompt = value.launch.context.prompt;
+    const [, encoded] = prompt.split(/<\/?AUTHENTICATED_CONTEXT_PACKET>/);
+    const packet = packets.decodeUniqueContent(JSON.parse(encoded));
+    const legacy = packets.buildContextPacket({ root: f.project, role: 'code-review', subject: f.scope().ticket,
+      sourceRevision: f.pr.headRefOid, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
+      scope: packet.immutable_scope, requiredRefs: [f.row.plan], roleContext: packet.role_context,
+      tokenCeiling: packet.accounting.soft_ceiling });
+    assert.equal(legacy.backlog.selected.length, count);
+    assert.ok(Buffer.byteLength(JSON.stringify(packets.encodeUniqueContent(legacy))) > partitions.INPUT_MAX_BYTES);
+    assert.ok(Buffer.byteLength(prompt) < partitions.INPUT_MAX_BYTES);
+    const { installation } = admit(f, value);
+    assert.ok(installation.capacity.complete_upper_bound_bytes < partitions.INPUT_MAX_BYTES);
+
+    assert.equal(packet.backlog.inventory.total_items, count);
+    assert.equal(packet.backlog.inventory.scope, 'selected');
+    assert.equal(packet.backlog.inventory.matched_items, 0);
+    assert.deepEqual(packet.backlog.inventory.items, []);
+    assert.deepEqual(packet.backlog.selected_ids, []);
+    assert.deepEqual(packet.backlog.selected, []);
+    assert.equal(packet.backlog.empty, true);
+
+    const head = git(f.root, ['rev-parse', 'HEAD']);
+    const base = git(f.root, ['rev-parse', 'refs/remotes/origin/main']);
+    const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8');
+    assert.equal(packet.source_revision, head);
+    assert.deepEqual(packet.logical_source_obligations, [{ path: f.row.plan, source_revision: head,
+      sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' }]);
+    assert.equal(packet.required_refs[0].content, plan);
+    assert.equal(packet.role_context.plan_acceptance[0].content, plan);
+    assert.deepEqual(packet.role_context.ticket_set.map(({ id }) => id), Object.keys(f.graph.tickets));
+    assert.equal(packet.role_context.focused.ticket_set_digest, value.prepared.binding.membership);
+    assert.equal(packet.role_context.focused.head, head);
+    assert.equal(packet.role_context.focused.base_commit, base);
+    assert.equal(packet.role_context.exact_diff.head, head);
+    assert.equal(packet.role_context.exact_diff.base, base);
+    assert.deepEqual(value.prepared.groups.map(group => group.paths), [['extra/a.txt'], ['src/reviewed.txt']]);
+  } finally { f.cleanup(); }
+});
 
 test('parts and final: each part is its own launch, the final owns the verdict and coverage derives from the parts', () => {
   const f = twoPartFixture();
