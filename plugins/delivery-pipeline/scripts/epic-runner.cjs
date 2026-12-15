@@ -327,7 +327,6 @@ function attemptGap(action, reconciling = false) {
     if (action.attempt?.receipt_id == null) return 'authenticated_receipt';
     if (action.attempt.process_group === null) return 'process_group_lineage';
   }
-  // The protected guard allocates the real dispatch when it admits finalization.
   const nativeDispatch = NATIVE_ACTIONS.has(action.kind) && (action.kind !== 'finalize' || reconciling);
   if ((action.kind === 'publish' || nativeDispatch) && action.attempt?.dispatch_id == null) {
     return 'outer_dispatch_lineage';

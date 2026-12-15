@@ -774,7 +774,6 @@ if (require.main === module) {
         dispatcher: { launch(argv, options) {
           assert.deepEqual(argv, ['--runtime', 'codex', '--role', 'pr-sentinel', '--ticket', ticket, '--graph-dir', f.graph]);
           assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), adapter.binding);
-          // Phase 55 preflight refreshes the board before its final guard check.
           adapter.refreshAnchor();
           assert.deepEqual(options.observePr(info.repository, number), { number, state: 'OPEN', headRefName: branch,
             headRefOid: head, baseRefName: epic, baseRefOid: base, isCrossRepository: false });

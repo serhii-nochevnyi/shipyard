@@ -654,7 +654,9 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         let source;
         try {
           if (entry?.ticket === details.ticket) source = publishDispatch(entry, effect.intent_id, context);
-        } catch { /* The original request remains held until its lineage is authenticated. */ }
+        } catch {
+          source = null;
+        }
         const action = source && actionFor(info, 'publish', effect.epoch, {
           ticket: details.ticket, runtime: 'codex', head: details.initial_head, base: details.base_oid,
           base_ref: details.base, attempt: source.lineage,
@@ -921,8 +923,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       const inputs = { role: 'executor', ticket, worktreePath: cwd, planPath,
         recorder: source.recorder, dispatchId: source.lineage.native_dispatch_id,
         artifactPath: artifact.artifact_ref, artifactDigest: artifact.artifact_digest };
-      // The staged publisher validates with a bare base name. Native sealing
-      // can use the full origin ref, which the artifact validator distinguishes.
+      // @contract: The publisher requires a bare base name even when native sealing binds the full origin ref.
       try {
         validated = seams.artifacts.validate({ ...inputs, base: entry.base.base });
         publisherBaseCompatible = true;
@@ -944,7 +945,6 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     }
     const action = actionFor(info, 'publish', context.binding.epoch, { ticket, runtime: 'codex',
       head: validated.head, base: entry.base.oid, base_ref: entry.base.base, attempt: lineage });
-    // Phase 55 only reserves a new publish intent for an executor from the active epoch.
     if (entry.epoch !== context.binding.epoch) {
       throw refusal('recovered_publication', 'prior_epoch_publication_adoption_unavailable',
         'qualify_prior_epoch_publication_adoption', { action, original_epoch: entry.epoch });
@@ -953,7 +953,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       throw refusal('scoped_publication', 'publication_artifact_base_ref_incompatible',
         'qualify_publication_with_authenticated_artifact_base_ref', { action, artifact_base_ref: validated.base });
     }
-    // The historical fallback can merge the base into the branch during publication.
+    // @invariant: Parent handoff can change the sealed head during publication, so it requires an exact-head fence.
     if (declared.primary_parent) {
       throw refusal('scoped_publication', 'publication_parent_transition_fence_unavailable',
         'qualify_exact_head_publication_with_parent_handoff', { action });
