@@ -338,6 +338,7 @@ for (const runtime of ['codex', 'claude']) {
         f.sync();
         assert.equal(f.snapshot().state[A].pr, f.beforeRename.pr);
         assert.equal(f.snapshot().state[A].pr_binding.branch, RENAMED);
+        let handoffDigest = null;
         if (landing) {
           f.land();
           const response = output(f.sentinel(['merge', A])).results[0];
@@ -348,6 +349,14 @@ for (const runtime of ['codex', 'claude']) {
           assert.equal(response.handoff.carrier.number, 8);
           f.track(BRANCH[CARRIER]);
           f.sync();
+          const published = f.snapshot();
+          const parent = published.state[A];
+          assert.equal(parent.pr, f.beforeRename.pr);
+          assert.equal(parent.pr_binding.branch, RENAMED);
+          assert.equal(parent.head_sha, f.source);
+          assert.equal(parent.merge_sha, f.landing);
+          handoffDigest = f.mod('run-store').digest(response.handoff);
+          assert.equal(published.observation.scheduling.admission_eligibility[NEXT].handoff, handoffDigest);
         }
         assertInstalledProjection(f, installed);
         const claim = challenge(f, NEXT, 'claim');
@@ -359,6 +368,7 @@ for (const runtime of ['codex', 'claude']) {
         assert.equal(prepared.base.base, base);
         assert.equal(prepared.base.ref, 'refs/remotes/origin/' + base);
         assert.equal(prepared.base.oid, oid);
+        assert.equal(prepared.base.handoff_digest, handoffDigest);
         assert.equal(prepared.base.proof.kind, landing ? 'stack-landing' : 'open-parent');
         assert.equal(prepared.base.proof.number ?? prepared.base.proof.parent.number, 9);
         if (landing) assert.equal(prepared.base.proof.carrier.number, 8);
@@ -387,7 +397,7 @@ for (const runtime of ['codex', 'claude']) {
         native.options.now = () => nativeStage.expires_at + 1;
         await assert.rejects(run, { code: 'TRACKER_REQUIRED' });
         delete native.options.now;
-        f.remoteGit('update-ref', 'refs/heads/' + base, f.childOid);
+        f.remoteGit('update-ref', 'refs/heads/' + base, f.diamondOid);
         await assert.rejects(run, error => ['BASE_MOVED', 'BASE_PROOF_REQUIRED'].includes(error.code));
         f.remoteGit('update-ref', 'refs/heads/' + base, oid);
         assert.equal(installed.logs().length, 0);
@@ -406,6 +416,7 @@ for (const runtime of ['codex', 'claude']) {
         assert.equal(settled.status, 'native');
         assert.equal(settled.base.oid, oid);
         assert.equal(settled.base.ref, prepared.base.ref);
+        assert.equal(settled.base.handoff_digest, handoffDigest);
         assert.deepEqual(f.events().filter(row => row.kind !== 'unexpected'), []);
       });
     }

@@ -66,7 +66,8 @@ function fakeGh() {
   const answer = value => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));
   const record = (kind, pr) => event({ kind, pr: pr.number, head: pr.head.ref, base: pr.base.ref, argv: args });
   const point = remote.pause;
-  if (point && process.env.SHIPYARD_PILOT_PAUSE === point && operation === 'pr list') {
+  const pauseOperation = point === 'claim-base' ? 'pr view' : 'pr list';
+  if (point && process.env.SHIPYARD_PILOT_PAUSE === point && operation === pauseOperation) {
     fs.writeFileSync(path.join(area, point + '.entered'), '');
     const delay = new Int32Array(new SharedArrayBuffer(4));
     for (let i = 0; i < 1500 && !fs.existsSync(path.join(area, point + '.release')); i++) {
@@ -84,10 +85,11 @@ function fakeGh() {
       const owner = stage === 'createFault' ? Number(fs.readFileSync(path.join(area, 'publisher.pid'), 'utf8')) : process.ppid;
       process.kill(owner, 'SIGKILL');
     }
-    if (fault === 'lost') process.exit(1);
+    if (fault === 'lost' || fault === 'delayed') process.exit(1);
   };
   const rows = Object.values(remote.prs);
   const pr = remote.prs[args[2]] || rows.find(row => row.head.ref === args[2]);
+  const visibleBase = row => remote.retargetReadback?.number === row.number ? remote.retargetReadback.base : row.base;
   const check = row => {
     const state = row.checkFailed ? 'FAILURE' : 'SUCCESS';
     return { name: 'fixture CI', status: 'COMPLETED', conclusion: state, state, bucket: row.checkFailed ? 'fail' : 'pass',
@@ -95,12 +97,16 @@ function fakeGh() {
   };
   const cliPr = row => ({
     number: row.number, state: row.merged ? 'MERGED' : row.state.toUpperCase(), isDraft: row.draft,
-    headRefName: row.head.ref, headRefOid: liveHead(row), baseRefName: row.base.ref, baseRefOid: head(row.base.ref),
+    headRefName: row.head.ref,
+    headRefOid: Object.hasOwn(row, 'fixtureHeadOid') ? row.fixtureHeadOid ?? undefined : liveHead(row),
+    baseRefName: visibleBase(row).ref, baseRefOid: head(visibleBase(row).ref),
     mergedAt: row.merged ? row.merged_at : null, mergeCommit: row.merged ? { oid: row.merge_commit_sha } : null,
     isCrossRepository: false, statusCheckRollup: [check(row)], reviewDecision: null, mergeStateStatus: 'CLEAN',
     createdAt: '2026-01-01T00:00:00Z', url: row.html_url, title: row.title, body: row.body, author: { login: 'fixture' },
   });
-  const restPr = row => ({ ...row, head: { ...row.head, sha: liveHead(row) }, base: { ...row.base, sha: head(row.base.ref) } });
+  const restPr = row => ({
+    ...row, head: { ...row.head, sha: liveHead(row) }, base: { ...visibleBase(row), sha: head(visibleBase(row).ref) },
+  });
   if (operation === 'repo view') {
     return answer(flag('--jq') ? 'main\n' : { owner: { login: 'fixture' }, name: 'independent', defaultBranchRef: { name: 'main' } });
   }
@@ -126,10 +132,7 @@ function fakeGh() {
     return crash('mergeFault');
   }
   if (operation === 'pr edit' && pr) {
-    if (remote.editFault === 'before') {
-      process.kill(process.ppid, 'SIGKILL');
-      return;
-    }
+    if (remote.editFault === 'delayed') remote.retargetReadback = { number: pr.number, base: { ...pr.base } };
     pr.base.ref = flag('--base');
     pr.base.sha = head(pr.base.ref);
     record('edit', pr);
@@ -181,6 +184,7 @@ function fakeGh() {
       const behind = Number(git('rev-list', '--count', tip + '..' + base));
       const ahead = Number(git('rev-list', '--count', base + '..' + tip));
       if (flag('--jq')?.includes('behind_by')) return answer(String(behind));
+      if (remote.reportAhead && flag('--jq') === '.ahead_by') return answer(String(ahead));
       return answer({ status: base === tip ? 'identical' : common === base ? 'ahead' : common === tip ? 'behind' : 'diverged',
         merge_base_commit: { sha: common }, base_commit: { sha: base }, ahead_by: ahead, behind_by: behind });
     }
@@ -199,7 +203,19 @@ function fakeGh() {
       }
       if (match[2] === 'files') return answer([[{ filename: row.head.ref === 'ticket/successor' ? 'successor.txt' : 'parent.txt' }]]);
       if (match[2] === 'reviews') return answer(args.includes('--slurp') ? [[]] : []);
-      if (!match[2]) return answer(restPr(row));
+      if (!match[2]) {
+        const graph = process.env.SHIPYARD_PILOT_RETARGET_GRAPH;
+        if (graph && row.number === 10) {
+          const store = JSON.parse(fs.readFileSync(path.join(graph, 'runs', 'runs.json'), 'utf8'));
+          const handoff = Object.values(store.epics).find(epic => String(epic.identity.phase) === '55')
+            ?.checkpoint.handoff['T-55-01'];
+          if (handoff?.landingOid && handoff.children['T-55-02']?.status === 'pending') {
+            process.kill(process.ppid, 'SIGKILL');
+            return;
+          }
+        }
+        return answer(restPr(row));
+      }
     }
     if (route === '/pulls' || route.startsWith('/pulls?')) {
       if (remote.unreadable) process.exit(1);
@@ -547,9 +563,9 @@ function challenge(f, ticket, stage, claim) {
   return output(f.dispatch(['tracker-challenge', ticket, '--stage', stage, ...(claim ? ['--claim', claim] : [])]));
 }
 
-function prepare(f, ticket, claim, runtime = f.env.SHIPYARD_RUNTIME) {
+function prepare(f, ticket, claim, runtime = f.env.SHIPYARD_RUNTIME, options) {
   return f.cli('epic-restart', ['prepare', '--graph', f.graph, '--phase', String(f.tickets[ticket].phase),
-    '--ticket', ticket, '--claim', claim, '--runtime', runtime]);
+    '--ticket', ticket, '--claim', claim, '--runtime', runtime], options);
 }
 
 function armStop(f, binding, session) {
@@ -652,11 +668,77 @@ function assertProjection(f, spans = f.projection()) {
   assert.equal(fs.existsSync(path.join(f.competing, '.planning', 'ROADMAP.md')), false);
 }
 
+function assertHandoffHold(f) {
+  const front = output(f.dispatch(['epic-front']));
+  assert.equal(front.kind, 'wait');
+  assert.deepEqual(front.tracker_candidates, []);
+  hold(f.dispatch(['tracker-challenge', NEXT, '--stage', 'claim']), /NOT_ACTIONABLE/);
+  assert.deepEqual(output(f.dispatch(['epic-front'], { binding: f.bindings.b })).tracker_candidates, [B]);
+}
+
+function assertNoSuccessorSetup(f, request) {
+  const pending = attempt(f, request.claim);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.reserving, undefined);
+  assert.equal(pending.tracker.nonce, request.challenge);
+  assert.equal(pending.tracker.state, 'confirmed');
+  const shared = f.mod('run-store').createRepositoryEffectStore().read();
+  assert.equal(Object.values(shared.intents).some(entry => entry.intent_id === request.claim), false);
+  assert.equal(fs.existsSync(path.join(f.env.SHIPYARD_WORKTREE_ROOT, NEXT)), false);
+}
+
 if (require.main === module) for (const tracked of [true, false]) {
   const layout = tracked ? 'tracked' : 'ignored';
   const pilot = (row, variant, body) => test('pilot ' + row + ' ' + layout + ' | ' + variant, { timeout: 90_000 }, body);
 
-  pilot(1, 'queued merge holds until the bound waiter reconciles the landing and tracker authorizes the successor', t => {
+  pilot(1, 'queued merge refuses successor preparation even with current tracker eligibility', t => {
+    const f = fixture(t, tracked, { parent: true });
+    f.track(BRANCH[A]);
+    f.sync();
+    const reads = [];
+    const request = grant(f, NEXT, reads);
+    const before = f.snapshot().metadata.generation_identity;
+    f.modify(remote => { remote.mergeFault = 'queued'; });
+    assert.equal(merge(f).merged, false);
+    const queued = f.owner().checkpoint.handoff[A];
+    assert.equal(queued.status, 'submitted');
+    assert.equal(queued.submission, 'queued');
+    assert.equal(f.snapshot().metadata.generation_identity, before);
+    assert.equal(f.snapshot().state[A].status, 'pr-open');
+    assertHandoffHold(f);
+    hold(prepare(f, NEXT, request.claim), /NOT_ACTIONABLE/);
+    assertNoSuccessorSetup(f, request);
+    assert.deepEqual(reads, [[request.jira_key, 'claim', request.challenge]]);
+    f.sync();
+    assertHandoffHold(f);
+    assert.deepEqual(f.owner().checkpoint.handoff[A], queued);
+    countEffects(f, [['merge', 9]]);
+  });
+
+  pilot(1, 'a merge queued during the live base read fences the final claim', async t => {
+    const f = fixture(t, tracked, { parent: true });
+    f.track(BRANCH[A]);
+    f.sync();
+    const reads = [];
+    const request = grant(f, NEXT, reads);
+    f.modify(remote => { remote.pause = 'claim-base'; remote.mergeFault = 'queued'; });
+    const run = f.start('epic-restart', ['prepare', '--graph', f.graph, '--phase', '55', '--ticket', NEXT,
+      '--claim', request.claim, '--runtime', f.env.SHIPYARD_RUNTIME], { env: { SHIPYARD_PILOT_PAUSE: 'claim-base' } });
+    await barrier(path.join(f.area, 'claim-base.entered'), run);
+    assert.equal(merge(f).merged, false);
+    const queued = f.owner().checkpoint.handoff[A];
+    assert.equal(queued.status, 'submitted');
+    assert.equal(f.snapshot().state[A].status, 'pr-open');
+    write(path.join(f.area, 'claim-base.release'), '');
+    hold(await run.done, /CANDIDATE_CHANGED/);
+    assertHandoffHold(f);
+    assertNoSuccessorSetup(f, request);
+    assert.deepEqual(reads, [[request.jira_key, 'claim', request.challenge]]);
+    assert.deepEqual(f.owner().checkpoint.handoff[A], queued);
+    countEffects(f, [['merge', 9]]);
+  });
+
+  pilot(1, 'bound waiter refreshes a reconciled queued landing before tracker-backed preparation', t => {
     const f = fixture(t, tracked, { parent: true, gsd: true });
     f.sync();
     f.modify(remote => { remote.mergeFault = 'queued'; });
@@ -666,11 +748,10 @@ if (require.main === module) for (const tracked of [true, false]) {
     assert.equal(queued.submission, 'queued');
     assert.equal(queued.parent.headOid, f.source);
     assert.equal(queued.landingOid, undefined);
-    assert.equal(output(f.dispatch(['epic-front'])).kind, 'wait');
-    hold(f.dispatch(['tracker-challenge', NEXT, '--stage', 'claim']), /NOT_ACTIONABLE|CANDIDATE_CHANGED/);
     const start = f.projection().length;
     f.land();
     assert.equal(merge(f).merged, true);
+    assertHandoffHold(f);
     const waited = f.cli('ci-wait', [...f.flags(), '--timeout', '15', '--interval', '1', '--json']);
     const wake = output(waited);
     assert.equal(wake.interrupted, true);
@@ -703,15 +784,20 @@ if (require.main === module) for (const tracked of [true, false]) {
       SHIPYARD_PILOT_PAUSE: 'stale-sync', SHIPYARD_STATE_OBSERVED_AT: new Date(Date.now() - 60_000).toISOString(),
     } });
     await barrier(path.join(f.area, 'stale-sync.entered'), older);
+    f.land();
     f.sync(f.bindings.b);
     const snapshot = f.snapshot();
     assert.equal(snapshot.ok, true);
+    assert.equal(snapshot.state[A].status, 'merged');
+    assert.equal(snapshot.state[A].merge_sha, f.landing);
+    assert.equal(snapshot.state[A].head_sha, f.source);
     write(path.join(f.area, 'stale-sync.release'), '');
     assert.equal((await older.done).status, 0, description(older));
-    assert.equal(f.snapshot().metadata.generation_identity, snapshot.metadata.generation_identity);
-    assert.equal(f.snapshot().state[A].status, 'pr-open');
+    assert.match(older.stdout, /kept the newer one/);
+    assert.deepEqual(f.snapshot(), snapshot);
     assert.equal(f.owner().checkpoint.handoff[A].status, 'submitted');
-    assert.equal(output(f.dispatch(['epic-front'])).kind, 'wait');
+    f.track(EPIC_A);
+    assertHandoffHold(f);
     countEffects(f, [['merge', 9]]);
   });
 
@@ -725,37 +811,45 @@ if (require.main === module) for (const tracked of [true, false]) {
       const checkpoint = structuredClone(f.owner().checkpoint.parks);
       const now = String(Date.now());
       const env = { SHIPYARD_PILOT_FIXED_CLOCK: now };
+      const publicationEnv = { SHIPYARD_STATE_OBSERVED_AT: new Date(Number(now)).toISOString() };
+      const publishB = () => f.sync(f.bindings.b, { env: publicationEnv });
       const request = output(f.dispatch(['tracker-challenge', NEXT, '--stage', 'claim'], { env }));
       const reads = [];
       const reply = trackerRead(f, request, reads);
-      const before = f.snapshot().metadata.generation;
+      const before = f.snapshot();
+      assert.equal(before.state[A].matched_by, 'previous-open');
       for (let generation = 1; generation <= 3; generation++) {
         f.controller.updateEpic(f.bindings.b, cp => {
           cp.parks[B] = { reason: 'B-owned park revision ' + generation };
         });
         fs.appendFileSync(f.plan(B), '\nB publication ' + generation + '\n');
-        f.sync(f.bindings.b);
+        publishB();
       }
-      assert.equal(f.snapshot().metadata.generation, before + 3);
+      const afterB = f.snapshot();
+      assert.equal(afterB.metadata.generation, before.metadata.generation + 3);
+      assert.equal(afterB.metadata.observed_at, publicationEnv.SHIPYARD_STATE_OBSERVED_AT);
+      assert.equal(afterB.state[A].matched_by, 'recorded');
+      assert.deepEqual(afterB.state[A].pr_binding, before.state[A].pr_binding);
+      assert.deepEqual(afterB.observation.admission.candidates[NEXT], before.observation.admission.candidates[NEXT]);
       if (variant === 'A changes and reverts') {
         const original = fs.readFileSync(f.plan(NEXT), 'utf8');
         fs.appendFileSync(f.plan(NEXT), '\nChanged A facts\n');
-        f.sync(f.bindings.b);
+        publishB();
         write(f.plan(NEXT), original);
-        f.sync(f.bindings.b);
+        publishB();
       }
       if (variant === 'publication resets') {
         const interrupted = f.cli('state-sync', f.flags(f.bindings.b), {
-          binding: f.bindings.b, env: { SHIPYARD_STATE_SYNC_FAIL_AFTER: 'anchor' },
+          binding: f.bindings.b, env: { ...publicationEnv, SHIPYARD_STATE_SYNC_FAIL_AFTER: 'anchor' },
         });
         assert.notEqual(interrupted.status, 0, description(interrupted));
-        f.sync(f.bindings.b);
+        publishB();
       }
       const result = f.dispatch(['record-tracker', NEXT, '--claim', request.claim, '--challenge', request.challenge,
         '--status', reply.status, '--assignee', reply.assignee], { env });
       if (variant === 'unchanged A') {
         assert.equal(output(result).eligible, true);
-        const prepared = output(prepare(f, NEXT, request.claim));
+        const prepared = output(prepare(f, NEXT, request.claim, f.env.SHIPYARD_RUNTIME, { env }));
         const durable = attempt(f, request.claim);
         assert.equal(durable.tracker.nonce, request.challenge);
         assert.equal(durable.tracker.state, 'consumed');
@@ -763,6 +857,10 @@ if (require.main === module) for (const tracked of [true, false]) {
         assert.equal(durable.base.handoff_digest, f.mod('run-store').digest(verifiedHandoff(f, EPIC_A, BRANCH[A])));
         assert.equal(durable.worktree, prepared.worktree);
         assert.equal(f.gitAt(prepared.worktree, 'rev-parse', 'HEAD'), f.landing);
+        const shared = f.mod('run-store').createRepositoryEffectStore().read();
+        const creates = Object.values(shared.intents).filter(intent => intent.operation.action === 'create');
+        assert.deepEqual(creates.map(intent => [intent.intent_id, intent.identity.graph_dir, intent.epoch, intent.fingerprint]),
+          [[request.claim, f.graph, f.bindings.a.epoch, durable.fingerprint]]);
       } else {
         hold(result, /TRACKER_STALE|RESYNC_REQUIRED|CANDIDATE_CHANGED/);
         hold(prepare(f, NEXT, request.claim), /TRACKER_REQUIRED|CANDIDATE_CHANGED|RESYNC_REQUIRED/);
@@ -776,7 +874,7 @@ if (require.main === module) for (const tracked of [true, false]) {
     });
   }
 
-  for (const variant of ['after squash', 'before retarget', 'lost retarget acknowledgement']) {
+  for (const variant of ['after squash', 'before retarget', 'lost retarget acknowledgement', 'delayed retarget readback']) {
     pilot(3, variant + ' in an open same-phase stack following a branch rename', async t => {
       const f = fixture(t, tracked, { parent: true, child: true, carrier: true, historical: true });
       f.sync();
@@ -793,9 +891,11 @@ if (require.main === module) for (const tracked of [true, false]) {
         /EPIC|SESSION|graph/i);
       f.modify(remote => {
         if (variant === 'after squash') remote.mergeFault = 'kill';
-        else remote.editFault = variant === 'before retarget' ? 'before' : 'lost';
+        if (variant === 'lost retarget acknowledgement') remote.editFault = 'lost';
+        if (variant === 'delayed retarget readback') remote.editFault = 'delayed';
       });
-      const result = await f.start('sentinel', ['merge', A, ...f.flags(), '--json']).done;
+      const env = variant === 'before retarget' ? { SHIPYARD_PILOT_RETARGET_GRAPH: f.graph } : undefined;
+      const result = await f.start('sentinel', ['merge', A, ...f.flags(), '--json'], { env }).done;
       const before = f.owner().checkpoint.handoff[A];
       assert.equal(f.remote().prs[9].merge_commit_sha, f.landing);
       if (variant === 'after squash') {
@@ -807,11 +907,22 @@ if (require.main === module) for (const tracked of [true, false]) {
         assert.equal(before.landingOid, f.landing);
         assert.equal(before.children[NEXT].status, 'pending');
         assert.equal(f.remote().prs[10].base.ref, RENAMED);
+        const owner = f.controller.attachEpic(f.graph, f.bindings.a);
+        assert.equal(f.controller.readEffect(owner, before.children[NEXT].intentId).claim, null);
+      } else if (variant === 'delayed retarget readback') {
+        assert.match(output(result).results[0].blockers.join(' '), /awaiting live confirmation/);
+        assert.equal(before.children[NEXT].status, 'uncertain');
+        assert.equal(f.remote().prs[10].base.ref, BRANCH[CARRIER]);
+        const held = merge(f);
+        assert.equal(held.merged, false);
+        assert.match(held.blockers.join(' '), /awaiting live confirmation/);
+        assert.deepEqual(f.owner().checkpoint.handoff[A], before);
+        countEffects(f, [['merge', 9], ['edit', 10]]);
       } else {
         assert.equal(result.status, 0, description(result));
         assert.equal(f.remote().prs[10].base.ref, BRANCH[CARRIER]);
       }
-      f.modify(remote => { delete remote.mergeFault; delete remote.editFault; });
+      f.modify(remote => { delete remote.mergeFault; delete remote.editFault; delete remote.retargetReadback; });
       const recovered = merge(f);
       assert.equal(recovered.merged, true, JSON.stringify(recovered));
       const proof = verifiedHandoff(f, BRANCH[CARRIER], RENAMED, before.intentId);
@@ -837,7 +948,7 @@ if (require.main === module) for (const tracked of [true, false]) {
         const prepared = output(prepare(f, A, approved.claim));
         confirmedSetup(f, A, approved.claim);
         f.gitAt(prepared.worktree, 'branch', '-m', 'ticket/wrong');
-        assertHeldLaunch(f, A, approved.claim, prepared.worktree, /WORKTREE_CHANGED|WORKTREE_PROOF_REQUIRED|BASE_PROOF_REQUIRED|ATTEMPT_UNKNOWN/);
+        assertHeldLaunch(f, A, approved.claim, prepared.worktree, /WORKTREE_BRANCH_MISMATCH/);
       } else if (variant === 'late epoch') {
         const binding = f.bindings.a;
         f.bindings.a = expiryTakeover(f);
@@ -938,6 +1049,37 @@ if (require.main === module) for (const tracked of [true, false]) {
       countEffects(f, []);
     });
   }
+
+  pilot(7, 'a changed verified handoff fences setup with the ref and tracker approval intact', t => {
+    const f = fixture(t, tracked, { parent: true });
+    f.sync();
+    assert.equal(merge(f).merged, true);
+    f.track(EPIC_A);
+    f.sync();
+    const proof = verifiedHandoff(f, EPIC_A, BRANCH[A]);
+    const reads = [];
+    const approved = grant(f, NEXT, reads);
+    const prepared = output(prepare(f, NEXT, approved.claim));
+    const digest = f.mod('run-store').digest;
+    assert.equal(prepared.base.handoff_digest, digest(proof));
+    const setup = grant(f, NEXT, reads, 'setup', approved.claim);
+    f.controller.updateEpic(f.bindings.a, cp => {
+      cp.handoff[A].targetOid = f.oid;
+    });
+    assert.notEqual(digest(f.owner().checkpoint.handoff[A]), prepared.base.handoff_digest);
+    assert.equal(f.snapshot().observation.scheduling.admission_eligibility[NEXT].handoff, prepared.base.handoff_digest);
+    assert.equal(f.remoteGit('rev-parse', EPIC_A), prepared.base.oid);
+    hold(f.dispatch(['confirm-setup', NEXT, '--claim', approved.claim]), /NOT_ACTIONABLE/);
+    assertHeldLaunch(f, NEXT, approved.claim, prepared.worktree, /TRACKER_REQUIRED|NOT_ACTIONABLE|CANDIDATE_CHANGED/);
+    const durable = attempt(f, approved.claim);
+    assert.equal(durable.status, 'setup');
+    assert.equal(durable.tracker.nonce, setup.challenge);
+    assert.equal(durable.tracker.state, 'confirmed');
+    assert.equal(durable.dispatch_id, undefined);
+    assert.deepEqual(reads.map(item => item[1]), ['claim', 'setup']);
+    countEffects(f, [['merge', 9]]);
+    assert.equal(pushCount(f), 0);
+  });
 }
 
 function publishInput(f, prepared, t, ticket = A) {
@@ -1177,7 +1319,12 @@ async function scopedLifecycle(f) {
     assert.equal(result.merged, true, JSON.stringify(result));
     assert.equal(result.handoff.parent.number, pr);
     f.sync(binding);
-    assert.equal(f.snapshot().state[ticket].reapable, true);
+    const row = f.snapshot().state[ticket];
+    assert.equal(row.reapable, true);
+    assert.deepEqual(row.pr_binding, { ticket, repo: REPO, number: pr, branch: BRANCH[ticket] });
+    assert.equal(row.head_sha, f.remote().prs[pr].head.sha);
+    assert.equal(row.merge_sha, result.handoff.landingOid);
+    assert.notEqual(row.head_sha, row.merge_sha);
     const cleanup = lifecycleCommand(f, binding, 'cleanup', ['--ticket', ticket]);
     if (cleanup.status === 0) {
       assert.equal(output(cleanup).action, 'cleanup');
@@ -1204,6 +1351,68 @@ if (require.main === module) for (const tracked of [true, false]) {
     { timeout: 100_000 }, async t => {
       const f = fixture(t, tracked, { parent: true, final: true, legacy: true, neighbor: true, jira: false });
       await scopedLifecycle(f);
+    });
+
+  test('pilot lifecycle ' + (tracked ? 'tracked' : 'ignored') + ' | landed cache recovers the exact cleanup head',
+    { timeout: 90_000 }, t => {
+      const f = fixture(t, tracked, { parent: true, final: true, jira: false });
+      const worktree = path.join(f.env.SHIPYARD_WORKTREE_ROOT, A);
+      fs.mkdirSync(path.dirname(worktree), { recursive: true });
+      f.git('worktree', 'add', '-q', worktree, BRANCH[A]);
+      f.sync();
+      const result = merge(f);
+      assert.equal(result.merged, true, JSON.stringify(result));
+      verifiedHandoff(f, EPIC_A, BRANCH[A], result.handoff.intentId);
+      f.remoteGit('update-ref', 'refs/heads/main', f.landing);
+      f.remoteGit('update-ref', 'refs/heads/' + BRANCH[A], f.oid);
+      f.modify(remote => {
+        remote.reportAhead = true;
+        const parent = remote.prs[9];
+        remote.prs[29] = { ...parent, number: 29, title: 'Phase 55', html_url: 'https://github.com/' + REPO + '/pull/29',
+          head: { ...parent.head, ref: EPIC_A, sha: f.landing }, base: { ...parent.base, ref: 'main', sha: f.landing } };
+        parent.fixtureHeadOid = null;
+      });
+      f.mod('pr-ledger').recordPr({ graphDir: f.graph, ticket: A, number: 9, head: BRANCH[A] });
+      const initial = f.cli('state-sync', [...f.flags(), '--full']);
+      assert.equal(initial.status, 0, description(initial));
+      const merged = () => {
+        const snapshot = f.snapshot();
+        assert.equal(snapshot.ok, true, snapshot.reason);
+        const row = snapshot.state[A];
+        assert.equal(row.status, 'merged');
+        assert.equal(row.merge_sha, f.landing);
+        assert.deepEqual(row.pr_binding, { ticket: A, repo: REPO, number: 9, branch: BRANCH[A] });
+        assert.equal(row.epic_pr.landed, true);
+        assert.equal(row.reapable, true);
+        return row;
+      };
+      const cached = merged();
+      assert.equal(cached.head_sha, undefined);
+      f.modify(remote => { remote.prs[9].fixtureHeadOid = 'not-an-oid'; });
+      f.sync();
+      assert.deepEqual(merged(), cached);
+      const cleanup = () => lifecycleCommand(f, f.bindings.a, 'cleanup', ['--ticket', A]);
+      hold(cleanup(), /TARGET_UNVERIFIED.*exact local head/s);
+      assert.equal(f.gitAt(worktree, 'rev-parse', 'HEAD'), f.source);
+
+      f.modify(remote => {
+        delete remote.prs[9].fixtureHeadOid;
+        remote.prs[9].merge_commit_sha = f.oid;
+      });
+      f.sync();
+      assert.deepEqual(merged(), cached);
+      hold(cleanup(), /TARGET_UNVERIFIED.*exact local head/s);
+      assert.equal(f.gitAt(worktree, 'rev-parse', 'HEAD'), f.source);
+
+      f.modify(remote => { remote.prs[9].merge_commit_sha = f.landing; });
+      f.sync();
+      assert.deepEqual(merged(), { ...cached, head_sha: f.source });
+      assert.equal(output(cleanup()).action, 'cleanup');
+      assert.equal(fs.existsSync(worktree), false);
+      assert.equal(f.git('branch', '--list', BRANCH[A]), '');
+      assert.equal(f.remoteGit('rev-parse', 'refs/heads/' + BRANCH[A]), f.oid);
+      countEffects(f, [['merge', 9]]);
+      assert.equal(pushCount(f), 0);
     });
 }
 
