@@ -238,8 +238,18 @@ function effectiveBaseRef(worktree, file, ticket, snapshot, epic) {
       || (live?.epic && snapshot.row.epic && snapshot.row.epic !== live.epic)) {
     fail('BASE_MISMATCH', 'the live base or epic differs from the canonical ticket graph');
   }
-  return resolveBaseRef(worktree, resolveTicketBase({ ticket, requestedBase: snapshot.row.pr_base,
-    graph: { tickets: snapshot.tickets }, state: board, graphDir: path.dirname(file) }));
+  let base;
+  try {
+    base = resolveTicketBase({ ticket, requestedBase: snapshot.row.pr_base,
+      graph: { tickets: snapshot.tickets }, state: board, graphDir: path.dirname(file) });
+  } catch (error) {
+    if (error.code === 'BOARD_MISMATCH'
+        && error.message === `ticket ${ticket} live base does not match its available primary parent`) {
+      fail('BASE_MISMATCH', `ticket ${ticket} live base is neither its open primary parent nor its merged destination`);
+    }
+    throw error;
+  }
+  return resolveBaseRef(worktree, base);
 }
 
 function codexEpicAdmission(options, scope, request) {
