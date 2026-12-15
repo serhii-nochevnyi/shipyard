@@ -2353,7 +2353,7 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
   const worker = `
     process.once('disconnect', () => process.exit(1));
     process.once('message', ({ file, args, grant, deadline }) => {
-      // The group leader enforces the deadline even if the dispatcher exits.
+      // @invariant: the group leader enforces the deadline after dispatcher exit.
       const terminate = () => process.kill(-process.pid, 'SIGKILL');
       const timer = deadline === null ? null : setTimeout(terminate, Math.max(0, deadline - Date.now()));
       if (grant) {
@@ -2409,7 +2409,7 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
       failure = timeoutError();
       try { if (groupPresent()) process.kill(-child.pid, 'SIGKILL'); }
       catch (error) { if (error.code !== 'ESRCH') failure.cause = error; }
-      // Inherited output or a surviving group must not keep the dispatcher waiting.
+      // @contract: cleanup bounds the wait while any surviving group keeps the effect reserved.
       cleanup = setTimeout(() => {
         if (child.connected) child.disconnect();
         child.stdout.destroy();

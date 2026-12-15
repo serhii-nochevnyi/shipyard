@@ -33,7 +33,6 @@ test('a detached effect deadline survives loss of its dispatcher', { timeout: 10
   const readline = require('node:readline').createInterface({ input: parent.stdout });
   [group] = (await once(readline, 'line')).map(Number);
   assert.ok(group > 1);
-  // The effect writes a readiness file so the dispatcher can be killed after submission.
   const startedBy = Date.now() + 1500;
   while (!fs.existsSync(ready) && Date.now() < startedBy) await delay(10);
   assert.ok(fs.existsSync(ready));

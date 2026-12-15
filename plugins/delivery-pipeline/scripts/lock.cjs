@@ -552,7 +552,7 @@ function abandonedGitOwner(lock, generation) {
     && processAbsent(owner.pid) && processAbsent(owner.group) && processAbsent(-owner.group);
 }
 
-// The control latch serializes the final identity check with acquisition and release.
+// @invariant: the control latch serializes the final lock identity check with acquisition and release.
 function retireGitLock(paths, lock) {
   if (gitLockSnapshot(paths)?.identity !== lock.identity) return false;
   removeGitOwner(paths);
@@ -638,7 +638,7 @@ function transitionGitGuard(repo, verify) {
   });
 }
 
-// Only the supervisor can issue a quiescence receipt. Recovery checks the recorded process identities.
+// @invariant: only the supervisor observing process exit, closed output and an empty group may record quiescence.
 async function acquireGitOwner(paths, owner, cancelled) {
   const deadline = Date.now() + waitMs();
   do {

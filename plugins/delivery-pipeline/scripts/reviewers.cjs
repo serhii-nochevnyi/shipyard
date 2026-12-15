@@ -533,7 +533,7 @@ function reviewerEffects(options) {
       if (!permitted()) return null;
       reload();
       if (!observe(pending)) {
-        // A missing remote acknowledgement leaves the protected submission reserved.
+        // @invariant: a protected submission without remote acknowledgement stays reserved for reconciliation.
         if (pending.submitted) throw new Error('the prior reviewer command requires live reconciliation');
         if (owner) {
           pending = { ...pending, submitted: true };
