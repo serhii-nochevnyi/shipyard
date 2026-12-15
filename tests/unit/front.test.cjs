@@ -3032,8 +3032,10 @@ test('epic view preserves membership, same-phase evidence, global capacity and c
   const { bindEpic, createRunController } = require(path.join(scriptDir, 'run-controller.cjs'));
   const { authenticateEpicBinding, readEpicView, dependencyDigest } = require(path.join(scriptDir, 'front.cjs'));
   const { projectPhaseDependencies } = require(path.join(scriptDir, 'phase-dependencies.cjs'));
+  const { createGraphRunStore } = require(path.join(scriptDir, 'run-store.cjs'));
+  const { digest: publicationDigest, publicationHead, readPublished } = require(path.join(scriptDir, 'wait-events.cjs'));
   const { execFileSync } = require('node:child_process');
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'front-epic-view-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'front-epic-view-')));
   const graphDir = path.join(root, '.planning', 'graph');
   const original = os.userInfo;
   try {
@@ -3062,12 +3064,28 @@ test('epic view preserves membership, same-phase evidence, global capacity and c
     for (const [id, pr] of [[child, 101], [parent, 102]]) Object.assign(state[id], {
       status: 'pr-open', pr, repo: 'acme/widgets', head_sha: head, checks: checks(0, 1),
     });
-    const published = { ok: true, state, metadata: { generated_at: new Date().toISOString() },
-      observation: { tickets: Object.fromEntries(Object.entries(state).map(([id, row]) => [id, {
+    const observation = { tickets: Object.fromEntries(Object.entries(state).map(([id, row]) => [id, {
         status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null,
       }])), scheduling: { maxConcurrentAgents: 1, mergeWithoutCi: false, dispatched: {
         [dispatched]: { role: 'executor', at: new Date().toISOString(), agent_id: 'b-agent' },
-      } } }, front: { actionable: { execute: [foreign] }, waiting: {} }, overlay_changed: true };
+      } } };
+    const store = createGraphRunStore(graphDir);
+    const files = ['delivery-state.json', 'delivery-front.json', 'delivery-state-meta.json'];
+    const write = payloads => files.forEach((file, i) => fs.writeFileSync(path.join(graphDir, file), payloads[i]));
+    const publish = generation => {
+      const stateBody = JSON.stringify(state);
+      const frontBody = JSON.stringify({ actionable: { execute: [foreign] }, waiting: {} });
+      const meta = { schema_version: 1, generation, generated_at: new Date().toISOString(),
+        observation_generation: generation, observation_projection: observation,
+        binding: { schema_version: 1, state_digest: publicationDigest(stateBody), front_digest: publicationDigest(frontBody),
+          observation_digest: publicationDigest(observation), observation_generation: generation } };
+      const payloads = [stateBody, frontBody, JSON.stringify(meta)];
+      write(payloads);
+      store.transact(facts => { facts.publication_head = publicationHead(graphDir); });
+      return payloads;
+    };
+    const firstPayloads = publish(1);
+    let published = readPublished({ graphDir });
     const epicBinding = authenticateEpicBinding(graphDir, JSON.stringify(a.binding));
     const read = (scope) => readEpicView({ graphDir, epicBinding, published, scope });
     const first = read();
@@ -3083,9 +3101,27 @@ test('epic view preserves membership, same-phase evidence, global capacity and c
     assert.deepEqual(other.front.actionable.execute, [foreign]);
     assert.deepEqual(other.front.waiting.dispatched, [dispatched]);
     state[foreign].status = 'merged';
-    published.observation.tickets[foreign].status = 'merged';
+    observation.tickets[foreign].status = 'merged';
+    publish(2);
+    published = readPublished({ graphDir });
     assert.equal(read().relevantDigest, first.relevantDigest);
+
+    const older = published;
+    assert.deepEqual(read([ready]).front.actionable.execute, [ready]);
+    state[ready].status = 'merged';
+    observation.tickets[ready].status = 'merged';
+    publish(3);
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready] }).front.fixpoint, true);
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready], published: older }).code, 'RESYNC_REQUIRED');
+    write(firstPayloads);
+    published = readPublished({ graphDir });
+    assert.equal(published.ok, true, 'the restored publication is internally coherent');
+    assert.equal(read([ready]).code, 'RESYNC_REQUIRED');
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready] }).code, 'RESYNC_REQUIRED');
+
     state[child].dependency_epoch++;
+    publish(4);
+    published = readPublished({ graphDir });
     assert.equal(read().code, 'RESYNC_REQUIRED');
   } finally {
     os.userInfo = original;

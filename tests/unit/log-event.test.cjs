@@ -452,6 +452,8 @@ test('epic duty fences standalone verdicts and accepts one authenticated post-pu
   const scripts = path.dirname(SCRIPT);
   const { bindEpic, bindRemotePrTarget, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
   const child = 'T-55-14', legacy = 'T-56-01';
+  const protectedPrePr = 'T-55-15', legacyPrePr = 'T-56-02';
+  const prePrBranch = ticket => `ticket/${ticket}-pending`;
   const repo = 'acme/demo';
   const baseOid = 'b'.repeat(40);
   const childBranch = 'ticket/T-55-14-guard', legacyBranch = 'ticket/T-56-01-legacy';
@@ -513,12 +515,18 @@ Module._load = function(request, parent, ...args) {
     fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
       [child]: { phase: 55, branch: childBranch, epic: 'epic/55-a', repo },
       [legacy]: { phase: 56, branch: legacyBranch, epic: 'epic/56-b', repo },
+      [protectedPrePr]: { phase: 55, branch: prePrBranch(protectedPrePr), epic: 'epic/55-a' },
+      [legacyPrePr]: { phase: 56, branch: prePrBranch(legacyPrePr), epic: 'epic/56-b' },
     } }));
-    fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify(Object.fromEntries(prs.map(pr => {
+    const boardPath = path.join(graph, 'delivery-state.json');
+    const board = Object.fromEntries(prs.map(pr => {
       const ticket = pr.title.split(':')[0];
       return [ticket, { pr: pr.number, status: 'pr-open', matched_by: 'head', branch: pr.head.ref, head_sha: pr.head.sha,
         pr_base: 'main', repo, pr_binding: { ticket, number: pr.number, repo, branch: pr.head.ref } }];
-    }))));
+    }));
+    board[protectedPrePr] = { status: 'pending', branch: prePrBranch(protectedPrePr), base: 'epic/55-a' };
+    board[legacyPrePr] = { status: 'pending', branch: prePrBranch(legacyPrePr), base: 'epic/56-b' };
+    fs.writeFileSync(boardPath, JSON.stringify(board));
     os.userInfo = () => ({ homedir: dir });
     let observed;
     const controller = createRunController({ observeEffect: () => observed });
@@ -570,6 +578,25 @@ Module._load = function(request, parent, ...args) {
     }
     assert.strictEqual(lines(graph).length, 1);
     assert.strictEqual(JSON.parse(lines(graph)[0]).intent_id, fix);
+
+    const reuseScan = ticket => ['reuse_scan', 'ticket=' + ticket, 'hits=0', 'verdict=fresh', '--graph', graph];
+    assert.notStrictEqual(run(project, reuseScan(protectedPrePr), env).status, 0);
+    assert.notStrictEqual(run(project, reuseScan(legacyPrePr), current).status, 0);
+    assert.notStrictEqual(run(project, [...reuseScan(legacyPrePr), 'repo=other/demo'], env).status, 0);
+    board[legacyPrePr].base = 'epic/55-a';
+    fs.writeFileSync(boardPath, JSON.stringify(board));
+    assert.notStrictEqual(run(project, reuseScan(legacyPrePr), env).status, 0);
+    assert.strictEqual(lines(graph).length, 1);
+    board[legacyPrePr].base = 'epic/56-b';
+    fs.writeFileSync(boardPath, JSON.stringify(board));
+    const scan = run(project, reuseScan(legacyPrePr), env);
+    assert.strictEqual(scan.status, 0, scan.stderr);
+    assert.strictEqual(lines(graph).length, 2);
+    const [dutyRow, scanRow] = lines(graph).map(line => JSON.parse(line));
+    assert.strictEqual(dutyRow.intent_id, fix);
+    assert.strictEqual(scanRow.event, 'reuse_scan');
+    assert.strictEqual(scanRow.ticket, legacyPrePr);
+    assert.strictEqual(scanRow.hits, 0);
   } finally {
     os.userInfo = original;
     fs.rmSync(dir, { recursive: true, force: true });

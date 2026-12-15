@@ -207,13 +207,12 @@ function withView(ctx, operation, { proof, relaxedTracker = false } = {}) {
         new Set(Object.values(facts.epics).filter(epic => epic.mode === 'active')));
       if (projection.errors.length) hold('RESYNC_REQUIRED', 'effective dependencies could not be verified');
       const trackerRecords = proof ? { [proof.ticket]: { jira_key: proof.jira, verdict: 'eligible' } } : {};
-      const forView = { ...published, observation: { ...published.observation,
-        scheduling: { ...published.observation.scheduling, trackerRecords,
-          drifted: activeDrift(ctx.root), dispatched: activeDispatches(ctx.root, published.state),
-          ...(relaxedTracker ? { trackerStatuses: [] } : {}) },
-      } };
-      const view = readEpicView({ graphDir: ctx.graphDir, epicBinding: ctx.binding,
-        ...(record.mode === 'legacy' ? { stateLocked: true } : { published: forView }) });
+      const schedulingOverrides = { trackerRecords,
+        drifted: activeDrift(ctx.root), dispatched: activeDispatches(ctx.root, published.state),
+        ...(relaxedTracker ? { trackerStatuses: [] } : {}),
+      };
+      const view = readEpicView({ graphDir: ctx.graphDir, epicBinding: ctx.binding, stateLocked: true,
+        ...(record.mode === 'legacy' ? {} : { published, schedulingOverrides }) });
       if (!view.ok) hold(view.code, view.reason);
       const recovery = record.checkpoint.recovery;
       recovery.admission ??= { attempts: {} };
@@ -839,7 +838,7 @@ function isGraphOnlyProject(root) {
   return false;
 }
 
-function targetMode(graphDir, ticket, row, board, executionWorktree, { allowGraphOnly = false } = {}) {
+function targetMode(graphDir, ticket, row, board, executionWorktree, { allowGraphOnly = false, relatedBranches = [] } = {}) {
   const id = normalizeTicketId(ticket);
   const records = graphEpicRecords(graphDir);
   const phase = /^0*(\d+)/.exec(String(row.phase))?.[1];
@@ -852,7 +851,7 @@ function targetMode(graphDir, ticket, row, board, executionWorktree, { allowGrap
     ? [executionWorktree] : [root, executionWorktree];
   for (const worktree of new Set(repositories.filter(Boolean))) {
     const target = bindEffectTarget({ worktree, ticket: id, branch: board?.pr_branch || row.branch,
-      canonicalBranch: row.branch, ...(board?.pr ? { pr: board.pr } : {}) });
+      canonicalBranch: row.branch, relatedBranches, ...(board?.pr ? { pr: board.pr } : {}) });
     const mode = controller.lookupProtectedTarget(target, { includeOutstanding: true }).status;
     if (mode !== 'legacy') return mode;
   }
@@ -1226,8 +1225,21 @@ function reconcileAttempt(input, options = {}) {
   const unlinked = !reservation && before.entry?.status === 'pending' && !before.entry.dispatched;
   const guardNeverSpawned = kind === 'guard' && before.entry?.status === 'registered' && !before.entry.dispatched
     && before.local && before.shared && digest(before.local) === digest(before.shared);
+  const entry = before.entry;
+  // Only successful, quiescent preparation records a head before the setup and native tracker stages.
+  // Dispatch writes its starting marker before spawning, so any linkage requires receipt recovery.
+  const successorAbandoned = kind === 'successor' && entry?.status === 'invalidated' && OID.test(entry.head || '')
+    && ['setup', 'native'].includes(entry.tracker?.stage) && entry.tracker.state === 'denied'
+    && !entry.reserving && ['dispatch_id', 'dispatcher_pid', 'dispatched', 'detached_pid', 'native_dispatch']
+      .every(field => !Object.hasOwn(entry, field))
+    && before.local?.status === 'linked' && before.shared?.status === 'linked'
+    && before.shared.operation.action === 'create' && before.shared.operation.details.runtime === entry.runtime
+    && before.shared.fingerprint === entry.fingerprint && before.shared.epoch === entry.epoch
+    && entry.epoch === ctx.binding.epoch && before.shared.lease_id === ctx.binding.lease_id
+    && digest(before.local) === digest(before.shared);
+  const neverSpawned = unlinked || guardNeverSpawned || successorAbandoned;
   const settled = reservation?.status === 'settled' ? reservation.settlement : null;
-  if (!settled && !unlinked && !guardNeverSpawned && (!evidence || evidence.quiescent !== true || evidence.attempt !== selector
+  if (!settled && !neverSpawned && (!evidence || evidence.quiescent !== true || evidence.attempt !== selector
       || !['applied', 'not_applied'].includes(evidence.disposition) || typeof evidence.receipt_digest !== 'string'
       || !/^[a-f0-9]{64}$/.test(evidence.receipt_digest))) {
     hold('RECONCILE_REQUIRED', 'authenticated disposition and child quiescence are required for the existing attempt');
@@ -1245,8 +1257,9 @@ function reconcileAttempt(input, options = {}) {
       hold('RECONCILE_REQUIRED', 'the guard still has an unresolved child effect');
     }
     if (reservation) {
-      const settlement = settled || (unlinked || guardNeverSpawned
-        ? { disposition: 'not_applied', evidence: { no_dispatch_journal: true } }
+      const settlement = settled || (neverSpawned
+        ? { disposition: 'not_applied', evidence: { no_dispatch_journal: true,
+          ...(successorAbandoned ? { preparation_quiescent: true } : {}) } }
         : { disposition: evidence.disposition, evidence: { receipt_digest: evidence.receipt_digest } });
       for (const effect of [local, claim]) if (effect) Object.assign(effect, { status: 'settled', settlement });
     }
