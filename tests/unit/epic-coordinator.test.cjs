@@ -1,0 +1,727 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
+const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
+const coordinator = require(path.join(scripts, 'epic-coordinator.cjs'));
+const runtime = require(path.join(scripts, 'epic-runtime.cjs'));
+
+const oid = character => character.repeat(40);
+const sha = character => character.repeat(64);
+const installed = { source_oid: oid('2'), package_sha256: sha('3'), installed_bundle_sha256: sha('4') };
+
+function git(root, ...args) {
+  return execFileSync('git', ['-C', root, ...args], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
+  }).trim();
+}
+
+function write(file, value) {
+  const temp = file + '.' + process.pid;
+  fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+function fixture(t, layout = 'tracked') {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-epic-')));
+  const root = path.join(dir, 'project');
+  fs.mkdirSync(root);
+  git(root, 'init', '-b', 'main');
+  git(root, 'config', 'user.name', 'Fixture');
+  git(root, 'config', 'user.email', 'fixture@example.com');
+  git(root, 'config', 'commit.gpgsign', 'false');
+  git(root, 'remote', 'add', 'origin', 'https://github.com/example/project.git');
+  const graph = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graph, { recursive: true });
+  const tickets = {};
+  for (const phase of [57, 58]) {
+    for (const name of ['01', '02']) {
+      const id = 'T-' + phase + '-' + name;
+      tickets[id] = { phase, branch: 'ticket/' + id, epic: 'epic/' + phase, pr_base: 'epic/' + phase };
+    }
+  }
+  write(path.join(graph, 'tickets.json'), { tickets });
+  if (layout === 'ignored') fs.writeFileSync(path.join(root, '.gitignore'), '.planning/graph/\n');
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(graph, alias, 'dir');
+  const remote = path.join(dir, 'remote.json');
+  const scenario = path.join(dir, 'scenario.json');
+  write(scenario, {});
+  const config = path.join(root, '.planning/config.json');
+  function commit(value) {
+    write(config, value);
+    git(root, 'add', '.');
+    git(root, 'commit', '--allow-empty', '-m', 'fixture approval');
+    return git(root, 'rev-parse', 'HEAD');
+  }
+  function remoteAt(head, extra = {}) {
+    write(remote, { defaultBranch: 'main', branches: { main: { sha: head, protected: true } }, ...extra });
+  }
+  const grant = (phase, changes = {}) => {
+    const scope = coordinator.resolveScope(graph, phase);
+    return {
+      runtime: 'codex', repository: scope.repository, repository_id: scope.scope.repository_id, graph_dir: graph, phase,
+      members: scope.members, members_sha256: scope.members_sha256, ...runtime.policyIdentity(),
+      ...installed, operator: 'operator', abort_authority: 'abort-owner',
+      expires_at: Date.now() + 60_000, startup_timeout_ms: 5000, poll_ms: 75, retry_timeout_ms: 1000, grace_ms: 3000,
+      ...changes,
+    };
+  };
+  const approve = (entries = { pilot: grant(57), other: grant(58) }) => {
+    const head = commit({ ship: { epic_enrollments: entries } });
+    remoteAt(head);
+    return head;
+  };
+  t.after(() => {
+    for (const phase of [57, 58]) {
+      const row = readState(dir, phase);
+      if (row?.owner.pid) {
+        try { process.kill(-row.owner.pid, 'SIGKILL'); } catch {}
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const entry = path.join(dir, 'entry.cjs');
+  fs.writeFileSync(entry, `require(${JSON.stringify(__filename)}).fixtureMain(${JSON.stringify(dir)});`);
+  return { dir, entry, root, graph, alias, remote, scenario, grant, approve, config, remoteAt, commit };
+}
+
+function readState(dir, phase) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, phase + '.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+
+function call(f, verb, { graph = f.graph, phase = 57, id = 'pilot', actual = false } = {}) {
+  const args = [verb, '--graph-dir', graph, '--phase', String(phase)];
+  if (verb !== 'status') args.push('--enrollment-id', id);
+  const entry = actual ? path.join(scripts, 'epic-coordinator.cjs') : f.entry;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [entry, ...args], { cwd: f.root, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr.on('data', chunk => { err += chunk; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 9000);
+    child.on('error', reject);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      try { resolve({ code, ...JSON.parse(out) }); }
+      catch { reject(new Error('CLI exit ' + code + '\n' + out + '\n' + err)); }
+    });
+  });
+}
+
+async function until(read, timeout = 7000) {
+  const end = Date.now() + timeout;
+  do {
+    const value = await read();
+    if (value) return value;
+    await delay(25);
+  } while (Date.now() < end);
+  assert.fail('durable observation did not appear');
+}
+
+if (require.main === module) {
+  test('protected config permits exact approval and denies local, foreign and unreachable grants', async t => {
+    const f = fixture(t);
+    const head = f.approve();
+    assert.equal((await call(f, 'probe')).kind, 'supported');
+    assert.equal(readState(f.dir, 57), null);
+    write(f.config, { ship: { epic_enrollments: { fabricated: f.grant(57) } } });
+    assert.equal((await call(f, 'start', { id: 'fabricated' })).reason, 'approval_withdrawn');
+    f.approve({ pilot: f.grant(57, { repository: 'other/project' }) });
+    assert.equal((await call(f, 'start')).reason, 'approval_scope_mismatch');
+    f.remoteAt(oid('e'));
+    assert.equal((await call(f, 'start')).reason, 'integration_object_missing');
+    f.remoteAt(head, { branches: { main: { sha: head, protected: false } } });
+    assert.equal((await call(f, 'start')).reason, 'integration_unprotected');
+    f.approve({ pilot: f.grant(57, { installed_bundle_sha256: sha('f') }) });
+    assert.equal((await call(f, 'start')).reason, 'approval_installation_mismatch');
+    f.approve({ pilot: f.grant(57, { policy_hash: sha('f') }) });
+    assert.equal((await call(f, 'start')).reason, 'approval_policy_mismatch');
+    assert.equal(readState(f.dir, 57), null);
+  });
+
+  test('expired and withdrawn approval give zero fresh intake', async t => {
+    const f = fixture(t);
+    f.approve({ pilot: f.grant(57, { expires_at: Date.now() - 100 }) });
+    assert.equal((await call(f, 'start')).reason, 'approval_expired');
+    f.approve({});
+    assert.equal((await call(f, 'start')).reason, 'approval_withdrawn');
+    assert.equal(readState(f.dir, 57), null);
+  });
+
+  test('two real clients and a graph alias attach to one detached owner while a second phase owns independently', async t => {
+    const f = fixture(t);
+    f.approve();
+    const [one, two] = await Promise.all([call(f, 'start'), call(f, 'start', { graph: f.alias })]);
+    assert.deepEqual([one.kind, two.kind].sort(), ['attached', 'started']);
+    assert.equal(one.owner.pid, two.owner.pid);
+    assert.equal(one.owner.epoch, two.owner.epoch);
+    assert.equal(one.scope.graph_dir, f.graph);
+    assert.doesNotThrow(() => process.kill(-one.owner.pid, 0));
+    assert.equal((await call(f, 'resume')).reason, 'predecessor_not_quiescent');
+    const other = await call(f, 'start', { phase: 58, id: 'other' });
+    assert.equal(other.kind, 'started');
+    assert.notEqual(other.owner.pid, one.owner.pid);
+    assert.equal(other.owner.epoch, 0);
+  });
+
+  test('status is read-only and the actual base refuses the missing epic controller', async t => {
+    const f = fixture(t);
+    f.approve();
+    assert.equal((await call(f, 'status', { actual: true })).reason, 'epic_controller_unavailable');
+    assert.equal((await call(f, 'status')).kind, 'idle');
+    assert.equal(readState(f.dir, 57), null);
+    write(f.scenario, { cutover: false });
+    assert.equal((await call(f, 'start')).reason, 'cutover_inventory_unavailable');
+    assert.equal(readState(f.dir, 57), null);
+  });
+}
+
+function fixtureMain(dir) {
+  function identifyProcess(pid) {
+    try {
+      process.kill(pid, 0);
+      process.kill(-pid, 0);
+      return JSON.parse(fs.readFileSync(path.join(dir, 'process-' + pid + '.json')));
+    } catch { return null; }
+  }
+  if (process.argv[2] === '_worker') {
+    process.kill(-process.pid, 0);
+    write(path.join(dir, 'process-' + process.pid + '.json'),
+      { pid: process.pid, group: process.pid, started: randomUUID() });
+  }
+  function scenario() { return JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'))); }
+  function remote(endpoint) {
+    const remote = JSON.parse(fs.readFileSync(path.join(dir, 'remote.json')));
+    if (endpoint === 'repos/example/project') return { full_name: 'example/project', default_branch: remote.defaultBranch };
+    const route = /^repos\/example\/project\/(branches|rules\/branches)\/(.+)$/.exec(endpoint);
+    if (!route) throw new Error('unexpected remote read');
+    const name = decodeURIComponent(route[2]);
+    const branch = remote.branches[name];
+    if (!branch) throw new Error('missing branch');
+    return route[1] === 'branches' ? { name, protected: branch.protected, commit: { sha: branch.sha } } : [{ type: 'pull_request' }];
+  }
+
+  function controller(info, options) {
+    const phase = info.scope.phase;
+    const file = path.join(dir, phase + '.json');
+    const store = require(path.join(scripts, 'run-store.cjs')).createRunStore({ storeDir: path.join(dir, 'locks-' + phase) });
+    const native = require(path.join(scripts, 'run-controller.cjs')).createRunController({
+      storeDir: path.join(dir, 'runs-' + phase), leaseTtlMs: 2000,
+    });
+    const { createRunScope } = require(path.join(scripts, 'run-scope.cjs'));
+    const runId = 'fixture-epic-' + phase;
+    const identity = { repository: info.common, graph_dir: info.scope.graph_dir, phase };
+    const read = () => readState(dir, phase) || { identity, mode: 'legacy', owner: null, checkpoint: null };
+    function transact(apply) {
+      return store.transact(() => {
+        const row = read();
+        const value = apply(row);
+        write(file, row);
+        return value || row;
+      });
+    }
+    function current(row, binding) {
+      assert.equal(row.owner.lease_id, binding.lease_id);
+      assert.equal(row.owner.epoch, binding.epoch);
+      assert.equal(row.owner.pid, process.pid);
+      assert.ok(row.owner.expires_at > Date.now());
+    }
+    return {
+      read, transact,
+      begin(input) {
+        return transact(row => {
+          assert.equal(input.mode, 'draining');
+          const previous = row.owner;
+          if (previous?.expires_at > Date.now()) throw Object.assign(new Error('held'), { code: 'EPIC_LEASE_HELD' });
+          if (previous) {
+            const proof = options.reconcileEpic({ ...row, reason: 'takeover' });
+            assert.equal(proof.local_effects_accounted, true);
+            assert.equal(proof.owner_quiescent, true);
+            assert.equal(proof.epoch, previous.epoch);
+          }
+          native.begin(createRunScope({
+            run_id: runId, repository_id: info.scope.repository_id, worktree: info.root, graph_dir: info.scope.graph_dir,
+            phase, ticket: info.members[0], runtime: 'codex', owner_id: native.owner_id,
+            dispatch: { dispatch_id: 'fixture-dispatch-' + phase, role: 'executor' },
+          }));
+          const ticket = native.store.get(runId);
+          row.membership = info.members;
+          row.mode = previous ? row.mode : 'draining';
+          row.owner = { pid: process.pid, epoch: previous ? previous.epoch + 1 : 0,
+            lease_id: ticket.owner.lease_id, expires_at: Date.now() + 2000 };
+          row.checkpoint ??= { recovery: {}, intents: {}, handoff: {} };
+          row.events ??= [];
+          row.events.push('acquired:' + row.owner.epoch);
+          return { ...row, binding: { ...identity, lease_id: row.owner.lease_id, epoch: row.owner.epoch } };
+        });
+      },
+      update(binding, fn) {
+        return transact(row => {
+          current(row, binding);
+          native.heartbeat(runId);
+          const retained = runtime.digest(row.checkpoint.intents);
+          fn(row.checkpoint, row);
+          assert.equal(runtime.digest(row.checkpoint.intents), retained);
+          row.owner.expires_at = Date.now() + 2000;
+        });
+      },
+      setMode(binding, mode) {
+        return transact(row => {
+          current(row, binding);
+          const predecessor = { active: 'draining', rollback: 'active', legacy: 'rollback' };
+          assert.equal(row.mode, predecessor[mode]);
+          if (mode === 'active' || mode === 'legacy') {
+            assert.ok(options.reconcileEpic({ ...row, reason: mode === 'active' ? 'activate' : 'rollback-complete' }));
+          }
+          row.mode = mode;
+          row.events.push('mode:' + mode);
+        });
+      },
+    };
+  }
+
+  function runtimeAt(info, controller) {
+    const { scope } = info;
+    const [ticket, successor] = info.members;
+    function lineage(id, launched = false) {
+      return { intent_id: id, attempt_id: id, dispatch_id: launched ? 'dd-4f5c2c45-4099-4efe-a1c3-29e3490a0024' : null,
+        run_id: launched ? 'fixture-run' : null, native_dispatch_id: launched ? 'native-1' : null,
+        receipt_id: null, process_group: launched ? 'group-1' : null };
+    }
+    const originalNative = 'successor-337b488d-306f-45ff-803d-8aaf6bf69aac';
+    function action(kind, epoch, subject) {
+      return { scope, epoch, kind, ticket, pr: null, head: oid('a'), base: oid('b'), base_ref: 'epic/57', issue: null,
+        runtime: null, target: null, target_ref: null, attempt: null, ...subject };
+    }
+    function inventory({ view, reason }) {
+      if (scenario().cutover === false) throw runtime.refusal('cutover', 'cutover_inventory_unavailable', 'verify_fixture_inventory');
+      return { complete: true, reason, scope, checkpoint_sha256: runtime.digest(view.checkpoint),
+        owner_epoch: view.owner?.epoch ?? null, lease_id: view.owner?.lease_id ?? null,
+        owner_quiescent: true, local_effects_accounted: !scenario().unaccounted, shared_effects_accounted: true,
+        previous_writers_quiescent: true, targets_verified: true, targets: [],
+        evidence: { complete_fixture_inventory: true }, effects_settled: !view.effect || view.effect.settled };
+    }
+    const sync = { runScopedStateSync(graphDir, argv, deadline) {
+      assert.equal(graphDir, scope.graph_dir);
+      assert.deepEqual(argv.slice(0, 3), ['--graph', graphDir, '--epic-binding']);
+      const binding = JSON.parse(argv[3]);
+      assert.ok(deadline > Date.now());
+      const state = controller.read();
+      assert.equal(binding.lease_id, state.owner.lease_id);
+      assert.equal(state.mode, 'active');
+      controller.transact(row => {
+        row.refreshes ??= {};
+        const epoch = binding.epoch;
+        row.refreshes[epoch] = (row.refreshes[epoch] || 0) + 1;
+        if (scenario().staleOnce && epoch > 0 && row.refreshes[epoch] === 1) {
+          row.events.push('retained-publication:' + row.publication.epoch);
+        } else {
+          if (row.publication?.epoch !== epoch) row.events.push('published:' + epoch);
+          row.publication = { epoch, anchor: 'committed-view-' + epoch + '-' + row.refreshes[epoch], observed_at: Date.now() };
+        }
+      });
+      return { ok: true, publication: 'committed', quiescent: true };
+    } };
+    const observed = (fields, facts) => ({ kind: 'ready',
+      evidence: Object.fromEntries(fields.map(key => [key, 'fixture-exact-observation'])), facts });
+    return runtime.driveRuntime(info, {
+      owner: controller.read, inventory,
+      probe() {
+        return { cutover: { capability: 'cutover', blocks_start: true,
+          state: scenario().cutover === false ? 'unavailable' : 'proven', reason: 'cutover_inventory_unavailable',
+          next_observation: 'verify_fixture_inventory' } };
+      },
+      refresh: ({ binding, deadline }) => runtime.refreshScoped(sync, scope.graph_dir, binding, deadline),
+      view({ binding }) {
+        const row = controller.read();
+        const settings = scenario();
+        const common = { ok: true, ...row.publication, integration: { kind: 'pending' } };
+        if (row.effect && !row.effect.settled) return { ...common, unresolved: [{ action: row.effect.action,
+          stage: row.effect.action.kind === 'merge' ? 'remote_requested' : 'spawned' }] };
+        if (settings.merge && !row.effect) return { ...common, eligible: [{ kind: 'action',
+          action: action('merge', binding.epoch, { pr: 17, attempt: lineage('original-merge') }) }] };
+        if (settings.linked && !row.effect || settings.merge && row.effect?.settled && !row.successors) {
+          return { ...common, tracker: { kind: 'disabled' }, eligible: [{ kind: 'action', action: action('launch_successor',
+            binding.epoch, { ticket: successor, runtime: 'codex', attempt: lineage(originalNative, true) }) }] };
+        }
+        return common;
+      },
+      verify(selected) {
+        if (selected.kind === 'merge') return observed(['owner', 'current_target', 'ci_observation', 'current_review',
+          'merge_policy', 'branch_protection', 'merge_fence'], { ci: 'green', review: 'approved', destination: 'stack' });
+        return observed(['owner', 'current_target', 'prerequisites', 'capacity', 'admission_fence']);
+      },
+      async request(action, context) {
+        controller.transact(row => {
+          assert.equal(row.publication.epoch, context.binding.epoch);
+          if (action.kind === 'merge') {
+            assert.equal(row.effect, undefined);
+            row.merge_submissions = 1;
+            row.effect = { action, settled: false, accepted: true, guard: 'starting', child: 'ticket/T-57-01',
+              landing: { repository: info.repository, pr: action.pr, head: action.head, base: action.base,
+                base_ref: action.base_ref, landing_oid: oid('c'), reachable: true } };
+            row.events.push('merge-remotely-accepted');
+          } else {
+            row.successors = (row.successors || 0) + 1;
+            row.events.push('successor:' + context.binding.epoch);
+            if (scenario().linked) row.effect = { action, settled: false, capacity: 'held' };
+            else assert.equal(row.effect.child, action.base_ref);
+          }
+        });
+        if (action.kind === 'merge') {
+          // No durable local acknowledgement after the already accepted remote effect.
+          await delay(30_000);
+        }
+        return action.attempt.intent_id;
+      },
+      async reconcile(outstanding, context) {
+        const original = outstanding.action;
+        const row = controller.read();
+        const common = { kind: 'applied', prior_owner_quiescent: true, local_effects_quiescent: true,
+          lineage: original.attempt, evidence: { owner_quiescence: 'fixture-group-exit',
+            local_quiescence: 'fixture-effect-quiescent', disposition: 'fixture-original-disposition' } };
+        if (original.kind === 'merge') {
+          const result = await runtime.reconcileMerge(original, {
+            repository: info.repository, readLanding: () => row.effect.landing,
+            ...(scenario().stuck ? {} : { settleExisting(id, landing) {
+              assert.equal(id, 'original-merge');
+              assert.equal(landing.landing_oid, oid('c'));
+              assert.equal(landing.reachable, true);
+              controller.transact(current => {
+                current.effect.child = original.base_ref;
+                current.events.push('child-retarget-settled');
+                current.effect.guard = 'settled';
+                current.effect.settled = true;
+                current.events.push('original-merge-settled');
+              });
+            } }),
+            readSettlement() {
+              const effect = controller.read().effect;
+              return { ...effect.landing, intent_id: original.attempt.intent_id, merge_settled: effect.settled,
+                guard_settled: effect.guard === 'settled', children_settled: effect.child === original.base_ref };
+            },
+          });
+          return { ...common, result: { landing_oid: result.landing_oid },
+            evidence: { ...common.evidence, landing_reachability: result.evidence } };
+        }
+
+        const linked = await runtime.reconcileLinked(original, originalNative, {
+          boundary: {
+            reconcileEpicNative(input, options) {
+              assert.deepEqual(input, { graphDir: scope.graph_dir, attempt: originalNative });
+              assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), context.binding);
+              if (!scenario().receipt) return { status: 'settled' };
+              controller.transact(row => {
+                row.effect.settled = true;
+                row.effect.capacity = 'released';
+                row.events.push('native-effect-settled');
+              });
+              return { status: 'settled' };
+            },
+          },
+          graphDir: scope.graph_dir, options: { env: { SHIPYARD_EPIC_BINDING: JSON.stringify(context.binding) } },
+          settlementAllowed: context.intake || scenario().settleAfterWithdrawal === true,
+          readSettlement() {
+            if (!controller.read().effect.settled) return null;
+            return { settled: true, receipt_verified: true, local_quiescent: true, guard_duties_settled: true,
+              shared_settled: true, remote_disposition: true, lineage: { ...original.attempt, receipt_id: 'receipt-1' } };
+          },
+        });
+        return { ...common, lineage: linked.lineage, result: {},
+          evidence: { ...common.evidence, authenticated_receipt: 'receipt-1' } };
+      },
+    });
+  }
+
+  return coordinator.cli(process.argv.slice(2), {
+    entry: process.argv[1], github: remote, installedIdentity: () => installed, controller, runtime: runtimeAt, identifyProcess,
+  });
+}
+
+module.exports.fixtureMain = fixtureMain;
+
+if (require.main === module) {
+  test('only a protected default branch selects an independently protected integration override', async t => {
+    const f = fixture(t);
+    const config = { git: { base_branch: 'release/pilot' }, ship: { epic_enrollments: { pilot: f.grant(57) } } };
+    const head = f.commit(config);
+    f.remoteAt(head, { branches: { main: { sha: head, protected: true },
+      'release/pilot': { sha: head, protected: false } } });
+    assert.equal((await call(f, 'probe')).reason, 'integration_unprotected');
+    f.remoteAt(head, { branches: { main: { sha: head, protected: true },
+      'release/pilot': { sha: head, protected: true } } });
+    const result = await call(f, 'probe');
+    assert.equal(result.kind, 'supported');
+    assert.equal(result.integration_branch, 'release/pilot');
+    assert.equal(result.integration_oid, head);
+    const moved = f.commit({ ...config, ship: { epic_enrollments: {} } });
+    f.remoteAt(head, { branches: { main: { sha: head, protected: true },
+      'release/pilot': { sha: moved, protected: true } } });
+    assert.equal((await call(f, 'start')).reason, 'approval_withdrawn');
+  });
+
+  test('actual installed-tree adapter refuses baseline publisher native recovery and incompatible refresh', async t => {
+    const f = fixture(t);
+    f.approve();
+    const info = coordinator.resolveScope(f.graph, 57);
+    const backend = runtime.productionRuntime(info, { read() { assert.fail('probe read the ledger'); } }, {});
+    const caps = backend.probe();
+    for (const key of ['scoped_refresh', 'native_executor_admission', 'step4_guard_consumer', 'linked_receipt',
+      'scoped_publication', 'publication_reconciliation', 'merge_recovery', 'tracker_eligibility', 'aggregate_handoff']) {
+      assert.equal(caps[key].state, 'unavailable', key);
+    }
+    assert.throws(() => runtime.refreshScoped({ runScopedStateSync: true }, f.graph, {}, Date.now() + 500),
+      err => err.epicHold.reason === 'scoped_refresh_unavailable');
+    const token = { graph_dir: f.graph, epoch: 1, lease_id: 'anon-fixture' };
+    const driver = runtime.driveRuntime(info, { refresh: () => ({ status: 0 }), view: () => assert.fail('invalid refresh reached the view') });
+    const result = await driver.iteration({ binding: token, deadline: Date.now() + 200, intake: true }).prepare();
+    assert.equal(result.reason, 'scoped_refresh_unsettled');
+    assert.equal((await call(f, 'probe', { actual: true })).reason, 'epic_controller_unavailable');
+    assert.equal(readState(f.dir, 57), null);
+  });
+
+  test('installed bundle digest binds manifest files modes and exact resolved runtime', t => {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-epic-install-')));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const bundleRoot = path.join(home, 'shipyard'), agentsDir = path.join(home, 'agents');
+    const skillRoot = path.join(home, 'shipyard-native-skills');
+    const manifestFile = path.join(agentsDir, '.shipyard-manifest.json');
+    const policy = require(path.join(scripts, 'model-policy.cjs'));
+    const manifest = { scriptsRoot: bundleRoot, codexHome: home, policy_id: policy.POLICY.id, ...runtime.policyIdentity() };
+    function inventory(root, files) {
+      for (const file of files) {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), 'installed ' + file, { mode: 0o644 });
+      }
+      return Object.fromEntries(files.map(file => [file, runtime.digest('installed ' + file)]));
+    }
+    manifest.skill_files = ['shipyard-deliver/SKILL.md'];
+    manifest.agent_files = ['shipyard-executor-base.toml'];
+    manifest.bundle_files = ['epic-coordinator', 'epic-runtime', 'epic-runner', 'codex-delivery-host', 'codex-runtime-host',
+      'dispatch-boundary', 'deliver-dispatch', 'run-controller', 'model-policy'].map(file => 'scripts/' + file + '.cjs');
+    manifest.skill_file_digests = inventory(skillRoot, manifest.skill_files);
+    manifest.agent_digests = inventory(agentsDir, manifest.agent_files);
+    manifest.bundle_digests = inventory(bundleRoot, manifest.bundle_files);
+    write(manifestFile, manifest);
+    const resolved = { home, bundleRoot, agentsDir, skillRoot, manifestFile, manifest };
+    const first = runtime.digestInstalledBundle(resolved);
+    assert.match(first, /^[a-f0-9]{64}$/);
+    fs.chmodSync(path.join(bundleRoot, manifest.bundle_files[0]), 0o755);
+    assert.notEqual(runtime.digestInstalledBundle(resolved), first);
+    fs.writeFileSync(path.join(bundleRoot, manifest.bundle_files[0]), 'tampered');
+    assert.throws(() => runtime.digestInstalledBundle(resolved), /differs/);
+    const escaped = { ...manifest, bundle_files: [...manifest.bundle_files, '../outside'] };
+    assert.throws(() => runtime.digestInstalledBundle({ ...resolved, manifest: escaped }), /invalid manifest/);
+    fs.writeFileSync(path.join(bundleRoot, 'scripts', 'unmanifested.cjs'), 'module.exports = {};');
+    assert.throws(() => runtime.digestInstalledBundle(resolved), /untracked installed script/);
+  });
+
+  test('protected successor adapter binds tracker stages setup and native launch to the original claim', async t => {
+    const f = fixture(t);
+    const info = coordinator.resolveScope(f.graph, 57);
+    const claim = 'successor-337b488d-306f-45ff-803d-8aaf6bf69aac';
+    const subject = { ticket: info.members[0], base: oid('b'), base_ref: 'epic/57' };
+    const deadline = Date.now() + 2000;
+    const binding = { repository: info.common, graph_dir: f.graph, phase: 57, lease_id: 'fixture', epoch: 1 };
+    const calls = [];
+    const prepared = { claim, graph_dir: f.graph, worktree: f.root, base: { oid: subject.base, base: subject.base_ref } };
+    const check = (input, options) => {
+      assert.equal(input.ticket, subject.ticket);
+      assert.equal(input.graphDir, f.graph);
+      assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), binding);
+    };
+    const seams = { executor: true, tracker: (issue, until) => {
+      assert.equal(issue, 'EPIC-57');
+      assert.ok(until <= deadline);
+      return { authenticated: true, issue, status: 'Ready', assignee: null, checked_at: Date.now() };
+    }, admission: {
+      trackerChallenge(input, options) {
+        check(input, options);
+        assert.equal(input.claim, input.stage === 'claim' ? undefined : claim);
+        calls.push(input.stage);
+        return { claim, stage: input.stage, tracker_required: true, challenge: 'nonce-' + input.stage,
+          jira_key: 'EPIC-57', expires_at: deadline };
+      },
+      recordTracker(input, options) {
+        check(input, options);
+        assert.equal(input.claim, claim);
+        assert.equal(input.assignee, 'none');
+        assert.equal(input.status, 'Ready');
+        calls.push(input.challenge);
+        return { eligible: true };
+      },
+      prepare(input, options) {
+        check(input, options);
+        assert.equal(input.claim, claim);
+        calls.push('prepare');
+        return prepared;
+      },
+      confirmSetup(input, options) {
+        check(input, options);
+        calls.push('confirmSetup');
+        return { ...prepared, status: 'prepared' };
+      },
+    }, dispatcher: {
+      launch(argv, options) {
+        assert.deepEqual(argv, ['--runtime', 'codex', '--ticket', subject.ticket, '--role', 'executor',
+          '--graph-dir', f.graph, '--claim', claim]);
+        assert.deepEqual(JSON.parse(options.env.SHIPYARD_EPIC_BINDING), binding);
+        assert.equal(options.cwd, f.root);
+        calls.push('launch');
+        return { dispatch_id: 'dd-4f5c2c45-4099-4efe-a1c3-29e3490a0024' };
+      },
+    } };
+    const context = { deadline, binding, authorizeNew() { calls.push('recheck-approval'); return true; } };
+    assert.equal(await runtime.launchSuccessor(info, seams, subject, context), claim);
+    assert.deepEqual(calls, ['claim', 'nonce-claim', 'prepare', 'setup', 'nonce-setup', 'confirmSetup', 'native',
+      'nonce-native', 'recheck-approval', 'launch']);
+    calls.length = 0;
+    await assert.rejects(() => runtime.launchSuccessor(info, { ...seams, tracker: null }, subject, context),
+      err => err.epicHold.reason === 'tracker_provider_unavailable');
+    assert.deepEqual(calls, ['claim']);
+  });
+
+  test('linked receipt uncertainty holds the attempt and confirmed recovery uses the exact active binding', async t => {
+    const f = fixture(t);
+    f.approve();
+    write(f.scenario, { linked: true });
+    const started = await call(f, 'start');
+    assert.equal(started.kind, 'started');
+    const held = await until(() => {
+      const row = readState(f.dir, 57);
+      return row?.checkpoint?.recovery?.coordinator?.outcome?.reason === 'linked_native_disposition_unverified' && row;
+    });
+    assert.equal(held.mode, 'active');
+    assert.equal(held.effect.capacity, 'held');
+    assert.equal(held.successors, 1);
+    write(f.scenario, { linked: true, receipt: true });
+    const settled = await until(() => {
+      const row = readState(f.dir, 57);
+      return row?.effect?.settled && row;
+    });
+    assert.equal(settled.effect.capacity, 'released');
+    assert.equal(settled.successors, 1);
+  });
+
+  async function interrupted(t, layout, stuck) {
+    const f = fixture(t, layout);
+    f.approve();
+    write(f.scenario, { merge: true, staleOnce: true, stuck });
+    const started = await call(f, 'start');
+    assert.equal(started.kind, 'started');
+    const accepted = await until(() => readState(f.dir, 57)?.effect?.accepted && readState(f.dir, 57));
+    assert.equal(accepted.effect.guard, 'starting');
+    assert.equal(accepted.merge_submissions, 1);
+    assert.equal(accepted.publication.epoch, 0);
+    const old = started.owner.pid;
+    process.kill(-old, 'SIGKILL');
+    await until(async () => (await call(f, 'status')).owner?.state === 'dead');
+    const frozen = fs.readFileSync(path.join(f.dir, '57.json'));
+    const ledger = path.join(f.dir, 'runs-57', 'runs.json');
+    const frozenLedger = fs.readFileSync(ledger);
+    assert.equal((await call(f, 'start')).reason, 'resume_required');
+    const read = await call(f, 'status');
+    assert.equal(read.owner.epoch, 0);
+    assert.deepEqual(fs.readFileSync(path.join(f.dir, '57.json')), frozen);
+    assert.deepEqual(fs.readFileSync(ledger), frozenLedger);
+    await delay(Math.max(0, read.owner.expires_at - Date.now() + 30));
+    if (stuck) {
+      write(f.scenario, { merge: true, staleOnce: true, stuck, unaccounted: true });
+      assert.equal((await call(f, 'resume')).reason, 'cutover_inventory_unverified');
+      assert.deepEqual(fs.readFileSync(path.join(f.dir, '57.json')), frozen);
+      write(f.scenario, { merge: true, staleOnce: true, stuck });
+    }
+    const resumed = await call(f, 'resume');
+    assert.equal(resumed.kind, 'started');
+    assert.equal(resumed.owner.epoch, 1);
+    assert.notEqual(resumed.owner.pid, old);
+    return f;
+  }
+
+  for (const layout of ['tracked', 'ignored']) {
+    test('lost protected merge acknowledgement reuses landing and settles child before one successor in ' + layout + ' graph', async t => {
+      const f = await interrupted(t, layout, false);
+      const row = await until(() => readState(f.dir, 57)?.successors === 1 && readState(f.dir, 57));
+      assert.equal(row.merge_submissions, 1);
+      assert.equal(row.effect.action.attempt.intent_id, 'original-merge');
+      assert.equal(row.effect.landing.landing_oid, oid('c'));
+      assert.equal(row.effect.guard, 'settled');
+      assert.equal(row.effect.child, 'epic/57');
+      assert.deepEqual(row.events.filter(e => ['retained-publication:0', 'published:1', 'child-retarget-settled',
+        'original-merge-settled', 'successor:1'].includes(e)),
+      ['retained-publication:0', 'published:1', 'child-retarget-settled', 'original-merge-settled', 'successor:1']);
+      assert.equal(readState(f.dir, 58), null);
+    });
+  }
+
+  test('stuck guard merge journal retains protection and exposes merge-recovery capability hold', async t => {
+    const f = await interrupted(t, 'tracked', true);
+    const row = await until(() => {
+      const state = readState(f.dir, 57);
+      return state?.checkpoint.recovery.coordinator.outcome.reason === 'protected_merge_recovery_unavailable' && state;
+    });
+    assert.equal(row.mode, 'active');
+    assert.equal(row.effect.guard, 'starting');
+    assert.equal(row.merge_submissions, 1);
+    assert.equal(row.successors || 0, 0);
+  });
+
+  for (const policy of ['permits', 'refuses']) {
+    test('withdrawal with a linked unsettled attempt closes intake and policy ' + policy + ' protected settlement', async t => {
+      const f = fixture(t);
+      f.approve();
+      write(f.scenario, { linked: true, settleAfterWithdrawal: policy === 'permits' });
+      assert.equal((await call(f, 'start')).kind, 'started');
+      await until(() => readState(f.dir, 57)?.effect?.capacity === 'held');
+      f.approve({});
+      const closed = await until(() => {
+        const row = readState(f.dir, 57);
+        return row?.checkpoint?.recovery?.coordinator?.intake === false && row;
+      });
+      assert.equal(closed.mode, 'active');
+      assert.equal(closed.effect.settled, false);
+      assert.equal(closed.successors, 1);
+      write(f.scenario, { linked: true, receipt: true, settleAfterWithdrawal: policy === 'permits' });
+      if (policy === 'permits') {
+        const drained = await until(() => readState(f.dir, 57)?.mode === 'legacy' && readState(f.dir, 57));
+        assert.equal(drained.effect.capacity, 'released');
+        assert.equal(drained.successors, 1);
+        assert.deepEqual(drained.events.slice(-3), ['native-effect-settled', 'mode:rollback', 'mode:legacy']);
+      } else {
+        const held = await until(() => {
+          const row = readState(f.dir, 57);
+          return row?.checkpoint.recovery.coordinator.outcome.reason === 'linked_settlement_policy_refused' && row;
+        });
+        assert.equal(held.mode, 'active');
+        assert.equal(held.effect.capacity, 'held');
+        assert.equal(held.successors, 1);
+        assert.equal(held.events.includes('mode:rollback'), false);
+      }
+    });
+  }
+
+  test('normal Codex source routing preserves disabled enrollment and invokes the authorized fixture coordinator', async t => {
+    const source = fs.readFileSync(path.join(scripts, '../commands/deliver.md'), 'utf8');
+    const start = source.indexOf('### Explicit Codex epic enrollment');
+    const finish = source.indexOf('### Tracker eligibility read', start);
+    assert.ok(source.indexOf('## Step 1 — Scope selection') < start && start < finish);
+    const ingress = source.slice(start, finish);
+    assert.match(ingress, /An ordinary Codex call without `--epic-enrollment` continues to the\s+tracker read and Step 2/);
+    assert.match(ingress, /Keep the invocation in this route when held/);
+    assert.match(ingress, /epic-coordinator\.cjs" start --graph-dir "\$GRAPH" --phase "\$PHASE" --enrollment-id "\$ENROLLMENT"/);
+    const f = fixture(t);
+    f.approve({ pilot: f.grant(57, { enabled: false }) });
+    assert.equal((await call(f, 'start')).reason, 'approval_withdrawn');
+    f.approve();
+    assert.equal((await call(f, 'start', { actual: true })).capability, 'epic_controller');
+    assert.equal((await call(f, 'start')).kind, 'started');
+  });
+}
