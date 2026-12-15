@@ -167,13 +167,28 @@ function canonicalRepository(git, gh, options, refuse) {
   return repo.toLowerCase();
 }
 
-function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
-  options, codex, published = false) {
-  const refuse = message => refuseFor(message, role);
+function gitReader(worktree) {
   const gitEnv = { ...process.env };
   for (const key of GIT_SCOPE_KEYS) delete gitEnv[key];
-  const git = args => execFileSync('git', ['-C', worktree, ...args],
+  return args => execFileSync('git', ['-C', worktree, ...args],
     { encoding: 'utf8', env: gitEnv, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function codexPullRequest(gh, options, { worktree, pr, repo, branch }, refuse) {
+  const live = options.getPullRequest ? options.getPullRequest({ worktree, pr, repo })
+    : gh.read(['pr', 'view', String(pr), '--repo', 'github.com/' + repo, '--json',
+      'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,url']);
+  if (live?.number !== pr || live.state !== 'OPEN' || live.headRefName !== branch
+      || (options.getPullRequest ? live.isCrossRepository === true
+        : live.isCrossRepository !== false || live.url?.toLowerCase() !== ('https://github.com/' + repo + '/pull/' + pr).toLowerCase()))
+    refuse('live OPEN PR differs');
+  return live;
+}
+
+function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
+  options, codex, scopeOnly = false) {
+  const refuse = message => refuseFor(message, role);
+  const git = gitReader(worktree);
   if (fs.realpathSync(worktree) !== worktree || git(['rev-parse', '--show-toplevel']) !== worktree) refuse('worktree differs');
   const graphFile = path.join(graphDir, 'tickets.json');
   const graphBytes = fs.readFileSync(graphFile);
@@ -197,7 +212,7 @@ function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sh
   const base = board.base;
   const baseRef = codex ? resolveBaseRef(worktree, base) : null;
   const baseHead = codex ? git(['rev-parse', '--verify', baseRef + '^{commit}']) : null;
-  const codexEvidence = codex && !published
+  const codexEvidence = codex && !scopeOnly
     ? readEvidence(evidence_path, evidence_sha256, worktree, role, LIMITS.locator) : null;
   const gh = provider(worktree, options, refuse);
   const repository = codex ? repositoryIdentity(worktree) : null;
@@ -206,9 +221,8 @@ function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sh
     refuse('canonical GitHub repository differs');
 
   const readLive = () => {
+    if (codex) return codexPullRequest(gh, options, { worktree, pr, repo, branch: row.branch }, refuse);
     if (options.getPullRequest) return options.getPullRequest({ worktree, pr, repo });
-    if (codex) return gh.read(['pr', 'view', String(pr), '--repo', 'github.com/' + repo, '--json',
-      'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,url']);
     return JSON.parse((options.execFileSync || execFileSync)('gh', ['pr', 'view', String(pr),
       ...(repo ? ['--repo', repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName'],
     { cwd: worktree, encoding: 'utf8', timeout: 30000 }));
@@ -216,14 +230,13 @@ function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sh
   const assertLive = live => {
     if (live?.number !== pr || live.state !== 'OPEN' || live.headRefName !== row.branch
         || live.headRefOid !== expected_head || live.baseRefName !== base
-        || (codex && (live.baseRefOid !== baseHead || (!options.getPullRequest && (live.isCrossRepository !== false
-          || live.url?.toLowerCase() !== ('https://github.com/' + repo + '/pull/' + pr).toLowerCase())))))
+        || (codex && live.baseRefOid !== baseHead))
       refuse('live OPEN PR differs');
   };
   assertLive(readLive());
   const evidence = codex ? codexEvidence : readEvidence(evidence_path, evidence_sha256, worktree, role);
-  const failure = codex && !published ? observeFailure(gh, repo, pr, expected_head, locatorFor(evidence), refuse) : null;
-  if (codex && !published) assertLive(readLive());
+  const failure = codex && !scopeOnly ? observeFailure(gh, repo, pr, expected_head, locatorFor(evidence), refuse) : null;
+  if (failure) assertLive(readLive());
   if (git(['rev-parse', 'HEAD']) !== head || git(['symbolic-ref', '--short', 'HEAD']) !== row.branch
       || (codex && git(['rev-parse', '--verify', baseRef + '^{commit}']) !== baseHead)
       || digest(fs.readFileSync(planPath)) !== plan_sha256 || digest(fs.readFileSync(graphFile)) !== digest(graphBytes)
@@ -249,10 +262,24 @@ function recheck(selector, prepared, options) {
 function recheckCodex(selector, prepared, options) {
   assertUnchanged(selector, prepared, prepareCodex(selector, options));
 }
-function recheckCodexPublication(selector, original, commit, options = {}) {
-  const { evidence, failure, ...current } = prepareSubject({ ...selector, expected_head: commit }, options, true, true);
-  const { evidence: oldEvidence, failure: oldFailure, ...prior } = original;
-  if (JSON.stringify(current) !== JSON.stringify({ ...prior, head: commit }))
-    refuseFor('signed resulting head belongs to a different CI publication subject');
+function recheckCodexScope(selector, { evidence, failure, ...prepared }, options) {
+  assertUnchanged(selector, { ...prepared, evidence: null, failure: null },
+    prepareSubject(selector, options, true, true));
 }
-module.exports = { prepare, recheck, prepareCodex, recheckCodex, recheckCodexPublication, readEvidence };
+function observeCodexPublication(original, commit, options = {}) {
+  const refuse = message => refuseFor(message);
+  const git = gitReader(original.worktree);
+  const gh = provider(original.worktree, options, refuse);
+  if (repositoryIdentity(original.worktree) !== original.repository
+      || canonicalRepository(git, gh, options, refuse) !== original.repo
+      || git(['symbolic-ref', '--short', 'HEAD']) !== original.branch || git(['rev-parse', 'HEAD']) !== commit)
+    refuse('signed resulting head belongs to a different CI publication subject');
+  const live = codexPullRequest(gh, options, original, refuse);
+  if (typeof live.baseRefName !== 'string' || !live.baseRefName
+      || !/^[0-9a-f]{40}$/.test(live.baseRefOid || ''))
+    refuse('live OPEN PR has incomplete base metadata');
+  if (live.headRefOid === commit) return true;
+  if (live.headRefOid === original.head) return false;
+  refuse('live OPEN PR differs from the original CI publication heads');
+}
+module.exports = { prepare, recheck, prepareCodex, recheckCodex, recheckCodexScope, observeCodexPublication, readEvidence };

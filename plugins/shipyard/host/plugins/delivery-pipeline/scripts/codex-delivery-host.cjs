@@ -1838,6 +1838,14 @@ function repairMergedPullRequest(options, root, repo, branch, state) {
   return { pr: state.pr, head: pr.headRefOid, merge_commit: mergeCommit, into: pr.baseRefName };
 }
 
+function repairBranchHead(options, root, repo, branch) {
+  const [owner, name] = repo.split('/');
+  const head = repairCommand(options, root, ['api', 'graphql', '-f',
+    'query=query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}',
+    '-f', 'owner=' + owner, '-f', 'name=' + name, '-f', 'ref=refs/heads/' + branch]).data?.repository?.ref?.target?.oid;
+  return MERGE_COMMIT.test(head || '') ? head : null;
+}
+
 function repairCascadeAuthority(graph, ticket, branch, board, readLanding, readHead) {
   const landings = [], visited = new Set();
   let current = ticket, currentBranch = branch;
@@ -1902,14 +1910,8 @@ function repairDependencyMatches(root, parent, dependency, repo, graph, currentB
 function repairDependencyAuthority(options, prepared, repo, currentBase) {
   const root = prepared.commit.worktree;
   const refs = new Map(), landings = new Map();
-  const [owner, name] = repo.split('/');
   const readHead = branch => {
-    if (!refs.has(branch)) {
-      const head = repairCommand(options, root, ['api', 'graphql', '-f',
-        'query=query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}',
-        '-f', 'owner=' + owner, '-f', 'name=' + name, '-f', 'ref=refs/heads/' + branch]).data?.repository?.ref?.target?.oid;
-      refs.set(branch, MERGE_COMMIT.test(head || '') ? head : null);
-    }
+    if (!refs.has(branch)) refs.set(branch, repairBranchHead(options, root, repo, branch));
     return refs.get(branch);
   };
   const readLanding = (ticket, branch, state) => {
@@ -2639,7 +2641,7 @@ function ciLineage(stateRoot, subject, key, epic) {
     const ledger = readSealed(file, key);
     if (!ledger) return { scope, epic, attempts: [] };
     if (!object(ledger.scope) || canonical(stableScope(ledger.scope)) !== canonical(stableScope(scope))
-        || (epic !== undefined && (ledger.epic === undefined ? scope.base !== ledger.scope.base : epic !== ledger.epic))
+        || (epic !== undefined && ledger.epic !== undefined && epic !== ledger.epic)
         || !Array.isArray(ledger.attempts) || ledger.attempts.length > 64)
       fail('CI_PREDECESSOR_INVALID', 'protected CI lineage differs from canonical repository, epic, ticket or PR');
     return ledger;
@@ -2657,7 +2659,40 @@ function ciLineage(stateRoot, subject, key, epic) {
 }
 
 function ciAttemptScope(ledger, attempt) {
-  return attempt.scope || ledger.scope;
+  return attempt?.scope || ledger.scope;
+}
+
+function proveCiRetarget(options, selector, subject, prior) {
+  const graphFile = path.join(selector.graphDir, 'tickets.json');
+  const snapshot = graphSnapshot(graphFile, subject.ticket);
+  const root = subject.worktree, row = snapshot.row, epic = row.epic;
+  const unproven = () => fail('CI_PREDECESSOR_INVALID', 'original and current CI base branches lack canonical same-epic proof');
+  if (typeof epic !== 'string' || !epic.trim() || snapshot.sha256 !== subject.graph_sha256
+      || !MERGE_COMMIT.test(prior.base_head || '')) unproven();
+  const member = branch => {
+    if (branch === epic) return true;
+    const matches = Object.entries(snapshot.tickets).filter(([, ticket]) => ticket?.branch === branch);
+    if (matches.length !== 1) return false;
+    const [[id, ticket]] = matches;
+    return id !== subject.ticket && (ticket.repo || null) === (row.repo || null)
+      && String(ticket.phase) === String(row.phase)
+      && (ticket.epic === epic || (!ticket.epic && ticket.pr_base === epic));
+  };
+  let landing;
+  try {
+    const prepared = { graphFile, commit: { worktree: root, ticket: subject.ticket } };
+    landing = repairSquashedParentBase(options, prepared, subject,
+      { base_ref: prior.base, base: prior.base_head }, { base_ref: subject.base, base: subject.base_head });
+  } catch (error) {
+    if (error.code) throw error;
+  }
+  if (landing?.into !== epic && landing?.epic !== epic) {
+    if (!member(subject.base) || !member(prior.base)) unproven();
+    const oldHead = repairBranchHead(options, root, subject.repo, prior.base);
+    if (!oldHead || !connectsToParentHead(root, prior.base_head, oldHead)) unproven();
+  }
+  ciContext.recheckCodexScope(selector, subject, options);
+  if (effectiveBaseRef(root, graphFile, subject.ticket, snapshot) !== resolveBaseRef(root, subject.base)) unproven();
 }
 
 function ciOwnerIsGone(owner) {
@@ -2673,20 +2708,55 @@ function ciProcessIsGone(pid) {
   return false;
 }
 
+function ciRecorder(attempt) {
+  const store = attempt.receipt_store;
+  if (typeof store !== 'string' || !fs.lstatSync(store, { throwIfNoEntry: false })?.isDirectory()
+      || fs.realpathSync(store) !== store)
+    fail('MISSING_RECEIPT', 'original CI receipt store is missing or moved');
+  return createDurableRecorder(store);
+}
+
+function ciReceiptMatches(attempt, original) {
+  return original.receipt.applied_model === attempt.model && original.receipt.applied_effort === attempt.effort
+    && original.receipt.policy_hash === policy.POLICY_HASH;
+}
+
+function ciNativeQuiescent(attempt) {
+  return ['launching', 'stopped', 'accepted', 'rejected'].includes(attempt.stage)
+    && (attempt.native_stopped === true || ciProcessIsGone(attempt.child_pid));
+}
+
 function reconcileCiReservation(lineage, ledger, stateRoot, key) {
   const attempt = ledger.attempts.at(-1);
   if (attempt?.status !== 'pending') return;
-  if (!ciOwnerIsGone(attempt.owner) || (attempt.stage !== 'reserved'
-      && !(attempt.stage === 'rejected' && (attempt.native_stopped || ciProcessIsGone(attempt.child_pid)))))
+  const preLaunch = attempt.stage === 'reserved' && attempt.child_pid === undefined && attempt.native_stopped === undefined;
+  if (!ciOwnerIsGone(attempt.owner) || (!preLaunch && !ciNativeQuiescent(attempt)))
     fail('REPAIR_PUBLICATION_PENDING', 'original CI reservation may still launch or publish');
   const directory = privateDirectory(stateRoot, 'candidates');
   for (const name of fs.readdirSync(directory)) {
     if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
-    if (readSealed(path.join(directory, name), key)?.dispatch_id === attempt.dispatch_id)
-      fail('REPAIR_PUBLICATION_PENDING', 'original CI candidate requires finalization recovery');
+    const candidate = readSealed(path.join(directory, name), key);
+    if (candidate?.dispatch_id === attempt.dispatch_id)
+      throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'original CI candidate requires finalization recovery', candidate);
+  }
+  const recorder = ciRecorder(attempt);
+  const boundary = recorder.getReservation(attempt.dispatch_id);
+  if (!preLaunch && !boundary)
+    fail('MISSING_RECEIPT', 'interrupted native CI dispatch has no original boundary reservation');
+  if (boundary?.recorded || attempt.receipt_sha256 !== undefined || attempt.stage === 'accepted') {
+    if (preLaunch) fail('CI_PREDECESSOR_INVALID', 'pre-launch CI reservation has a native receipt');
+    const original = authenticatedReceipt(recorder, attempt.dispatch_id, 'ci-fix');
+    if (!ciReceiptMatches(attempt, original)
+        || (attempt.receipt_sha256 !== undefined && attempt.receipt_sha256 !== original.digest))
+      fail('CI_PREDECESSOR_INVALID', 'interrupted CI receipt differs from the original reservation');
+    attempt.receipt_sha256 = original.digest;
   }
   attempt.status = 'abandoned';
   lineage.write(ledger);
+}
+
+function ciAttemptCharged(attempt) {
+  return attempt.status !== 'abandoned' || attempt.stage !== 'reserved';
 }
 
 function ciJournal(graphDir, ticket) {
@@ -2711,15 +2781,11 @@ function ciHasJournalPrefix(journal, pin) {
 }
 
 function ciPriorReceipt(attempt, stateRoot, key, { scope, historical = false }) {
-  if (!fs.lstatSync(attempt.receipt_store, { throwIfNoEntry: false })?.isDirectory()
-      || fs.realpathSync(attempt.receipt_store) !== attempt.receipt_store)
-    fail('MISSING_RECEIPT', 'original CI predecessor store is missing or moved');
-  const recorder = createDurableRecorder(attempt.receipt_store);
+  const recorder = ciRecorder(attempt);
   const original = authenticatedReceipt(recorder, attempt.dispatch_id, 'ci-fix');
   if (!historical && recorder.isConsumed(attempt.dispatch_id))
     fail('UNVERIFIED_RECEIPT', 'original CI predecessor was already consumed');
-  if (original.digest !== attempt.receipt_sha256 || original.receipt.applied_model !== attempt.model
-      || original.receipt.applied_effort !== attempt.effort || original.receipt.policy_hash !== policy.POLICY_HASH)
+  if (original.digest !== attempt.receipt_sha256 || !ciReceiptMatches(attempt, original))
     fail('CI_PREDECESSOR_INVALID', 'original CI receipt differs from the sealed applied attempt');
   if (attempt.candidate_id) {
     const candidate = readSealed(candidateFile(stateRoot, attempt.candidate_id), key);
@@ -2744,13 +2810,13 @@ function ciPriorReceipt(attempt, stateRoot, key, { scope, historical = false }) 
 function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot, key) {
   const failure = subject.failure;
   const attempts = ledger.attempts;
+  const charged = attempts.filter(ciAttemptCharged);
   if (attempts.some(attempt => !ciHasJournalPrefix(journal, attempt.journal)))
     fail('CI_PREDECESSOR_INVALID', 'original CI journal prefix is missing or changed');
-  if (attempts.some(attempt => !(attempt.status === 'abandoned' && attempt.stage === 'reserved')
-      && (attempt.failure.check_run_id === failure.check_run_id || attempt.failure.job_id === failure.job_id)))
+  if (charged.some(attempt => attempt.failure.check_run_id === failure.check_run_id || attempt.failure.job_id === failure.job_id))
     return { outcome: 'already_observed', signature: failure.signature };
   const boundary = attempts.findLastIndex(attempt => canonical(ciAttemptScope(ledger, attempt)) !== canonical(lineage.scope));
-  const current = attempts.slice(boundary + 1).filter(attempt => !(attempt.status === 'abandoned' && attempt.stage === 'reserved'));
+  const current = attempts.slice(boundary + 1).filter(ciAttemptCharged);
   const previous = current.at(-1);
   const proof = current.filter(attempt => attempt.status === 'confirmed');
   const previousFailure = previous?.failure;
@@ -2794,7 +2860,7 @@ function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot,
   const otherAttempts = journal.rows.filter(({ row }) => (row.pr == null || row.pr === subject.pr)
     && (row.event === 'remedy_dispatch' || (row.event === 'attempt' && row.outcome !== 'flake'
       && !attempts.some(attempt => attempt.dispatch_id === row.dispatch_id)))).length;
-  if (attempts.length + otherAttempts >= Math.min(64, configuration.max_attempts))
+  if (attempts.length >= 64 || charged.length + otherAttempts >= Math.min(64, configuration.max_attempts))
     return { ...result, outcome: 'escalate', reason: 'CI repair attempt budget exhausted' };
   if (previous?.outcome === 'escalate') return { ...result, outcome: 'escalate', reason: 'prior native CI repair escalated' };
   const transitioned = adjacent && subject.head !== previous.head && failure.run_id !== previousFailure.run_id;
@@ -2828,6 +2894,8 @@ function inspectCi(options, scope, selector, priorSubject, locked = false) {
   try {
     const journal = ciJournal(selector.graphDir, selector.ticket);
     const ledger = lineage.read();
+    const prior = ciAttemptScope(ledger, ledger.attempts.at(-1));
+    if (prior.base !== subject.base) proveCiRetarget(options, selector, subject, prior);
     reconcileCiReservation(lineage, ledger, stateRoot, key);
     const decision = ciDecision(subject, lineage, ledger, journal, projectConfiguration.config, stateRoot, key);
     return { selector, subject, lineage, ledger, journal, decision, stateRoot, key, epic,
@@ -2860,6 +2928,23 @@ function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key) {
     Object.assign(attempt, result);
     lineage.write(ledger);
   } finally { lock.release(); }
+}
+
+function ciCandidateReservation(lineage, ledger, candidate, original) {
+  const reservation = ledger.attempts.find(row => row.dispatch_id === candidate.dispatch_id);
+  const subject = candidate.ci_subject.prepared;
+  const { text: _text, ...failure } = subject.failure;
+  if (!reservation || !['pending', 'confirmed'].includes(reservation.status)
+      || (reservation.status === 'pending' && reservation !== ledger.attempts.at(-1))
+      || candidate.worktree !== subject.worktree || candidate.branch !== subject.branch || candidate.ticket !== subject.ticket
+      || candidate.expected_head !== subject.head || candidate.expected_base !== subject.base_head
+      || candidate.plan_sha256 !== subject.plan_sha256 || candidate.graph_sha256 !== subject.graph_sha256
+      || canonical(ciAttemptScope(ledger, reservation)) !== canonical(lineage.scope)
+      || reservation.receipt_store !== candidate.receipt_store || reservation.head !== candidate.expected_head
+      || canonical(reservation.failure) !== canonical(failure)
+      || reservation.receipt_sha256 !== original.digest || !ciReceiptMatches(reservation, original))
+    fail('CI_PREDECESSOR_INVALID', 'CI candidate differs from its protected reservation');
+  return reservation;
 }
 
 function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
@@ -2941,16 +3026,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
       fail('REPAIR_PUBLICATION_PENDING', 'original CI publication custody changed');
     const lineage = ciLineage(stateRoot, subject.prepared, key);
     const ledger = lineage.read();
-    const reservation = ledger.attempts.find(row => row.dispatch_id === candidate.dispatch_id);
-    const { text: _text, ...failure } = subject.prepared.failure;
-    if (!reservation || !['pending', 'confirmed'].includes(reservation.status)
-        || canonical(ciAttemptScope(ledger, reservation)) !== canonical(lineage.scope)
-        || reservation.receipt_store !== candidate.receipt_store || reservation.head !== candidate.expected_head
-        || canonical(reservation.failure) !== canonical(failure)
-        || reservation.receipt_sha256 !== original.digest
-        || original.receipt.applied_model !== reservation.model || original.receipt.applied_effort !== reservation.effort)
-      fail('CI_PREDECESSOR_INVALID', 'signed CI publication differs from its protected reservation');
-    const livePrepared = { commit: candidateCommit(candidate), baseRef: candidate.base_ref, repo: subject.prepared.repo };
+    const reservation = ciCandidateReservation(lineage, ledger, candidate, original);
     const target = 'refs/heads/' + candidate.branch;
     const run = options.execFileSync || execFileSync;
     const gitOptions = { cwd: root, env: scopeFreeEnv(), encoding: 'utf8', timeout: 120000 };
@@ -2962,17 +3038,8 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
     };
     let pushAttempts = pushes;
     try {
-      const checkPublishedPr = () => ciContext.recheckCodexPublication(subject.selector, subject.prepared, artifact.commit, options);
-      let publishedPr = false;
-      if (stored) {
-        try {
-          checkPublishedPr();
-          publishedPr = true;
-        } catch (error) {
-          if (status === 'confirmed') throw error;
-        }
-      }
-      if (!publishedPr) {
+      const publishedPr = () => ciContext.observeCodexPublication(subject.prepared, artifact.commit, options);
+      if (!stored || !publishedPr()) {
         if (status === 'confirmed' || pushAttempts >= 2 || reservation.status !== 'pending')
           fail('REPAIR_PUBLICATION_PENDING', 'original CI publication cannot spend another push');
         if (options.recorder.isConsumed(candidate.dispatch_id))
@@ -2989,9 +3056,12 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
         try { run('git', ['push', '--porcelain', '--force-with-lease=' + target + ':' + candidate.expected_head,
           'origin', artifact.commit + ':' + target], gitOptions); }
         catch (_) { /* @contract: Only independent remote and PR reads can confirm a push. */ }
-        repairLive(options, { ...livePrepared, commit: { ...livePrepared.commit, expectedHead: artifact.commit } },
-          subject.selector.pr, { stage: 'ci-post-push', staleHead: candidate.expected_head });
-        checkPublishedPr();
+        const delays = Array.isArray(options.repairLiveRetryDelaysMs)
+          ? options.repairLiveRetryDelaysMs : REPAIR_LIVE_RETRY_DELAYS_MS;
+        for (let attempt = 0; !publishedPr(); attempt++) {
+          if (attempt >= delays.length) fail('REPAIR_PUBLICATION_PENDING', 'signed CI push is not visible on the live PR');
+          pauseSync(options, delays[attempt]);
+        }
       }
       if (remoteHead() !== artifact.commit)
         fail('REPAIR_PUBLICATION_PENDING', 'live PR and remote branch disagree on the signed CI commit');
@@ -3599,6 +3669,17 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
           ? finishRepairRecovery(candidate, artifact, options, stateRoot, key, recorder)
           : candidate.expected_role === 'ci-fix' ? { publication: publishSignedCiRepair(candidateId, artifact,
             { ...options, recorder }, stateRoot, key) } : {}) });
+    }
+
+    if (candidate.expected_role === 'ci-fix') {
+      const lineage = ciLineage(stateRoot, candidate.ci_subject.prepared, key);
+      const lineageLock = lineage.lock();
+      try {
+        const reservation = ciCandidateReservation(lineage, lineage.read(), candidate, original);
+        if (recorder.storeDir !== reservation.receipt_store || reservation.status !== 'pending'
+            || !ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))
+          throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'original CI candidate is still fenced', candidate);
+      } finally { lineageLock.release(); }
     }
 
     const liveHead = git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
