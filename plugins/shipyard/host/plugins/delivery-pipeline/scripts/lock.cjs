@@ -448,6 +448,8 @@ const FETCH_OVERRIDES = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
 const LOCAL_UPLOAD_PACK = '--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack';
 const LOCAL_RECEIVE_PACK = '--receive-pack=git -c maintenance.auto=false -c gc.auto=0 -c receive.autogc=false receive-pack';
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PREFLIGHT_LOCK_HOLD = 'legacy preflight Git lock has only a UUID and no process-group custody. Exact repository intake and quiescence evidence is required';
 const nonce = () => crypto.randomBytes(24).toString('hex');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const gitHold = (message, code) => Object.assign(new Error(message), { status: GIT_HOLD, code });
@@ -541,15 +543,29 @@ function removeGitOwner(paths) {
   fs.rmSync(retired, { recursive: true });
 }
 
-function abandonedGitOwner(lock, generation) {
-  const owner = lock?.owner;
+function legacyPreflightOwner(owner) {
+  return supervisedGitOwner(owner) && owner.quiescent === false
+    && UUID.test(owner.token || '') && owner.group === undefined;
+}
+
+function ownerMatchesGeneration(owner, generation) {
   const active = generation.mode === 'active';
   return owner?.protocol === (active ? GIT_PROTOCOL : LEGACY_COMPATIBILITY)
-    && owner.generation === (active ? generation.generation : null)
-    && owner.quiescent === false && /^[0-9a-f]{64}$/.test(owner.token || '')
-    && Number.isSafeInteger(owner.pid) && owner.pid > 1
-    && Number.isSafeInteger(owner.group) && owner.group > 1 && owner.group !== owner.pid
-    && processAbsent(owner.pid) && processAbsent(owner.group) && processAbsent(-owner.group);
+    && owner.generation === (active ? generation.generation : null);
+}
+
+function abandonedGitOwner(lock, generation) {
+  const owner = lock?.owner;
+  if (!ownerMatchesGeneration(owner, generation) || owner.quiescent !== false
+      || !/^[0-9a-f]{64}$/.test(owner.token || '') || !Number.isSafeInteger(owner.pid) || owner.pid <= 1) return false;
+  if (!processAbsent(owner.pid) && !(owner.operation === 'preflight' && owner.abandoned === true)) return false;
+  if (owner.operation === 'preflight') {
+    // @invariant: the worker cannot start Git before this exact owner records group custody.
+    if (owner.group === null && owner.deadline === null) return true;
+    if (!Number.isSafeInteger(owner.deadline) || owner.deadline <= 0) return false;
+  }
+  return Number.isSafeInteger(owner.group) && owner.group > 1 && owner.group !== owner.pid
+    && processAbsent(owner.group) && processAbsent(-owner.group);
 }
 
 // @invariant: the control latch serializes the final lock identity check with acquisition and release.
@@ -576,8 +592,34 @@ function gitGuardStatus(repo, { recoverAbandoned = false, expectedLock } = {}) {
       if (retireGitLock(paths, lock)) lock = null;
       else throw gitHold('the Git lock changed during recovery');
     }
+    if (legacyPreflightOwner(lock?.owner)) lock.reason = PREFLIGHT_LOCK_HOLD;
     return { common: paths.common, ...generation, lock };
   });
+}
+
+function verifiedGitInventory(paths, generation, lock, verify) {
+  let observed;
+  try {
+    observed = typeof verify === 'function'
+      ? verify(Object.freeze({ common: paths.common, generation, legacyLock: lock?.identity ?? null }))
+      : null;
+  } catch {
+    throw gitHold('repository-wide intake or legacy quiescence verification failed');
+  }
+  if (observed?.common !== paths.common || observed?.generation !== generation || observed?.intakeClosed !== true
+      || observed?.inventoryComplete !== true || observed?.legacyLock !== (lock?.identity ?? null)
+      || !Array.isArray(observed?.processes)) {
+    throw gitHold('repository-wide intake fence or legacy inventory is unverified');
+  }
+  if (!observed.processes.every(entry => Number.isSafeInteger(entry?.pid) && entry.pid > 1
+      && Number.isSafeInteger(entry?.pgid) && entry.pgid > 1
+      && processAbsent(entry.pid) && processAbsent(-entry.pgid))) {
+    throw gitHold('a legacy writer or descendant may still act');
+  }
+  if (legacyPreflightOwner(lock?.owner) && !observed.processes.some(entry => entry.pid === lock.owner.pid)) {
+    throw gitHold(PREFLIGHT_LOCK_HOLD);
+  }
+  return observed;
 }
 
 function transitionGitGuard(repo, verify) {
@@ -586,7 +628,12 @@ function transitionGitGuard(repo, verify) {
     const current = readGitGeneration(paths);
     if (current.mode === 'active') {
       const lock = gitLockSnapshot(paths);
-      if (abandonedGitOwner(lock, current) && !retireGitLock(paths, lock)) {
+      let recover = abandonedGitOwner(lock, current);
+      if (legacyPreflightOwner(lock?.owner) && ownerMatchesGeneration(lock.owner, current) && typeof verify === 'function') {
+        verifiedGitInventory(paths, current.generation, lock, verify);
+        recover = true;
+      }
+      if (recover && !retireGitLock(paths, lock)) {
         throw gitHold('the Git lock changed during recovery');
       }
       return current;
@@ -600,31 +647,25 @@ function transitionGitGuard(repo, verify) {
       writeAtomic(paths.generation, JSON.stringify(held));
       return held;
     };
-    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true && !abandonedGitOwner(lock, current)) {
+    if (supervisedGitOwner(lock?.owner) && !legacyPreflightOwner(lock.owner)
+        && lock.owner.quiescent !== true && !abandonedGitOwner(lock, current)) {
       return hold('a guarded command has no quiescence receipt');
     }
     let observed;
     try {
-      observed = typeof verify === 'function'
-        ? verify(Object.freeze({ common: paths.common, generation, legacyLock: lock?.identity ?? null }))
-        : null;
-    } catch {
-      return hold('repository-wide intake or legacy quiescence verification failed');
+      observed = verifiedGitInventory(paths, generation, lock, verify);
+    } catch (error) {
+      if (legacyPreflightOwner(lock?.owner) && error.message !== PREFLIGHT_LOCK_HOLD) {
+        return hold(`${PREFLIGHT_LOCK_HOLD}. ${error.message}`);
+      }
+      return hold(error.message);
     }
-    if (observed?.common !== paths.common || observed?.generation !== generation || observed?.intakeClosed !== true
-        || observed?.inventoryComplete !== true || observed?.legacyLock !== (lock?.identity ?? null)
-        || !Array.isArray(observed?.processes)) {
-      return hold('repository-wide intake fence or legacy inventory is unverified');
-    }
-    if (!observed.processes.every(entry =>
-      Number.isSafeInteger(entry?.pid) && entry.pid > 1 && Number.isSafeInteger(entry?.pgid) && entry.pgid > 1
-        && processAbsent(entry.pid) && processAbsent(-entry.pgid))
-        || (lock?.owner && !supervisedGitOwner(lock.owner)
-            && (!Number.isSafeInteger(lock.owner.pid) || !processAbsent(lock.owner.pid)))) {
+    if (lock?.owner && !supervisedGitOwner(lock.owner)
+        && (!Number.isSafeInteger(lock.owner.pid) || !processAbsent(lock.owner.pid))) {
       return hold('a legacy writer or descendant may still act');
     }
-    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true && !abandonedGitOwner(lock, current)) {
-      return hold('the guarded supervisor or worker group may still act');
+    if (legacyPreflightOwner(lock?.owner) && !ownerMatchesGeneration(lock.owner, current)) {
+      return hold(PREFLIGHT_LOCK_HOLD);
     }
     if (lock ? !retireGitLock(paths, lock) : gitLockSnapshot(paths)) {
       return hold('the legacy lock changed during verification');
@@ -638,30 +679,35 @@ function transitionGitGuard(repo, verify) {
   });
 }
 
+function tryAcquireGitOwner(paths, owner) {
+  const generation = readGitGeneration(paths);
+  if (generation.mode === 'migrating') {
+    throw gitHold(generation.reason || 'Git guard cutover is on hold', 'GIT_GUARD_HELD');
+  }
+  if (owner.reservation && generation.mode !== 'active') {
+    throw gitHold('an authenticated Git effect requires the active repository guard generation');
+  }
+  const current = gitLockSnapshot(paths);
+  if (current) {
+    if (legacyPreflightOwner(current.owner)) throw gitHold(PREFLIGHT_LOCK_HOLD, 'GIT_GUARD_HELD');
+    const receipted = generation.mode === 'active' && current.owner?.protocol === GIT_PROTOCOL
+      && current.owner.quiescent === true && current.owner.generation === generation.generation;
+    if ((!receipted && !abandonedGitOwner(current, generation)) || !retireGitLock(paths, current)) return false;
+  }
+  owner.protocol = generation.mode === 'active' ? GIT_PROTOCOL : LEGACY_COMPATIBILITY;
+  owner.generation = generation.generation;
+  fs.mkdirSync(paths.lock, { mode: 0o700 });
+  writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
+  return true;
+}
+
 // @invariant: only the supervisor observing process exit, closed output and an empty group may record quiescence.
 async function acquireGitOwner(paths, owner, cancelled) {
   const deadline = Date.now() + waitMs();
   do {
     if (cancelled()) return false;
     try {
-      const acquired = withGitLatch(paths, () => {
-        const generation = readGitGeneration(paths);
-        if (generation.mode === 'migrating') throw gitHold('Git guard cutover is on hold');
-        if (owner.reservation && generation.mode !== 'active') {
-          throw gitHold('an authenticated Git effect requires the active repository guard generation');
-        }
-        const current = gitLockSnapshot(paths);
-        if (current) {
-          const receipted = generation.mode === 'active' && current.owner?.protocol === GIT_PROTOCOL
-            && current.owner.quiescent === true && current.owner.generation === generation.generation;
-          if ((!receipted && !abandonedGitOwner(current, generation)) || !retireGitLock(paths, current)) return false;
-        }
-        owner.protocol = generation.mode === 'active' ? GIT_PROTOCOL : LEGACY_COMPATIBILITY;
-        owner.generation = generation.generation;
-        fs.mkdirSync(paths.lock, { mode: 0o700 });
-        writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
-        return true;
-      });
+      const acquired = withGitLatch(paths, () => tryAcquireGitOwner(paths, owner));
       if (acquired) return true;
     } catch (error) {
       if (error.code !== 'GIT_CONTROL_BUSY') throw error;
@@ -687,6 +733,78 @@ async function updateGitOwner(paths, owner, release = false) {
       if (error.code !== 'GIT_CONTROL_BUSY' || Date.now() >= end) throw error;
       await delay(35);
     }
+  }
+}
+
+function currentPreflightOwner(paths, expected) {
+  const owner = gitLockSnapshot(paths)?.owner;
+  if (owner?.operation !== 'preflight' || owner.token !== expected.token || owner.pid !== expected.pid
+      || owner.protocol !== expected.protocol || owner.generation !== expected.generation
+      || owner.quiescent !== false || owner.abandoned) {
+    throw gitHold('preflight Git lock ownership changed', 'GIT_GUARD_HELD');
+  }
+  return owner;
+}
+
+function withPreflightGitLock(repo, common, action) {
+  const paths = gitPaths(repo);
+  const owner = { token: hash(nonce()), pid: process.pid, operation: 'preflight', group: null,
+    deadline: null, quiescent: false };
+  try {
+    if (paths.common !== common || !withGitLatch(paths, () => tryAcquireGitOwner(paths, owner))) {
+      throw gitHold('shared Git lifetime guard is held or unavailable', 'GIT_GUARD_HELD');
+    }
+  } catch (error) {
+    if (error.code === 'GIT_CONTROL_BUSY') error.code = 'GIT_GUARD_HELD';
+    throw error;
+  }
+  let uncertain = false;
+  try {
+    return action((args, { env, timeoutMs, maxBuffer }) => {
+      const deadline = Date.now() + timeoutMs;
+      const request = JSON.stringify({ common, owner, deadline });
+      const result = spawnSync(process.execPath, [__filename, 'git-preflight', repo, request, ...args],
+        { env, detached: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+          maxBuffer, timeout: timeoutMs + 1500, killSignal: 'SIGKILL' });
+      let report;
+      try {
+        if (result.status === 0 && !result.error) report = JSON.parse(result.stdout);
+      } catch {}
+      if (report?.ok === true) return report.stdout;
+      uncertain ||= report?.quiescent !== true || !Number.isInteger(report.status) || report.status === 0;
+      throw Object.assign(new Error(report?.error || 'preflight Git supervisor did not return a result'),
+        { code: report?.code || result.error?.code, uncertainGit: uncertain });
+    });
+  } finally {
+    withGitLatch(paths, () => {
+      const current = currentPreflightOwner(paths, owner);
+      if (uncertain) writeAtomic(ownerFile(paths.lock), JSON.stringify({ ...current, abandoned: true }));
+      else removeGitOwner(paths);
+    });
+  }
+}
+
+async function supervisePreflightGit(repo, { common, owner, deadline }, args) {
+  const paths = gitPaths(repo);
+  if (paths.common !== common) throw gitHold('preflight repository changed before Git registration');
+  try {
+    const stdout = await require('./run-controller.cjs').runEffectCommand('git', args, {
+      cwd: repo, deadline,
+      authorize: group => withGitLatch(paths, () => {
+        const current = currentPreflightOwner(paths, owner);
+        const generation = readGitGeneration(paths);
+        if (generation.mode === 'migrating' || !ownerMatchesGeneration(current, generation)
+            || processAbsent(current.pid) || Date.now() >= deadline
+            || current.group !== null && (!processAbsent(current.group) || !processAbsent(-current.group))) {
+          throw gitHold('preflight Git group cannot be registered');
+        }
+        writeAtomic(ownerFile(paths.lock), JSON.stringify({ ...current, group, deadline }));
+      }),
+    });
+    process.stdout.write(JSON.stringify({ ok: true, stdout }));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, code: error.code, status: error.status, quiescent: error.quiescent,
+      error: error.code === 'ETIMEDOUT' ? 'preflight Git command timed out' : error.stderr?.trim() || error.message }));
   }
 }
 
@@ -1217,7 +1335,7 @@ function gitFailure(error) {
 
 module.exports = {
   withLock, acquire, writeAtomic, lockDirFor, sleepSync, DEFAULT_TTL_MS, OWNERLESS_GRACE_MS,
-  gitGuardStatus, transitionGitGuard, runReservedGit, epicProcessLockDir,
+  gitGuardStatus, transitionGitGuard, runReservedGit, epicProcessLockDir, withPreflightGitLock,
 };
 
 if (require.main === module) {
@@ -1226,6 +1344,9 @@ if (require.main === module) {
   else {
     try {
       if (command === 'git-supervise') startGitSupervisor();
+      else if (command === 'git-preflight') {
+        supervisePreflightGit(repo, JSON.parse(argument), args).catch(error => { process.exitCode = gitFailure(error); });
+      }
       else if (command === 'git-run') {
         launchGitSupervisor(repo, argument, args).then(
           status => { process.exitCode = status; },

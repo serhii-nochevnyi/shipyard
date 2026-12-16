@@ -498,22 +498,24 @@ often it was right.
 Run `sentinel.cjs act <T> --action undraft --graph <graph>`. No agent or model is involved. It is a separate action
 because integration targets must have a current verdict and epic targets skip that gate.
 
-The trailer, written by `arch-review` through one script — never by hand:
+Publish the `merge-gate` status through the writer. For protected delivery or
+verified upgraded legacy, keep the same current `SHIPYARD_EPIC_BINDING` and
+reuse the exact `GRAPH`, `TICKET`, and native-admitted `DUTY` passed to the
+architecture review build. The native host settles that duty before returning
+the verdict. Use `REPO` and `PR` from the exact live PR subject reviewed by the
+host, including its head and base. The unbound form in `commands/deliver.md`
+applies only to a verified ordinary legacy PR with no epic binding.
 
-```bash
-node $SHIPYARD_ROOT/scripts/gate-trailer.cjs write <pr> --repo <owner/name> \
-     --arch-review conform --base-tree <base_tree> \
-     --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> \
-     --graph <graph> --ticket <T> --duty <id>
-node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action undraft --graph <graph>
+```text
+node $SHIPYARD_ROOT/scripts/gate-trailer.cjs write "$PR" --repo "$REPO" \
+     --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+     --graph "$GRAPH" --ticket "$TICKET" --duty "$DUTY"
+node $SHIPYARD_ROOT/scripts/sentinel.cjs act "$TICKET" --action undraft --graph "$GRAPH"
 ```
 
-`<base_tree>` is arch-review's own `base_tree:` output field, copied verbatim —
-all forty hex characters of the merge-base TREE that judge measured, reported
-beside its verdict (`references/arch-review.md`). Never a branch name and never
-an abbreviation: the writer refuses both, and nothing here computes a substitute,
-because a base_tree nobody measured is an assertion rather than a proof. It is
-optional to the script; copy the measured value for review telemetry.
+Copy `BASE_TREE` verbatim from the validated arch-review result's `base_tree` field. It
+contains all forty hex characters of the merge-base tree the judge measured
+(`references/arch-review.md`).
 
 The writer preserves retained reviews and publishes a status only after the
 current authenticated artifact is validated. Statuses and legacy trailers alone

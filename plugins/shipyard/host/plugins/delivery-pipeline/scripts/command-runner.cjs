@@ -112,6 +112,40 @@ function processAbsent(pid) {
   return false;
 }
 
+// @invariant: the watchdog survives both the waiter and the guarded process group.
+function armGroupDeadline(group, deadline) {
+  if (!Number.isSafeInteger(group) || group <= 1 || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {
+    return Promise.reject(deadlineError('process group registration'));
+  }
+  const monitor = `
+    const [group, deadline] = process.argv.slice(1).map(Number);
+    const processAbsent = ${processAbsent.toString()};
+    const groupAbsent = ${groupAbsent.toString()};
+    const poll = () => {
+      if (groupAbsent(group)) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        try { process.kill(-group, 'SIGKILL'); } catch {}
+        return;
+      }
+      setTimeout(poll, Math.min(50, remaining));
+    };
+    poll();
+    process.send('armed', () => { if (process.connected) process.disconnect(); });
+  `;
+  return new Promise((resolve, reject) => {
+    const watchdog = spawn(process.execPath, ['-e', monitor, String(group), String(deadline)],
+      { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    watchdog.once('error', reject);
+    watchdog.once('disconnect', () => reject(new Error('process group deadline monitor disconnected before arming')));
+    watchdog.once('message', message => {
+      if (message !== 'armed') return;
+      watchdog.unref();
+      resolve();
+    });
+  });
+}
+
 function scopedGroupFile(dir) {
   return path.join(dir, 'scoped-child.json');
 }
@@ -519,6 +553,7 @@ module.exports = {
   displayCommand,
   redact,
   runBounded,
+  armGroupDeadline,
   runScoped,
   isScopedChild,
   scopedChildActive,

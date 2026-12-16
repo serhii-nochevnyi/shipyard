@@ -56,7 +56,8 @@ const {
   authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding,
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
-const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent } = require('./run-controller.cjs');
+const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent,
+  reviewRequestIntent } = require('./run-controller.cjs');
 const { normalizeTicketId, projectPhaseDependencies, samePhase } = require('./phase-dependencies.cjs');
 const { matchPositiveTicketPr, sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { readLedger } = require('./pr-ledger.cjs');
@@ -758,12 +759,24 @@ function journal(rec, once = false) {
   }, { label: 'sentinel journal' });
 }
 
-function reviewIntent({ repo, number, headRefOid }) {
-  return `review-${digest([repo.toLowerCase(), number, headRefOid])}`;
+function currentReviewRequest(live, pr = live.number, head = live.headRefOid) {
+  let id = reviewRequestIntent(live.repo, pr, head);
+  const reconciled = new Set();
+  for (;;) {
+    const claim = controller.readEffect(owner, id).claim;
+    const proof = claim?.settlement;
+    if (proof?.disposition !== 'not_applied' || proof.evidence.reference !== 'review-rerequest-readback'
+        || !proof.evidence.steps || claim.operation.base !== live.baseRefName
+        || claim.operation.details.base_oid !== live.baseRefOid) return { id, claim, reconciled };
+    reconciled.add(id);
+    id = reviewRequestIntent(live.repo, pr, head, id);
+  }
 }
 
 async function rerequestReviewOnce(ticket, pr, head, repo, live) {
-  const intentId = reviewIntent({ repo: live.repo, number: pr, headRefOid: head });
+  let intentId;
+  let predecessor;
+  let reconciled = new Set();
   function current() {
     const row = exactPr(live.repo, pr);
     if (row.state !== 'OPEN' || row.headRefOid !== head
@@ -784,28 +797,34 @@ async function rerequestReviewOnce(ticket, pr, head, repo, live) {
   if (owner) {
     current();
     if (upgradedLegacy) effectAuthority(live, ticket);
-    const existing = controller.readEffect(owner, intentId).claim;
+    const { id, claim: existing, reconciled: prior } = currentReviewRequest(live, pr, head);
+    intentId = id;
+    reconciled = prior;
+    predecessor = [...prior].at(-1);
     if (existing && (existing.operation.base !== live.baseRefName
         || existing.operation.details.base_oid && existing.operation.details.base_oid !== live.baseRefOid)) {
       return { error: 'the existing review request names another PR base' };
     }
     if (existing?.status === 'settled') {
       const { disposition, evidence } = existing.settlement;
-      if (disposition !== 'applied' || !Array.isArray(evidence.reviewers) || !evidence.reviewers.length) {
-        return { error: 'the prior review request has no verified remote result' };
+      if (disposition === 'applied' && Array.isArray(evidence.reviewers) && evidence.reviewers.length) {
+        recordRequest(evidence.reviewers);
+        return { already: true, confirmed: true };
       }
-      recordRequest(evidence.reviewers);
-      return { already: true, confirmed: true };
+      return { error: 'the prior review request has no verified remote result' };
     }
     linked = existing?.status === 'linked';
-    if (!linked && attempts().length) return { error: 'an earlier review request has no protected receipt' };
+    if (linked && existing.epoch !== owner.epoch) return { error: 'the review request requires epic restart reconciliation' };
+    if (!linked && attempts().some(row => !reconciled.has(row.intent_id))) {
+      return { error: 'an earlier review request has no protected receipt' };
+    }
     if (!linked && !effectAttempt(intentId, effectTarget(live, ticket), {
       action: 'review-rerequest', head, base: live.baseRefName,
-      details: { ticket, base_oid: live.baseRefOid },
+      details: { ticket, base_oid: live.baseRefOid, ...(predecessor && { retry_of: predecessor }) },
     }, () => Boolean(current()))) return { error: 'the review request reservation changed' };
   } else assertLegacyPr(live, tickets[ticket]?.branch);
   const reserved = withLock(lockDirFor(ROOT), 'state', () => {
-    const prior = attempts();
+    const prior = attempts().filter(row => !reconciled.has(row.intent_id));
     if (prior.length) return linked ? null
       : { already: true, confirmed: prior.some(row => row.event === 'review_rerequest' && !row.error) };
     const write = () => fs.appendFileSync(JOURNAL, JSON.stringify({
@@ -820,6 +839,7 @@ async function rerequestReviewOnce(ticket, pr, head, repo, live) {
   }, { label: 'sentinel review rerequest' });
   if (reserved) return reserved;
   const args = [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo || live.repo)];
+  if (predecessor) args.push('--graph', GRAPH_DIR, '--effect', intentId);
   const env = { ...gitEnv, ...remoteContext.env, GH_HOST: 'github.com' };
   delete env.GH_REPO;
   let result = null;
@@ -2091,10 +2111,11 @@ async function mergeTicket(id, reconcileOnly) {
     unresolved = reviewState.unresolved_count;
   } catch { unresolved = null; }
   if (typeof unresolved !== 'number') return block('review threads unreadable — refusing to merge blind');
-  if (!dryRun && owner && controller.readEffect(owner, reviewIntent(live)).claim?.status === 'linked') {
+  if (!dryRun && owner && currentReviewRequest(live).claim?.status === 'linked') {
     const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live);
     return block(request.error ? `review re-request remains unresolved (${request.error})`
-      : `re-requested ${request.reviewers.join(', ')} on this head; waiting for review`);
+      : request.already ? 'review already requested on this head; waiting for review'
+        : `re-requested ${request.reviewers.join(', ')} on this head; waiting for review`);
   }
   if (pr.mergeStateStatus === 'BLOCKED') return block('GitHub reports the merge as BLOCKED (branch protection: a required review or check is missing)');
   if (reviewState.review_fresh === false) {
@@ -2514,7 +2535,9 @@ async function act(id, action) {
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
   }
   if (action === 'rerequest') {
-    if (owner && controller.readEffect(owner, reviewIntent(pr)).claim?.status === 'linked') {
+    const request = owner && currentReviewRequest(pr).claim;
+    if (request?.status === 'linked' || request?.settlement?.disposition === 'applied'
+        && request.settlement.evidence.reference === 'review-rerequest-readback') {
       return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
     }
     const review = settlement(pr.number, repo);

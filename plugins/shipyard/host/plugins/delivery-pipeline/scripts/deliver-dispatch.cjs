@@ -789,13 +789,13 @@ async function withStagedRunner(ctx, id, action, callback) {
     entry.progress ??= {};
     return callback(entry.progress, context);
   }, mutate);
-  const call = (file, args, { observe = false, readyPin } = {}) => {
+  const call = (file, args, { observe = false, readyPin, deadline } = {}) => {
     if (ctx.options.run) {
       if (readyPin) verifyAggregateSubmission(readyPin, ctx.step, ctx.env);
       view(() => {}, !observe);
       return ctx.step(file, args);
     }
-    return runEffectCommand(file, args, { cwd: ctx.worktree, env: ctx.env,
+    return runEffectCommand(file, args, { cwd: ctx.worktree, env: ctx.env, deadline,
       grant: { graphDir: ctx.graphDir, reference: ctx.reference, phase: ctx.phase, ticket: ctx.ticket, id, action, runner, observe, readyPin },
       authorize(group) {
         view(entry => { entry.runner.group = group; }, !observe);
@@ -1106,16 +1106,10 @@ function legacyPublication({ ticket, graphDir, worktree, input, options, reconci
     controller.reserveEffect(owner, { intentId: id, action, head: details.initial_head, base: baseOid, details,
       target: bindEffectTarget({ worktree, ticket, branch, managedWorktree: worktree }) });
   }
-  return withStagedRunner(ctx, id, action, async runner => {
-    const result = await advanceTicketPublication({
-      ctx, runner, id, details, graph, row, checkBase, currentHead, requireClean, runLocalGates, gate, script,
-      bodyFile, evidenceFile, projectRoot, reconcileOnly,
-    });
-    if (!reconcileOnly && !runner.settled && result.url) {
-      script('reviewers', ['reinit', String(result.pr), '--repo', repo.slug]);
-    }
-    return result;
-  });
+  return withStagedRunner(ctx, id, action, runner => advanceTicketPublication({
+    ctx, runner, id, details, graph, row, checkBase, currentHead, requireClean, runLocalGates, gate, script,
+    bodyFile, evidenceFile, projectRoot, reconcileOnly,
+  }));
 }
 
 function ticketPublication({ ticket, graphDir, worktree, input, options, reconcileOnly = false }) {
@@ -1242,6 +1236,14 @@ async function advanceTicketPublication({
   const result = pr => ({ ticket, intent: id, pr: pr.number, head: branch, base, url: pr.html_url, evidence: evidenceFile });
   const status = stage => ({ ticket, intent: id, stage, status: 'pending', pr: progress().pr || null });
   const canSubmit = !reconcileOnly && !settled && write((_progress, context) => context.mode === 'active');
+  const legacy = Boolean(ctx.ticket);
+  const verifyReviewerTarget = (pr, head) => {
+    checkBase();
+    if (matchingTicketPull(ctx, details, head)?.number !== pr.number
+        || !matchingLedger(graphDir, details, pr.number) || exactRemoteRef(step, branch) !== head) {
+      fail('PR_UNVERIFIED', 'reviewer initialization no longer matches the publication and ledger');
+    }
+  };
   checkBase();
   if (settled) {
     const facts = progress();
@@ -1249,6 +1251,28 @@ async function advanceTicketPublication({
     if (!pr || pr.number !== facts.pr || !matchingLedger(graphDir, details, pr.number)
         || exactRemoteRef(step, branch) !== facts.head) fail('PR_UNVERIFIED', 'settled publication no longer matches the live target and ledger');
     readBoundPublishArtifact(details, currentHead(), step, script, bodyFile, evidenceFile);
+    if (legacy && !facts.review?.complete) {
+      const action = 'legacy-publish-review';
+      const reviewId = action + '-' + digest([id, pr.number, facts.head, baseOid]);
+      const existing = ctx.controller.readEffect(ctx.owner, reviewId).claim;
+      if (!existing) {
+        if (reconcileOnly) return status('reviewer-reinit');
+        ctx.controller.reserveEffect(ctx.owner, { intentId: reviewId, action, head: facts.head, base: baseOid,
+          details: { ...details, publication: id, pr: pr.number, head: facts.head },
+          target: bindEffectTarget({ worktree: ctx.worktree, ticket, branch, pr: pr.number, managedWorktree: ctx.worktree }) });
+      }
+      return withStagedRunner(ctx, reviewId, action, async recovery => {
+        if (recovery.settled) return result(pr);
+        recovery.write(progress => { Object.assign(progress, { pr: pr.number, head: facts.head, ledger: true }); });
+        if (!await initializePublicationReview(ctx, recovery, reviewId, pr, !reconcileOnly)) return status('reviewer-reinit');
+        verifyReviewerTarget(pr, facts.head);
+        recovery.write((progress, authority) => {
+          progress.reinit = 'complete';
+          authority.settle({ pr: pr.number, head: facts.head, ledger: true, reviewers: true });
+        });
+        return result(pr);
+      });
+    }
     return result(pr);
   }
 
@@ -1409,28 +1433,27 @@ async function advanceTicketPublication({
     facts.ledger = true;
   });
 
-  if (ctx.ticket) {
-    if (reconcileOnly) return status('reviewer-reinit');
-    write((facts, authority) => authority.settle({ pr: facts.pr, head, ledger: true }));
-    return result(pr);
-  }
-
-  if (!progress().review?.complete) {
-    const recovering = Boolean(progress().reinit);
-    if (!canSubmit && !recovering) return status('reviewer-reinit');
-    if (canSubmit) write(facts => { facts.reinit = 'running'; }, true);
-    await call(process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr.number), ...repoArgs,
-      '--effect', id, '--graph', graphDir, ...(!canSubmit ? ['--observe'] : [])], { observe: !canSubmit });
-    if (!progress().review?.complete) {
-      if (!canSubmit) return status('reviewer-reinit');
-      fail('REVIEW_UNVERIFIED', 'reviewer reinit has no durable completion');
-    }
-  }
+  if (!await initializePublicationReview(ctx, runner, id, pr, canSubmit)) return status('reviewer-reinit');
+  if (legacy) verifyReviewerTarget(pr, head);
   write((facts, authority) => {
     facts.reinit = 'complete';
     authority.settle({ pr: pr.number, head, ledger: true, reviewers: true });
   });
   return result(pr);
+}
+
+async function initializePublicationReview(ctx, { progress, write, call }, id, pr, canSubmit) {
+  if (progress().review?.complete) return true;
+  if (!canSubmit && !progress().reinit) return false;
+  if (canSubmit) write(facts => { facts.reinit = 'running'; }, true);
+  await call(process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr.number), '--repo', ctx.repo.slug,
+    '--effect', id, '--graph', ctx.graphDir, ...(ctx.ticket ? ['--ticket', ctx.ticket] : []),
+    ...(!canSubmit ? ['--observe'] : [])], {
+    observe: !canSubmit, ...(ctx.ticket && { deadline: Date.now() + 5 * 60_000 }),
+  });
+  if (progress().review?.complete) return true;
+  if (!canSubmit) return false;
+  fail('REVIEW_UNVERIFIED', 'reviewer reinit has no durable completion');
 }
 
 function aggregateArgs(argv, options) {
@@ -1614,6 +1637,7 @@ async function aggregatePr(argv, options = {}) {
   }
   const moved = effect => effect.operation.details.base !== base || effect.operation.details.head !== head
     || effect.operation.details.baseOid !== baseOid;
+  const supersedes = (details, observed) => observed.head !== details.head || observed.baseOid !== details.baseOid;
   const heldReady = pending.find(effect => effect.operation.action === 'aggregate-ready'
     && (moved(effect) || effect.progress?.ready === 'blocked'));
   if (heldReady && action !== 'create') {
@@ -1622,42 +1646,87 @@ async function aggregatePr(argv, options = {}) {
       fail('PR_UNVERIFIED', 'ready requires the exact aggregate PR and its current head');
     }
     return withStagedRunner(ctx, heldReady.intent_id, 'aggregate-ready', runner =>
-      restoreDraft(details, runner));
+      advanceReadiness(details, runner));
   }
   if (heldReady || pending.some(moved)) fail('EFFECT_HELD', 'an outstanding aggregate effect binds a different or blocked revision');
 
-  async function restoreDraft(details, { write, call, progress, settled }) {
-    if (settled) fail('EFFECT_HELD', 'the outstanding ready reservation changed during reconciliation');
-    const submissionStarted = Boolean(progress().ready);
-    if (submissionStarted) write(facts => { facts.ready = 'blocked'; });
-    const observe = () => {
-      if (details.branch !== branch || details.base !== base || details.common !== repo.common
-          || details.repository !== repo.repository) fail('PR_UNVERIFIED', 'the aggregate identity changed during readiness');
-      const observed = { ...identity, head: exactRemoteRef(step, branch), baseOid: exactRemoteRef(step, base) };
-      return { observed, pr: live(observed, details.pr) };
+  function observeReadiness(details) {
+    const pinned = { ...details, ...identity, head: details.head, baseOid: details.baseOid };
+    try { return { observed: pinned, pr: live(pinned, details.pr) }; }
+    catch {
+      try {
+        const observed = { ...identity, head: exactRemoteRef(step, branch), baseOid: exactRemoteRef(step, base) };
+        if (!observed.head || !observed.baseOid) fail('REF_UNVERIFIED', 'origin has no verified aggregate revision');
+        return { observed, pr: live(observed, details.pr) };
+      } catch (error) {
+        fail('EFFECT_HELD', `aggregate readiness is pending until the exact revision can be verified: ${error.message}`);
+      }
+    }
+  }
+
+  async function advanceReadiness(details, { write, call, progress, settled }) {
+    if (details.branch !== branch || details.base !== base || details.common !== repo.common
+        || details.repository !== repo.repository) fail('PR_UNVERIFIED', 'the aggregate identity changed during readiness');
+    let { observed, pr } = observeReadiness(details);
+    if (settled) {
+      if (progress().ready === 'superseded') return print(pr, 'superseded');
+      if (supersedes(details, observed) || pr.draft) fail('PR_UNVERIFIED', 'the previously ready aggregate changed revision or draft state');
+      return print(pr, 'ready');
+    }
+    const canSubmit = action !== 'reconcile' && write((_facts, context) => context.mode === 'active');
+    const settleReady = () => {
+      write((facts, authority) => {
+        facts.pr = pr.number;
+        facts.draft = false;
+        authority.settle({ pr: pr.number, head: details.head, draft: false });
+      });
+      return { ...print(pr, 'ready'), head: details.head };
     };
-    try {
-      let { observed, pr } = observe();
-      if (!pr.draft && submissionStarted && action !== 'reconcile' && write((_facts, context) => context.mode === 'active')) {
+    const restoreDraft = async () => {
+      const submissionStarted = Boolean(progress().ready);
+      if (submissionStarted) write(facts => { facts.ready = 'blocked'; });
+      if (!pr.draft && submissionStarted && canSubmit) {
         let submissionError;
         try {
           await call('gh', ['pr', 'ready', String(details.pr), '--undo', ...repoArgs],
             { readyPin: { worktree, repo, details: observed, pr: details.pr, draft: false } });
         } catch (error) { submissionError = error; }
-        ({ observed, pr } = observe());
-        if (!pr.draft && submissionError) throw submissionError;
+        ({ observed, pr } = observeReadiness(details));
+        if (!supersedes(details, observed)) {
+          return pr.draft ? { ...print(pr, 'pending'), head: details.head } : settleReady();
+        }
+        if (!pr.draft && submissionError) {
+          fail('EFFECT_HELD', `aggregate readiness is blocked until an exact draft can be verified: ${submissionError.message}`);
+        }
       }
-      if (pr.draft) {
-        write((facts, authority) => {
-          facts.ready = 'superseded';
-          authority.settle({ pr: pr.number, head: observed.head, base_oid: observed.baseOid, draft: true, superseded: true }, 'not_applied');
-        });
-        return { ...print(pr, 'superseded'), head: observed.head };
-      }
-    } catch (error) {
-      fail('EFFECT_HELD', `aggregate readiness is blocked until an exact draft can be verified: ${error.message}`);
+      if (!pr.draft) fail('EFFECT_HELD', 'aggregate readiness is blocked until an exact draft can be verified');
+      write((facts, authority) => {
+        facts.ready = 'superseded';
+        authority.settle({ pr: pr.number, head: observed.head, base_oid: observed.baseOid, draft: true, superseded: true }, 'not_applied');
+      });
+      return { ...print(pr, 'superseded'), head: observed.head };
+    };
+    if (supersedes(details, observed)) return restoreDraft();
+    if (!pr.draft) return settleReady();
+    if (!canSubmit) return { ...print(pr, 'pending'), head: details.head };
+    aggregateReview(ctx, input, pr);
+    ({ observed, pr } = observeReadiness(details));
+    if (supersedes(details, observed)) return restoreDraft();
+    if (!pr.draft) return settleReady();
+
+    write(facts => { facts.ready = 'running'; }, true);
+    let submissionError;
+    try {
+      await call('gh', ['pr', 'ready', String(details.pr), ...repoArgs],
+        { readyPin: { worktree, repo, details: observed, pr: details.pr, draft: true } });
+    } catch (error) { submissionError = error; }
+    ({ observed, pr } = observeReadiness(details));
+    if (supersedes(details, observed)) return restoreDraft();
+    if (pr.draft) {
+      if (submissionError) throw submissionError;
+      fail('PR_UNVERIFIED', 'the ready operation has no verified live result');
     }
-    fail('EFFECT_HELD', 'aggregate readiness is blocked until an exact draft can be verified');
+    return settleReady();
   }
 
   async function createOrRecover() {
@@ -1755,44 +1824,7 @@ async function aggregatePr(argv, options = {}) {
   if (!ready.local) aggregateReview(ctx, input, pr);
   if (ready.claim) controller.linkEffect(owner, readyId, { resumeReserved: true });
   else reserveStaged(ctx, readyId, kind, targetFor(pr.number), { head, base, details });
-  return withStagedRunner(ctx, readyId, kind, async runner => {
-    const { write, call, settled, progress } = runner;
-    const readReady = () => live({ ...details, ...identity, head: details.head, baseOid: details.baseOid }, pr.number);
-    let current;
-    try { current = readReady(); }
-    catch (error) {
-      if (!settled && progress().ready) return restoreDraft(details, runner);
-      throw error;
-    }
-    if (settled) {
-      if (progress().ready === 'superseded') return print(current, 'superseded');
-      if (current.draft) fail('PR_UNVERIFIED', 'the previously ready aggregate is a draft again');
-      return print(current, 'ready');
-    }
-    if (current.draft) {
-      if (action === 'reconcile' || !write((_facts, context) => context.mode === 'active')) return print(current, 'pending');
-      aggregateReview(ctx, input, current);
-      current = readReady();
-      if (current.draft) {
-        write(facts => { facts.ready = 'running'; }, true);
-        let submissionError;
-        try {
-          await call('gh', ['pr', 'ready', String(current.number), ...repoArgs],
-            { readyPin: { worktree, repo, details: { ...identity, ...details }, pr: current.number, draft: true } });
-        } catch (error) { submissionError = error; }
-        try { current = readReady(); }
-        catch { return restoreDraft(details, runner); }
-        if (submissionError) throw submissionError;
-        if (current.draft) fail('PR_UNVERIFIED', 'the ready operation has no verified live result');
-      }
-    }
-    write((facts, authority) => {
-      facts.pr = current.number;
-      facts.draft = false;
-      authority.settle({ pr: current.number, head, draft: false });
-    });
-    return print(current, 'ready');
-  });
+  return withStagedRunner(ctx, readyId, kind, runner => advanceReadiness(details, runner));
 }
 
 function ensureLabel(step, label, description, repoArgs) {
@@ -2783,6 +2815,7 @@ module.exports = Object.freeze({
   buildCodexExecutorRequest,
   parseBuildArgs,
   build,
+  loadTicket,
   phaseNumber,
   sentinelRoundPrs,
   launch,

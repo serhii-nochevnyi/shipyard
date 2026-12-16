@@ -3,15 +3,15 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { gitGuardStatus, writeAtomic } = require('./lock.cjs');
+const { withPreflightGitLock } = require('./lock.cjs');
+const { timeoutFromEnv } = require('./command-runner.cjs');
 const { createRepositoryEffectStore } = require('./run-store.cjs');
 const { authorizeGuardRef, baseProtectedByOther, commonDirectory, repositoryAndRoot, reserveGuardRef, settleGuardRef,
   shellQuote, verifyGuard } = require('./epic-admission.cjs');
 
 const OUTPUT_MAX_BYTES = 256 * 1024;
-const FETCH_TIMEOUT_MS = 30000;
+const GIT_TIMEOUT_MS = 30_000;
 const BRANCH_RE = /^[A-Za-z0-9._/-]{1,240}$/;
 const FETCH_OVERRIDES = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
 const GIT_OVERRIDES = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false',
@@ -55,10 +55,14 @@ function withProcessGitControls(preflight, params) {
   }
 }
 
-function runGit(cwd, args, env = operationEnv(), { fetch = false, ...options } = {}) {
+function gitArgs(cwd, args, fetch) {
   const controls = fetch ? [...GIT_OVERRIDES, ...FETCH_OVERRIDES] : GIT_OVERRIDES;
-  return execFileSync('git', ['-C', cwd, ...controls.flatMap(value => ['-c', value]), ...args],
-    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: OUTPUT_MAX_BYTES, ...options });
+  return ['-C', cwd, ...controls.flatMap(value => ['-c', value]), ...args];
+}
+
+function runGit(cwd, args, env = operationEnv(), { fetch = false } = {}) {
+  return execFileSync('git', gitArgs(cwd, args, fetch),
+    { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: OUTPUT_MAX_BYTES });
 }
 
 function git(cwd, args, env) {
@@ -99,17 +103,19 @@ function assertFetchControls(worktree, env) {
   }
 }
 
-function fetchBase(worktree, base, destination, env, target, retry) {
+function fetchBase(worktree, base, destination, env, target, retry, writeGit) {
   assertFetchControls(worktree, env);
+  const timeoutMs = timeoutFromEnv('SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS', GIT_TIMEOUT_MS, GIT_TIMEOUT_MS);
   const transport = target.slug ? [] : ['--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack'];
   try {
-    runGit(worktree, ['fetch', '--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
+    writeGit(['fetch', '--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
       '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', ...transport,
-      'origin', `refs/heads/${base}:${destination}`], env, { fetch: true, timeout: FETCH_TIMEOUT_MS, killSignal: 'SIGKILL' });
+      'origin', `refs/heads/${base}:${destination}`], { fetch: true, timeoutMs });
   } catch (error) {
-    const failure = new Error(`sentinel-preflight: fetch of ${base} from origin failed; retry through ${retry}`);
+    const outcome = error.code === 'ETIMEDOUT' ? 'timed out' : 'failed';
+    const failure = new Error(`sentinel-preflight: fetch of ${base} from origin ${outcome}. Retry through ${retry}`);
     failure.code = 'BASE_FETCH_FAILED';
-    failure.uncertainGit = error.signal || (error.code && error.status == null);
+    failure.uncertainGit = error.uncertainGit;
     throw failure;
   }
 }
@@ -119,9 +125,9 @@ function exactRefOid(worktree, ref, env) {
     .split('\n').find(line => line.startsWith(ref + ' '))?.slice(ref.length + 1) ?? null;
 }
 
-function fetchGuardedBase(worktree, base, scratch, pin, env, target, retry) {
+function fetchGuardedBase(worktree, base, scratch, pin, env, target, retry, writeGit) {
   if (exactRefOid(worktree, scratch, env) !== null) refuse('the reserved fetch ref already exists');
-  fetchBase(worktree, base, scratch, env, target, retry);
+  fetchBase(worktree, base, scratch, env, target, retry, writeGit);
   const fetched = exactRefOid(worktree, scratch, env);
   try {
     if (fetched !== pin || tryRevParse(worktree, scratch, env) !== pin) {
@@ -129,12 +135,12 @@ function fetchGuardedBase(worktree, base, scratch, pin, env, target, retry) {
     }
     return fetched;
   } finally {
-    if (fetched) git(worktree, ['update-ref', '--no-deref', '-d', scratch, fetched], env);
+    if (fetched) writeGit(['update-ref', '--no-deref', '-d', scratch, fetched]);
   }
 }
 
 // @invariant: fast-forward a checked-out base with merge --ff-only, not update-ref, or the tree goes stale.
-function fastForward(worktree, base, targetOid, env, authorize, guardedRetry) {
+function fastForward(worktree, base, targetOid, env, authorize, guardedRetry, writeGit) {
   const recovery = legacy => guardedRetry ? `retry through ${guardedRetry}` : legacy;
   const local = tryRevParse(worktree, `refs/heads/${base}`, env);
   if (local === null || local === targetOid) return targetOid;
@@ -148,7 +154,7 @@ function fastForward(worktree, base, targetOid, env, authorize, guardedRetry) {
   authorize();
   if (currentBranch(worktree, env) === base) {
     try {
-      git(worktree, ['-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', '--no-edit', targetOid], env);
+      writeGit(['-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', '--no-edit', targetOid]);
     } catch {
       refuse(`checked-out local ${base} could not be fast-forwarded to ${targetOid}; `
         + recovery(`run: git -C ${worktree} merge --ff-only ${targetOid}`), 'BASE_DIVERGED');
@@ -159,7 +165,7 @@ function fastForward(worktree, base, targetOid, env, authorize, guardedRetry) {
     .includes(`branch refs/heads/${base}`);
   if (checkedOut) refuse('the base is checked out in another worktree' + (guardedRetry ? `; ${recovery('')}` : ''), 'BASE_DIVERGED');
   try {
-    git(worktree, ['update-ref', `refs/heads/${base}`, targetOid, local], env);
+    writeGit(['update-ref', `refs/heads/${base}`, targetOid, local]);
   } catch {
     refuse(`local ${base} could not be fast-forwarded from ${local} to ${targetOid}; `
       + recovery(`run: git -C ${worktree} update-ref refs/heads/${base} ${targetOid} ${local}`), 'BASE_DIVERGED');
@@ -199,52 +205,6 @@ function runSync(projectRoot, graphDir, run, env) {
   } catch (error) {
     const detail = String(error && error.message ? error.message : error).trim().slice(0, 400);
     refuse(`state-sync failed${detail && typeof run === 'function' ? `: ${detail}` : ''}; run: (cd ${shellQuote(projectRoot)} && node ${shellQuote(scriptPath)} --graph ${shellQuote(graphDir)})`, 'STATE_SYNC_FAILED');
-  }
-}
-
-function gitLifetime(worktree, common, action) {
-  const before = gitGuardStatus(worktree, { recoverAbandoned: true });
-  if (before.common !== common || before.mode === 'migrating' || before.lock) {
-    refuse('shared Git lifetime guard is held or unavailable', 'GIT_GUARD_HELD');
-  }
-  const latch = path.join(common, 'shipyard-git.control');
-  const lock = path.join(common, 'shipyard-git.lock');
-  const ownerFile = path.join(lock, 'owner.json');
-  const owner = JSON.stringify({ protocol: before.protocol || 'shipyard.git-legacy-supervision.v1',
-    pid: process.pid, token: crypto.randomUUID(), generation: before.generation, quiescent: false });
-  const takeLatch = () => {
-    try { fs.mkdirSync(latch, { mode: 0o700 }); }
-    catch { refuse('shared Git lifetime guard is busy', 'GIT_GUARD_HELD'); }
-  };
-  takeLatch();
-  try {
-    const markerPath = path.join(common, 'shipyard-git.generation.json');
-    let marker = null;
-    try { marker = JSON.parse(fs.readFileSync(markerPath, 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if ((marker?.generation ?? null) !== before.generation || (marker?.mode ?? 'legacy') !== before.mode
-        || marker && (marker.common !== common || marker.verification !== before.verification)) {
-      refuse('shared Git lifetime guard changed', 'GIT_GUARD_HELD');
-    }
-    try { fs.mkdirSync(lock, { mode: 0o700 }); }
-    catch { refuse('shared Git lifetime guard is held', 'GIT_GUARD_HELD'); }
-    writeAtomic(ownerFile, owner);
-  } finally { fs.rmdirSync(latch); }
-  let uncertain = false;
-  try {
-    return action();
-  } catch (error) {
-    uncertain = Boolean(error.uncertainGit);
-    throw error;
-  } finally {
-    if (!uncertain) {
-      takeLatch();
-      try {
-        if (fs.readFileSync(ownerFile, 'utf8') !== owner) refuse('Git lifetime ownership changed', 'GIT_GUARD_HELD');
-        fs.unlinkSync(ownerFile);
-        fs.rmdirSync(lock);
-      } finally { fs.rmdirSync(latch); }
-    }
   }
 }
 
@@ -290,7 +250,9 @@ function authorizedBase(params, worktree, base, graphDir, env, member, guard, up
   let disposition = 'not_applied';
   try {
     if (guard) effect = reserveGuardRef(input, options);
-    return gitLifetime(worktree, target.common, () => {
+    return withPreflightGitLock(worktree, target.common, mutate => {
+      const writeGit = (args, { fetch = false, timeoutMs = GIT_TIMEOUT_MS } = {}) =>
+        mutate(gitArgs(worktree, args, fetch), { env, timeoutMs, maxBuffer: OUTPUT_MAX_BYTES });
       const current = authorizeCurrent();
       git(worktree, ['check-ref-format', `refs/heads/${base}`], env);
       const tracking = `refs/remotes/origin/${base}`;
@@ -298,19 +260,19 @@ function authorizedBase(params, worktree, base, graphDir, env, member, guard, up
       if (guard) {
         const previous = exactRefOid(worktree, tracking, env);
         try {
-          oid = fetchGuardedBase(worktree, base, `refs/shipyard/preflight/${effect}`, member.base_oid, env, current, retry);
+          oid = fetchGuardedBase(worktree, base, `refs/shipyard/preflight/${effect}`, member.base_oid, env, current, retry, writeGit);
         } catch (error) {
           if (error.uncertainGit) disposition = null;
           throw error;
         }
         authorizeCurrent();
         disposition = null;
-        git(worktree, ['update-ref', '--no-deref', tracking, oid, previous ?? '0'.repeat(oid.length)], env);
+        writeGit(['update-ref', '--no-deref', tracking, oid, previous ?? '0'.repeat(oid.length)]);
       } else {
-        fetchBase(worktree, base, tracking, env, current, retry);
+        fetchBase(worktree, base, tracking, env, current, retry, writeGit);
         oid = git(worktree, ['rev-parse', '--verify', `${tracking}^{commit}`], env);
       }
-      if (updateLocal) fastForward(worktree, base, oid, env, authorizeCurrent, guard ? retry : null);
+      if (updateLocal) fastForward(worktree, base, oid, env, authorizeCurrent, guard ? retry : null, writeGit);
       disposition = 'applied';
       return oid;
     });
