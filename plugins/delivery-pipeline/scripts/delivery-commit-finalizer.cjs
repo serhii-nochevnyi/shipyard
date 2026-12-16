@@ -248,7 +248,9 @@ function finalizeDeliveryCommit(options) {
   if (base !== expectedBase) fail('base differs from expectedBase');
   let ancestor;
   try {
-    ancestor = git(root, ['merge-base', base, head], env).trim();
+    const ancestryArgs = options.requireRawAncestry ? ['--no-replace-objects', 'merge-base'] : ['merge-base'];
+    const ancestryEnv = options.requireRawAncestry ? { ...env, GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' } : env;
+    ancestor = git(root, [...ancestryArgs, base, head], ancestryEnv).trim();
   } catch {
     fail('expectedBase is not an ancestor of HEAD');
   }

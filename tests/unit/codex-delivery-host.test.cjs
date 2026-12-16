@@ -2503,7 +2503,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
   const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
-    'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated'].includes(mutation);
+    'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only'].includes(mutation);
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
   const ciIntervening = ['ci-intervening-red-rerun', 'ci-intervening-forged-rerun'].includes(mutation);
   const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-stopped',
@@ -2540,7 +2540,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const parentBranch = 'ticket/T-38-03';
   const secondaryBranch = 'ticket/T-38-02';
   const chainDestination = mutation === 'ci-carrier-chain-to-live' ? 'ticket/T-38-01' : 'main';
-  let ciBaseHead, ciParentHead, ciCarrierHead, ciMergedCarrierHead;
+  let ciBaseHead, ciParentHead, ciCarrierHead, ciMergedCarrierHead, laterBase;
+  if (mutation === 'ci-stale-base-only' || mutation === 'ci-grafted-base') {
+    const tree = git(f.root, 'rev-parse', 'HEAD^{tree}');
+    laterBase = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', f.base, '-m', 'later CI base');
+    const parent = mutation === 'ci-stale-base-only' ? laterBase : f.base;
+    const head = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', parent, '-m', 'checked ticket head');
+    git(f.root, 'update-ref', 'HEAD', head);
+  }
   if (ciRetarget) {
     const tree = git(f.root, 'rev-parse', 'HEAD^{tree}');
     ciBaseHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', f.base, '-m', 'stack parent');
@@ -2894,6 +2901,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       if (mutation === 'ci-head') nativeRequest.context.expected_head = '0'.repeat(40);
     }
     const selected = policy.resolveDispatch({ runtime: 'codex', role: fixerRole });
+    let leaseNow = Date.now(), leaseController;
     const run = (request = nativeRequest) => {
       const executing = request.role === 'executor';
       const launchRole = executing ? policy.resolveDispatch({ runtime: 'codex', role: 'executor' }) : selected;
@@ -3053,6 +3061,15 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         return child;
       },
       };
+      if (mutation === 'ci-lease-expired-before-spawn' && !leaseController) {
+        leaseController = createRunController({ storeDir: path.join(f.storageRoot, 'ci-lease-controller'),
+          ownerId: 'ci-lease-fixture', leaseTtlMs: 1000, now: () => leaseNow });
+        leaseController.begin(createRunScope({ run_id: f.scope.run_id, repository_id: 'shipyard/test',
+          phase: f.scope.phase, ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai',
+          owner_id: 'ci-lease-fixture',
+          dispatch: { dispatch_id: 'ci-lease-initial', role: 'ci-fix', model: selected.model, effort: 'low' } }));
+        hostOptions.controller = leaseController;
+      }
       if (historicalRecovery === 'admitted' && launches > 0 && !executing) {
         hostOptions.finalizeCommit = () => { throw Object.assign(new Error('Fixture finalizer interruption'), { code: 'SIGNING_FAILED' }); };
       }
@@ -3112,6 +3129,48 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         const { scope: _scope, graph_dir: _graph, ...request } = built;
         return request;
       };
+      if (mutation === 'ci-lease-expired-before-spawn') {
+        onRead = () => {
+          const directory = path.join(stateRoot(f), 'ci-lineage');
+          if (fs.existsSync(directory) && fs.readdirSync(directory).some(name => name.endsWith('.json'))
+              && readLineage().ledger.attempts.at(-1)?.stage === 'reserved') {
+            leaseNow += 2000;
+            onRead = null;
+          }
+        };
+        await assert.rejects(run, { code: 'LEASE_EXPIRED' });
+        assert.equal(launches, 0);
+        const { file, ledger } = readLineage();
+        const [attempt] = ledger.attempts;
+        assert.equal(attempt.status, 'pending');
+        assert.equal(attempt.stage, 'reserved');
+        assert.equal(attempt.child_pid, undefined);
+        assert.equal(createDurableRecorder(attempt.receipt_store).getVerifiedRecord(attempt.dispatch_id), null);
+        const exited = spawnSync(process.execPath, ['-e', '']);
+        assert.equal(exited.status, 0);
+        attempt.owner.pid = exited.pid;
+        sealRecord(f, file, ledger);
+        const retry = await run(buildCurrentCiRequest());
+        assert.equal(retry.publication.status, 'confirmed');
+        assert.equal(readLineage().ledger.attempts[0].status, 'abandoned');
+        assert.equal(launches, 1);
+        assert.equal(pushes, 1);
+        return;
+      }
+      if (mutation === 'ci-grafted-base') {
+        f.base = laterBase;
+        git(f.root, 'update-ref', 'refs/heads/main', f.base);
+        assert.throws(() => git(f.root, 'merge-base', '--is-ancestor', f.base, publishedHead));
+        const graft = path.join(f.root, '.git', 'info', 'grafts');
+        fs.writeFileSync(graft, publishedHead + ' ' + f.base + '\n');
+        assert.equal(git(f.root, '-c', 'advice.graftFileDeprecated=false', 'merge-base', f.base, publishedHead), f.base);
+        const result = await run(buildCurrentCiRequest());
+        assert.equal(result.status, 'base_refresh');
+        assert.equal(launches, 0);
+        const directory = path.join(stateRoot(f), 'ci-lineage');
+        assert.deepEqual(fs.readdirSync(directory).filter(name => name.endsWith('.json')), []);
+        return;
+      }
       if (ciSpawnFailure) {
         await assert.rejects(run, { code: 'RUNTIME_UNAVAILABLE' });
         const { file, ledger } = readLineage();
@@ -3259,10 +3318,19 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             assert.equal(launches, 1);
             assert.equal(pushes, 0);
           };
+          const originalPlan = fs.readFileSync(f.plan);
           approvedPlan(f, []);
           await stillPending();
           approvedPlan(f, ['node check.cjs']);
           fs.appendFileSync(f.plan, '\nSuperseding approved PLAN.\n');
+          if (mutation === 'ci-stale-base-only') {
+            fs.writeFileSync(f.plan, originalPlan);
+            assert.notEqual(f.base, laterBase);
+            f.base = laterBase;
+            git(f.root, 'update-ref', 'refs/heads/main', f.base);
+            git(f.root, 'merge-base', '--is-ancestor', f.base, candidate.expected_head);
+            assert.equal(candidate.expected_head, git(f.root, 'rev-parse', 'HEAD'));
+          }
           const planDigest = crypto.createHash('sha256').update(fs.readFileSync(f.plan)).digest('hex');
           if (mutation === 'ci-stale-candidate') {
             const alternateFile = path.join(f.root, '.git', 'objects', 'info', 'alternates');
@@ -6162,8 +6230,8 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-carrier-diverged', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
   'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
   'ci-lineage-reservation', 'ci-lineage-launch',
-  'ci-abandoned-reservation', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
-  'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated',
+  'ci-abandoned-reservation', 'ci-lease-expired-before-spawn', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
+  'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only', 'ci-grafted-base',
   'ci-interrupted-after-spawn', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
