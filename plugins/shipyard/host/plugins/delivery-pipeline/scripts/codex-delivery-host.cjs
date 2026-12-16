@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodexStream, probeCodexRuntime } =
   require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
-const { repoRootOf, resolveBaseRef } = require('./graph-dir.cjs');
+const { repoRootOf, resolveBaseRef, resolveOriginRef } = require('./graph-dir.cjs');
 const { mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
 const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
@@ -222,18 +222,21 @@ function graphSnapshot(file, ticket) {
     sha256: crypto.createHash('sha256').update(raw).digest('hex') });
 }
 
-function effectiveBaseRef(worktree, file, ticket, snapshot, ci) {
+function deliveryBoard(file) {
   const boardFile = path.join(path.dirname(file), 'delivery-state.json');
-  let board;
   try {
     const stat = fs.lstatSync(boardFile);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_GRAPH_BYTES) {
       throw new Error('canonical delivery board must be a bounded real file');
     }
-    board = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+    const raw = fs.readFileSync(boardFile);
+    return { board: JSON.parse(raw), digest: sha256(raw) };
   } catch (error) {
     fail('BOARD_UNAVAILABLE', 'cannot read canonical delivery board: ' + error.message);
   }
+}
+
+function effectiveBaseRef(worktree, file, ticket, snapshot, ci, board = deliveryBoard(file).board) {
   const row = snapshot.row;
   const live = board && board[ticket];
   if (!object(live) || live.branch !== row.branch || typeof live.base !== 'string' || !live.base.trim()) {
@@ -336,7 +339,7 @@ function fsyncDirectory(directory) {
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-function atomicWrite(file, value, { exclusive }) {
+function atomicWrite(file, value, { exclusive, beforeReplace }) {
   const temp = `${file}.${process.pid}.${crypto.randomBytes(12).toString('hex')}.tmp`;
   let fd;
   try {
@@ -349,6 +352,7 @@ function atomicWrite(file, value, { exclusive }) {
       try { fs.linkSync(temp, file); }
       catch (error) { if (error.code === 'EEXIST') return false; throw error; }
     } else {
+      beforeReplace?.();
       fs.renameSync(temp, file);
     }
     fsyncDirectory(path.dirname(file));
@@ -2652,21 +2656,32 @@ function ciLineage(stateRoot, subject, key, epic) {
   const file = path.join(directory, name + '.json');
   const read = () => {
     const ledger = readSealed(file, key);
-    if (!ledger) return { scope, epic, attempts: [] };
+    if (!ledger) return { scope, ...(epic === undefined ? {} : { epic }), attempts: [] };
     if (!object(ledger.scope) || canonical(stableScope(ledger.scope)) !== canonical(stableScope(scope))
         || (epic !== undefined && ledger.epic !== undefined && epic !== ledger.epic)
         || !Array.isArray(ledger.attempts) || ledger.attempts.length > 64)
       fail('CI_PREDECESSOR_INVALID', 'protected CI lineage differs from canonical repository, epic, ticket or PR');
     return ledger;
   };
+  // @invariant: the atomic ledger replacement rechecks the revision and owner token after remote reads.
   return { read, scope,
-    lock() {
-      const owned = acquireLock(privateDirectory(stateRoot, 'ci-lineage-locks'), name, { waitMs: 0 });
+    transaction(expected, update) {
+      const owned = acquireLock(privateDirectory(stateRoot, 'ci-lineage-locks'), name, { waitMs: 0, requireDeadOwner: true });
       if (!owned) fail('REPAIR_PUBLICATION_PENDING', 'another host owns the CI repair lineage');
-      return owned;
-    },
-    write(ledger) {
-      atomicWrite(file, JSON.stringify(seal(ledger, key)) + '\n', { exclusive: false });
+      try {
+        const ledger = read();
+        const revision = canonical(ledger);
+        if (expected && canonical(expected) !== revision)
+          fail('REPAIR_PUBLICATION_PENDING', 'CI repair lineage changed during verification');
+        const write = recheck => {
+          atomicWrite(file, JSON.stringify(seal(ledger, key)) + '\n', { exclusive: false, beforeReplace() {
+            recheck?.();
+            if (!owned.isOwner() || canonical(read()) !== revision)
+              fail('REPAIR_PUBLICATION_PENDING', 'CI repair lineage changed before replacement');
+          } });
+        };
+        return update(ledger, write);
+      } finally { owned.release(); }
     },
   };
 }
@@ -2779,7 +2794,7 @@ function ciNativeQuiescent(attempt) {
     && (attempt.native_stopped === true || ciProcessIsGone(attempt.child_pid));
 }
 
-function reconcileCiReservation(lineage, ledger, stateRoot, key) {
+function reconcileCiReservation(ledger, stateRoot, key, write) {
   const attempt = ledger.attempts.at(-1);
   if (attempt?.status !== 'pending') return;
   const preLaunch = attempt.stage === 'reserved' && attempt.child_pid === undefined && attempt.native_stopped === undefined;
@@ -2805,7 +2820,7 @@ function reconcileCiReservation(lineage, ledger, stateRoot, key) {
     attempt.receipt_sha256 = original.digest;
   }
   attempt.status = 'abandoned';
-  lineage.write(ledger);
+  write();
 }
 
 function ciAttemptCharged(attempt) {
@@ -2927,32 +2942,71 @@ function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot,
   return { ...result, outcome: signatureState, signatureState };
 }
 
-function inspectCi(options, scope, selector, priorSubject, locked = false) {
+function pinCiBase(options, selector, subject, prior) {
   const graph = path.join(selector.graphDir, 'tickets.json');
-  const snapshot = graphSnapshot(graph, scope.ticket);
-  const subject = priorSubject || ciContext.prepareCodex(selector, options);
-  const loaded = loadConfig(scope.worktree, { runtime: 'codex', env: options.env || process.env, routed: true });
+  const { worktree, ticket, head, branch, base_head } = subject;
+  const snapshot = graphSnapshot(graph, ticket);
+  const { board, digest } = deliveryBoard(graph);
+  effectiveBaseRef(worktree, graph, ticket, snapshot, { options, selector, subject, prior }, board);
+  const selectedRef = () => {
+    const remote = resolveOriginRef(worktree, subject.base);
+    if (remote) return 'refs/remotes/' + remote;
+    return subject.base.startsWith('refs/heads/') ? subject.base : 'refs/heads/' + subject.base;
+  };
+  const baseRef = selectedRef();
+  return () => {
+    if (subject.graph_sha256 !== graphSnapshot(graph, ticket).sha256
+        || digest !== deliveryBoard(graph).digest
+        || subject.plan_sha256 !== planSnapshot(graph, snapshot.row).sha256
+        || baseRef !== selectedRef() || base_head !== git(worktree, ['rev-parse', '--verify', baseRef + '^{commit}'])
+        || head !== git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}'])
+        || branch !== git(worktree, ['symbolic-ref', '--short', 'HEAD']))
+      fail('CI_FIX_SUBJECT_CHANGED', 'CI head, base, graph, board or PLAN changed during verification');
+  };
+}
+
+function proveCiBase(options, selector, subject, prior) {
+  const recheck = pinCiBase(options, selector, subject, prior);
+  recheck();
+  let incorporated;
+  try {
+    git(subject.worktree, ['--no-replace-objects', 'merge-base', '--is-ancestor', subject.base_head, subject.head]);
+    incorporated = true;
+  } catch { incorporated = false; }
+  return { incorporated, recheck };
+}
+
+function ciConfiguration(options, selector) {
+  const loaded = loadConfig(selector.worktree, { runtime: 'codex', env: options.env || process.env, routed: true });
   if (!loaded.valid) fail('INVALID_CONFIG', 'CI repair configuration is invalid');
+  const project = loadConfig(path.resolve(selector.graphDir, '../..'));
+  if (!project.valid) fail('INVALID_CONFIG', 'CI attempt policy configuration is invalid');
+  return { max_attempts: project.config.max_attempts, plan_defect_signatures: project.config.plan_defect_signatures,
+    configuration: loaded.config.dispatch_context.configuration };
+}
+
+function inspectCi(options, scope, selector) {
+  const graph = path.join(selector.graphDir, 'tickets.json');
+  const subject = ciContext.prepareCodex(selector, options);
+  const snapshot = graphSnapshot(graph, scope.ticket);
+  const config = ciConfiguration(options, selector);
   const stateRoot = hostStateRoot(options, scope);
   const key = hostKey(stateRoot);
   const epic = snapshot.row.epic || subject.base;
   const lineage = ciLineage(stateRoot, subject, key, epic);
-  const projectConfiguration = loadConfig(path.resolve(selector.graphDir, '../..'));
-  if (!projectConfiguration.valid) fail('INVALID_CONFIG', 'CI attempt policy configuration is invalid');
-  const lock = locked ? null : lineage.lock();
-  try {
+  const observed = lineage.read();
+  const prior = ciAttemptScope(observed, observed.attempts.at(-1));
+  const proof = proveCiBase(options, selector, subject, prior);
+  if (!proof.incorporated)
+    return { subject, decision: { outcome: 'base_refresh', base: subject.base, base_head: subject.base_head } };
+  const { ledger, journal } = lineage.transaction(observed, (ledger, write) => {
     const journal = ciJournal(selector.graphDir, selector.ticket);
-    const ledger = lineage.read();
-    const prior = ciAttemptScope(ledger, ledger.attempts.at(-1));
-    const baseRef = effectiveBaseRef(scope.worktree, graph, scope.ticket, snapshot, { options, selector, subject, prior });
-    if (subject.graph_sha256 !== snapshot.sha256
-        || subject.base_head !== git(scope.worktree, ['rev-parse', '--verify', baseRef + '^{commit}']))
-      fail('CI_FIX_SUBJECT_CHANGED', 'selected CI base or graph is outside the canonical ticket scope');
-    reconcileCiReservation(lineage, ledger, stateRoot, key);
-    const decision = ciDecision(subject, lineage, ledger, journal, projectConfiguration.config, stateRoot, key);
-    return { selector, subject, lineage, ledger, journal, decision, stateRoot, key, epic,
-      configuration: loaded.config.dispatch_context.configuration };
-  } finally { lock?.release(); }
+    proof.recheck();
+    reconcileCiReservation(ledger, stateRoot, key, () => write(proof.recheck));
+    return { ledger, journal };
+  });
+  const decision = ciDecision(subject, lineage, ledger, journal, config, stateRoot, key);
+  return { selector, subject, lineage, ledger, journal, decision, stateRoot, key, epic, prior, config };
 }
 
 function ciRung(decision) {
@@ -2966,12 +3020,12 @@ function ciOutcome(subject, decision) {
     ...(previous ? { previous_dispatch_id: previous.dispatch_id } : {}) };
 }
 
-function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key, launchOwner) {
+function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key, { launchOwner, expected, recheck } = {}) {
   const lineage = ciLineage(stateRoot, ciSubject.prepared, key);
-  const lock = lineage.lock();
-  try {
-    const ledger = lineage.read();
+  return lineage.transaction(expected, (ledger, write) => {
     const attempt = ledger.attempts.find(row => row.dispatch_id === dispatchId);
+    if (launchOwner && canonical(attempt?.owner || null) !== canonical(launchOwner))
+      fail('REPAIR_PUBLICATION_PENDING', 'CI repair reservation owner changed');
     if (attempt?.status === result.status && Object.entries(result).every(([name, value]) => attempt[name] === value)) return;
     if (attempt?.status !== 'pending' || attempt !== ledger.attempts.at(-1)
         || canonical(ciAttemptScope(ledger, attempt)) !== canonical(lineage.scope)
@@ -2979,14 +3033,14 @@ function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key, launch
       fail('CI_PREDECESSOR_INVALID', 'CI completion has no matching protected reservation');
     if (result.stage === 'not-spawned') {
       const boundary = ciRecorder(attempt).getReservation(dispatchId);
-      if (!launchOwner || canonical(attempt.owner) !== canonical(launchOwner) || attempt.stage !== 'launching'
+      if (!launchOwner || attempt.stage !== 'launching'
           || attempt.child_pid !== undefined || attempt.native_stopped !== undefined
           || attempt.receipt_sha256 !== undefined || !boundary || boundary.recorded)
         fail('CI_PREDECESSOR_INVALID', 'native spawn failure differs from its original CI reservation');
     }
     Object.assign(attempt, result);
-    lineage.write(ledger);
-  } finally { lock.release(); }
+    write(recheck);
+  });
 }
 
 function ciCandidateReservation(lineage, ledger, candidate, original, allowStale = false) {
@@ -3008,48 +3062,58 @@ function ciCandidateReservation(lineage, ledger, candidate, original, allowStale
 }
 
 function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
-  ciContext.recheckCodex(observed.selector, observed.subject, options);
-  const lock = observed.lineage.lock();
-  try {
-    const current = inspectCi(options, scope, observed.selector, observed.subject, true);
-    if (canonical(current.decision) !== canonical(observed.decision) || canonical(current.journal.pin) !== canonical(observed.journal.pin))
-      fail('CI_PREDECESSOR_INVALID', 'CI predecessor or verdict changed before reservation');
-    const { decision, subject, journal, ledger, configuration } = current;
-    const previous = decision.previous ? ciPriorReceipt(decision.previous, current.stateRoot, current.key,
-      { scope: current.lineage.scope }) : null;
-    const recorder = previous?.recorder || runtimeHost.recorder;
-    const signals = { signatureState: decision.signatureState, ...(previous ? { priorApplied: previous.receipt } : {}) };
-    const input = { runtime: 'codex', role: 'ci-fix', dispatch_id: dispatchId, signals, config: configuration,
-      ...(previous ? { previous_dispatch_id: decision.previous.dispatch_id } : {}) };
-    const boundary = require('./dispatch-boundary.cjs').createDispatchBoundary({ adapters: { codex: adapter }, recorder,
-      cwd: scope.worktree });
-    const selection = boundary.resolve(input, recorder, scope.ticket);
-    if (selection.rung !== ciRung(decision) || !recorder.storeDir)
-      fail('UNSUPPORTED_SELECTION', 'CI resolution must use its exact authenticated rung and durable store');
-    require('./codex-model-remap.cjs').validateCodexConfiguration(selection, configuration, runtimeHost.capabilities);
-    if (ciFixAstraPilot) {
-      const installed = resolveHostEnvironment({ scriptDir: __dirname, runtime: 'codex', env: options.env || process.env,
-        flags: { capabilitiesFile: options.capabilitiesFile } });
-      if (installed.mode !== 'installed' || !installed.capabilities.supportedSelections.some(pair =>
-        pair.model === selection.model && pair.effort === selection.effort)
-        || !runtimeHost.capabilities.supportedSelections?.some(pair => pair.model === selection.model && pair.effort === selection.effort))
-        fail('UNSUPPORTED_SELECTION', 'the Astra CI pilot requires the exact installed and runtime model/effort pair');
-    }
-    adapter.validate(selection);
+  const { selector, subject, prior, lineage, journal, config, decision, stateRoot, key } = observed;
+  const { configuration } = config;
+  const readProof = () => {
+    const proof = proveCiBase(options, selector, subject, prior);
+    ciContext.recheckCodex(selector, subject, options);
+    if (!proof.incorporated) fail('CI_BASE_REFRESH_REQUIRED', 'selected CI head does not contain its authenticated base');
+    return () => {
+      proof.recheck();
+      if (canonical(ciJournal(selector.graphDir, selector.ticket).pin) !== canonical(journal.pin))
+        fail('CI_PREDECESSOR_INVALID', 'CI journal changed during repair verification');
+      if (canonical(ciConfiguration(options, selector)) !== canonical(config))
+        fail('CI_PREDECESSOR_INVALID', 'CI policy configuration changed during repair verification');
+    };
+  };
+  const recheck = readProof();
+  const previous = decision.previous ? ciPriorReceipt(decision.previous, stateRoot, key, { scope: lineage.scope }) : null;
+  const recorder = previous?.recorder || runtimeHost.recorder;
+  const signals = { signatureState: decision.signatureState, ...(previous ? { priorApplied: previous.receipt } : {}) };
+  const input = { runtime: 'codex', role: 'ci-fix', dispatch_id: dispatchId, signals, config: configuration,
+    ...(previous ? { previous_dispatch_id: decision.previous.dispatch_id } : {}) };
+  const boundary = require('./dispatch-boundary.cjs').createDispatchBoundary({ adapters: { codex: adapter }, recorder,
+    cwd: scope.worktree });
+  const selection = boundary.resolve(input, recorder, scope.ticket);
+  if (selection.rung !== ciRung(decision) || !recorder.storeDir)
+    fail('UNSUPPORTED_SELECTION', 'CI resolution must use its exact authenticated rung and durable store');
+  require('./codex-model-remap.cjs').validateCodexConfiguration(selection, configuration, runtimeHost.capabilities);
+  if (ciFixAstraPilot) {
+    const installed = resolveHostEnvironment({ scriptDir: __dirname, runtime: 'codex', env: options.env || process.env,
+      flags: { capabilitiesFile: options.capabilitiesFile } });
+    if (installed.mode !== 'installed' || !installed.capabilities.supportedSelections.some(pair =>
+      pair.model === selection.model && pair.effort === selection.effort)
+      || !runtimeHost.capabilities.supportedSelections?.some(pair => pair.model === selection.model && pair.effort === selection.effort))
+      fail('UNSUPPORTED_SELECTION', 'the Astra CI pilot requires the exact installed and runtime model/effort pair');
+  }
+  adapter.validate(selection);
+  const owner = { host: os.hostname(), pid: process.pid, run_id: scope.run_id, token: crypto.randomUUID() };
+  const reserved = lineage.transaction(observed.ledger, (ledger, write) => {
     if (ledger.attempts.some(attempt => attempt.dispatch_id === dispatchId))
       fail('CI_PREDECESSOR_INVALID', 'CI dispatch id has already been reserved');
     const { text, ...failure } = subject.failure;
-    ledger.epic ??= current.epic;
-    const owner = { host: os.hostname(), pid: process.pid, run_id: scope.run_id };
-    ledger.attempts.push({ status: 'pending', stage: 'reserved', scope: current.lineage.scope, owner,
+    ledger.epic ??= observed.epic;
+    ledger.attempts.push({ status: 'pending', stage: 'reserved', scope: lineage.scope, owner,
       dispatch_id: dispatchId, head: subject.head, failure,
       previous_dispatch_id: decision.previous?.dispatch_id || null, model: selection.model, effort: selection.effort,
       rung: selection.rung, journal: journal.pin, receipt_store: recorder.storeDir });
-    current.lineage.write(ledger);
-    const update = facts => completeCiLineage({ prepared: subject }, dispatchId, { status: 'pending', ...facts },
-      current.stateRoot, current.key, owner);
-    return { boundary, input: { ...input, model: selection.model, effort: selection.effort }, selection, recorder, update };
-  } finally { lock.release(); }
+    write(recheck);
+    return ledger;
+  });
+  const update = (facts, custody) => completeCiLineage({ prepared: subject }, dispatchId, { status: 'pending', ...facts },
+    stateRoot, key, { launchOwner: owner, ...custody });
+  const begin = () => update({ stage: 'launching' }, { expected: reserved, recheck: readProof() });
+  return { boundary, input: { ...input, model: selection.model, effort: selection.effort }, selection, recorder, update, begin };
 }
 
 function ciRemoteHead(options, root, target) {
@@ -3138,7 +3202,8 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
     atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'confirmed', push_attempts: pushAttempts }, key))
       + '\n', { exclusive: false });
     completeCiLineage(subject, candidate.dispatch_id, { status: 'confirmed', outcome: 'fixed',
-      receipt_sha256: original.digest, result_head: artifact.commit, candidate_id: candidateId, hypothesis: subject.hypothesis }, stateRoot, key);
+      receipt_sha256: original.digest, result_head: artifact.commit, candidate_id: candidateId, hypothesis: subject.hypothesis },
+      stateRoot, key, { expected: ledger });
     return Object.freeze({ status: 'confirmed', pushed: true, commit: artifact.commit,
       previous_head: candidate.expected_head, pr: subject.selector.pr, candidate_id: candidateId });
   } finally { lock.release(); }
@@ -3699,7 +3764,6 @@ function ciCandidateHasSignedObject(candidate) {
 function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, recoveryLock) {
   const { candidate_id: id, worktree: root, ci_subject: { selector, prepared: subject } } = candidate;
   const lineage = ciLineage(stateRoot, subject, key);
-  const lock = lineage.lock();
   const pending = reason => candidateRefusal('REPAIR_PUBLICATION_PENDING',
     'original CI candidate is still fenced: ' + reason, candidate);
   const stale = plan => Object.freeze({ schema: SCHEMA, status: 'stale', resumed: true,
@@ -3709,8 +3773,8 @@ function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, re
       throw pending('authenticated candidate changed during recovery');
     const original = authenticatedReceipt(recorder, candidate.dispatch_id, 'ci-fix');
     candidatePolicy(candidate, original);
-    const ledger = lineage.read();
-    const reservation = ciCandidateReservation(lineage, ledger, candidate, original, true);
+    const observed = lineage.read();
+    const reservation = ciCandidateReservation(lineage, observed, candidate, original, true);
     if (recorder.storeDir !== reservation.receipt_store) throw pending('receipt store differs');
     if (reservation.status === 'stale') return stale(reservation.superseding_plan_sha256);
     if (reservation.status !== 'pending' || !ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))
@@ -3720,46 +3784,50 @@ function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, re
     const plan = planSnapshot(graph.file, graph.snapshot.row);
     if (plan.sha256 === candidate.plan_sha256) return null;
 
-    try {
+    const assertCustody = () => {
       if (reservation.stage !== 'accepted' || recorder.isConsumed(candidate.dispatch_id)
           || readSealed(finalizationFile(stateRoot, id), key)
           || readSealed(path.join(privateDirectory(stateRoot, 'ci-publications'), id + '.json'), key)
           || !ciHasJournalPrefix(ciJournal(selector.graphDir, candidate.ticket), reservation.journal))
         throw pending('original receipt, journal, signing or publication custody changed');
-      const currentSelector = { ...selector, plan_sha256: plan.sha256 };
-      const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
-      hostVerification.assignPlan(plan.text, allowList);
-      pinnedVerification(options, root, plan, allowList);
-      const current = ciContext.readCodexScope(currentSelector, options);
-      if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'head', 'graph_dir']
-        .some(field => current[field] !== subject[field])
-          || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
-          || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
-        throw pending('current verification subject or base ancestry is unverified');
-      }
-      const base = effectiveBaseRef(root, graph.file, candidate.ticket, graph.snapshot,
-        { options, selector: currentSelector, subject: current, prior: subject });
-      if (git(root, ['rev-parse', '--verify', base + '^{commit}']) !== current.base_head)
-        throw pending('the authenticated current base moved');
-      if (ciCandidateHasSignedObject(candidate)
-          || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== candidate.expected_head)
-        throw pending('signing or remote publication may have taken effect');
-      ciContext.recheckCodexScope(currentSelector, current, options);
-      if (allowListDigest(configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options))
-          !== allowListDigest(allowList))
-        throw pending('current verification approval changed during recovery');
-      if ([lock, recoveryLock].some(held => Date.now() - Date.parse(held.owner.at) >= LOCK_TTL_MS
-          || JSON.parse(fs.readFileSync(path.join(held.path, 'owner.json'), 'utf8')).token !== held.owner.token))
-        throw pending('recovery locks expired during readback');
-    } catch (error) {
-      if (error.candidate_id === id) throw error;
-      throw pending(error.message);
+    };
+    assertCustody();
+    const currentSelector = { ...selector, plan_sha256: plan.sha256 };
+    const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
+    hostVerification.assignPlan(plan.text, allowList);
+    pinnedVerification(options, root, plan, allowList);
+    const current = ciContext.readCodexScope(currentSelector, options);
+    if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'head', 'graph_dir']
+      .some(field => current[field] !== subject[field])
+        || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
+        || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
+      throw pending('current verification subject or base ancestry is unverified');
     }
-
-    Object.assign(reservation, { status: 'stale', candidate_id: id, superseding_plan_sha256: plan.sha256 });
-    lineage.write(ledger);
+    const recheckBase = pinCiBase(options, currentSelector, current, subject);
+    if (ciCandidateHasSignedObject(candidate)
+        || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== candidate.expected_head)
+      throw pending('signing or remote publication may have taken effect');
+    ciContext.recheckCodexScope(currentSelector, current, options);
+    lineage.transaction(observed, (ledger, write) => {
+      const currentReservation = ciCandidateReservation(lineage, ledger, candidate, original, true);
+      Object.assign(currentReservation, { status: 'stale', candidate_id: id, superseding_plan_sha256: plan.sha256 });
+      write(() => {
+        recheckBase();
+        assertCustody();
+        if (!recoveryLock.isOwner()
+            || canonical(readSealed(candidateFile(stateRoot, id), key)) !== canonical(candidate)
+            || authenticatedReceipt(recorder, candidate.dispatch_id, 'ci-fix').digest !== original.digest)
+          throw pending('original candidate, receipt or recovery owner changed');
+        if (allowListDigest(configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options))
+            !== allowListDigest(allowList))
+          throw pending('current verification approval changed during recovery');
+      });
+    });
     return stale(plan.sha256);
-  } finally { lock.release(); }
+  } catch (error) {
+    if (error.candidate_id === id) throw error;
+    throw pending(error.message);
+  }
 }
 
 async function resumeFinalization(options, candidateId, liveScopeInput) {
@@ -3797,7 +3865,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
   candidatePolicy(candidate, original);
 
   const lock = acquireLock(privateDirectory(stateRoot, 'recovery'), candidateId,
-    { ttlMs: LOCK_TTL_MS, waitMs: 0, label: 'resume-finalization:' + liveScope.run_id });
+    { ttlMs: LOCK_TTL_MS, waitMs: 0, label: 'resume-finalization:' + liveScope.run_id,
+      requireDeadOwner: candidate.expected_role === 'ci-fix' });
   if (!lock) throw candidateRefusal('RECOVERY_IN_PROGRESS', 'another recovery holds candidate ' + candidateId, candidate);
   try {
     options.controller?.assertOwner(liveScope.run_id);
@@ -4154,7 +4223,6 @@ function createCodexDeliveryHost(options = {}) {
           if (typeof runtimeHost[method] !== 'function') continue;
           reviewHost[method] = (...args) => {
             if (ciPrepared) {
-              ciContext.recheckCodex(ciSelector, ciPrepared, options);
               const [selection, launchContext] = args;
               if (method !== 'launchStatic') fail('UNSUPPORTED_ROLE', 'CI repair requires its native static agent');
               if (selection.model !== ciDispatch.selection.model || selection.reasoning_effort !== ciDispatch.selection.effort
@@ -4165,7 +4233,7 @@ function createCodexDeliveryHost(options = {}) {
                 combined_prompt_sha256: sha256(instructions + '\n\n' + launchContext.prompt.trim()),
                 instructions_sha256: sha256(instructions), agent_file_digest: selection.agent_file_digest,
                 native_home: path.resolve(resolveCodexHome({ scriptDir: __dirname, env: options.env || process.env })) });
-              ciDispatch.update({ stage: 'launching' });
+              ciDispatch.begin();
               ciNativeStarted = true;
               const stopped = () => {
                 ciDispatch.update({ stage: 'stopped', native_stopped: true });
@@ -4359,8 +4427,7 @@ function createCodexDeliveryHost(options = {}) {
           throw error;
         }
         const terminal = { boundary_store: recorder.storeDir, ci_outcome: outcome, repair_result: output };
-        const complete = facts => completeCiLineage(prepared.ciSubject, request.dispatch_id,
-          facts, prepared.stateRoot, prepared.key);
+        const complete = ciDispatch.update;
         if (output.status !== 'fixed') {
           if (scopedTreeOf(prepared, options).changed.length) fail('INVALID_RESULT', 'only fixed CI repairs may change source');
           if (output.status === 'escalate') {

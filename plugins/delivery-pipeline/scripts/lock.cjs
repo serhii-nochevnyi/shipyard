@@ -44,6 +44,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 
 const DEFAULT_TTL_MS = 120_000;   // a holder older than this is presumed dead
 const DEFAULT_WAIT_MS = 60_000;   // how long we queue before giving up
@@ -306,7 +307,37 @@ function releaseOwned(lockPath, owner) {
   );
 }
 
-// Returns a handle ({ path, owner, release() }) or null when the wait ran out.
+function provenDeadOwner(owner) {
+  if (!owner || (owner.host !== undefined && owner.host !== os.hostname())
+      || !Number.isSafeInteger(owner.pid) || owner.pid <= 0
+      || !/^[a-f0-9]{24}$/.test(owner.token || '') || !Number.isFinite(Date.parse(owner.at))) return false;
+  try { process.kill(owner.pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+function writeOwner(lockPath, owner) {
+  const file = ownerFile(lockPath);
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+  try {
+    const stat = fs.fstatSync(fd), entry = fs.lstatSync(file);
+    if (!stat.isFile() || !entry.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino || stat.nlink !== 1)
+      throw Object.assign(new Error('lock owner must be the opened regular file'), { code: 'LOCK_OWNER_ALIAS' });
+    fs.writeFileSync(fd, JSON.stringify(owner) + '\n');
+  } finally { fs.closeSync(fd); }
+}
+
+function publishOwnedLock(dir, lockPath, owner) {
+  if (fs.lstatSync(lockPath, { throwIfNoEntry: false }))
+    throw Object.assign(new Error('lock is already present'), { code: 'EEXIST' });
+  const pending = fs.mkdtempSync(path.join(dir, '.lock-pending-'));
+  try {
+    writeOwner(pending, owner);
+    fs.renameSync(pending, lockPath);
+  } finally { fs.rmSync(pending, { recursive: true, force: true }); }
+}
+
+// @contract: the lock handle validates ownership and releases only its own token.
 function acquire(dir, name, opts = {}) {
   const ttlMs = Number.isFinite(opts.ttlMs) ? opts.ttlMs : DEFAULT_TTL_MS;
   const waitMs = Number.isFinite(opts.waitMs) ? opts.waitMs : DEFAULT_WAIT_MS;
@@ -318,22 +349,21 @@ function acquire(dir, name, opts = {}) {
 
   for (;;) {
     try {
-      fs.mkdirSync(lockPath, { mode: 0o700 });
-      // The token is what makes `release()` an assertion of ownership rather than
-      // a guess. It is written WITH the rest of the owner record — one file, one
-      // write — so a reader either sees a holder it can identify or sees nothing.
       const owner = { pid: process.pid, label, at: new Date().toISOString(), token: crypto.randomBytes(12).toString('hex') };
-      const fd = fs.openSync(ownerFile(lockPath), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-      try {
-        const stat = fs.fstatSync(fd), entry = fs.lstatSync(ownerFile(lockPath));
-        if (!stat.isFile() || !entry.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino || stat.nlink !== 1)
-          throw Object.assign(new Error('lock owner must be the opened regular file'), { code: 'LOCK_OWNER_ALIAS' });
-        fs.writeFileSync(fd, JSON.stringify(owner) + '\n');
-      } finally { fs.closeSync(fd); }
+      if (opts.requireDeadOwner) {
+        owner.host = os.hostname();
+        publishOwnedLock(dir, lockPath, owner);
+      } else {
+        fs.mkdirSync(lockPath, { mode: 0o700 });
+        writeOwner(lockPath, owner);
+      }
       let released = false;
       return {
         path: lockPath,
         owner,
+        isOwner() {
+          return !released && readOwner(lockPath)?.token === owner.token;
+        },
         release() {
           if (released) return;
           released = true;
@@ -341,7 +371,7 @@ function acquire(dir, name, opts = {}) {
         },
       };
     } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
+      if (e.code !== 'EEXIST' && (e.code !== 'ENOTEMPTY' || !opts.requireDeadOwner)) throw e;
       // ONE read of the holder, and everything below is derived from it: the
       // staleness verdict and the identity a takeover would displace have to
       // describe the same observation, or the takeover cannot prove afterwards
@@ -388,7 +418,8 @@ function acquire(dir, name, opts = {}) {
       // live holder — falls through to the queue instead of spinning: every path
       // out of `takeover` used to be a success, and a hot loop over a claim
       // somebody else owns would burn a core until the wait ran out.
-      if (stale && takeover(lockPath, identity, ttlMs)) continue;
+      const eligible = !opts.requireDeadOwner || (holder ? provenDeadOwner(holder) : ownerlessAgeMs(lockPath) >= OWNERLESS_GRACE_MS);
+      if (stale && eligible && takeover(lockPath, identity, ttlMs)) continue;
       if (Date.now() >= deadline) return null;
       sleepSync(POLL_MS);
     }
