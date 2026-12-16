@@ -335,7 +335,7 @@ function aggregateReadyFixture(t, { legacy = false } = {}) {
       assert.equal(file, 'gh');
       const flag = name => args[args.indexOf(name) + 1];
       const endpoint = args.find(arg => arg.startsWith('repos/'));
-      if (endpoint?.endsWith('/pulls')) return JSON.stringify([pulls]);
+      if (endpoint?.endsWith('/pulls')) return JSON.stringify(pulls);
       if (endpoint?.includes('/pulls/')) {
         if (unreadable > 0) {
           unreadable--;

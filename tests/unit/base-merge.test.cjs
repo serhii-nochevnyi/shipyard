@@ -277,7 +277,7 @@ for (const pr of prs) pr.head.sha = execFileSync(${JSON.stringify(gitBin)}, ['-C
   'rev-parse', 'refs/heads/' + pr.head.ref], { encoding: 'utf8' }).trim();
 const args = process.argv.slice(2);
 const endpoint = args.find(arg => arg.startsWith('repos/'));
-if (endpoint === 'repos/${slug}/pulls') console.log(JSON.stringify([prs]));
+if (endpoint === 'repos/${slug}/pulls') console.log(JSON.stringify(args.includes('--slurp') ? [prs] : prs));
 else {
   const row = prs.find(row => endpoint === 'repos/${slug}/pulls/' + row.number);
   if (!row) process.exit(1);
@@ -613,7 +613,7 @@ const record = effect => {
   fs.appendFileSync(${JSON.stringify(effects)}, effect + '\\n');
   if (process.env.FIXTURE_LOST === effect) process.exit(65);
 };
-if (endpoint === 'repos/acme/demo/pulls') reply(process.env.FIXTURE_UNREADABLE_PULLS ? null : [data.pulls]);
+if (endpoint === 'repos/acme/demo/pulls') reply(process.env.FIXTURE_UNREADABLE_PULLS ? null : args.includes('--slurp') ? [data.pulls] : data.pulls);
 else if (endpoint === 'repos/acme/demo/pulls/77/files') reply([[{ filename: 'owned.js' }]]);
 else if (endpoint === 'repos/acme/demo/issues/77/comments') reply(process.env.FIXTURE_UNREADABLE_COMMENTS ? null : [data.comments]);
 else if (endpoint === 'repos/acme/demo/pulls/77/reviews') reply([data.reviews]);
@@ -626,9 +626,24 @@ else if (endpoint === 'repos/acme/demo/pulls/77/requested_reviewers') {
       process.exit(1);
     }
     if (process.env.FIXTURE_REFUSE_REQUEST) process.exit(65);
+    if (process.env.FIXTURE_REVIEWER_POST) {
+      const mode = process.env.FIXTURE_REVIEWER_POST;
+      let response = { ...data.pulls.at(-1), requested_reviewers: [] };
+      if (mode === 'missing') delete response.requested_reviewers;
+      if (mode === 'wrong-head') response = { ...response, head: { ...response.head, sha: 'a'.repeat(40) } };
+      if (mode === 'wrong-base') response = { ...response, base: { ...response.base, sha: 'a'.repeat(40) } };
+      if (mode === 'wrong-repository') response = { ...response, base: { ...response.base, repo: { full_name: 'other/repo' } } };
+      if (mode === 'assigned') response.requested_reviewers.push({ login });
+      if (mode === 'malformed') response.requested_reviewers.push({});
+      data.denialPost = mode;
+      record('optional-request');
+      return reply(response);
+    }
     if (process.env.FIXTURE_REVIEWED) data.reviews.push({ id: 21, user: { login }, commit_id: data.pulls.at(-1).head.sha });
     else data.requested.push({ login });
     record('request');
+  } else if (data.denialPost === 'unreadable-readback') {
+    reply(null);
   } else if (process.env.FIXTURE_UNREADABLE_REQUEST && data.requested.length) {
     if (!data.unreadableRequest) {
       data.unreadableRequest = true;
@@ -827,6 +842,34 @@ test('legacy publication settles after a definitive optional reviewer refusal', 
   assert.equal(spawnSync(process.execPath, replay.args, replay.options).status, 0);
   assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment']);
 });
+
+for (const mode of ['exact', 'missing', 'wrong-head', 'wrong-base', 'wrong-repository', 'assigned', 'malformed', 'unreadable-readback']) {
+  test(`legacy publication accepts only exact optional reviewer non-acceptance (${mode})`, t => {
+    const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
+    const { spawnSync } = require('node:child_process');
+    const submit = f.publish({ FIXTURE_REVIEWER_POST: mode });
+    const result = spawnSync(process.execPath, submit.args, submit.options);
+    const claim = f.claim();
+    assert.equal(claim.progress.review.steps.coderabbit.observation.comment_id, 1);
+    assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'optional-request']);
+    const request = claim.progress.review.steps.request;
+    if (mode !== 'exact') {
+      assert.notEqual(result.status, 0);
+      assert.equal(claim.status, 'linked');
+      assert.equal(request.done, undefined);
+      return;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).pr, 77);
+    assert.equal(claim.status, 'settled');
+    assert.equal(request.done, true);
+    assert.equal(request.result, false);
+    assert.equal(request.observation.source, 'exact-post-and-readback');
+    const replay = f.reconcile();
+    assert.equal(spawnSync(process.execPath, replay.args, replay.options).status, 0);
+    assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'optional-request']);
+  });
+}
 
 for (const observeFirst of [true, false]) test(`legacy publication recovers a lost first reviewer acknowledgement with ${observeFirst ? 'reconcile first' : 'publish first'}`, t => {
   const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });

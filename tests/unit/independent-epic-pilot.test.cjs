@@ -225,8 +225,19 @@ function fakeGh() {
       if (remote.unreadable) process.exit(1);
       const query = new URLSearchParams(route.split('?')[1]);
       const name = query.get('head')?.split(':').at(-1);
-      return answer([rows.filter(row => (!name || row.head.ref === name) &&
-        (query.get('state') !== 'open' || row.state === 'open')).map(restPr)]);
+      const listed = rows.filter(row => (!name || row.head.ref === name)
+        && (query.get('state') !== 'open' || row.state === 'open'));
+      if (flag('--jq')?.endsWith(' | @json')) {
+        return answer(listed.map(row => {
+          const { number, state, title, head, body } = row;
+          const base = visibleBase(row);
+          return { number, state, title, head: { ref: head.ref, repo: head.repo },
+            base: { ref: base.ref, repo: base.repo }, body: (body ?? '').split('\n').filter(line =>
+              ['Ticket: ', '<!-- publication:', '<!-- integration-publication:'].some(prefix => line.startsWith(prefix))).join('\n') };
+        }));
+      }
+      const page = listed.map(restPr);
+      return answer(args.includes('--slurp') ? [page] : page);
     }
     const comments = /^\/issues\/(\d+)\/comments$/.exec(route);
     if (comments) {

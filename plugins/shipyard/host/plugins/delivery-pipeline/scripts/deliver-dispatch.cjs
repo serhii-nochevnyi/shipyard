@@ -705,10 +705,13 @@ function exactRemoteRef(step, branch) {
 }
 
 function fullPullRequests(step, repo) {
-  const pages = effectJson(step, ['api', '--method', 'GET', `repos/${repo}/pulls`, '--raw-field', 'state=all',
-    '--raw-field', 'per_page=100', '--paginate', '--slurp', '--jq',
-    'map(map({number,state,title,head:{ref:.head.ref,repo:{full_name:.head.repo.full_name}},base:{ref:.base.ref,repo:{full_name:.base.repo.full_name}},'
-      + String.raw`body:(.body | if . == null then "" else . end | split("\n") | map(select(startswith("Ticket: ") or startswith("<!-- publication:") or startswith("<!-- integration-publication:"))) | join("\n"))}))`]);
+  const output = step('gh', ['api', '--method', 'GET', `repos/${repo}/pulls`, '--raw-field', 'state=all',
+    '--raw-field', 'per_page=100', '--raw-field', 'sort=created', '--raw-field', 'direction=asc', '--paginate', '--jq',
+    'map({number,state,title,head:{ref:.head.ref,repo:{full_name:.head.repo.full_name}},base:{ref:.base.ref,repo:{full_name:.base.repo.full_name}},'
+      + String.raw`body:(.body | if . == null then "" else . end | split("\n") | map(select(startswith("Ticket: ") or startswith("<!-- publication:") or startswith("<!-- integration-publication:"))) | join("\n"))}) | @json`]);
+  let pages;
+  try { pages = output.split(/\r?\n/).map(line => JSON.parse(line)); }
+  catch { fail('PR_UNVERIFIED', 'GitHub did not return every pull request page as readable JSON'); }
   if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page))) {
     fail('PR_UNVERIFIED', 'the complete repository pull request listing is unavailable');
   }
