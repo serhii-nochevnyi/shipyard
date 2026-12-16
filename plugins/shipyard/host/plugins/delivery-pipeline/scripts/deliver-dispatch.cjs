@@ -1664,7 +1664,7 @@ async function aggregatePr(argv, options = {}) {
     }
   }
 
-  async function advanceReadiness(details, { write, call, progress, settled }) {
+  async function advanceReadiness(details, { claim, write, call, progress, settled }) {
     if (details.branch !== branch || details.base !== base || details.common !== repo.common
         || details.repository !== repo.repository) fail('PR_UNVERIFIED', 'the aggregate identity changed during readiness');
     let { observed, pr } = observeReadiness(details);
@@ -1708,7 +1708,10 @@ async function aggregatePr(argv, options = {}) {
     };
     if (supersedes(details, observed)) return restoreDraft();
     if (!pr.draft) return settleReady();
-    if (!canSubmit) return { ...print(pr, 'pending'), head: details.head };
+    if (!canSubmit) return { ...print(pr, 'pending'), head: details.head,
+      ...(action === 'reconcile' && progress().ready === 'running' && { unapplied_ready: {
+        intent_id: claim.intent_id, pr: pr.number, head: observed.head, base_oid: observed.baseOid,
+      } }) };
     aggregateReview(ctx, input, pr);
     ({ observed, pr } = observeReadiness(details));
     if (supersedes(details, observed)) return restoreDraft();
