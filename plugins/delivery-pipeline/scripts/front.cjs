@@ -1851,6 +1851,32 @@ function updateEpicWait(epicBinding, watched, update, lockWaitMs) {
   });
 }
 
+function maintainEpicWaitLease(epicBinding, lockWaitMs) {
+  const context = epicContext(epicBinding, epicBinding.graph_dir);
+  const nextHeartbeat = owner => owner.heartbeat_at + (owner.expires_at - owner.heartbeat_at) / 2;
+  const { record } = checkEpicOwner(context, context.store.read().epics);
+  if (record.mode !== 'active') return Infinity;
+  const next = nextHeartbeat(record.owner);
+  if (Date.now() < next) return next;
+  if (!(lockWaitMs > 0)) throw epicError('STATE_LOCK_FAILED', 'the wait heartbeat deadline has expired');
+  const store = createGraphRunStore(context.reference.graph_dir, { lockWaitMs });
+  return store.transact((facts, now) => {
+    const { record: current } = checkEpicOwner(context, facts.epics, now);
+    if (current.mode !== 'active') return Infinity;
+    const owner = current.owner;
+    if (now < nextHeartbeat(owner)) return nextHeartbeat(owner);
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 1) {
+      throw epicError('EPIC_OWNER_REQUIRED', 'the epic owner process is unverified');
+    }
+    try { process.kill(owner.pid, 0); }
+    catch { throw epicError('EPIC_OWNER_REQUIRED', 'the epic owner process cannot be observed'); }
+    const ttl = owner.expires_at - owner.heartbeat_at;
+    owner.heartbeat_at = now;
+    owner.expires_at = now + ttl;
+    return nextHeartbeat(owner);
+  });
+}
+
 function epicWaitTargets(front, state, scoped = false, allowed) {
   const targets = new Map();
   const wanted = [
@@ -2027,7 +2053,7 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
 
 module.exports = {
   computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
-  updateEpicWait, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
+  updateEpicWait, maintainEpicWaitLease, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
   // reads: one key function, so a phase's epic cannot be filed under one name
   // and looked up under another.

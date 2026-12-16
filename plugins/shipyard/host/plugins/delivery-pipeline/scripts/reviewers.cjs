@@ -679,7 +679,7 @@ function reviewerEffects(options) {
   const prReviews = () => pages(`repos/${repo}/pulls/${pr}/reviews`);
   const permitted = () => !options.observe && review((_entry, context) => !owner || context.writable);
   async function stage(key, { baseline = () => null, observe, observeExisting = () => null, submitArgs,
-    skip = () => false, optional = false }) {
+    skip = () => false, optional = false, observeNonAcceptance }) {
     const existing = review(entry => structuredClone(entry.steps[key]));
     if (existing?.done) return existing.result;
     let pending = existing;
@@ -710,8 +710,9 @@ function reviewerEffects(options) {
           pending = { ...pending, submitted: true, tracked: true };
           review(entry => { entry.steps[key] = pending; }, true);
         }
+        let response;
         try {
-          await submit(submitArgs(pending));
+          response = await submit(submitArgs(pending));
         } catch (error) {
           const message = error.stderr?.toString().trim() || error.message;
           const refusal = legacyPublication ? /\(HTTP 422\)/ : /\(HTTP (?:403|404|422)\)/;
@@ -724,6 +725,13 @@ function reviewerEffects(options) {
           }
         }
         if (!observation) observation = observe(pending);
+        if (!observation && typeof response === 'string' && observeNonAcceptance) {
+          const evidence = observeNonAcceptance(response, pending);
+          if (evidence) {
+            review(entry => { entry.steps[key] = { ...pending, done: true, result: false, observation: evidence }; });
+            return false;
+          }
+        }
       }
       if (!observation) throw new Error('the reviewer mutation has no verified live result');
     }
@@ -733,9 +741,27 @@ function reviewerEffects(options) {
   }
   async function requestReviewer(login, optional = false) {
     const reviewed = () => exactHeadReviewIds(prReviews(), login, subject.head, legacyPublication);
-    const requestedReview = () => requestedReviewer(api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]), login);
+    const requested = () => api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]);
+    const requestedReview = () => requestedReviewer(requested(), login);
+    const optionalPublication = legacyPublication && optional && login === COPILOT_BOT;
     return stage('request', {
       optional,
+      ...(optionalPublication && { observeNonAcceptance(response, { before }) {
+        const post = JSON.parse(response);
+        const excludesCopilot = rows => Array.isArray(rows)
+          && rows.every(row => typeof row?.login === 'string' && /^[a-z0-9_.-]+(?:\[bot\])?$/i.test(row.login)
+            && !isCopilot(row.login));
+        if (post?.number !== pr || post.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase()
+            || !excludesCopilot(post.requested_reviewers)) return null;
+        checkPullRequest(post, subject);
+        reload();
+        if (!excludesCopilot(requested()?.users)) return null;
+        const reviews = prReviews();
+        if (reviews.some(row => typeof row?.user?.login !== 'string' || !row.user.login.trim())
+            || newReviewReceipt(exactHeadReviewIds(reviews, login, subject.head, true), before, true)) return null;
+        reload();
+        return { source: 'exact-post-and-readback', repo, pr, head: subject.head, base_oid: subject.baseOid };
+      } }),
       baseline: reviewed,
       observeExisting: before => legacyPublication
         ? requestedReview() || (legacyRecovery && before.length ? { review_id: before[0] } : null) : null,

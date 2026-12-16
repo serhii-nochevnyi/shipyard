@@ -118,6 +118,11 @@ function offlineGitHub() {
   } else if (kind === 'pr view' && pr) {
     output(pr);
   } else if (kind === 'pr checks' && pr) {
+    const slowCheck = path.join(root, 'slow-active-check');
+    if (mode === 'slow-active-check' && scope === 'active' && !fs.existsSync(slowCheck)) {
+      fs.writeFileSync(slowCheck, String(at));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3200);
+    }
     if (mode === 'outage' && scope === 'active') {
       process.exitCode = 1;
     } else if (cancelled && pr.number === 101) {
@@ -125,7 +130,8 @@ function offlineGitHub() {
         link: 'https://github.com/acme/widgets/actions/runs/777/job/1' }]);
       process.exitCode = 8;
     } else {
-      const pass = pr.number === 103 || pr.number === 101 && (mode === 'checks' && afterFirstPoll || mode === 'partial-state');
+      const pass = pr.number === 103 || pr.number === 101 && (mode === 'checks' && afterFirstPoll
+        || mode === 'partial-state' || mode === 'slow-active-check' && fs.existsSync(slowCheck));
       output([{ name: 'CI', state: pass ? 'SUCCESS' : 'IN_PROGRESS', bucket: pass ? 'pass' : 'pending' }]);
       process.exitCode = pass ? 0 : 8;
     }
@@ -218,8 +224,8 @@ function project(t, history = 10) {
     const controller = createRunController({ storeDir: path.join(graph, 'runs'), leaseTtlMs: 300000 });
     binding = controller.beginEpic(bindEpic({ graphDir: graph, phase: 55 })).binding;
   } finally { os.userInfo = originalUserInfo; }
-  const args = ['--graph', graph, '--epic-binding', JSON.stringify(binding)];
-  function run(script, extra, overrides) {
+  function run(script, extra, overrides, selectedBinding = binding) {
+    const args = ['--graph', graph, '--epic-binding', JSON.stringify(selectedBinding)];
     return spawnSync(process.execPath, [path.join(scripts, script), ...args, ...extra], {
       cwd: root, encoding: 'utf8', env: { ...env, ...overrides }, timeout: 20000, killSignal: 'SIGKILL',
     });
@@ -229,14 +235,26 @@ function project(t, history = 10) {
   assert.equal(Object.values(read('delivery-state.json')).filter(row => row.status === 'merged').length, history);
   return {
     root, graph, read,
-    wait({ mode = 'quiet', clock = true, timeout = '5', interval = '1', extraEnv = {} } = {}) {
-      const now = Math.max(seed, Date.now());
+    lease() {
+      return Object.values(createGraphRunStore(graph).read().epics)[0].owner;
+    },
+    setLease(ttlMs) {
+      return createGraphRunStore(graph).transact((facts, now) => {
+        const owner = Object.values(facts.epics)[0].owner;
+        owner.heartbeat_at = now;
+        owner.expires_at = owner.heartbeat_at + ttlMs;
+        return structuredClone(owner);
+      });
+    },
+    wait({ mode = 'quiet', clock = true, timeout = '5', interval = '1', extraEnv = {},
+      clockOffset = 0, foreign = false } = {}) {
+      const now = Math.max(seed, Date.now()) + clockOffset;
       write(path.join(root, 'clock'), String(now));
       write(path.join(root, 'trace'), '');
       const start = performance.now();
       const result = run('ci-wait.cjs', ['--json', '--timeout', timeout, '--interval', interval], {
         EPIC_FIXTURE_MODE: mode, ...(clock ? { EPIC_FIXTURE_CLOCK: String(now) } : {}), ...extraEnv,
-      });
+      }, foreign ? { ...binding, lease_id: 'other-lease' } : binding);
       assert.equal(result.error, undefined, result.error?.message);
       assert.ok(result.stdout, result.stderr);
       const events = fs.readFileSync(path.join(root, 'trace'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -244,6 +262,46 @@ function project(t, history = 10) {
     },
   };
 }
+
+test('active CI wait renews its exact owner through the original expiry', t => {
+  const f = project(t);
+  const original = f.setLease(2000);
+  const result = f.wait({ timeout: '5', interval: '1' });
+  assert.equal(result.result.status, 0, JSON.stringify(result.body));
+  const renewed = f.lease();
+  assert.equal(renewed.epoch, original.epoch);
+  assert.equal(renewed.lease_id, original.lease_id);
+  assert.equal(renewed.pid, original.pid);
+  assert.ok(renewed.heartbeat_at > original.expires_at);
+  assert.equal(renewed.expires_at - renewed.heartbeat_at, 2000);
+});
+
+test('active CI wait renews its owner while a slow remote call stays in flight', t => {
+  const f = project(t);
+  const original = f.setLease(2000);
+  const result = f.wait({ mode: 'slow-active-check', clock: false, timeout: '10', interval: '1' });
+  assert.ok(fs.existsSync(path.join(f.root, 'slow-active-check')));
+  assert.equal(result.result.status, 0, JSON.stringify(result.body));
+  const owner = f.lease();
+  assert.equal(owner.lease_id, original.lease_id);
+  assert.ok(owner.heartbeat_at > original.expires_at);
+});
+
+test('CI wait cannot renew an expired epic owner', t => {
+  const f = project(t);
+  const original = f.setLease(2000);
+  const result = f.wait({ clockOffset: 3000 });
+  assert.notEqual(result.result.status, 0, JSON.stringify(result.body));
+  assert.deepEqual(f.lease(), original);
+});
+
+test('CI wait cannot renew a foreign epic owner', t => {
+  const f = project(t);
+  const original = f.setLease(2000);
+  const result = f.wait({ foreign: true });
+  assert.notEqual(result.result.status, 0, JSON.stringify(result.body));
+  assert.deepEqual(f.lease(), original);
+});
 
 test('ordinary bound rounds use the same deduplicated heads with 10 and 1,000 completed plans', (t) => {
   const measurements = [];
