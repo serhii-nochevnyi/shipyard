@@ -47,6 +47,14 @@ function fail(code, message, details = {}) {
   throw hostError(code, message, details);
 }
 
+const nativeSpawnFailures = new WeakMap();
+
+function isNativeSpawnFailure(error, scope, dispatchId) {
+  const failure = nativeSpawnFailures.get(error);
+  return !!failure && failure.dispatchId === dispatchId && failure.runId === scope.run_id
+    && failure.worktree === scope.worktree;
+}
+
 function text(value, field, max = 2048) {
   if (typeof value !== 'string' || value.trim() === '' || /[\u0000-\u001f\u007f]/.test(value)) {
     fail('INVALID_INPUT', field + ' must be non-empty text', { field });
@@ -1251,7 +1259,9 @@ function createCodexCliLauncher(options = {}) {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
-      fail('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
+      const failure = hostError('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
+      nativeSpawnFailures.set(failure, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
+      throw failure;
     }
     if (!child || !child.stdout || !child.stderr || !child.stdin || typeof child.on !== 'function') {
       try { child?.kill?.(); } catch {}
@@ -1704,6 +1714,7 @@ module.exports = Object.freeze({
   taskRelayInput,
   verifyTaskRelay,
   createCodexCliLauncher,
+  isNativeSpawnFailure,
   generatedInstructions,
   createCodexRuntimeHost,
 });

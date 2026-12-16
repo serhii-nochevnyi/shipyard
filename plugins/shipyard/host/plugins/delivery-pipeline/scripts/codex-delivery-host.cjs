@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createCodexRuntimeHost, normalizeScope, parseCodexStream, probeCodexRuntime } = require('./codex-runtime-host.cjs');
+const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodexStream, probeCodexRuntime } =
+  require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
 const { repoRootOf, resolveBaseRef } = require('./graph-dir.cjs');
 const { mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
@@ -221,7 +222,7 @@ function graphSnapshot(file, ticket) {
     sha256: crypto.createHash('sha256').update(raw).digest('hex') });
 }
 
-function effectiveBaseRef(worktree, file, ticket, snapshot) {
+function effectiveBaseRef(worktree, file, ticket, snapshot, ci) {
   const boardFile = path.join(path.dirname(file), 'delivery-state.json');
   let board;
   try {
@@ -244,6 +245,7 @@ function effectiveBaseRef(worktree, file, ticket, snapshot) {
   }
 
   let base = row.pr_base;
+  let carrierLanding;
   if (row.primary_parent) {
     const parent = snapshot.tickets[row.primary_parent];
     const parentState = board[row.primary_parent];
@@ -254,7 +256,8 @@ function effectiveBaseRef(worktree, file, ticket, snapshot) {
     if (parentState.status === 'merged') {
       if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
           || live.base !== mergedParentBase(row, live, parentState)) {
-        fail('BASE_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
+        carrierLanding = ci && proveCiCarrier(ci, snapshot, board, live.base);
+        if (!carrierLanding) fail('BASE_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
       }
       base = live.base;
     } else if (live.base !== row.pr_base) {
@@ -265,7 +268,14 @@ function effectiveBaseRef(worktree, file, ticket, snapshot) {
   } else {
     base = live.base;
   }
-  return resolveBaseRef(worktree, base);
+  if (ci && ci.subject.base !== base) fail('CI_FIX_SUBJECT_CHANGED', 'selected CI base is outside the canonical ticket scope');
+  if (ci?.prior && ci.prior.base !== base) proveCiRetarget(ci, snapshot, carrierLanding);
+  const ref = resolveBaseRef(worktree, base);
+  if (!carrierLanding) return ref;
+  const exactRef = ref === 'origin/' + base ? 'refs/remotes/origin/' + base : 'refs/heads/' + base;
+  if (git(worktree, ['rev-parse', '--verify', exactRef + '^{commit}']) !== ci.subject.base_head)
+    fail('BASE_MISMATCH', `ticket ${ticket} local carrier differs from the authenticated ref`);
+  return exactRef;
 }
 
 function signerFingerprint(worktree) {
@@ -1060,7 +1070,7 @@ function ticketDelivery(options, worktree, ticket, expectedPlanSha256, bindBranc
   return deliverPlan({ graphDir: path.dirname(file), row, worktree, expectedSha256: expectedPlanSha256 });
 }
 
-function executorPreflight(options, scope, expectedPlanSha256) {
+function executorPreflight(options, scope, expectedPlanSha256, ci) {
   if (!/^T-\d{2}-\d{2}$/.test(scope.ticket)) fail('SCOPE_MISMATCH', 'executor needs a ticket scope');
   const worktree = fs.realpathSync(scope.worktree);
   if (git(worktree, ['rev-parse', '--show-toplevel']) !== worktree) {
@@ -1075,7 +1085,7 @@ function executorPreflight(options, scope, expectedPlanSha256) {
     .split('\n').filter(Boolean).filter((entry) =>
       !(entry.startsWith('?? ') && isScratch(entry.slice(3), { forJudge: false })));
   if (dirty.length) fail('WORKTREE_NOT_READY', 'executor worktree already has changes');
-    const baseRef = effectiveBaseRef(worktree, file, scope.ticket, snapshot);
+  const baseRef = effectiveBaseRef(worktree, file, scope.ticket, snapshot, ci);
   const plan = planSnapshot(file, snapshot.row);
   if (typeof expectedPlanSha256 === 'string' && expectedPlanSha256 && expectedPlanSha256 !== plan.sha256) {
     fail('PLAN_DIGEST_MISMATCH', 'delivered plan digest differs from the canonical source PLAN');
@@ -1100,6 +1110,9 @@ function executorPreflight(options, scope, expectedPlanSha256) {
     files_modified: Object.freeze([...snapshot.row.files]),
     caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(plan.text, snapshot.row.files),
   });
+  if (ci && (commit.expectedBase !== ci.subject.base_head || commit.expectedHead !== ci.subject.head
+      || snapshot.sha256 !== ci.subject.graph_sha256))
+    fail('CI_FIX_SUBJECT_CHANGED', 'CI preflight differs from its authenticated head, base or graph');
   const stateRoot = hostStateRoot(options, scope);
   const commonDir = fs.realpathSync(git(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
   const prepared = { commit, graphFile: file, graphDigest: snapshot.sha256, plan, delivery, verification, baseRef,
@@ -2662,22 +2675,63 @@ function ciAttemptScope(ledger, attempt) {
   return attempt?.scope || ledger.scope;
 }
 
-function proveCiRetarget(options, selector, subject, prior) {
+function ciEpicMember(snapshot, ticket, branch) {
+  const { row, tickets } = snapshot;
+  const matches = Object.entries(tickets).filter(([, member]) => member?.branch === branch);
+  if (matches.length !== 1) return null;
+  const [[id, member]] = matches;
+  return id !== ticket && (member.repo || null) === (row.repo || null)
+    && String(member.phase) === String(row.phase)
+    && (member.epic === row.epic || (!member.epic && member.pr_base === row.epic)) ? id : null;
+}
+
+// @security: the merged PR, exact carrier ref and current child PR must agree with the delivery board.
+function proveCiCarrier({ options, selector, subject }, snapshot, board, base) {
+  const { row } = snapshot;
+  if (typeof row.epic !== 'string' || !row.epic.trim() || subject.graph_sha256 !== snapshot.sha256 || subject.base !== base
+      || base === row.pr_base
+      || ciEpicMember(snapshot, subject.ticket, row.pr_base) !== row.primary_parent) return null;
+  const parent = board[row.primary_parent];
+  const root = subject.worktree;
+  const member = branch => ciEpicMember(snapshot, subject.ticket, branch);
+  const readHead = branch => repairBranchHead(options, root, subject.repo, branch);
+  const readLanding = (ticket, branch, state) => {
+    if (member(branch) !== ticket || (state.epic !== undefined && state.epic !== row.epic)) return null;
+    return repairMergedPullRequest(options, root, subject.repo, branch, state);
+  };
+  const carrier = member(base);
+  if (base !== row.epic && (!carrier || board[carrier]?.branch !== base
+      || !['pr-open', 'branched'].includes(board[carrier].status)
+      || (board[carrier].epic !== undefined && board[carrier].epic !== row.epic))) return null;
+  let proof;
+  if (parent.merged_into === row.epic && base !== row.epic) {
+    if (!MERGE_COMMIT.test(parent.merge_sha || '')) return null;
+    const landing = readLanding(row.primary_parent, row.pr_base, parent);
+    if (landing) proof = { landings: [{ ticket: row.primary_parent, ...landing }], destination: { branch: base, head: readHead(base) } };
+  } else {
+    const stack = { epic: row.epic, stack: { get: member } };
+    proof = repairCascadeAuthority(stack, row.primary_parent, row.pr_base, board, readLanding, readHead);
+  }
+  if (!proof?.landings.length || proof.destination.branch !== base || proof.destination.head !== subject.base_head
+      || !proof.landings.every((landing, index) => connectsToParentHead(root, landing.merge_commit,
+        proof.landings[index + 1]?.head || proof.destination.head))) return null;
+  ciContext.recheckCodexScope(selector, subject, options);
+  return proof;
+}
+
+function proveCiRetarget({ options, selector, subject, prior }, snapshot, carrierLanding) {
   const graphFile = path.join(selector.graphDir, 'tickets.json');
-  const snapshot = graphSnapshot(graphFile, subject.ticket);
   const root = subject.worktree, row = snapshot.row, epic = row.epic;
   const unproven = () => fail('CI_PREDECESSOR_INVALID', 'original and current CI base branches lack canonical same-epic proof');
   if (typeof epic !== 'string' || !epic.trim() || snapshot.sha256 !== subject.graph_sha256
       || !MERGE_COMMIT.test(prior.base_head || '')) unproven();
-  const member = branch => {
-    if (branch === epic) return true;
-    const matches = Object.entries(snapshot.tickets).filter(([, ticket]) => ticket?.branch === branch);
-    if (matches.length !== 1) return false;
-    const [[id, ticket]] = matches;
-    return id !== subject.ticket && (ticket.repo || null) === (row.repo || null)
-      && String(ticket.phase) === String(row.phase)
-      && (ticket.epic === epic || (!ticket.epic && ticket.pr_base === epic));
-  };
+  const member = branch => branch === epic || ciEpicMember(snapshot, subject.ticket, branch);
+  if (carrierLanding) {
+    const historical = carrierLanding.landings.find(landing => snapshot.tickets[landing.ticket]?.branch === prior.base);
+    const anchor = historical?.head || subject.base_head;
+    if (!member(prior.base) || !connectsToParentHead(root, prior.base_head, anchor)) unproven();
+    return;
+  }
   let landing;
   try {
     const prepared = { graphFile, commit: { worktree: root, ticket: subject.ticket } };
@@ -2692,7 +2746,6 @@ function proveCiRetarget(options, selector, subject, prior) {
     if (!oldHead || !connectsToParentHead(root, prior.base_head, oldHead)) unproven();
   }
   ciContext.recheckCodexScope(selector, subject, options);
-  if (effectiveBaseRef(root, graphFile, subject.ticket, snapshot) !== resolveBaseRef(root, subject.base)) unproven();
 }
 
 function ciOwnerIsGone(owner) {
@@ -2756,7 +2809,7 @@ function reconcileCiReservation(lineage, ledger, stateRoot, key) {
 }
 
 function ciAttemptCharged(attempt) {
-  return attempt.status !== 'abandoned' || attempt.stage !== 'reserved';
+  return attempt.status !== 'abandoned' || !['reserved', 'not-spawned'].includes(attempt.stage);
 }
 
 function ciJournal(graphDir, ticket) {
@@ -2877,11 +2930,7 @@ function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot,
 function inspectCi(options, scope, selector, priorSubject, locked = false) {
   const graph = path.join(selector.graphDir, 'tickets.json');
   const snapshot = graphSnapshot(graph, scope.ticket);
-  const baseRef = effectiveBaseRef(scope.worktree, graph, scope.ticket, snapshot);
   const subject = priorSubject || ciContext.prepareCodex(selector, options);
-  if (subject.graph_sha256 !== snapshot.sha256
-      || subject.base_head !== git(scope.worktree, ['rev-parse', '--verify', baseRef + '^{commit}']))
-    fail('CI_FIX_SUBJECT_CHANGED', 'selected CI base or graph is outside the canonical ticket scope');
   const loaded = loadConfig(scope.worktree, { runtime: 'codex', env: options.env || process.env, routed: true });
   if (!loaded.valid) fail('INVALID_CONFIG', 'CI repair configuration is invalid');
   const stateRoot = hostStateRoot(options, scope);
@@ -2895,7 +2944,10 @@ function inspectCi(options, scope, selector, priorSubject, locked = false) {
     const journal = ciJournal(selector.graphDir, selector.ticket);
     const ledger = lineage.read();
     const prior = ciAttemptScope(ledger, ledger.attempts.at(-1));
-    if (prior.base !== subject.base) proveCiRetarget(options, selector, subject, prior);
+    const baseRef = effectiveBaseRef(scope.worktree, graph, scope.ticket, snapshot, { options, selector, subject, prior });
+    if (subject.graph_sha256 !== snapshot.sha256
+        || subject.base_head !== git(scope.worktree, ['rev-parse', '--verify', baseRef + '^{commit}']))
+      fail('CI_FIX_SUBJECT_CHANGED', 'selected CI base or graph is outside the canonical ticket scope');
     reconcileCiReservation(lineage, ledger, stateRoot, key);
     const decision = ciDecision(subject, lineage, ledger, journal, projectConfiguration.config, stateRoot, key);
     return { selector, subject, lineage, ledger, journal, decision, stateRoot, key, epic,
@@ -2914,7 +2966,7 @@ function ciOutcome(subject, decision) {
     ...(previous ? { previous_dispatch_id: previous.dispatch_id } : {}) };
 }
 
-function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key) {
+function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key, launchOwner) {
   const lineage = ciLineage(stateRoot, ciSubject.prepared, key);
   const lock = lineage.lock();
   try {
@@ -2925,16 +2977,24 @@ function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key) {
         || canonical(ciAttemptScope(ledger, attempt)) !== canonical(lineage.scope)
         || attempt.head !== ciSubject.prepared.head || attempt.failure.log_sha256 !== ciSubject.prepared.failure.log_sha256)
       fail('CI_PREDECESSOR_INVALID', 'CI completion has no matching protected reservation');
+    if (result.stage === 'not-spawned') {
+      const boundary = ciRecorder(attempt).getReservation(dispatchId);
+      if (!launchOwner || canonical(attempt.owner) !== canonical(launchOwner) || attempt.stage !== 'launching'
+          || attempt.child_pid !== undefined || attempt.native_stopped !== undefined
+          || attempt.receipt_sha256 !== undefined || !boundary || boundary.recorded)
+        fail('CI_PREDECESSOR_INVALID', 'native spawn failure differs from its original CI reservation');
+    }
     Object.assign(attempt, result);
     lineage.write(ledger);
   } finally { lock.release(); }
 }
 
-function ciCandidateReservation(lineage, ledger, candidate, original) {
+function ciCandidateReservation(lineage, ledger, candidate, original, allowStale = false) {
   const reservation = ledger.attempts.find(row => row.dispatch_id === candidate.dispatch_id);
   const subject = candidate.ci_subject.prepared;
   const { text: _text, ...failure } = subject.failure;
-  if (!reservation || !['pending', 'confirmed'].includes(reservation.status)
+  const stale = allowStale && reservation?.status === 'stale' && reservation.candidate_id === candidate.candidate_id;
+  if (!reservation || (!stale && !['pending', 'confirmed'].includes(reservation.status))
       || (reservation.status === 'pending' && reservation !== ledger.attempts.at(-1))
       || candidate.worktree !== subject.worktree || candidate.branch !== subject.branch || candidate.ticket !== subject.ticket
       || candidate.expected_head !== subject.head || candidate.expected_base !== subject.base_head
@@ -2980,16 +3040,26 @@ function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
       fail('CI_PREDECESSOR_INVALID', 'CI dispatch id has already been reserved');
     const { text, ...failure } = subject.failure;
     ledger.epic ??= current.epic;
-    ledger.attempts.push({ status: 'pending', stage: 'reserved', scope: current.lineage.scope,
-      owner: { host: os.hostname(), pid: process.pid, run_id: scope.run_id },
+    const owner = { host: os.hostname(), pid: process.pid, run_id: scope.run_id };
+    ledger.attempts.push({ status: 'pending', stage: 'reserved', scope: current.lineage.scope, owner,
       dispatch_id: dispatchId, head: subject.head, failure,
       previous_dispatch_id: decision.previous?.dispatch_id || null, model: selection.model, effort: selection.effort,
       rung: selection.rung, journal: journal.pin, receipt_store: recorder.storeDir });
     current.lineage.write(ledger);
     const update = facts => completeCiLineage({ prepared: subject }, dispatchId, { status: 'pending', ...facts },
-      current.stateRoot, current.key);
+      current.stateRoot, current.key, owner);
     return { boundary, input: { ...input, model: selection.model, effort: selection.effort }, selection, recorder, update };
   } finally { lock.release(); }
+}
+
+function ciRemoteHead(options, root, target) {
+  const run = options.execFileSync || execFileSync;
+  const [oid, ref, extra] = run('git', ['ls-remote', '--exit-code', '--refs', 'origin', target], {
+    cwd: root, env: scopeFreeEnv(), encoding: 'utf8', timeout: 120000,
+  }).trim().split(/\s+/);
+  if (!/^[0-9a-f]{40}$/.test(oid) || ref !== target || extra !== undefined)
+    fail('REPAIR_PUBLICATION_PENDING', 'original CI remote branch is ambiguous');
+  return oid;
 }
 
 function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
@@ -3030,12 +3100,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
     const target = 'refs/heads/' + candidate.branch;
     const run = options.execFileSync || execFileSync;
     const gitOptions = { cwd: root, env: scopeFreeEnv(), encoding: 'utf8', timeout: 120000 };
-    const remoteHead = () => {
-      const [oid, ref, extra] = run('git', ['ls-remote', '--exit-code', '--refs', 'origin', target], gitOptions).trim().split(/\s+/);
-      if (!/^[0-9a-f]{40}$/.test(oid) || ref !== target || extra !== undefined)
-        fail('REPAIR_PUBLICATION_PENDING', 'original CI remote branch is ambiguous');
-      return oid;
-    };
+    const remoteHead = () => ciRemoteHead(options, root, target);
     let pushAttempts = pushes;
     try {
       const publishedPr = () => ciContext.observeCodexPublication(subject.prepared, artifact.commit, options);
@@ -3610,6 +3675,93 @@ function candidatePolicy(candidate, original) {
   return original.policy_version;
 }
 
+// @security: signing can leave an object before the branch advances.
+function ciCandidateHasSignedObject(candidate) {
+  const run = (args, input) => execFileSync('git', ['--no-replace-objects', '-C', candidate.worktree, ...args], {
+    input, encoding: 'utf8', env: { ...scopeFreeEnv(), GIT_NO_LAZY_FETCH: '1' },
+    stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 16 * 1024 * 1024,
+  });
+  const commits = run(['cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objectname) %(objecttype)'])
+    .split('\n').filter(line => line.endsWith(' commit')).map(line => line.split(' ')[0]);
+  const trees = run(['log', '--no-walk=unsorted', '--stdin', '--format=%H %T', '--no-notes', '--no-show-signature',
+    '--no-decorate', '--no-color', '--no-patch'], commits.join('\n') + '\n').trim().split('\n');
+  if (!commits.length || trees.length !== commits.length || trees.some(line => !/^[a-f0-9]{40} [a-f0-9]{40}$/.test(line)))
+    fail('REPAIR_PUBLICATION_PENDING', 'local Git commit inventory is incomplete');
+  return trees.some(line => {
+    const [oid, tree] = line.split(' ');
+    if (tree !== candidate.scoped_tree) return false;
+    const headers = run(['cat-file', 'commit', oid]).split('\n\n', 1)[0].split('\n');
+    return headers.filter(header => header.startsWith('parent ')).join('\n') === 'parent ' + candidate.expected_head
+      && headers.some(header => /^gpgsig(?:-sha256)? /.test(header));
+  });
+}
+
+function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, recoveryLock) {
+  const { candidate_id: id, worktree: root, ci_subject: { selector, prepared: subject } } = candidate;
+  const lineage = ciLineage(stateRoot, subject, key);
+  const lock = lineage.lock();
+  const pending = reason => candidateRefusal('REPAIR_PUBLICATION_PENDING',
+    'original CI candidate is still fenced: ' + reason, candidate);
+  const stale = plan => Object.freeze({ schema: SCHEMA, status: 'stale', resumed: true,
+    candidate_id: id, superseding_plan_sha256: plan });
+  try {
+    if (canonical(readSealed(candidateFile(stateRoot, id), key)) !== canonical(candidate))
+      throw pending('authenticated candidate changed during recovery');
+    const original = authenticatedReceipt(recorder, candidate.dispatch_id, 'ci-fix');
+    candidatePolicy(candidate, original);
+    const ledger = lineage.read();
+    const reservation = ciCandidateReservation(lineage, ledger, candidate, original, true);
+    if (recorder.storeDir !== reservation.receipt_store) throw pending('receipt store differs');
+    if (reservation.status === 'stale') return stale(reservation.superseding_plan_sha256);
+    if (reservation.status !== 'pending' || !ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))
+      throw pending('the original owner or native launch may still act');
+    const graph = liveGraph(options, root, candidate.ticket);
+    if (!graph || graph.file !== path.join(selector.graphDir, 'tickets.json')) throw pending('canonical graph differs');
+    const plan = planSnapshot(graph.file, graph.snapshot.row);
+    if (plan.sha256 === candidate.plan_sha256) return null;
+
+    try {
+      if (reservation.stage !== 'accepted' || recorder.isConsumed(candidate.dispatch_id)
+          || readSealed(finalizationFile(stateRoot, id), key)
+          || readSealed(path.join(privateDirectory(stateRoot, 'ci-publications'), id + '.json'), key)
+          || !ciHasJournalPrefix(ciJournal(selector.graphDir, candidate.ticket), reservation.journal))
+        throw pending('original receipt, journal, signing or publication custody changed');
+      const currentSelector = { ...selector, plan_sha256: plan.sha256 };
+      const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
+      hostVerification.assignPlan(plan.text, allowList);
+      pinnedVerification(options, root, plan, allowList);
+      const current = ciContext.readCodexScope(currentSelector, options);
+      if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'head', 'graph_dir']
+        .some(field => current[field] !== subject[field])
+          || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
+          || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
+        throw pending('current verification subject or base ancestry is unverified');
+      }
+      const base = effectiveBaseRef(root, graph.file, candidate.ticket, graph.snapshot,
+        { options, selector: currentSelector, subject: current, prior: subject });
+      if (git(root, ['rev-parse', '--verify', base + '^{commit}']) !== current.base_head)
+        throw pending('the authenticated current base moved');
+      if (ciCandidateHasSignedObject(candidate)
+          || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== candidate.expected_head)
+        throw pending('signing or remote publication may have taken effect');
+      ciContext.recheckCodexScope(currentSelector, current, options);
+      if (allowListDigest(configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options))
+          !== allowListDigest(allowList))
+        throw pending('current verification approval changed during recovery');
+      if ([lock, recoveryLock].some(held => Date.now() - Date.parse(held.owner.at) >= LOCK_TTL_MS
+          || JSON.parse(fs.readFileSync(path.join(held.path, 'owner.json'), 'utf8')).token !== held.owner.token))
+        throw pending('recovery locks expired during readback');
+    } catch (error) {
+      if (error.candidate_id === id) throw error;
+      throw pending(error.message);
+    }
+
+    Object.assign(reservation, { status: 'stale', candidate_id: id, superseding_plan_sha256: plan.sha256 });
+    lineage.write(ledger);
+    return stale(plan.sha256);
+  } finally { lock.release(); }
+}
+
 async function resumeFinalization(options, candidateId, liveScopeInput) {
   if (typeof candidateId !== 'string' || !/^[0-9a-f]{64}$/.test(candidateId)) {
     fail('INVALID_INPUT', 'candidate id must be a 64-character hex digest');
@@ -3672,14 +3824,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     }
 
     if (candidate.expected_role === 'ci-fix') {
-      const lineage = ciLineage(stateRoot, candidate.ci_subject.prepared, key);
-      const lineageLock = lineage.lock();
-      try {
-        const reservation = ciCandidateReservation(lineage, lineage.read(), candidate, original);
-        if (recorder.storeDir !== reservation.receipt_store || reservation.status !== 'pending'
-            || !ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))
-          throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'original CI candidate is still fenced', candidate);
-      } finally { lineageLock.release(); }
+      const stale = retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, lock);
+      if (stale) return stale;
     }
 
     const liveHead = git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
@@ -3702,7 +3848,9 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     check('branch', () => git(worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']) === candidate.branch);
     check('head', () => git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']) === candidate.expected_head);
     check('base', () => {
-      const baseRef = effectiveBaseRef(worktree, graph.file, candidate.ticket, graph.snapshot);
+      const ci = candidate.ci_subject;
+      const baseRef = effectiveBaseRef(worktree, graph.file, candidate.ticket, graph.snapshot,
+        ci && { options, selector: ci.selector, subject: ci.prepared });
       return baseRef === candidate.base_ref
         && git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]) === candidate.expected_base;
     });
@@ -3982,7 +4130,8 @@ function createCodexDeliveryHost(options = {}) {
         return investigationResearch(options, scope, runtimeHost, agentDir, agentManifest, env, prompt, baseContext, inv);
       }
       const committing = ['executor', 'ci-fix'].includes(request.role);
-      const preparedBase = repairPrepared || (committing ? executorPreflight(options, scope, context.plan_sha256) : null);
+      const preparedBase = repairPrepared || (committing ? executorPreflight(options, scope, context.plan_sha256,
+        ciPrepared && { options, selector: ciSelector, subject: ciPrepared }) : null);
       if (request.role === 'executor') roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: preparedBase.commit.worktree, newAttempt: true });
       const prepared = ciPrepared ? Object.freeze({ ...preparedBase, expectedRole: 'ci-fix', ciSubject: { selector: ciSelector, prepared: ciPrepared } }) : preparedBase;
       if (committing) {
@@ -4143,7 +4292,9 @@ function createCodexDeliveryHost(options = {}) {
       let result;
       try { result = await dispatchAgent(request.dispatch_id, context); }
       catch (error) {
-        if (ciNativeStarted && (ciNativeStopped || ['NONCOMPLIANT_RECEIPT', 'MISSING_RECEIPT',
+        if (ciNativeStarted && isNativeSpawnFailure(error, scope, request.dispatch_id))
+          ciDispatch.update({ status: 'abandoned', stage: 'not-spawned' });
+        else if (ciNativeStarted && (ciNativeStopped || ['NONCOMPLIANT_RECEIPT', 'MISSING_RECEIPT',
           'RUNTIME_EVIDENCE_MISMATCH', 'RUNTIME_EVIDENCE_INVALID', 'RUNTIME_EVIDENCE_MISSING'].includes(error.code)))
           ciDispatch.update({ stage: 'rejected', failure_code: error.code || 'INVALID_RESULT' });
         throw error;
@@ -4431,7 +4582,8 @@ async function runResumeCli(argv, stdout, options) {
       pause: options.pause, repairLiveRetryDelaysMs: options.repairLiveRetryDelaysMs,
     });
     result = await host.resumeFinalization(parsed.candidateId, scope);
-    controller.complete(scope.run_id, { reason: 'recovered signed commit ' + result.artifact.commit });
+    controller.complete(scope.run_id, { reason: result.status === 'stale'
+      ? 'retired stale CI candidate ' + result.candidate_id : 'recovered signed commit ' + result.artifact.commit });
   } catch (error) {
     try {
       controller.fail(scope.run_id, {

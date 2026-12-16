@@ -19,6 +19,7 @@ const {
   EFFORTS,
   createCodexCliLauncher,
   createCodexRuntimeHost,
+  isNativeSpawnFailure,
   observedSelection,
   parseNativeCodexTranscript,
   parseNativeParentSpawn,
@@ -1233,6 +1234,32 @@ test('actual launcher refuses a nonexistent worktree without requiring Git for e
         && ['ENOENT', 'ENOTDIR'].some((code) => error.message
           === 'codex-runtime-host: Codex process failed: spawn ' + process.execPath + ' ' + code)));
     assert.equal(fs.existsSync(worktree), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('only a synchronous native spawn throw proves that this dispatch did not start', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-spawn-outcome-'));
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  const scope = { ...SCOPE, worktree };
+  const dispatchId = 'original-dispatch';
+  const launch = spawn => createCodexCliLauncher({
+    scope, capabilities, executable: 'codex', taskDir: path.join(root, 'tasks'), spawn,
+  })('fixture', { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write', dispatch_id: dispatchId });
+  try {
+    await assert.rejects(() => launch(() => { throw new Error('synchronous spawn failure'); }), error => {
+      assert.equal(error.code, 'RUNTIME_UNAVAILABLE');
+      assert.equal(isNativeSpawnFailure(error, scope, dispatchId), true);
+      assert.equal(isNativeSpawnFailure(error, scope, 'different-dispatch'), false);
+      assert.equal(isNativeSpawnFailure(error, { ...scope, run_id: 'different-run' }, dispatchId), false);
+      assert.equal(isNativeSpawnFailure({ ...error }, scope, dispatchId), false);
+      return true;
+    });
+    await assert.rejects(() => launch(() => ({})), error => {
+      assert.equal(error.code, 'RUNTIME_UNAVAILABLE');
+      assert.equal(isNativeSpawnFailure(error, scope, dispatchId), false);
+      return true;
+    });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
