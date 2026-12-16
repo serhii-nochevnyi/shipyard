@@ -316,13 +316,15 @@ function aggregateReadyFixture(t, { legacy = false } = {}) {
     html_url: `https://github.com/${repo}/pull/${number}`, head: source(EPIC, slug), base: source('main') });
   const pulls = [pull(8, 'fork/app', '')];
   const { aggregatePr } = require(path.join(scripts, 'deliver-dispatch.cjs'));
-  const run = (action, { head = refs[EPIC], number = 77, move, blockUndo = false } = {}) => aggregatePr([
+  let unreadable = 0;
+  const run = (action, { head = refs[EPIC], number = 77, move, blockUndo = false, readFailures = 0,
+    applied = true, lostAck = false, verdict = true } = {}) => aggregatePr([
     action, ...(action === 'reconcile' ? [] : [EPIC]),
     '--graph-dir', graphDir, '--phase', '29', '--repo', repo, '--binding', owner.lease_id,
     ...(action === 'ready' ? ['--pr', String(number), '--head', head] : []),
   ], {
     cwd: f.root, env: { ...f.env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner) },
-    aggregateReview: args => args.live.headRefOid === refs[EPIC] && args.live.baseRefOid === refs.main,
+    aggregateReview: args => verdict && args.live.headRefOid === refs[EPIC] && args.live.baseRefOid === refs.main,
     run(file, args) {
       if (file === 'git') {
         if (args[0] !== 'ls-remote') return f.git(...args);
@@ -334,7 +336,13 @@ function aggregateReadyFixture(t, { legacy = false } = {}) {
       const flag = name => args[args.indexOf(name) + 1];
       const endpoint = args.find(arg => arg.startsWith('repos/'));
       if (endpoint?.endsWith('/pulls')) return JSON.stringify([pulls]);
-      if (endpoint?.includes('/pulls/')) return JSON.stringify(pulls.find(row => endpoint.endsWith('/' + row.number)));
+      if (endpoint?.includes('/pulls/')) {
+        if (unreadable > 0) {
+          unreadable--;
+          throw new Error('pull request detail is temporarily unavailable');
+        }
+        return JSON.stringify(pulls.find(row => endpoint.endsWith('/' + row.number)));
+      }
       if (endpoint?.includes('/compare/')) return JSON.stringify({ ahead_by: 1, base_commit: { sha: refs.main } });
       if (args[0] === 'pr' && args[1] === 'create') {
         pulls.push(pull(77, repo, fs.readFileSync(flag('--body-file'), 'utf8')));
@@ -354,7 +362,9 @@ function aggregateReadyFixture(t, { legacy = false } = {}) {
           if (move === EPIC) pr.head = source(EPIC);
           else pr.base = source('main');
         }
-        pr.draft = false;
+        if (applied) pr.draft = false;
+        unreadable = readFailures;
+        if (lostAck) throw new Error('ready acknowledgement is unavailable');
       }
       return '';
     },
@@ -381,6 +391,46 @@ test('a verified upgraded legacy owner creates and readies its own aggregate alo
   assert.equal((await f.run('ready')).state, 'ready');
   assert.deepEqual(f.effects, ['create', 'ready']);
   assert.equal(f.pulls[0].draft, true);
+});
+
+test('a transient readiness read adopts the original ready revision without compensation', async t => {
+  const f = aggregateReadyFixture(t);
+  await f.run('create');
+  const result = await f.run('ready', { readFailures: 1 });
+  assert.equal(result.state, 'ready');
+  assert.equal(result.draft, false);
+  assert.deepEqual(f.claim().settlement, {
+    disposition: 'applied', evidence: { pr: 77, head: f.refs[EPIC], draft: false },
+  });
+  assert.equal((await f.run('ready')).state, 'ready');
+  assert.deepEqual(f.effects, ['create', 'ready']);
+});
+
+for (const applied of [true, false]) test(`unavailable readiness keeps the exact intent pending until an unchanged ${applied ? 'ready PR' : 'draft'} is verified`, async t => {
+  const f = aggregateReadyFixture(t);
+  await f.run('create');
+  await assert.rejects(() => f.run('ready', { applied, lostAck: true, readFailures: 2 }), { code: 'EFFECT_HELD' });
+  const original = f.claim();
+  assert.equal(original.status, 'linked');
+  assert.equal(original.progress.ready, 'running');
+  assert.equal(original.operation.details.head, f.refs[EPIC]);
+  assert.equal(original.operation.details.baseOid, f.refs.main);
+  assert.equal(original.settlement, undefined);
+  assert.deepEqual(f.effects, ['create', 'ready']);
+  const reconciled = await f.run('reconcile');
+  assert.equal(reconciled.state, applied ? 'ready' : 'pending');
+  assert.equal(reconciled.draft, !applied);
+  assert.deepEqual(f.effects, ['create', 'ready']);
+  if (!applied) {
+    await assert.rejects(() => f.run('ready', { verdict: false }), { code: 'REVIEW_UNVERIFIED' });
+    assert.equal(f.claim().status, 'linked');
+    assert.deepEqual(f.effects, ['create', 'ready']);
+  }
+  assert.equal((await f.run('ready')).state, 'ready');
+  assert.equal(f.claim().intent_id, original.intent_id);
+  assert.deepEqual(f.claim().operation, original.operation);
+  assert.equal(f.claim().settlement.disposition, 'applied');
+  assert.deepEqual(f.effects, applied ? ['create', 'ready'] : ['create', 'ready', 'ready']);
 });
 
 for (const move of [EPIC, 'main']) test(`aggregate readiness restores draft after ${move} moves during submission`, async t => {

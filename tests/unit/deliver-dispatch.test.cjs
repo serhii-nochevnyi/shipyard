@@ -2807,7 +2807,9 @@ for (const tracked of [true, false]) {
         }
         fs.writeFileSync(release, '');
         if (!interrupt) {
-          assert.notEqual((await exit).code, 0);
+          const { code } = await exit;
+          if (kind === 'ready') assert.equal(code, 0);
+          else assert.notEqual(code, 0);
           a = successor();
         }
         const { effectProcessPresent } = require(path.join(scripts, 'run-controller.cjs'));

@@ -258,10 +258,11 @@ test('bind-legacy renews an expired coordinator through a reconciled legacy tran
   assert.throws(() => authenticateEpicObserver(f.graph, previousBinding), { code: 'EPIC_OWNER_REQUIRED' });
 });
 
-function aggregateFixture(f, repo, branches) {
+function aggregateFixture(f, repo, branches, { interruptReadyReadback = false } = {}) {
   const { aggregatePr } = require(scripts + 'deliver-dispatch.cjs');
   const pulls = [];
   const mutations = [];
+  let unreadablePr;
   const heads = Object.fromEntries([...branches, 'main']
     .map(branch => [branch, f.git('rev-parse', branch)]));
   const run = (argv, { cwd, env }) => aggregatePr(argv, {
@@ -279,7 +280,11 @@ function aggregateFixture(f, repo, branches) {
       if (command !== 'gh') throw new Error('unexpected aggregate command');
       const endpoint = args.find(arg => arg.startsWith('repos/'));
       if (endpoint === 'repos/' + repo + '/pulls') return JSON.stringify([pulls]);
-      if (endpoint?.includes('/pulls/')) return JSON.stringify(pulls.find(row => endpoint.endsWith('/' + row.number)));
+      if (endpoint?.includes('/pulls/')) {
+        const row = pulls.find(row => endpoint.endsWith('/' + row.number));
+        if (row && row.number === unreadablePr) throw new Error('fixture ready readback unavailable');
+        return JSON.stringify(row);
+      }
       if (endpoint?.includes('/compare/')) return JSON.stringify({ ahead_by: 1, base_commit: { sha: heads.main } });
       if (args[0] !== 'pr') throw new Error('unexpected aggregate remote read');
       const flag = name => args[args.indexOf(name) + 1];
@@ -297,6 +302,7 @@ function aggregateFixture(f, repo, branches) {
         assert.equal(row.draft, true);
         row.draft = false;
         mutations.push(['ready', row.head.ref, row.number]);
+        if (interruptReadyReadback) unreadablePr = row.number;
       }
       throw new Error('fixture lost the remote acknowledgement');
     },
@@ -305,7 +311,7 @@ function aggregateFixture(f, repo, branches) {
     '--phase', String(binding.phase), '--binding', JSON.stringify(binding), '--repo', repo], {
     cwd: f.root, env: { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
   });
-  return { heads, mutations, run, invoke };
+  return { heads, mutations, run, invoke, restoreReadyReadback() { unreadablePr = undefined; } };
 }
 
 function retainOfflineRepair() {
@@ -452,7 +458,8 @@ async function rehearseAggregate(f, repo, members) {
     await assert.rejects(invoke(owner.binding, [...ready.slice(0, -1), 'f'.repeat(40)]), { code: 'REF_UNVERIFIED' });
     assert.equal(mutations.length, before + 1);
     const readied = await Promise.allSettled([invoke(owner.binding, ready), invoke(owner.binding, ready)]);
-    assert.ok(readied.some(result => /fixture lost the remote acknowledgement/.test(result.reason?.message)));
+    assert.ok(readied.some(result => result.status === 'fulfilled'
+      && result.value.pr === draft.pr && result.value.draft === false));
     assert.equal((await invoke(owner.binding, ['reconcile'])).draft, false);
     assert.equal((await invoke(owner.binding, ready)).pr, draft.pr);
     assert.deepEqual(mutations.slice(before), [['create', branch, draft.pr], ['ready', branch, draft.pr]]);
@@ -836,7 +843,7 @@ for (const tracked of [true, false]) {
     f.git('branch', 'epic/a');
     f.git('branch', 'epic/b');
     fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
-    const aggregate = aggregateFixture(f, repo, ['epic/a', 'epic/b']);
+    const aggregate = aggregateFixture(f, repo, ['epic/a', 'epic/b'], { interruptReadyReadback: true });
     const reconciled = [];
     let interruptRollback = false;
     const statuses = {};
@@ -960,13 +967,17 @@ for (const tracked of [true, false]) {
     await assert.rejects(aggregate.invoke(active.binding, ['create', 'epic/a', 'main']), /lost the remote acknowledgement/);
     const draft = await aggregate.invoke(active.binding, ['reconcile']);
     const ready = ['ready', 'epic/a', '--pr', String(draft.pr), '--head', aggregate.heads['epic/a']];
-    await assert.rejects(aggregate.invoke(active.binding, ready), /lost the remote acknowledgement/);
+    await assert.rejects(aggregate.invoke(active.binding, ready), {
+      code: 'EFFECT_HELD',
+      message: /fixture ready readback unavailable/,
+    });
     const readyIntent = 'aggregate-ready-' + digest(['github:' + repo, 'refs/heads/epic/a', 'refs/heads/main',
       draft.pr, aggregate.heads['epic/a'], aggregate.heads.main]);
     const pending = Object.values(createGraphRunStore(f.graph).read().epics[epicKey(active.binding)].checkpoint.intents)
       .find(effect => effect.operation.action === 'aggregate-ready');
     assert.equal(pending.intent_id, readyIntent);
     assert.equal(pending.status, 'linked');
+    aggregate.restoreReadyReadback();
 
     process.kill(-old.pid, 'SIGTERM');
     await exited;
