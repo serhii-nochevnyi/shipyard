@@ -621,10 +621,22 @@ else if (endpoint === 'repos/acme/demo/pulls/77/requested_reviewers') {
   if (args.includes('POST')) {
     const login = value('-f').split('=')[1];
     if (login !== 'copilot-pull-request-reviewer[bot]') process.exit(9);
+    if (process.env.FIXTURE_OPTIONAL_UNAVAILABLE) {
+      process.stderr.write('gh: Review cannot be requested (HTTP 422)');
+      process.exit(1);
+    }
     if (process.env.FIXTURE_REFUSE_REQUEST) process.exit(65);
     if (process.env.FIXTURE_REVIEWED) data.reviews.push({ id: 21, user: { login }, commit_id: data.pulls.at(-1).head.sha });
     else data.requested.push({ login });
     record('request');
+  } else if (process.env.FIXTURE_UNREADABLE_REQUEST && data.requested.length) {
+    if (!data.unreadableRequest) {
+      data.unreadableRequest = true;
+      fs.writeFileSync(model, JSON.stringify(data));
+      process.stderr.write('gh: Request readback unavailable (HTTP 422)');
+      process.exit(1);
+    }
+    reply({ users: [] });
   } else reply({ users: data.requested });
 } else if (args[0] === 'pr' && args[1] === 'comment' && args[2] === '77') {
   data.comments.push({ id: data.comments.length + 1, body: value('--body'), created_at: '2026-01-01T00:00:00Z' });
@@ -779,6 +791,41 @@ for (const [stage, observeFirst] of [['push', true], ['create', true], ['create'
   assert.equal(f.claim().settlement.evidence.reviewers, true);
   assert.equal(call(f.publish()).status, 0);
   assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'request']);
+});
+
+test('legacy publication keeps an accepted request pending after unreadable readback', t => {
+  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
+  const { spawnSync } = require('node:child_process');
+  const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
+  const unreadable = call(f.publish({ FIXTURE_UNREADABLE_REQUEST: '1' }));
+  assert.notEqual(unreadable.status, 0);
+  assert.match(unreadable.stderr, /Request readback unavailable/);
+  const pending = f.claim();
+  assert.equal(pending.status, 'linked');
+  assert.equal(pending.progress.review.steps.request.submitted, true);
+  assert.equal(pending.progress.review.steps.request.done, undefined);
+  const resumed = call(f.publish());
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(f.claim().progress.review.steps.request.result, true);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'request']);
+});
+
+test('legacy publication settles after a definitive optional reviewer refusal', t => {
+  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
+  const { spawnSync } = require('node:child_process');
+  const submit = f.publish({ FIXTURE_OPTIONAL_UNAVAILABLE: '1' });
+  const published = spawnSync(process.execPath, submit.args, submit.options);
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(JSON.parse(published.stdout).pr, 77);
+  const claim = f.claim();
+  assert.equal(claim.status, 'settled');
+  assert.equal(claim.progress.review.steps.coderabbit.observation.comment_id, 1);
+  assert.equal(claim.progress.review.steps.request.done, true);
+  assert.equal(claim.progress.review.steps.request.result, false);
+  assert.match(claim.progress.review.steps.request.error, /HTTP 422/);
+  const replay = f.reconcile();
+  assert.equal(spawnSync(process.execPath, replay.args, replay.options).status, 0);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment']);
 });
 
 for (const observeFirst of [true, false]) test(`legacy publication recovers a lost first reviewer acknowledgement with ${observeFirst ? 'reconcile first' : 'publish first'}`, t => {

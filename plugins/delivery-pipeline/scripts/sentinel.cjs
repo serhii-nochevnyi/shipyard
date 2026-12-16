@@ -763,11 +763,12 @@ function currentReviewRequest(live, pr = live.number, head = live.headRefOid) {
   let id = reviewRequestIntent(live.repo, pr, head);
   const reconciled = new Set();
   for (;;) {
-    const claim = controller.readEffect(owner, id).claim;
+    const { claim, local } = controller.readEffect(owner, id);
     const proof = claim?.settlement;
-    if (proof?.disposition !== 'not_applied' || proof.evidence.reference !== 'review-rerequest-readback'
+    const resumable = proof?.disposition === 'not_applied' || proof?.disposition === 'applied' && proof.evidence.complete === false;
+    if (!resumable || proof.evidence.reference !== 'review-rerequest-readback'
         || !proof.evidence.steps || claim.operation.base !== live.baseRefName
-        || claim.operation.details.base_oid !== live.baseRefOid) return { id, claim, reconciled };
+        || claim.operation.details.base_oid !== live.baseRefOid) return { id, claim, prepared: !claim && local?.status === 'prepared', reconciled };
     reconciled.add(id);
     id = reviewRequestIntent(live.repo, pr, head, id);
   }
@@ -815,6 +816,9 @@ async function rerequestReviewOnce(ticket, pr, head, repo, live) {
     }
     linked = existing?.status === 'linked';
     if (linked && existing.epoch !== owner.epoch) return { error: 'the review request requires epic restart reconciliation' };
+    if (linked && controller.readEffect(owner, intentId).local?.status === 'prepared') {
+      controller.linkEffect(owner, intentId);
+    }
     if (!linked && attempts().some(row => !reconciled.has(row.intent_id))) {
       return { error: 'an earlier review request has no protected receipt' };
     }
@@ -2111,7 +2115,10 @@ async function mergeTicket(id, reconcileOnly) {
     unresolved = reviewState.unresolved_count;
   } catch { unresolved = null; }
   if (typeof unresolved !== 'number') return block('review threads unreadable — refusing to merge blind');
-  if (!dryRun && owner && currentReviewRequest(live).claim?.status === 'linked') {
+  const reviewRequest = owner && currentReviewRequest(live);
+  if (reviewRequest && (['reserved', 'linked'].includes(reviewRequest.claim?.status)
+      || (!reviewRequest.claim && (reviewRequest.prepared || reviewRequest.reconciled.size)))) {
+    if (dryRun) return block('an incomplete review request would be resumed before merging');
     const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live);
     return block(request.error ? `review re-request remains unresolved (${request.error})`
       : request.already ? 'review already requested on this head; waiting for review'
@@ -2535,8 +2542,9 @@ async function act(id, action) {
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
   }
   if (action === 'rerequest') {
-    const request = owner && currentReviewRequest(pr).claim;
-    if (request?.status === 'linked' || request?.settlement?.disposition === 'applied'
+    const prior = owner && currentReviewRequest(pr);
+    const request = prior?.claim;
+    if (prior?.reconciled.size || request?.status === 'linked' || request?.settlement?.disposition === 'applied'
         && request.settlement.evidence.reference === 'review-rerequest-readback') {
       return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
     }

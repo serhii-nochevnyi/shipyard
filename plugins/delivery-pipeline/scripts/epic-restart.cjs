@@ -665,7 +665,8 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
 
   for (const [key, effect] of Object.entries({ ...before.checkpoint.intents, ...before.claims })) {
     if (continuations[effect.intent_id] || effect.status === 'settled'
-        && !(effect.operation.action === 'review-rerequest' && before.checkpoint.intents[key]?.status === 'linked')) continue;
+        && !(effect.operation.action === 'review-rerequest'
+          && ['prepared', 'linked'].includes(before.checkpoint.intents[key]?.status))) continue;
     if (epicKey(effect.identity) !== epicKey(reference)) {
       hold('RESTART_EFFECT', 'a different graph has an unresolved effect on a protected target', [effect.intent_id]);
     }
@@ -687,8 +688,11 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       && effect.operation.head === handoff.head && effect.operation.base === handoff.base
       && effect.resources.some(entry => entry.kind === 'pr' && entry.value === handoff.pr);
     let receipt;
-    if (pair.claim?.status === 'linked' && claim.operation.action === 'review-rerequest'
-        && !Object.hasOwn(claim.operation.details, 'duty')) {
+    if (claim?.operation.action === 'review-rerequest' && !Object.hasOwn(claim.operation.details, 'duty')) {
+      if (!pair.claim && pair.local?.status === 'prepared') {
+        continuations[effect.intent_id] = { stage: 'unlinked', receipt: digest(pair.local) };
+        continue;
+      }
       const expected = digest(pair);
       const retained = controller.restartReviewObservation(reference, id, effect.intent_id, expected);
       const repository = repositories.find(entry => entry.repository === 'github:' + retained.subject.repo);
