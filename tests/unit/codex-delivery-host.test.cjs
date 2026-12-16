@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const roleArtifact = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const { EventEmitter } = require('node:events');
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
 let entrySelected = 0, entryVariants = 0;
@@ -26,6 +27,7 @@ const { runBounded } = require('../../plugins/delivery-pipeline/scripts/command-
 const {
   createCodexDeliveryHost,
   createFinalizationRecoveryHost,
+  signingGroupMembers,
   parseResumeArguments,
   parseRepairActionResumeArguments,
   readResumeScope,
@@ -2476,6 +2478,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const f = fixture({ physicalPaths: true });
   const ci = mutation?.startsWith('ci-');
   const fixerRole = ci ? 'ci-fix' : 'review-fix';
+  const legacyRepeat = mutation === 'ci-legacy-signing-repeat';
+  const legacyTakeover = mutation === 'ci-legacy-signing-takeover';
+  const legacyCandidate = legacyRepeat || legacyTakeover || mutation === 'ci-legacy-signing-candidate';
+  const signingDeadline = mutation === 'ci-signing-deadline';
+  const signingDrain = mutation === 'ci-signing-drain';
+  const signingIndexTransaction = mutation === 'ci-signing-index-transaction';
+  const asyncSigning = mutation === 'ci-async-signing-custody';
   if (['pending', 'action'].includes(historicalRecovery)) fs.writeFileSync(path.join(f.graphDir, 'delivery-log.jsonl'),
     JSON.stringify({ ts: '2026-10-19T07:31:21.739Z', event: 'status_change', ticket: 'T-999-98',
       from: null, to: 'pending', pr: null }) + '\n');
@@ -2490,7 +2499,10 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     fs.cpSync(originalDir, f.agentDir, { recursive: true });
     fs.rmSync(originalDir, { recursive: true, force: true });
   }
-  fs.writeFileSync(path.join(f.root, 'check.cjs'), "require('node:assert/strict').equal(require('node:fs').readFileSync('src/owned.txt','utf8'), 'fixed by static native review-fix\\n');\n");
+  const acceptedSource = ['fixed by static native review-fix\n'];
+  if (legacyRepeat) acceptedSource.push('first CI fix\n');
+  fs.writeFileSync(path.join(f.root, 'check.cjs'),
+    `require('node:assert/strict').ok(${JSON.stringify(acceptedSource)}.includes(require('node:fs').readFileSync('src/owned.txt','utf8')));\n`);
   git(f.root, 'add', 'check.cjs'); git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture: actual candidate verification');
   f.base = git(f.root, 'rev-parse', 'HEAD'); git(f.root, 'update-ref', 'refs/heads/main', f.base);
   approvedPlan(f, ['node check.cjs']);
@@ -2503,7 +2515,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
   const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
-    'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only'].includes(mutation);
+    'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only',
+    'ci-stale-signing-group'].includes(mutation) || legacyCandidate;
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
   const ciIntervening = ['ci-intervening-red-rerun', 'ci-intervening-forged-rerun'].includes(mutation);
   const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped',
@@ -2512,7 +2525,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     JSON.stringify({ delivery_pipeline: { max_attempts: 1 } }));
   if (mutation === 'ci-plan-defect-threshold') fs.writeFileSync(path.join(f.project, '.planning', 'config.json'),
     JSON.stringify({ delivery_pipeline: { plan_defect_signatures: 2 } }));
-  const ciRepeat = pilot || ['ci-repeat', 'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing',
+  const ciRepeat = pilot || legacyRepeat || ['ci-repeat', 'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing',
     'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed'].includes(mutation)
     || ciScopeChange || ciIntervening;
   const installed = ciRepeat ? installedPolicyFixture(home, f.root, pilot) : null;
@@ -2902,6 +2915,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     }
     const selected = policy.resolveDispatch({ runtime: 'codex', role: fixerRole });
     let leaseNow = Date.now(), leaseController;
+    const injectedSigner = asyncSigning ? Promise.withResolvers() : null;
+    const injectedResult = asyncSigning ? Promise.withResolvers() : null;
     const run = (request = nativeRequest) => {
       const executing = request.role === 'executor';
       const launchRole = executing ? policy.resolveDispatch({ runtime: 'codex', role: 'executor' }) : selected;
@@ -2941,7 +2956,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           'ci-rejected-receipt'].includes(mutation);
         if ((outcome === 'source' && !skipSource)
             || executing || (historicalRecovery && launches > 1))
-          fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'fixed by static native review-fix\n');
+          fs.writeFileSync(path.join(f.root, 'src/owned.txt'),
+            legacyRepeat && launches === 1 ? 'first CI fix\n' : 'fixed by static native review-fix\n');
         if (mutation === 'ci-verification-failed') fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'still broken\n');
         if (mutation === 'foreign-dirty') fs.writeFileSync(path.join(f.root, 'outside.txt'), 'foreign mutation');
         if (mutation === 'self-commit') { git(f.root, 'add', 'src/owned.txt'); git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'unauthorized producer commit'); }
@@ -3073,7 +3089,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       if (historicalRecovery === 'admitted' && launches > 0 && !executing) {
         hostOptions.finalizeCommit = () => { throw Object.assign(new Error('Fixture finalizer interruption'), { code: 'SIGNING_FAILED' }); };
       }
-      if (ciSavedCandidate && !launches)
+      if (mutation === 'ci-live-signing-group' || signingDeadline || signingDrain || signingIndexTransaction) delete hostOptions.finalizeCommit;
+      if (asyncSigning) hostOptions.finalizeCommit = async () => {
+        injectedSigner.resolve();
+        await injectedResult.promise;
+        throw Object.assign(new Error('Asynchronous fixture signer refused'), { code: 'SIGNING_FAILED' });
+      };
+      if (ciSavedCandidate && launches === (legacyRepeat ? 1 : 0))
         hostOptions.finalizeCommit = () => { throw Object.assign(new Error('Interrupted after saving the candidate'), { code: 'SIGNING_FAILED' }); };
       if (defaultAgents) {
         delete hostOptions.agentDir;
@@ -3292,16 +3314,208 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         }
         return;
       }
+      if (signingIndexTransaction) {
+        const previousTimeout = process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS;
+        const previousPath = process.env.PATH;
+        const gitBin = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim();
+        fs.mkdirSync(f.storageRoot, { recursive: true, mode: 0o700 });
+        const bin = fs.mkdtempSync(path.join(f.storageRoot, 'critical-git-'));
+        const marker = path.join(bin, 'updated-ref');
+        const index = path.join(f.root, '.git', 'index');
+        fs.writeFileSync(path.join(bin, 'git'), `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const result = spawnSync(${JSON.stringify(gitBin)}, args, { stdio: 'inherit' });
+process.exitCode = result.status ?? 1;
+if (result.status === 0 && args[0] === '-C' && args[1] === ${JSON.stringify(f.root)} && args[2] === 'update-ref'
+    && fs.existsSync(${JSON.stringify(index + '.lock')})) {
+  fs.writeFileSync(${JSON.stringify(marker)}, args[4]);
+  setTimeout(() => {}, 6000);
+}
+`, { mode: 0o700 });
+        process.env.PATH = bin + path.delimiter + previousPath;
+        process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS = '4500';
+        try {
+          const repaired = await run();
+          assert.equal(repaired.publication.status, 'confirmed');
+          assert.equal(pushes, 1);
+          assert.equal(fs.readFileSync(marker, 'utf8'), git(f.root, 'rev-parse', 'HEAD'));
+          assert.equal(fs.existsSync(index + '.lock'), false);
+          assert.equal(git(f.root, 'diff', '--cached', '--name-only'), '');
+          assert.equal(git(f.root, 'diff', '--name-only'), '');
+        } finally {
+          process.env.PATH = previousPath;
+          if (previousTimeout === undefined) delete process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS;
+          else process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS = previousTimeout;
+        }
+        return;
+      }
+      if (signingDrain) {
+        const repaired = await run();
+        assert.equal(repaired.publication.status, 'confirmed');
+        assert.equal(pushes, 1);
+        const [name] = fs.readdirSync(path.join(stateRoot(f), 'ci-signing'));
+        const signing = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'ci-signing', name), 'utf8')).payload;
+        assert.equal(signing.state, 'group');
+        assert.throws(() => process.kill(-signing.pid, 0), { code: 'ESRCH' });
+        return;
+      }
+      if (mutation === 'ci-live-signing-group' || signingDeadline || asyncSigning) {
+        const previousTimeout = process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS;
+        const ready = path.join(home, 'signer-started');
+        if (!asyncSigning) {
+          fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+          const wrapper = path.join(home, 'gpg-signing-fixture');
+          fs.writeFileSync(wrapper, `#!/bin/bash
+case " $* " in
+  *" -bsau "*) printf '%s\n' "$$" > '${ready}'; exec sleep 45 ;;
+esac
+exec gpg "$@"
+`, { mode: 0o700 });
+          git(f.root, 'config', 'gpg.program', wrapper);
+          if (signingDeadline) process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS = '3000';
+        }
+        const running = run();
+        running.catch(() => {});
+        let signing;
+        let reaped = false;
+        const groupPresent = () => {
+          try { process.kill(-signing.pid, 0); return true; }
+          catch (error) { return error.code !== 'ESRCH'; }
+        };
+        const waitFor = async (condition, maxMs) => {
+          const until = Date.now() + maxMs;
+          while (!condition() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 25));
+          return condition();
+        };
+        const readSigning = () => {
+          const directory = path.join(stateRoot(f), 'ci-signing');
+          try {
+            const name = fs.readdirSync(directory).find(file => file.endsWith('.json'));
+            return name ? JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')).payload : null;
+          } catch (error) {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          }
+        };
+        try {
+          if (asyncSigning) await Promise.race([injectedSigner.promise, running]);
+          assert.ok(await waitFor(() => (signing = readSigning()) && (asyncSigning || fs.existsSync(ready)), 15000),
+            'the actual signing request must reach its durable custody marker');
+          assert.equal(signing.state, asyncSigning ? 'in-process' : 'group');
+          if (!asyncSigning) assert.ok(groupPresent());
+          const { file, ledger } = readLineage();
+          const [attempt] = ledger.attempts;
+          const exited = spawnSync(process.execPath, ['-e', '']);
+          assert.equal(exited.status, 0);
+          attempt.owner.pid = exited.pid;
+          sealRecord(f, file, ledger);
+          fs.appendFileSync(f.plan, '\nSuperseding approved PLAN after a signing interruption.\n');
+          const recover = () => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live,
+            execFileSync: transport, verification: undefined, verificationAllowList,
+          }).resumeFinalization(signing.candidate_id, liveScope(f));
+          await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING',
+            message: /original CI signing process may still write/ });
+          assert.equal(pushes, 0);
+          if (asyncSigning) {
+            injectedResult.resolve();
+            await assert.rejects(running, { code: 'SIGNING_FAILED' });
+          } else {
+            if (!signingDeadline) process.kill(-signing.pid, 'SIGKILL');
+            const signerPid = Number(fs.readFileSync(ready));
+            const groupStopped = () => {
+              if (!groupPresent()) return true;
+              const output = execFileSync('/bin/ps', ['-ax', '-o', 'pid=,pgid=,state='], { encoding: 'utf8' });
+              const members = signingGroupMembers(output, signing.pid);
+              return members?.length && members.every(({ state }) => /^Z/.test(state));
+            };
+            reaped = await waitFor(groupStopped, 8000);
+            assert.ok(reaped, 'the signing group must stop by its deadline');
+            const signerState = spawnSync('/bin/ps', ['-o', 'state=', '-p', String(signerPid)], { encoding: 'utf8' });
+            if (signerState.status === 0) assert.match(signerState.stdout.trim(), /^Z/);
+            else assert.throws(() => process.kill(signerPid, 0), { code: 'ESRCH' });
+            await assert.rejects(running, error => ['COMMIT_FINALIZATION_FAILED', 'REPAIR_PUBLICATION_PENDING'].includes(error.code));
+          }
+          assert.equal((await recover()).status, 'stale');
+          assert.equal(pushes, 0);
+        } finally {
+          injectedResult?.resolve();
+          if (previousTimeout === undefined) delete process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS;
+          else process.env.SHIPYARD_CI_SIGNING_TIMEOUT_MS = previousTimeout;
+          signing ||= readSigning();
+          if (!reaped && signing?.state === 'group' && groupPresent()) {
+            try { process.kill(-signing.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+          }
+          await running.catch(() => {});
+        }
+        return;
+      }
       if (ciSavedCandidate) {
+        let request = nativeRequest;
+        let priorPublication;
+        if (legacyRepeat) {
+          priorPublication = await run();
+          assert.equal(priorPublication.publication.status, 'confirmed');
+          checkId += 10; jobId += 10; ciRun++;
+          request = buildCurrentCiRequest();
+        }
         let candidateId;
-        await assert.rejects(run, error => {
+        await assert.rejects(() => run(request), error => {
           candidateId = error.candidate_id;
           return error.code === 'SIGNING_FAILED' && /^[a-f0-9]{64}$/.test(candidateId);
         });
         const { file, ledger } = readLineage();
-        const [attempt] = ledger.attempts;
+        const attempt = ledger.attempts.at(-1);
         assert.equal(attempt.stage, 'accepted');
+        assert.equal(attempt.rung, legacyRepeat ? 'repeat' : 'base');
         const saved = fs.readFileSync(candidatePath(f, candidateId));
+        if (legacyCandidate) {
+          const legacyId = resealCandidate(f, candidateId, candidate => { delete candidate.signing_protocol; });
+          const candidate = JSON.parse(fs.readFileSync(candidatePath(f, legacyId))).payload;
+          for (const field of ['owner', 'stage', 'scope', 'child_pid', 'native_stopped']) delete attempt[field];
+          sealRecord(f, file, ledger);
+          const recover = () => createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live,
+            execFileSync: transport, verification: undefined, verificationAllowList,
+          }).resumeFinalization(legacyId, f.scope);
+          const identity = crypto.createHash('sha256').update(`${candidate.run_id}\0${candidate.worktree}`).digest('hex');
+          const storeDir = path.join(f.storageRoot, identity, 'runs');
+          if (legacyRepeat) {
+            assert.equal(candidate.receipt_store, priorPublication.boundary_store);
+            assert.notEqual(candidate.receipt_store, path.join(f.storageRoot, identity, 'receipts'));
+            assert.equal(createRunController({ storeDir }).status(candidate.run_id).state, 'failed');
+          } else {
+            await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
+            assert.equal(pushes, 0);
+            let now = Date.now();
+            const scope = owner => createRunScope({ run_id: candidate.run_id, repository_id: candidate.repository,
+              graph_dir: candidate.graph_dir, phase: candidate.phase, ticket: candidate.ticket, worktree: candidate.worktree,
+              runtime: 'codex', provider: 'openai', owner_id: owner.owner_id,
+              dispatch: { dispatch_id: candidate.dispatch_id, role: 'ci-fix', model: candidate.model, effort: candidate.effort,
+                policy_hash: candidate.policy_hash, policy_version: candidate.policy_version } });
+            const makeController = ownerId => createRunController({ storeDir, ownerId, leaseTtlMs: 1000, now: () => now });
+            const controller = makeController('legacy-original');
+            controller.begin(scope(controller));
+            await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
+            if (legacyTakeover) {
+              now += 2000;
+              const successor = makeController('legacy-successor');
+              successor.begin(scope(successor));
+              successor.fail(candidate.run_id, { reason: 'replacement owner marked the same run failed' });
+              assert.equal(successor.status(candidate.run_id).owner.epoch, 1);
+              await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
+              assert.equal(readLineage().ledger.attempts.at(-1).status, 'pending');
+              assert.equal(git(f.root, 'rev-parse', 'HEAD'), candidate.expected_head);
+              assert.equal(pushes, 0);
+              return;
+            }
+            controller.fail(candidate.run_id, { reason: 'synchronous legacy finalizer returned without signing' });
+          }
+          const resumed = await recover();
+          assert.equal(resumed.publication.status, 'confirmed');
+          assert.equal(pushes, legacyRepeat ? 2 : 1);
+          return;
+        }
         const exited = spawnSync(process.execPath, ['-e', '']);
         assert.equal(exited.status, 0);
         attempt.owner.pid = exited.pid;
@@ -3353,6 +3567,17 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
                 message: /local Git commit inventory is incomplete/ });
               assert.deepEqual(readLineage().ledger, ledger);
             } finally { fs.rmSync(alternateFile); }
+          }
+          if (mutation === 'ci-stale-signing-group') {
+            const signer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+              { detached: true, stdio: 'ignore' });
+            const ended = once(signer, 'exit');
+            await once(signer, 'spawn');
+            const signing = path.join(stateRoot(f), 'ci-signing', candidateId + '.json');
+            sealRecord(f, signing, { schema: 'shipyard.ci-signing.v1', candidate_id: candidateId,
+              dispatch_id: attempt.dispatch_id, host: os.hostname(), state: 'group', pid: signer.pid });
+            try { await stillPending(); }
+            finally { process.kill(-signer.pid, 'SIGKILL'); await ended; }
           }
           if (mutation === 'ci-stale-signed-object') {
             const signed = git(f.root, 'commit-tree', '-S', candidate.scoped_tree, '-p', candidate.expected_head,
@@ -6258,6 +6483,18 @@ assert.equal(entrySelected, 43, 'exact code-review entry registration');
 assert.equal(entryVariants, 7, 'all original CLI variants');
 
 
+test('bound CI native launch: ci-signing-process-table', () => {
+  assert.deepEqual(signingGroupMembers('   940  940 Zs  \n  941 940 Z+\n  942 942 S', 940), [
+    { pid: 940, state: 'Zs' }, { pid: 941, state: 'Z+' },
+  ]);
+  assert.deepEqual(signingGroupMembers('  940 940 Z\n  941 940 T', 940), [
+    { pid: 940, state: 'Z' }, { pid: 941, state: 'T' },
+  ]);
+  assert.deepEqual(signingGroupMembers('  942 942 S', 940), []);
+  assert.equal(signingGroupMembers('  940 940 Z\ntruncated', 940), null);
+  assert.equal(signingGroupMembers('', 940), null);
+});
+
 for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
   'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
   'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-carrier-direct', 'ci-carrier-from-epic',
@@ -6265,7 +6502,9 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
   'ci-lineage-reservation', 'ci-lineage-launch',
   'ci-abandoned-reservation', 'ci-lease-expired-before-spawn', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
-  'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only', 'ci-grafted-base',
+  'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only', 'ci-stale-signing-group',
+  'ci-legacy-signing-candidate', 'ci-legacy-signing-repeat', 'ci-legacy-signing-takeover', 'ci-live-signing-group',
+  'ci-signing-deadline', 'ci-signing-drain', 'ci-signing-index-transaction', 'ci-async-signing-custody', 'ci-grafted-base',
   'ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])

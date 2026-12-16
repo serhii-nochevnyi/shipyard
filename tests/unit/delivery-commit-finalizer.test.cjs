@@ -123,6 +123,22 @@ test('creates a verified signed commit and refreshes the ordinary index to a cle
   assert.equal(git(repo, 'show', 'HEAD:outside.txt'), 'base');
 });
 
+test('a failed signer drain preserves the original reference and index', async () => {
+  const { repo, head, options } = makeRepo();
+  fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
+  const beforeIndex = indexBytes(repo);
+  const indexLock = path.resolve(repo, git(repo, 'rev-parse', '--git-path', 'index.lock'));
+  await assert.rejects(finalizeDeliveryCommit(options, () => {
+    assert.equal(fs.existsSync(indexLock), false);
+    assert.deepEqual(indexBytes(repo), beforeIndex);
+    assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+    throw new Error('signer drain was not acknowledged');
+  }), /signer drain was not acknowledged/);
+  assert.equal(fs.existsSync(indexLock), false);
+  assert.deepEqual(indexBytes(repo), beforeIndex);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
+});
+
 test('failed update-ref leaves HEAD unchanged', () => {
   const { repo, head, options } = makeRepo();
   fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'changed\n');
