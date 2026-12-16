@@ -2695,6 +2695,48 @@ for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an inter
   assert.deepStrictEqual(journal.filter(row => row.event === 'review_rerequest').map(row => row.reviewers), [['coderabbitai', 'copilot']]);
 });
 
+test('review request readback uses the retained marker and only new reviews on the exact head', async () => {
+  const { observeReviewRequest } = require(path.join(path.dirname(SENTINEL), 'reviewers.cjs'));
+  const { digest } = require(path.join(path.dirname(SENTINEL), 'run-controller.cjs'));
+  const branch = 'ticket/parent';
+  const login = 'copilot-pull-request-reviewer[bot]';
+  const subject = { repo: handoffRepo, number: 9, branch, head: handoffHead, base: handoffEpic, baseOid: handoffTargetHead };
+  const pr = { number: 9, state: 'open', html_url: `https://github.com/${handoffRepo}/pull/9`,
+    head: { ref: branch, sha: handoffHead, repo: { full_name: handoffRepo } },
+    base: { ref: handoffEpic, sha: handoffTargetHead, repo: { full_name: handoffRepo } } };
+  const marker = '<!-- shipyard-review:11111111-1111-4111-8111-111111111111 -->';
+  const foreign = '<!-- shipyard-review:22222222-2222-4222-8222-222222222222 -->';
+  const retained = { subject, review: {
+    digest: digest(['reinit', handoffRepo, 9, handoffHead, handoffEpic, handoffTargetHead, [], null, null, null, true]),
+    steps: { coderabbit: { marker, before: { lastRequest: 0, lastBot: 1 }, submitted: true, tracked: true },
+      request: { marker: foreign, before: [19], submitted: true, tracked: true } },
+  } };
+  const before = structuredClone(retained);
+  const apiReview = (id, commit_id = handoffHead) => ({ id, commit_id, user: { login } });
+  let reviews = [apiReview(19), apiReview(20, handoffLanding)];
+  let comments = [{ id: 21, body: `@coderabbitai full review\n\n${foreign}` }];
+  const read = async args => {
+    assert.equal(args[0], 'api');
+    assert.ok(args[1].startsWith('repos/' + handoffRepo + '/'));
+    if (args[1].endsWith('/pulls/9')) return pr;
+    if (args[1].endsWith('/requested_reviewers')) return { users: [] };
+    assert.deepEqual(args.slice(2), ['--paginate', '--slurp']);
+    if (args[1].endsWith('/comments')) return [comments];
+    assert.ok(args[1].endsWith('/reviews'));
+    return [reviews];
+  };
+  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: null });
+  reviews.push(apiReview(22));
+  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: { review_id: 22 } });
+  reviews.push(apiReview(23));
+  await assert.rejects(observeReviewRequest(retained, read), /exact-head review receipt is ambiguous/);
+  comments = [{ id: 21, body: `someone else quoted ${marker}` }];
+  await assert.rejects(observeReviewRequest(retained, read), /identity, body or parent is unverified/);
+  assert.deepEqual(retained, before);
+  delete retained.review.steps.coderabbit.marker;
+  await assert.rejects(observeReviewRequest(retained, read), /retained reviewer marker/);
+});
+
 test('Sentinel reruns only the selected workflow and refuses another run on the same head', () => {
   const f = handoffFixture({ childCount: 0 });
   const checksFor = runs => JSON.stringify(runs.map(id => ({

@@ -18,6 +18,7 @@ const { projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { normalizeObservation } = require('./tracker-eligibility.cjs');
 const { createCapacityCoordinator } = require('./capacity-lease.cjs');
 const { validOid } = require('./ticket-pr-match.cjs');
+const { observeReviewRequest } = require('./reviewers.cjs');
 
 const FIVE_MINUTES = 5 * 60_000;
 const MAX_GRACE = 30_000;
@@ -455,6 +456,10 @@ function stoppedProcesses(inventory) {
     if (effect.status === 'settled') continue;
     processes.push(effect.submitter_pid, effect.operation.details.submitter_pid, effect.runner?.pid);
     if (effect.runner?.group) processes.push(-effect.runner.group);
+    if (effect.review_helper_group !== undefined) {
+      const group = effect.review_helper_group;
+      processes.push(Number.isSafeInteger(group) && group > 1 ? -group : NaN);
+    }
   }
   for (const attempt of Object.values(inventory.checkpoint.recovery.admission?.attempts || {})) {
     if (DONE_ATTEMPTS.has(attempt.status)) continue;
@@ -658,7 +663,8 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
   }
 
   for (const [key, effect] of Object.entries({ ...before.checkpoint.intents, ...before.claims })) {
-    if (effect.status === 'settled' || continuations[effect.intent_id]) continue;
+    if (continuations[effect.intent_id] || effect.status === 'settled'
+        && !(effect.operation.action === 'review-rerequest' && before.checkpoint.intents[key]?.status === 'linked')) continue;
     if (epicKey(effect.identity) !== epicKey(reference)) {
       hold('RESTART_EFFECT', 'a different graph has an unresolved effect on a protected target', [effect.intent_id]);
     }
@@ -680,7 +686,21 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       && effect.operation.head === handoff.head && effect.operation.base === handoff.base
       && effect.resources.some(entry => entry.kind === 'pr' && entry.value === handoff.pr);
     let receipt;
-    if (attempt?.native_dispatch) {
+    if (pair.claim?.status === 'linked' && claim.operation.action === 'review-rerequest'
+        && !Object.hasOwn(claim.operation.details, 'duty')) {
+      const expected = digest(pair);
+      const retained = controller.restartReviewObservation(reference, id, effect.intent_id, expected);
+      const repository = repositories.find(entry => entry.repository === 'github:' + retained.subject.repo);
+      if (!repository?.slug) hold('RESTART_EFFECT', 'the reviewer PR has no verified repository', [effect.intent_id]);
+      const result = await observeReviewRequest(retained, args => step('gh', args, { cwd: repository.root }));
+      stoppedProcesses(snapshot());
+      controller.restartReviewObservation(reference, id, effect.intent_id, expected);
+      receipt = observedReceipt({ [effect.intent_id]: {
+        digest: expected, reference: 'review-rerequest-readback',
+        disposition: result.reviewers.length ? 'applied' : 'not_applied',
+      } }, effect.intent_id, pair);
+      Object.assign(receipt.evidence, result);
+    } else if (attempt?.native_dispatch) {
       const observed = require('./dispatch-boundary.cjs').observeNativeDisposition(attempt, graphDir);
       if (!observed || pair.claim?.status !== 'linked' || pair.claim.fingerprint !== attempt.fingerprint
           || digest(pair.local) !== digest(pair.claim) || observed.attempt !== effect.intent_id) {
