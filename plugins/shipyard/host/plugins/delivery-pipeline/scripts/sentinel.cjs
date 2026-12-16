@@ -103,8 +103,10 @@ const valueFlag = (name) => {
   return i === -1 ? null : argv[i + 1] || null;
 };
 
+const runtime = valueFlag('runtime') || process.env.SHIPYARD_RUNTIME || null;
+
 if (!['duty', 'merge', 'report'].includes(cmd)) {
-  console.error('usage: sentinel.cjs <duty|merge <ticket|--all>|report> [--json] [--dry-run] [--parked a,b] [--scope a,b] [--since <iso>]');
+  console.error('usage: sentinel.cjs <duty|merge <ticket|--all>|report> [--json] [--dry-run] [--parked a,b] [--scope a,b] [--runtime codex|claude] [--since <iso>]');
   process.exit(2);
 }
 
@@ -844,6 +846,12 @@ const limbBaseOf = (id, base) => limbBaseOfIn(id, base, { tickets, state });
 const limbRemedy = (id, base, limbId) => limbRemedyIn(id, base, limbId, { tickets, state });
 const diamondHold = (id) => diamondHoldIn(id, { tickets, state });
 
+function baseMergeDuty(item, moved, base) {
+  item.action = 'base-merge';
+  if (moved.behind !== null) item.behind_by = moved.behind;
+  item.why = baseMergeWhy(moved, base);
+}
+
 function dutyItems() {
   const items = [];
   for (const [id, s] of Object.entries(state)) {
@@ -886,8 +894,15 @@ function dutyItems() {
       item.action = 'wait-parent';
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
     } else if ((c.failing || 0) > 0) {
-      item.action = 'ci-fix';
-      item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;
+      // @invariant: a Codex CI repair requires the current base to be incorporated.
+      const currentBase = runtime === 'codex' ? baseCheck(s, s.repo || null, true) : null;
+      if (currentBase?.moved) {
+        item.base_check = 'stale';
+        baseMergeDuty(item, currentBase.moved, base);
+      } else {
+        item.action = 'ci-fix';
+        item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;
+      }
     } else {
     // Threads are read here, BEFORE the pending-CI branch, and only when nothing
     // is failing (a red PR is ci-fix's regardless, and the fetch is a GraphQL
@@ -919,12 +934,8 @@ function dutyItems() {
       // FIRST inside this block, ahead of threads and of pending CI. Everything
       // else here measures the branch against a merge base that no longer exists:
       // a thread serviced now is answered against the wrong diff, and a run we
-      // wait for is validating code that is about to change anyway. It sits AFTER
-      // `ci-fix` for the mirror-image reason — a failing check is the louder fact,
-      // and that fixer is told to merge the base in as its own step 0.
-      item.action = 'base-merge';
-      if (bc.moved.behind !== null) item.behind_by = bc.moved.behind;
-      item.why = baseMergeWhy(bc.moved, base);
+      // wait for is validating code that is about to change anyway.
+      baseMergeDuty(item, bc.moved, base);
     } else if (typeof unresolved === 'number' && unresolved > 0) {
       item.action = 'review-fix';
       item.unresolved = unresolved;

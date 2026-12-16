@@ -2798,8 +2798,9 @@ function ciReceiptMatches(attempt, original) {
 
 function ciNativeQuiescent(attempt) {
   if (!['launching', 'stopped', 'accepted', 'rejected'].includes(attempt.stage)) return false;
-  if (attempt.native_stopped === true) return true;
-  if (attempt.native_group === undefined) return ciProcessIsGone(attempt.child_pid);
+  if (attempt.native_group === undefined) {
+    return attempt.native_stopped === true || ciProcessIsGone(attempt.child_pid);
+  }
   if (!Number.isSafeInteger(attempt.native_group) || attempt.native_group <= 1) return false;
   try { process.kill(-attempt.native_group, 0); }
   catch (error) { return error.code === 'ESRCH'; }

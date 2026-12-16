@@ -27,6 +27,69 @@ for (const base of ['epic/47-policy', 'develop']) test(`public base-merge preser
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
 
+test('exact CI base refresh fences the observed head and fetched base', t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-base-exact-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'project');
+  const remote = path.join(temp, 'origin.git');
+  fs.mkdirSync(root);
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  const ticket = 'T-47-01';
+  const branch = 'ticket/' + ticket;
+  const base = 'epic/47-policy';
+  git('init', '-q', '-b', branch);
+  git('config', 'user.name', 'Base Fixture');
+  git('config', 'user.email', 'base@example.test');
+  git('config', 'commit.gpgsign', 'false');
+  fs.writeFileSync(path.join(root, 'owned.txt'), 'ticket tree');
+  git('add', '.');
+  git('commit', '-qm', 'ticket base');
+  const head = git('rev-parse', 'HEAD');
+  git('init', '-q', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  git('switch', '-qc', base);
+  fs.writeFileSync(path.join(root, 'base.txt'), 'original observed base');
+  git('add', 'base.txt');
+  git('commit', '-qm', 'first base');
+  const original = git('rev-parse', 'HEAD');
+  git('push', '-q', 'origin', base);
+  fs.writeFileSync(path.join(root, 'base.txt'), 'current base');
+  git('commit', '-qam', 'second base');
+  const current = git('rev-parse', 'HEAD');
+  git('push', '-q', 'origin', base);
+  git('switch', '-q', branch);
+  git('update-ref', 'refs/remotes/origin/' + base, original);
+  const graph = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graph, { recursive: true });
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+    [ticket]: { phase: 47, files: ['owned.txt'], branch, epic: base },
+  } }));
+  const { spawnSync } = require('node:child_process');
+  const refresh = (wantHead, wantBase) => spawnSync(process.execPath, [script, ticket,
+    '--worktree', root, '--graph', graph, '--base', base,
+    '--expect-head', wantHead, '--expect-base-oid', wantBase, '--json'], { encoding: 'utf8' });
+  assert.match(refresh(head, original).stderr, /fetched base changed/);
+  assert.equal(git('rev-parse', 'origin/' + base), current);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.match(refresh(original, current).stderr, /head or fetched base changed/);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  git('-c', 'tag.gpgSign=false', 'tag', 'origin/' + base, original);
+  git('branch', 'origin/' + base, original);
+  assert.match(refresh(head, original).stderr, /fetched base changed/);
+  git('switch', '-qc', 'unrelated-same-head');
+  assert.match(refresh(head, current).stderr, /branch differs from the ticket/);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  git('switch', '-q', '--detach', head);
+  assert.match(refresh(head, current).stderr, /branch differs from the ticket/);
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  git('switch', '-q', branch);
+  const accepted = refresh(head, current);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.equal(JSON.parse(accepted.stdout).result, 'merged cleanly');
+  assert.equal(git('rev-parse', 'HEAD'), current);
+  assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+});
+
 test('failed default fetch refuses cached refs before changing the ticket HEAD', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'architecture-fetch-'));
   const git = args => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();

@@ -1414,6 +1414,25 @@ test('duty: a MOVED BASE still outranks it — the same order the board holds', 
   assert.strictEqual(d.items[0].action, 'base-merge', d.items[0].why);
 });
 
+test('Codex red-check duty refreshes a proven stale base before offering CI repair again', () => {
+  const root = project({
+    tickets: { 'T-BM': { branch: 'ticket/T-BM', epic: 'epic/21-x' } },
+    state: { 'T-BM': { ...openGreen(9, 'ticket/T-BM', 'epic/21-x'), checks: checks(1) } },
+    config: epicConfig,
+  });
+  const duty = (runtime, status, extra = {}) => {
+    const result = run(root, ['duty', '--json', '--runtime', runtime], {
+      env: onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-BM',
+        STUB_PR: '9', STUB_MERGE_STATE: status, ...extra }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).items[0];
+  };
+  assert.equal(duty('codex', 'BEHIND').action, 'base-merge');
+  assert.equal(duty('claude', 'BEHIND').action, 'ci-fix');
+  assert.equal(duty('codex', 'CLEAN').action, 'ci-fix');
+});
+
 // The live read, and the path that actually lands PRs.
 const unreadMerge = (env, config) => JSON.parse(run(
   project({
