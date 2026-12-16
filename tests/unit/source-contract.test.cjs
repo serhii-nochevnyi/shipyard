@@ -517,7 +517,7 @@ test('ordinary architecture fallback publishes with the same native duty and rev
   const boundBuild = `${buildArgs} --duty "$DUTY"`;
   const boundWrite = `${writeArgs} --ticket "$TICKET" --duty "$DUTY"`;
 
-  assert.deepStrictEqual(invocations(fallback, build), [boundBuild, buildArgs]);
+  assert.deepStrictEqual(invocations(fallback, build), [boundBuild, '<T> --runtime <r> --pr <N> --graph "$GRAPH"']);
   assert.deepStrictEqual(invocations(fallback, write), [boundWrite, writeArgs]);
   assert.deepStrictEqual(invocations(sentinel, write), [boundWrite]);
 

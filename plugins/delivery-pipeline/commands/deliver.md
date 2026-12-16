@@ -1238,8 +1238,8 @@ loop:
      unbound build for the same canonical graph, ticket, and live PR.
 
      ```text
-     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review "$TICKET" \
-       --runtime <r> --pr "$PR" --graph "$GRAPH"
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review <T> \
+       --runtime <r> --pr <N> --graph "$GRAPH"
      ```
 
      The Codex builder returns a request validated by the Codex host, which
