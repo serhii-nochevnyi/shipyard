@@ -178,6 +178,47 @@ console.log(JSON.stringify({ number: 9, state: 'OPEN', headRefName: ${JSON.strin
       assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
     } finally { git('--git-dir', remote, 'update-ref', ref, current); }
   });
+  await t.test('a local replacement cannot substitute the pinned clean merge tree', () => {
+    git('replace', current, original);
+    try {
+      assert.equal(git('show', current + ':base.txt'), 'original observed base');
+      const repaired = refresh(head, current);
+      assert.equal(repaired.status, 0, repaired.stderr);
+      assert.equal(JSON.parse(repaired.stdout).result, 'merged cleanly');
+      assert.equal(git('rev-parse', 'HEAD'), current);
+      assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+      git('--no-replace-objects', 'diff', '--quiet', 'HEAD', '--');
+    } finally {
+      git('replace', '-d', current);
+      git('reset', '--hard', head);
+    }
+  });
+  for (const substitution of ['replacement', 'graft']) {
+    await t.test(`a local ${substitution} cannot substitute the pinned conflict tree or ancestry`, () => {
+      fs.writeFileSync(path.join(root, 'base.txt'), 'old ticket snapshot');
+      git('add', 'base.txt');
+      git('commit', '-qm', 'diverged unowned path');
+      const conflictedHead = git('rev-parse', 'HEAD');
+      const env = { FIXTURE_LIVE_HEAD: conflictedHead };
+      if (substitution === 'replacement') git('replace', current, original);
+      else {
+        env.GIT_GRAFT_FILE = path.join(temp, 'inherited-grafts');
+        fs.writeFileSync(env.GIT_GRAFT_FILE, `${conflictedHead} ${current}\n`);
+        assert.equal(spawnSync('git', ['-C', root, 'merge-base', '--is-ancestor', current, conflictedHead],
+          { env: { ...process.env, GIT_GRAFT_FILE: env.GIT_GRAFT_FILE }, encoding: 'utf8' }).status, 0);
+      }
+      try {
+        const repaired = refresh(conflictedHead, current, env);
+        assert.equal(repaired.status, 0, repaired.stderr);
+        assert.equal(JSON.parse(repaired.stdout).result, 'resolved mechanically');
+        assert.equal(git('--no-replace-objects', 'show', '-s', '--format=%P', 'HEAD'), `${conflictedHead} ${current}`);
+        assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+      } finally {
+        if (substitution === 'replacement') git('replace', '-d', current);
+        git('reset', '--hard', head);
+      }
+    });
+  }
   git('config', 'remote.origin.fetch', '+refs/heads/unrelated:refs/remotes/origin/unrelated');
   git('update-ref', '-d', 'refs/remotes/origin/' + base);
   const accepted = refresh(head, current);

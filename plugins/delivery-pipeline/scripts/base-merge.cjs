@@ -76,6 +76,10 @@ if (exact && (noFetch || !/^[1-9]\d*$/.test(rawPr || '') || !Number.isSafeIntege
 if (exact && require('./architecture-target.cjs').GIT_SCOPE_KEYS.some(key => Object.hasOwn(process.env, key))) {
   fail('exact base refresh refuses inherited Git checkout overrides');
 }
+if (exact) {
+  // @invariant: every Git probe and mutation in this CLI uses the pinned objects and recorded ancestry.
+  Object.assign(process.env, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
+}
 
 // Resolved, not assumed from cwd: the documented caller is a fixer agent standing
 // IN the worktree, which has no .planning/ of its own when the project keeps it
