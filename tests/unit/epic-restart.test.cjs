@@ -962,7 +962,7 @@ for (const tracked of [true, false]) {
     const ready = ['ready', 'epic/a', '--pr', String(draft.pr), '--head', aggregate.heads['epic/a']];
     await assert.rejects(aggregate.invoke(active.binding, ready), /lost the remote acknowledgement/);
     const readyIntent = 'aggregate-ready-' + digest(['github:' + repo, 'refs/heads/epic/a', 'refs/heads/main',
-      draft.pr, aggregate.heads['epic/a']]);
+      draft.pr, aggregate.heads['epic/a'], aggregate.heads.main]);
     const pending = Object.values(createGraphRunStore(f.graph).read().epics[epicKey(active.binding)].checkpoint.intents)
       .find(effect => effect.operation.action === 'aggregate-ready');
     assert.equal(pending.intent_id, readyIntent);

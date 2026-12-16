@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { pushFixture } = require('./rc55-fixture.cjs');
@@ -275,4 +276,132 @@ test('a rejected refresh push leaves the published and local epic heads intact',
   assert.match(result.stderr, /push to origin.*was rejected/);
   assert.equal(f.git('ls-remote', 'origin', `refs/heads/${EPIC_B}`).split('\t')[0], prior);
   assert.equal(f.git('rev-parse', `refs/heads/${EPIC_B}`), prior);
+});
+
+function aggregateReadyFixture(t, { legacy = false } = {}) {
+  const f = epicFixture(t);
+  const scripts = path.dirname(EPIC_SCRIPT);
+  const graphDir = f.env.SHIPYARD_GRAPH_DIR;
+  const repo = 'acme/app';
+  const base = f.git('rev-parse', 'main');
+  const refs = { main: base, [EPIC]: f.published };
+  const effects = [];
+  const member = { phase: 29, branch: 'ticket/T-29-01-aggregate', epic: EPIC, title: 'Aggregate work' };
+  f.write('.planning/graph/tickets.json', JSON.stringify({
+    epics: { 29: { phaseDir: '29-aggregate', branch: EPIC, repos: [null] } },
+    tickets: { 'T-29-01': member },
+  }));
+  f.git('remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+  const userInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: f.extra });
+  t.after(() => { os.userInfo = userInfo; });
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore, createRepositoryEffectStore, PUBLICATION_HEAD_SCHEMA } = require(path.join(scripts, 'run-store.cjs'));
+  const scope = bindEpic({ graphDir, phase: 29 });
+  const controller = createRunController();
+  let owner;
+  if (legacy) {
+    const { restart: { id } } = controller.requestRestart(scope, 'bind-legacy', {});
+    owner = controller.takeRestart(scope, id, { quiescence: { transition: id }, ownerPid: process.pid });
+    controller.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {},
+      inventory: controller.restartInventory(scope, id) });
+    const store = createGraphRunStore(graphDir);
+    const anchor = { schema: PUBLICATION_HEAD_SCHEMA, version: 1, graph_dir: graphDir, metadata_digest: 'a'.repeat(64) };
+    store.transact(state => { state.publication_head = anchor; });
+    controller.recordRestartPublication(scope, id, anchor);
+    owner = controller.finishRestart(scope, id, () => {}).binding;
+  } else owner = controller.beginEpic(scope).binding;
+  const source = (ref, slug = repo) => ({ ref, sha: refs[ref], repo: { full_name: slug } });
+  const pull = (number, slug, body) => ({ number, state: 'open', draft: true, title: 'Aggregate', body,
+    html_url: `https://github.com/${repo}/pull/${number}`, head: source(EPIC, slug), base: source('main') });
+  const pulls = [pull(8, 'fork/app', '')];
+  const { aggregatePr } = require(path.join(scripts, 'deliver-dispatch.cjs'));
+  const run = (action, { head = refs[EPIC], number = 77, move, blockUndo = false } = {}) => aggregatePr([
+    action, ...(action === 'reconcile' ? [] : [EPIC]),
+    '--graph-dir', graphDir, '--phase', '29', '--repo', repo, '--binding', owner.lease_id,
+    ...(action === 'ready' ? ['--pr', String(number), '--head', head] : []),
+  ], {
+    cwd: f.root, env: { ...f.env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner) },
+    aggregateReview: args => args.live.headRefOid === refs[EPIC] && args.live.baseRefOid === refs.main,
+    run(file, args) {
+      if (file === 'git') {
+        if (args[0] !== 'ls-remote') return f.git(...args);
+        const ref = args.at(-1);
+        return `${refs[ref.slice('refs/heads/'.length)]}\t${ref}`;
+      }
+      if (file === process.execPath && path.basename(args[0]) === 'pr-hygiene.cjs') return 'feat: aggregate';
+      assert.equal(file, 'gh');
+      const flag = name => args[args.indexOf(name) + 1];
+      const endpoint = args.find(arg => arg.startsWith('repos/'));
+      if (endpoint?.endsWith('/pulls')) return JSON.stringify([pulls]);
+      if (endpoint?.includes('/pulls/')) return JSON.stringify(pulls.find(row => endpoint.endsWith('/' + row.number)));
+      if (endpoint?.includes('/compare/')) return JSON.stringify({ ahead_by: 1, base_commit: { sha: refs.main } });
+      if (args[0] === 'pr' && args[1] === 'create') {
+        pulls.push(pull(77, repo, fs.readFileSync(flag('--body-file'), 'utf8')));
+        effects.push('create');
+        return pulls.at(-1).html_url;
+      }
+      assert.deepEqual(args.slice(0, 3), ['pr', 'ready', '77']);
+      const pr = pulls.find(row => row.number === 77);
+      if (args.includes('--undo')) {
+        effects.push('undo');
+        if (blockUndo) throw new Error('draft restoration unavailable');
+        pr.draft = true;
+      } else {
+        effects.push('ready');
+        if (move) {
+          refs[move] = 'b'.repeat(40);
+          if (move === EPIC) pr.head = source(EPIC);
+          else pr.base = source('main');
+        }
+        pr.draft = false;
+      }
+      return '';
+    },
+  });
+  const claim = () => Object.values(createRepositoryEffectStore().read().intents)
+    .find(intent => intent.operation.action === 'aggregate-ready');
+  return { run, pulls, refs, effects, claim };
+}
+
+test('a verified upgraded legacy owner creates and readies its own aggregate alongside a same-name fork', async t => {
+  const f = aggregateReadyFixture(t, { legacy: true });
+  const fork = f.pulls[0];
+  const repository = fork.head.repo;
+  delete fork.head.repo;
+  await assert.rejects(() => f.run('create'), { code: 'PR_UNVERIFIED' });
+  assert.deepEqual(f.effects, []);
+  fork.head.repo = repository;
+  assert.equal((await f.run('create')).draft, true);
+  await assert.rejects(() => f.run('ready', { number: 8 }), { code: 'PR_UNVERIFIED' });
+  const aggregate = f.pulls.find(row => row.number === 77);
+  f.pulls[0].body = aggregate.body;
+  await assert.rejects(() => f.run('ready'), { code: 'PR_UNVERIFIED' });
+  f.pulls[0].body = '';
+  assert.equal((await f.run('ready')).state, 'ready');
+  assert.deepEqual(f.effects, ['create', 'ready']);
+  assert.equal(f.pulls[0].draft, true);
+});
+
+for (const move of [EPIC, 'main']) test(`aggregate readiness restores draft after ${move} moves during submission`, async t => {
+  const f = aggregateReadyFixture(t);
+  await f.run('create');
+  const result = await f.run('ready', { move });
+  assert.equal(result.state, 'superseded');
+  assert.equal(result.draft, true);
+  assert.equal(f.claim().settlement.disposition, 'not_applied');
+  assert.deepEqual(f.effects, ['create', 'ready', 'undo']);
+  assert.equal((await f.run('ready')).state, 'ready');
+  assert.deepEqual(f.effects, ['create', 'ready', 'undo', 'ready']);
+});
+
+test('unverified draft restoration durably blocks aggregate handoff', async t => {
+  const f = aggregateReadyFixture(t);
+  await f.run('create');
+  await assert.rejects(() => f.run('ready', { move: EPIC, blockUndo: true }), { code: 'EFFECT_HELD' });
+  assert.equal(f.claim().progress.ready, 'blocked');
+  assert.equal(f.claim().status, 'linked');
+  await assert.rejects(() => f.run('reconcile'), { code: 'EFFECT_HELD' });
+  await assert.rejects(() => f.run('create'), { code: 'EFFECT_HELD' });
+  assert.deepEqual(f.effects, ['create', 'ready', 'undo']);
 });
