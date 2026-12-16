@@ -531,6 +531,8 @@ const data = JSON.parse(fs.readFileSync(file, 'utf8'));
 const endpoint = args.find(arg => arg.startsWith('repos/')) || '';
 const match = /\\/pulls\\/(\\d+)$/.exec(endpoint);
 const answer = value => process.stdout.write(JSON.stringify(value));
+if (process.env.SHIPYARD_TEST_FAIL_PR_START === 'registered' && args[0] === 'pr'
+    && ['merge', 'edit'].includes(args[1])) process.exit(44);
 if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef.name')) {
   process.stdout.write('main');
 } else if (args[0] === 'api' && match) {
@@ -585,7 +587,7 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
     && (query.get('state') !== 'open' || row.state === 'open'))]);
 } else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
   const name = decodeURIComponent(endpoint.split('/heads/')[1]);
-  const parent = data.pulls.find(row => row.merged && row.base.ref === name);
+  const parent = data.pulls.find(row => row.base.ref === name);
   answer({ ref: 'refs/heads/' + name, object: { type: 'commit', sha: parent.base.sha } });
 } else if (args[0] === 'api' && endpoint.includes('/compare/')) {
   const landing = endpoint.split('/').at(-1).split('...')[0];
@@ -598,6 +600,13 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
   data.reruns.push(args[2]);
   fs.writeFileSync(file, JSON.stringify(data));
   setInterval(() => {}, 1000);
+} else if (data.handoff && args[0] === 'pr' && args[1] === 'merge') {
+  const pr = data.pulls.find(row => row.number === Number(args[2]));
+  if (pr.merged || args[args.indexOf('--match-head-commit') + 1] !== pr.head.sha) process.exit(45);
+  Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: data.handoff.landing });
+  pr.base.sha = data.handoff.landing;
+  data.handoff.merges.push(pr.number);
+  fs.writeFileSync(file, JSON.stringify(data));
 } else if (args[0] === 'pr' && args[1] === 'edit') {
   const pr = data.pulls.find(row => row.number === Number(args[2]));
   pr.base.ref = args[args.indexOf('--base') + 1];
@@ -613,7 +622,7 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
 } else process.exit(44);
 `, { mode: 0o700 });
   return {
-    dyingHost, file,
+    dyingHost, file, preload,
     snapshot: () => JSON.parse(fs.readFileSync(file, 'utf8')),
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
       NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: f.graph },
@@ -959,6 +968,170 @@ test('a stalled Sentinel rerun returns with its reservation and requires live ev
   assert.equal(read().status, 'settled');
   assert.deepEqual(remote.snapshot().reruns, ['17']);
 });
+
+for (const [landed, linked, failure] of [
+  [false, false], [true, false], [false, true], [true, true], [false, true, 'unmarked'],
+  [false, true, 'before registration'], [true, true, 'before registration'],
+  [false, true, 'registered'], [true, true, 'registered'],
+]) {
+  test(`restart carries an interrupted merge handoff (${landed ? 'before child retarget' : 'before parent submission'}, ${failure || (linked ? 'linked' : 'untouched')})`,
+    { timeout: 30000 }, async t => {
+      const f = fixture(t);
+      const repo = 'fixture/disposable';
+      const [parent, child] = ['T-55-01', 'T-55-02'];
+      const { branch, epic } = f.rows[parent];
+      const childBranch = f.rows[child].branch;
+      const head = 'c'.repeat(40);
+      const childHead = 'd'.repeat(40);
+      const landing = 'e'.repeat(40);
+      const base = landed ? landing : 'a'.repeat(40);
+      const number = 40;
+      Object.assign(f.rows[parent], { files: [], pr_base: epic, depends_on: [] });
+      Object.assign(f.rows[child], { files: [], pr_base: branch, primary_parent: parent, depends_on: [parent] });
+      f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+      f.git('config', 'protocol.allow', 'never');
+      fs.writeFileSync(path.join(f.graph, 'tickets.json'), JSON.stringify({ tickets: f.rows }));
+      fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+      const ref = (ref, sha) => ({ ref, sha, repo: { full_name: repo } });
+      const parentPr = { number, state: landed ? 'closed' : 'open', merged: landed, head: ref(branch, head),
+        base: ref(epic, base), ...(landed ? { merge_commit_sha: landing } : {}),
+        title: parent + ': Parent', body: 'Ticket: ' + parent };
+      const childPr = { number: number + 1, state: 'open', head: ref(childBranch, childHead), base: ref(branch, head),
+        title: child + ': Child', body: 'Ticket: ' + child };
+      const statuses = {};
+      for (const [ticket, pr] of [[parent, parentPr], [child, childPr]]) {
+        statuses[ticket] = { status: pr.merged ? 'merged' : 'pr-open', matched_by: 'head', branch: pr.head.ref,
+          head_sha: pr.head.sha, epic, pr: pr.number, base: pr.base.ref, pr_base: pr.base.ref, pr_base_sha: pr.base.sha,
+          pr_binding: { ticket, repo, branch: pr.head.ref, number: pr.number },
+          ...(pr.merged ? { merged_into: epic, merge_sha: landing } : {}) };
+      }
+      const remote = startRetargetFixture(f, [parentPr, childPr]);
+      if (linked) {
+        fs.writeFileSync(remote.file, JSON.stringify({ ...remote.snapshot(), handoff: { landing, merges: [] },
+          review: { calls: [], comments: [], checksGreen: true, reviews: [{
+            id: 20, state: 'APPROVED', commit_id: head, submitted_at: '2026-09-07T09:00:00Z',
+            user: { login: 'human-reviewer', type: 'User' },
+          }] } }));
+        fs.appendFileSync(remote.preload, `
+          if (process.env.SHIPYARD_TEST_FAIL_PR_START && process.argv[1]?.endsWith('/sentinel.cjs')) {
+            const child = require('node:child_process');
+            const spawn = child.spawn;
+            child.spawn = function(file, args, options) {
+              if (options?.detached && options.stdio?.includes('ipc') && args[1]?.includes("process.once('message'")) {
+                if (process.env.SHIPYARD_TEST_FAIL_PR_START === 'before registration') {
+                  throw Object.assign(new Error('fixture supervisor launch refused'), { code: 'EAGAIN' });
+                }
+                if (process.env.SHIPYARD_TEST_FAIL_PR_START === 'kill') process.kill(process.pid, 'SIGKILL');
+              }
+              return spawn(file, args, options);
+            };
+          }
+        `);
+      }
+      publishFixture(f, statuses);
+      const subject = { ticket: parent, number, branch, headOid: head };
+      const handoff = { intentId: 'merge-' + digest([repo, epic, subject, epic]), parent: subject, repository: repo,
+        status: 'pending', epic, target: epic, children: {},
+        ...(landed ? { landingOid: landing, targetOid: landing, targetRef: 'refs/remotes/origin/' + epic } : {}) };
+      const modulePath = path.resolve(__dirname, scripts, 'run-controller.cjs');
+      const predecessor = spawn(process.execPath, ['-e', `
+        const { bindEpic, bindRemotePrTarget, createRunController } = require(${JSON.stringify(modulePath)});
+        const { graphDir, handoff, linked } = JSON.parse(process.argv[1]);
+        const controller = createRunController();
+        const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 55 }));
+        if (!linked) controller.updateEpic(binding, cp => {
+          cp.handoff[handoff.parent.ticket] = { ...handoff, epoch: binding.epoch };
+        });
+        if (!linked && !handoff.landingOid) {
+          const { number, branch, ticket, headOid } = handoff.parent;
+          const target = bindRemotePrTarget({ repo: handoff.repository, number, branch, ticket, canonicalBranch: branch });
+          controller.reserveEffect(binding, { intentId: handoff.intentId, target, action: 'merge', head: headOid,
+            base: handoff.target, details: { ticket, epic: handoff.epic } });
+        }
+        console.log(JSON.stringify(binding));
+        setInterval(() => {}, 1000);
+      `, JSON.stringify({ graphDir: f.graph, handoff, linked })], { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
+      const exited = once(predecessor, 'exit');
+      t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill('SIGKILL'); });
+      const [oldBinding] = await Promise.race([once(predecessor.stdout, 'data'), exited]);
+      if (linked) {
+        publishFixture(f, statuses);
+        const cut = spawnSync(process.execPath, [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'merge', parent,
+          '--graph', f.graph, '--json'], { cwd: f.root, env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(JSON.parse(oldBinding)),
+          SHIPYARD_TEST_FAIL_PR_START: failure === 'unmarked' || !failure ? 'kill' : failure },
+          encoding: 'utf8', timeout: 12000 });
+        if (failure === 'unmarked' || !failure) assert.equal(cut.signal, 'SIGKILL', cut.stdout + cut.stderr);
+        else {
+          assert.equal(cut.status, 0, cut.stderr);
+          assert.equal(JSON.parse(cut.stdout).results[0].merged, false);
+        }
+        const checkpoint = createRunController().readEpic(bindEpic({ graphDir: f.graph, phase: 55 })).checkpoint;
+        const claim = Object.values(createRepositoryEffectStore().read().intents)
+          .find(intent => intent.status === 'linked' && intent.operation.action === (landed ? 'retarget' : 'merge'));
+        assert.equal(claim?.guarded_pr_start, true);
+        const runner = checkpoint.recovery.sentinel_actions?.[claim.intent_id];
+        if (failure === 'registered') assert.ok(runner?.group > 1);
+        else assert.equal(runner, undefined);
+        if (failure === 'registered' || failure === 'before registration') {
+          const retained = checkpoint.handoff[parent];
+          const subject = landed ? retained.children[child] : retained;
+          assert.equal(subject.status, failure === 'registered' ? 'uncertain' : 'pending');
+          if (!landed) assert.equal(subject.submission, failure === 'registered' ? 'ambiguous' : undefined);
+        }
+        if (failure === 'unmarked') createRepositoryEffectStore().transact(state => {
+          const prior = Object.values(state.intents).find(intent => intent.intent_id === claim.intent_id);
+          delete prior.guarded_pr_start;
+        });
+        assert.deepEqual(remote.snapshot().handoff.merges, []);
+        assert.deepEqual(remote.snapshot().edits, []);
+      }
+      predecessor.kill('SIGKILL');
+      assert.deepEqual(await exited, [null, 'SIGKILL']);
+      publishFixture(f, statuses);
+      const restart = createRestart({ graphDir: f.graph, phase: 55, fixtureIO: { step(script, args) {
+        if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+        if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+        if (script === 'git') return true;
+        assert.equal(script, 'gh');
+        assert.equal(args[0], 'api');
+        return JSON.parse(execFileSync('gh', args, { cwd: f.root, env: remote.env, encoding: 'utf8' }));
+      } } });
+      const proof = approval(restart.status().identity, Date.now());
+      const drained = restart.request('resume', proof);
+      const evidence = () => inventory(f, drained, proof);
+      const result = await restart.reconcile(evidence());
+      if (failure === 'unmarked' || failure === 'registered') {
+        assert.equal(result.restart.stage, 'reconciling');
+        assert.equal(result.restart.holds[0].code, 'RESTART_HANDOFF');
+        assert.deepEqual(remote.snapshot().handoff.merges, []);
+        assert.deepEqual(remote.snapshot().edits, []);
+        return;
+      }
+      assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+      const owner = restart.complete(evidence());
+      assert.deepEqual(remote.snapshot().edits, []);
+      assert.notEqual(owner.checkpoint.handoff[parent].status, 'verified');
+      if (!landed && !linked) {
+        const controller = createRunController();
+        const retained = controller.readEffect(bindEpic({ graphDir: f.graph, phase: 55 }), handoff.intentId);
+        assert.equal(retained.local.status, 'prepared');
+        assert.equal(retained.claim.status, 'reserved');
+        const observed = remote.snapshot();
+        Object.assign(observed.pulls[0], { state: 'closed', merged: true, merge_commit_sha: landing, base: ref(epic, landing) });
+        fs.writeFileSync(remote.file, JSON.stringify(observed));
+        Object.assign(statuses[parent], { status: 'merged', merged_into: epic, merge_sha: landing });
+        publishFixture(f, statuses);
+      }
+      const recovered = JSON.parse(execFileSync(process.execPath,
+        [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'merge', parent, '--graph', f.graph, '--json'],
+        { cwd: f.root, env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner.binding) },
+          encoding: 'utf8', timeout: 12000 })).results[0];
+      assert.equal(recovered.merged, true, recovered.blockers.join(' '));
+      assert.equal(recovered.handoff.children[child].observedBase, epic);
+      assert.deepEqual(remote.snapshot().edits, [childPr.number]);
+      if (linked) assert.deepEqual(remote.snapshot().handoff.merges, landed ? [] : [parentPr.number]);
+    });
+}
 
 for (const tracked of [true, false]) {
   test(`a lost retarget acknowledgement is reconciled in each mode (${tracked ? 'tracked' : 'ignored'})`, async t => {
@@ -1396,7 +1569,7 @@ for (const tracked of [true, false]) {
   });
 }
 
-for (const [tracked, moved] of [[true, null], [false, 'base'], [true, 'head'], [false, 'preflight'], [true, 'untouched'], [false, 'legacy'], [false, 'legacy-ordinary'], [true, 'legacy-running'], [false, 'ordinary'], [true, 'split'], [false, 'split-restart']]) {
+for (const [tracked, moved] of [[true, null], [false, 'base'], [true, 'head'], [false, 'preflight'], [true, 'untouched'], [false, 'legacy'], [false, 'legacy-ordinary'], [true, 'legacy-running'], [false, 'ordinary'], [true, 'split'], [false, 'split-restart'], [false, 'moved-link-split']]) {
   test(`restart hands verified unapplied aggregate readiness to its successor (${tracked ? 'tracked' : 'ignored'}, ${moved || 'stable'})`, async t => {
     const f = fixture(t, tracked);
     const repo = 'fixture/disposable';
@@ -1577,6 +1750,20 @@ for (const [tracked, moved] of [[true, null], [false, 'base'], [true, 'head'], [
         .find(claim => claim.intent_id === intent.intent_id).progress.readiness_attempt_epoch,
         legacy || legacyRunning ? undefined : completed.owner.epoch);
       assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr], ['ready', 'epic/a', draft.pr]]);
+      return;
+    }
+    if (moved === 'moved-link-split') {
+      const shared = createRepositoryEffectStore().read().intents[intentKey(completed.binding, target.intent_id)];
+      assert.equal(shared.status, 'linked');
+      createGraphRunStore(f.graph).transact(state => {
+        state.epics[epicKey(completed.binding)].checkpoint.intents[intentKey(completed.binding, target.intent_id)].status = 'prepared';
+      });
+      aggregate.moveRevision(draft.pr, 'base', 'e'.repeat(40), true);
+      const recovered = await aggregate.invoke(completed.binding, resumeReady);
+      assert.equal(recovered.state, 'superseded');
+      assert.equal(recovered.draft, true);
+      assert.equal(currentFront().front.fixpoint, true);
+      assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
       return;
     }
     if (moved === 'preflight') aggregate.moveDuringPreflight(draft.pr, 'base', 'e'.repeat(40), false);

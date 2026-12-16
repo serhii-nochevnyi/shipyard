@@ -510,6 +510,19 @@ function viewEpic(scope, record) {
   };
 }
 
+function guardedPrUnsubmitted(checkpoint, claim) {
+  return claim?.status === 'linked' && claim.guarded_pr_start === true
+    && ['merge', 'retarget'].includes(claim.operation.action)
+    && !claim.runner && !checkpoint.recovery.sentinel_actions?.[claim.intent_id];
+}
+
+function guardedPrCanContinue(record, claim) {
+  const prior = record.restart?.reconciled?.continuations?.[claim?.intent_id];
+  return record.mode === 'active' && !restartPending(record) && guardedPrUnsubmitted(record.checkpoint, claim)
+    && Number.isSafeInteger(claim.submission_epoch) && claim.submission_epoch < record.owner.epoch
+    && prior?.stage === 'guarded-pr-unsubmitted' && prior.receipt === digest(claim);
+}
+
 function outstandingEffects(shared, targets, exceptKey = null) {
   return Object.values(shared.intents).filter(entry => entry.status !== 'settled'
     && (entry.epoch === null || epicKey(entry.identity) !== exceptKey) && intersects(entry.resources, targets));
@@ -1575,7 +1588,7 @@ function createRunController(options = {}) {
     return result;
   }
 
-  function linkEffect(binding, id, { resumeReserved = false } = {}) {
+  function linkEffect(binding, id, { resumeReserved = false, guardedPr = false } = {}) {
     const result = withEpicOwner(binding, (record, scope) => {
       const key = intentKey(scope.identity, id);
       const local = record.checkpoint.intents[key];
@@ -1597,12 +1610,15 @@ function createRunController(options = {}) {
           && record.owner.pid === process.pid;
         const legacyPr = record.mode === 'legacy' && legacyPrActions.has(claim.operation.action);
         if (legacyPr) checkLegacyPrEffect(record, scope, shared, claim);
-        const granted = claim.status === 'reserved' && local.status === 'prepared'
+        const guarded = guardedPr && record.mode === 'active' && ['merge', 'retarget'].includes(claim.operation.action);
+        const continued = guarded && guardedPrCanContinue(record, claim) && ['prepared', 'linked'].includes(local.status);
+        const granted = continued || claim.status === 'reserved' && local.status === 'prepared'
           && (staged || !restartPending(record) && (record.mode === 'active' && (fresh || resumable) || legacyGit && fresh
             || legacyPr && (fresh || resumable && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id)));
         if (granted && resumable) {
           claim.submitter_pid = process.pid;
           claim.submission_epoch = record.owner.epoch;
+          if (guarded) claim.guarded_pr_start = true;
         }
         if (granted || claim.status === 'linked') {
           claim.status = 'linked';
@@ -2714,7 +2730,8 @@ module.exports = Object.freeze({
   canonicalRef,
   effectProcessPresent,
   runEffectCommand,
-  aggregateReadinessContinuation, aggregateReadinessReceipt, reviewRequestCanContinue, reviewRequestIntent,
+  aggregateReadinessContinuation, aggregateReadinessReceipt, guardedPrCanContinue, guardedPrUnsubmitted,
+  reviewRequestCanContinue, reviewRequestIntent,
   statusFor,
   resumeEvidence,
   digest,

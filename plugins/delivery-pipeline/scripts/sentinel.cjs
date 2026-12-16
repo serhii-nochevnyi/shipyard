@@ -57,7 +57,7 @@ const {
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
 const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent,
-  reviewRequestCanContinue, reviewRequestIntent } = require('./run-controller.cjs');
+  guardedPrCanContinue, guardedPrUnsubmitted, reviewRequestCanContinue, reviewRequestIntent } = require('./run-controller.cjs');
 const { normalizeTicketId, projectPhaseDependencies, samePhase } = require('./phase-dependencies.cjs');
 const { matchPositiveTicketPr, sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { readLedger } = require('./pr-ledger.cjs');
@@ -1201,14 +1201,19 @@ function effectAttempt(id, target, request, confirm) {
   if (!claim) {
     ({ claim } = controller.reserveEffect(owner, { ...request, intentId: id, target, resumePrepared: true }));
   }
-  if (claim.status !== 'reserved' || !confirm()) return false;
-  return controller.linkEffect(owner, id, { resumeReserved: true }).granted;
+  const guardedPr = !upgradedLegacy && ['merge', 'retarget'].includes(request.action);
+  if (!(claim.status === 'reserved' || guardedPr && guardedPrCanContinue(controller.readEpic(epicScope), claim))
+      || !confirm()) return false;
+  return controller.linkEffect(owner, id, { resumeReserved: true, guardedPr }).granted;
 }
 
 async function submitPrEffect(effect, id, args, current, expected, destination) {
-  if (!upgradedLegacy) return gh(args, { tolerate: true });
   const env = { ...gitEnv, GH_HOST: 'github.com' };
   delete env.GH_REPO;
+  let registered = false;
+  const exactSubmission = ({ claim, local }) => claim?.status === 'linked' && local?.status === 'linked'
+    && claim.fingerprint === local.fingerprint && claim.submission_epoch === owner.epoch
+    && claim.submitter_pid === process.pid && (upgradedLegacy || claim.guarded_pr_start === true);
   try {
     return await runEffectCommand('gh', args, { cwd: ROOT, env, deadline: Date.now() + GH_TIMEOUT_MS, authorize(group) {
       const live = current();
@@ -1216,9 +1221,7 @@ async function submitPrEffect(effect, id, args, current, expected, destination) 
           || expected.baseOid && live.baseRefOid !== expected.baseOid || !effectAuthority(live, id, destination)) {
         throw new Error('the live head, base or owner changed after reservation');
       }
-      const { claim, local } = controller.readEffect(owner, effect);
-      if (claim?.status !== 'linked' || local?.status !== 'linked' || claim.fingerprint !== local.fingerprint
-          || claim.submission_epoch !== owner.epoch || claim.submitter_pid !== process.pid) {
+      if (!exactSubmission(controller.readEffect(owner, effect))) {
         throw new Error('the PR submitter lacks the original reservation');
       }
       controller.updateEpic(owner, (cp, epic) => {
@@ -1227,9 +1230,17 @@ async function submitPrEffect(effect, id, args, current, expected, destination) 
         if (cp.recovery.sentinel_actions[effect]) throw new Error('the PR effect already has a runner');
         cp.recovery.sentinel_actions[effect] = { group, pid: process.pid, epoch: owner.epoch };
       });
+      // @invariant: the worker start latch opens only after this callback returns.
+      registered = true;
     } });
   } catch (error) {
-    return { error: error.code === 'ETIMEDOUT' ? error.message : error.stderr?.trim() || error.message };
+    const result = { error: error.code === 'ETIMEDOUT' ? error.message : error.stderr?.trim() || error.message };
+    if (registered || upgradedLegacy) return result;
+    const pair = controller.readEffect(owner, effect);
+    const epic = controller.readEpic(epicScope);
+    return exactSubmission(pair) && epic.owner?.epoch === owner.epoch
+        && guardedPrUnsubmitted(epic.checkpoint, pair.claim)
+      ? { ...result, unsubmitted: true } : result;
   }
 }
 
@@ -1387,7 +1398,7 @@ async function verifyChild(id, child, handoff, res) {
       const args = ['pr', 'edit', String(entry.number), '--repo', `github.com/${repo}`, '--base', target];
       const edit = await submitPrEffect(entry.intentId, child, args, () => exactPr(repo, entry.number),
         { ...entry, base: entry.formerBase, ...(upgradedLegacy ? { baseOid: formerBaseOid } : {}) }, target);
-      writeHandoff(id, handoff.intentId, current => {
+      if (!edit.unsubmitted) writeHandoff(id, handoff.intentId, current => {
         const row = current.children[child];
         if (row.status !== 'verified') row.status = typeof edit === 'string' ? 'submitted' : 'uncertain';
         return current;
@@ -1425,7 +1436,8 @@ async function finishHandoff(id, handoff, pr, res) {
   if (!sameRepo(pr.repo, repo) || !sameSubject(pr, parent, target)) throw new Error('live PR differs from the durable merge intent');
   if (pr.state !== 'MERGED') {
     const { claim } = controller.readEffect(owner, intentId);
-    if (claim?.status === 'linked' && handoff.status === 'pending') {
+    if (claim?.status === 'linked' && handoff.status === 'pending'
+        && !guardedPrUnsubmitted(controller.readEpic(epicScope).checkpoint, claim)) {
       writeHandoff(id, intentId, current => current.status === 'pending'
         ? { ...current, status: 'uncertain', submission: 'unacknowledged' } : current);
     }
@@ -1917,7 +1929,8 @@ async function mergeTicket(id, reconcileOnly) {
       return finishHandoff(id, handoff, live, res);
     }
     if (reconcileOnly && !handoff) return null;
-    if (handoff && controller.readEffect(owner || epicScope, handoff.intentId).claim?.status === 'linked') {
+    const mergeClaim = handoff && controller.readEffect(owner || epicScope, handoff.intentId).claim;
+    if (mergeClaim?.status === 'linked' && !guardedPrCanContinue(controller.readEpic(epicScope), mergeClaim)) {
       return dryRun ? block('merge handoff is pending authoritative landing evidence') : finishHandoff(id, handoff, live, res);
     }
     if (live.state !== 'OPEN' || live.baseRefName !== target || !validOid(s.head_sha)) {
@@ -2197,7 +2210,7 @@ async function mergeTicket(id, reconcileOnly) {
       const out = await submitPrEffect(intent.intentId, id,
         ['pr', 'merge', String(s.pr), '--repo', `github.com/${repo}`, '--squash', '--match-head-commit', intent.parent.headOid],
         () => exactPr(repo, s.pr), { ...intent.parent, base: intent.target, baseOid: intent.sourceBaseOid });
-      handoff = writeHandoff(id, intent.intentId, current => current.status === 'verified' ? current : {
+      if (!out.unsubmitted) handoff = writeHandoff(id, intent.intentId, current => current.status === 'verified' ? current : {
         ...current, status: typeof out === 'string' ? 'submitted' : 'uncertain',
         submission: typeof out === 'string' ? 'acknowledged' : 'ambiguous',
       });

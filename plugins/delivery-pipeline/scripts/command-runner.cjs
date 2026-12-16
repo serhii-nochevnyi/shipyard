@@ -231,14 +231,16 @@ async function runScoped(file, args = [], options = {}) {
       owner = { group: child.pid, supervisor: process.pid, token: crypto.randomUUID() };
       require('./lock.cjs').writeAtomic(scopedGroupFile(guardDir), JSON.stringify(owner) + '\n');
     }
-    if (remainingDeadlineMs(deadline) <= 100) throw deadlineError(command);
-    child.stdin.end('start\n');
   };
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
     if (guardDir && Number.isFinite(deadline)) withDeadlineLock(guardDir, 'scoped-child', deadline - 100, start);
     else start();
+    if (child.pid) await armGroupDeadline(child.pid, deadline);
+    if (stopSignal) throw Object.assign(new Error(`interrupted by ${stopSignal}`), { code: 'EINTR' });
+    if (remainingDeadlineMs(deadline) <= 100) throw deadlineError(command);
+    child.stdin.end('start\n');
   } catch (cause) {
     error = cause;
     child?.stdin.destroy();

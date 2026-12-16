@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { aggregateReadinessReceipt, bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent } = require('./run-controller.cjs');
+const { aggregateReadinessReceipt, bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, guardedPrUnsubmitted } = require('./run-controller.cjs');
 const { rerunSubmitterStopped, rerunWasUnsubmitted } = require('./ci-wait.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = require('./run-store.cjs');
 const { acquire, gitGuardStatus, lockDirFor, transitionGitGuard, runReservedGit, epicProcessLockDir } = require('./lock.cjs');
@@ -410,7 +410,8 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
         controller.protectRestartTargets(scope, id, reference, target);
         const step = stepFor(evidence, reference);
         const continuations = await reconcileEffects({ controller, scope, id, reference, repositories, evidence, step,
-          observedSettlements, effectStore, graphDir, facts, tickets: board() });
+          observedSettlements, effectStore, graphDir, facts, tickets: board(),
+          resumeReserved: independentRestart(view.restart.direction) });
         const inventory = controller.restartInventory(scope, id);
         const parks = selectParks({ root, members: inventory.members, checkpoint: inventory.checkpoint, published: facts,
           legacyParks: view.restart.approval.legacy_parks || [], evidence, identity });
@@ -512,9 +513,27 @@ function releaseCapacity(graphDir, attempt, reservation, evidence) {
   if (released.coverage !== 'shared' || released.reason) hold('RESTART_CAPACITY', 'the attempt capacity receipt could not be reconciled', [attempt.ticket]);
 }
 
-async function observeHandoffs(inventory, facts, tickets, repositories, step) {
+async function observeHandoffs(inventory, facts, tickets, repositories, step, reference, resumeReserved) {
   const updates = [];
   const effects = new Map();
+  const continuations = {};
+  function untouched(intentId, subject) {
+    if (!intentId) return true;
+    const key = intentKey(reference, intentId);
+    const local = inventory.checkpoint.intents[key];
+    const claim = inventory.claims[key];
+    if (!claim && !local) return true;
+    const effect = claim || local;
+    const guarded = guardedPrUnsubmitted(inventory.checkpoint, claim);
+    if (!(local?.status === 'prepared' || guarded && local?.status === 'linked')
+        || claim && (!resumeReserved || claim.fingerprint !== local.fingerprint
+          || !guarded && (claim.status !== 'reserved' || claim.submitter_pid || claim.runner))
+        || effect.operation.action !== subject.action || effect.operation.head !== subject.head
+        || effect.operation.base !== subject.base || effect.operation.details.ticket !== subject.ticket
+        || !effect.resources.some(item => item.kind === 'pr' && item.value === subject.pr && item.repository === subject.repository)) return false;
+    continuations[intentId] = { stage: guarded ? 'guarded-pr-unsubmitted' : claim ? 'untouched' : 'unlinked', receipt: digest(effect) };
+    return true;
+  }
   for (const [ticket, handoff] of Object.entries(inventory.checkpoint.handoff)) {
     if (handoff.status === 'verified') continue;
     const member = inventory.members.find(row => row.ticket === ticket);
@@ -534,9 +553,16 @@ async function observeHandoffs(inventory, facts, tickets, repositories, step) {
     const landing = observed.merge_commit_sha;
     const currentTarget = await read([`repos/${repo.slug}/git/ref/heads/${target.split('/').map(encodeURIComponent).join('/')}`]);
     const targetOid = currentTarget.object?.sha;
-    if (observed.number !== parent.number || observed.merged !== true || observed.state !== 'closed'
-        || observed.head?.sha !== parent.headOid || observed.head?.ref !== parent.branch || observed.base?.ref !== target
-        || !slugMatches(observed.head?.repo) || !slugMatches(observed.base?.repo) || !validOid(landing)
+    const exactParent = observed.number === parent.number && observed.head?.sha === parent.headOid
+      && observed.head?.ref === parent.branch && observed.base?.ref === target
+      && slugMatches(observed.head?.repo) && slugMatches(observed.base?.repo);
+    if (exactParent && observed.state === 'open' && observed.merged === false && handoff.status === 'pending'
+        && !handoff.submission && !handoff.landingOid && !facts.state[ticket]?.merge_sha
+        && (!handoff.sourceBaseOid || observed.base?.sha === handoff.sourceBaseOid)
+        && currentTarget.ref === targetRef && validOid(targetOid)
+        && untouched(handoff.intentId, { action: 'merge', ticket, head: parent.headOid, base: target,
+          pr: parent.number, repository: member.repository })) continue;
+    if (!exactParent || observed.merged !== true || observed.state !== 'closed' || !validOid(landing)
         || handoff.landingOid && handoff.landingOid !== landing || facts.state[ticket]?.merge_sha && facts.state[ticket].merge_sha !== landing
         || currentTarget.ref !== targetRef || !validOid(targetOid)) {
       hold('RESTART_HANDOFF', 'the exact parent PR has no confirmed landing in the scoped target', [ticket]);
@@ -546,6 +572,7 @@ async function observeHandoffs(inventory, facts, tickets, repositories, step) {
       hold('RESTART_HANDOFF', 'the current destination does not contain the observed landing', [ticket]);
     }
     const children = {};
+    let pendingChild = false;
     const childIds = new Set([...Object.keys(handoff.children || {}), ...inventory.members
       .filter(row => row.repository === member.repository && row.epic === member.epic && tickets[row.ticket].primary_parent === ticket)
       .map(row => row.ticket)]);
@@ -571,10 +598,23 @@ async function observeHandoffs(inventory, facts, tickets, repositories, step) {
         continue;
       }
       const pr = prs[0];
-      if (prs.length !== 1 || !prior?.intentId || pr.state !== 'open' || pr.number !== prior.number
-          || pr.head?.ref !== prior.branch || pr.head?.sha !== prior.headOid || pr.base?.ref !== target
-          || !slugMatches(pr.head?.repo) || !slugMatches(pr.base?.repo)) {
+      if (prs.length !== 1 || pr.state !== 'open' || !validOid(pr.head?.sha)
+          || !branches.has(pr.head?.ref) || !slugMatches(pr.head?.repo) || !slugMatches(pr.base?.repo)
+          || prior?.number && (pr.number !== prior.number || pr.head.ref !== prior.branch || pr.head.sha !== prior.headOid)
+          || row?.status === 'pr-open' && (row.pr !== pr.number || row.head_sha !== pr.head.sha)) {
         hold('RESTART_HANDOFF', 'the child retarget has no exact live confirmation', [child]);
+      }
+      if (!prior?.intentId || pr.base?.ref !== target) {
+        const formerBase = prior?.formerBase || parent.branch;
+        if (!['absent', 'pending', undefined].includes(prior?.status)
+            || ![formerBase, target].includes(pr.base?.ref)
+            || pr.base.ref === formerBase && prior?.formerBaseOid && pr.base?.sha !== prior.formerBaseOid
+            || !untouched(prior?.intentId, { action: 'retarget', ticket: child, head: pr.head.sha, base: formerBase,
+              pr: pr.number, repository: member.repository })) {
+          hold('RESTART_HANDOFF', 'the child retarget has no exact live confirmation', [child]);
+        }
+        pendingChild = true;
+        continue;
       }
       children[child] = { ...prior, status: 'verified', observedBase: target };
       effects.set(prior.intentId, { action: 'retarget', pr: pr.number, head: prior.headOid, base: prior.formerBase,
@@ -586,13 +626,13 @@ async function observeHandoffs(inventory, facts, tickets, repositories, step) {
       children, childBases: Object.fromEntries([...childIds].map(child => [child, target])) };
     effects.set(handoff.intentId, { action: 'merge', pr: parent.number, head: parent.headOid, base: target,
       evidence: { ticket, pr: parent.number, head: parent.headOid, base: target, landing, targetOid } });
-    updates.push({ ticket, before: digest(handoff), proof });
+    if (!pendingChild) updates.push({ ticket, before: digest(handoff), proof });
   }
-  return { updates, effects };
+  return { updates, effects, continuations };
 }
 
 async function reconcileEffects({ controller, scope, id, reference, repositories, evidence, step, observedSettlements,
-  effectStore, graphDir, facts, tickets }) {
+  effectStore, graphDir, facts, tickets, resumeReserved }) {
   const snapshot = () => controller.restartInventory(scope, id);
   const before = snapshot();
   stoppedProcesses(before);
@@ -606,10 +646,10 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       hold('RESTART_DISPATCH', 'a dispatch or round lacks an authenticated terminal receipt', [mark.dispatch_id]);
     }
   }
-  const handoffs = await observeHandoffs(before, facts, tickets, repositories, step);
+  const handoffs = await observeHandoffs(before, facts, tickets, repositories, step, reference, resumeReserved);
 
   const bindingArgs = ['--graph-dir', graphDir, '--binding', JSON.stringify(reference)];
-  const continuations = {};
+  const { continuations } = handoffs;
   const recordedEffects = Object.values({ ...before.checkpoint.intents, ...before.claims });
   for (const effect of recordedEffects) {
     if (effect.status === 'prepared' && !before.claims[intentKey(reference, effect.intent_id)]
