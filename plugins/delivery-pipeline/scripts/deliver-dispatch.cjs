@@ -792,7 +792,9 @@ async function withStagedRunner(ctx, id, action, callback) {
   const call = (file, args, { observe = false, readyPin, deadline } = {}) => {
     if (ctx.options.run) {
       if (readyPin) verifyAggregateSubmission(readyPin, ctx.step, ctx.env);
-      view(() => {}, !observe);
+      view((entry, context) => {
+        if (readyPin?.continuedReadiness) entry.progress.readiness_attempt_epoch = context.epoch;
+      }, !observe);
       return ctx.step(file, args);
     }
     return runEffectCommand(file, args, { cwd: ctx.worktree, env: ctx.env, deadline,
@@ -1461,10 +1463,11 @@ function aggregateArgs(argv, options) {
   if (!['create', 'ready', 'reconcile'].includes(action)) fail('USAGE', 'aggregate-pr requires create, ready or reconcile');
   const epic = action === 'reconcile' ? undefined : args.shift();
   const base = action === 'create' && args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
-  const input = exactFlags(args, ['graph-dir', 'phase', 'binding', 'repo', ...(action === 'ready' ? ['pr', 'head'] : [])],
+  const input = exactFlags(args, ['graph-dir', 'phase', 'binding', 'repo', ...(action === 'ready' ? ['pr', 'head', 'base-oid', 'continuation'] : [])],
     { '--graph': 'graph-dir' });
   if (!input.binding || !input['graph-dir'] || !/^\d+$/.test(input.phase || '') || action !== 'reconcile' && !epic
-      || action === 'ready' && (!/^[1-9]\d*$/.test(input.pr || '') || !Number.isSafeInteger(Number(input.pr)) || !validOid(input.head))) {
+      || action === 'ready' && (!/^[1-9]\d*$/.test(input.pr || '') || !Number.isSafeInteger(Number(input.pr)) || !validOid(input.head)
+        || Boolean(input.continuation) !== Boolean(input['base-oid']) || input['base-oid'] && !validOid(input['base-oid']))) {
     fail('USAGE', 'aggregate PR operations require a graph, phase and owner binding, plus the exact PR and head for ready');
   }
   const worktree = fs.realpathSync(options.cwd || process.cwd());
@@ -1639,14 +1642,20 @@ async function aggregatePr(argv, options = {}) {
     || effect.operation.details.baseOid !== baseOid;
   const supersedes = (details, observed) => observed.head !== details.head || observed.baseOid !== details.baseOid;
   const heldReady = pending.find(effect => effect.operation.action === 'aggregate-ready'
-    && (moved(effect) || effect.progress?.ready === 'blocked'));
+    && (input.input.continuation ? effect.intent_id === input.input.continuation : moved(effect) || effect.progress?.ready === 'blocked'));
+  const continuation = heldReady && require('./run-controller.cjs').aggregateReadinessContinuation(
+    createGraphRunStore(ctx.graphDir).read().epics[epicKey(ctx.reference)], heldReady);
+  if (input.input.continuation && (!continuation || continuation.pr !== Number(input.input.pr)
+      || continuation.head !== input.input.head || continuation.base_oid !== input.input['base-oid'])) {
+    fail('EFFECT_HELD', 'the aggregate readiness continuation is missing or differs from its verified revision');
+  }
   if (heldReady && action !== 'create') {
     const details = heldReady.operation.details;
-    if (action === 'ready' && (Number(input.input.pr) !== details.pr || input.input.head !== head)) {
+    if (action === 'ready' && !input.input.continuation && (Number(input.input.pr) !== details.pr || input.input.head !== head)) {
       fail('PR_UNVERIFIED', 'ready requires the exact aggregate PR and its current head');
     }
     return withStagedRunner(ctx, heldReady.intent_id, 'aggregate-ready', runner =>
-      advanceReadiness(details, runner));
+      advanceReadiness(details, runner, continuation));
   }
   if (heldReady || pending.some(moved)) fail('EFFECT_HELD', 'an outstanding aggregate effect binds a different or blocked revision');
 
@@ -1664,7 +1673,7 @@ async function aggregatePr(argv, options = {}) {
     }
   }
 
-  async function advanceReadiness(details, { claim, write, call, progress, settled }) {
+  async function advanceReadiness(details, { claim, write, call, progress, settled }, continuation) {
     if (details.branch !== branch || details.base !== base || details.common !== repo.common
         || details.repository !== repo.repository) fail('PR_UNVERIFIED', 'the aggregate identity changed during readiness');
     let { observed, pr } = observeReadiness(details);
@@ -1673,7 +1682,8 @@ async function aggregatePr(argv, options = {}) {
       if (supersedes(details, observed) || pr.draft) fail('PR_UNVERIFIED', 'the previously ready aggregate changed revision or draft state');
       return print(pr, 'ready');
     }
-    const canSubmit = action !== 'reconcile' && write((_facts, context) => context.mode === 'active');
+    const canSubmit = action !== 'reconcile' && !(input.input.continuation && supersedes(details, observed))
+      && write((_facts, context) => context.mode === 'active');
     const settleReady = () => {
       write((facts, authority) => {
         facts.pr = pr.number;
@@ -1683,7 +1693,20 @@ async function aggregatePr(argv, options = {}) {
       return { ...print(pr, 'ready'), head: details.head };
     };
     const restoreDraft = async () => {
-      const submissionStarted = Boolean(progress().ready);
+      const state = progress();
+      if (continuation) {
+        const attempted = write((facts, authority) => facts.readiness_attempt_epoch === authority.epoch);
+        if (attempted && !pr.draft) {
+          fail('EFFECT_HELD', 'the prior readiness submission is ambiguous on a newer revision; review the live PR');
+        }
+        write((facts, authority) => {
+          facts.ready = 'superseded';
+          authority.settle({ pr: pr.number, head: observed.head, base_oid: observed.baseOid,
+            draft: pr.draft, superseded: true }, 'not_applied');
+        });
+        return { ...print(pr, 'superseded'), head: observed.head };
+      }
+      const submissionStarted = Boolean(state.ready);
       if (submissionStarted) write(facts => { facts.ready = 'blocked'; });
       if (!pr.draft && submissionStarted && canSubmit) {
         let submissionError;
@@ -1721,7 +1744,7 @@ async function aggregatePr(argv, options = {}) {
     let submissionError;
     try {
       await call('gh', ['pr', 'ready', String(details.pr), ...repoArgs],
-        { readyPin: { worktree, repo, details: observed, pr: details.pr, draft: true } });
+        { readyPin: { worktree, repo, details: observed, pr: details.pr, draft: true, continuedReadiness: Boolean(continuation) } });
     } catch (error) { submissionError = error; }
     ({ observed, pr } = observeReadiness(details));
     if (supersedes(details, observed)) return restoreDraft();

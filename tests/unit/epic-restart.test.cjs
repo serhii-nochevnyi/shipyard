@@ -11,7 +11,7 @@ const test = require('node:test');
 const scripts = '../../plugins/delivery-pipeline/scripts/';
 const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent, reviewRequestIntent } =
   require(scripts + 'run-controller.cjs');
-const { createGraphRunStore, createRepositoryEffectStore, epicKey } = require(scripts + 'run-store.cjs');
+const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = require(scripts + 'run-store.cjs');
 const { createRestart, rolloutProof, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
 const { gitGuardStatus, transitionGitGuard } = require(scripts + 'lock.cjs');
 const { authenticateEpicBinding, authenticateEpicObserver, dependencyDigest, readEpicView } = require(scripts + 'front.cjs');
@@ -293,15 +293,30 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false, b
   const pulls = [];
   const mutations = [];
   let unreadablePr;
+  let afterReview;
+  let checkedRefs;
   const heads = Object.fromEntries([...branches, 'main']
     .map(branch => [branch, f.git('rev-parse', branch)]));
+  function moveRevision(pr, side, sha, draft) {
+    const row = pulls.find(item => item.number === pr);
+    heads[row[side].ref] = sha;
+    row[side].sha = sha;
+    row.draft = draft;
+  }
   const run = (argv, { cwd, env }) => aggregatePr(argv, {
     cwd, env,
     aggregateReview({ live }) {
+      if (afterReview) checkedRefs = 0;
       return live.headRefOid === heads[live.headRefName] && live.baseRefOid === heads.main;
     },
     run(command, args) {
       if (command === 'git' && args.includes('ls-remote')) {
+        // Observe both refs twice after review, then change the base at submission preflight.
+        if (checkedRefs !== undefined && ++checkedRefs === 5) {
+          afterReview();
+          checkedRefs = undefined;
+          afterReview = undefined;
+        }
         const ref = args.at(-1);
         return heads[ref.slice('refs/heads/'.length)] + '\t' + ref;
       }
@@ -343,7 +358,8 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false, b
     cwd: f.root, env: { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
   });
   return { heads, mutations, run, invoke, withholdReadyReadback(pr) { unreadablePr = pr; },
-    restoreReadyReadback() { unreadablePr = undefined; } };
+    restoreReadyReadback() { unreadablePr = undefined; }, moveRevision,
+    moveDuringPreflight(...args) { afterReview = () => moveRevision(...args); } };
 }
 
 function retainOfflineRepair() {
@@ -750,6 +766,16 @@ for (const [tracked, loss] of [[true, 'accepted'], [false, 'accepted'], [true, '
       assert.equal(settlement.disposition, loss === 'accepted' ? 'applied' : 'not_applied');
       assert.deepEqual(remote.snapshot().review.calls, loss === 'refused' ? [body, 'copilot'] : [body]);
       if (loss === 'accepted') {
+        if (tracked) {
+          const key = intentKey(current, id);
+          createRepositoryEffectStore().transact(state => {
+            delete state.intents[key].settlement.evidence.complete;
+          });
+          createGraphRunStore(f.graph).transact(state => {
+            delete state.epics[epicKey(current)].checkpoint.intents[key].settlement.evidence.complete;
+          });
+          assert.equal(retained().claim.settlement.evidence.complete, undefined);
+        }
         change(data => { data.review.reviews[0].commit_id = head; data.review.checksGreen = true; });
         const merge = JSON.parse(execFileSync(process.execPath,
           [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'merge', ticket, '--graph', f.graph, '--json'],
@@ -1370,8 +1396,8 @@ for (const tracked of [true, false]) {
   });
 }
 
-for (const tracked of [true, false]) {
-  test(`restart hands verified unapplied aggregate readiness to its successor (${tracked ? 'tracked' : 'ignored'})`, async t => {
+for (const [tracked, moved] of [[true, null], [false, 'base'], [true, 'head'], [false, 'preflight']]) {
+  test(`restart hands verified unapplied aggregate readiness to its successor (${tracked ? 'tracked' : 'ignored'}, ${moved || 'stable'})`, async t => {
     const f = fixture(t, tracked);
     const repo = 'fixture/disposable';
     f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
@@ -1385,14 +1411,15 @@ for (const tracked of [true, false]) {
     const predecessor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
     const exited = once(predecessor, 'exit');
     t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) process.kill(-predecessor.pid, 'SIGKILL'); });
+    const terminal = Object.fromEntries(Object.keys(f.rows).map(ticket => [ticket, 'merged']));
     const fixtureIO = { async step(script, args, options) {
       if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
       if (script === 'git') return true;
       if (script === 'deliver-dispatch.cjs') return aggregate.run(args.slice(1), options);
       assert.equal(script, 'state-sync.cjs');
-      return publishFixture(f, {});
+      return publishFixture(f, terminal);
     } };
-    publishFixture(f, {});
+    publishFixture(f, terminal);
     const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: predecessor.pid, fixtureIO });
     const proof = approval(start.status().identity, Date.now());
     const first = start.request('activate', proof);
@@ -1404,9 +1431,43 @@ for (const tracked of [true, false]) {
     const ready = ['ready', 'epic/a', '--pr', String(draft.pr), '--head', aggregate.heads['epic/a']];
     await assert.rejects(aggregate.invoke(active.binding, ready), /before GitHub applied/);
     assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
+    const intent = Object.values(createRepositoryEffectStore().read().intents)
+      .find(claim => claim.operation.action === 'aggregate-ready');
+    async function crashRunner(binding) {
+      const controllerModule = path.resolve(__dirname, scripts, 'run-controller.cjs');
+      const runner = spawn(process.execPath, ['-e', `
+        require('node:os').userInfo = () => ({ homedir: process.argv[1] });
+        const controller = require(process.argv[2]).createRunController();
+        const owner = controller.attachEpic(process.argv[3], JSON.parse(process.argv[4]), { publication: true });
+        const action = 'aggregate-ready';
+        const id = process.argv[5];
+        const { runner } = controller.acquireEffectRunner(owner, id, action);
+        controller.withEffectRunner(owner, id, action, runner, claim => { claim.runner.group = process.pid; });
+        console.log('runner persisted');
+        setInterval(() => {}, 1000);
+      `, f.area, controllerModule, f.graph, JSON.stringify(binding), intent.intent_id],
+      { cwd: f.root, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
+      const runnerExited = once(runner, 'exit');
+      t.after(() => { if (runner.exitCode === null && runner.signalCode === null) process.kill(-runner.pid, 'SIGKILL'); });
+      assert.equal((await Promise.race([
+        once(runner.stdout, 'data').then(([chunk]) => String(chunk).trim()),
+        runnerExited.then(() => 'runner exited'),
+      ])), 'runner persisted');
+      process.kill(-runner.pid, 'SIGKILL');
+      await runnerExited;
+      assert.equal(Object.values(createRepositoryEffectStore().read().intents)
+        .find(claim => claim.intent_id === intent.intent_id).runner.pid, runner.pid);
+    }
+    if (tracked) await crashRunner(active.binding);
     process.kill(-predecessor.pid, 'SIGKILL');
     await exited;
-    const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO });
+    const successor = moved ? null : spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+      { detached: true, stdio: 'ignore' });
+    const successorExited = successor && once(successor, 'exit');
+    t.after(() => {
+      if (successor && successor.exitCode === null && successor.signalCode === null) process.kill(-successor.pid, 'SIGKILL');
+    });
+    const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: successor?.pid ?? process.pid, fixtureIO });
     const resumedProof = approval(restart.status().identity, Date.now());
     const pending = restart.request('resume', resumedProof);
     aggregate.withholdReadyReadback(draft.pr);
@@ -1417,14 +1478,51 @@ for (const tracked of [true, false]) {
     aggregate.restoreReadyReadback();
     const reconciled = await restart.reconcile(inventory(f, pending, resumedProof));
     assert.deepEqual(reconciled.restart.holds, []);
-    const completed = restart.complete(inventory(f, reconciled, resumedProof));
+    let completed = restart.complete(inventory(f, reconciled, resumedProof));
     assert.equal(completed.owner.epoch, active.owner.epoch + 1);
     assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
     await assert.rejects(aggregate.invoke(active.binding, ready), { code: 'SESSION_FENCED' });
+    const currentFront = () => readEpicView({ graphDir: f.graph,
+      epicBinding: authenticateEpicObserver(f.graph, completed.binding) });
+    const recovery = currentFront();
+    assert.equal(recovery.ok, true, recovery.reason);
+    assert.equal(recovery.front.actionable_count, 0);
+    assert.equal(recovery.front.fixpoint, false);
+    assert.deepEqual(recovery.front.aggregate_ready, [{ intent_id: recovery.outstandingEffects[0],
+      repo, epic: 'epic/a', phase: 55, pr: draft.pr, head: aggregate.heads['epic/a'], base_oid: aggregate.heads.main }]);
+    const [target] = recovery.front.aggregate_ready;
+    if (tracked) {
+      await crashRunner(completed.binding);
+      assert.deepEqual(currentFront().front.aggregate_ready, [target]);
+    }
+    const resumeReady = ['ready', target.epic, '--pr', String(target.pr),
+      '--head', target.head, '--base-oid', target.base_oid, '--continuation', target.intent_id];
+    if (successor) {
+      await assert.rejects(aggregate.invoke(completed.binding, resumeReady), /before GitHub applied/);
+      assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
+      assert.equal(Object.values(createRepositoryEffectStore().read().intents)
+        .find(claim => claim.intent_id === intent.intent_id).progress.readiness_attempt_epoch, completed.owner.epoch);
+      process.kill(-successor.pid, 'SIGKILL');
+      await successorExited;
+      const again = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO });
+      const proof = approval(again.status().identity, Date.now());
+      const prepared = again.request('resume', proof);
+      const verified = await again.reconcile(inventory(f, prepared, proof));
+      assert.deepEqual(verified.restart.holds, []);
+      completed = again.complete(inventory(f, verified, proof));
+      assert.equal(completed.owner.epoch, active.owner.epoch + 2);
+      assert.deepEqual(currentFront().front.aggregate_ready, [target]);
+    }
     rejectReady = false;
-    assert.equal((await aggregate.invoke(completed.binding, ready)).state, 'ready');
-    assert.equal((await aggregate.invoke(completed.binding, ready)).state, 'ready');
-    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr], ['ready', 'epic/a', draft.pr]]);
+    if (moved === 'preflight') aggregate.moveDuringPreflight(draft.pr, 'base', 'e'.repeat(40), false);
+    else if (moved) aggregate.moveRevision(draft.pr, moved, 'e'.repeat(40), moved === 'head');
+    const result = await aggregate.invoke(completed.binding, resumeReady);
+    assert.equal(result.state, moved ? 'superseded' : 'ready');
+    assert.equal(result.draft, moved === 'head');
+    assert.equal(currentFront().front.fixpoint, true);
+    assert.equal(currentFront().front.aggregate_ready, undefined);
+    if (!moved) assert.equal((await aggregate.invoke(completed.binding, ready)).state, 'ready');
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr], ...(moved ? [] : [['ready', 'epic/a', draft.pr]])]);
   });
 }
 

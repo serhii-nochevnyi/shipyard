@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent } = require('./run-controller.cjs');
+const { aggregateReadinessReceipt, bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent } = require('./run-controller.cjs');
 const { rerunSubmitterStopped, rerunWasUnsubmitted } = require('./ci-wait.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = require('./run-store.cjs');
 const { acquire, gitGuardStatus, lockDirFor, transitionGitGuard, runReservedGit, epicProcessLockDir } = require('./lock.cjs');
@@ -660,7 +660,7 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
         const expected = { intent_id: effect.intent_id, pr, head, base_oid: baseOid };
         if (result.pr === pr && result.head === head && digest(result.unapplied_ready ?? null) === digest(expected)) {
           stoppedProcesses(snapshot());
-          continuations[effect.intent_id] = { stage: 'verified-unapplied-readiness', receipt: digest(claim), observation: expected };
+          continuations[effect.intent_id] = { stage: 'verified-unapplied-readiness', receipt: aggregateReadinessReceipt(claim), observation: expected };
         }
       }
     }

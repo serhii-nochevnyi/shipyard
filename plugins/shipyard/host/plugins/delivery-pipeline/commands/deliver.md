@@ -613,6 +613,13 @@ For upgraded legacy, pass `--binding` explicitly to `epic-restart.cjs view`,
 lifecycle effects and aggregate operations. On restart, load outstanding publish, guard, repair and aggregate
 intents before admitting any new work. A hold names the blocked scope or ticket.
 
+At each bound front, check `aggregate_ready` before the fixpoint decision. For
+each entry, use its exact repository checkout and run
+`deliver-dispatch.cjs aggregate-pr ready "$EPIC" --graph-dir "$GRAPH" --phase "$PHASE" --binding "$BINDING" --repo "$REPO" --pr "$PR" --head "$HEAD" --base-oid "$BASE_OID" --continuation "$INTENT_ID"`
+with values from the entry and the current binding. The live readiness gate
+rechecks the original revision and current reviews. Refresh the front after
+each result. A refusal still holds the intent and completion.
+
 - **Arm the stop gate (Claude only).** Run
   `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/stop-gate-arm.cjs arm`. It reads the session
   id from `CLAUDE_CODE_SESSION_ID`; the stop hook enforces the front only in a
