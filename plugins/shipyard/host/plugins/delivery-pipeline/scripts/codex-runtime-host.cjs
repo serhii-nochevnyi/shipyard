@@ -1250,6 +1250,17 @@ function createCodexCliLauncher(options = {}) {
       observed_model: model, observed_effort: effort,
     });
     let child;
+    const hasPid = () => Number.isSafeInteger(child?.pid) && child.pid > 0;
+    const killChild = () => {
+      if (hasPid()) {
+        try { child.kill(); } catch (_) {}
+      }
+    };
+    const failBeforeSpawn = error => {
+      const failure = hostError('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
+      nativeSpawnFailures.set(failure, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
+      throw failure;
+    };
     const stdout = [], stderr = [];
     try {
     try {
@@ -1259,12 +1270,23 @@ function createCodexCliLauncher(options = {}) {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
-      const failure = hostError('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
-      nativeSpawnFailures.set(failure, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
-      throw failure;
+      failBeforeSpawn(error);
+    }
+    let spawned = hasPid();
+    const completion = typeof child?.on === 'function' ? new Promise(resolve => {
+      child.on('spawn', () => { spawned = true; });
+      child.on('error', error => resolve({ error }));
+      child.on('close', (code, signal) => resolve({ code, signal }));
+      child.on('exit', (code, signal) => resolve({ code, signal }));
+    }) : null;
+    if (completion && spawnImpl === spawn && !spawned) {
+      const { error } = await completion;
+      if (!spawned && !hasPid() && error?.path === executable && error.syscall === 'spawn ' + executable
+          && Number.isInteger(error.errno) && error.errno < 0) failBeforeSpawn(error);
+      fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
     }
     if (!child || !child.stdout || !child.stderr || !child.stdin || typeof child.on !== 'function') {
-      try { child?.kill?.(); } catch {}
+      killChild();
       fail('RUNTIME_UNAVAILABLE', 'Codex launcher returned an invalid child process');
     }
     if (typeof launchOptions.onProcessSpawned === 'function') {
@@ -1274,7 +1296,7 @@ function createCodexCliLauncher(options = {}) {
         }
         launchOptions.onProcessSpawned(child.pid);
       } catch (error) {
-        try { child.kill(); } catch (_) {}
+        killChild();
         throw error;
       }
     }
@@ -1287,7 +1309,7 @@ function createCodexCliLauncher(options = {}) {
       const sessionId = record.thread_id.trim();
       if (announcedSessionId && announcedSessionId !== sessionId) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex output reported conflicting thread identities');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       if (announcedSessionId) return;
@@ -1301,7 +1323,7 @@ function createCodexCliLauncher(options = {}) {
           }));
         } catch (error) {
           sessionCallbackError = error;
-          try { child.kill(); } catch (_) {}
+          killChild();
         }
       }
     };
@@ -1326,7 +1348,7 @@ function createCodexCliLauncher(options = {}) {
       stdoutBytes += bytes.length;
       if (stdoutBytes > NATIVE_SESSION_MAX_BYTES) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex output exceeds its transcript bound');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       stdout.push(bytes);
@@ -1337,7 +1359,7 @@ function createCodexCliLauncher(options = {}) {
       stderrBytes += bytes.length;
       if (stderrBytes > NATIVE_SESSION_MAX_BYTES) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex stderr exceeds its transcript bound');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       stderr.push(bytes);
@@ -1347,20 +1369,10 @@ function createCodexCliLauncher(options = {}) {
       child.stdin.write(input);
       child.stdin.end();
     } catch (error) {
-      try { child.kill(); } catch (_) {}
+      killChild();
       fail('RUNTIME_UNAVAILABLE', 'Codex process input failed: ' + error.message);
     }
-    const exit = await new Promise((resolve) => {
-      let settled = false;
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        resolve(value);
-      };
-      child.on('error', (error) => finish({ error }));
-      child.on('close', (code, signal) => finish({ code, signal }));
-      child.on('exit', (code, signal) => finish({ code, signal }));
-    });
+    const exit = await completion;
     inspectSessionRecords(Buffer.alloc(0), true);
     if (sessionCallbackError) throw sessionCallbackError;
     const rawStdout = Buffer.concat(stdout).toString('utf8');
@@ -1514,7 +1526,7 @@ function createCodexCliLauncher(options = {}) {
       fail('RUNTIME_EVIDENCE_INVALID', error.message);
     }
     } catch (error) {
-      try { child?.kill?.(); } catch {}
+      killChild();
       throw error;
     }
     } finally {
