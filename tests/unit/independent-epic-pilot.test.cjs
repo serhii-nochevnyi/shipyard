@@ -82,7 +82,8 @@ function fakeGh() {
   const crash = stage => {
     const fault = remote[stage];
     if (fault === 'kill') {
-      const owner = stage === 'createFault' ? Number(fs.readFileSync(path.join(area, 'publisher.pid'), 'utf8')) : process.ppid;
+      const file = stage === 'createFault' ? 'publisher.pid' : 'sentinel.pid';
+      const owner = Number(fs.readFileSync(path.join(area, file), 'utf8'));
       process.kill(owner, 'SIGKILL');
     }
     if (fault === 'lost' || fault === 'delayed') process.exit(1);
@@ -287,6 +288,9 @@ function fixture(t, tracked, {
     'os.userInfo = () => ({ homedir: process.env.SHIPYARD_PILOT_DIR });',
     'os.homedir = () => process.env.SHIPYARD_PILOT_DIR;',
     'const entry = process.argv[1];',
+    'if (entry?.endsWith("/sentinel.cjs") && process.argv[2] === "merge") {',
+    '  require("node:fs").writeFileSync(process.env.SHIPYARD_PILOT_DIR + "/sentinel.pid", String(process.pid));',
+    '}',
     'if (entry && /(?:state|gsd)-sync\\.cjs$/.test(entry)) {',
     '  const fs = require("node:fs");',
     '  fs.appendFileSync(process.env.SHIPYARD_PILOT_DIR + "/projection.log", JSON.stringify({ entry, cwd: process.cwd(), argv: process.argv.slice(2) }) + "\\n");',

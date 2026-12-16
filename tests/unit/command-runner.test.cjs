@@ -98,6 +98,68 @@ test('scoped supervision signals a stubborn descendant and retains any unconfirm
   }
 });
 
+test('a scoped child is stopped at its deadline after the supervisor is killed', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-orphan-deadline-'));
+  const ready = path.join(root, 'started');
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { scopedChildActive } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+  const worker = 'require("node:fs").writeFileSync(process.argv[1], "started"); setInterval(() => {}, 1000)';
+  const runner = [
+    'const { runScoped } = require(process.argv[1]);',
+    'runScoped(process.execPath, ["-e", process.argv[2], process.argv[3]],',
+    '  { deadline: Date.now() + 1500, guardDir: process.argv[4] });',
+  ].join('\n');
+  const supervisor = spawn(process.execPath, ['-e', runner,
+    require.resolve('../../plugins/delivery-pipeline/scripts/command-runner.cjs'), worker, ready, root],
+  { stdio: 'ignore' });
+  const exited = once(supervisor, 'exit');
+  let group;
+  t.after(() => {
+    if (supervisor.exitCode === null && supervisor.signalCode === null) supervisor.kill('SIGKILL');
+    if (group && scopedChildActive(root)) {
+      try { process.kill(-group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const startDeadline = Date.now() + 1200;
+  while (!fs.existsSync(ready) && Date.now() < startDeadline) await delay(10);
+  assert.ok(fs.existsSync(ready), 'the child must start before the supervisor is killed');
+  group = JSON.parse(fs.readFileSync(path.join(root, 'scoped-child.json'), 'utf8')).group;
+  supervisor.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  const stopDeadline = Date.now() + 2300;
+  while (scopedChildActive(root) && Date.now() < stopDeadline) await delay(20);
+  assert.equal(scopedChildActive(root), false, 'the independent deadline must stop the orphaned child');
+});
+
+test('an interrupt received while arming the deadline keeps the command latched', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-orphan-interrupt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { execFileSync } = require('node:child_process');
+  const driver = [
+    'const child = require("node:child_process");',
+    'const spawn = child.spawn;',
+    'let released = false;',
+    'child.spawn = (file, args, options) => {',
+    '  const proc = spawn(file, args, options);',
+    '  if (options.stdio.includes("ipc")) process.emit("SIGTERM", "SIGTERM");',
+    '  if (proc.stdin) {',
+    '    const end = proc.stdin.end.bind(proc.stdin);',
+    '    proc.stdin.end = value => { released ||= value === "start\\n"; return end(value); };',
+    '  }',
+    '  return proc;',
+    '};',
+    'require(process.argv[1]).runScoped(process.execPath, ["-e", ""], {',
+    '  deadline: Date.now() + 1200, guardDir: process.argv[2],',
+    '}).then(result => console.log(JSON.stringify({ released, errorCode: result.errorCode })));',
+  ].join('\n');
+  const observed = execFileSync(process.execPath, ['-e', driver,
+    require.resolve('../../plugins/delivery-pipeline/scripts/command-runner.cjs'), root],
+  { timeout: 3000, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(observed), { released: false, errorCode: 'EINTR' });
+});
+
 test('a live unconfirmed group blocks replacement until that group exits', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-scoped-hold-'));
   const kill = process.kill;
@@ -105,6 +167,7 @@ test('a live unconfirmed group blocks replacement until that group exits', async
   let first;
   try {
     process.kill = (pid, signal) => {
+      if (pid < 0 && signal === 0) return true;
       if (pid < 0 && (signal === 'SIGTERM' || signal === 'SIGKILL')) {
         throw Object.assign(new Error('fixture could not deliver group signal'), { code: 'EPERM' });
       }
@@ -123,16 +186,13 @@ test('a live unconfirmed group blocks replacement until that group exits', async
     assert.equal(second.stdout, '');
   } finally {
     process.kill = kill;
-    if (first?.group) {
-      try { kill(-first.group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-    }
   }
   const reapingDeadline = Date.now() + 1000;
   for (;;) {
     try { kill(-first.group, 0); }
     catch (error) {
-      assert.equal(error.code, 'ESRCH');
-      break;
+      if (error.code === 'ESRCH') break;
+      if (error.code !== 'EPERM') throw error;
     }
     assert.ok(Date.now() < reapingDeadline, 'fixture child must exit');
     await delay(10);

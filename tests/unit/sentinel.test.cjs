@@ -2509,7 +2509,7 @@ function handoffRemote() {
       Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: remote.landing });
     }
     save();
-    if (remote.mergeMode === 'crash') process.kill(process.ppid, 'SIGKILL');
+    if (remote.mergeMode === 'crash') process.kill(Number(process.env.HANDOFF_SENTINEL_PID), 'SIGKILL');
     if (remote.mergeMode === 'lost') process.exit(1);
   } else if (operation === 'pr edit') {
     remote.calls.push(args);
@@ -2518,7 +2518,7 @@ function handoffRemote() {
     const mode = remote.editMode;
     delete remote.editMode;
     save();
-    if (mode === 'crash') process.kill(process.ppid, 'SIGKILL');
+    if (mode === 'crash') process.kill(Number(process.env.HANDOFF_SENTINEL_PID), 'SIGKILL');
     if (mode === 'lost') process.exit(1);
   } else {
     const r = spawnSync(process.env.HANDOFF_GATE_STUB, args, { stdio: 'inherit' });
@@ -2608,7 +2608,10 @@ function handoffFixture({ historical = false, carrier = false, childCount = 1, m
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   const preload = path.join(bin, 'authority.cjs');
-  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome || root)} });`);
+  fs.writeFileSync(preload, `
+    require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome || root)} });
+    if (process.argv[1] === ${JSON.stringify(SENTINEL)}) process.env.HANDOFF_SENTINEL_PID = String(process.pid);
+  `);
   fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node\n(${handoffRemote.toString()})();\n`, { mode: 0o755 });
   const env = onPath(bin, { HANDOFF_REMOTE: file, HANDOFF_GATE_STUB: path.join(stubGh(), 'gh'),
     NODE_OPTIONS: `--require=${preload}` });

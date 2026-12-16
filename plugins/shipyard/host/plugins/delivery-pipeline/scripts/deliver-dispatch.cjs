@@ -1668,6 +1668,7 @@ async function aggregatePr(argv, options = {}) {
     if (action === 'ready' && !input.input.continuation && (Number(input.input.pr) !== details.pr || input.input.head !== head)) {
       fail('PR_UNVERIFIED', 'ready requires the exact aggregate PR and its current head');
     }
+    controller.linkEffect(owner, heldReady.intent_id, { resumeReserved: true });
     return withStagedRunner(ctx, heldReady.intent_id, 'aggregate-ready', runner =>
       advanceReadiness(details, runner));
   }
