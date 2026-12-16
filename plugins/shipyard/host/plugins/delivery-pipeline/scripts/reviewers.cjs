@@ -472,7 +472,13 @@ async function observeReviewRequest({ subject, review }, read) {
   await exact();
   const steps = {};
   const reviewers = [];
+  const completed = [];
   for (const [key, step] of Object.entries(history)) {
+    if (step?.done === true && step.result === false) {
+      steps[key] = null;
+      completed.push(key);
+      continue;
+    }
     const baseline = step?.before;
     if (!/^<!-- shipyard-review:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12} -->$/.test(step?.marker || '')
         || step.submitted && step.tracked !== true
@@ -503,10 +509,13 @@ async function observeReviewRequest({ subject, review }, read) {
       throw new Error('the retained reviewer result disagrees with the live readback');
     }
     steps[key] = observation;
-    if (observation) reviewers.push(key === 'coderabbit' ? CODERABBIT : 'copilot');
+    if (observation) {
+      reviewers.push(key === 'coderabbit' ? CODERABBIT : 'copilot');
+      completed.push(key);
+    }
   }
   await exact();
-  return { repo, pr: number, head, base, base_oid: baseOid, reviewers, steps };
+  return { repo, pr: number, head, base, base_oid: baseOid, reviewers, steps, complete: completed.length === 2 };
 }
 
 function reviewerEffects(options) {
@@ -703,18 +712,18 @@ function reviewerEffects(options) {
         }
         try {
           await submit(submitArgs(pending));
-          observation = observe(pending);
-        }
-        catch (error) {
+        } catch (error) {
           const message = error.stderr?.toString().trim() || error.message;
+          const refusal = legacyPublication ? /\(HTTP 422\)/ : /\(HTTP (?:403|404|422)\)/;
           if (!optional || error.code === 'ETIMEDOUT' || error.signal || error.quiescent === false
-              || !/\(HTTP (?:403|404|422)\)/.test(message)) throw error;
+              || !refusal.test(message)) throw error;
           observation = observe(pending);
           if (!observation) {
             review(entry => { entry.steps[key] = { ...pending, done: true, result: false, error: message.slice(0, 512) }; });
             return false;
           }
         }
+        if (!observation) observation = observe(pending);
       }
       if (!observation) throw new Error('the reviewer mutation has no verified live result');
     }
@@ -776,7 +785,7 @@ function reviewerEffects(options) {
         observe: record => targetedComment(issueComments(), REVIEW_MARKER, record),
         submitArgs: ({ marker }) => ['pr', 'comment', String(pr), ...repoArgs, '--body', `${REVIEW_MARKER}\n\n${marker}`],
       });
-      const copilot = await requestReviewer(COPILOT_BOT, !legacyPublication);
+      const copilot = await requestReviewer(COPILOT_BOT, true);
       const errors = review(entry => ({ coderabbit: entry.steps.coderabbit?.error, copilot: entry.steps.request?.error }));
       const summary = (name, success, error) => `PR #${pr}: ${name} request ${error || (success ? 'verified' : 'skipped or pending')}`;
       return { pr, coderabbit: { requested: codeRabbit === true, ...(errors.coderabbit ? { error: errors.coderabbit } : {}) },

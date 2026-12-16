@@ -985,13 +985,17 @@ function createRunController(options = {}) {
       const key = intentKey(scope.identity, id);
       const local = record.checkpoint.intents[key];
       const claim = shared.intents[key];
+      const linked = claim?.status === 'linked' && ['prepared', 'linked'].includes(local?.status)
+        && Number.isSafeInteger(claim.submitter_pid) && claim.submitter_pid > 1 && claim.submission_epoch === claim.epoch;
+      const reserved = local?.status === 'prepared' && claim?.status === 'reserved'
+        && claim.submitter_pid === undefined && claim.submission_epoch === undefined
+        && claim.review_helper_group === undefined;
       if (record.restart?.id !== transition || record.restart.stage !== 'reconciling'
-          || !sameIntent(local, claim) || local.status !== 'linked' || claim.status !== 'linked'
+          || !sameIntent(local, claim) || (!linked && !reserved)
           || claim.operation.action !== 'review-rerequest' || claim.epoch === null
-          || Object.hasOwn(claim.operation.details, 'duty') || !Number.isSafeInteger(claim.submitter_pid) || claim.submitter_pid <= 1
-          || claim.epoch >= record.owner.epoch || claim.submission_epoch !== claim.epoch
+          || Object.hasOwn(claim.operation.details, 'duty') || claim.epoch >= record.owner.epoch
           || digest({ local, claim }) !== expected) {
-        refuse('RESTART_EFFECT', 'the reviewer observation lacks its exact linked restart reservation');
+        refuse('RESTART_EFFECT', 'the reviewer observation lacks its exact restart reservation');
       }
       const prs = claim.resources.filter(item => item.kind === 'pr');
       const { branch, canonical_branch: graphBranch, head, base, details } = claim.operation;
@@ -1422,11 +1426,13 @@ function createRunController(options = {}) {
       const repo = target.repository.slice('github:'.length);
       const previousInputs = { ...previous?.operation.details };
       delete previousInputs.retry_of;
+      const reclaimable = previous?.settlement?.disposition === 'not_applied' && proof?.reviewers?.length === 0
+        || previous?.settlement?.disposition === 'applied' && proof?.complete === false && proof.reviewers?.length > 0;
       if (!pr || id !== reviewRequestIntent(repo, pr.value, operation.head, retry_of)
           || !sameIntent(local, previous) || local.status !== 'settled' || previous.status !== 'settled'
-          || previous.epoch >= entry.epoch || previous.settlement?.disposition !== 'not_applied'
+          || previous.epoch >= entry.epoch || !reclaimable
           || proof?.reference !== 'review-rerequest-readback' || !object(proof.steps)
-          || !Array.isArray(proof.reviewers) || proof.reviewers.length !== 0 || proof.repo !== repo || proof.pr !== pr.value
+          || !Array.isArray(proof.reviewers) || proof.repo !== repo || proof.pr !== pr.value
           || stable({ ...previous.operation, details: previousInputs }) !== stable({ ...operation, details: inputs })) {
         refuse('EFFECT_HELD', 'the renewed review request requires verified absence on the same PR revision');
       }
@@ -1482,12 +1488,17 @@ function createRunController(options = {}) {
         }
         const protection = targetProtection(shared, target, { includeLegacy: Boolean(marker) });
         const predecessor = predecessorKey && shared.intents[predecessorKey];
-        const priorReview = reviewPredecessor(record, shared)?.progress?.review;
+        const priorRequest = reviewPredecessor(record, shared);
+        const priorReview = priorRequest?.progress?.review;
         let review;
         if (priorReview) {
           review = { digest: priorReview.digest, steps: {} };
           for (const [step, retained] of Object.entries(priorReview.steps)) {
-            if (retained.marker) review.steps[step] = { before: retained.before, marker: retained.marker,
+            const observation = priorRequest.settlement.evidence.steps[step];
+            if (observation) review.steps[step] = { ...retained, done: true, result: true, observation };
+            else if (retained.done === true && retained.result === false) {
+              if (priorRequest.settlement.disposition === 'applied') review.steps[step] = retained;
+            } else if (retained.marker) review.steps[step] = { before: retained.before, marker: retained.marker,
               ...(retained.submitted && { submitted: true, tracked: true }) };
           }
         }
