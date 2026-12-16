@@ -545,22 +545,33 @@ function sameIntent(left, right) {
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
-function aggregateReadinessReceipt(claim) {
+function aggregateReadinessReceipt(claim, { legacy = false, keepEmptyProgress = false } = {}) {
   const { runner: _runner, ...stableClaim } = claim;
-  if (stableClaim.progress?.readiness_attempt_epoch !== undefined) {
+  if (stableClaim.progress) {
     const { readiness_attempt_epoch: _attempt, ...progress } = stableClaim.progress;
-    stableClaim.progress = progress;
+    if (!legacy && progress.ready === 'running') delete progress.ready;
+    if (legacy || keepEmptyProgress || Object.keys(progress).length) stableClaim.progress = progress;
+    else delete stableClaim.progress;
   }
   return digest(stableClaim);
 }
 
 function aggregateReadinessContinuation(record, claim) {
-  if (claim?.status !== 'linked' || claim.operation.action !== 'aggregate-ready') return null;
-  const proof = record?.restart?.reconciled?.continuations?.[claim.intent_id];
-  if (proof?.stage !== 'verified-unapplied-readiness') return null;
+  if (claim?.operation.action !== 'aggregate-ready') return null;
   const { pr, head, baseOid } = claim.operation.details;
   const observation = { intent_id: claim.intent_id, pr, head, base_oid: baseOid };
-  return aggregateReadinessReceipt(claim) === proof.receipt && digest(observation) === digest(proof.observation) ? observation : null;
+  if (claim.status === 'settled') {
+    const local = record?.checkpoint?.intents?.[intentKey(claim.identity, claim.intent_id)];
+    return local?.status === 'linked' && claim.settlement && sameIntent(local, claim) ? observation : null;
+  }
+  if (claim.status !== 'linked') return null;
+  const proof = record?.restart?.reconciled?.continuations?.[claim.intent_id];
+  const untouched = proof?.stage === 'untouched';
+  if (!untouched && proof?.stage !== 'verified-unapplied-readiness') return null;
+  const matches = aggregateReadinessReceipt(claim) === proof.receipt
+    || aggregateReadinessReceipt(claim, { legacy: true }) === proof.receipt
+    || untouched && aggregateReadinessReceipt(claim, { keepEmptyProgress: true }) === proof.receipt;
+  return matches && (untouched || digest(observation) === digest(proof.observation)) ? observation : null;
 }
 
 function reviewRequestCanContinue(claim) {
@@ -1413,9 +1424,11 @@ function createRunController(options = {}) {
     return withEpicOwner(binding, (record, scope) => {
       const shared = effects().read();
       checkProtection(shared, scope, record);
-      return clone(Object.values(shared.intents).filter(entry => entry.status !== 'settled'
-        && epicKey(entry.identity) === scope.key && actions.includes(entry.operation.action)
-        && intersects(entry.resources, target.resources)));
+      return clone(Object.entries(shared.intents).filter(([key, entry]) =>
+        epicKey(entry.identity) === scope.key && actions.includes(entry.operation.action)
+        && intersects(entry.resources, target.resources)
+        && (entry.status !== 'settled' || AGGREGATE_ACTIONS.has(entry.operation.action)
+          && record.checkpoint.intents[key]?.status === 'linked')).map(([, entry]) => entry));
     });
   }
 
