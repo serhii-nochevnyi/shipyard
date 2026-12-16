@@ -262,7 +262,7 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
 
 // @contract: importing these probes must never run the reviewers CLI or contact GitHub.
 if (require.main !== module) {
-  module.exports = { reviewFreshness, branchRequiresNoReview, effectiveBotPolicy, isHumanHeadApproval };
+  module.exports = { reviewFreshness, branchRequiresNoReview, effectiveBotPolicy, isHumanHeadApproval, observeReviewRequest };
   return;
 }
 
@@ -392,6 +392,8 @@ function mutationOptions() {
   }
   if (values.effect && values.duty || (values.effect || values.duty) && !values.graph
       || values.effect && !values.effect.startsWith('publish-')
+        && !(cmd === 'reinit' && values.force && !values.observe && /^review-[a-f0-9]{64}$/.test(values.effect))
+        && !/^legacy-publish-(?:review-)?[a-f0-9]{64}$/.test(values.effect)
       || values.duty && !/^duty-[a-f0-9-]{36}$/.test(values.duty)
       || values.observe && !values.effect) throw new Error('reviewer effect and duty selectors require their explicit bound graph');
   if (cmd === 'resolve' && (!values.threads.length || new Set(values.threads).size !== values.threads.length)
@@ -402,12 +404,117 @@ function mutationOptions() {
   return values;
 }
 
+function reviewPages(result) {
+  if (!Array.isArray(result) || !result.length || result.some(page => !Array.isArray(page))) {
+    throw new Error('complete reviewer feedback is unreadable');
+  }
+  return result.flat();
+}
+
+function targetedComment(comments, body, { marker }, parent = null, strict = false) {
+  const matches = comments.filter(comment => typeof comment.body === 'string'
+    && (strict ? comment.body.includes(marker) : comment.body.split('\n').includes(marker)));
+  if (matches.length > 1 || matches.some(comment => !Number.isSafeInteger(comment.id) || comment.id < 1
+      || comment.body !== `${body}\n\n${marker}` || parent !== null && comment.in_reply_to_id !== parent)) {
+    throw new Error('reviewer comment identity, body or parent is unverified');
+  }
+  return matches.length ? { comment_id: matches[0].id } : null;
+}
+
+function requestedReviewer(requested, login, strict = false) {
+  if (!Array.isArray(requested?.users) || requested.users.some(row => typeof row?.login !== 'string')) {
+    throw new Error('the current requested reviewers are unreadable');
+  }
+  const matches = requested.users.filter(row => row.login.toLowerCase() === login.toLowerCase());
+  if (strict && matches.length > 1) throw new Error('the current requested reviewer is ambiguous');
+  return matches.length ? { requested: login } : null;
+}
+
+function exactHeadReviewIds(reviews, login, head, strict) {
+  const { validOid } = require('./ticket-pr-match.cjs');
+  return reviews.filter(row => row?.user?.login?.toLowerCase() === login.toLowerCase()).filter(row => {
+    const validId = Number.isSafeInteger(row.id) && row.id > 0;
+    if (strict && (!validId || !validOid(row.commit_id))) throw new Error('the reviewer history is unreadable');
+    return validId && row.commit_id === head;
+  }).map(row => row.id);
+}
+
+function newReviewReceipt(ids, before, strict = false) {
+  const added = ids.filter(id => !before.includes(id));
+  if (strict && added.length > 1) throw new Error('the exact-head review receipt is ambiguous');
+  return added.length ? { review_id: added[0] } : null;
+}
+
+function reviewerActionDigest(cmd, { repo, number, head, base, baseOid }, { threads, reviewer, comment, body }, force) {
+  const { digest } = require('./run-controller.cjs');
+  return digest([cmd, repo.toLowerCase(), number, head, base, baseOid, threads, reviewer ?? null, comment ?? null,
+    body ?? null, force]);
+}
+
+async function observeReviewRequest({ subject, review }, read) {
+  const { checkPullRequest } = require('./deliver-dispatch.cjs');
+  const { repo, number, head, base, baseOid } = subject;
+  const pull = `repos/${repo}/pulls/${number}`;
+  const issue = `repos/${repo}/issues/${number}`;
+  const exact = async () => {
+    const remote = await read(['api', pull]);
+    if (remote?.number !== number || remote.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('the reviewer observation returned another PR identity');
+    }
+    checkPullRequest(remote, subject);
+  };
+  const history = review === undefined ? {} : review?.steps;
+  if (review !== undefined && (review?.digest !== reviewerActionDigest('reinit', subject, { threads: [] }, true)
+    || !history || typeof history !== 'object' || Array.isArray(history)
+    || Object.keys(history).some(key => !['coderabbit', 'request'].includes(key)))) {
+    throw new Error('the retained reviewer action is unreadable or describes another revision');
+  }
+  await exact();
+  const steps = {};
+  const reviewers = [];
+  for (const [key, step] of Object.entries(history)) {
+    const baseline = step?.before;
+    if (!/^<!-- shipyard-review:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12} -->$/.test(step?.marker || '')
+        || step.submitted && step.tracked !== true
+        || (key === 'coderabbit' ? !Number.isFinite(baseline?.lastRequest) || !Number.isFinite(baseline?.lastBot)
+          : !Array.isArray(baseline) || baseline.some(id => !Number.isSafeInteger(id) || id < 1))) {
+      throw new Error('the retained reviewer marker, submission or baseline is unreadable');
+    }
+    let observation;
+    if (key === 'coderabbit') {
+      const comments = reviewPages(await read(['api', `${issue}/comments`, '--paginate', '--slurp']));
+      if (comments.some(row => typeof row?.body !== 'string' || !Number.isSafeInteger(row.id) || row.id < 1)
+          || new Set(comments.map(row => row.id)).size !== comments.length) {
+        throw new Error('the reviewer comment inventory is unreadable or ambiguous');
+      }
+      observation = targetedComment(comments, REVIEW_MARKER, step, null, true);
+    } else {
+      observation = requestedReviewer(await read(['api', `${pull}/requested_reviewers`]), COPILOT_BOT, true);
+      if (!observation) {
+        const reviews = reviewPages(await read(['api', `${pull}/reviews`, '--paginate', '--slurp']));
+        if (reviews.some(row => typeof row?.user?.login !== 'string')) {
+          throw new Error('the reviewer history is unreadable');
+        }
+        observation = newReviewReceipt(exactHeadReviewIds(reviews, COPILOT_BOT, head, true), baseline, true);
+      }
+    }
+    if (step.done && step.result && (!observation
+        || key === 'coderabbit' && observation.comment_id !== step.observation?.comment_id)) {
+      throw new Error('the retained reviewer result disagrees with the live readback');
+    }
+    steps[key] = observation;
+    if (observation) reviewers.push(key === 'coderabbit' ? CODERABBIT : 'copilot');
+  }
+  await exact();
+  return { repo, pr: number, head, base, base_oid: baseOid, reviewers, steps };
+}
+
 function reviewerEffects(options) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { createRunController, runEffectCommand, effectProcessPresent, digest } = require('./run-controller.cjs');
+  const { bindEpic, createRunController, runEffectCommand, effectProcessPresent, digest } = require('./run-controller.cjs');
   const { timeoutFromEnv } = require('./command-runner.cjs');
-  const { bindingReference, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
+  const { bindingReference, loadTicket, phaseNumber, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
   const crypto = require('node:crypto');
   const env = { ...process.env, GH_HOST: 'github.com' };
   const repo = targetRepository();
@@ -422,11 +529,48 @@ function reviewerEffects(options) {
   const subject = { repo, number: pr, branch: live.head.ref, head: live.head.sha, base: live.base.ref, baseOid: live.base.sha };
   checkPullRequest(live, subject);
   const controller = createRunController();
-  const lookup = remote => controller.lookupReviewerTarget({ ...subject, title: remote.title, body: remote.body });
-  const selected = lookup(live);
-  const reload = () => checkPullRequest(livePullRequest(raw, repo, pr), subject);
+  const lookup = (remote, publication) => controller.lookupReviewerTarget({ ...subject, title: remote.title, body: remote.body }, publication);
+  let publicationMarker;
+  const reload = () => {
+    const remote = checkPullRequest(livePullRequest(raw, repo, pr), subject);
+    if (publicationMarker) {
+      if ((remote.body || '').split('\n').filter(line => line === publicationMarker).length !== 1) {
+        throw new Error('reviewer reinit no longer identifies the reserved publication');
+      }
+      if (lookup(remote, { owner, id }).status !== 'legacy') {
+        throw new Error('the legacy reviewer target is protected or held by another intent');
+      }
+    }
+    return remote;
+  };
   let owner, kind, id = options.effect || options.duty, runner, graphDir, reference;
-  if (selected.status !== 'legacy' || id) {
+  const legacyPublication = options.effect?.startsWith('legacy-publish-');
+  const legacyRecovery = legacyPublication && id.startsWith('legacy-publish-review-');
+  const selected = legacyPublication ? null : lookup(live);
+  let publicationTicket;
+  if (legacyPublication) {
+    if (cmd !== 'reinit' || force || !/^T-\d+-\d+$/.test(options.ticket || '')) {
+      throw new Error('the legacy reviewer effect requires its exact publication grant');
+    }
+    kind = legacyRecovery ? 'legacy-publish-review' : 'legacy-publish';
+    graphDir = fs.realpathSync(options.graph);
+    const { row } = loadTicket(graphDir, options.ticket);
+    owner = bindEpic({ graphDir, phase: phaseNumber(row.phase), membership: [options.ticket] });
+    controller.withEffectRunner(owner, id, kind, null, claim => {
+      const { details } = claim.operation;
+      const progress = claim.progress;
+      if (progress?.reinit !== 'running' || progress.pr !== pr || progress.head !== subject.head || progress.ledger !== true
+          || details.ticket !== options.ticket || details.worktree !== fs.realpathSync(process.cwd())
+          || details.repository !== `github:${repo.toLowerCase()}` || details.branch !== subject.branch
+          || details.base !== subject.base || details.base_oid !== subject.baseOid || !details.marker
+          || !claim.resources.some(item => item.repository === details.repository && item.kind === 'pr' && item.value === pr)) {
+        throw new Error('the legacy publish reservation does not grant reviewer reinit on this head');
+      }
+      publicationMarker = details.marker;
+    }, { child: true });
+    reload();
+    publicationTicket = options.ticket;
+  } else if (selected.status !== 'legacy' || id) {
     if (selected.status !== 'protected') throw new Error('the reviewer effect has no unambiguous protected PR owner');
     reference = !id && cmd === 'reinit' && !env.SHIPYARD_EPIC_BINDING
       ? controller.sentinelReviewBinding(subject)
@@ -448,18 +592,18 @@ function reviewerEffects(options) {
         throw new Error('the requested ticket differs from the reviewer duty');
       }
     }
-    if (kind === 'ticket-publish') {
-      const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries[reservation.claim.operation.details.ticket];
-      if (ledger?.number !== pr || ledger.head !== subject.branch || ledger.repo?.toLowerCase() !== repo.toLowerCase()) {
-        throw new Error('reviewer reinit has no exact committed publication ledger');
-      }
-    }
+    if (kind === 'ticket-publish') publicationTicket = reservation.claim.operation.details.ticket;
     env.SHIPYARD_EPIC_BINDING = JSON.stringify(reference);
   }
-  const actionDigest = digest([cmd, repo.toLowerCase(), pr, subject.head, subject.base, subject.baseOid,
-    options.threads, options.reviewer ?? null, options.comment ?? null, options.body ?? null, force]);
+  if (publicationTicket) {
+    const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries[publicationTicket];
+    if (ledger?.number !== pr || ledger.head !== subject.branch || ledger.repo?.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('reviewer reinit has no exact committed publication ledger');
+    }
+  }
+  const actionDigest = reviewerActionDigest(cmd, subject, options, force);
   const legacy = { digest: actionDigest, steps: {} };
-  const child = kind === 'ticket-publish';
+  const child = kind === 'ticket-publish' || legacyPublication;
   const sentinel = kind === 'review-rerequest';
   const singleAction = child || sentinel;
   const review = (callback, mutate = false) => {
@@ -481,7 +625,7 @@ function reviewerEffects(options) {
       if (claim.status !== 'linked' && !entry?.complete) throw new Error('the reviewer effect is no longer linked');
       if (!entry) {
         entry = { digest: actionDigest, steps: {} };
-        if (writable) {
+        if (writable || legacyPublication) {
           claim.progress ??= {};
           if (singleAction) claim.progress.review = entry;
           else (claim.progress.review_actions ??= {})[actionDigest] = entry;
@@ -514,23 +658,30 @@ function reviewerEffects(options) {
       },
     });
   };
-  const pages = endpoint => {
-    const result = api(['api', endpoint, '--paginate', '--slurp']);
-    if (!Array.isArray(result) || !result.length || result.some(page => !Array.isArray(page))) {
-      throw new Error('complete reviewer feedback is unreadable');
+  const pages = endpoint => reviewPages(api(['api', endpoint, '--paginate', '--slurp']));
+  const issueComments = () => {
+    const comments = pages(`repos/${repo}/issues/${pr}/comments`);
+    if (legacyPublication && comments.some(row => typeof row?.body !== 'string' || !Number.isSafeInteger(row.id) || row.id < 1)) {
+      throw new Error('complete publication reviewer comments are unreadable');
     }
-    return result.flat();
+    return comments;
   };
-  const issueComments = () => pages(`repos/${repo}/issues/${pr}/comments`);
   const prComments = () => pages(`repos/${repo}/pulls/${pr}/comments`);
   const prReviews = () => pages(`repos/${repo}/pulls/${pr}/reviews`);
   const permitted = () => !options.observe && review((_entry, context) => !owner || context.writable);
-  async function stage(key, { baseline = () => null, observe, submitArgs, skip = () => false, optional = false }) {
+  async function stage(key, { baseline = () => null, observe, observeExisting = () => null, submitArgs,
+    skip = () => false, optional = false }) {
     const existing = review(entry => structuredClone(entry.steps[key]));
     if (existing?.done) return existing.result;
     let pending = existing;
     if (!pending) {
       const initial = baseline();
+      const observed = observeExisting(initial);
+      if (observed) {
+        reload();
+        review(entry => { entry.steps[key] = { done: true, result: true, observation: observed }; });
+        return true;
+      }
       if (skip(initial)) {
         review(entry => { entry.steps[key] = { done: true, result: false }; });
         return false;
@@ -571,31 +722,15 @@ function reviewerEffects(options) {
     review(entry => { entry.steps[key] = { ...pending, done: true, result: true, observation }; });
     return true;
   }
-  const targetedComment = (list, body, parent = null) => record => {
-    const matches = list().filter(comment => typeof comment.body === 'string'
-      && comment.body.split('\n').includes(record.marker));
-    if (matches.length > 1 || matches.some(comment => !Number.isSafeInteger(comment.id) || comment.id < 1
-        || comment.body !== `${body}\n\n${record.marker}` || parent !== null && comment.in_reply_to_id !== parent)) {
-      throw new Error('reviewer comment identity, body or parent is unverified');
-    }
-    return matches.length ? { comment_id: matches[0].id } : null;
-  };
   async function requestReviewer(login, optional = false) {
-    const isLogin = row => row?.login?.toLowerCase() === login.toLowerCase();
-    const reviewed = () => prReviews().filter(row => isLogin(row.user) && row.commit_id === subject.head
-      && Number.isSafeInteger(row.id) && row.id > 0).map(row => row.id);
+    const reviewed = () => exactHeadReviewIds(prReviews(), login, subject.head, legacyPublication);
+    const requestedReview = () => requestedReviewer(api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]), login);
     return stage('request', {
       optional,
       baseline: reviewed,
-      observe: ({ before }) => {
-        const requested = api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]);
-        if (!Array.isArray(requested?.users) || requested.users.some(row => typeof row?.login !== 'string')) {
-          throw new Error('the current requested reviewers are unreadable');
-        }
-        if (requested.users.some(isLogin)) return { requested: login };
-        const reviewId = reviewed().find(id => !before.includes(id));
-        return reviewId ? { review_id: reviewId } : null;
-      },
+      observeExisting: before => legacyPublication
+        ? requestedReview() || (legacyRecovery && before.length ? { review_id: before[0] } : null) : null,
+      observe: ({ before }) => requestedReview() || newReviewReceipt(reviewed(), before),
       submitArgs: () => ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`, '-f', `reviewers[]=${login}`],
     });
   }
@@ -618,20 +753,30 @@ function reviewerEffects(options) {
         return { pr, coderabbit: { requested: false }, copilot: { requested: false }, lines: ['Development artifacts are excluded from review requests.'] };
       }
       const codeRabbit = await stage('coderabbit', {
-        optional: true,
+        optional: !legacyPublication,
         baseline: () => {
           const comments = issueComments();
+          const requests = comments.filter(comment => comment.body?.includes(REVIEW_MARKER));
           return {
-            lastRequest: latest(comments.filter(comment => comment.body?.includes(REVIEW_MARKER)), row => row.created_at),
+            lastRequest: latest(requests, row => row.created_at),
             lastBot: Math.max(latest(comments.filter(row => isCodeRabbit(row.user?.login)), row => row.created_at),
               latest(prReviews().filter(row => isCodeRabbit(row.user?.login)), row => row.submitted_at)),
+            ...(legacyPublication && { existing: requests.filter(row => {
+              const [request, blank, marker, ...extra] = row.body.split('\n');
+              return request === REVIEW_MARKER && (blank === undefined || blank === '' && !extra.length
+                && /^<!-- shipyard-review:[a-f0-9-]{36} -->$/.test(marker));
+            }) }),
           };
         },
-        skip: ({ lastRequest, lastBot }) => !force && lastRequest > 0 && lastBot <= lastRequest,
-        observe: targetedComment(issueComments, REVIEW_MARKER),
+        observeExisting: ({ lastBot, existing }) => {
+          const comment = existing?.find(row => legacyRecovery || Date.parse(row.created_at) >= lastBot);
+          return comment ? { comment_id: comment.id } : null;
+        },
+        skip: ({ lastRequest, lastBot }) => !legacyPublication && !force && lastRequest > 0 && lastBot <= lastRequest,
+        observe: record => targetedComment(issueComments(), REVIEW_MARKER, record),
         submitArgs: ({ marker }) => ['pr', 'comment', String(pr), ...repoArgs, '--body', `${REVIEW_MARKER}\n\n${marker}`],
       });
-      const copilot = await requestReviewer(COPILOT_BOT, true);
+      const copilot = await requestReviewer(COPILOT_BOT, !legacyPublication);
       const errors = review(entry => ({ coderabbit: entry.steps.coderabbit?.error, copilot: entry.steps.request?.error }));
       const summary = (name, success, error) => `PR #${pr}: ${name} request ${error || (success ? 'verified' : 'skipped or pending')}`;
       return { pr, coderabbit: { requested: codeRabbit === true, ...(errors.coderabbit ? { error: errors.coderabbit } : {}) },
@@ -658,7 +803,7 @@ function reviewerEffects(options) {
       throw new Error('the reply parent is not a root comment on the verified PR');
     }
     const sent = await stage(cmd, {
-      observe: targetedComment(parent === null ? issueComments : prComments, options.body, parent),
+      observe: record => targetedComment(parent === null ? issueComments() : prComments(), options.body, record, parent),
       submitArgs: ({ marker }) => parent === null
         ? ['pr', 'comment', String(pr), ...repoArgs, '--body', `${options.body}\n\n${marker}`]
         : ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/comments/${parent}/replies`, '-f', `body=${options.body}\n\n${marker}`],
