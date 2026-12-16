@@ -3264,6 +3264,15 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           approvedPlan(f, ['node check.cjs']);
           fs.appendFileSync(f.plan, '\nSuperseding approved PLAN.\n');
           const planDigest = crypto.createHash('sha256').update(fs.readFileSync(f.plan)).digest('hex');
+          if (mutation === 'ci-stale-candidate') {
+            const alternateFile = path.join(f.root, '.git', 'objects', 'info', 'alternates');
+            fs.writeFileSync(alternateFile, path.join(f.root, 'unavailable-alternate', 'objects') + '\n');
+            try {
+              await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId,
+                message: /local Git commit inventory is incomplete/ });
+              assert.deepEqual(readLineage().ledger, ledger);
+            } finally { fs.rmSync(alternateFile); }
+          }
           if (mutation === 'ci-stale-signed-object') {
             const signed = git(f.root, 'commit-tree', '-S', candidate.scoped_tree, '-p', candidate.expected_head,
               '-m', 'Interrupted after signing, before ref update');
@@ -3292,6 +3301,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             assert.throws(() => git(f.root, 'merge-base', '--is-ancestor', candidate.expected_head, publishedHead));
             git(f.root, 'update-ref', publishedBranch, publishedHead, candidate.expected_head);
             await stillPending(publishedHead);
+            const replacement = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', publishedHead + '^{tree}',
+              '-p', candidate.expected_head, '-p', f.base, '-m', 'locally substituted ancestry');
+            git(f.root, 'replace', publishedHead, replacement);
+            try {
+              git(f.root, 'merge-base', '--is-ancestor', candidate.expected_head, publishedHead);
+              await stillPending(publishedHead);
+            } finally { git(f.root, 'replace', '-d', publishedHead); }
             git(f.root, 'update-ref', publishedBranch, candidate.expected_head, publishedHead);
             git(f.root, '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', f.base);
             publishedHead = git(f.root, 'rev-parse', 'HEAD');

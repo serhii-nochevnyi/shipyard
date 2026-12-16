@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodexStream, probeCodexRuntime } =
   require('./codex-runtime-host.cjs');
@@ -3750,8 +3750,10 @@ async function ciCandidateHasSignedObject(candidate) {
   const run = (args, input) => {
     const timeout = deadline - Date.now();
     if (timeout <= 0) incomplete();
-    return execFileSync('git', [...prefix, ...args], { input, encoding: 'utf8', env,
+    const result = spawnSync('git', [...prefix, ...args], { input, encoding: 'utf8', env,
       stdio: ['pipe', 'pipe', 'pipe'], timeout, maxBuffer: 16 * 1024 * 1024 });
+    if (result.error || result.status !== 0 || result.signal || result.stderr) incomplete();
+    return result.stdout;
   };
   const searchBatch = commits => {
     if (!commits.length) return false;
@@ -3767,10 +3769,15 @@ async function ciCandidateHasSignedObject(candidate) {
     });
   };
   const inventory = spawn('git', [...prefix, 'cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objectname) %(objecttype)'],
-    { env, stdio: ['ignore', 'pipe', 'ignore'], timeout: deadline - Date.now() });
+    { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: deadline - Date.now() });
+  let diagnostics = false;
+  const invalidate = () => { diagnostics = true; };
+  inventory.stderr.on('data', invalidate);
   const finished = new Promise(resolve => {
+    inventory.stdout.once('error', invalidate);
+    inventory.stderr.once('error', invalidate);
     inventory.once('error', () => resolve(false));
-    inventory.once('close', (code, signal) => resolve(code === 0 && !signal));
+    inventory.once('close', (code, signal) => resolve(code === 0 && !signal && !diagnostics));
   });
   const records = createInterface({ input: inventory.stdout, crlfDelay: Infinity });
   let commits = [], count = 0;
@@ -3791,6 +3798,16 @@ async function ciCandidateHasSignedObject(candidate) {
     records.close();
     if (inventory.pid > 0 && inventory.exitCode === null && inventory.signalCode === null) inventory.kill();
   }
+}
+
+// @security: local replacement refs and grafts cannot prove compatibility with a PR.
+function connectsToRawCiHead(root, base, head) {
+  if (base === head) return true;
+  const result = spawnSync('git', ['--no-replace-objects', '-C', root, 'merge-base', '--is-ancestor', base, head], {
+    env: { ...scopeFreeEnv(), GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '' }, encoding: 'utf8',
+    stdio: ['ignore', 'ignore', 'pipe'], timeout: 15_000,
+  });
+  return !result.error && result.status === 0 && !result.signal && !result.stderr;
 }
 
 async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, recoveryLock) {
@@ -3834,9 +3851,9 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
     if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'graph_dir']
       .some(field => current[field] !== subject[field])
         || current.head !== head || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
-        || (advancedHead && (!connectsToParentHead(root, candidate.expected_head, head)
-          || !connectsToParentHead(root, current.base_head, head)))
-        || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
+        || (advancedHead && (!connectsToRawCiHead(root, candidate.expected_head, head)
+          || !connectsToRawCiHead(root, current.base_head, head)))
+        || current.base === subject.base && !connectsToRawCiHead(root, subject.base_head, current.base_head)) {
       throw pending('current verification subject or base ancestry is unverified');
     }
     const recheckBase = pinCiBase(options, currentSelector, current, subject);
