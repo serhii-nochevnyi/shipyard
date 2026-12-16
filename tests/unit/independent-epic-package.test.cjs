@@ -7,7 +7,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { build } = require('../../scripts/package-shipyard-codex.cjs');
 const { codexCapabilities, installFakeClaude } = require('../smoke/installed-launch/lib.cjs');
 const { transcriptEvidence } = require('./claude-test-evidence.cjs');
 const {
@@ -18,6 +17,7 @@ const {
 
 const ROOT = path.resolve(__dirname, '../..');
 const PACKAGE = 'plugins/shipyard';
+const GENERATOR = 'scripts/package-shipyard-codex.cjs';
 const BASE = '7204693e06bb6b1de76421e4b716b1d6c2a23cfc';
 const MANIFEST = '.codex-plugin/plugin.json';
 const IDENTITY = 'package-build.json';
@@ -42,9 +42,10 @@ const slices = {
   ].map(file => MIRROR + '/' + file).concat(MANIFEST, IDENTITY),
 };
 
-function scratch(t) {
+function scratch(t, root = ROOT) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase55-package-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { build } = require(path.join(root, GENERATOR));
   return build(path.join(dir, 'package'));
 }
 
@@ -89,9 +90,21 @@ function trackedTree(ref, files, readGit = git) {
   }));
 }
 
-function assertTrackedPackage(expected, root, readGit) {
-  assert.deepEqual(delta(expected, inventory(path.join(root, PACKAGE))), [], 'working package membership, bytes and mode');
-  assert.deepEqual(delta(expected, trackedTree('HEAD', undefined, readGit)), [], 'committed package membership, blob bytes and Git executable bit');
+function assertTrackedPackage(t, root, readGit) {
+  const commit = readGit(['rev-parse', '--verify', 'HEAD^{commit}']).trim();
+  const working = scratch(t, root);
+  assert.deepEqual(delta(inventory(working), inventory(path.join(root, PACKAGE))), [], 'working package membership, bytes and mode');
+
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase55-source-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const snapshot = path.join(dir, 'source');
+  const archive = path.join(dir, 'source.tar');
+  fs.mkdirSync(snapshot);
+  readGit(['-c', 'tar.umask=0022', 'archive', '--format=tar', '--output=' + archive, commit]);
+  execFileSync('tar', ['-xpf', archive, '-C', snapshot]);
+  const committed = scratch(t, snapshot);
+  assert.deepEqual(delta(inventory(committed), trackedTree(commit, undefined, readGit)), [], 'committed package membership, blob bytes and Git executable bit');
+  return working;
 }
 
 function assertIdentity(dir) {
@@ -136,10 +149,10 @@ test('isolated package preserves canonical source bytes, executable modes, manif
 test('tracked Phase 55 package equals the clean generation', {
   skip: process.env.SHIPYARD_PHASE55_ASSERT_TRACKED_PACKAGE !== '1',
 }, t => {
-  assertTrackedPackage(assertIdentity(scratch(t)), ROOT, git);
+  assertIdentity(assertTrackedPackage(t, ROOT, git));
 });
 
-test('committed package must match the generation even when the working package matches', t => {
+test('committed package must match the pinned source even when dirty source matches the working package', t => {
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase55-committed-package-')));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const fixtureGit = gitIn(repo, {
@@ -151,27 +164,43 @@ test('committed package must match the generation even when the working package 
   fixtureGit(['init', '-q', '--template=']);
   fixtureGit(['config', 'core.filemode', 'true']);
 
-  const generated = path.join(repo, 'generation');
-  write(path.join(generated, 'package.txt'), 'current package\n');
-  write(path.join(generated, 'run.sh'), '#!/bin/sh\n', 0o755);
-  const expected = inventory(generated);
-  const working = path.join(repo, PACKAGE);
-  write(path.join(working, 'package.txt'), 'stale package\n');
-  write(path.join(working, 'run.sh'), '#!/bin/sh\n', 0o644);
-  fixtureGit(['add', '--', PACKAGE]);
-  fixtureGit(['commit', '-qm', 'Stale package']);
+  const generator = path.join(repo, GENERATOR);
+  write(generator, `
+const fs = require('node:fs');
+const path = require('node:path');
+exports.build = destination => {
+  fs.cpSync(path.join(__dirname, '../canonical'), destination, { recursive: true });
+  return destination;
+};
+`);
+  const canonical = path.join(repo, 'canonical');
+  const packaged = path.join(repo, PACKAGE);
+  write(path.join(canonical, 'package.txt'), 'current package\n');
+  write(path.join(canonical, 'run.sh'), '#!/bin/sh\n', 0o755);
+  write(path.join(packaged, 'package.txt'), 'stale package\n');
+  write(path.join(packaged, 'run.sh'), '#!/bin/sh\n', 0o644);
+  fixtureGit(['add', '--', GENERATOR, 'canonical', PACKAGE]);
+  fixtureGit(['commit', '-qm', 'Current source and stale package']);
 
-  fs.cpSync(generated, working, { recursive: true });
-  assert.throws(() => assertTrackedPackage(expected, repo, fixtureGit), {
+  assert.throws(() => assertTrackedPackage(t, repo, fixtureGit), {
+    code: 'ERR_ASSERTION',
+    message: /^working package membership, bytes and mode/,
+    actual: ['package.txt', 'run.sh'],
+    expected: [],
+  });
+  fs.cpSync(packaged, canonical, { recursive: true });
+  assert.throws(() => assertTrackedPackage(t, repo, fixtureGit), {
     code: 'ERR_ASSERTION',
     message: /^committed package membership, blob bytes and Git executable bit/,
     actual: ['package.txt', 'run.sh'],
     expected: [],
   });
 
+  fixtureGit(['restore', '--', 'canonical']);
+  require(generator).build(packaged);
   fixtureGit(['add', '--', PACKAGE]);
   fixtureGit(['commit', '-qm', 'Current package']);
-  assertTrackedPackage(expected, repo, fixtureGit);
+  assertTrackedPackage(t, repo, fixtureGit);
 });
 
 for (const stage of [13, 15]) {
