@@ -35,6 +35,8 @@ const restartPending = record => record?.restart && record.restart.stage !== 'co
 const fencedMode = record => record.restart?.direction === 'rollback' ? 'rollback' : 'draining';
 const upgradedLegacy = record => record.mode === 'legacy' && record.restart?.stage === 'complete' && !record.requested_mode;
 const LEGACY_PUBLICATION = 'legacy-publish';
+const LEGACY_PUBLICATION_REVIEW = 'legacy-publish-review';
+const LEGACY_PUBLICATION_ACTIONS = new Set([LEGACY_PUBLICATION, LEGACY_PUBLICATION_REVIEW]);
 const legacyLifecycleAction = action => ['ensure', 'refresh', 'cleanup'].includes(action);
 const legacyPrActions = new Set(['merge', 'retarget', 'base-repair', 'review-rerequest', 'sentinel-undraft', 'sentinel-rerun']);
 
@@ -1128,7 +1130,7 @@ function createRunController(options = {}) {
       ? { status: 'hold' } : protection;
   }
 
-  function lookupReviewerTarget({ repo, number, branch, base, title, body }) {
+  function lookupReviewerTarget({ repo, number, branch, head, base, baseOid, title, body }, publication) {
     const target = verifiedTarget(bindRemotePrTarget({ repo, number, branch, relatedBranches: [base] }));
     const shared = effects().read();
     for (const protection of Object.values(shared.protections)) {
@@ -1173,7 +1175,17 @@ function createRunController(options = {}) {
           && shared.protections[epicKey(claim.identity)]?.legacy_targets))) {
       return targetProtection(shared, target, { includeLegacy: true });
     }
-    if (result.status === 'legacy' && outstandingEffects(shared, target.resources).length) return { status: 'hold' };
+    if (result.status === 'legacy') {
+      const current = publication && shared.intents[intentKey(effectScope(publication.owner).scope.identity, publication.id)];
+      const ignoresOwnReservation = current?.status === 'linked' && current.epoch === null
+        && LEGACY_PUBLICATION_ACTIONS.has(current.operation.action) && current.runner?.group === process.ppid
+        && current.progress?.reinit === 'running' && current.progress.pr === number && current.progress.head === head
+        && current.operation.details.repository === target.repository && current.operation.branch === target.branch
+        && current.operation.details.base === base && current.operation.details.base_oid === baseOid;
+      if (outstandingEffects(shared, target.resources).some(claim => !ignoresOwnReservation || claim !== current)) {
+        return { status: 'hold' };
+      }
+    }
     return result;
   }
 
@@ -1492,7 +1504,7 @@ function createRunController(options = {}) {
   }
 
   function stagedEffect(binding, id, action, callback) {
-    if (action === LEGACY_PUBLICATION) {
+    if (LEGACY_PUBLICATION_ACTIONS.has(action)) {
       return withEffectOwner(binding, (scope, record, current) => effects().transact(shared => {
         const claim = shared.intents[intentKey(scope.identity, id)];
         const details = claim?.operation.details;
@@ -1507,6 +1519,23 @@ function createRunController(options = {}) {
             || !resources.some(item => item.kind === 'worktree' && item.value === details.worktree)
             || Object.values(shared.protections).some(marker => !marker.legacy_targets && intersects(marker.targets, targets))) {
           refuse('EFFECT_HELD', 'the original legacy publication reservation is no longer admitted');
+        }
+        if (action === LEGACY_PUBLICATION_REVIEW) {
+          const { publication, pr, head, ...originalDetails } = details;
+          const original = typeof publication === 'string' && shared.intents[intentKey(scope.identity, publication)];
+          const proof = original?.settlement?.evidence;
+          if (original?.operation.action !== LEGACY_PUBLICATION || original.epoch !== null
+              || original.status !== 'settled' || original.settlement?.disposition !== 'applied'
+              || digest(original.operation.details) !== digest(originalDetails)
+              || !Number.isSafeInteger(pr) || !validOid(head) || proof?.pr !== pr || proof.head !== head
+              || proof.ledger !== true || proof.reviewers === true || original.progress?.review?.complete
+              || original.discovered_pr !== pr || original.progress?.pr !== pr || original.progress.head !== head
+              || id !== action + '-' + digest([publication, pr, head, details.base_oid])
+              || claim.operation.head !== head || claim.operation.base !== details.base_oid
+              || !resources.some(item => item.repository === member.repository && item.kind === 'pr' && item.value === pr)
+              || claim.status === 'linked' && outstandingEffects(shared, resources).some(effect => effect !== claim)) {
+            refuse('EFFECT_HELD', 'legacy reviewer recovery has no exact settled publication');
+          }
         }
         return callback(claim, {
           mode: 'active', epoch: null,
@@ -1695,7 +1724,7 @@ function createRunController(options = {}) {
         refuse('EFFECT_HELD', 'the prior effect runner or a descendant is still active');
       }
       if (claim.status === 'settled') {
-        context.settle(claim.settlement.evidence, claim.settlement.disposition);
+        if (!LEGACY_PUBLICATION_ACTIONS.has(action)) context.settle(claim.settlement.evidence, claim.settlement.disposition);
         return { claim: clone(claim), runner: null };
       }
       const runner = { id: crypto.randomUUID(), pid: process.pid, epoch: context.epoch };
@@ -2436,7 +2465,7 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
         if (grant) {
           try {
             const controller = require(${JSON.stringify(__filename)}).createRunController();
-            const binding = grant.action === 'legacy-publish'
+            const binding = ${JSON.stringify([...LEGACY_PUBLICATION_ACTIONS])}.includes(grant.action)
               ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase, membership: [grant.ticket] })
               : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
             if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
