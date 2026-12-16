@@ -2435,7 +2435,14 @@ function publishFixtureClaim(f, area, mode) {
       }
       const flag = name => args[args.indexOf(name) + 1];
       if (file === 'gh') {
-        if (args.includes(`repos/${repository}/pulls`)) return JSON.stringify([pulls]);
+        if (args.includes(`repos/${repository}/pulls`)) {
+          assert.ok(args.includes('--paginate'));
+          assert.ok(!args.includes('--slurp'));
+          assert.ok(args.includes('sort=created'));
+          assert.ok(args.includes('direction=asc'));
+          assert.match(flag('--jq'), /\| @json$/);
+          return [pulls.slice(0, 1), pulls.slice(1)].map(page => JSON.stringify(page)).join('\n');
+        }
         if (args.includes(`repos/${repository}/labels`)) return JSON.stringify([label ? [{ name: label }] : []]);
         if (args[0] === 'api') return JSON.stringify(pulls.find(pr => args.includes(`repos/${repository}/pulls/${pr.number}`)));
         if (args[0] === 'label') {
@@ -2623,7 +2630,7 @@ if (path.basename(process.argv[1]) === 'git') {
 } else {
   const endpoint = args.find(arg => arg.startsWith('repos/'));
   const flag = name => args[args.indexOf(name) + 1];
-  if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply([data.pulls]);
+  if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply(data.pulls);
   else if (args[0] === 'api' && endpoint?.includes('/pulls/')) {
     const pr = data.pulls.find(row => endpoint.endsWith('/' + row.number));
     if (!pr) process.exit(44);
@@ -2941,7 +2948,7 @@ if (path.basename(process.argv[1]) === 'git') {
     data.labels.push({ name: args[2] });
     save('label');
   } else if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/labels') reply([data.labels]);
-  else if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply([data.pulls]);
+  else if (args[0] === 'api' && endpoint === 'repos/' + data.repo + '/pulls') reply(data.pulls);
   else if (args[0] === 'api' && endpoint?.includes('/pulls/')) reply(data.pulls.find(row => endpoint.endsWith('/' + row.number)));
   else if (args[0] === 'pr' && args[1] === 'create') {
     if (flag('--repo') !== data.repo) process.exit(4);

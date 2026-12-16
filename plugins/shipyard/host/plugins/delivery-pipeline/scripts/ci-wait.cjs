@@ -121,7 +121,7 @@ const { classify, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const waitEvents = require(path.join(__dirname, 'wait-events.cjs'));
 const runWaker = require(path.join(__dirname, 'run-waker.cjs'));
-const { authenticateEpicObserver, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait } = require('./front.cjs');
+const { authenticateEpicObserver, readEpicView, requiresEpicBinding, epicWaitTargets, updateEpicWait, maintainEpicWaitLease } = require('./front.cjs');
 const { createRepositoryEffectStore, digest, epicKey } = require('./run-store.cjs');
 const { bindRemotePrTarget, canonicalRef, createRunController, effectProcessPresent } = require('./run-controller.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
@@ -1344,9 +1344,10 @@ let reconcileAt = Infinity;
 const checkDigests = new Map();
 const cancelledChecks = new Map();
 
-function publicationStamp() {
-  return ['delivery-state-meta.json', 'delivery-state.json', 'delivery-front.json', 'tickets.json',
-    'runs/runs.json', '../config.json'].map(file => {
+function publicationStamp(includeRunStore = true) {
+  const files = ['delivery-state-meta.json', 'delivery-state.json', 'delivery-front.json', 'tickets.json', '../config.json'];
+  if (includeRunStore) files.push('runs/runs.json');
+  return files.map(file => {
     try {
       const { dev, ino, mtimeNs, size } = fs.statSync(path.join(GRAPH, file), { bigint: true });
       return `${dev}:${ino}:${mtimeNs}:${size}`;
@@ -1609,7 +1610,35 @@ function frontInterruptsWait() {
   return { interrupted: false };
 }
 
+let heartbeatAt = epicBinding ? -Infinity : Infinity;
+let heartbeatTimer;
+function renewWaitOwner() {
+  const now = Date.now();
+  if (now >= deadline) return;
+  if (now >= heartbeatAt) {
+    try {
+      const before = publicationStamp();
+      const published = publicationStamp(false);
+      heartbeatAt = withSharedLockDeadline(deadline,
+        () => maintainEpicWaitLease(epicBinding, Math.min(1000, deadline - Date.now())));
+      const after = publicationStamp();
+      if (before === lastPublicationStamp && after !== before && publicationStamp(false) === published) {
+        const current = readEpicPublication();
+        if (current.ok && current.relevantDigest === epicView.relevantDigest && after === publicationStamp()) {
+          lastPublicationStamp = after;
+        }
+      }
+    } catch (error) { recoverEpic(error.message, { stage: 'heartbeat' }); }
+  }
+  clearTimeout(heartbeatTimer);
+  if (heartbeatAt < deadline) {
+    heartbeatTimer = setTimeout(renewWaitOwner, Math.max(1, Math.ceil(heartbeatAt - Date.now())));
+    heartbeatTimer.unref();
+  }
+}
+
 if (epicBinding) {
+  if (Date.now() < deadline) renewWaitOwner();
   await reconcileEpic('restart');
   if (epicView.pendingReruns.length && epicView.mode === 'legacy') {
     recoverEpic('a legacy rerun reservation requires reconciliation by its effect owner');
@@ -1659,6 +1688,7 @@ for (;;) {
   const poll = !epicBinding || Date.now() < deadline;
   let readings;
   if (poll && epicBinding) {
+    if (Date.now() >= heartbeatAt) renewWaitOwner();
     const boundary = Date.now() >= reconcileAt ? 'periodic'
       : publicationStamp() !== lastPublicationStamp ? 'publication-change' : null;
     if (boundary) await reconcileEpic(boundary);
@@ -1793,7 +1823,7 @@ for (;;) {
   const eventSleep = nextWakeAt === null ? INTERVAL_S : Math.max(0, (nextWakeAt - Date.now()) / 1000);
   const remaining = Math.max(0, (deadline - Date.now()) / 1000);
   if (remaining > 0) {
-    const ms = Math.min((eventSleep || INTERVAL_S) * 1000, remaining * 1000, reconcileAt - Date.now());
+    const ms = Math.min((eventSleep || INTERVAL_S) * 1000, remaining * 1000, reconcileAt - Date.now(), heartbeatAt - Date.now());
     if (ms > 0 && epicBinding) await delay(ms);
     else if (ms > 0) sleep(ms / 1000);
   }

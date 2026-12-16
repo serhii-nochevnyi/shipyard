@@ -324,7 +324,7 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false, b
       if (command === process.execPath && path.basename(args[0]) === 'pr-hygiene.cjs' && args[1] === 'check') return 'ok';
       if (command !== 'gh') throw new Error('unexpected aggregate command');
       const endpoint = args.find(arg => arg.startsWith('repos/'));
-      if (endpoint === 'repos/' + repo + '/pulls') return JSON.stringify([pulls]);
+      if (endpoint === 'repos/' + repo + '/pulls') return JSON.stringify(pulls);
       if (endpoint?.includes('/pulls/')) {
         const row = pulls.find(row => endpoint.endsWith('/' + row.number));
         if (row && row.number === unreadablePr) throw new Error('fixture ready readback unavailable');
