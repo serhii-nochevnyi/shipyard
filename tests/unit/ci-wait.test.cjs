@@ -14,6 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { setImmediate: nextTurn, setTimeout: delay } = require('node:timers/promises');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
 
 const SCRIPT = path.join(
@@ -150,12 +151,13 @@ function runAsync(dir, args = [], opts = {}) {
   }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: dir, env });
+    opts.onSpawn?.(child);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
 }
 
@@ -896,6 +898,7 @@ function stubGhRerun(dir, options = {}) {
     : '';
   const rerunDelay = Number(options.rerunDelaySeconds) > 0
     ? `sleep ${Number(options.rerunDelaySeconds)}; ` : '';
+  const stall = options.stallRerun ? `exec node ${JSON.stringify(options.stallRerun)}; ` : '';
   const journalFailure = options.journalDirectoryAfterRerun
     ? `mkdir ${JSON.stringify(options.journalDirectoryAfterRerun)}; ` : '';
   const acknowledge = path.join(dir, 'show-rerun-attempt');
@@ -914,7 +917,7 @@ function stubGhRerun(dir, options = {}) {
     '  "api repos/"*"/actions/runs/"*)\n' +
     `    attempt=1; if [ -s ${JSON.stringify(log)} ]${visible}; then attempt=2; fi\n` +
     `    printf '{"id":${runId},"head_sha":"${head}","repository":${JSON.stringify(liveRepo)},"head_repository":${JSON.stringify(liveRepo)},"head_branch":"${branch}","run_attempt":%s,"status":"completed","conclusion":"cancelled"}\\n' "$attempt"; exit 0 ;;\n` +
-    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${rerunDelay}${journalFailure}exit ${options.lostAck ? 1 : 0} ;;\n` +
+    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${stall}${rerunDelay}${journalFailure}exit ${options.lostAck ? 1 : 0} ;;\n` +
     '  *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;\n' +
     'esac\n', { mode: 0o755 });
   const setRows = (r) => fs.writeFileSync(rows, JSON.stringify(r));
@@ -1463,6 +1466,75 @@ test('a remote rerun claim survives contention and a lost acknowledgement across
   } finally {
     fs.rmSync(a, { recursive: true, force: true });
     fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('a submitted rerun group expires after waiter loss and keeps its reservation until a live receipt', async () => {
+  // @invariant: start the deadline fixture after the harness runs the remaining synchronous tests.
+  await nextTurn();
+  const { effectProcessPresent } = require(path.join(path.dirname(SCRIPT), 'run-controller.cjs'));
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const dir = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const ready = path.join(dir, 'rerun-ready');
+  const stall = path.join(dir, 'stall.cjs');
+  fs.writeFileSync(stall, `
+    const fs = require('node:fs');
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'], { stdio: 'ignore' });
+    const ready = ${JSON.stringify(ready)};
+    fs.writeFileSync(ready + '.tmp', JSON.stringify([process.pid, child.pid]));
+    fs.renameSync(ready + '.tmp', ready);
+    setTimeout(() => {}, 12000);
+  `);
+  const gh = stubGhRerun(dir, { stallRerun: stall, delayedAttempt: true });
+  gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+  const options = { dir, bin: gh.bin };
+  const graphArgs = ['--graph', path.join(dir, '.planning', 'graph')];
+  let waiter;
+  const done = runAsync(dir, ['--json', ...graphArgs, '--timeout', '10', '--interval', '1'], {
+    ...options, env: { SHIPYARD_GH_TIMEOUT_MS: '3500' }, onSpawn(child) { waiter = child; },
+  });
+  const store = path.join(dir, '.local', 'state', 'shipyard', 'delivery-effects', 'effects.json');
+  const claim = () => Object.values(JSON.parse(fs.readFileSync(store, 'utf8')).reruns)[0];
+  let group;
+  try {
+    const readyBy = Date.now() + 7000;
+    while (!fs.existsSync(ready) && Date.now() < readyBy) await delay(15);
+    assert.ok(fs.existsSync(ready), 'rerun never entered the stalled CLI fixture');
+    const pids = JSON.parse(fs.readFileSync(ready, 'utf8'));
+    const before = claim();
+    ({ group } = before.runner);
+    assert.equal(before.submitter_pid, waiter.pid);
+    assert.equal(group, before.runner.pid);
+    assert.ok(before.runner.deadline > Date.now());
+    assert.equal(before.attempt, 1);
+    assert.ok(before.submission.started_at);
+    assert.ok(pids.every(effectProcessPresent));
+    assert.equal(waiter.kill('SIGKILL'), true);
+    assert.equal((await done).signal, 'SIGKILL');
+    assert.ok(effectProcessPresent(-group));
+    const stoppedBy = before.runner.deadline + 4000;
+    while (effectProcessPresent(-group) && Date.now() < stoppedBy) await delay(20);
+    assert.equal(effectProcessPresent(-group), false);
+    assert.ok(pids.every(pid => !effectProcessPresent(pid)));
+    assert.deepEqual(claim(), before);
+
+    const replay = asJson(null, null, [...graphArgs, ...shortWait], options);
+    assert.equal(replay.code, 0);
+    assert.equal(replay.json.watched[0].checks.rerun.awaiting_rerun, '777');
+    assert.deepEqual(gh.reruns(), ['777']);
+    assert.deepEqual(claim(), before);
+    gh.showAttempt();
+    assert.equal(asJson(null, null, [...graphArgs, ...shortWait], options).code, 0);
+    const applied = claim();
+    assert.equal(applied.status, 'applied');
+    assert.equal(applied.reservation_id, before.reservation_id);
+    assert.deepEqual(applied.receipt, { run_attempt: 2 });
+    assert.deepEqual(gh.reruns(), ['777']);
+  } finally {
+    waiter?.kill('SIGKILL');
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+    await done;
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

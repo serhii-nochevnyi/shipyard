@@ -85,7 +85,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const { deadlineError, diagnostic, runBounded, runScoped, scopedChildActive,
+const { armGroupDeadline, deadlineError, diagnostic, runBounded, runScoped, scopedChildActive,
   timeoutFromEnv, withDeadlineLock } = require(path.join(__dirname, 'command-runner.cjs'));
 let activeSharedLockDeadline = Number.POSITIVE_INFINITY;
 let scopedLockBudget = false;
@@ -167,12 +167,13 @@ function assertRerunTarget(controller, binding, target, shared) {
   }
 }
 
-function submitRemoteRerun({ key, reservation, binding, target, deadline }) {
+async function submitRemoteRerun({ key, reservation, binding, target, deadline }) {
   const lockWaitMs = remainingTimeoutMs(INTERNAL_COMMAND_TIMEOUT_MS, deadline);
   if (lockWaitMs <= 0) throw deadlineError('rerun runner');
   const store = createRepositoryEffectStore({ lockWaitMs });
   const controller = createRunController({ lockWaitMs });
-  const runner = { pid: process.pid, group: process.pid };
+  const runner = { pid: process.pid, group: process.pid, deadline };
+  if (!effectProcessPresent(-runner.group)) throw new Error('the rerun submitter has no detached process group');
   const targetDigest = digest([target, binding]);
   const currentClaim = shared => {
     if (Date.now() >= deadline) throw deadlineError('rerun submission');
@@ -188,6 +189,7 @@ function submitRemoteRerun({ key, reservation, binding, target, deadline }) {
     if (entry.runner !== null) throw new Error('the reservation already has a native runner');
     entry.runner = runner;
   });
+  await armGroupDeadline(runner.group, deadline);
   if (binding) {
     const owner = controller.attachEpic(binding.graph_dir, binding);
     controller.assertPrEffectOwner(owner, bindRemotePrTarget(target));
@@ -195,7 +197,7 @@ function submitRemoteRerun({ key, reservation, binding, target, deadline }) {
   // @invariant: the runner persists the submission fence before starting gh.
   const entry = store.transact((shared, now) => {
     const entry = currentClaim(shared);
-    if (entry.runner?.pid !== runner.pid || entry.runner?.group !== runner.group) {
+    if (entry.runner?.pid !== runner.pid || entry.runner?.group !== runner.group || entry.runner?.deadline !== deadline) {
       throw new Error('the native rerun runner lost its reservation');
     }
     assertRerunTarget(controller, binding, target, shared);
@@ -1191,7 +1193,10 @@ async function handleCancelled(w, c) {
   }
   const submission = { key: claim.key, reservation: claim.entry.reservation_id, binding: epicBinding, target,
     deadline: Math.min(deadline, Date.now() + timeoutMs) - 100 };
-  const args = ['-e', 'require(process.argv[1]).submitRemoteRerun(JSON.parse(process.argv[2]))', __filename,
+  const args = ['-e', `require(process.argv[1]).submitRemoteRerun(JSON.parse(process.argv[2])).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  })`, __filename,
     JSON.stringify(submission)];
   const r = await runWaitCommand(process.execPath, args, timeoutMs, true);
   if (r.error || r.status !== 0) {

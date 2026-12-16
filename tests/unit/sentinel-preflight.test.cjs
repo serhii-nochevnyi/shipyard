@@ -3,12 +3,16 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
 const { mock } = require('node:test');
 
 const SCRIPT = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/sentinel-preflight.cjs');
 const pre = require(SCRIPT);
+const { gitGuardStatus, transitionGitGuard } = require(path.join(path.dirname(SCRIPT), 'lock.cjs'));
+const { effectProcessPresent } = require(path.join(path.dirname(SCRIPT), 'run-controller.cjs'));
 
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-preflight-')));
 
@@ -400,7 +404,7 @@ test('guarded preflight checks the fetched pin and authority before conditionall
   const mocked = mock.method(os, 'userInfo', () => ({ homedir: ROOT }));
   try {
     const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-    for (const change of ['remote', 'authority', 'tracking', 'none']) {
+    for (const change of ['remote', 'authority', 'tracking', 'none', 'timeout']) {
       const f = fixture();
       const other = path.join(f.dir, 'other');
       const original = git(f.wt, 'rev-parse', 'main');
@@ -448,7 +452,15 @@ test('guarded preflight checks the fetched pin and authority before conditionall
       fs.mkdirSync(bin);
       fs.writeFileSync(path.join(bin, 'git'), [
         '#!/bin/sh',
-        'for arg do if [ "$arg" = fetch ]; then printf "%s\\n" "$@" > "$TEST_FETCH"; fi; done',
+        'for arg do',
+        '  if [ "$arg" = fetch ]; then',
+        '    printf "%s\\n" "$@" > "$TEST_FETCH"',
+        ...(change === 'timeout' ? [
+          '    "$TEST_GIT" "$@" || exit',
+          '    exec node -e "setInterval(() => {}, 1000)"',
+        ] : []),
+        '  fi',
+        'done',
         'exec "$TEST_GIT" "$@"',
       ].join('\n'), { mode: 0o700 });
       const tracking = 'refs/remotes/origin/main';
@@ -470,14 +482,28 @@ test('guarded preflight checks the fetched pin and authority before conditionall
       if (change === 'none') assert.equal(invoke().base_oid, next);
       else if (change === 'remote') assert.throws(invoke, /authorized base changed during fetch/);
       else if (change === 'authority') assert.throws(invoke, { code: 'GUARD_CHANGED' });
-      else assert.throws(invoke, /cannot lock ref/);
+      else if (change === 'timeout') {
+        const previous = process.env.SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS;
+        process.env.SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS = '1500';
+        try { assert.throws(invoke, { code: 'BASE_FETCH_FAILED', uncertainGit: true }); }
+        finally {
+          if (previous === undefined) delete process.env.SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS;
+          else process.env.SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS = previous;
+        }
+      } else assert.throws(invoke, /cannot lock ref/);
       const claims = Object.values(createRepositoryEffectStore().read().intents);
       const effect = claims.find(row => row.operation.action === 'preflight' && row.operation.details.parent === guard);
       assert.ok(effect);
       assert.ok(fs.readFileSync(trace, 'utf8').includes('refs/heads/main:refs/shipyard/preflight/' + effect.intent_id));
-      assert.equal(git(f.wt, 'for-each-ref', '--format=%(refname)', 'refs/shipyard/preflight'), '');
+      const scratch = `refs/shipyard/preflight/${effect.intent_id}`;
+      assert.equal(git(f.wt, 'for-each-ref', '--format=%(refname)', 'refs/shipyard/preflight'), change === 'timeout' ? scratch : '');
       assert.equal(git(f.wt, 'rev-parse', 'main'), change === 'none' ? next : original);
-      if (change === 'tracking') {
+      if (change === 'timeout') {
+        assert.equal(git(f.wt, 'rev-parse', scratch), next);
+        assert.equal(git(f.wt, 'rev-parse', tracking), original);
+        assert.equal(effect.settlement, undefined);
+        assert.ok(gitGuardStatus(f.wt).lock.owner.abandoned);
+      } else if (change === 'tracking') {
         assert.equal(git(f.wt, 'for-each-ref', '--format=%(refname)', tracking), '');
       } else {
         assert.equal(git(f.wt, 'rev-parse', tracking), change === 'none' ? next : original);
@@ -485,6 +511,135 @@ test('guarded preflight checks the fetched pin and authority before conditionall
       }
     }
   } finally { mocked.mock.restore(); }
+});
+
+async function until(check, description, timeoutMs = 7000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = check();
+    if (result) return result;
+    await delay(15);
+  }
+  assert.fail(description);
+}
+
+for (const killWaiter of [false, true]) {
+  test(`preflight recovers a stalled fetch after ${killWaiter ? 'waiter loss' : 'timeout with the waiter alive'}`, async () => {
+    const f = fixture();
+    const active = transitionGitGuard(f.wt, observed => ({ ...observed, intakeClosed: true, inventoryComplete: true, processes: [] }));
+    assert.equal(active.mode, 'active');
+    const bin = path.join(f.dir, 'bin');
+    const ready = path.join(f.dir, 'ready');
+    const response = path.join(f.dir, 'response');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'authority.cjs'), `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.dir)} });`);
+    fs.writeFileSync(path.join(bin, 'stall.cjs'), `
+      const fs = require('node:fs');
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'], { stdio: 'ignore' });
+      fs.writeFileSync(process.env.TEST_READY + '.tmp', JSON.stringify([process.pid, child.pid]));
+      fs.renameSync(process.env.TEST_READY + '.tmp', process.env.TEST_READY);
+      setTimeout(() => {}, 12000);
+    `);
+    fs.writeFileSync(path.join(bin, 'git'), [
+      '#!/bin/sh',
+      'for arg do',
+      '  if [ "$arg" = fetch ] && [ -n "$TEST_STALL" ]; then exec node "$TEST_STALL"; fi',
+      'done',
+      'exec "$TEST_GIT" "$@"',
+    ].join('\n'), { mode: 0o700 });
+    const code = `
+      const fs = require('node:fs');
+      const preflight = require(${JSON.stringify(SCRIPT)}).preflight;
+      const params = ${JSON.stringify({ worktree: f.wt, graphDir: f.graphDir, base: 'main' })};
+      let result;
+      try { result = preflight({ ...params, run() {} }); }
+      catch (error) { result = { code: error.code, error: error.message }; }
+      if (process.env.TEST_STALL) {
+        const file = ${JSON.stringify(response)};
+        fs.writeFileSync(file + '.tmp', JSON.stringify(result));
+        fs.renameSync(file + '.tmp', file);
+        setInterval(() => {}, 1000);
+      } else console.log(JSON.stringify(result));
+    `;
+    const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+      NODE_OPTIONS: `--require=${path.join(bin, 'authority.cjs')}`,
+      TEST_GIT: execFileSync('which', ['git'], { encoding: 'utf8' }).trim() };
+    const retry = () => {
+      const result = spawnSync(process.execPath, ['-e', code], { env, encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const waiter = spawn(process.execPath, ['-e', code], { stdio: 'ignore', env: { ...env,
+      TEST_READY: ready, TEST_STALL: path.join(bin, 'stall.cjs'), SHIPYARD_PREFLIGHT_FETCH_TIMEOUT_MS: '3500' } });
+    const exited = once(waiter, 'exit');
+    let group;
+    try {
+      await until(() => fs.existsSync(ready), 'fetch never reached its stall fixture');
+      const pids = JSON.parse(fs.readFileSync(ready, 'utf8'));
+      const live = gitGuardStatus(f.wt).lock;
+      ({ group } = live.owner);
+      assert.equal(live.owner.pid, waiter.pid);
+      assert.equal(live.owner.generation, active.generation);
+      assert.match(live.owner.token, /^[a-f0-9]{64}$/);
+      assert.ok(live.owner.deadline > Date.now());
+      assert.ok(pids.every(effectProcessPresent));
+      if (killWaiter) {
+        assert.equal(waiter.kill('SIGKILL'), true);
+        assert.deepEqual(await exited, [null, 'SIGKILL']);
+      }
+      assert.equal(retry().code, 'GIT_GUARD_HELD');
+      assert.equal(gitGuardStatus(f.wt).lock.identity, live.identity);
+      if (!killWaiter) {
+        await until(() => fs.existsSync(response), 'the live waiter did not return a fetch timeout');
+        const result = JSON.parse(fs.readFileSync(response, 'utf8'));
+        assert.equal(result.code, 'BASE_FETCH_FAILED');
+        assert.match(result.error, /timed out/);
+        assert.ok(effectProcessPresent(waiter.pid));
+      }
+      await until(() => !effectProcessPresent(-group) && pids.every(pid => !effectProcessPresent(pid)),
+        'registered fetch group or descendant survived its deadline');
+      const abandoned = gitGuardStatus(f.wt).lock;
+      assert.equal(abandoned.owner.group, group);
+      assert.equal(abandoned.owner.token, live.owner.token);
+      assert.equal(Boolean(abandoned.owner.abandoned), !killWaiter);
+      assert.equal(gitGuardStatus(f.wt, { recoverAbandoned: true, expectedLock: 'another-lock' }).lock.identity,
+        abandoned.identity);
+      if (killWaiter) {
+        assert.equal(gitGuardStatus(f.wt, { recoverAbandoned: true, expectedLock: abandoned.identity }).lock, null);
+      }
+      assert.deepEqual(retry(), { base_oid: git(f.wt, 'rev-parse', 'main'), synced: true });
+      assert.equal(gitGuardStatus(f.wt).lock, null);
+    } finally {
+      if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+      waiter.kill('SIGKILL');
+      await exited;
+      fs.rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('a UUID-only preflight owner holds until an exact Git intake inventory proves custody and quiescence', async () => {
+  const f = fixture();
+  const inventory = (observed, processes = []) => ({ ...observed, intakeClosed: true, inventoryComplete: true, processes });
+  const active = transitionGitGuard(f.wt, observed => inventory(observed));
+  const prior = spawn(process.execPath, ['-e', ''], { detached: true, stdio: 'ignore' });
+  await once(prior, 'exit');
+  const lock = path.join(f.wt, '.git', 'shipyard-git.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ protocol: active.protocol,
+    pid: prior.pid, token: require('node:crypto').randomUUID(), generation: active.generation, quiescent: false }));
+  const held = gitGuardStatus(f.wt, { recoverAbandoned: true }).lock;
+  assert.match(held.reason, /UUID.*no process-group custody/);
+  assert.throws(() => pre.preflight({ worktree: f.wt, graphDir: f.graphDir, base: 'main', run: noopRun }),
+    { code: 'GIT_GUARD_HELD', message: /UUID.*no process-group custody/ });
+  assert.throws(() => transitionGitGuard(f.wt, observed => inventory(observed)), /no process-group custody/);
+  const processes = [{ pid: prior.pid, pgid: prior.pid }];
+  assert.throws(() => transitionGitGuard(f.wt, observed => ({ ...inventory(observed, processes), legacyLock: 'different' })),
+    /inventory is unverified/);
+  assert.equal(gitGuardStatus(f.wt).lock.identity, held.identity);
+  assert.deepEqual(transitionGitGuard(f.wt, observed => inventory(observed, processes)), active);
+  assert.equal(gitGuardStatus(f.wt).lock, null);
+  fs.rmSync(f.dir, { recursive: true, force: true });
 });
 
 done();

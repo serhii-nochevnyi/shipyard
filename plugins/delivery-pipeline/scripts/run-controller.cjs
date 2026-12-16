@@ -2427,22 +2427,6 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
   if (deadline !== null && (!Number.isSafeInteger(deadline) || deadline <= Date.now())) {
     return Promise.reject(timeoutError());
   }
-  // @invariant: the deadline monitor stays outside the registered group so it can observe the group's exit.
-  const monitor = `
-    const [group, deadline] = process.argv.slice(1).map(Number);
-    const groupAbsent = ${effectGroupAbsent.toString()};
-    const poll = () => {
-      if (groupAbsent(group)) return;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        try { process.kill(-group, 'SIGKILL'); } catch {}
-        return;
-      }
-      setTimeout(poll, Math.min(50, remaining));
-    };
-    poll();
-    process.send('armed', () => { if (process.connected) process.disconnect(); });
-  `;
   // @contract: the detached group waits for durable registration and stays observable after the dispatcher exits.
   const worker = `
     process.once('disconnect', () => process.exit(1));
@@ -2472,19 +2456,9 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
         });
       };
       if (deadline === null) return start();
-      const watchdog = spawn(process.execPath, ['-e', ${JSON.stringify(monitor)}, String(process.pid), String(deadline)],
-        { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-      let armed = false;
-      watchdog.once('error', error => {
+      require(${JSON.stringify(require.resolve('./command-runner.cjs'))}).armGroupDeadline(process.pid, deadline).then(start).catch(error => {
         console.error(error.message);
-        if (!armed) process.exit(1);
-      });
-      watchdog.once('disconnect', () => { if (!armed) process.exit(1); });
-      watchdog.once('message', message => {
-        if (message !== 'armed') return;
-        armed = true;
-        watchdog.unref();
-        start();
+        process.exit(1);
       });
     });
   `;
