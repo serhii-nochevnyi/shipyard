@@ -288,7 +288,7 @@ test('bind-legacy renews an expired coordinator through a reconciled legacy tran
   assert.throws(() => authenticateEpicObserver(f.graph, previousBinding), { code: 'EPIC_OWNER_REQUIRED' });
 });
 
-function aggregateFixture(f, repo, branches, { interruptReadyReadback = false } = {}) {
+function aggregateFixture(f, repo, branches, { interruptReadyReadback = false, beforeReady = () => {} } = {}) {
   const { aggregatePr } = require(scripts + 'deliver-dispatch.cjs');
   const pulls = [];
   const mutations = [];
@@ -330,6 +330,7 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false } 
         assert.equal(args[1], 'ready');
         const row = pulls.find(item => item.number === Number(args[2]));
         assert.equal(row.draft, true);
+        beforeReady();
         row.draft = false;
         mutations.push(['ready', row.head.ref, row.number]);
         if (interruptReadyReadback) unreadablePr = row.number;
@@ -341,7 +342,8 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false } 
     '--phase', String(binding.phase), '--binding', JSON.stringify(binding), '--repo', repo], {
     cwd: f.root, env: { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
   });
-  return { heads, mutations, run, invoke, restoreReadyReadback() { unreadablePr = undefined; } };
+  return { heads, mutations, run, invoke, withholdReadyReadback(pr) { unreadablePr = pr; },
+    restoreReadyReadback() { unreadablePr = undefined; } };
 }
 
 function retainOfflineRepair() {
@@ -1365,6 +1367,64 @@ for (const tracked of [true, false]) {
     assert.equal(readEpicView({ graphDir: f.graph, epicBinding: bObserver }).front.fixpoint, true);
     assert.deepEqual(createGraphRunStore(f.graph).read().epics[epicKey(legacy.binding)], untouched);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.graph, 'escalations.json'), 'utf8')), escalations);
+  });
+}
+
+for (const tracked of [true, false]) {
+  test(`restart hands verified unapplied aggregate readiness to its successor (${tracked ? 'tracked' : 'ignored'})`, async t => {
+    const f = fixture(t, tracked);
+    const repo = 'fixture/disposable';
+    f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+    f.git('config', 'protocol.allow', 'never');
+    f.git('branch', 'epic/a');
+    fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+    let rejectReady = true;
+    const aggregate = aggregateFixture(f, repo, ['epic/a'], { beforeReady() {
+      if (rejectReady) throw new Error('fixture stopped before GitHub applied readiness');
+    } });
+    const predecessor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    const exited = once(predecessor, 'exit');
+    t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) process.kill(-predecessor.pid, 'SIGKILL'); });
+    const fixtureIO = { async step(script, args, options) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      if (script === 'git') return true;
+      if (script === 'deliver-dispatch.cjs') return aggregate.run(args.slice(1), options);
+      assert.equal(script, 'state-sync.cjs');
+      return publishFixture(f, {});
+    } };
+    publishFixture(f, {});
+    const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: predecessor.pid, fixtureIO });
+    const proof = approval(start.status().identity, Date.now());
+    const first = start.request('activate', proof);
+    const rebuilt = await start.reconcile(inventory(f, first, proof));
+    assert.deepEqual(rebuilt.restart.holds, []);
+    const active = start.complete(inventory(f, rebuilt, proof));
+    await assert.rejects(aggregate.invoke(active.binding, ['create', 'epic/a', 'main']), /lost the remote acknowledgement/);
+    const draft = await aggregate.invoke(active.binding, ['reconcile']);
+    const ready = ['ready', 'epic/a', '--pr', String(draft.pr), '--head', aggregate.heads['epic/a']];
+    await assert.rejects(aggregate.invoke(active.binding, ready), /before GitHub applied/);
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
+    process.kill(-predecessor.pid, 'SIGKILL');
+    await exited;
+    const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO });
+    const resumedProof = approval(restart.status().identity, Date.now());
+    const pending = restart.request('resume', resumedProof);
+    aggregate.withholdReadyReadback(draft.pr);
+    const held = await restart.reconcile(inventory(f, pending, resumedProof));
+    assert.equal(held.restart.stage, 'reconciling');
+    assert.match(held.restart.holds[0].message, /fixture ready readback unavailable/);
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
+    aggregate.restoreReadyReadback();
+    const reconciled = await restart.reconcile(inventory(f, pending, resumedProof));
+    assert.deepEqual(reconciled.restart.holds, []);
+    const completed = restart.complete(inventory(f, reconciled, resumedProof));
+    assert.equal(completed.owner.epoch, active.owner.epoch + 1);
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr]]);
+    await assert.rejects(aggregate.invoke(active.binding, ready), { code: 'SESSION_FENCED' });
+    rejectReady = false;
+    assert.equal((await aggregate.invoke(completed.binding, ready)).state, 'ready');
+    assert.equal((await aggregate.invoke(completed.binding, ready)).state, 'ready');
+    assert.deepEqual(aggregate.mutations, [['create', 'epic/a', draft.pr], ['ready', 'epic/a', draft.pr]]);
   });
 }
 

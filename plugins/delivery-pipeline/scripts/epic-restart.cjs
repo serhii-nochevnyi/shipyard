@@ -650,10 +650,18 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       if (effect.status === 'settled' || continuations[effect.intent_id]) continue;
       const { claim } = controller.readEffect(reference, effect.intent_id);
       if (claim?.status === 'settled') continue;
-      if (claim?.status === 'linked' && result.state === 'pending'
-          && (effect.operation.action === 'aggregate-create' ? !result.pr && !claim.progress?.create
-            : result.draft === true && !claim.progress?.ready)) {
+      if (claim?.status !== 'linked' || result.state !== 'pending') continue;
+      if (effect.operation.action === 'aggregate-create' ? !result.pr && !claim.progress?.create
+        : result.draft === true && !claim.progress?.ready) {
         continuations[effect.intent_id] = { stage: 'untouched', receipt: digest(claim) };
+      } else if (effect.operation.action === 'aggregate-ready' && result.draft === true
+          && claim.progress?.ready === 'running' && !claim.runner) {
+        const { pr, head, baseOid } = claim.operation.details;
+        const expected = { intent_id: effect.intent_id, pr, head, base_oid: baseOid };
+        if (result.pr === pr && result.head === head && digest(result.unapplied_ready ?? null) === digest(expected)) {
+          stoppedProcesses(snapshot());
+          continuations[effect.intent_id] = { stage: 'verified-unapplied-readiness', receipt: digest(claim), observation: expected };
+        }
       }
     }
     if (aggregate.some(effect => effect.status !== 'settled' && !continuations[effect.intent_id]
