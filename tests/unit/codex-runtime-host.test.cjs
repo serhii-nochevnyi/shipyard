@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { spawnSync } = require('node:child_process');
 const { suite, test: harnessTest, done, assert } = require('./assert-harness.cjs');
 const originalRuntimeCases = [];
 function test(name, callback) {
@@ -1232,12 +1233,12 @@ test('actual launcher refuses a nonexistent worktree without requiring Git for e
     }, (error) => ((error.code === 'ENOENT' || error.code === 'ENOTDIR') && error.path === worktree)
       || (error.code === 'RUNTIME_UNAVAILABLE'
         && ['ENOENT', 'ENOTDIR'].some((code) => error.message
-          === 'codex-runtime-host: Codex process failed: spawn ' + process.execPath + ' ' + code)));
+          === 'codex-runtime-host: Codex process could not start: spawn ' + process.execPath + ' ' + code)));
     assert.equal(fs.existsSync(worktree), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('only a synchronous native spawn throw proves that this dispatch did not start', async () => {
+test('a synchronous native spawn throw proves that this dispatch did not start', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-spawn-outcome-'));
   const worktree = path.join(root, 'worktree');
   fs.mkdirSync(worktree);
@@ -1260,6 +1261,31 @@ test('only a synchronous native spawn throw proves that this dispatch did not st
       assert.equal(isNativeSpawnFailure(error, scope, dispatchId), false);
       return true;
     });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('actual asynchronous pre-PID spawn failure preserves its dispatch evidence without signaling the caller', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-pre-pid-runtime-')));
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  try {
+    const scope = { ...SCOPE, worktree };
+    const module = require.resolve('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
+    const child = spawnSync(process.execPath, ['-e', `
+const { createCodexCliLauncher, isNativeSpawnFailure } = require(process.argv[1]);
+const options = JSON.parse(process.argv[2]);
+const dispatchId = 'original-dispatch';
+createCodexCliLauncher(options)('fixture', { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write',
+  dispatch_id: dispatchId, onProcessSpawned() { throw new Error('an absent executable reported a PID'); } })
+  .then(() => { process.exitCode = 1; }, error => {
+    console.log(JSON.stringify({ code: error.code, current: isNativeSpawnFailure(error, options.scope, dispatchId),
+      foreign: isNativeSpawnFailure(error, options.scope, 'different-dispatch') }));
+  });
+`, module, JSON.stringify({ scope, capabilities, executable: path.join(root, 'missing-codex'), taskDir: path.join(root, 'tasks') })],
+    { detached: true, timeout: 5000, encoding: 'utf8' });
+    assert.equal(child.signal, null, 'the launcher must not signal its own process for a missing PID');
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { code: 'RUNTIME_UNAVAILABLE', current: true, foreign: false });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

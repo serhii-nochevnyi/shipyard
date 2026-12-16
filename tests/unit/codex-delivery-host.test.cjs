@@ -2503,7 +2503,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
   const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
-    'ci-stale-base-advanced', 'ci-stale-base-diverged'].includes(mutation);
+    'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated'].includes(mutation);
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
   const ciIntervening = ['ci-intervening-red-rerun', 'ci-intervening-forged-rerun'].includes(mutation);
   const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-stopped',
@@ -3249,13 +3249,13 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             execFileSync: transport, verification: undefined, verificationAllowList,
             finalizeCommit() { assert.fail('superseded candidate must never sign'); },
           }).resumeFinalization(candidateId, f.scope);
-          const stillPending = async () => {
+          const stillPending = async (head = candidate.expected_head) => {
             await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId });
             assert.deepEqual(readLineage().ledger, ledger);
             assert.deepEqual(fs.readFileSync(candidatePath(f, candidateId)), saved);
             assert.deepEqual(recorder.getVerifiedRecord(attempt.dispatch_id), receipt);
             assert.equal(recorder.isConsumed(attempt.dispatch_id), false);
-            assert.equal(git(f.root, 'rev-parse', 'HEAD'), candidate.expected_head);
+            assert.equal(git(f.root, 'rev-parse', 'HEAD'), head);
             assert.equal(launches, 1);
             assert.equal(pushes, 0);
           };
@@ -3264,6 +3264,15 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           approvedPlan(f, ['node check.cjs']);
           fs.appendFileSync(f.plan, '\nSuperseding approved PLAN.\n');
           const planDigest = crypto.createHash('sha256').update(fs.readFileSync(f.plan)).digest('hex');
+          if (mutation === 'ci-stale-candidate') {
+            const alternateFile = path.join(f.root, '.git', 'objects', 'info', 'alternates');
+            fs.writeFileSync(alternateFile, path.join(f.root, 'unavailable-alternate', 'objects') + '\n');
+            try {
+              await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId,
+                message: /local Git commit inventory is incomplete/ });
+              assert.deepEqual(readLineage().ledger, ledger);
+            } finally { fs.rmSync(alternateFile); }
+          }
           if (mutation === 'ci-stale-signed-object') {
             const signed = git(f.root, 'commit-tree', '-S', candidate.scoped_tree, '-p', candidate.expected_head,
               '-m', 'Interrupted after signing, before ref update');
@@ -3274,7 +3283,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           ciRemoteOverride = '3'.repeat(40) + '\t' + ciTarget + '\n';
           await stillPending();
           ciRemoteOverride = undefined;
-          if (['ci-stale-base-advanced', 'ci-stale-base-diverged'].includes(mutation)) {
+          if (['ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated'].includes(mutation)) {
             const predecessor = mutation === 'ci-stale-base-diverged' ? f.base + '^' : f.base;
             f.base = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', f.base + '^{tree}',
               '-p', predecessor, '-m', 'move the approved integration base');
@@ -3283,6 +3292,26 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
               await stillPending();
               return;
             }
+          }
+          if (mutation === 'ci-stale-base-incorporated') {
+            git(f.root, 'restore', '--', 'src/owned.txt');
+            const publishedBranch = 'refs/heads/' + git(f.root, 'branch', '--show-current');
+            publishedHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', candidate.expected_head + '^{tree}',
+              '-m', 'unrelated head with the same tree but no shared ancestry');
+            assert.throws(() => git(f.root, 'merge-base', '--is-ancestor', candidate.expected_head, publishedHead));
+            git(f.root, 'update-ref', publishedBranch, publishedHead, candidate.expected_head);
+            await stillPending(publishedHead);
+            const replacement = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', publishedHead + '^{tree}',
+              '-p', candidate.expected_head, '-p', f.base, '-m', 'locally substituted ancestry');
+            git(f.root, 'replace', publishedHead, replacement);
+            try {
+              git(f.root, 'merge-base', '--is-ancestor', candidate.expected_head, publishedHead);
+              await stillPending(publishedHead);
+            } finally { git(f.root, 'replace', '-d', publishedHead); }
+            git(f.root, 'update-ref', publishedBranch, candidate.expected_head, publishedHead);
+            git(f.root, '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', f.base);
+            publishedHead = git(f.root, 'rev-parse', 'HEAD');
+            assert.notEqual(publishedHead, candidate.expected_head);
           }
           checkId += 10; jobId += 10; ciRun++;
           const nextRequest = buildCurrentCiRequest();
@@ -3297,7 +3326,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           const retired = { ...attempt, status: 'stale', candidate_id: candidateId, superseding_plan_sha256: planDigest };
           assert.deepEqual(readLineage().ledger.attempts, [retired]);
           assert.equal(git(f.root, 'show', candidate.scoped_tree + ':src/owned.txt'), 'fixed by static native review-fix');
-          assert.equal(git(f.root, 'rev-parse', 'HEAD'), candidate.expected_head);
+          assert.equal(git(f.root, 'rev-parse', 'HEAD'), mutation === 'ci-stale-base-incorporated' ? publishedHead : candidate.expected_head);
           assert.equal(pushes, 0);
           git(f.root, 'restore', '--', 'src/owned.txt');
           let retry = nextRequest;
@@ -6134,7 +6163,7 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
   'ci-lineage-reservation', 'ci-lineage-launch',
   'ci-abandoned-reservation', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
-  'ci-stale-base-advanced', 'ci-stale-base-diverged',
+  'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated',
   'ci-interrupted-after-spawn', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])

@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodexStream, probeCodexRuntime } =
   require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
@@ -3741,27 +3742,75 @@ function candidatePolicy(candidate, original) {
 }
 
 // @security: signing can leave an object before the branch advances.
-function ciCandidateHasSignedObject(candidate) {
-  const run = (args, input) => execFileSync('git', ['--no-replace-objects', '-C', candidate.worktree, ...args], {
-    input, encoding: 'utf8', env: { ...scopeFreeEnv(), GIT_NO_LAZY_FETCH: '1' },
-    stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 16 * 1024 * 1024,
+async function ciCandidateHasSignedObject(candidate) {
+  const deadline = Date.now() + 30_000;
+  const env = { ...scopeFreeEnv(), GIT_NO_LAZY_FETCH: '1' };
+  const prefix = ['--no-replace-objects', '-C', candidate.worktree];
+  const incomplete = () => fail('REPAIR_PUBLICATION_PENDING', 'local Git commit inventory is incomplete');
+  const run = (args, input) => {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) incomplete();
+    const result = spawnSync('git', [...prefix, ...args], { input, encoding: 'utf8', env,
+      stdio: ['pipe', 'pipe', 'pipe'], timeout, maxBuffer: 16 * 1024 * 1024 });
+    if (result.error || result.status !== 0 || result.signal || result.stderr) incomplete();
+    return result.stdout;
+  };
+  const searchBatch = commits => {
+    if (!commits.length) return false;
+    const trees = run(['log', '--no-walk=unsorted', '--stdin', '--format=%H %T', '--no-notes', '--no-show-signature',
+      '--no-decorate', '--no-color', '--no-patch'], commits.join('\n') + '\n').trim().split('\n');
+    if (trees.length !== commits.length || trees.some(line => !/^[a-f0-9]{40} [a-f0-9]{40}$/.test(line))) incomplete();
+    return trees.some(line => {
+      const [oid, tree] = line.split(' ');
+      if (tree !== candidate.scoped_tree) return false;
+      const headers = run(['cat-file', 'commit', oid]).split('\n\n', 1)[0].split('\n');
+      return headers.filter(header => header.startsWith('parent ')).join('\n') === 'parent ' + candidate.expected_head
+        && headers.some(header => /^gpgsig(?:-sha256)? /.test(header));
+    });
+  };
+  const inventory = spawn('git', [...prefix, 'cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objectname) %(objecttype)'],
+    { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: deadline - Date.now() });
+  let diagnostics = false;
+  const invalidate = () => { diagnostics = true; };
+  inventory.stderr.on('data', invalidate);
+  const finished = new Promise(resolve => {
+    inventory.stdout.once('error', invalidate);
+    inventory.stderr.once('error', invalidate);
+    inventory.once('error', () => resolve(false));
+    inventory.once('close', (code, signal) => resolve(code === 0 && !signal && !diagnostics));
   });
-  const commits = run(['cat-file', '--batch-all-objects', '--unordered', '--batch-check=%(objectname) %(objecttype)'])
-    .split('\n').filter(line => line.endsWith(' commit')).map(line => line.split(' ')[0]);
-  const trees = run(['log', '--no-walk=unsorted', '--stdin', '--format=%H %T', '--no-notes', '--no-show-signature',
-    '--no-decorate', '--no-color', '--no-patch'], commits.join('\n') + '\n').trim().split('\n');
-  if (!commits.length || trees.length !== commits.length || trees.some(line => !/^[a-f0-9]{40} [a-f0-9]{40}$/.test(line)))
-    fail('REPAIR_PUBLICATION_PENDING', 'local Git commit inventory is incomplete');
-  return trees.some(line => {
-    const [oid, tree] = line.split(' ');
-    if (tree !== candidate.scoped_tree) return false;
-    const headers = run(['cat-file', 'commit', oid]).split('\n\n', 1)[0].split('\n');
-    return headers.filter(header => header.startsWith('parent ')).join('\n') === 'parent ' + candidate.expected_head
-      && headers.some(header => /^gpgsig(?:-sha256)? /.test(header));
-  });
+  const records = createInterface({ input: inventory.stdout, crlfDelay: Infinity });
+  let commits = [], count = 0;
+  try {
+    for await (const line of records) {
+      if (Date.now() >= deadline || !/^[a-f0-9]{40} (blob|tree|commit|tag)$/.test(line)) incomplete();
+      if (!line.endsWith(' commit')) continue;
+      commits.push(line.slice(0, 40));
+      count++;
+      if (commits.length === 8192) {
+        if (searchBatch(commits)) return true;
+        commits = [];
+      }
+    }
+    if (!await finished || !count) incomplete();
+    return searchBatch(commits);
+  } finally {
+    records.close();
+    if (inventory.pid > 0 && inventory.exitCode === null && inventory.signalCode === null) inventory.kill();
+  }
 }
 
-function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, recoveryLock) {
+// @security: local replacement refs and grafts cannot prove compatibility with a PR.
+function connectsToRawCiHead(root, base, head) {
+  if (base === head) return true;
+  const result = spawnSync('git', ['--no-replace-objects', '-C', root, 'merge-base', '--is-ancestor', base, head], {
+    env: { ...scopeFreeEnv(), GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '' }, encoding: 'utf8',
+    stdio: ['ignore', 'ignore', 'pipe'], timeout: 15_000,
+  });
+  return !result.error && result.status === 0 && !result.signal && !result.stderr;
+}
+
+async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, recoveryLock) {
   const { candidate_id: id, worktree: root, ci_subject: { selector, prepared: subject } } = candidate;
   const lineage = ciLineage(stateRoot, subject, key);
   const pending = reason => candidateRefusal('REPAIR_PUBLICATION_PENDING',
@@ -3782,7 +3831,9 @@ function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, re
     const graph = liveGraph(options, root, candidate.ticket);
     if (!graph || graph.file !== path.join(selector.graphDir, 'tickets.json')) throw pending('canonical graph differs');
     const plan = planSnapshot(graph.file, graph.snapshot.row);
-    if (plan.sha256 === candidate.plan_sha256) return null;
+    const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}']);
+    const advancedHead = head !== candidate.expected_head;
+    if (plan.sha256 === candidate.plan_sha256 && !advancedHead) return null;
 
     const assertCustody = () => {
       if (reservation.stage !== 'accepted' || recorder.isConsumed(candidate.dispatch_id)
@@ -3792,20 +3843,22 @@ function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, re
         throw pending('original receipt, journal, signing or publication custody changed');
     };
     assertCustody();
-    const currentSelector = { ...selector, plan_sha256: plan.sha256 };
+    const currentSelector = { ...selector, expected_head: head, plan_sha256: plan.sha256 };
     const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
     hostVerification.assignPlan(plan.text, allowList);
     pinnedVerification(options, root, plan, allowList);
     const current = ciContext.readCodexScope(currentSelector, options);
-    if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'head', 'graph_dir']
+    if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'graph_dir']
       .some(field => current[field] !== subject[field])
-        || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
-        || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
+        || current.head !== head || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
+        || (advancedHead && (!connectsToRawCiHead(root, candidate.expected_head, head)
+          || !connectsToRawCiHead(root, current.base_head, head)))
+        || current.base === subject.base && !connectsToRawCiHead(root, subject.base_head, current.base_head)) {
       throw pending('current verification subject or base ancestry is unverified');
     }
     const recheckBase = pinCiBase(options, currentSelector, current, subject);
-    if (ciCandidateHasSignedObject(candidate)
-        || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== candidate.expected_head)
+    if (await ciCandidateHasSignedObject(candidate)
+        || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== head)
       throw pending('signing or remote publication may have taken effect');
     ciContext.recheckCodexScope(currentSelector, current, options);
     lineage.transaction(observed, (ledger, write) => {
@@ -3893,7 +3946,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     }
 
     if (candidate.expected_role === 'ci-fix') {
-      const stale = retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, lock);
+      const stale = await retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, lock);
       if (stale) return stale;
     }
 
