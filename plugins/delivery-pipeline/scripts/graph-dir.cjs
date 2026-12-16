@@ -269,11 +269,11 @@ function originBaseLabel(base) {
  * @param {string} base
  * @returns {string|null} `origin/<base>` when the commit exists
  */
-function resolveOriginRef(worktreePath, base) {
+function resolveOriginRef(worktreePath, base, env = process.env) {
   for (const name of originRefCandidates(base)) {
     const r = spawnSync('git',
       ['-C', worktreePath, 'rev-parse', '--verify', '-q', `refs/remotes/origin/${name}^{commit}`],
-      { encoding: 'utf8' });
+      { encoding: 'utf8', env });
     if (r.status === 0) return `origin/${name}`;
   }
   return null;

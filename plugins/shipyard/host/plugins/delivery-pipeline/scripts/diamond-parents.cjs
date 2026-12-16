@@ -110,7 +110,7 @@ function scopeBase({ root, base, row, tickets, env, cascade = [] }) {
   if (!id || !nonPrimaryParents(id, tickets).length) return plain;
   const merged = [];
   for (const name of [row.epic, ...cascade]) {
-    const ref = resolveOriginRef(root, name);
+    const ref = resolveOriginRef(root, name, env);
     if (!ref) continue;
     const sha = git(root, ['rev-parse', '--verify', `${ref}^{commit}`], env).stdout.trim();
     if (!sha || git(root, ['merge-base', '--is-ancestor', sha, 'HEAD'], env).status !== 0) continue;
