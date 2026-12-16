@@ -1642,12 +1642,26 @@ async function aggregatePr(argv, options = {}) {
     || effect.operation.details.baseOid !== baseOid;
   const supersedes = (details, observed) => observed.head !== details.head || observed.baseOid !== details.baseOid;
   const heldReady = pending.find(effect => effect.operation.action === 'aggregate-ready'
-    && (input.input.continuation ? effect.intent_id === input.input.continuation : moved(effect) || effect.progress?.ready === 'blocked'));
-  const continuation = heldReady && require('./run-controller.cjs').aggregateReadinessContinuation(
-    createGraphRunStore(ctx.graphDir).read().epics[epicKey(ctx.reference)], heldReady);
-  if (input.input.continuation && (!continuation || continuation.pr !== Number(input.input.pr)
-      || continuation.head !== input.input.head || continuation.base_oid !== input.input['base-oid'])) {
-    fail('EFFECT_HELD', 'the aggregate readiness continuation is missing or differs from its verified revision');
+    && (input.input.continuation ? effect.intent_id === input.input.continuation
+      : effect.status !== 'settled' && (moved(effect) || effect.progress?.ready === 'blocked')));
+  const readinessProof = claim => {
+    const record = createGraphRunStore(ctx.graphDir).read().epics[epicKey(ctx.reference)];
+    const { aggregateReadinessContinuation, aggregateReadinessReceipt } = require('./run-controller.cjs');
+    const observation = aggregateReadinessContinuation(record, claim);
+    if (!observation) return null;
+    const proof = record.restart?.reconciled?.continuations?.[claim.intent_id];
+    return { ...observation, legacyReadiness: proof?.stage === 'untouched'
+      || Boolean(proof && proof.receipt !== aggregateReadinessReceipt(claim)) };
+  };
+  if (input.input.continuation) {
+    const continuation = readinessProof(heldReady);
+    if (!continuation || continuation.pr !== Number(input.input.pr) || continuation.head !== input.input.head
+        || continuation.base_oid !== input.input['base-oid']) {
+      fail('EFFECT_HELD', 'the aggregate readiness continuation is missing or differs from its verified revision');
+    }
+  }
+  for (const effect of pending) {
+    if (effect.status === 'settled') controller.settleEffect(owner, effect.intent_id);
   }
   if (heldReady && action !== 'create') {
     const details = heldReady.operation.details;
@@ -1655,9 +1669,11 @@ async function aggregatePr(argv, options = {}) {
       fail('PR_UNVERIFIED', 'ready requires the exact aggregate PR and its current head');
     }
     return withStagedRunner(ctx, heldReady.intent_id, 'aggregate-ready', runner =>
-      advanceReadiness(details, runner, continuation));
+      advanceReadiness(details, runner));
   }
-  if (heldReady || pending.some(moved)) fail('EFFECT_HELD', 'an outstanding aggregate effect binds a different or blocked revision');
+  if (heldReady || pending.some(effect => effect.status !== 'settled' && moved(effect))) {
+    fail('EFFECT_HELD', 'an outstanding aggregate effect binds a different or blocked revision');
+  }
 
   function observeReadiness(details) {
     const pinned = { ...details, ...identity, head: details.head, baseOid: details.baseOid };
@@ -1673,7 +1689,8 @@ async function aggregatePr(argv, options = {}) {
     }
   }
 
-  async function advanceReadiness(details, { claim, write, call, progress, settled }, continuation) {
+  async function advanceReadiness(details, { claim, write, call, progress, settled }) {
+    const continuation = readinessProof(claim);
     if (details.branch !== branch || details.base !== base || details.common !== repo.common
         || details.repository !== repo.repository) fail('PR_UNVERIFIED', 'the aggregate identity changed during readiness');
     let { observed, pr } = observeReadiness(details);
@@ -1695,7 +1712,8 @@ async function aggregatePr(argv, options = {}) {
     const restoreDraft = async () => {
       const state = progress();
       if (continuation) {
-        const attempted = write((facts, authority) => facts.readiness_attempt_epoch === authority.epoch);
+        const attempted = write((facts, authority) => facts.readiness_attempt_epoch === authority.epoch
+          || continuation.legacyReadiness && facts.ready === 'running' && facts.readiness_attempt_epoch === undefined);
         if (attempted && !pr.draft) {
           fail('EFFECT_HELD', 'the prior readiness submission is ambiguous on a newer revision; review the live PR');
         }
@@ -1732,7 +1750,7 @@ async function aggregatePr(argv, options = {}) {
     if (supersedes(details, observed)) return restoreDraft();
     if (!pr.draft) return settleReady();
     if (!canSubmit) return { ...print(pr, 'pending'), head: details.head,
-      ...(action === 'reconcile' && progress().ready === 'running' && { unapplied_ready: {
+      ...(action === 'reconcile' && [undefined, 'running'].includes(progress().ready) && { unapplied_ready: {
         intent_id: claim.intent_id, pr: pr.number, head: observed.head, base_oid: observed.baseOid,
       } }) };
     aggregateReview(ctx, input, pr);

@@ -651,11 +651,10 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       const { claim } = controller.readEffect(reference, effect.intent_id);
       if (claim?.status === 'settled') continue;
       if (claim?.status !== 'linked' || result.state !== 'pending') continue;
-      if (effect.operation.action === 'aggregate-create' ? !result.pr && !claim.progress?.create
-        : result.draft === true && !claim.progress?.ready) {
+      if (effect.operation.action === 'aggregate-create' && !result.pr && !claim.progress?.create) {
         continuations[effect.intent_id] = { stage: 'untouched', receipt: digest(claim) };
       } else if (effect.operation.action === 'aggregate-ready' && result.draft === true
-          && claim.progress?.ready === 'running' && !claim.runner) {
+          && [undefined, 'running'].includes(claim.progress?.ready) && !claim.runner) {
         const { pr, head, baseOid } = claim.operation.details;
         const expected = { intent_id: effect.intent_id, pr, head, base_oid: baseOid };
         if (result.pr === pr && result.head === head && digest(result.unapplied_ready ?? null) === digest(expected)) {
@@ -673,7 +672,7 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
 
   for (const [key, effect] of Object.entries({ ...before.checkpoint.intents, ...before.claims })) {
     if (continuations[effect.intent_id] || effect.status === 'settled'
-        && !(effect.operation.action === 'review-rerequest'
+        && !(['review-rerequest', 'aggregate-create', 'aggregate-ready'].includes(effect.operation.action)
           && ['prepared', 'linked'].includes(before.checkpoint.intents[key]?.status))) continue;
     if (epicKey(effect.identity) !== epicKey(reference)) {
       hold('RESTART_EFFECT', 'a different graph has an unresolved effect on a protected target', [effect.intent_id]);
