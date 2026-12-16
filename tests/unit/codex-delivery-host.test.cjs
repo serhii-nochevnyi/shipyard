@@ -2496,7 +2496,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   approvedPlan(f, ['node check.cjs']);
   const verificationAllowList = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 600 }];
   const pilot = mutation?.startsWith('ci-pilot-');
-  const carrier = mutation?.startsWith('ci-carrier-');
+  const lineageRace = ['ci-lineage-reservation', 'ci-lineage-launch'].includes(mutation);
+  const publishesAfterRefresh = mutation === 'ci-carrier-refresh-publishes';
+  const carrier = lineageRace || mutation?.startsWith('ci-carrier-');
   const carrierChain = mutation?.startsWith('ci-carrier-chain-');
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
@@ -2508,7 +2510,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     'ci-interrupted-accepted', 'ci-rejected-receipt'].includes(mutation);
   if (mutation === 'ci-abandoned-reservation' || ciSpawnFailure) fs.writeFileSync(path.join(f.project, '.planning', 'config.json'),
     JSON.stringify({ delivery_pipeline: { max_attempts: 1 } }));
-  const ciRepeat = pilot || ['ci-repeat', 'ci-change', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing',
+  if (mutation === 'ci-plan-defect-threshold') fs.writeFileSync(path.join(f.project, '.planning', 'config.json'),
+    JSON.stringify({ delivery_pipeline: { plan_defect_signatures: 2 } }));
+  const ciRepeat = pilot || ['ci-repeat', 'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing',
     'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed'].includes(mutation)
     || ciScopeChange || ciIntervening;
   const installed = ciRepeat ? installedPolicyFixture(home, f.root, pilot) : null;
@@ -2626,6 +2630,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   }
   let swapReplyTarget = false, mutateRelation = false, ciConfirmation = false, ciRemoteOverride;
   let launches = 0, publishedHead = git(f.root, 'rev-parse', 'HEAD'), pushes = 0, pauses = 0, reads = 0, postPushReads = 0, readScript = null, onRead = null;
+  let onCarrierRead;
   const ciTarget = 'refs/heads/ticket/T-38-04';
   const realCiRemote = ['ci-pending-publication', 'ci-foreign-publication', 'ci-push-response-loss',
     'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced'].includes(mutation) ? path.join(home, 'remote.git') : null;
@@ -2737,6 +2742,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     if (carrier && query?.includes('ref(qualifiedName:')) {
       assert.equal(value('ref'), 'refs/heads/' + (carrierChain ? chainDestination : secondaryBranch));
       assert.equal(value('owner'), 'fixture'); assert.equal(value('name'), 'repository');
+      onCarrierRead?.();
       return JSON.stringify({ data: { repository: { ref: { target: { oid: ciCarrierHead } } } } });
     }
     if (evolution === 'diamond-retarget' && query.includes('headRepository{nameWithOwner}')) {
@@ -3280,7 +3286,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           }
           checkId += 10; jobId += 10; ciRun++;
           const nextRequest = buildCurrentCiRequest();
-          await assert.rejects(() => run(nextRequest), { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId });
+          if (mutation === 'ci-stale-base-advanced') {
+            assert.equal((await run(nextRequest)).status, 'base_refresh');
+          } else await assert.rejects(() => run(nextRequest), { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId });
 
           const stale = await recover();
           assert.equal(stale.status, 'stale');
@@ -3396,15 +3404,108 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             f.base = publishedHead;
             git(f.root, 'update-ref', 'refs/heads/main', f.base);
           } else fs.appendFileSync(f.plan, '\nAn approved PLAN edit.\n');
-          const nextRequest = buildNext();
+          let nextRequest = buildNext();
           if (mutation === 'ci-unrelated-target'
               || (carrier && !['ci-carrier-direct', 'ci-carrier-from-epic', 'ci-carrier-chain-to-epic',
-                'ci-carrier-chain-to-live'].includes(mutation))) {
+                'ci-carrier-chain-to-live'].includes(mutation) && !lineageRace && !publishesAfterRefresh)) {
             await assert.rejects(() => run(nextRequest), {
               code: carrier ? 'BASE_MISMATCH' : 'CI_PREDECESSOR_INVALID',
             });
             assert.deepEqual(readLineage().ledger, ledger);
             assert.equal(launches, 1);
+            assert.equal(pushes, 1);
+            return;
+          }
+          if (ciRetarget) {
+            if (publishesAfterRefresh) {
+              output.status = 'fixed';
+              git(f.root, 'restore', '--source=' + f.base, '--', 'src/owned.txt');
+              git(f.root, 'add', '--', 'src/owned.txt');
+              git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Current red ticket head');
+              publishedHead = git(f.root, 'rev-parse', 'HEAD');
+              nextRequest = buildNext();
+            }
+            const outside = publishedHead;
+            const lineageBefore = fs.readFileSync(file);
+            const candidateDir = path.dirname(candidatePath(f, first.artifact.candidate_id));
+            const candidatesBefore = fs.readdirSync(candidateDir).sort();
+            const candidateBefore = fs.readFileSync(candidatePath(f, first.artifact.candidate_id));
+            const originalRecorder = createDurableRecorder(first.boundary_store);
+            const receiptBefore = originalRecorder.getVerifiedRecord(first.receipt.dispatch_id);
+            assert.throws(() => git(f.root, 'merge-base', '--is-ancestor', ciBaseHead, outside));
+            const held = await run(nextRequest);
+            assert.equal(held.status, 'base_refresh');
+            assert.equal(held.ci_outcome.head, outside);
+            assert.equal(held.ci_outcome.base_head, ciBaseHead);
+            assert.equal(held.receipt, undefined);
+            assert.deepEqual(fs.readFileSync(file), lineageBefore);
+            assert.deepEqual(fs.readdirSync(candidateDir).sort(), candidatesBefore);
+            assert.equal(launches, 1);
+            assert.equal(pushes, 1);
+
+            const tree = git(f.root, 'rev-parse', outside + '^{tree}');
+            publishedHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree,
+              '-p', outside, '-p', ciBaseHead, '-m', 'Incorporate the authenticated live CI base');
+            git(f.root, 'update-ref', 'HEAD', publishedHead);
+            assert.equal(git(f.root, 'rev-parse', 'HEAD^{tree}'), tree);
+            const dirty = git(f.root, 'status', '--porcelain').split('\n')
+              .filter(entry => entry && entry !== '?? .shipyard-repair-evidence.md');
+            assert.deepEqual(dirty, []);
+            nextRequest = buildNext();
+            assert.deepEqual(fs.readFileSync(candidatePath(f, first.artifact.candidate_id)), candidateBefore);
+            assert.deepEqual(originalRecorder.getVerifiedRecord(first.receipt.dispatch_id), receiptBefore);
+          }
+          if (lineageRace) {
+            const staleDispatch = 'stale-' + crypto.randomUUID();
+            const winningDispatch = 'winning-' + crypto.randomUUID();
+            const lockDir = path.join(stateRoot(f), 'ci-lineage-locks');
+            const launchRace = mutation === 'ci-lineage-launch';
+            const staleScope = f.scope;
+            let carrierReads = 0, winner, winningLedger, winningReceipt;
+            onCarrierRead = () => {
+              if (++carrierReads !== (launchRace ? 4 : 3)) return;
+              onCarrierRead = undefined;
+              assert.equal(fs.readdirSync(lockDir).some(name => name.endsWith('.lock')), false);
+              if (launchRace) {
+                const { ledger: interrupted } = readLineage();
+                const reserved = interrupted.attempts.at(-1);
+                assert.equal(reserved.dispatch_id, staleDispatch);
+                assert.equal(reserved.stage, 'reserved');
+                const exited = spawnSync(process.execPath, ['-e', '']);
+                assert.equal(exited.status, 0);
+                reserved.owner.pid = exited.pid;
+                sealRecord(f, file, interrupted);
+              }
+              f.scope = { ...staleScope, run_id: 'competing-' + crypto.randomUUID() };
+              try {
+                winner = run({ ...nextRequest, dispatch_id: winningDispatch }).then(result => {
+                  winningLedger = fs.readFileSync(file);
+                  winningReceipt = createDurableRecorder(result.boundary_store).getVerifiedRecord(winningDispatch);
+                  return result;
+                });
+                winner.catch(() => {});
+              } finally { f.scope = staleScope; }
+            };
+            const losing = run({ ...nextRequest, dispatch_id: staleDispatch });
+            await assert.rejects(losing, { code: 'REPAIR_PUBLICATION_PENDING' });
+            assert.ok(winner, 'competing launch started during the original carrier read');
+            const won = await winner;
+            assert.equal(won.receipt.dispatch_id, winningDispatch);
+            assert.match(won.verification_sha256, /^[a-f0-9]{64}$/);
+            const after = readLineage().ledger;
+            assert.deepEqual(after.attempts[0], legacy);
+            if (launchRace) {
+              assert.equal(after.attempts[1].dispatch_id, staleDispatch);
+              assert.equal(after.attempts[1].status, 'abandoned');
+              assert.equal(createDurableRecorder(after.attempts[1].receipt_store).getVerifiedRecord(staleDispatch), null);
+            }
+            assert.equal(after.attempts.length, launchRace ? 3 : 2);
+            assert.equal(after.attempts.at(-1).dispatch_id, winningDispatch);
+            assert.equal(after.attempts.at(-1).status, 'confirmed');
+            assert.deepEqual(fs.readFileSync(file), winningLedger);
+            assert.ok(winningReceipt);
+            assert.deepEqual(createDurableRecorder(won.boundary_store).getVerifiedRecord(winningDispatch), winningReceipt);
+            assert.equal(launches, 2);
             assert.equal(pushes, 1);
             return;
           }
@@ -3418,6 +3519,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           assert.equal(after.attempts[1].rung, 'base');
           assert.equal(after.attempts[1].scope.base, board[f.scope.ticket].base);
           if (carrier) assert.equal(after.attempts[1].scope.base_head, ciCarrierHead);
+          if (publishesAfterRefresh) {
+            assert.equal(next.publication.status, 'confirmed');
+            assert.equal(next.artifact.gates.pre_commit, 'passed');
+            assert.equal(pushes, 2);
+          }
           assert.equal(launches, 2);
           return;
         }
@@ -3446,7 +3552,15 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             outcome: mutation === 'ci-green-reset' ? 'green' : 'red', head: publishedHead,
             ...(mutation === 'ci-green-reset' ? {} : { signature: first.ci_outcome.signature }) }) + '\n');
         }
-        const launch = buildNext({ ...(mutation === 'ci-change' ? { log: 'TypeError: a different failure in sibling.js' } : {}) });
+        const differentFailure = ['ci-change', 'ci-plan-defect-threshold'].includes(mutation);
+        const launch = buildNext(differentFailure ? { log: 'TypeError: a different failure in sibling.js' } : {});
+        if (mutation === 'ci-plan-defect-threshold') {
+          const decided = await run(launch);
+          assert.equal(decided.ci_outcome.outcome, 'plan_defect');
+          assert.equal(launches, 1);
+          assert.equal(pushes, 1);
+          return;
+        }
         if (mutation === 'ci-pilot-capability' || mutation === 'ci-pilot-native-mismatch') {
           await assert.rejects(() => run(launch));
           assert.equal(pushes, 1);
@@ -3563,6 +3677,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           assert.deepEqual(readLineage().ledger.attempts[0].scope, prior.scope);
           checkId += 10; jobId += 10; ciRun++;
           output.status = 'no-op';
+          git(f.root, '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', f.base);
+          publishedHead = git(f.root, 'rev-parse', 'HEAD');
           const next = await run(buildCurrentCiRequest());
           assert.equal(next.receipt.applied_effort, 'low');
           assert.equal(next.ci_outcome.previous_dispatch_id, undefined);
@@ -6012,10 +6128,11 @@ assert.equal(entryVariants, 7, 'all original CLI variants');
 
 
 for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
-  'ci-change', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
+  'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
   'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-carrier-direct', 'ci-carrier-from-epic',
   'ci-carrier-diverged', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
-  'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged',
+  'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
+  'ci-lineage-reservation', 'ci-lineage-launch',
   'ci-abandoned-reservation', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
   'ci-stale-base-advanced', 'ci-stale-base-diverged',
   'ci-interrupted-after-spawn', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
