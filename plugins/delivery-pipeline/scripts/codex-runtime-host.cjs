@@ -1285,10 +1285,14 @@ function createCodexCliLauncher(options = {}) {
       failBeforeSpawn(error);
     }
     let spawned = hasPid();
+    let streamsClosed = false;
     const completion = typeof child?.on === 'function' ? new Promise(resolve => {
       child.on('spawn', () => { spawned = true; });
       child.on('error', error => resolve({ error }));
-      child.on('close', (code, signal) => resolve({ code, signal }));
+      child.on('close', (code, signal) => {
+        streamsClosed = true;
+        resolve({ code, signal });
+      });
       child.on('exit', (code, signal) => resolve({ code, signal }));
     }) : null;
     if (completion && spawnImpl === spawn && !spawned) {
@@ -1394,6 +1398,21 @@ function createCodexCliLauncher(options = {}) {
       fail('RUNTIME_UNAVAILABLE', 'Codex process input failed: ' + error.message);
     }
     const exit = await completion;
+    if (gated) {
+      // @invariant: leader exit does not prove that the process group has stopped.
+      const groupGone = () => {
+        try { process.kill(-child.pid, 0); }
+        catch (error) { return error.code === 'ESRCH'; }
+        return false;
+      };
+      const deadline = Date.now() + 2000;
+      while ((!streamsClosed || !groupGone()) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (!streamsClosed || !groupGone()) {
+        fail('RUNTIME_EVIDENCE_MISSING', 'Codex process group did not become quiescent after leader exit');
+      }
+    }
     inspectSessionRecords(Buffer.alloc(0), true);
     if (sessionCallbackError) throw sessionCallbackError;
     const rawStdout = Buffer.concat(stdout).toString('utf8');

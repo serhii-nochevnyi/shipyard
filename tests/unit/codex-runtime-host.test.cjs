@@ -1302,34 +1302,43 @@ test('native CI gates a dedicated group before Codex can start or inherit the ca
     fs.writeFileSync(executable, `#!/bin/sh\ncat > ${JSON.stringify(started)}\nexit 23\n`, { mode: 0o700 });
     const driver = `
       const fs = require('node:fs');
-      const { execFileSync } = require('node:child_process');
       const { createCodexCliLauncher } = require(process.argv[1]);
       const mode = process.argv[4];
       const exit = () => process.kill(process.pid, 'SIGKILL');
-      const pgid = pid => Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
+      const hasGroup = group => {
+        try { process.kill(-group, 0); return true; }
+        catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+      };
       createCodexCliLauncher(JSON.parse(process.argv[2]))('fixture prompt', {
         model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write', dispatch_id: 'gated-fixture',
         onBeforeProcessSpawn(group) {
-          fs.writeFileSync(process.argv[3], JSON.stringify({ group, actual: pgid(group), caller: pgid(process.pid) }));
+          fs.writeFileSync(process.argv[3], JSON.stringify({ group, present: hasGroup(group), caller: process.pid }));
           if (mode === 'before-pid') exit();
         },
         onProcessSpawned() { if (mode === 'after-pid') exit(); },
       }).then(() => { process.exitCode = 1; }, error => {
-        if (!error.message.endsWith('Codex process exited 23')) {
+        const expected = mode === 'lingering' ? 'Codex process group did not become quiescent after leader exit'
+          : 'Codex process exited 23';
+        if (!error.message.endsWith(expected)) {
           console.error(error.message);
           process.exitCode = 1;
         }
       });
     `;
-    for (const mode of ['before-pid', 'after-pid', 'normal']) {
+    for (const mode of ['before-pid', 'after-pid', 'normal', 'lingering']) {
+      if (mode === 'lingering') {
+        fs.writeFileSync(executable, '#!/bin/sh\ncat >/dev/null\nsleep 10 </dev/null >/dev/null 2>&1 &\nexit 23\n');
+      }
       const host = spawnSync(process.execPath, ['-e', driver, runtime, JSON.stringify(options), identity, mode],
         { timeout: 5000, encoding: 'utf8' });
       assert.ok(fs.existsSync(identity), `${mode}: ${host.stderr || host.error || host.signal}`);
-      const { group, actual, caller } = JSON.parse(fs.readFileSync(identity, 'utf8'));
+      const { group, present, caller } = JSON.parse(fs.readFileSync(identity, 'utf8'));
       assert.ok(Number.isSafeInteger(group) && group > 1);
-      assert.equal(actual, group);
+      assert.equal(present, true);
       assert.notEqual(caller, group);
-      if (mode === 'normal') {
+      if (mode === 'lingering') {
+        assert.equal(host.status, 0, host.stderr);
+      } else if (mode === 'normal') {
         assert.equal(host.status, 0, host.stderr);
         assert.equal(fs.readFileSync(started, 'utf8').trim(), 'fixture prompt');
       } else {

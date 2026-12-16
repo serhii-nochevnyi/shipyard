@@ -51,20 +51,26 @@ const flag = (n) => { const i = argv.indexOf(`--${n}`); return i === -1 ? null :
 // off-by-the-flag trap drift-record documents. Deliberately NOT generalized to
 // "skip any token after any flag": --json/--no-fetch are boolean, and a generic
 // rule would eat the ticket after them.
-const positional = argv.filter((a, i) => !a.startsWith('--') && !['--worktree', '--base', '--graph'].includes(argv[i - 1]));
+const positional = argv.filter((a, i) => !a.startsWith('--') && !['--worktree', '--base', '--graph', '--expect-head', '--expect-base-oid'].includes(argv[i - 1]));
 const ticket = positional[0];
 
 function fail(msg, code = 2) { process.stderr.write(`base-merge: ${msg}\n`); process.exit(code); }
 if (!ticket || !flag('worktree') || !flag('base')) {
-  fail('usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch]');
+  fail('usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch] [--expect-head <oid> --expect-base-oid <oid>]');
 }
 const worktree = path.resolve(flag('worktree'));
 const base = flag('base');
+const expectedHead = flag('expect-head');
+const expectedBase = flag('expect-base-oid');
+const exact = argv.includes('--expect-head') || argv.includes('--expect-base-oid');
+if (exact && (noFetch || ![expectedHead, expectedBase].every(oid => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(oid || '')))) {
+  fail('exact base refresh requires both full object IDs and a fresh fetch');
+}
 
 // Resolved, not assumed from cwd: the documented caller is a fixer agent standing
 // IN the worktree, which has no .planning/ of its own when the project keeps it
 // untracked. See graph-dir.cjs for the order and why each step exists.
-const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+const { loadTickets, resolveBaseRef, resolveOriginRef } = require(path.join(__dirname, 'graph-dir.cjs'));
 const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
 const t = tickets[ticket];
 if (!t) fail(`ticket ${ticket} is not in the graph`);
@@ -167,7 +173,8 @@ if (!noFetch) {
 // origin's epic carried the parent's squash — see resolveBaseRef for the full
 // account. From here on every git operation and every message uses baseRef; the
 // caller must be able to see which ref was actually measured.
-const baseRef = resolveBaseRef(worktree, base);
+const baseRef = exact ? resolveOriginRef(worktree, base) : resolveBaseRef(worktree, base);
+if (!baseRef) fail('the expected origin base ref is absent after fetch');
 
 function requireAbsent(ref) {
   const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
@@ -176,7 +183,12 @@ function requireAbsent(ref) {
 requireAbsent('MERGE_HEAD');
 requireAbsent('AUTO_MERGE');
 const preMergeHead = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
-const preMergeBase = git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out;
+const measuredRef = exact ? `refs/remotes/${baseRef}` : baseRef;
+const preMergeBase = git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out;
+const hasExpectedBranch = () => git(['symbolic-ref', '--quiet', 'HEAD'], { tolerate: true }).out === `refs/heads/${t.branch}`;
+if (exact && (preMergeHead !== expectedHead || preMergeBase !== expectedBase || !hasExpectedBranch())) {
+  fail('the worktree head or fetched base changed since the CI repair observation, or the branch differs from the ticket');
+}
 const preMergeTree = git(['rev-parse', '--verify', `${preMergeHead}^{tree}`]).out;
 const incomingTree = git(['rev-parse', '--verify', `${preMergeBase}^{tree}`]).out;
 
@@ -209,7 +221,10 @@ const carryLine = (c) => (c.carried
     + 'CI still re-runs — a green is measured against a base.'
   : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
-const merge = git(['merge', '--no-edit', baseRef], { tolerate: true });
+if (exact && (!hasExpectedBranch() || git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== expectedHead)) {
+  fail('the worktree head or branch changed while preparing the exact base merge');
+}
+const merge = git(['merge', '--no-edit', exact ? preMergeBase : baseRef], { tolerate: true });
 if (merge.status === 0) {
   const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
   const carry = carryVerdict();

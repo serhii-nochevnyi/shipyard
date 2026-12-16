@@ -139,7 +139,8 @@ boundary is called.
 | Duty | Codex | Workflow runtime |
 | --- | --- | --- |
 | sentinel | Luna/medium, fixed | Sonnet/low, fixed |
-| ci-fix / review-fix | Sol/low → Sol/high on verified `repeat` → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
+| ci-fix | Sol/low → Sol/high on verified `repeat` (Astra 6.3/high with the installed CI repair pilot enabled) → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
+| review-fix | Sol/low → Sol/high on verified `repeat` → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
 | arch-review | Sol/high → Sol/xhigh for measured-window, contested, critical, or checkpoint evidence | Sonnet/xhigh → Opus/high for critical/contested/checkpoint evidence → Fable/medium for a measured window |
 | integrator | Sol/high → Sol/xhigh for measured-window, contested, critical, or checkpoint evidence | Sonnet/xhigh → Opus/high for the same evidence |
 
@@ -195,7 +196,14 @@ node "$SHIPYARD_ROOT/scripts/codex-delivery-host.cjs" --args-file <request.json>
 
 The host obtains the exact job log and derives the verdict and predecessor.
 Follow its `ci_outcome` for quarantine, a single observed rerun, PLAN defect or
-human escalation. Record the rerun outcome with the returned head and signature.
+human escalation. On `base_refresh`, verify the exact PR head, base ref and base
+object and pass `ci_outcome.base` as `--base`, `ci_outcome.head` as
+`--expect-head`, and `ci_outcome.base_head` as `--expect-base-oid` to the
+guarded `base-merge.cjs` action. It checks both OIDs after fetching. Keep
+conflicts or changed refs on hold. Resync and wait for fresh exact-head checks before
+selecting another repair. A `sentinel.cjs duty --runtime codex` pass offers a proven stale base
+as `base-merge` even while checks are red.
+Record the rerun outcome with the returned head and signature.
 Use a fresh locator after a red rerun. Hold missing, ambiguous or unknown
 observations, repeated selectors and uncertain publication. Resume the original
 candidate when publication is uncertain. Use the host's verified receipt, store

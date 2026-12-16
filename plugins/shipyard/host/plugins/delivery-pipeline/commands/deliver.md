@@ -210,7 +210,7 @@ mechanical; every ci-fix, review-fix or arch-review still goes through the runti
 host and its boundary. Announce it: `⚠ no typed background host → sentinel duty runs each round`.
 
 ```text
-node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs duty   [--json] [--parked T,T] [--scope T,T]
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs duty   [--json] [--parked T,T] [--scope T,T] [--runtime codex|claude]
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs merge  <ticket|--all> [--dry-run] [--json]
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs report [--json] [--since <iso>]
 ```
@@ -989,6 +989,15 @@ Continue only when the builder succeeds. The selector file carries no logs,
 digest claims, signals or predecessor data. The host resolves the job, downloads
 its own log, binds the repair lineage and returns `ci_outcome`. Use that result
 for the rerun, quarantine, PLAN-defect and escalation actions below. For
+`base_refresh`, re-read the exact PR head, base ref and base object named by the
+host. Use the existing guarded `base-merge.cjs` action with `--base` from
+`ci_outcome.base`, `--expect-head` from `ci_outcome.head`, and
+`--expect-base-oid` from `ci_outcome.base_head`. The helper checks both OIDs after
+fetching and merges the verified base object. Hold conflicts or mismatched refs.
+After the base update, resync the
+board and require fresh terminal red checks on the new exact head before
+selecting another CI job. Run a Codex fallback duty pass with `--runtime codex`
+so a proven stale base is offered as `base-merge` before selecting a CI job. For
 `flake_candidate`, request a single rerun and record the observed red or green
 result with the host's signature and head. A red result needs a fresh locator
 from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
