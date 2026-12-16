@@ -500,6 +500,40 @@ test('command-backed verification rule reaches every delivery boundary', () => {
   assert.ok(!/recorded:\s*\{/.test(drift), 'drift-gate must not accept an agent-owned recorded status');
 });
 
+test('ordinary architecture fallback publishes with the same native duty and reviewed PR it built', () => {
+  const deliver = readRepo('plugins/delivery-pipeline/commands/deliver.md');
+  const fallback = deliver.match(/^  c\. arch-review agent\b[\s\S]*?(?=^  d\. after EACH push:)/m)?.[0];
+  assert.ok(fallback, 'expected the ordinary fallback arch-review step');
+  const sentinel = readRepo('plugins/delivery-pipeline/references/pr-sentinel.md');
+  const invocations = (doc, command) => doc.replace(/[ \t]*\\\n[ \t]*/g, ' ').split('\n')
+    .map(line => line.trim().replace(/[ \t]+/g, ' '))
+    .flatMap(line => line.match(command)?.slice(1) ?? []);
+
+  const build = /^node \S+\/deliver-dispatch\.cjs build arch-review (.+)$/;
+  const write = /^node \S+\/gate-trailer\.cjs write (.+)$/;
+  const buildArgs = '"$TICKET" --runtime <r> --pr "$PR" --graph "$GRAPH"';
+  const writeArgs = '"$PR" --repo "$REPO" --arch-review conform --drift-check <fresh|skipped> '
+    + '--degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" --graph "$GRAPH"';
+  const boundBuild = `${buildArgs} --duty "$DUTY"`;
+  const boundWrite = `${writeArgs} --ticket "$TICKET" --duty "$DUTY"`;
+
+  assert.deepStrictEqual(invocations(fallback, build), [boundBuild, buildArgs]);
+  assert.deepStrictEqual(invocations(fallback, write), [boundWrite, writeArgs]);
+  assert.deepStrictEqual(invocations(sentinel, write), [boundWrite]);
+
+  const prose = fallback.replace(/\s+/g, ' ');
+  for (const required of [
+    'use `guard-admit` for `arch-review`. Set `GRAPH`, `TICKET`, and `DUTY` from its `graph_dir`, `ticket`, and `duty`',
+    'from the same live PR subject, including its exact head and base',
+    "`BASE_TREE` verbatim from the validated arch-review result's `base_tree` field",
+    'Under the same current `SHIPYARD_EPIC_BINDING`, reuse the exact `GRAPH`, `TICKET`, and native-admitted `DUTY` passed to the preceding build',
+    'Only for a verified ordinary legacy PR with no epic binding, use the unbound build',
+    'Only after a verified ordinary legacy build with no epic binding, use the unbound writer',
+  ]) {
+    assert.ok(prose.includes(required), `the fallback step must document: ${required}`);
+  }
+});
+
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const sourceDispatchStore = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-source-contract-dispatch-'));
 const sourceDispatchRecorder = createDurableRecorder(sourceDispatchStore);

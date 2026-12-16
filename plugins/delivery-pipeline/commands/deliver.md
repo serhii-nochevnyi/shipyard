@@ -1225,9 +1225,21 @@ loop:
        --worktree <worktree> --role arch-review
      ```
 
+     For protected delivery or verified upgraded legacy, use `guard-admit`
+     for `arch-review`. Set `GRAPH`, `TICKET`, and `DUTY` from its `graph_dir`,
+     `ticket`, and `duty`, and use the exact admitted live PR number as `PR`.
+
      ```text
-     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review <T> \
-       --runtime <r> --pr <N> --graph "$GRAPH" [--duty "$DUTY"]
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review "$TICKET" \
+       --runtime <r> --pr "$PR" --graph "$GRAPH" --duty "$DUTY"
+     ```
+
+     Only for a verified ordinary legacy PR with no epic binding, use the
+     unbound build for the same canonical graph, ticket, and live PR.
+
+     ```text
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review "$TICKET" \
+       --runtime <r> --pr "$PR" --graph "$GRAPH"
      ```
 
      The Codex builder returns a request validated by the Codex host, which
@@ -1279,24 +1291,33 @@ loop:
      adr-outdated → `escalation-record.cjs mark <T> "adr-outdated: …"` (changing the ADR is a human's call), continue the front
      conform      → check the green criteria:
        all checks passed ∧ unresolved=0 ∧ arch conform
-       → record the verdicts in the PR body as a trailer (survives squash-merge):
-         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write <pr> [--repo owner/name] --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree <base_tree>
-         `<base_tree>` is arch-review's own `base_tree:` output field, copied
-         verbatim: all forty hex characters of the merge-base TREE the judge
-         measured (references/arch-review.md). Never a branch name and never an
-         abbreviation — the writer refuses both, and there is no fallback that
-         computes one here, because a base_tree nobody measured is an assertion
-         rather than a proof. The writer checks the authenticated current artifact,
-         then publishes a `merge-gate` status for telemetry. It preserves the PR
-         body and retained reviews. Statuses and legacy trailers are history;
-         only the complete current artifact is integration merge authority.
-         Unresolved feedback still refuses publication and merge.
-         NOT to be confused with GSD 1.13's `gate-status:` COMMIT trailer, which
-         its TDD audit reads: one hyphen apart, different mechanism, different
-         place (PR body vs commit message), and neither reads the other.
-         Consequence to expect: an integration-target push AFTER the verdict re-owes arch-review
-         instead of inheriting it — the trailer names the old head, so the front
-         says `finalize` and the guard refuses the merge, naming both SHAs.
+       → publish the `merge-gate` status for the reviewed PR. Use `REPO` and `PR`
+         from the same live PR subject, including its exact head and base. Copy
+         `BASE_TREE` verbatim from the validated arch-review result's `base_tree` field,
+         using the full forty hex characters of the merge-base tree the judge
+         measured (references/arch-review.md).
+
+         For protected delivery or verified upgraded legacy, both native hosts
+         settle the duty before returning the verdict. Under the same current
+         `SHIPYARD_EPIC_BINDING`, reuse the exact `GRAPH`, `TICKET`, and native-admitted
+         `DUTY` passed to the preceding build. A verdict alone cannot supply a duty.
+
+         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write "$PR" --repo "$REPO" \
+           --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+           --graph "$GRAPH" --ticket "$TICKET" --duty "$DUTY"
+
+         Only after a verified ordinary legacy build with no epic binding, use
+         the unbound writer with the same graph and reviewed PR subject.
+
+         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write "$PR" --repo "$REPO" \
+           --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+           --graph "$GRAPH"
+
+         The writer checks the authenticated current artifact and preserves the
+         PR body and retained reviews. Unresolved feedback blocks publication and merge.
+         The complete current artifact is required for integration merge.
+         An integration-target push or base change requires a fresh authenticated
+         review before publication or merge.
        → sentinel.cjs act <T> --graph "$GRAPH" --action undraft [--guard "$GUARD"]
        → then split on the checkpoint:
            human_checkpoint: review → mark `awaiting-human` until the board shows
