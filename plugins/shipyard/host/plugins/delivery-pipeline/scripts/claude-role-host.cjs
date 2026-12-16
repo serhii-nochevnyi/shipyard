@@ -1729,6 +1729,9 @@ async function dispatchRole(options, prepared) {
       )
       : null;
     if (epic) {
+      if (prepared.role === 'arch-review') {
+        require('./gate-trailer.cjs').recordArchitectureCompletion(epic, result, record.receipt.dispatch_id);
+      }
       if (epic.kind === 'duty') require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
       epic.complete(result, result.pending_duties);
     }
