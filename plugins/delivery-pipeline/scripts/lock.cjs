@@ -582,15 +582,24 @@ function processAbsent(id) {
   return false;
 }
 
-function gitGuardStatus(repo, { recoverAbandoned = false, expectedLock } = {}) {
+function gitGuardStatus(repo, { recoverAbandoned = false, expectedLock, verifyInventory } = {}) {
   const paths = gitPaths(repo);
   return withGitLatch(paths, () => {
     const generation = readGitGeneration(paths);
     let lock = gitLockSnapshot(paths);
     if (recoverAbandoned && generation.mode !== 'migrating'
-        && (expectedLock === undefined || lock?.identity === expectedLock) && abandonedGitOwner(lock, generation)) {
-      if (retireGitLock(paths, lock)) lock = null;
-      else throw gitHold('the Git lock changed during recovery');
+        && (expectedLock === undefined || lock?.identity === expectedLock)) {
+      let recover = abandonedGitOwner(lock, generation);
+      if (generation.mode === 'active' && expectedLock === lock?.identity && typeof verifyInventory === 'function'
+          && legacyPreflightOwner(lock?.owner) && ownerMatchesGeneration(lock.owner, generation)) {
+        try { verifiedGitInventory(paths, generation.generation, lock, verifyInventory); }
+        catch (error) { throw gitHold(error.message, 'GIT_GUARD_HELD'); }
+        recover = true;
+      }
+      if (recover) {
+        if (retireGitLock(paths, lock)) lock = null;
+        else throw gitHold('the Git lock changed during recovery');
+      }
     }
     if (legacyPreflightOwner(lock?.owner)) lock.reason = PREFLIGHT_LOCK_HOLD;
     return { common: paths.common, ...generation, lock };

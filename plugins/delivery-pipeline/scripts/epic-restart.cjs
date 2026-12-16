@@ -165,16 +165,17 @@ function checkRepositories(graphDir, members, evidence, restart, now, { upgrade,
   }
   for (const repo of checked) {
     const before = repo.guard;
+    const verifyInventory = challenge => {
+      if (challenge.common !== repo.common || challenge.legacyLock !== repo.observation.legacy_lock
+          || before.generation && before.generation !== challenge.generation
+          || digest(worktrees(repo.root).map(row => row.dir).sort()) !== digest([...repo.observation.worktrees].sort())) return null;
+      return { ...challenge, intakeClosed: true, inventoryComplete: true, processes: repo.observation.processes };
+    };
     if (before.mode !== 'active' && upgrade) {
-      const verified = transitionGitGuard(repo.root, challenge => {
-        if (challenge.common !== repo.common || challenge.legacyLock !== repo.observation.legacy_lock
-            || before.generation && before.generation !== challenge.generation
-            || digest(worktrees(repo.root).map(row => row.dir).sort()) !== digest([...repo.observation.worktrees].sort())) return null;
-        return { ...challenge, intakeClosed: true, inventoryComplete: true, processes: repo.observation.processes };
-      });
+      const verified = transitionGitGuard(repo.root, verifyInventory);
       repo.guard = { ...verified, lock: null };
     } else if (before.mode === 'active' && before.lock && upgrade) {
-      repo.guard = gitGuardStatus(repo.root, { recoverAbandoned: true, expectedLock: before.lock.identity });
+      repo.guard = gitGuardStatus(repo.root, { recoverAbandoned: true, expectedLock: before.lock.identity, verifyInventory });
       if (repo.guard.generation !== before.generation || repo.guard.verification !== before.verification) {
         hold('GIT_GUARD_HELD', 'the repository guard changed during recovery', [repo.common]);
       }

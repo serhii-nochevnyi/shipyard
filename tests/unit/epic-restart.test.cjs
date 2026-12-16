@@ -145,6 +145,35 @@ for (const tracked of [true, false]) {
   });
 }
 
+test('restart retires the exact UUID-only preflight lock with the current dead-group inventory', async t => {
+  const f = fixture(t);
+  const prior = spawn(process.execPath, ['-e', ''], { detached: true, stdio: 'ignore' });
+  await once(prior, 'exit');
+  const guard = transitionGitGuard(f.root, challenge => ({ ...challenge,
+    intakeClosed: true, inventoryComplete: true, processes: [] }));
+  const lock = path.join(f.common, 'shipyard-git.lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ protocol: guard.protocol,
+    pid: prior.pid, token: require('node:crypto').randomUUID(), generation: guard.generation, quiescent: false }));
+  const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: { async step(script) {
+    if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+    assert.equal(script, 'state-sync.cjs');
+    return publishFixture(f, {});
+  } } });
+  publishFixture(f, {});
+  const proof = approval(restart.status().identity, Date.now());
+  const drained = restart.request('activate', proof);
+  const evidence = inventory(f, drained, proof);
+  const absentProof = await restart.reconcile(evidence);
+  assert.equal(absentProof.restart.holds[0].code, 'GIT_GUARD_HELD');
+  assert.equal(gitGuardStatus(f.root).lock.identity, evidence.repositories[0].legacy_lock);
+  evidence.repositories[0].processes = [{ pid: prior.pid, pgid: prior.pid }];
+  const rebuilt = await restart.reconcile(evidence);
+  assert.deepEqual(rebuilt.restart.holds, []);
+  assert.equal(gitGuardStatus(f.root).lock, null);
+  assert.equal(restart.complete(inventory(f, rebuilt, proof)).mode, 'active');
+});
+
 function publishFixture(f, statuses, parked = []) {
   const store = createGraphRunStore(f.graph);
   const previous = store.readPublicationHead();
