@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
-  resolveTicketBase, retiredEpicBase, mergedParentBase, rootTicketBase,
+  resolveTicketBase, ciRefreshMatchesGraph, retiredEpicBase, mergedParentBase, rootTicketBase,
 } = require('../../plugins/delivery-pipeline/scripts/ticket-base.cjs');
 
 function fixture(parentStatus = 'merged', boardBase = 'epic/43') {
@@ -86,6 +86,17 @@ test('a verified merged epic and a PR retargeted to the integration branch resol
   assert.equal(resolve(value), 'main');
   assert.equal(resolve(value, value.parentBranch), 'main');
   assert.equal(value.state['T-43-06'].merged_into, 'epic/43');
+});
+
+test('pinned CI base refresh accepts a canonical merged-parent or retired-epic base', () => {
+  const ticket = 'T-43-17';
+  const merged = fixture();
+  assert.equal(ciRefreshMatchesGraph(ticket, 'epic/43', merged.graph.tickets, merged.state), true);
+  assert.equal(ciRefreshMatchesGraph(ticket, merged.parentBranch, merged.graph.tickets, merged.state), false);
+  const retired = retiredFixture();
+  assert.equal(ciRefreshMatchesGraph(ticket, 'main', retired.graph.tickets, retired.state), true);
+  retired.graph.tickets['T-43-06'].phase = 42;
+  assert.equal(ciRefreshMatchesGraph(ticket, 'main', retired.graph.tickets, retired.state), false);
 });
 
 test('a merged parent inside a still-open epic keeps the epic as the base', () => {

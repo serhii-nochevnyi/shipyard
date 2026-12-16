@@ -40,6 +40,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { randomUUID } = require('node:crypto');
 const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
 
 const argv = process.argv.slice(2);
@@ -51,26 +52,35 @@ const flag = (n) => { const i = argv.indexOf(`--${n}`); return i === -1 ? null :
 // off-by-the-flag trap drift-record documents. Deliberately NOT generalized to
 // "skip any token after any flag": --json/--no-fetch are boolean, and a generic
 // rule would eat the ticket after them.
-const positional = argv.filter((a, i) => !a.startsWith('--') && !['--worktree', '--base', '--graph', '--expect-head', '--expect-base-oid'].includes(argv[i - 1]));
+const exactFlags = ['--expect-pr', '--expect-head', '--expect-base-oid'];
+const positional = argv.filter((a, i) => !a.startsWith('--') && !['--worktree', '--base', '--graph', ...exactFlags].includes(argv[i - 1]));
 const ticket = positional[0];
 
 function fail(msg, code = 2) { process.stderr.write(`base-merge: ${msg}\n`); process.exit(code); }
 if (!ticket || !flag('worktree') || !flag('base')) {
-  fail('usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch] [--expect-head <oid> --expect-base-oid <oid>]');
+  fail('usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch] [--expect-pr <number> --expect-head <oid> --expect-base-oid <oid>]');
 }
 const worktree = path.resolve(flag('worktree'));
 const base = flag('base');
 const expectedHead = flag('expect-head');
 const expectedBase = flag('expect-base-oid');
-const exact = argv.includes('--expect-head') || argv.includes('--expect-base-oid');
-if (exact && (noFetch || ![expectedHead, expectedBase].every(oid => /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(oid || '')))) {
-  fail('exact base refresh requires both full object IDs and a fresh fetch');
+const rawPr = flag('expect-pr');
+const expectedPr = Number(rawPr);
+const fullOid = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const exact = exactFlags.some(value => argv.includes(value));
+if (exact && (noFetch || !/^[1-9]\d*$/.test(rawPr || '') || !Number.isSafeInteger(expectedPr)
+    || ![...exactFlags, '--base', '--worktree'].every(value => argv.filter(arg => arg === value).length === 1)
+    || ![expectedHead, expectedBase].every(oid => fullOid.test(oid || '')))) {
+  fail('exact base refresh requires the PR number, both full object IDs and a fresh fetch');
+}
+if (exact && require('./architecture-target.cjs').GIT_SCOPE_KEYS.some(key => Object.hasOwn(process.env, key))) {
+  fail('exact base refresh refuses inherited Git checkout overrides');
 }
 
 // Resolved, not assumed from cwd: the documented caller is a fixer agent standing
 // IN the worktree, which has no .planning/ of its own when the project keeps it
 // untracked. See graph-dir.cjs for the order and why each step exists.
-const { loadTickets, resolveBaseRef, resolveOriginRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
 const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
 const t = tickets[ticket];
 if (!t) fail(`ticket ${ticket} is not in the graph`);
@@ -121,8 +131,8 @@ function contestedBy(p) {
   return out;
 }
 
-const git = (args, { tolerate = false } = {}) => {
-  const r = spawnSync('git', ['-C', worktree, ...args], { encoding: 'utf8' });
+const git = (args, { tolerate = false, root = worktree } = {}) => {
+  const r = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' });
   if (r.status !== 0 && !tolerate) fail(`git ${args.join(' ')} failed: ${(r.stderr || '').trim()}`);
   return { status: r.status, out: (r.stdout || '').trim(), raw: r.stdout || '', err: (r.stderr || '').trim() };
 };
@@ -163,18 +173,20 @@ if (dirtyCheck.entries.length) {
   fail('the worktree has uncommitted changes to tracked files — commit or stash before merging the base in');
 }
 
-if (!noFetch) {
+const trackingRef = exact ? `refs/remotes/origin/${base}` : null;
+if (exact) {
+  requireAbsent('MERGE_HEAD');
+  requireAbsent('AUTO_MERGE');
+  try { fetchExactBase(trackingRef); }
+  catch (error) { fail(error.message); }
+} else if (!noFetch) {
   const fetched = git(['fetch', 'origin', '--prune'], { tolerate: true });
   if (fetched.status !== 0) fail(`fetch failed; refusing cached origin refs before merge: ${fetched.err || fetched.out}`);
 }
 
-// Resolved AFTER the fetch, because that is when origin/<base> is current. The
-// bare local name is what made this script report "already up to date" while
-// origin's epic carried the parent's squash — see resolveBaseRef for the full
-// account. From here on every git operation and every message uses baseRef; the
-// caller must be able to see which ref was actually measured.
-const baseRef = exact ? resolveOriginRef(worktree, base) : resolveBaseRef(worktree, base);
-if (!baseRef) fail('the expected origin base ref is absent after fetch');
+// Resolve the display ref after fetching. Exact mode uses the qualified ref for
+// readback and the verified object for merge and mechanical conflict selection.
+const baseRef = exact ? `origin/${base}` : resolveBaseRef(worktree, base);
 
 function requireAbsent(ref) {
   const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
@@ -183,21 +195,97 @@ function requireAbsent(ref) {
 requireAbsent('MERGE_HEAD');
 requireAbsent('AUTO_MERGE');
 const preMergeHead = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
-const measuredRef = exact ? `refs/remotes/${baseRef}` : baseRef;
+const measuredRef = trackingRef || baseRef;
 const preMergeBase = git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out;
-const hasExpectedBranch = () => git(['symbolic-ref', '--quiet', 'HEAD'], { tolerate: true }).out === `refs/heads/${t.branch}`;
-if (exact && (preMergeHead !== expectedHead || preMergeBase !== expectedBase || !hasExpectedBranch())) {
+if (exact && (preMergeHead !== expectedHead || preMergeBase !== expectedBase || !hasExpectedCheckout())) {
   fail('the worktree head or fetched base changed since the CI repair observation, or the branch differs from the ticket');
 }
 const preMergeTree = git(['rev-parse', '--verify', `${preMergeHead}^{tree}`]).out;
 const incomingTree = git(['rev-parse', '--verify', `${preMergeBase}^{tree}`]).out;
 
-function boardPr(id) {
+function readBoard() {
   try {
     const state = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8'));
-    const n = Number(((state.tickets || state || {})[id] || {}).pr);
-    return Number.isInteger(n) && n > 0 ? n : null;
+    return state.tickets || state || {};
   } catch { return null; }
+}
+
+function boardPr(id, board = readBoard()) {
+  const n = Number(board?.[id]?.pr);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function hasExpectedCheckout() {
+  const top = git(['rev-parse', '--show-toplevel'], { tolerate: true });
+  const branch = git(['symbolic-ref', '--quiet', 'HEAD'], { tolerate: true });
+  return top.status === 0 && top.out === fs.realpathSync(worktree)
+    && branch.status === 0 && branch.out === `refs/heads/${t.branch}`;
+}
+
+function requireExactCheckout() {
+  const head = git(['rev-parse', '--verify', 'HEAD^{commit}'], { tolerate: true });
+  if (!hasExpectedCheckout() || head.status !== 0 || head.out !== expectedHead)
+    throw new Error('the worktree head or fetched base changed since the CI repair observation, or the branch differs from the ticket');
+}
+
+function requireLiveBaseRefresh() {
+  const { normalizeOrigin } = require('./repo-resolve.cjs');
+  const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
+  const origin = root => {
+    const result = git(['remote', 'get-url', 'origin'], { tolerate: true, root });
+    return result.status === 0 ? normalizeOrigin(result.out) : null;
+  };
+  const repo = origin(worktree);
+  const board = readBoard();
+  const row = board?.[ticket];
+  const canonicalRepo = t.repo || origin(path.resolve(graphDir, '../..')) || row?.repo;
+  const currentTickets = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json'), 'utf8')).tickets;
+  if (!repo || typeof canonicalRepo !== 'string' || canonicalRepo.toLowerCase() !== repo
+      || (row?.repo && row.repo.toLowerCase() !== repo) || boardPr(ticket, board) !== expectedPr
+      || JSON.stringify(currentTickets?.[ticket]) !== JSON.stringify(t)
+      || !ciRefreshMatchesGraph(ticket, base, currentTickets, board)) {
+    throw new Error('exact base refresh cannot verify the ticket PR, graph base and origin repository');
+  }
+  const result = spawnSync('gh', ['pr', 'view', String(expectedPr), '--repo', 'github.com/' + repo, '--json',
+    'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
+    cwd: worktree, encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024,
+  });
+  let live;
+  try { if (result.status === 0 && !result.error) live = JSON.parse(result.stdout); } catch {}
+  if (live?.number !== expectedPr || live.state !== 'OPEN' || live.isCrossRepository !== false
+      || live.headRefName !== t.branch || live.headRefOid !== expectedHead
+      || live.baseRefName !== base || live.baseRefOid !== expectedBase) {
+    throw new Error('the live PR head or base changed or could not be verified; resync before merging');
+  }
+}
+
+function fetchExactBase(tracking) {
+  const remoteRef = `refs/heads/${base}`;
+  if (git(['check-ref-format', remoteRef], { tolerate: true }).status !== 0) throw new Error('the expected base branch is invalid');
+  requireExactCheckout();
+  requireLiveBaseRefresh();
+  const previous = git(['rev-parse', '--verify', '--quiet', tracking], { tolerate: true });
+  const old = previous.status === 0 && fullOid.test(previous.out) ? previous.out
+    : previous.status === 1 && !previous.raw && !previous.err ? '0'.repeat(expectedBase.length) : null;
+  if (!old) throw new Error('cannot establish the exact tracking ref before fetch');
+  // @invariant: the fetch cannot change a shared tracking ref before the branch and live PR agree.
+  const staged = `refs/shipyard/ci-base-refresh/${randomUUID()}`;
+  try {
+    const fetched = git(['-c', 'fetch.bundleURI=', 'fetch', '--no-tags', '--no-prune', '--no-prune-tags', '--refmap=',
+      '--no-write-fetch-head', '--no-auto-maintenance', '--no-write-commit-graph', '--no-recurse-submodules',
+      'origin', `${remoteRef}:${staged}`], { tolerate: true });
+    if (fetched.status !== 0) throw new Error(`fetch failed; refusing cached origin refs before merge: ${fetched.err || fetched.out}`);
+    const object = git(['rev-parse', '--verify', `${staged}^{commit}`], { tolerate: true });
+    if (object.status !== 0 || object.out !== expectedBase)
+      throw new Error('the fetched base changed since the CI repair observation');
+    requireLiveBaseRefresh();
+    requireExactCheckout();
+    const updated = git(['update-ref', '--no-deref', tracking, expectedBase, old], { tolerate: true });
+    if (updated.status !== 0) throw new Error('the shared tracking ref moved during the exact base fetch');
+  } finally {
+    if (git(['update-ref', '--no-deref', '-d', staged], { tolerate: true }).status !== 0)
+      throw new Error('the private base fetch ref could not be retired');
+  }
 }
 
 function carryVerdict() {
@@ -221,8 +309,9 @@ const carryLine = (c) => (c.carried
     + 'CI still re-runs — a green is measured against a base.'
   : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
-if (exact && (!hasExpectedBranch() || git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== expectedHead)) {
-  fail('the worktree head or branch changed while preparing the exact base merge');
+if (exact) {
+  try { requireLiveBaseRefresh(); requireExactCheckout(); }
+  catch (error) { fail(error.message); }
 }
 const merge = git(['merge', '--no-edit', exact ? preMergeBase : baseRef], { tolerate: true });
 if (merge.status === 0) {
@@ -247,8 +336,8 @@ const conflicted = nulPaths(git(['diff', '--name-only', '-z', '--diff-filter=U']
 if (!conflicted.length) {
   const refuse = reason => fail(`git merge failed but reported no conflicted paths — not guessing: ${reason}\n${merge.err || merge.out}`);
   if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-      || resolveBaseRef(worktree, base) !== baseRef
-      || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase)
+      || (!exact && resolveBaseRef(worktree, base) !== baseRef)
+      || git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out !== preMergeBase)
     refuse('merge pins changed');
   const mergeHeadPath = git(['rev-parse', '--git-path', 'MERGE_HEAD']).out;
   let pending;
@@ -265,8 +354,8 @@ if (!conflicted.length) {
   const paths = nulPaths(git(['diff', '--no-renames', '--name-only', '-z', automatic, index, '--']));
   if (!paths.length || !paths.every(owns)) refuse('missing or unowned AUTO_MERGE resolution paths');
   if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-      || resolveBaseRef(worktree, base) !== baseRef
-      || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase
+      || (!exact && resolveBaseRef(worktree, base) !== baseRef)
+      || git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out !== preMergeBase
       || git(['write-tree']).out !== preMergeTree
       || fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8') !== `${preMergeBase}\n`)
     refuse('merge evidence moved before commit');
@@ -301,7 +390,7 @@ for (const p of conflicted) {
   // add/add, where `--theirs` has no stage to read; a path the base deleted is
   // removed instead, which is the same rule applied to a file that no longer
   // exists there.
-  const co = git(['checkout', baseRef, '--', p], { tolerate: true });
+  const co = git(['checkout', exact ? preMergeBase : baseRef, '--', p], { tolerate: true });
   if (co.status === 0) { git(['add', '--', p], { tolerate: true }); taken.push(p); continue; }
   const rm = git(['rm', '-q', '--', p], { tolerate: true });
   if (rm.status === 0) { taken.push(p); continue; }

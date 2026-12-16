@@ -852,6 +852,27 @@ function baseMergeDuty(item, moved, base) {
   item.why = baseMergeWhy(moved, base);
 }
 
+function codexCiBase(ticket, s, base, repo) {
+  const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
+  if (!ciRefreshMatchesGraph(ticket, base, tickets, state)) return null;
+  const oid = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+  const view = gh(['pr', 'view', String(s.pr), ...repoArg(repo), '--json',
+    'number,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeStateStatus,isCrossRepository'], { tolerate: true });
+  let live;
+  try { live = JSON.parse(view); } catch { return null; }
+  if (!live || live.number !== s.pr || live.state !== 'OPEN' || live.isCrossRepository !== false
+      || !base || live.baseRefName !== base || !s.branch || live.headRefName !== s.branch
+      || !oid.test(live.headRefOid || '') || !oid.test(live.baseRefOid || '')
+      || (s.head_sha && s.head_sha !== live.headRefOid)) return null;
+  const mergeState = live.mergeStateStatus;
+  const moved = baseMoved({ merge_state: mergeState });
+  const pin = { pr: live.number, base: live.baseRefName, head: live.headRefOid, base_head: live.baseRefOid };
+  if (moved) return { moved, pin };
+  const behind = behindBy(pin.base_head, pin.head, repo);
+  if (!Number.isSafeInteger(behind) || behind < 0) return null;
+  return { moved: baseMoved({ merge_state: mergeState, behind_by: behind }), pin };
+}
+
 function dutyItems() {
   const items = [];
   for (const [id, s] of Object.entries(state)) {
@@ -895,10 +916,17 @@ function dutyItems() {
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
     } else if ((c.failing || 0) > 0) {
       // @invariant: a Codex CI repair requires the current base to be incorporated.
-      const currentBase = runtime === 'codex' ? baseCheck(s, s.repo || null, true) : null;
-      if (currentBase?.moved) {
+      const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null) : null;
+      if (runtime === 'codex' && !currentBase) {
+        item.base_check = 'unknown';
+        item.action = 'wait-ci';
+        item.why = 'the live PR head or base differs or could not be verified; resync before selecting a repair';
+      } else if (currentBase?.moved) {
         item.base_check = 'stale';
-        baseMergeDuty(item, currentBase.moved, base);
+        item.action = 'base-merge';
+        if (currentBase.moved.behind !== null) item.behind_by = currentBase.moved.behind;
+        item.base_refresh = currentBase.pin;
+        item.why = 'the live PR base needs an update; use the pinned CI base refresh for this PR';
       } else {
         item.action = 'ci-fix';
         item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;

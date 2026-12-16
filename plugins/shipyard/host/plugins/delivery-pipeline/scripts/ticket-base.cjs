@@ -126,6 +126,21 @@ function resolveTicketBase({ ticket, requestedBase, graph, state }) {
   return board.base;
 }
 
+function ciRefreshMatchesGraph(ticket, base, tickets, state) {
+  const rows = object(state?.tickets) ? state.tickets : state;
+  const row = tickets[ticket];
+  const board = rows?.[ticket];
+  if (!row?.branch || board?.branch !== row.branch || !nonEmpty(row.pr_base)
+      || (board.pr_base || board.base) !== base || (board.base && board.base !== base)) return false;
+  if (!row.primary_parent) return rootTicketBase(row, board) === base;
+  const parent = tickets[row.primary_parent];
+  if (!parent || repoOf(parent) !== repoOf(row) || String(parent.phase) !== String(row.phase)) return false;
+  try {
+    const compatible = board.base ? rows : { ...rows, [ticket]: { ...board, base } };
+    return resolveTicketBase({ ticket, requestedBase: base, graph: { tickets }, state: compatible }) === base;
+  } catch { return false; }
+}
+
 function readJson(file, label) {
   let stat;
   try { stat = fs.lstatSync(file); }
@@ -183,4 +198,4 @@ function cli() {
 
 if (require.main === module) cli();
 
-module.exports = { resolveTicketBase, retiredEpicProof, retiredEpicBase, mergedParentBase, rootTicketBase, MAX_BYTES };
+module.exports = { resolveTicketBase, ciRefreshMatchesGraph, retiredEpicProof, retiredEpicBase, mergedParentBase, rootTicketBase, MAX_BYTES };

@@ -198,11 +198,15 @@ The host obtains the exact job log and derives the verdict and predecessor.
 Follow its `ci_outcome` for quarantine, a single observed rerun, PLAN defect or
 human escalation. On `base_refresh`, verify the exact PR head, base ref and base
 object and pass `ci_outcome.base` as `--base`, `ci_outcome.head` as
-`--expect-head`, and `ci_outcome.base_head` as `--expect-base-oid` to the
-guarded `base-merge.cjs` action. It checks both OIDs after fetching. Keep
+`--expect-head`, `ci_outcome.pr` as `--expect-pr`, and `ci_outcome.base_head`
+as `--expect-base-oid` to the guarded `base-merge.cjs` action. It checks the
+live PR before fetching and rechecks it before updating the shared tracking
+ref. Mechanical conflict resolution uses the verified base object. Keep
 conflicts or changed refs on hold. Resync and wait for fresh exact-head checks before
 selecting another repair. A `sentinel.cjs duty --runtime codex` pass offers a proven stale base
-as `base-merge` even while checks are red.
+as `base-merge` even while checks are red. Use its `base_refresh` fields with
+the same guarded command. Resync if the live PR differs from the delivery
+board or cannot be verified.
 Record the rerun outcome with the returned head and signature.
 Use a fresh locator after a red rerun. Hold missing, ambiguous or unknown
 observations, repeated selectors and uncertain publication. Resume the original
@@ -314,6 +318,15 @@ base that no longer exists, so `duty` puts this AHEAD of unresolved threads and
 of a still-running CI — a thread answered now is answered against the wrong diff.
 No agent and no model: run the script in the ticket's worktree yourself, then
 push and go to 1.
+
+When the duty includes `base_refresh`, use its four values in the pinned command:
+
+```bash
+node "$SHIPYARD_ROOT/scripts/base-merge.cjs" <T> --worktree <worktree> --base <base> \
+  --expect-pr <pr> --expect-head <head> --expect-base-oid <base_head>
+```
+
+For base-merge duties without `base_refresh`:
 
 ```bash
 node $SHIPYARD_ROOT/scripts/base-merge.cjs <T> --worktree <worktree> --base <base ref>
