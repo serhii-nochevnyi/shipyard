@@ -709,6 +709,7 @@ function finalizeCandidate(candidate, stateRoot, key, options) {
     caseOnlyRenames: candidate.case_only_renames || [],
     graphDir: candidate.graph_dir || options.graphDir,
     verificationEvidenceDigest: candidate.verification.evidence_digest,
+    requireRawAncestry: candidate.expected_role === 'ci-fix',
   });
   const artifact = signedArtifact(candidate.worktree, candidate, committed);
   atomicWrite(finalizationFile(stateRoot, candidate.candidate_id), JSON.stringify(seal({
@@ -2969,11 +2970,7 @@ function pinCiBase(options, selector, subject, prior) {
 function proveCiBase(options, selector, subject, prior) {
   const recheck = pinCiBase(options, selector, subject, prior);
   recheck();
-  let incorporated;
-  try {
-    git(subject.worktree, ['--no-replace-objects', 'merge-base', '--is-ancestor', subject.base_head, subject.head]);
-    incorporated = true;
-  } catch { incorporated = false; }
+  const incorporated = connectsToRawCiHead(subject.worktree, subject.base_head, subject.head);
   return { incorporated, recheck };
 }
 
@@ -3075,6 +3072,7 @@ function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
         fail('CI_PREDECESSOR_INVALID', 'CI journal changed during repair verification');
       if (canonical(ciConfiguration(options, selector)) !== canonical(config))
         fail('CI_PREDECESSOR_INVALID', 'CI policy configuration changed during repair verification');
+      (options.controller || runtimeHost.controller)?.assertOwner(scope.run_id);
     };
   };
   const recheck = readProof();
@@ -3833,7 +3831,11 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
     const plan = planSnapshot(graph.file, graph.snapshot.row);
     const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}']);
     const advancedHead = head !== candidate.expected_head;
-    if (plan.sha256 === candidate.plan_sha256 && !advancedHead) return null;
+    const updatedPlan = plan.sha256 !== candidate.plan_sha256;
+    const currentSelector = { ...selector, expected_head: head, plan_sha256: plan.sha256 };
+    const current = ciContext.readCodexScope(currentSelector, options);
+    const changedBase = current.base !== subject.base || current.base_head !== subject.base_head;
+    if (!updatedPlan && !advancedHead && !changedBase) return null;
 
     const assertCustody = () => {
       if (reservation.stage !== 'accepted' || recorder.isConsumed(candidate.dispatch_id)
@@ -3843,16 +3845,14 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
         throw pending('original receipt, journal, signing or publication custody changed');
     };
     assertCustody();
-    const currentSelector = { ...selector, expected_head: head, plan_sha256: plan.sha256 };
     const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
     hostVerification.assignPlan(plan.text, allowList);
     pinnedVerification(options, root, plan, allowList);
-    const current = ciContext.readCodexScope(currentSelector, options);
     if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'graph_dir']
       .some(field => current[field] !== subject[field])
         || current.head !== head || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
-        || (advancedHead && (!connectsToRawCiHead(root, candidate.expected_head, head)
-          || !connectsToRawCiHead(root, current.base_head, head)))
+        || (advancedHead && !connectsToRawCiHead(root, candidate.expected_head, head))
+        || ((advancedHead || !updatedPlan) && !connectsToRawCiHead(root, current.base_head, head))
         || current.base === subject.base && !connectsToRawCiHead(root, subject.base_head, current.base_head)) {
       throw pending('current verification subject or base ancestry is unverified');
     }
@@ -4286,14 +4286,19 @@ function createCodexDeliveryHost(options = {}) {
                 combined_prompt_sha256: sha256(instructions + '\n\n' + launchContext.prompt.trim()),
                 instructions_sha256: sha256(instructions), agent_file_digest: selection.agent_file_digest,
                 native_home: path.resolve(resolveCodexHome({ scriptDir: __dirname, env: options.env || process.env })) });
-              ciDispatch.begin();
-              ciNativeStarted = true;
               const stopped = () => {
                 ciDispatch.update({ stage: 'stopped', native_stopped: true });
                 ciNativeStopped = true;
               };
               return Promise.resolve(runtimeHost.launchStatic(selection, { ...launchContext,
-                onProcessSpawned(pid) { ciDispatch.update({ child_pid: pid }); },
+                onBeforeProcessSpawn() {
+                  ciDispatch.begin();
+                  ciNativeStarted = true;
+                },
+                onProcessSpawned(pid) {
+                  if (!ciNativeStarted) fail('CI_PREDECESSOR_INVALID', 'native spawn has no protected CI reservation');
+                  ciDispatch.update({ child_pid: pid });
+                },
                 onCompleted(completed) {
                   if (ciCompleted) fail('INVALID_RESULT', 'CI repair completed twice');
                   stopped();

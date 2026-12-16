@@ -1263,6 +1263,7 @@ function createCodexCliLauncher(options = {}) {
     };
     const stdout = [], stderr = [];
     try {
+    launchOptions.onBeforeProcessSpawn?.();
     try {
       child = spawnImpl(executable, args, {
         cwd: scope.worktree,
@@ -1616,6 +1617,7 @@ function createCodexRuntimeHost(options = {}) {
         review_prepared: input.review_prepared,
         sandbox_mode: selection.sandbox_mode || input.sandbox_mode,
         gsd_role: input.gsd_role,
+        onBeforeProcessSpawn: input.onBeforeProcessSpawn,
         onProcessSpawned: input.onProcessSpawned,
         onSessionStarted: input.onSessionStarted,
         onNativeCompleted: input.onNativeCompleted,
