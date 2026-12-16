@@ -541,6 +541,24 @@ function removeGitOwner(paths) {
   fs.rmSync(retired, { recursive: true });
 }
 
+function abandonedGitOwner(lock, generation) {
+  const owner = lock?.owner;
+  const active = generation.mode === 'active';
+  return owner?.protocol === (active ? GIT_PROTOCOL : LEGACY_COMPATIBILITY)
+    && owner.generation === (active ? generation.generation : null)
+    && owner.quiescent === false && /^[0-9a-f]{64}$/.test(owner.token || '')
+    && Number.isSafeInteger(owner.pid) && owner.pid > 1
+    && Number.isSafeInteger(owner.group) && owner.group > 1 && owner.group !== owner.pid
+    && processAbsent(owner.pid) && processAbsent(owner.group) && processAbsent(-owner.group);
+}
+
+// @invariant: the control latch serializes the final lock identity check with acquisition and release.
+function retireGitLock(paths, lock) {
+  if (gitLockSnapshot(paths)?.identity !== lock.identity) return false;
+  removeGitOwner(paths);
+  return true;
+}
+
 function processAbsent(id) {
   if (!Number.isSafeInteger(id) || id === 0 || id === -1) return false;
   try { process.kill(id, 0); }
@@ -548,18 +566,31 @@ function processAbsent(id) {
   return false;
 }
 
-function gitGuardStatus(repo) {
+function gitGuardStatus(repo, { recoverAbandoned = false, expectedLock } = {}) {
   const paths = gitPaths(repo);
-  return withGitLatch(paths, () => ({
-    common: paths.common, ...readGitGeneration(paths), lock: gitLockSnapshot(paths),
-  }));
+  return withGitLatch(paths, () => {
+    const generation = readGitGeneration(paths);
+    let lock = gitLockSnapshot(paths);
+    if (recoverAbandoned && generation.mode !== 'migrating'
+        && (expectedLock === undefined || lock?.identity === expectedLock) && abandonedGitOwner(lock, generation)) {
+      if (retireGitLock(paths, lock)) lock = null;
+      else throw gitHold('the Git lock changed during recovery');
+    }
+    return { common: paths.common, ...generation, lock };
+  });
 }
 
 function transitionGitGuard(repo, verify) {
   const paths = gitPaths(repo);
   return withGitLatch(paths, () => {
     const current = readGitGeneration(paths);
-    if (current.mode === 'active') return current;
+    if (current.mode === 'active') {
+      const lock = gitLockSnapshot(paths);
+      if (abandonedGitOwner(lock, current) && !retireGitLock(paths, lock)) {
+        throw gitHold('the Git lock changed during recovery');
+      }
+      return current;
+    }
     const generation = current.generation || nonce();
     const marker = { protocol: GIT_PROTOCOL, common: paths.common, generation, mode: 'migrating' };
     writeAtomic(paths.generation, JSON.stringify(marker));
@@ -569,7 +600,7 @@ function transitionGitGuard(repo, verify) {
       writeAtomic(paths.generation, JSON.stringify(held));
       return held;
     };
-    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true) {
+    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true && !abandonedGitOwner(lock, current)) {
       return hold('a guarded command has no quiescence receipt');
     }
     let observed;
@@ -592,10 +623,12 @@ function transitionGitGuard(repo, verify) {
             && (!Number.isSafeInteger(lock.owner.pid) || !processAbsent(lock.owner.pid)))) {
       return hold('a legacy writer or descendant may still act');
     }
-    if ((gitLockSnapshot(paths)?.identity ?? null) !== (lock?.identity ?? null)) {
+    if (supervisedGitOwner(lock?.owner) && lock.owner.quiescent !== true && !abandonedGitOwner(lock, current)) {
+      return hold('the guarded supervisor or worker group may still act');
+    }
+    if (lock ? !retireGitLock(paths, lock) : gitLockSnapshot(paths)) {
       return hold('the legacy lock changed during verification');
     }
-    if (lock) removeGitOwner(paths);
     const verification = hash(JSON.stringify({
       lock: observed.legacyLock, processes: observed.processes.map(({ pid, pgid }) => ({ pid, pgid })),
     }));
@@ -619,9 +652,9 @@ async function acquireGitOwner(paths, owner, cancelled) {
         }
         const current = gitLockSnapshot(paths);
         if (current) {
-          if (generation.mode !== 'active' || current.owner?.protocol !== GIT_PROTOCOL || current.owner.quiescent !== true
-              || current.owner.generation !== generation.generation) return false;
-          removeGitOwner(paths);
+          const receipted = generation.mode === 'active' && current.owner?.protocol === GIT_PROTOCOL
+            && current.owner.quiescent === true && current.owner.generation === generation.generation;
+          if ((!receipted && !abandonedGitOwner(current, generation)) || !retireGitLock(paths, current)) return false;
         }
         owner.protocol = generation.mode === 'active' ? GIT_PROTOCOL : LEGACY_COMPATIBILITY;
         owner.generation = generation.generation;

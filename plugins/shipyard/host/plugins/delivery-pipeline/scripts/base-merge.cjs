@@ -221,7 +221,7 @@ async function gitLifetime(repo, operation, callback) {
   }
 }
 
-function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false } = {}) {
+function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false, architecture } = {}) {
   const epic = controller.readEpic(bindEpic({ graphDir: owner.graph_dir, phase: owner.phase }));
   const entry = epic?.checkpoint.recovery.admission?.attempts[id];
   const { local, claim } = controller.readEffect(owner, id);
@@ -229,6 +229,14 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   const marker = shared.protections[epicKey(owner)];
   const parent = entry?.parent && epic.checkpoint.recovery.admission.attempts[entry.parent];
   const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
+  const native = entry?.native_dispatch;
+  const completedReview = architecture && entry?.kind === 'duty' && entry.status === 'settled' && claim?.status === 'settled'
+    && claim.settlement?.disposition === 'applied' && native?.quiescent === true
+    && /^[a-f0-9]{64}$/.test(native.receipt_digest || '') && /^[a-f0-9]{64}$/.test(native.result_digest || '')
+    && claim.settlement.evidence?.receipt_digest === native.receipt_digest
+    && native.dispatch_id === architecture.dispatch_id
+    && (!native.architecture_status || native.architecture_status.dispatch_id === architecture.dispatch_id
+      && (!architecture.base_tree || native.architecture_status.base_tree === architecture.base_tree));
   requireFact(epic?.owner.epoch === owner.epoch && epic.owner.lease_id === owner.lease_id
     && epic.owner.expires_at > Date.now() && marker?.epoch === owner.epoch && marker.lease_id === owner.lease_id
     && (admission.guardOwnerMode(epic, owner, marker) || historical && marker.mode === epic.mode && !epic.requested_mode)
@@ -239,7 +247,8 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
       && resource.value === subject.pr)
     && (!subject.worktree || claim.resources.some(resource => resource.repository === entry.member?.repository
       && resource.kind === 'worktree' && resource.value === subject.worktree))
-    && (historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
+    && (architecture ? completedReview && claim.epoch === owner.epoch && claim.lease_id === owner.lease_id
+      : historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
       && (!entry.parent || parent?.kind === 'guard' && parentClaim?.fingerprint === parent.fingerprint
         && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
         && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
@@ -250,7 +259,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   return { entry, claim, mode: epic.mode };
 }
 
-function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allowPostPush = false }) {
+function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allowPostPush = false, architecture }) {
   const controller = createRunController();
   const live = livePull(cwd, repo, pr);
   const subject = { repo, pr, branch: live.head.ref, base: live.base.ref, baseOid: live.base.sha };
@@ -273,20 +282,19 @@ function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allow
   const graph = fs.realpathSync(graphDir);
   requireFact(!selected.protection || graph === selected.protection.identity.graph_dir, 'the duty graph does not own the actual PR');
   const owner = controller.attachEpic(graph, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
-  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush });
-  const get = () => {
+  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush, architecture });
+  const get = (current = live) => {
     const found = row();
-    if (found.mode === 'legacy') {
+    if (found.mode === 'legacy' || architecture) {
       controller.assertPrEffectOwner(owner, bindRemotePrTarget({ repo, number: pr, ticket, branch: subject.branch,
-        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: [subject.base] }));
+        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: found.mode === 'legacy' ? [subject.base] : [] }));
     } else {
-      requireFact(selected.status === 'protected', 'the duty has no protected PR target');
+      requireFact(lookup(current).status === 'protected', 'the duty has no protected PR target');
     }
     return found;
   };
   const check = () => {
-    reload();
-    const row = get();
+    const row = get(reload());
     requireFact(head === undefined || head === live.head.sha, 'the journal head differs from the live duty head');
     if (!allowPostPush) {
       requireFact(row.entry.member.head_oid === live.head.sha, 'the member duty head moved');
@@ -481,27 +489,32 @@ async function main(argv) {
         || item.kind === 'ref' && [`refs/heads/${branch}`, `refs/heads/${branchBase}`].includes(item.value)))),
     'the shared checkout origin differs from the protected target');
     if (prePr) {
-      requireFact(owner && repo.slug && protection.status === 'protected' && branch === t.branch,
-        'publication repair requires the current epic owner and canonical ticket checkout');
+      requireFact(repo.slug && protection.status === (owner ? 'protected' : 'legacy') && branch === t.branch,
+        'publication repair requires the authorized repository and canonical ticket checkout');
       selector = opts['publish-intent'];
-      publishDetails = controller.readPublishRepair(owner, selector, subjectForPublish);
-      const epic = controller.assertTargetOwner(owner, bindEffectTarget({ worktree, ticket, branch,
-        managedWorktree: worktree, relatedBranches: [branchBase] }));
-      const attempt = epic.checkpoint.recovery.admission?.attempts[publishDetails.attempt];
-      requireFact(selector === 'publish-' + publishDetails.attempt && attempt?.kind === 'successor'
-        && attempt.ticket === ticket && attempt.worktree === worktree && attempt.checkout?.common === repo.common
-        && attempt.repository === repo.repository && attempt.branch === publishDetails.initial_ref
-        && publishDetails.initial_ref === `refs/heads/${branch}` && attempt.epoch === publishDetails.owner_epoch
-        && publishDetails.graph_dir === graph && publishDetails.phase === owner.phase && publishDetails.repository === repo.repository
+      const phase = Number(/^\d+/.exec(String(t.phase))?.[0]);
+      scope ??= bindEpic({ graphDir: graph, phase, membership: [ticket] });
+      publishDetails = controller.readPublishRepair(owner || scope, selector, subjectForPublish);
+      requireFact(publishDetails.initial_ref === `refs/heads/${branch}`
+        && publishDetails.graph_dir === graph && publishDetails.phase === phase && publishDetails.repository === repo.repository
         && publishDetails.common === repo.common && publishDetails.repo.toLowerCase() === repo.slug.toLowerCase()
         && publishDetails.fallback === true && t.primary_parent && t.epic === branchBase
         && publishDetails.base_ref === tracking && OID.test(publishDetails.base_oid)
-        && OID.test(publishDetails.initial_head), 'publication repair target does not match the reserved dispatch and fallback');
-      const plan = fs.realpathSync(publishDetails.plan_path);
-      requireFact(plan === publishDetails.plan_path && typeof (t.plan || t.file) === 'string'
-        && path.resolve(graph, '../..', t.plan || t.file) === plan
-        && crypto.createHash('sha256').update(fs.readFileSync(plan)).digest('hex') === attempt.plan,
-      'publication repair dispatch PLAN moved');
+        && OID.test(publishDetails.initial_head), 'publication repair target does not match the reserved checkout and fallback');
+      if (owner) {
+        const epic = controller.assertTargetOwner(owner, bindEffectTarget({ worktree, ticket, branch,
+          managedWorktree: worktree, relatedBranches: [branchBase] }));
+        const attempt = epic.checkpoint.recovery.admission?.attempts[publishDetails.attempt];
+        requireFact(selector === 'publish-' + publishDetails.attempt && attempt?.kind === 'successor'
+          && attempt.ticket === ticket && attempt.worktree === worktree && attempt.checkout?.common === repo.common
+          && attempt.repository === repo.repository && attempt.branch === publishDetails.initial_ref
+          && attempt.epoch === publishDetails.owner_epoch, 'publication repair target does not match the reserved dispatch');
+        const plan = fs.realpathSync(publishDetails.plan_path);
+        requireFact(plan === publishDetails.plan_path && typeof (t.plan || t.file) === 'string'
+          && path.resolve(graph, '../..', t.plan || t.file) === plan
+          && crypto.createHash('sha256').update(fs.readFileSync(plan)).digest('hex') === attempt.plan,
+        'publication repair dispatch PLAN moved');
+      }
       initial = publishDetails.initial_head;
       expectedBase = publishDetails.base_oid;
     } else {
@@ -630,7 +643,7 @@ async function main(argv) {
         'the repair reservation lease changed');
       requireFact(!mutation || current.epoch === owner.epoch || receipt?.adopted_epoch === owner.epoch || prePr,
         'the repair requires reconciliation in the current owner epoch');
-    } else {
+    } else if (!prePr) {
       requireFact(!Object.values(createRepositoryEffectStore().read().protections).some(marker =>
         marker.targets.some(item => current.resources.some(target => resourceKey(item) === resourceKey(target)))),
       'the legacy repair target became protected');
@@ -638,8 +651,15 @@ async function main(argv) {
     refAuthority(repo, branchBase, owner, intentKey(current.identity, selector));
     requireFact(remoteOid(repo, branchBase, env) === expectedBase, 'the remote base moved before repair');
     if (prePr) {
-      controller.readPublishRepair(owner, selector, subjectForPublish);
-      verifyFallback(graph, owner, controller, publishDetails, t, worktree);
+      controller.readPublishRepair(owner || scope, selector, subjectForPublish);
+      if (owner) verifyFallback(graph, owner, controller, publishDetails, t, worktree);
+      else {
+        const live = readBoard(graph)[ticket];
+        const row = loadTickets(argv, worktree, 'base-merge').tickets[ticket];
+        requireFact(digest(row || null) === publishDetails.graph_digest
+          && live?.base === base && (live.base_oid == null || live.base_oid === expectedBase),
+          'the legacy publication fallback base moved');
+      }
       verifyNoPr(graph, repo, publishDetails);
     } else {
       if (dutyEntry) {
@@ -726,11 +746,11 @@ async function main(argv) {
       clean();
       const actual = head();
       if (actual === initial && !ancestor(expectedBase, actual)) {
-        controller.recordPublishRepair(owner, selector, subjectForPublish, { disposition: 'not_applied', head: initial, base: expectedBase });
+        controller.recordPublishRepair(owner || scope, selector, subjectForPublish, { disposition: 'not_applied', head: initial, base: expectedBase });
         return;
       }
       proveResult(actual);
-      controller.recordPublishRepair(owner, selector, subjectForPublish, { disposition: 'applied', head: actual, base: expectedBase });
+      controller.recordPublishRepair(owner || scope, selector, subjectForPublish, { disposition: 'applied', head: actual, base: expectedBase });
       return;
     }
     if (opts.stage === 'reconcile' || opts.stage === 'publish') {
@@ -824,7 +844,7 @@ async function main(argv) {
       };
       authorize();
       if (guarded) {
-        if (prePr) controller.recordPublishRepairProgress(owner, selector, subjectForPublish,
+        if (prePr) controller.recordPublishRepairProgress(owner || scope, selector, subjectForPublish,
           { mutation_started: true, ...(stage === 'fetch' ? {} : { head: initial }) });
         saveReceipt({ substage: stage, ...(stage === 'merge' ? { merge_started: true } : {}) });
       }
@@ -839,7 +859,7 @@ async function main(argv) {
       const actual = head();
       proveResult(actual);
       saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out });
-      if (prePr) controller.recordPublishRepair(owner, selector, subjectForPublish,
+      if (prePr) controller.recordPublishRepair(owner || scope, selector, subjectForPublish,
         { disposition: 'applied', head: actual, base: expectedBase });
       return { head: actual, effect: selector };
     };

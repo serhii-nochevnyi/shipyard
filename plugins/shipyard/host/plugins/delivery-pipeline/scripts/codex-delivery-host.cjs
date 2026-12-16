@@ -3871,7 +3871,7 @@ function createCodexDeliveryHost(options = {}) {
       if (request.role === 'arch-review') {
         const verdict = archReviewContext.finish(options.archReviewContext, result, runtimeHost.recorder);
         if (epic) {
-          epic.liveRepair();
+          require('./gate-trailer.cjs').recordArchitectureCompletion(epic, verdict.result, verdict.dispatch.dispatch_id);
           require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
           epic.complete(verdict);
         }

@@ -164,6 +164,12 @@ function gateWhy(gate, headSha) {
 
 const STATUS_CONTEXT = 'merge-gate';
 const STATUS_MAX = 140;
+
+function githubEnvironment() {
+  const env = { ...process.env, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
+  return env;
+}
 const apiBase = (repo) => (repo ? `repos/${repo}` : 'repos/{owner}/{repo}');
 
 // @contract: a merge-gate status is a verdict about the sha it sits on, so head= is that sha.
@@ -179,7 +185,7 @@ function readGate({ repo, sha, body, cwd } = {}) {
   const head = normSha(sha);
   if (!head) return parseGate(body);
   const r = spawnSync('gh', ['api', `${apiBase(repo)}/commits/${head}/statuses`],
-    { encoding: 'utf8', ...(cwd ? { cwd } : {}) });
+    { encoding: 'utf8', env: githubEnvironment(), ...(cwd ? { cwd } : {}) });
   let rows = null;
   if (r.status === 0) {
     try { rows = JSON.parse(r.stdout); } catch { rows = null; }
@@ -189,7 +195,19 @@ function readGate({ repo, sha, body, cwd } = {}) {
   return newest ? gateFromStatus(newest, head) : parseGate(body);
 }
 
-async function postGate({ authority, description, cwd, duty, graphDir }) {
+function recordArchitectureCompletion(epic, result, dispatchId) {
+  const member = epic.liveRepair();
+  if (result.verdict !== 'conform') return;
+  const { requireFact } = require('./base-merge.cjs');
+  requireFact(result.pr === member.pr && result.head === member.head_oid && TREE_SHA.test(result.base_tree)
+    && dispatchId === epic.dispatchId, 'the authenticated architecture result differs from the native duty');
+  epic.fence(['native'], entry => {
+    requireFact(entry.native_dispatch?.dispatch_id === dispatchId, 'the native architecture dispatch changed');
+    entry.native_dispatch.architecture_status = { dispatch_id: dispatchId, base_tree: result.base_tree };
+  });
+}
+
+async function postGate({ authority, description, cwd, duty, graphDir, review, verifyReview }) {
   if (description.length > STATUS_MAX) {
     throw new Error(`the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}`);
   }
@@ -200,14 +218,18 @@ async function postGate({ authority, description, cwd, duty, graphDir }) {
   const { ghProbe, requireFact } = require('./base-merge.cjs');
   const args = ['api', `repos/${repo}/statuses/${head}`, '-f', 'state=success',
     '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`];
+  const targetUrl = owner ? `https://github.com/${repo}/pull/${subject.pr}/commits/${head}?`
+    + new URLSearchParams({ shipyard_review: review.dispatch_id, base: subject.baseOid }) : null;
+  if (targetUrl) args.push('-f', `target_url=${targetUrl}`);
   const observe = () => {
     const rows = JSON.parse(ghProbe(cwd, ['api', `repos/${repo}/commits/${head}/statuses`]));
     requireFact(Array.isArray(rows) && rows.every(row => typeof row?.context === 'string'), 'current status evidence is unreadable');
     return rows.find(row => row.context === STATUS_CONTEXT);
   };
-  const matches = row => row?.state === 'success' && row.description === description;
+  const matches = row => row?.state === 'success' && row.description === description && (!targetUrl || row.target_url === targetUrl);
   const before = observe();
   authority.check();
+  verifyReview();
   if (!owner) {
     if (matches(before)) return;
     const directory = require('./graph-dir.cjs').resolveGraphDir(graphDir ? ['--graph', graphDir] : [], cwd).dir;
@@ -228,11 +250,10 @@ async function postGate({ authority, description, cwd, duty, graphDir }) {
       head, base: subject.baseOid, details: { description, pr: subject.pr, repo, submitter_pid: process.pid,
         baseline: before?.id ?? null } });
     requireFact(granted.created, 'the prior legacy status attempt requires reconciliation');
-    const env = { ...process.env, GH_HOST: 'github.com' };
-    delete env.GH_REPO;
-    await runEffectCommand('gh', args, { cwd, env, authorize() {
+    await runEffectCommand('gh', args, { cwd, env: githubEnvironment(), authorize() {
       authority.reload();
       settlementController.assertLegacyEffect(scope, intent);
+      verifyReview();
       const latest = observe();
       requireFact(!matches(latest) && (latest?.id ?? null) === (before?.id ?? null), 'the status changed before submission');
     } });
@@ -242,10 +263,13 @@ async function postGate({ authority, description, cwd, duty, graphDir }) {
     return;
   }
 
-  const attempt = { pr: subject.pr, repo, head, base: subject.base, base_oid: subject.baseOid, description };
+  const attempt = { pr: subject.pr, repo, head, base: subject.base, base_oid: subject.baseOid, description,
+    dispatch_id: review.dispatch_id, target_url: targetUrl };
+  const eligible = (row, baseline) => matches(row) && Number.isSafeInteger(row.id) && row.id !== baseline;
   let submit = false;
+  let baseline;
   const change = fn => controller.updateEpic(owner, (checkpoint, epic) => {
-    requireFact(epic.mode === 'active',
+    requireFact(epic.mode === 'active' || epic.mode === 'legacy' && epic.restart?.stage === 'complete',
       'the current owner cannot write this architecture status');
     checkpoint.recovery.trailers ??= {};
     const previous = checkpoint.recovery.trailers[duty];
@@ -255,35 +279,45 @@ async function postGate({ authority, description, cwd, duty, graphDir }) {
   });
   change(previous => {
     requireFact(!previous?.group || !effectProcessPresent(-previous.group), 'the prior verdict writer is still live');
-    if (matches(before)) return { ...attempt, confirmed: true };
-    requireFact(!previous?.confirmed && (!previous || previous.baseline === (before?.id ?? null)),
-      'the current status differs from the reserved verdict baseline');
-    if (before) requireFact(Number.isSafeInteger(before.id), 'the prior merge-gate status has no exact identity');
     requireFact(!previous?.pid || previous.pid === process.pid || !effectProcessPresent(previous.pid),
       'the prior verdict runner is still live');
+    if (before) requireFact(Number.isSafeInteger(before.id), 'the prior merge-gate status has no exact identity');
+    baseline = previous ? previous.baseline : before?.id ?? null;
+    if (previous?.confirmed) {
+      requireFact(matches(before) && before.id === previous.status_id, 'the confirmed architecture status changed');
+      return previous;
+    }
+    if (previous && eligible(before, baseline)) return { ...attempt, baseline, confirmed: true, status_id: before.id };
+    requireFact((before?.id ?? null) === baseline, 'the current status differs from the reserved verdict baseline');
     submit = true;
-    return { ...attempt, baseline: before?.id ?? null, pid: process.pid };
+    return { ...attempt, baseline, pid: process.pid };
   });
   if (submit) {
-    const env = { ...process.env, GH_HOST: 'github.com' };
-    delete env.GH_REPO;
-    await runEffectCommand('gh', args, { cwd, env, authorize(group) {
+    await runEffectCommand('gh', args, { cwd, env: githubEnvironment(), authorize(group) {
       authority.check();
+      verifyReview();
       const last = observe();
-      requireFact(!matches(last) && (last?.id ?? null) === (before?.id ?? null), 'the status changed before submission');
+      requireFact((last?.id ?? null) === baseline, 'the status changed before submission');
       change(previous => {
         requireFact(previous?.pid === process.pid && !previous?.group, 'the verdict runner changed');
         return { ...previous, group };
       });
     } });
   }
-  requireFact(matches(observe()), 'the live status does not confirm the requested verdict');
+  const after = observe();
+  requireFact(eligible(after, baseline), 'the live status does not confirm the requested verdict');
   authority.check();
-  change(() => ({ ...attempt, confirmed: true }));
+  verifyReview();
+  change(previous => {
+    requireFact(!previous.confirmed || previous.status_id === after.id, 'the confirmed architecture status changed');
+    return { ...attempt, baseline, confirmed: true, status_id: after.id };
+  });
 }
 
 function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), graphDir, getPullRequest }) {
-  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(require('node:child_process').execFileSync('gh',
+  const { execFileSync } = require('node:child_process');
+  const execGitHub = (file, args, options) => execFileSync(file, args, { ...options, env: githubEnvironment() });
+  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(execGitHub('gh',
     ['pr', 'view', String(pr), ...(repo ? ['--repo', repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName,baseRefOid'],
     { cwd: worktreePath, encoding: 'utf8', timeout: 30000, maxBuffer: 65536 }));
   const live = read();
@@ -291,7 +325,8 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
       || !TREE_SHA.test(live.baseRefOid || '') || typeof live.baseRefName !== 'string' || typeof live.headRefName !== 'string')
     throw new Error('live current review PR identity is incomplete');
   const target = require('./architecture-target.cjs');
-  const integrationBranch = target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+  const resolveTarget = () => target.resolveIntegrationBranch({ projectRoot: worktreePath, repo, exec: execGitHub });
+  const integrationBranch = resolveTarget();
   const architecture = target.architectureTarget({ base: live.baseRefName, integrationBranch });
   if (!architecture.required) return { architecture: { ...architecture, ready: true, pr, head: live.headRefOid } };
   const directory = graphDir || require('node:path').join(worktreePath, '.planning/graph');
@@ -314,7 +349,7 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
   const fields = ['number', 'state', 'headRefName', 'headRefOid', 'baseRefName', 'baseRefOid'];
   const unchanged = fields.every(field => after[field] === live[field])
     && JSON.stringify(before) === JSON.stringify(membership())
-    && integrationBranch === target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+    && integrationBranch === resolveTarget();
   if (!unchanged) verdict = null;
   return { architecture: { ...architecture, ready: !!verdict, pr, head: live.headRefOid,
     base_commit: live.baseRefOid, verdict } };
@@ -323,6 +358,7 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
 function verifyArchitectureTarget(input) { return verifyCurrentReviews(input).architecture; }
 
 module.exports = {
+  recordArchitectureCompletion,
   verifyArchitectureTarget,
   verifyCurrentReviews,
   USAGE, CARRY_USAGE, TREE_SHA, STATUS_CONTEXT, STATUS_MAX,
@@ -518,7 +554,8 @@ if (require.main === module) {
   // The live PR: the body to rewrite and the head the verdict is about. A head
   // the writer cannot read is fatal — writing a head-less trailer would have
   // this script manufacture the very legacy shape the readers fail closed on.
-  const view = spawnSync('gh', ['pr', 'view', String(pr), ...repoArg, '--json', 'body,headRefOid,headRefName,baseRefName,baseRefOid,number,state'], { encoding: 'utf8' });
+  const view = spawnSync('gh', ['pr', 'view', String(pr), ...repoArg, '--json', 'body,headRefOid,headRefName,baseRefName,baseRefOid,number,state'],
+    { encoding: 'utf8', env: githubEnvironment() });
   if (view.status !== 0) {
     die(`gh pr view ${pr} failed: ${(view.stderr || '').trim() || `exit ${view.status}`}`);
   }
@@ -556,23 +593,34 @@ if (require.main === module) {
   const description = `arch-review=${archReview}, drift-check=${driftCheck}, `
     + `degenerate-green=${degenerateGreen}, checks=${checks}`
     + (baseTree ? `, base_tree=${normSha(baseTree)}` : '');
-  let finalReview;
-  try { finalReview = verifyArchitectureTarget({ pr, repo, graphDir: flag('graph') || undefined }); } catch (error) { die(error.message); }
-  if (!finalReview.required || !finalReview.ready || finalReview.head !== head
-      || finalReview.base_commit !== live.baseRefOid || finalReview.target !== live.baseRefName)
-    die('current architecture subject changed before admission; obtain a fresh current review');
-  const { dutyContext, ghProbe } = require('./base-merge.cjs');
+  const { dutyContext, ghProbe, gitProbe, requireFact } = require('./base-merge.cjs');
+  const review = architecture.verdict;
+  const architectureRepo = repo;
+  const verifyReview = () => {
+    const current = verifyArchitectureTarget({ pr, repo: architectureRepo, graphDir: flag('graph') || undefined });
+    requireFact(review?.authenticated === true && typeof review.dispatch_id === 'string'
+      && current.required && current.ready && current.verdict?.dispatch_id === review.dispatch_id
+      && current.head === head && current.base_commit === live.baseRefOid && current.target === live.baseRefName,
+    'current authenticated architecture review changed before publication');
+  };
   let authority;
   try {
     if (!repo) repo = JSON.parse(ghProbe(process.cwd(), ['repo', 'view', '--json', 'nameWithOwner'])).nameWithOwner;
     if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw new Error('the actual GitHub repository is unknown');
     repo = repo.toLowerCase();
+    verifyReview();
+    if (baseTree) {
+      const mergeBase = gitProbe(process.cwd(), ['merge-base', live.baseRefOid, head]).trim();
+      requireFact(gitProbe(process.cwd(), ['rev-parse', `${mergeBase}^{tree}`]).trim() === normSha(baseTree),
+        'the supplied base tree differs from the authenticated architecture review');
+    }
     authority = dutyContext({ cwd: process.cwd(), graphDir: flag('graph'), repo, pr, ticket: flag('ticket'),
-      duty: flag('duty'), kinds: new Set(['arch-review']) });
+      duty: flag('duty'), kinds: new Set(['arch-review']), head,
+      architecture: { dispatch_id: review.dispatch_id, base_tree: baseTree && normSha(baseTree) } });
   } catch (error) { die(error.message); }
   if (authority.live.head.sha !== head || authority.live.base.ref !== live.baseRefName
       || authority.live.base.sha !== live.baseRefOid) die('the verified verdict target changed');
-  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), graphDir: flag('graph') }).then(() => {
+  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), graphDir: flag('graph'), review, verifyReview }).then(() => {
     console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
   }).catch(error => die(error.message));
 

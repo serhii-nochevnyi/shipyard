@@ -441,6 +441,28 @@ function journalAuthority() {
   const candidates = markers.filter(marker => marker.identity.repository === repository || marker.identity.graph_dir === graph
     || marker.targets.some(item => item.kind === 'ticket' && item.value === ticket
       || rec.repo && item.repository === 'github:' + String(rec.repo).toLowerCase()));
+  if (event === 'reuse_scan' && rec.pr === undefined && !duty && !effect && !process.env.SHIPYARD_EPIC_BINDING
+      && (candidates.length || markers.length && graphRow)) {
+    const root = graphRow?.repo ? stateRow?.repo_resolution?.repository_root : path.resolve(graph, '../..');
+    const { repositoryAndRoot, targetMode } = require('./epic-admission.cjs');
+    let checkout;
+    try { if (root) checkout = repositoryAndRoot(root); }
+    catch (error) { if (candidates.length) throw error; }
+    const executionRepo = checkout?.repository || (graphRow?.repo && `github:${String(graphRow.repo).toLowerCase()}`);
+    if (candidates.length || markers.some(marker => marker.targets.some(item => item.repository === executionRepo))) {
+      requireFact(/^T-[A-Z0-9][A-Z0-9._-]*$/.test(ticket || '') && graphRow?.branch && stateRow?.branch === graphRow.branch
+        && ['pending', 'branched'].includes(stateRow.status) && !stateRow.pr && !stateRow.pr_binding && !stateRow.unverified_pr,
+      'reuse_scan needs an exact pre-PR ticket binding');
+      requireFact(checkout && [graphRow.repo, stateRow.repo, rec.repo].filter(Boolean)
+        .every(repo => checkout.slug && String(repo).toLowerCase() === checkout.slug.toLowerCase()),
+      'journal repository does not match the ticket');
+      requireFact(!require('./pr-ledger.cjs').readLedger(graph).entries[ticket], 'reuse_scan ticket already has a recorded PR');
+      const relatedBranches = [graphRow.epic, graphRow.pr_base, stateRow.base].filter(Boolean);
+      requireFact(targetMode(graph, ticket, graphRow, stateRow, root, { relatedBranches }) === 'legacy',
+        'reuse_scan requires a disjoint legacy ticket');
+      return null;
+    }
+  }
   if (!duty && !effect && !candidates.length && !process.env.SHIPYARD_EPIC_BINDING
       && (ticket || !DUTY_EVENTS[event] || !markers.length)) return null;
   requireFact(graphRow && ticket && Number.isSafeInteger(rec.pr) && rec.pr > 0
