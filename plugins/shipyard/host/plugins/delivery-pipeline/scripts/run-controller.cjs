@@ -573,7 +573,6 @@ function reviewRequestCanContinue(claim) {
   if (proof.complete !== undefined) return proof.complete === false;
   const retained = claim.progress?.review?.steps;
   const steps = ['coderabbit', 'request'];
-  // Older durable readbacks recorded steps without an aggregate completion flag.
   return steps.some(step => object(proof.steps[step])) && steps.some(step =>
     !object(proof.steps[step]) && !(retained?.[step]?.done === true && retained[step].result === false));
 }

@@ -311,7 +311,6 @@ function aggregateFixture(f, repo, branches, { interruptReadyReadback = false, b
     },
     run(command, args) {
       if (command === 'git' && args.includes('ls-remote')) {
-        // Observe both refs twice after review, then change the base at submission preflight.
         if (checkedRefs !== undefined && ++checkedRefs === 5) {
           afterReview();
           checkedRefs = undefined;
