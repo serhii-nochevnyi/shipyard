@@ -238,6 +238,9 @@ function finalizeDeliveryCommit(options) {
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_COMMON_DIR;
+  if (options.requireRawAncestry) Object.assign(env, {
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1',
+  });
 
   if (path.resolve(git(root, ['rev-parse', '--show-toplevel'], env).trim()) !== root) fail('worktree is not the repository root');
   const branchRef = git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim();
@@ -248,9 +251,7 @@ function finalizeDeliveryCommit(options) {
   if (base !== expectedBase) fail('base differs from expectedBase');
   let ancestor;
   try {
-    const ancestryArgs = options.requireRawAncestry ? ['--no-replace-objects', 'merge-base'] : ['merge-base'];
-    const ancestryEnv = options.requireRawAncestry ? { ...env, GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' } : env;
-    ancestor = git(root, [...ancestryArgs, base, head], ancestryEnv).trim();
+    ancestor = git(root, ['merge-base', base, head], env).trim();
   } catch {
     fail('expectedBase is not an ancestor of HEAD');
   }
