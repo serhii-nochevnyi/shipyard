@@ -746,7 +746,7 @@ function journal(rec, once = false) {
     if (once && fs.existsSync(JOURNAL) && fs.readFileSync(JOURNAL, 'utf8').split('\n').some(line => {
       try {
         const row = JSON.parse(line);
-        return row.event === rec.event && row.intent_id === rec.intent_id;
+        return row.event === rec.event && row.intent_id === rec.intent_id && !row.error;
       } catch { return false; }
     })) return;
     const append = () => fs.appendFileSync(JOURNAL, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n');
@@ -758,14 +758,17 @@ function journal(rec, once = false) {
   }, { label: 'sentinel journal' });
 }
 
-// @contract: the state lock records one request attempt per PR head before the remote call.
-function rerequestReviewOnce(ticket, pr, head, repo, live) {
-  const intentId = `review-${digest([live.repo, pr, head])}`;
+function reviewIntent({ repo, number, headRefOid }) {
+  return `review-${digest([repo.toLowerCase(), number, headRefOid])}`;
+}
+
+async function rerequestReviewOnce(ticket, pr, head, repo, live) {
+  const intentId = reviewIntent({ repo: live.repo, number: pr, headRefOid: head });
   function current() {
     const row = exactPr(live.repo, pr);
     if (row.state !== 'OPEN' || row.headRefOid !== head
         || row.headRefName !== live.headRefName || row.baseRefName !== live.baseRefName
-        || upgradedLegacy && row.baseRefOid !== live.baseRefOid) {
+        || row.baseRefOid !== live.baseRefOid) {
       throw new Error('the PR changed before review reconsideration');
     }
     return row;
@@ -775,33 +778,36 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
     return rows.map(line => JSON.parse(line)).filter(row => ['review_rerequest', 'review_rerequest_attempt'].includes(row.event)
       && row.ticket === ticket && row.pr === pr && row.head === head);
   }
+  const recordRequest = (reviewers, error) => journal({ event: 'review_rerequest', ticket, pr, head, reviewers,
+    ...(owner ? { intent_id: intentId } : {}), ...(error ? { error } : {}) }, Boolean(owner));
+  let linked = false;
   if (owner) {
     current();
     if (upgradedLegacy) effectAuthority(live, ticket);
     const existing = controller.readEffect(owner, intentId).claim;
-    if (existing?.status === 'settled') return { already: true, confirmed: true };
-    if (existing?.status === 'linked') {
-      const completed = existing.progress?.review;
-      if (!completed?.complete || !completed.result
-          || existing.submitter_pid !== process.pid && processIsPresent(existing.submitter_pid)) {
-        return { error: 'the prior review request requires reconciliation' };
+    if (existing && (existing.operation.base !== live.baseRefName
+        || existing.operation.details.base_oid && existing.operation.details.base_oid !== live.baseRefOid)) {
+      return { error: 'the existing review request names another PR base' };
+    }
+    if (existing?.status === 'settled') {
+      const { disposition, evidence } = existing.settlement;
+      if (disposition !== 'applied' || !Array.isArray(evidence.reviewers) || !evidence.reviewers.length) {
+        return { error: 'the prior review request has no verified remote result' };
       }
-      const reviewers = ['coderabbit', 'copilot'].filter(name => completed.result[name]?.requested)
-        .map(name => name === 'coderabbit' ? 'coderabbitai' : name);
-      if (!reviewers.length) return { error: 'the prior review request has no verified remote result' };
-      settleObservedEffect(intentId, { repo: live.repo, pr, head, reviewers });
-      journal({ event: 'review_rerequest', ticket, pr, head, reviewers, intent_id: intentId }, true);
+      recordRequest(evidence.reviewers);
       return { already: true, confirmed: true };
     }
-    if (attempts().length) return { error: 'an earlier review request has no protected receipt' };
-    if (!effectAttempt(intentId, effectTarget(live, ticket), {
+    linked = existing?.status === 'linked';
+    if (!linked && attempts().length) return { error: 'an earlier review request has no protected receipt' };
+    if (!linked && !effectAttempt(intentId, effectTarget(live, ticket), {
       action: 'review-rerequest', head, base: live.baseRefName,
-      details: { ticket, ...(upgradedLegacy ? { base_oid: live.baseRefOid } : {}) },
+      details: { ticket, base_oid: live.baseRefOid },
     }, () => Boolean(current()))) return { error: 'the review request reservation changed' };
   } else assertLegacyPr(live, tickets[ticket]?.branch);
   const reserved = withLock(lockDirFor(ROOT), 'state', () => {
     const prior = attempts();
-    if (prior.length) return { already: true, confirmed: prior.some(row => row.event === 'review_rerequest' && !row.error) };
+    if (prior.length) return linked ? null
+      : { already: true, confirmed: prior.some(row => row.event === 'review_rerequest' && !row.error) };
     const write = () => fs.appendFileSync(JOURNAL, JSON.stringify({
       ts: new Date().toISOString(), event: 'review_rerequest_attempt', ticket, pr, head, ...(owner ? { intent_id: intentId } : {}),
     }) + '\n');
@@ -813,27 +819,40 @@ function rerequestReviewOnce(ticket, pr, head, repo, live) {
     return null;
   }, { label: 'sentinel review rerequest' });
   if (reserved) return reserved;
-  const call = runBounded('node', [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo)], {
-    cwd: ROOT, timeoutMs: REVIEWER_TIMEOUT_MS, ...remoteContext,
-  });
+  const args = [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo || live.repo)];
+  const env = { ...gitEnv, ...remoteContext.env, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
   let result = null;
-  let error = call.status !== 0 ? diagnostic(call) : null;
-  if (!error) {
-    try { result = JSON.parse(call.stdout); } catch { error = 'reinit returned unreadable JSON'; }
+  let error = null;
+  let output;
+  try {
+    if (owner) {
+      output = await runEffectCommand(process.execPath, args, {
+        cwd: ROOT, env, deadline: Date.now() + REVIEWER_TIMEOUT_MS,
+        authorize(group) {
+          current();
+          if (upgradedLegacy) effectAuthority(live, ticket);
+          controller.registerSentinelReviewRunner(owner, intentId, group);
+        },
+      });
+    } else {
+      const call = runBounded('node', args, { cwd: ROOT, env, timeoutMs: REVIEWER_TIMEOUT_MS });
+      if (call.status !== 0) error = diagnostic(call);
+      else output = call.stdout;
+    }
+  } catch (failure) {
+    error = failure.stderr?.trim() || failure.message;
   }
+  if (!error) try { result = JSON.parse(output); } catch { error = 'reinit returned unreadable JSON'; }
   const reviewers = result
     ? [result.coderabbit?.requested && 'coderabbitai', result.copilot?.requested && 'copilot'].filter(Boolean)
     : [];
   if (!error && (result?.pending || !reviewers.length)) error = 'reinit did not confirm the requested reviewers';
   if (owner && !error) {
-    const confirmed = exactPr(live.repo, pr);
-    if (confirmed.state !== 'OPEN' || confirmed.headRefOid !== head || confirmed.baseRefName !== live.baseRefName) {
-      return { error: 'the PR moved after the review request' };
-    }
+    current();
     settleObservedEffect(intentId, { repo: live.repo, pr, head, reviewers });
   }
-  journal({ event: 'review_rerequest', ticket, pr, head, reviewers, ...(owner ? { intent_id: intentId } : {}),
-    ...(error ? { error } : {}) }, Boolean(owner));
+  if (!owner || !error) recordRequest(reviewers, error);
   return error ? { error } : { reviewers, confirmed: true };
 }
 
@@ -1202,7 +1221,10 @@ function settleObservedEffect(id, evidence) {
     throw new Error('the process that submitted the PR effect is still active');
   }
   const runner = controller.readEpic(epicScope).checkpoint.recovery.sentinel_actions?.[id];
-  if (runner?.group && effectProcessPresent(-runner.group)) throw new Error('the PR submitter still has live descendants');
+  if ([runner?.group, claim?.review_helper_group, claim?.runner?.group].some(group => group && effectProcessPresent(-group))
+      || claim?.runner?.pid && effectProcessPresent(claim.runner.pid)) {
+    throw new Error('the PR submitter still has live descendants');
+  }
   const disposition = claim ? 'applied' : 'not_applied';
   effectEvidence.set(id, { disposition, evidence, owner_quiescent: true });
   try { controller.settleEffect(owner, id); }
@@ -2069,12 +2091,17 @@ async function mergeTicket(id, reconcileOnly) {
     unresolved = reviewState.unresolved_count;
   } catch { unresolved = null; }
   if (typeof unresolved !== 'number') return block('review threads unreadable — refusing to merge blind');
+  if (!dryRun && owner && controller.readEffect(owner, reviewIntent(live)).claim?.status === 'linked') {
+    const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live);
+    return block(request.error ? `review re-request remains unresolved (${request.error})`
+      : `re-requested ${request.reviewers.join(', ')} on this head; waiting for review`);
+  }
   if (pr.mergeStateStatus === 'BLOCKED') return block('GitHub reports the merge as BLOCKED (branch protection: a required review or check is missing)');
   if (reviewState.review_fresh === false) {
     if (reviewState.stale_bot_only && pr.headRefOid) {
       const remedy = reviewState.remedy || `reviewers.cjs reinit ${s.pr} --force`;
       if (dryRun) return block(`stale bot approval — would re-request review once; if still stale, run ${remedy}`);
-      const request = rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live || { ...pr, repo: repositorySlug(repo) });
+      const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live || { ...pr, repo: repositorySlug(repo) });
       if (request.already) {
         const reason = `stale bot approval remains after one re-request on this head — ${remedy}`;
         if (owner) {
@@ -2370,13 +2397,22 @@ async function repairChildren(parent, handoff) {
   return results;
 }
 
-async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
+async function performRemoteDuty(id, pr, action, evidence, submitArgs, episode) {
   const target = effectTarget(pr, id);
   const { baseRefName: base, headRefOid: head, headRefName: branch, number, repo } = pr;
   const reference = owner || bindEpic({ graphDir: GRAPH_DIR, phase: Number(/^\d+/.exec(String(tickets[id].phase))?.[0]) });
-  const effect = 'sentinel-' + digest([id, repo, number, head, base, action]);
+  const identity = [id, repo, number, head, base, action];
+  let effect = 'sentinel-' + digest(episode ? [...identity, ...episode] : identity);
   if (owner) controller.assertTargetOwner(owner, target);
   let { claim } = controller.readEffect(reference, effect);
+  if (!claim && episode) {
+    const previousId = 'sentinel-' + digest(identity);
+    const previous = controller.readEffect(reference, previousId).claim;
+    if (previous) {
+      claim = previous;
+      effect = previousId;
+    }
+  }
   const before = evidence(claim?.operation.details);
   const observe = () => {
     const live = exactPr(repo, number);
@@ -2390,11 +2426,14 @@ async function performRemoteDuty(id, pr, action, evidence, submitArgs) {
     return evidence(claim?.operation.details || before.details);
   };
   if (claim?.status === 'settled') {
-    if (!before.applied) throw new Error('live evidence differs from the settled Sentinel action');
+    if (!before.applied || claim.settlement?.disposition !== 'applied') {
+      throw new Error('live evidence differs from the settled Sentinel action');
+    }
     return { effect, applied: true, details: before.details };
   }
   if (!claim) {
     if (before.applied) return { applied: true, details: before.details };
+    if (before.held) throw new Error('the prior workflow rerun requires live reconciliation');
     const made = controller.reserveEffect(reference, { intentId: effect, target, action: `sentinel-${action}`, head, base,
       details: { ticket: id, submitter_pid: process.pid, ...before.details,
         ...(upgradedLegacy ? { base_oid: pr.baseRefOid } : {}) } });
@@ -2475,6 +2514,9 @@ async function act(id, action) {
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
   }
   if (action === 'rerequest') {
+    if (owner && controller.readEffect(owner, reviewIntent(pr)).claim?.status === 'linked') {
+      return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
+    }
     const review = settlement(pr.number, repo);
     if (review.review_fresh !== false || review.stale_bot_only !== true || review.unresolved !== 0) {
       throw new Error('the live feedback does not authorize a stale-bot rerequest');
@@ -2496,42 +2538,55 @@ async function act(id, action) {
     }
     return performRemoteDuty(id, pr, action, ready, () => ['pr', 'ready', String(pr.number), '--repo', repo]);
   }
+  const env = { ...gitEnv, ...remoteContext.env, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
   const checked = runBounded('gh', ['pr', 'checks', String(pr.number), '--repo', repo, '--json', CHECK_FIELDS],
-    { timeoutMs: GH_TIMEOUT_MS, ...remoteContext });
+    { timeoutMs: GH_TIMEOUT_MS, ...remoteContext, env });
   let rows = null;
   try { if (!checked.error && checked.stdout.trim()) rows = JSON.parse(checked.stdout); } catch {}
   const checks = classify(rows);
   const failed = Array.isArray(rows) ? rows.filter(row => stateBucket(row) === 'fail').map(runIdOf) : [];
   const runs = [...new Set([...checks.cancelled_runs.map(row => row.run_id), ...failed].filter(Boolean))];
   const run = valueFlag('run') || (runs.length === 1 ? runs[0] : null);
+  if (!/^[1-9]\d*$/.test(run || '')) throw new Error('there is no unique failed or cancelled workflow on the verified PR');
+  const failureAttempt = 1;
   const rerunStore = createRepositoryEffectStore();
+  const matchesRerun = (row, repositoryId) => row.repository_id === repositoryId && row.head === pr.headRefOid
+    && (row.pr === pr.number || row.run_id === run || row.pr_aliases?.includes(pr.number) || row.run_aliases?.includes(run));
   const rerunEvidence = bound => {
-    const number = bound?.run || run;
-    if (!/^\d+$/.test(number || '')) throw new Error('there is no unique cancelled workflow on the verified PR');
-    const workflow = remoteJson(repo, `actions/runs/${number}`);
+    if (bound && bound.run !== run) throw new Error('this head already has a rerun reserved for a different workflow run');
+    const workflow = remoteJson(repo, `actions/runs/${run}`);
     const repoId = workflow.repository?.id;
-    if (String(workflow.id) !== number || workflow.head_sha !== pr.headRefOid || !Number.isSafeInteger(repoId) || repoId < 1
+    if (String(workflow.id) !== run || workflow.head_sha !== pr.headRefOid || !Number.isSafeInteger(repoId) || repoId < 1
         || !sameRepo(workflow.repository?.full_name, repo) || !sameRepo(workflow.head_repository?.full_name, repo)
-        || workflow.head_branch !== pr.headRefName || !Number.isSafeInteger(workflow.run_attempt)) {
+        || workflow.head_branch !== pr.headRefName || !Number.isSafeInteger(workflow.run_attempt) || workflow.run_attempt < failureAttempt) {
       throw new Error('the workflow does not belong to the verified PR head and repository');
     }
-    const key = digest(['github.com', repoId, number, pr.headRefOid]);
-    const prior = rerunStore.read().reruns?.[key];
-    const attempt = bound?.attempt || prior?.attempt || workflow.run_attempt;
-    const applied = workflow.run_attempt > attempt;
-    const details = { run: number, attempt, repository_id: repoId, rerun_key: key };
-    if (!applied && !(runs.includes(number) && workflow.status === 'completed'
-        && ['cancelled', 'failure', 'timed_out'].includes(workflow.conclusion) && workflow.run_attempt === 1)) {
+    const key = digest(['github.com', repoId, run, pr.headRefOid]);
+    const history = Object.entries(rerunStore.read().reruns || {}).filter(([, row]) => matchesRerun(row, repoId));
+    if (history.some(([, row]) => row.run_id !== run)) {
+      throw new Error('this head already has a rerun reserved for a different workflow run');
+    }
+    const prior = history[0]?.[1];
+    if (bound && (bound.repository_id !== repoId || bound.attempt !== failureAttempt || bound.rerun_key !== key)
+        || prior && (history.length !== 1 || history[0][0] !== key || prior.attempt !== failureAttempt
+          || !sameRepo(prior.repo, repo) || !['claimed', 'applied'].includes(prior.status))) {
+      throw new Error('the selected workflow has conflicting failure episode evidence');
+    }
+    const applied = Boolean(prior) && workflow.run_attempt > failureAttempt;
+    const details = { run, attempt: failureAttempt, repository_id: repoId, rerun_key: key };
+    if (!applied && !(runs.includes(run) && workflow.status === 'completed'
+        && ['cancelled', 'failure', 'timed_out'].includes(workflow.conclusion) && workflow.run_attempt === failureAttempt)) {
       throw new Error('the exact first workflow attempt is not eligible for rerun');
     }
-    return { applied, details };
+    return { applied, details, held: Boolean(prior) };
   };
   const submit = details => {
     rerunStore.transact((shared, now) => {
       shared.reruns ??= {};
-      if (Object.values(shared.reruns).some(row => row.repository_id === details.repository_id && row.head === pr.headRefOid
-          && (row.pr === pr.number || row.run_id === details.run || row.pr_aliases?.includes(pr.number)
-            || row.run_aliases?.includes(details.run)))) throw new Error('this head already has a rerun to reconcile');
+      if (Object.values(shared.reruns).some(row => matchesRerun(row, details.repository_id))) {
+        throw new Error('this head already has a rerun to reconcile');
+      }
       if (owner) {
         const marker = shared.protections[epicKey(epicBinding)];
         if (marker?.epoch !== epicBinding.epoch || marker.lease_id !== epicBinding.lease_id || marker.mode !== 'active') {
@@ -2545,7 +2600,7 @@ async function act(id, action) {
     });
     return ['run', 'rerun', details.run, '--repo', repo, ...(failed.includes(details.run) ? ['--failed'] : [])];
   };
-  const result = await performRemoteDuty(id, pr, action, rerunEvidence, submit);
+  const result = await performRemoteDuty(id, pr, action, rerunEvidence, submit, [run, failureAttempt]);
   const { details } = result;
   rerunStore.transact((shared, now) => {
     const row = shared.reruns?.[details.rerun_key];

@@ -221,7 +221,7 @@ async function gitLifetime(repo, operation, callback) {
   }
 }
 
-function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false } = {}) {
+function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false, architecture } = {}) {
   const epic = controller.readEpic(bindEpic({ graphDir: owner.graph_dir, phase: owner.phase }));
   const entry = epic?.checkpoint.recovery.admission?.attempts[id];
   const { local, claim } = controller.readEffect(owner, id);
@@ -229,6 +229,14 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   const marker = shared.protections[epicKey(owner)];
   const parent = entry?.parent && epic.checkpoint.recovery.admission.attempts[entry.parent];
   const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
+  const native = entry?.native_dispatch;
+  const completedReview = architecture && entry?.kind === 'duty' && entry.status === 'settled' && claim?.status === 'settled'
+    && claim.settlement?.disposition === 'applied' && native?.quiescent === true
+    && /^[a-f0-9]{64}$/.test(native.receipt_digest || '') && /^[a-f0-9]{64}$/.test(native.result_digest || '')
+    && claim.settlement.evidence?.receipt_digest === native.receipt_digest
+    && native.dispatch_id === architecture.dispatch_id
+    && (!native.architecture_status || native.architecture_status.dispatch_id === architecture.dispatch_id
+      && (!architecture.base_tree || native.architecture_status.base_tree === architecture.base_tree));
   requireFact(epic?.owner.epoch === owner.epoch && epic.owner.lease_id === owner.lease_id
     && epic.owner.expires_at > Date.now() && marker?.epoch === owner.epoch && marker.lease_id === owner.lease_id
     && (admission.guardOwnerMode(epic, owner, marker) || historical && marker.mode === epic.mode && !epic.requested_mode)
@@ -239,7 +247,8 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
       && resource.value === subject.pr)
     && (!subject.worktree || claim.resources.some(resource => resource.repository === entry.member?.repository
       && resource.kind === 'worktree' && resource.value === subject.worktree))
-    && (historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
+    && (architecture ? completedReview && claim.epoch === owner.epoch && claim.lease_id === owner.lease_id
+      : historical || claim.epoch === owner.epoch && claim.lease_id === owner.lease_id && claim.status === 'linked'
       && (!entry.parent || parent?.kind === 'guard' && parentClaim?.fingerprint === parent.fingerprint
         && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
         && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
@@ -250,7 +259,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   return { entry, claim, mode: epic.mode };
 }
 
-function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allowPostPush = false }) {
+function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allowPostPush = false, architecture }) {
   const controller = createRunController();
   const live = livePull(cwd, repo, pr);
   const subject = { repo, pr, branch: live.head.ref, base: live.base.ref, baseOid: live.base.sha };
@@ -273,20 +282,19 @@ function dutyContext({ cwd, graphDir, repo, pr, ticket, duty, kinds, head, allow
   const graph = fs.realpathSync(graphDir);
   requireFact(!selected.protection || graph === selected.protection.identity.graph_dir, 'the duty graph does not own the actual PR');
   const owner = controller.attachEpic(graph, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
-  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush });
-  const get = () => {
+  const row = () => currentDuty(controller, owner, duty, ticket, kinds, subject, { historical: allowPostPush, architecture });
+  const get = (current = live) => {
     const found = row();
-    if (found.mode === 'legacy') {
+    if (found.mode === 'legacy' || architecture) {
       controller.assertPrEffectOwner(owner, bindRemotePrTarget({ repo, number: pr, ticket, branch: subject.branch,
-        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: [subject.base] }));
+        canonicalBranch: found.entry.member.canonical_branch, relatedBranches: found.mode === 'legacy' ? [subject.base] : [] }));
     } else {
-      requireFact(selected.status === 'protected', 'the duty has no protected PR target');
+      requireFact(lookup(current).status === 'protected', 'the duty has no protected PR target');
     }
     return found;
   };
   const check = () => {
-    reload();
-    const row = get();
+    const row = get(reload());
     requireFact(head === undefined || head === live.head.sha, 'the journal head differs from the live duty head');
     if (!allowPostPush) {
       requireFact(row.entry.member.head_oid === live.head.sha, 'the member duty head moved');

@@ -1162,8 +1162,9 @@ function createRunController(options = {}) {
     const result = targetProtection(shared, target);
     if (result.status === 'legacy' && (admitsContinuation(shared, target)
         || Object.values(shared.intents).some(claim => claim.epoch !== null
-          && ['review-rerequest', 'review-fix', 'finalize'].includes(claim.operation.action)
-          && (claim.status === 'linked' || claim.progress?.review?.complete)
+          && ['review-rerequest', 'review-fix', 'finalize', 'arch-review'].includes(claim.operation.action)
+          && (claim.status === 'linked' || claim.progress?.review?.complete
+            || claim.operation.action === 'arch-review' && claim.settlement?.disposition === 'applied')
           && claim.operation.base === base && claim.resources.some(item => item.repository === target.repository
             && item.kind === 'pr' && item.value === number)
           && claim.resources.some(item => item.repository === target.repository && item.kind === 'ref' && item.value === target.branch)
@@ -1499,6 +1500,11 @@ function createRunController(options = {}) {
             || !['linked', 'settled'].includes(local.status)) {
           refuse('EFFECT_HELD', 'the typed effect lacks a matching linked reservation');
         }
+        const memberReview = ['review-fix', 'finalize'].includes(action);
+        const duty = record.checkpoint.recovery.admission?.attempts[id];
+        if (memberReview && claim.status === 'linked' && duty?.native_dispatch?.quiescent === true) {
+          refuse('EFFECT_HELD', 'the native host has already completed the reviewer duty');
+        }
         const update = {
           mode: restartPending(record) ? fencedMode(record)
             : record.mode === 'legacy' && (AGGREGATE_ACTIONS.has(action)
@@ -1529,7 +1535,14 @@ function createRunController(options = {}) {
             for (const effect of [claim, local]) Object.assign(effect, { status: 'settled', settlement });
           },
         };
-        return callback(claim, update);
+        const result = callback(claim, update);
+        // @invariant: native completion requires identical intents, so incomplete reviewer actions stay shared-only.
+        if (memberReview && !claim.runner && ![claim.progress?.review, ...Object.values(claim.progress?.review_actions || {})]
+          .some(entry => entry && !entry.complete)) {
+          if (claim.progress) local.progress = clone(claim.progress);
+          delete local.runner;
+        }
+        return result;
       });
     });
   }
@@ -1558,13 +1571,27 @@ function createRunController(options = {}) {
     const shared = effects().read();
     const id = 'review-' + digest([repo.toLowerCase(), number, head]);
     const claims = Object.values(shared.intents).filter(entry => entry.intent_id === id && entry.status === 'linked'
-      && entry.operation.action === 'review-rerequest' && entry.submitter_pid === process.ppid
+      && entry.operation.action === 'review-rerequest' && entry.review_helper_group === process.ppid
       && entry.operation.branch === canonicalRef(branch, 'reviewer branch') && entry.operation.base === base
       && entry.operation.head === head && entry.epoch !== null
       && entry.resources.some(item => item.repository === `github:${repo.toLowerCase()}` && item.kind === 'pr' && item.value === number));
     if (claims.length !== 1) refuse('EFFECT_HELD', 'the reviewer action has no unique inherited Sentinel reservation');
     const [claim] = claims;
     return { ...clone(claim.identity), epoch: claim.epoch, lease_id: claim.lease_id };
+  }
+
+  function registerSentinelReviewRunner(binding, id, group) {
+    return stagedEffect(binding, id, 'review-rerequest', (claim, context) => {
+      if (claim.status !== 'linked' || claim.epoch !== context.epoch || claim.submission_epoch !== context.epoch
+          || !Number.isSafeInteger(group) || group <= 1
+          || claim.submitter_pid !== process.pid && effectProcessPresent(claim.submitter_pid)
+          || claim.review_helper_group && effectProcessPresent(-claim.review_helper_group)
+          || claim.runner && (effectProcessPresent(claim.runner.pid) || claim.runner.group && effectProcessPresent(-claim.runner.group))) {
+        refuse('EFFECT_HELD', 'the prior review submitter or a descendant is still active, or its reservation was fenced');
+      }
+      claim.submitter_pid = process.pid;
+      claim.review_helper_group = group;
+    });
   }
 
   function reviewerReservation(binding, { id, action, repo, number, branch, head, base, baseOid }) {
@@ -1595,9 +1622,10 @@ function createRunController(options = {}) {
           refuse('EFFECT_HELD', 'the publish reservation does not grant reviewer reinit on this head');
         }
       } else if (kind === 'review-rerequest') {
-        if (action !== 'reinit' || claim.status !== 'linked' || claim.submitter_pid !== process.ppid
+        if (action !== 'reinit' || claim.status !== 'linked' || claim.review_helper_group !== process.ppid
             || claim.epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
             || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')
+            || claim.operation.details.base_oid !== undefined && claim.operation.details.base_oid !== baseOid
             || record.mode === 'legacy' && claim.operation.details.base_oid !== baseOid) {
           refuse('EFFECT_HELD', 'the Sentinel review reservation does not grant this reinit');
         }
@@ -1607,6 +1635,7 @@ function createRunController(options = {}) {
         const accepts = kind === 'review-fix' || kind === 'finalize' && ['reinit', 'request'].includes(action);
         if (!accepts || duty?.kind !== 'duty' || duty.action !== kind || !['registered', 'native'].includes(duty.status)
             || duty.fingerprint !== local.fingerprint || duty.epoch !== record.owner.epoch && !claim.progress?.review
+              && !claim.progress?.review_actions
             || !record.members.some(entry => entry.ticket === member?.ticket && entry.repository === repository
               && entry.branch === canonicalRef(member.canonical_branch, 'review duty branch'))
             || member.pr !== number || member.repository !== repository || member.head !== branch || member.head_oid !== head
@@ -2298,6 +2327,7 @@ function createRunController(options = {}) {
     registerLegacySentinelRunner,
     stagedEffect,
     reviewerReservation,
+    registerSentinelReviewRunner,
     sentinelReviewBinding,
     pendingStagedEffects,
     acquireEffectRunner,
