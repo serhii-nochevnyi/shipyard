@@ -2689,21 +2689,34 @@ function ciEpicMember(snapshot, ticket, branch) {
 function proveCiCarrier({ options, selector, subject }, snapshot, board, base) {
   const { row } = snapshot;
   if (typeof row.epic !== 'string' || !row.epic.trim() || subject.graph_sha256 !== snapshot.sha256 || subject.base !== base
-      || base === row.epic || base === row.pr_base
+      || base === row.pr_base
       || ciEpicMember(snapshot, subject.ticket, row.pr_base) !== row.primary_parent) return null;
-  const carrier = ciEpicMember(snapshot, subject.ticket, base);
-  const state = carrier && board[carrier];
   const parent = board[row.primary_parent];
-  if (state?.branch !== base || !['pr-open', 'branched'].includes(state.status)
-      || (state.epic !== undefined && state.epic !== row.epic)
-      || (parent.epic !== undefined && parent.epic !== row.epic)
-      || ![base, row.epic].includes(parent.merged_into) || !MERGE_COMMIT.test(parent.merge_sha || '')) return null;
   const root = subject.worktree;
-  const landing = repairMergedPullRequest(options, root, subject.repo, row.pr_base, parent);
-  const head = repairBranchHead(options, root, subject.repo, base);
-  if (!landing || head !== subject.base_head || !connectsToParentHead(root, landing.merge_commit, head)) return null;
+  const member = branch => ciEpicMember(snapshot, subject.ticket, branch);
+  const readHead = branch => repairBranchHead(options, root, subject.repo, branch);
+  const readLanding = (ticket, branch, state) => {
+    if (member(branch) !== ticket || (state.epic !== undefined && state.epic !== row.epic)) return null;
+    return repairMergedPullRequest(options, root, subject.repo, branch, state);
+  };
+  const carrier = member(base);
+  if (base !== row.epic && (!carrier || board[carrier]?.branch !== base
+      || !['pr-open', 'branched'].includes(board[carrier].status)
+      || (board[carrier].epic !== undefined && board[carrier].epic !== row.epic))) return null;
+  let proof;
+  if (parent.merged_into === row.epic && base !== row.epic) {
+    if (!MERGE_COMMIT.test(parent.merge_sha || '')) return null;
+    const landing = readLanding(row.primary_parent, row.pr_base, parent);
+    if (landing) proof = { landings: [{ ticket: row.primary_parent, ...landing }], destination: { branch: base, head: readHead(base) } };
+  } else {
+    const stack = { epic: row.epic, stack: { get: member } };
+    proof = repairCascadeAuthority(stack, row.primary_parent, row.pr_base, board, readLanding, readHead);
+  }
+  if (!proof?.landings.length || proof.destination.branch !== base || proof.destination.head !== subject.base_head
+      || !proof.landings.every((landing, index) => connectsToParentHead(root, landing.merge_commit,
+        proof.landings[index + 1]?.head || proof.destination.head))) return null;
   ciContext.recheckCodexScope(selector, subject, options);
-  return landing;
+  return proof;
 }
 
 function proveCiRetarget({ options, selector, subject, prior }, snapshot, carrierLanding) {
@@ -2714,7 +2727,8 @@ function proveCiRetarget({ options, selector, subject, prior }, snapshot, carrie
       || !MERGE_COMMIT.test(prior.base_head || '')) unproven();
   const member = branch => branch === epic || ciEpicMember(snapshot, subject.ticket, branch);
   if (carrierLanding) {
-    const anchor = prior.base === row.pr_base ? carrierLanding.head : subject.base_head;
+    const historical = carrierLanding.landings.find(landing => snapshot.tickets[landing.ticket]?.branch === prior.base);
+    const anchor = historical?.head || subject.base_head;
     if (!member(prior.base) || !connectsToParentHead(root, prior.base_head, anchor)) unproven();
     return;
   }
@@ -3713,14 +3727,20 @@ function retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, re
           || !ciHasJournalPrefix(ciJournal(selector.graphDir, candidate.ticket), reservation.journal))
         throw pending('original receipt, journal, signing or publication custody changed');
       const currentSelector = { ...selector, plan_sha256: plan.sha256 };
-      const current = { ...subject, plan_sha256: plan.sha256,
-        plan_path: path.resolve(selector.graphDir, '../..', plan.path), graph_sha256: graph.snapshot.sha256 };
       const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
       hostVerification.assignPlan(plan.text, allowList);
       pinnedVerification(options, root, plan, allowList);
-      ciContext.recheckCodexScope(currentSelector, current, options);
-      effectiveBaseRef(root, graph.file, candidate.ticket, graph.snapshot,
-        { options, selector: currentSelector, subject: current });
+      const current = ciContext.readCodexScope(currentSelector, options);
+      if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'head', 'graph_dir']
+        .some(field => current[field] !== subject[field])
+          || current.graph_sha256 !== graph.snapshot.sha256 || current.plan_sha256 !== plan.sha256
+          || current.base === subject.base && !connectsToParentHead(root, subject.base_head, current.base_head)) {
+        throw pending('current verification subject or base ancestry is unverified');
+      }
+      const base = effectiveBaseRef(root, graph.file, candidate.ticket, graph.snapshot,
+        { options, selector: currentSelector, subject: current, prior: subject });
+      if (git(root, ['rev-parse', '--verify', base + '^{commit}']) !== current.base_head)
+        throw pending('the authenticated current base moved');
       if (ciCandidateHasSignedObject(candidate)
           || ciRemoteHead(options, root, 'refs/heads/' + candidate.branch) !== candidate.expected_head)
         throw pending('signing or remote publication may have taken effect');

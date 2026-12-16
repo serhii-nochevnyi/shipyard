@@ -2497,9 +2497,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const verificationAllowList = [{ argv: ['node', 'check.cjs'], profile: 'host', timeout_s: 600 }];
   const pilot = mutation?.startsWith('ci-pilot-');
   const carrier = mutation?.startsWith('ci-carrier-');
+  const carrierChain = mutation?.startsWith('ci-carrier-chain-');
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
-  const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object'].includes(mutation);
+  const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
+    'ci-stale-base-advanced', 'ci-stale-base-diverged'].includes(mutation);
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
   const ciIntervening = ['ci-intervening-red-rerun', 'ci-intervening-forged-rerun'].includes(mutation);
   const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-stopped',
@@ -2533,7 +2535,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   if (ciScopeChange) graph.tickets[f.scope.ticket].epic = 'main';
   const parentBranch = 'ticket/T-38-03';
   const secondaryBranch = 'ticket/T-38-02';
-  let ciBaseHead, ciParentHead, ciCarrierHead;
+  const chainDestination = mutation === 'ci-carrier-chain-to-live' ? 'ticket/T-38-01' : 'main';
+  let ciBaseHead, ciParentHead, ciCarrierHead, ciMergedCarrierHead;
   if (ciRetarget) {
     const tree = git(f.root, 'rev-parse', 'HEAD^{tree}');
     ciBaseHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', f.base, '-m', 'stack parent');
@@ -2720,15 +2723,19 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     if (args[0] === 'pr') return JSON.stringify({ id: 'pr-body-501' });
     const value = key => args.find(arg => arg.startsWith(key + '='))?.slice(key.length + 1);
     if (ciRetarget && query?.includes('headRepository{nameWithOwner}')) {
-      assert.equal(value('number'), '502');
+      const mergedCarrier = carrierChain && value('number') === '503';
+      assert.equal(value('number'), mergedCarrier ? '503' : '502');
       assert.equal(value('owner'), 'fixture'); assert.equal(value('name'), 'repository');
-      return JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED', headRefName: parentBranch,
-        headRefOid: ciParentHead, headRepository: { nameWithOwner: 'fixture/repository' },
-        baseRefName: mutation === 'ci-carrier-wrong-landing' ? 'foreign/base' : board['T-38-03'].merged_into,
-        mergeCommit: { oid: board['T-38-03'].merge_sha } } } } });
+      const observed = board[mergedCarrier ? 'T-38-02' : 'T-38-03'];
+      return JSON.stringify({ data: { repository: { pullRequest: { state: 'MERGED',
+        headRefName: mergedCarrier ? secondaryBranch : parentBranch,
+        headRefOid: mergedCarrier ? ciMergedCarrierHead : ciParentHead,
+        headRepository: { nameWithOwner: 'fixture/repository' },
+        baseRefName: mutation === 'ci-carrier-wrong-landing' ? 'foreign/base' : observed.merged_into,
+        mergeCommit: { oid: observed.merge_sha } } } } });
     }
     if (carrier && query?.includes('ref(qualifiedName:')) {
-      assert.equal(value('ref'), 'refs/heads/' + secondaryBranch);
+      assert.equal(value('ref'), 'refs/heads/' + (carrierChain ? chainDestination : secondaryBranch));
       assert.equal(value('owner'), 'fixture'); assert.equal(value('name'), 'repository');
       return JSON.stringify({ data: { repository: { ref: { target: { oid: ciCarrierHead } } } } });
     }
@@ -3261,6 +3268,16 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           ciRemoteOverride = '3'.repeat(40) + '\t' + ciTarget + '\n';
           await stillPending();
           ciRemoteOverride = undefined;
+          if (['ci-stale-base-advanced', 'ci-stale-base-diverged'].includes(mutation)) {
+            const predecessor = mutation === 'ci-stale-base-diverged' ? f.base + '^' : f.base;
+            f.base = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', f.base + '^{tree}',
+              '-p', predecessor, '-m', 'move the approved integration base');
+            git(f.root, 'update-ref', 'refs/heads/main', f.base);
+            if (mutation === 'ci-stale-base-diverged') {
+              await stillPending();
+              return;
+            }
+          }
           checkId += 10; jobId += 10; ciRun++;
           const nextRequest = buildCurrentCiRequest();
           await assert.rejects(() => run(nextRequest), { code: 'REPAIR_PUBLICATION_PENDING', candidate_id: candidateId });
@@ -3275,7 +3292,14 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           assert.equal(git(f.root, 'rev-parse', 'HEAD'), candidate.expected_head);
           assert.equal(pushes, 0);
           git(f.root, 'restore', '--', 'src/owned.txt');
-          const next = await run(nextRequest);
+          let retry = nextRequest;
+          if (mutation === 'ci-stale-base-advanced') {
+            git(f.root, '-c', 'commit.gpgsign=false', 'merge', '--no-ff', '--no-edit', f.base);
+            publishedHead = git(f.root, 'rev-parse', 'HEAD');
+            checkId += 10; jobId += 10; ciRun++;
+            retry = buildCurrentCiRequest();
+          }
+          const next = await run(retry);
           assert.equal(next.publication.status, 'confirmed');
           assert.equal(next.ci_outcome.previous_dispatch_id, undefined);
           assert.equal(next.receipt.applied_effort, 'low');
@@ -3340,6 +3364,20 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
               ciCarrierHead = mutation === 'ci-carrier-foreign-ref' ? f.base : ciBaseHead;
               git(f.root, 'update-ref', 'refs/remotes/origin/' + secondaryBranch, ciBaseHead);
               board[f.scope.ticket].base = secondaryBranch;
+              if (carrierChain) {
+                ciMergedCarrierHead = mutation === 'ci-carrier-chain-diverged' ? f.base : ciBaseHead;
+                ciBaseHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', f.base, '-m', 'squash carrier');
+                ciCarrierHead = ciBaseHead;
+                Object.assign(board['T-38-02'], { status: 'merged', merged_into: chainDestination, merge_sha: ciBaseHead });
+                git(f.root, 'update-ref', '-d', 'refs/remotes/origin/' + secondaryBranch);
+                if (chainDestination !== 'main') {
+                  graph.tickets['T-38-01'] = { branch: chainDestination, phase: '38', pr_base: 'main', epic: 'main' };
+                  board['T-38-01'] = { branch: chainDestination, status: 'branched', base: 'main' };
+                  fs.writeFileSync(graphFile, JSON.stringify(graph));
+                  git(f.root, 'update-ref', 'refs/remotes/origin/' + chainDestination, ciBaseHead);
+                } else git(f.root, 'update-ref', 'refs/heads/main', ciBaseHead);
+                board[f.scope.ticket].base = chainDestination;
+              }
               if (mutation === 'ci-carrier-ambiguous') {
                 graph.tickets['T-38-01'] = { ...graph.tickets['T-38-02'] };
                 fs.writeFileSync(graphFile, JSON.stringify(graph));
@@ -3359,7 +3397,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             git(f.root, 'update-ref', 'refs/heads/main', f.base);
           } else fs.appendFileSync(f.plan, '\nAn approved PLAN edit.\n');
           const nextRequest = buildNext();
-          if (mutation === 'ci-unrelated-target' || (carrier && !['ci-carrier-direct', 'ci-carrier-from-epic'].includes(mutation))) {
+          if (mutation === 'ci-unrelated-target'
+              || (carrier && !['ci-carrier-direct', 'ci-carrier-from-epic', 'ci-carrier-chain-to-epic',
+                'ci-carrier-chain-to-live'].includes(mutation))) {
             await assert.rejects(() => run(nextRequest), {
               code: carrier ? 'BASE_MISMATCH' : 'CI_PREDECESSOR_INVALID',
             });
@@ -5975,7 +6015,9 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-change', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
   'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-carrier-direct', 'ci-carrier-from-epic',
   'ci-carrier-diverged', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
+  'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged',
   'ci-abandoned-reservation', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
+  'ci-stale-base-advanced', 'ci-stale-base-diverged',
   'ci-interrupted-after-spawn', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])

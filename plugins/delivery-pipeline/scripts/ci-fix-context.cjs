@@ -262,9 +262,12 @@ function recheck(selector, prepared, options) {
 function recheckCodex(selector, prepared, options) {
   assertUnchanged(selector, prepared, prepareCodex(selector, options));
 }
+function readCodexScope(selector, options) {
+  return prepareSubject(selector, options, true, true);
+}
 function recheckCodexScope(selector, { evidence, failure, ...prepared }, options) {
   assertUnchanged(selector, { ...prepared, evidence: null, failure: null },
-    prepareSubject(selector, options, true, true));
+    readCodexScope(selector, options));
 }
 function observeCodexPublication(original, commit, options = {}) {
   const refuse = message => refuseFor(message);
@@ -282,4 +285,4 @@ function observeCodexPublication(original, commit, options = {}) {
   if (live.headRefOid === original.head) return false;
   refuse('live OPEN PR differs from the original CI publication heads');
 }
-module.exports = { prepare, recheck, prepareCodex, recheckCodex, recheckCodexScope, observeCodexPublication, readEvidence };
+module.exports = { prepare, recheck, prepareCodex, recheckCodex, readCodexScope, recheckCodexScope, observeCodexPublication, readEvidence };
