@@ -33,6 +33,8 @@ const AGGREGATE_ACTIONS = new Set(['aggregate-create', 'aggregate-ready']);
 const independentRestart = direction => direction === 'activate' || direction === 'resume';
 const restartPending = record => record?.restart && record.restart.stage !== 'complete';
 const fencedMode = record => record.restart?.direction === 'rollback' ? 'rollback' : 'draining';
+const upgradedLegacy = record => record.mode === 'legacy' && record.restart?.stage === 'complete' && !record.requested_mode;
+const LEGACY_PUBLICATION = 'legacy-publish';
 const legacyLifecycleAction = action => ['ensure', 'refresh', 'cleanup'].includes(action);
 const legacyPrActions = new Set(['merge', 'retarget', 'base-repair', 'review-rerequest', 'sentinel-undraft', 'sentinel-rerun']);
 
@@ -1186,13 +1188,14 @@ function createRunController(options = {}) {
         refuse('EPIC_MEMBERSHIP_MISMATCH', 'the verified target is outside the current epic owner');
       }
       const view = viewEpic(scope, record);
-      if (!restartPending(record) && record.mode === 'legacy') {
+      if (restartPending(record)) view.mode = fencedMode(record);
+      if (view.mode === 'legacy' && !record.requested_mode) {
         const aggregate = !target.ticket && record.members.some(member =>
           member.repository === target.repository && member.epic === target.graphBranch);
         const continuation = Object.values(record.checkpoint.intents).some(intent =>
           intent.operation.action === 'ticket-publish' && intent.operation.details.ticket === target.ticket
           && record.restart?.reconciled?.continuations?.[intent.intent_id]);
-        if (aggregate || continuation) view.mode = 'active';
+        if (aggregate && upgradedLegacy(record) || continuation) view.mode = 'active';
       }
       return view;
     });
@@ -1360,7 +1363,7 @@ function createRunController(options = {}) {
       lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
     };
     function checkAdmission(record, current) {
-      const compatibleAggregate = record?.mode === 'legacy' && AGGREGATE_ACTIONS.has(kind) && !target.ticket
+      const compatibleAggregate = record && upgradedLegacy(record) && AGGREGATE_ACTIONS.has(kind) && !target.ticket
         && record.members.some(member => member.repository === target.repository && member.epic === target.graphBranch);
       const legacyGit = record?.mode === 'legacy' && record.restart?.stage === 'complete'
         && legacyLifecycleAction(kind) && record.coordinator_writer?.action === kind
@@ -1489,6 +1492,42 @@ function createRunController(options = {}) {
   }
 
   function stagedEffect(binding, id, action, callback) {
+    if (action === LEGACY_PUBLICATION) {
+      return withEffectOwner(binding, (scope, record, current) => effects().transact(shared => {
+        const claim = shared.intents[intentKey(scope.identity, id)];
+        const details = claim?.operation.details;
+        const member = scope.members.find(row => row.ticket === details?.ticket);
+        const resources = claim?.resources || [];
+        const targets = [...resources, ...(details?.base && member
+          ? [resource(member.repository, 'ref', canonicalRef(details.base, 'publication base'))] : [])];
+        if (record || restartPending(current) || current && (current.mode !== 'legacy' || current.requested_mode)
+            || claim?.operation.action !== action || claim.epoch !== null || !['linked', 'settled'].includes(claim.status)
+            || !member || details.repository !== member.repository || details.initial_ref !== member.branch
+            || details.graph_dir !== scope.graphDir || details.phase !== scope.identity.phase
+            || !resources.some(item => item.kind === 'worktree' && item.value === details.worktree)
+            || Object.values(shared.protections).some(marker => !marker.legacy_targets && intersects(marker.targets, targets))) {
+          refuse('EFFECT_HELD', 'the original legacy publication reservation is no longer admitted');
+        }
+        return callback(claim, {
+          mode: 'active', epoch: null,
+          bindPr(repository, number) {
+            const item = resource(repository, 'pr', integer(number, 'pull request'));
+            if (repository !== member.repository || claim.discovered_pr && claim.discovered_pr !== number
+                || Object.values(shared.protections).some(marker => !marker.legacy_targets && intersects(marker.targets, [item]))
+                || outstandingEffects(shared, [item]).some(effect => effect !== claim)) {
+              refuse('EFFECT_HELD', 'the observed PR conflicts with the original legacy publication');
+            }
+            claim.original_fingerprint ??= claim.fingerprint;
+            claim.resources = distinctResources([...resources, item]);
+            claim.fingerprint = digest({ resources: claim.resources, operation: claim.operation });
+            claim.discovered_pr = number;
+          },
+          settle(evidence) {
+            Object.assign(claim, { status: 'settled', settlement: { disposition: 'applied', evidence: checkpointData(evidence) } });
+          },
+        });
+      }));
+    }
     return withEpicOwner(binding, (record, scope) => {
       const key = intentKey(scope.identity, id);
       return effects().transact(shared => {
@@ -1507,7 +1546,9 @@ function createRunController(options = {}) {
         }
         const update = {
           mode: restartPending(record) ? fencedMode(record)
-            : record.mode === 'legacy' && (AGGREGATE_ACTIONS.has(action)
+            : record.mode === 'legacy' && (upgradedLegacy(record) && AGGREGATE_ACTIONS.has(action)
+              && record.members.some(member => member.epic === claim.operation.branch
+                && claim.resources.some(item => item.repository === member.repository && item.kind === 'ref' && item.value === member.epic))
               || action === 'ticket-publish' && record.restart?.reconciled?.continuations?.[id]
               || legacyReviewerEffect(record, scope, shared, claim)) ? 'active' : record.mode,
           epoch: record.owner.epoch,
@@ -1530,8 +1571,8 @@ function createRunController(options = {}) {
             claim.fingerprint = digest({ resources: next, operation: claim.operation });
             claim.discovered_pr = number;
           },
-          settle(evidence) {
-            const settlement = { disposition: 'applied', evidence: checkpointData(evidence) };
+          settle(evidence, disposition = 'applied') {
+            const settlement = { disposition, evidence: checkpointData(evidence) };
             for (const effect of [claim, local]) Object.assign(effect, { status: 'settled', settlement });
           },
         };
@@ -1654,7 +1695,7 @@ function createRunController(options = {}) {
         refuse('EFFECT_HELD', 'the prior effect runner or a descendant is still active');
       }
       if (claim.status === 'settled') {
-        context.settle(claim.settlement.evidence);
+        context.settle(claim.settlement.evidence, claim.settlement.disposition);
         return { claim: clone(claim), runner: null };
       }
       const runner = { id: crypto.randomUUID(), pid: process.pid, epoch: context.epoch };
@@ -1675,7 +1716,8 @@ function createRunController(options = {}) {
   }
 
   function publishRepair(binding, id, { stage, ticket, worktree, base }, result, observed) {
-    return stagedEffect(binding, id, 'ticket-publish', (claim, context) => {
+    const action = effectScope(binding).session ? 'ticket-publish' : LEGACY_PUBLICATION;
+    return stagedEffect(binding, id, action, (claim, context) => {
       const details = claim.operation.details;
       const repair = claim.progress?.repair;
       if (claim.status !== 'linked' || !repair || repair.stage !== stage || claim.runner?.epoch !== context.epoch
@@ -2410,8 +2452,11 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
         if (grant) {
           try {
             const controller = require(${JSON.stringify(__filename)}).createRunController();
-            const owner = controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
-            controller.authorizeEffectCommand(owner, grant.id, grant.action, grant.runner, { observe: grant.observe });
+            const binding = grant.action === 'legacy-publish'
+              ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase, membership: [grant.ticket] })
+              : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
+            if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
+            controller.authorizeEffectCommand(binding, grant.id, grant.action, grant.runner, { observe: grant.observe });
           } catch (error) {
             console.error(error.message);
             process.exit(1);

@@ -2635,7 +2635,8 @@ if (path.basename(process.argv[1]) === 'git') {
     const kind = args[1];
     let row;
     if (kind === 'create') {
-      const head = flag('--head'), base = flag('--base'), number = 77 + data.pulls.length;
+      const head = flag('--head'), base = flag('--base');
+      const number = Math.max(76, ...data.pulls.map(pr => pr.number)) + 1;
       const ref = branch => ({ ref: branch, sha: data.refs[branch], repo: { full_name: data.repo } });
       row = { number, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/' + data.repo + '/pull/' + number,
         body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base) };
@@ -2743,6 +2744,11 @@ for (const tracked of [true, false]) {
     os.userInfo = () => ({ homedir: area });
     try {
       const f = aggregateFixture(area, tracked);
+      const model = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8'));
+      model.pulls.push({ number: 8, state: 'open', draft: true, title: 'Fork contribution', body: '',
+        head: { ref: f.epicA, sha: f.head, repo: { full_name: 'fork/demo' } },
+        base: { ref: 'main', sha: model.refs.main, repo: { full_name: f.repo } } });
+      writeJson(f.env.AGGREGATE_MODEL, model);
       const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
       const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
       const scopeA = bindEpic({ graphDir: f.graphDir, phase: 1 });
