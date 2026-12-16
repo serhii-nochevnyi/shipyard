@@ -1289,6 +1289,63 @@ createCodexCliLauncher(options)('fixture', { model: 'gpt-6.2-sol', effort: 'low'
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('native CI gates a dedicated group before Codex can start or inherit the caller group', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gated-runtime-')));
+  const executable = path.join(root, 'codex-fixture');
+  const started = path.join(root, 'started');
+  const identity = path.join(root, 'group.json');
+  const runtime = require.resolve('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  const options = { scope: { ...SCOPE, worktree }, capabilities, executable, taskDir: path.join(root, 'tasks') };
+  try {
+    fs.writeFileSync(executable, `#!/bin/sh\ncat > ${JSON.stringify(started)}\nexit 23\n`, { mode: 0o700 });
+    const driver = `
+      const fs = require('node:fs');
+      const { execFileSync } = require('node:child_process');
+      const { createCodexCliLauncher } = require(process.argv[1]);
+      const mode = process.argv[4];
+      const exit = () => process.kill(process.pid, 'SIGKILL');
+      const pgid = pid => Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
+      createCodexCliLauncher(JSON.parse(process.argv[2]))('fixture prompt', {
+        model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write', dispatch_id: 'gated-fixture',
+        onBeforeProcessSpawn(group) {
+          fs.writeFileSync(process.argv[3], JSON.stringify({ group, actual: pgid(group), caller: pgid(process.pid) }));
+          if (mode === 'before-pid') exit();
+        },
+        onProcessSpawned() { if (mode === 'after-pid') exit(); },
+      }).then(() => { process.exitCode = 1; }, error => {
+        if (!error.message.endsWith('Codex process exited 23')) {
+          console.error(error.message);
+          process.exitCode = 1;
+        }
+      });
+    `;
+    for (const mode of ['before-pid', 'after-pid', 'normal']) {
+      const host = spawnSync(process.execPath, ['-e', driver, runtime, JSON.stringify(options), identity, mode],
+        { timeout: 5000, encoding: 'utf8' });
+      assert.ok(fs.existsSync(identity), `${mode}: ${host.stderr || host.error || host.signal}`);
+      const { group, actual, caller } = JSON.parse(fs.readFileSync(identity, 'utf8'));
+      assert.ok(Number.isSafeInteger(group) && group > 1);
+      assert.equal(actual, group);
+      assert.notEqual(caller, group);
+      if (mode === 'normal') {
+        assert.equal(host.status, 0, host.stderr);
+        assert.equal(fs.readFileSync(started, 'utf8').trim(), 'fixture prompt');
+      } else {
+        assert.equal(host.signal, 'SIGKILL', host.stderr);
+        const running = () => {
+          try { process.kill(-group, 0); return true; }
+          catch (error) { return error.code !== 'ESRCH'; }
+        };
+        for (let poll = 0; poll < 50 && running(); poll++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(running(), false);
+        assert.equal(fs.existsSync(started), false);
+      }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const tamper of [null, 'missing', 'missing-start', 'missing-final', 'duplicate', 'duplicate-start', 'duplicate-final', 'reordered', 'foreign-turn', 'foreign-final', 'altered-final', 'divergent-cli', 'late-cli', 'altered-transcript']) {
   test('non-typed runtime completion carries original final: ' + (tamper || 'genuine'), async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-native-final-'));

@@ -1249,11 +1249,16 @@ function createCodexCliLauncher(options = {}) {
       applied_model: model, applied_effort: effort,
       observed_model: model, observed_effort: effort,
     });
+    const gated = spawnImpl === spawn && typeof launchOptions.onBeforeProcessSpawn === 'function';
+    const launcher = gated ? '/bin/sh' : executable;
     let child;
     const hasPid = () => Number.isSafeInteger(child?.pid) && child.pid > 0;
     const killChild = () => {
       if (hasPid()) {
-        try { child.kill(); } catch (_) {}
+        try {
+          if (gated) process.kill(-child.pid, 'SIGTERM');
+          else child.kill();
+        } catch (_) {}
       }
     };
     const failBeforeSpawn = error => {
@@ -1263,12 +1268,18 @@ function createCodexCliLauncher(options = {}) {
     };
     const stdout = [], stderr = [];
     try {
-    launchOptions.onBeforeProcessSpawn?.();
+    if (!gated) launchOptions.onBeforeProcessSpawn?.();
     try {
-      child = spawnImpl(executable, args, {
+      // @invariant: the detached launcher cannot exec Codex until its group has durable custody.
+      const launchArgs = gated
+        ? ['-c', 'IFS= read -r permit <&3 && [ "$permit" = start ] || exit 1; exec 3<&-; exec "$@"',
+          'shipyard-codex-launch', executable, ...args]
+        : args;
+      child = spawnImpl(launcher, launchArgs, {
         cwd: scope.worktree,
         env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: gated,
+        stdio: gated ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
       failBeforeSpawn(error);
@@ -1282,7 +1293,7 @@ function createCodexCliLauncher(options = {}) {
     }) : null;
     if (completion && spawnImpl === spawn && !spawned) {
       const { error } = await completion;
-      if (!spawned && !hasPid() && error?.path === executable && error.syscall === 'spawn ' + executable
+      if (!spawned && !hasPid() && error?.path === launcher && error.syscall === 'spawn ' + launcher
           && Number.isInteger(error.errno) && error.errno < 0) failBeforeSpawn(error);
       fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
     }
@@ -1290,12 +1301,13 @@ function createCodexCliLauncher(options = {}) {
       killChild();
       fail('RUNTIME_UNAVAILABLE', 'Codex launcher returned an invalid child process');
     }
-    if (typeof launchOptions.onProcessSpawned === 'function') {
+    if (gated || typeof launchOptions.onProcessSpawned === 'function') {
       try {
         if (!Number.isSafeInteger(child.pid) || child.pid <= 0) {
           fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
         }
-        launchOptions.onProcessSpawned(child.pid);
+        if (gated) launchOptions.onBeforeProcessSpawn(child.pid);
+        launchOptions.onProcessSpawned?.(child.pid);
       } catch (error) {
         killChild();
         throw error;
@@ -1366,6 +1378,14 @@ function createCodexCliLauncher(options = {}) {
       stderr.push(bytes);
     });
     try {
+      if (gated) {
+        const gate = child.stdio[3];
+        gate.on('error', error => {
+          sessionCallbackError = hostError('RUNTIME_UNAVAILABLE', 'Codex launch authorization failed: ' + error.message);
+          killChild();
+        });
+        gate.end('start\n');
+      }
       const input = agent ? taskRelayInput(agent.role, model, effort, task) : staticInput;
       child.stdin.write(input);
       child.stdin.end();

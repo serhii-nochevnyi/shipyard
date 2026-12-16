@@ -2506,7 +2506,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only'].includes(mutation);
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
   const ciIntervening = ['ci-intervening-red-rerun', 'ci-intervening-forged-rerun'].includes(mutation);
-  const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-stopped',
+  const ciInterrupted = ['ci-abandoned-reservation', 'ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped',
     'ci-interrupted-accepted', 'ci-rejected-receipt'].includes(mutation);
   if (mutation === 'ci-abandoned-reservation' || ciSpawnFailure) fs.writeFileSync(path.join(f.project, '.planning', 'config.json'),
     JSON.stringify({ delivery_pipeline: { max_attempts: 1 } }));
@@ -2937,7 +2937,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           fs.writeFileSync(path.join(f.root, '.shipyard-evidence.md'), 'Native executor implementation; trusted verification follows.\n');
         }
         if (historicalRecovery && !executing && launches > 1) fs.writeFileSync(path.join(f.root, 'outside.txt'), 'Subsequent native source correction.\n');
-        const skipSource = launches === 1 && ['ci-interrupted-after-spawn', 'ci-interrupted-stopped',
+        const skipSource = launches === 1 && ['ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped',
           'ci-rejected-receipt'].includes(mutation);
         if ((outcome === 'source' && !skipSource)
             || executing || (historicalRecovery && launches > 1))
@@ -3050,7 +3050,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           user.payload.content = [{ type: 'input_text', text: mutation === 'native-context' ? 'Repair a foreign subject.' : String(prompt).trim() }];
         }, end() {
           process.nextTick(() => {
-            if (mutation === 'ci-interrupted-after-spawn' && launches === 1) {
+            if (['ci-interrupted-after-spawn', 'ci-interrupted-without-pid'].includes(mutation) && launches === 1) {
               child.emit('close', 1, null);
               return;
             }
@@ -3213,7 +3213,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
       if (ciInterrupted) {
         const beforeSpawn = mutation === 'ci-abandoned-reservation';
         const stage = { 'ci-abandoned-reservation': 'reserved', 'ci-interrupted-after-spawn': 'launching',
-          'ci-interrupted-stopped': 'stopped', 'ci-interrupted-accepted': 'accepted', 'ci-rejected-receipt': 'rejected' }[mutation];
+          'ci-interrupted-without-pid': 'launching', 'ci-interrupted-stopped': 'stopped', 'ci-interrupted-accepted': 'accepted', 'ci-rejected-receipt': 'rejected' }[mutation];
         if (['reserved', 'stopped', 'accepted'].includes(stage)) onRead = () => {
           const directory = path.join(stateRoot(f), 'ci-lineage');
           if (fs.existsSync(directory) && fs.readdirSync(directory).some(name => name.endsWith('.json'))
@@ -3244,11 +3244,24 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         attempt.owner = { ...owner, pid: exited.pid };
         sealRecord(f, file, ledger);
         if (stage === 'launching') {
-          await assert.rejects(run, { code: 'REPAIR_PUBLICATION_PENDING' });
-          delete attempt.child_pid;
-          sealRecord(f, file, ledger);
-          await assert.rejects(run, { code: 'REPAIR_PUBLICATION_PENDING' });
-          attempt.child_pid = exited.pid;
+          if (mutation === 'ci-interrupted-without-pid') {
+            attempt.native_group = Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)]).toString().trim());
+            assert.ok(attempt.native_group > 1);
+            delete attempt.child_pid;
+            sealRecord(f, file, ledger);
+            await assert.rejects(run, { code: 'REPAIR_PUBLICATION_PENDING' });
+            const group = spawnSync(process.execPath, ['-e', ''], { detached: true });
+            assert.equal(group.status, 0);
+            attempt.native_group = group.pid;
+          } else {
+            delete attempt.native_group;
+            sealRecord(f, file, ledger);
+            await assert.rejects(run, { code: 'REPAIR_PUBLICATION_PENDING' });
+            delete attempt.child_pid;
+            sealRecord(f, file, ledger);
+            await assert.rejects(run, { code: 'REPAIR_PUBLICATION_PENDING' });
+            attempt.child_pid = exited.pid;
+          }
           sealRecord(f, file, ledger);
         }
         let retry = nativeRequest;
@@ -3465,7 +3478,18 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             board[f.scope.ticket].base = destination;
             if (carrier) {
               ciBaseHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', tree,
-                '-p', mutation === 'ci-carrier-diverged' ? f.base : landing, '-m', 'advance live carrier');
+                '-p', ['ci-carrier-diverged', 'ci-carrier-grafted'].includes(mutation) ? f.base : landing,
+                '-m', 'advance live carrier');
+              if (mutation === 'ci-carrier-grafted') {
+                assert.throws(() => git(f.root, 'merge-base', '--is-ancestor', landing, ciBaseHead));
+                const graft = path.join(f.root, '.git', 'info', 'grafts');
+                fs.writeFileSync(graft, ciBaseHead + ' ' + landing + '\n');
+                assert.equal(git(f.root, '-c', 'advice.graftFileDeprecated=false', 'merge-base', landing, ciBaseHead), landing);
+                const currentTree = git(f.root, 'rev-parse', 'HEAD^{tree}');
+                publishedHead = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree', currentTree,
+                  '-p', publishedHead, '-p', ciBaseHead, '-m', 'Incorporate the live carrier');
+                git(f.root, 'update-ref', 'HEAD', publishedHead);
+              }
               ciCarrierHead = mutation === 'ci-carrier-foreign-ref' ? f.base : ciBaseHead;
               git(f.root, 'update-ref', 'refs/remotes/origin/' + secondaryBranch, ciBaseHead);
               board[f.scope.ticket].base = secondaryBranch;
@@ -3791,6 +3815,16 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         }
         if (['ci-pending-publication', 'ci-push-before-update'].includes(mutation)) {
           if (mutation === 'ci-push-before-update') {
+            const { acquire } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
+            const lock = acquire(path.join(stateRoot(f), 'ci-publication-locks'), refused.candidate_id,
+              { waitMs: 0, requireDeadOwner: true });
+            assert.ok(lock);
+            try {
+              fs.writeFileSync(path.join(lock.path, 'owner.json'), JSON.stringify({ ...lock.owner, at: '2000-01-01T00:00:00.000Z' }));
+              await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
+              assert.ok(lock.isOwner());
+              assert.equal(pushes, 1);
+            } finally { lock.release(); }
             const approved = fs.readFileSync(f.plan);
             fs.appendFileSync(f.plan, '\nChanged before retry.\n');
             await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
@@ -6227,12 +6261,12 @@ assert.equal(entryVariants, 7, 'all original CLI variants');
 for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
   'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
   'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-carrier-direct', 'ci-carrier-from-epic',
-  'ci-carrier-diverged', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
+  'ci-carrier-diverged', 'ci-carrier-grafted', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
   'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
   'ci-lineage-reservation', 'ci-lineage-launch',
   'ci-abandoned-reservation', 'ci-lease-expired-before-spawn', 'ci-sync-spawn-failure', 'ci-ambiguous-spawn', 'ci-stale-candidate', 'ci-stale-signed-object',
   'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only', 'ci-grafted-base',
-  'ci-interrupted-after-spawn', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
+  'ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
