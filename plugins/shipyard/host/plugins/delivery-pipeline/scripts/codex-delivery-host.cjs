@@ -24,7 +24,7 @@ const { sealResearch, researchLineFailure, verifySealedLine, assertContained, ca
 const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
 const { newDispatchId, createDurableRecorder } = require('./dispatch-boundary.cjs');
-const { createVerificationRunner } = require('./command-runner.cjs');
+const { createVerificationRunner, timeoutFromEnv } = require('./command-runner.cjs');
 const hostVerification = require('./host-verification.cjs');
 const { retryableFailure: retryableVerificationFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason } = hostVerification;
@@ -61,6 +61,7 @@ const REQUIRED_RESEARCH_LINES = Object.freeze(['system-state', 'alternatives', '
 const MAX_RESEARCH_HANDBACK_BYTES = 16 * 1024;
 const RESUME_SCOPE_FIELDS = Object.freeze(['run_id', 'repository', 'worktree', 'phase', 'ticket']);
 const PLAN_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
+const CI_SIGNING_PROCESS_FIELDS = ['-ax', '-o', 'pid=,pgid=,state='];
 const PLAN_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const PLAN_EXECUTABLE_ALLOWLIST = Object.freeze({
   bash: Object.freeze(['/bin/bash', '/usr/bin/bash']),
@@ -625,6 +626,192 @@ function finalizationFile(root, id) {
   return path.join(privateDirectory(root, 'finalized'), id + '.json');
 }
 
+function ciSigningFile(root, id) {
+  return path.join(privateDirectory(root, 'ci-signing'), id + '.json');
+}
+
+function ciSigningRecord(candidate, root, key) {
+  const record = readSealed(ciSigningFile(root, candidate.candidate_id), key);
+  if (record && (record.schema !== 'shipyard.ci-signing.v1' || record.candidate_id !== candidate.candidate_id
+      || record.dispatch_id !== candidate.dispatch_id || record.host !== os.hostname()
+      || !['group', 'in-process', 'returned'].includes(record.state)
+      || !Number.isSafeInteger(record.pid) || record.pid <= 1))
+    fail('STATE_RECORD_INVALID', 'CI signing custody does not match the candidate');
+  return record;
+}
+
+function signingGroupMembers(stdout, group) {
+  const members = [];
+  for (const line of stdout.trim().split('\n')) {
+    const row = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+    if (!row) return null;
+    if (Number(row[2]) === group) members.push({ pid: Number(row[1]), state: row[3] });
+  }
+  return members;
+}
+
+function ciSigningQuiescent(record) {
+  if (!record || record.state === 'returned') return true;
+  if (record.state !== 'group') return false;
+  try { process.kill(-record.pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  try {
+    const groupZombies = () => {
+      const output = execFileSync('/bin/ps', CI_SIGNING_PROCESS_FIELDS, { encoding: 'utf8', timeout: 1000 });
+      const members = signingGroupMembers(output, record.pid);
+      return members?.length && members.every(({ state }) => /^Z/.test(state))
+        ? members.map(({ pid }) => pid).sort().join(',') : null;
+    };
+    // @invariant: an unreaped zombie cannot write, and an ambiguous process listing never grants custody.
+    const zombies = groupZombies();
+    return zombies !== null && groupZombies() === zombies;
+  } catch { return false; }
+}
+
+function originalCiFinalizerReturned(candidate, options) {
+  // @invariant: CI repeats retain receipt custody in the predecessor's store.
+  const storeDir = path.join(storagePath(options, candidate), 'runs');
+  const runFile = fs.lstatSync(path.join(storeDir, 'runs.json'), { throwIfNoEntry: false });
+  if (!runFile?.isFile() || runFile.nlink !== 1 || fs.realpathSync(storeDir) !== storeDir) return false;
+  const store = require('./run-store.cjs').createRunStore({ storeDir });
+  const record = store.get(candidate.run_id);
+  const run = record?.run;
+  const dispatch = run?.dispatch;
+  const begin = record?.history[0];
+  const originalLease = begin?.event === 'begin' && begin.run_id === candidate.run_id
+    ? record.idempotency[begin.key] : null;
+  return run?.state === 'failed' && run.run_id === candidate.run_id
+    && ['failed', 'released'].includes(record.owner.status) && !record.successor
+    && record.owner.epoch === 0 && originalLease?.action === 'begin' && originalLease.result?.epoch === 0
+    && originalLease.result.lease_id === record.owner.lease_id
+    && record.history.some(event => event.event === 'fail' && event.run_id === candidate.run_id
+      && event.revision === run.state_revision.value)
+    && run.repository.repository_id === candidate.repository && run.repository.graph_dir === candidate.graph_dir
+    && run.worktree.path === candidate.worktree && run.ticket.ticket === candidate.ticket
+    && String(run.phase.phase) === String(candidate.phase)
+    && dispatch.role === 'ci-fix' && dispatch.runtime === 'codex' && dispatch.provider === 'openai'
+    && dispatch.dispatch_id === candidate.dispatch_id && dispatch.model === candidate.model && dispatch.effort === candidate.effort
+    && dispatch.policy_hash === candidate.policy_hash && dispatch.policy_version === candidate.policy_version;
+}
+
+async function runCiFinalizer(candidate, root, key, parameters, options) {
+  const previous = ciSigningRecord(candidate, root, key);
+  if (!ciSigningQuiescent(previous))
+    fail('REPAIR_PUBLICATION_PENDING', 'the original CI signing process may still write');
+  const file = ciSigningFile(root, candidate.candidate_id);
+  const marker = { schema: 'shipyard.ci-signing.v1', candidate_id: candidate.candidate_id,
+    dispatch_id: candidate.dispatch_id, host: os.hostname() };
+  const write = (facts, before) => {
+    const written = atomicWrite(file, JSON.stringify(seal({ ...marker, ...facts }, key)) + '\n',
+      { exclusive: !before, beforeReplace() {
+        if (canonical(ciSigningRecord(candidate, root, key)) !== canonical(before))
+          fail('REPAIR_PUBLICATION_PENDING', 'CI signing custody changed before replacement');
+      } });
+    if (!written) fail('REPAIR_PUBLICATION_PENDING', 'CI signing custody is already held');
+  };
+  if (options.finalizeCommit) {
+    const active = { state: 'in-process', pid: process.pid };
+    write(active, previous);
+    try { return await finalizer(options)(parameters); }
+    finally { write({ state: 'returned', pid: process.pid }, { ...marker, ...active }); }
+  }
+  // @invariant: the watchdog shares the dedicated group, so its PGID cannot be reused while it is armed.
+  const watchdog = String.raw`
+    const { execFile, execFileSync } = require('node:child_process');
+    const groupMembers = ${signingGroupMembers.toString()};
+    const processFields = ${JSON.stringify(CI_SIGNING_PROCESS_FIELDS)};
+    const [group, timeout] = process.argv.slice(1).map(Number);
+    const watchdogGroup = Number(execFileSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)],
+      { encoding: 'utf8', timeout: 1000 }).trim());
+    if (!Number.isSafeInteger(group) || group <= 1 || watchdogGroup !== group) process.exit(1);
+    const timer = setTimeout(() => process.kill(-group, 'SIGKILL'), timeout);
+    process.exitCode = 1;
+    const drained = () => {
+      const probe = execFile('/bin/ps', processFields, { timeout: 1000 }, (error, stdout) => {
+        const members = !error && groupMembers(stdout, group);
+        if (members && members.some(({ pid }) => pid === process.pid) && members.every(({ pid, state }) =>
+          /^Z/.test(state) || pid === group || pid === process.pid || pid === probe.pid)) {
+          clearTimeout(timer);
+          process.exitCode = 0;
+          return;
+        }
+        setTimeout(drained, 50);
+      });
+    };
+    process.once('disconnect', drained);
+    process.send('armed', () => {});
+  `;
+  const program = `
+    const input = require('node:fs').readFileSync(0, 'utf8');
+    const sign = async () => {
+      const { spawn } = require('node:child_process');
+      const watchdog = spawn(process.execPath, ['-e', ${JSON.stringify(watchdog)}, String(process.pid), process.argv[2]],
+        { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      const exited = new Promise(resolve => {
+        watchdog.once('exit', resolve);
+        watchdog.once('error', () => resolve(null));
+      });
+      const drain = async () => {
+        if (!watchdog.connected) throw new Error('CI signing deadline was lost before the Git transaction');
+        watchdog.disconnect();
+        if (await exited !== 0) throw new Error('CI signing deadline monitor did not stop cleanly');
+      };
+      try {
+        await new Promise((resolve, reject) => {
+          watchdog.once('error', reject);
+          watchdog.once('disconnect', () => reject(new Error('CI signing deadline was not armed')));
+          watchdog.once('message', message => message === 'armed'
+            ? resolve() : reject(new Error('CI signing deadline could not be verified')));
+        });
+        // A clean watchdog exit acknowledges quiescence before touching the ordinary index or branch.
+        return await require(process.argv[1]).finalizeDeliveryCommit(JSON.parse(input), drain);
+      } finally {
+        if (watchdog.connected) await drain();
+        else if (await exited !== 0) throw new Error('CI signing deadline monitor did not stop cleanly');
+      }
+    };
+    if (input) sign().then(commit => process.stdout.write(JSON.stringify({ commit })), error => {
+      process.stdout.write(JSON.stringify({ error: error.message, code: error.code }));
+      process.exitCode = 1;
+    });
+  `;
+  const timeout = timeoutFromEnv('SHIPYARD_CI_SIGNING_TIMEOUT_MS', 120_000);
+  const child = spawn(process.execPath, ['-e', program, require.resolve('./delivery-commit-finalizer.cjs'), String(timeout)], {
+    cwd: parameters.worktree, detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const result = new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    child.stdout.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes <= MAX_STATE_BYTES) chunks.push(chunk);
+    });
+    child.once('error', reject);
+    child.once('close', (status, signal) => resolve({ status, signal, bytes, output: Buffer.concat(chunks).toString('utf8') }));
+  });
+  result.catch(() => {});
+  child.stdin.on('error', () => {});
+  try {
+    if (!Number.isSafeInteger(child.pid) || child.pid <= 1)
+      fail('COMMIT_FINALIZATION_FAILED', 'CI signer did not register a process group');
+    // @invariant: the finalizer cannot read its signing request before group custody is durable.
+    write({ state: 'group', pid: child.pid }, previous);
+    child.stdin.end(JSON.stringify(parameters));
+  } catch (error) {
+    child.stdin.destroy();
+    throw error;
+  }
+  const closed = await result;
+  const active = { ...marker, state: 'group', pid: child.pid };
+  if (!ciSigningQuiescent(active))
+    fail('REPAIR_PUBLICATION_PENDING', 'the CI signing process group did not stop');
+  let returned;
+  try { returned = JSON.parse(closed.output); } catch {}
+  if (closed.status !== 0 || closed.signal || closed.bytes > MAX_STATE_BYTES || !returned?.commit)
+    fail(returned?.code || 'COMMIT_FINALIZATION_FAILED', returned?.error || 'CI signer did not return a commit');
+  return returned.commit;
+}
+
 function admitCandidate(prepared, verification, records, tree) {
   const body = {
     schema: CANDIDATE_SCHEMA, version: 1,
@@ -632,7 +819,7 @@ function admitCandidate(prepared, verification, records, tree) {
     phase: prepared.identity.phase, ticket: prepared.commit.ticket, branch: prepared.commit.expectedBranch,
     files_modified: [...prepared.commit.files_modified],
     expected_role: prepared.expectedRole || 'executor',
-    ...(prepared.ciSubject ? { ci_subject: prepared.ciSubject } : {}),
+    ...(prepared.ciSubject ? { ci_subject: prepared.ciSubject, signing_protocol: 1 } : {}),
     ...(prepared.executorOutput ? { executor_output: prepared.executorOutput } : {}),
     receipt_store: prepared.identity.receipt_store,
     ...(prepared.repair ? { repair_subject: prepared.repair } : {}),
@@ -698,9 +885,8 @@ function verifySignedCommit(worktree, candidate, commit) {
   }
 }
 
-function finalizeCandidate(candidate, stateRoot, key, options) {
-  const finalizeCommit = finalizer(options);
-  const committed = finalizeCommit({
+async function finalizeCandidate(candidate, stateRoot, key, options) {
+  const parameters = {
     ticket: candidate.ticket, worktree: candidate.worktree, expectedBranch: candidate.branch,
     expectedBase: candidate.expected_base, expectedHead: candidate.expected_head,
     expectedSigner: candidate.signer, files_modified: [...candidate.files_modified],
@@ -710,7 +896,11 @@ function finalizeCandidate(candidate, stateRoot, key, options) {
     graphDir: candidate.graph_dir || options.graphDir,
     verificationEvidenceDigest: candidate.verification.evidence_digest,
     requireRawAncestry: candidate.expected_role === 'ci-fix',
-  });
+  };
+  const committed = candidate.expected_role === 'ci-fix'
+    ? await runCiFinalizer(candidate, stateRoot, key, parameters, options)
+    : finalizer(options)(parameters);
+  if (options.scope?.run_id) options.controller?.assertOwner(options.scope.run_id);
   const artifact = signedArtifact(candidate.worktree, candidate, committed);
   atomicWrite(finalizationFile(stateRoot, candidate.candidate_id), JSON.stringify(seal({
     schema: FINALIZATION_SCHEMA, version: 1, candidate_id: candidate.candidate_id,
@@ -3660,7 +3850,7 @@ function sealExecutorPublication(candidate, artifact, recorder) {
     boundary_store: recorder.storeDir, dispatch_id: candidate.dispatch_id };
 }
 
-function finalizedArtifact(result, prepared, options) {
+async function finalizedArtifact(result, prepared, options) {
   if (!object(result) || !object(result.receipt) || result.receipt.compliance !== 'verified') {
     fail('MISSING_RECEIPT', 'executor has no verified dispatch receipt');
   }
@@ -3726,7 +3916,7 @@ function finalizedArtifact(result, prepared, options) {
   options.controller?.assertOwner(options.scope.run_id);
   let artifact;
   try {
-    artifact = finalizeCandidate(candidate, prepared.stateRoot, prepared.key, options);
+    artifact = await finalizeCandidate(candidate, prepared.stateRoot, prepared.key, options);
   } catch (error) {
     const refusal = candidateRefusal(error.code || 'COMMIT_FINALIZATION_FAILED',
       'finalization failed; candidate ' + candidate.candidate_id + ' is preserved for --resume-finalization: '
@@ -3848,8 +4038,17 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
     const reservation = ciCandidateReservation(lineage, observed, candidate, original, true);
     if (recorder.storeDir !== reservation.receipt_store) throw pending('receipt store differs');
     if (reservation.status === 'stale') return stale(reservation.superseding_plan_sha256);
-    if (reservation.status !== 'pending' || !ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))
+    const legacyReservation = reservation.owner === undefined && reservation.stage === undefined;
+    const signingProven = () => {
+      const current = ciSigningRecord(candidate, stateRoot, key);
+      const needsTerminalRun = legacyReservation || (candidate.signing_protocol !== 1 && !current);
+      return (!needsTerminalRun || originalCiFinalizerReturned(candidate, options)) && ciSigningQuiescent(current);
+    };
+    if (reservation.status !== 'pending'
+        || (!legacyReservation && (!ciOwnerIsGone(reservation.owner) || !ciNativeQuiescent(reservation))))
       throw pending('the original owner or native launch may still act');
+    if (!signingProven())
+      throw pending('the original CI signing process may still write or lacks terminal run evidence');
     const graph = liveGraph(options, root, candidate.ticket);
     if (!graph || graph.file !== path.join(selector.graphDir, 'tickets.json')) throw pending('canonical graph differs');
     const plan = planSnapshot(graph.file, graph.snapshot.row);
@@ -3862,7 +4061,8 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
     if (!updatedPlan && !advancedHead && !changedBase) return null;
 
     const assertCustody = () => {
-      if (reservation.stage !== 'accepted' || recorder.isConsumed(candidate.dispatch_id)
+      if (!signingProven()
+          || (!legacyReservation && reservation.stage !== 'accepted') || recorder.isConsumed(candidate.dispatch_id)
           || readSealed(finalizationFile(stateRoot, id), key)
           || readSealed(path.join(privateDirectory(stateRoot, 'ci-publications'), id + '.json'), key)
           || !ciHasJournalPrefix(ciJournal(selector.graphDir, candidate.ticket), reservation.journal))
@@ -4052,8 +4252,11 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
       throw candidateRefusal('IDENTITY_CHANGED', 'candidate ' + candidateId + ' is stale; invalidated checks: '
         + invalidated.join(', '), candidate, invalidated);
     }
+    if (candidate.expected_role === 'ci-fix' && await ciCandidateHasSignedObject(candidate)) {
+      throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'a prior signing attempt may already have written the commit', candidate);
+    }
     options.controller?.assertOwner(liveScope.run_id);
-    const artifact = finalizeCandidate(candidate, stateRoot, key, { ...options, recorder });
+    const artifact = await finalizeCandidate(candidate, stateRoot, key, { ...options, recorder, scope: liveScope });
     return Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: false,
       candidate_id: candidateId, artifact, ...sealExecutorPublication(candidate, artifact, recorder), ...(candidate.expected_role === 'review-fix'
         ? finishRepairRecovery(candidate, artifact, options, stateRoot, key, recorder)
@@ -4469,7 +4672,7 @@ function createCodexDeliveryHost(options = {}) {
         if (delta.length && output.status !== 'fixed') fail('REPAIR_COMPLETION_INVALID', 'only fixed repairs may change source');
         recheckRepair(repairPrepared, options);
         retainRepairAttempt(repairPrepared, sealed, output, repairRecorder, result.receipt.dispatch_id);
-        const signed = delta.length ? finalizedArtifact(result, repairPrepared, { ...options, scope, recorder: repairRecorder }) : result;
+        const signed = delta.length ? await finalizedArtifact(result, repairPrepared, { ...options, scope, recorder: repairRecorder }) : result;
         if (signed.status === 'verification_failed') return signed;
         const actionSubject = delta.length ? publishSignedRepair(repairPrepared, signed, options) : repairPrepared;
         const actions = applyRepairActions(actionSubject, output, options, result.receipt.dispatch_id);
@@ -4539,7 +4742,7 @@ function createCodexDeliveryHost(options = {}) {
         }
         ciDispatch.update({ stage: 'accepted', receipt_sha256: evidence.digest });
         const ciPublicationOptions = { ...options, scope, recorder };
-        const artifact = finalizedArtifact(result, { ...prepared, ciSubject: { ...prepared.ciSubject,
+        const artifact = await finalizedArtifact(result, { ...prepared, ciSubject: { ...prepared.ciSubject,
           hypothesis: output.hypothesis } }, ciPublicationOptions);
         if (!artifact.artifact) {
           complete({ status: 'refused', outcome: 'verification_failed', receipt_sha256: evidence.digest });
@@ -4552,7 +4755,7 @@ function createCodexDeliveryHost(options = {}) {
       if (request.role === 'drift-check')
         return Object.freeze({ ...result, drift_result: driftCompletion(driftCompleted, result, scope, runtimeHost.recorder) });
       if (!committing) return result;
-      let artifact = finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder,
+      let artifact = await finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder,
         executorCompleted: completedExecutors.get(result.receipt?.dispatch_id) });
       if (retryableVerificationFailure(artifact)) {
         const failure = verificationFailureContext(artifact);
@@ -4573,7 +4776,7 @@ function createCodexDeliveryHost(options = {}) {
           if (prepared.verificationAssignment) retryContext.verification_assignment = prepared.verificationAssignment;
           result = await dispatchAgent(newDispatchId(), retryContext);
           options.controller?.assertOwner(scope.run_id);
-          artifact = finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder,
+          artifact = await finalizedArtifact(result, prepared, { ...options, scope, recorder: runtimeHost.recorder,
             executorCompleted: completedExecutors.get(result.receipt?.dispatch_id) });
         }
       }
@@ -5059,6 +5262,7 @@ module.exports = Object.freeze({
   recheckRepair,
   validateArgs,
   collectVerificationEvidence,
+  signingGroupMembers,
   createCodexDeliveryHost,
   createFinalizationRecoveryHost,
   parseCliArguments,

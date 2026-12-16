@@ -217,7 +217,7 @@ function scopeMatcher(declared, ignoreCase) {
   });
 }
 
-function finalizeDeliveryCommit(options) {
+function finalizeDeliveryCommit(options, beforeIndexUpdate) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) fail('trusted host options are required');
   const { ticket, worktree, expectedBranch, expectedBase, expectedHead, expectedSigner } = options;
   const declared = options.files_modified;
@@ -288,6 +288,8 @@ function finalizeDeliveryCommit(options) {
 
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-commit-index-'));
   const privateEnv = { ...env, GIT_INDEX_FILE: path.join(temporary, 'index') };
+  const cleanup = () => fs.rmSync(temporary, { recursive: true, force: true });
+  let deferredCleanup = false;
   try {
     git(root, ['read-tree', head], privateEnv);
     if (status.length) stageStatus(root, privateEnv, status, options.caseOnlyRenames);
@@ -332,42 +334,47 @@ function finalizeDeliveryCommit(options) {
     if (recordedEvidenceDigest !== verificationEvidenceDigest) {
       fail('signed commit does not bind the supplied verification evidence digest');
     }
-    const lockPath = `${indexPath}.lock`;
-    let lockFd;
-    let ownsLock = false;
-    try {
-      lockFd = fs.openSync(lockPath, 'wx', 0o600);
-      ownsLock = true;
-      if (!sameIndex(indexPath, originalIndex)) fail('ordinary Git index changed during finalization');
-      const finalStatus = scopedStatus(root, env);
-      if (finalStatus.length !== status.length || finalStatus.some((file) => !status.includes(file)) ||
-          nulPaths(git(root, ['diff', '--name-only', '-z'], privateEnv, { binary: true })).length) {
-        fail('worktree changed during signing');
-      }
-      if (git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim() !== branchRef ||
-          git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim() !== head) {
-        fail('branch moved during signing');
-      }
-      fs.writeFileSync(lockFd, fs.readFileSync(privateEnv.GIT_INDEX_FILE));
-      fs.fsyncSync(lockFd);
-      fs.closeSync(lockFd);
-      lockFd = undefined;
-      git(root, ['update-ref', branchRef, commit, head], env);
+    const updateIndexAndRef = () => {
+      const lockPath = `${indexPath}.lock`;
+      let lockFd;
+      let ownsLock = false;
       try {
-        fs.renameSync(lockPath, indexPath);
-        ownsLock = false;
-      } catch (error) {
-        git(root, ['update-ref', branchRef, head, commit], env);
-        throw error;
+        lockFd = fs.openSync(lockPath, 'wx', 0o600);
+        ownsLock = true;
+        if (!sameIndex(indexPath, originalIndex)) fail('ordinary Git index changed during finalization');
+        const finalStatus = scopedStatus(root, env);
+        if (finalStatus.length !== status.length || finalStatus.some((file) => !status.includes(file)) ||
+            nulPaths(git(root, ['diff', '--name-only', '-z'], privateEnv, { binary: true })).length) {
+          fail('worktree changed during signing');
+        }
+        if (git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim() !== branchRef ||
+            git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim() !== head) {
+          fail('branch moved during signing');
+        }
+        fs.writeFileSync(lockFd, fs.readFileSync(privateEnv.GIT_INDEX_FILE));
+        fs.fsyncSync(lockFd);
+        fs.closeSync(lockFd);
+        lockFd = undefined;
+        git(root, ['update-ref', branchRef, commit, head], env);
+        try {
+          fs.renameSync(lockPath, indexPath);
+          ownsLock = false;
+        } catch (error) {
+          git(root, ['update-ref', branchRef, head, commit], env);
+          throw error;
+        }
+      } finally {
+        if (lockFd !== undefined) fs.closeSync(lockFd);
+        if (ownsLock) fs.rmSync(lockPath, { force: true });
       }
-    } finally {
-      if (lockFd !== undefined) fs.closeSync(lockFd);
-      if (ownsLock) fs.rmSync(lockPath, { force: true });
-    }
-    return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature.signer, changed: resume ? committed : staged,
-      verificationEvidenceDigest });
+      return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature.signer, changed: resume ? committed : staged,
+        verificationEvidenceDigest });
+    };
+    if (!beforeIndexUpdate) return updateIndexAndRef();
+    deferredCleanup = true;
+    return Promise.resolve().then(beforeIndexUpdate).then(updateIndexAndRef).finally(cleanup);
   } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
+    if (!deferredCleanup) cleanup();
   }
 }
 
