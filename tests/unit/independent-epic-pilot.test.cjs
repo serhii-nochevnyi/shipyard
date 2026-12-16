@@ -228,7 +228,6 @@ function fakeGh() {
       const listed = rows.filter(row => (!name || row.head.ref === name)
         && (query.get('state') !== 'open' || row.state === 'open'));
       if (flag('--jq')?.endsWith(' | @json')) {
-        // gh emits one JSON array per page when --jq serializes the page.
         return answer(listed.map(row => {
           const { number, state, title, head, body } = row;
           const base = visibleBase(row);
