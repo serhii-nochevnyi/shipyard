@@ -9,7 +9,8 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const scripts = '../../plugins/delivery-pipeline/scripts/';
-const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent } = require(scripts + 'run-controller.cjs');
+const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent, reviewRequestIntent } =
+  require(scripts + 'run-controller.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey } = require(scripts + 'run-store.cjs');
 const { createRestart, rolloutProof, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
 const { gitGuardStatus, transitionGitGuard } = require(scripts + 'lock.cjs');
@@ -487,6 +488,36 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
   process.stdout.write('main');
 } else if (args[0] === 'api' && match) {
   answer(data.pulls.find(row => row.number === Number(match[1])));
+} else if (data.review && args[0] === 'api' && endpoint.endsWith('/files')) {
+  answer([[{ filename: 'src/thing.js' }]]);
+} else if (data.review && args[0] === 'api' && endpoint.endsWith('/comments')) {
+  answer([data.review.comments]);
+} else if (data.review && args[0] === 'api' && endpoint.endsWith('/reviews')) {
+  answer(args.includes('--slurp') ? [data.review.reviews] : data.review.reviews);
+} else if (data.review && args[0] === 'api' && endpoint.endsWith('/requested_reviewers')) {
+  if (args.includes('POST')) {
+    data.review.calls.push('copilot');
+    data.review.requested = [{ login: 'copilot-pull-request-reviewer[bot]' }];
+    fs.writeFileSync(file, JSON.stringify(data));
+  }
+  answer({ users: data.review.requested || [] });
+} else if (data.review && args[0] === 'api' && args[1] === 'graphql') {
+  answer({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } } });
+} else if (data.review && args[0] === 'pr' && args[1] === 'view') {
+  const pr = data.pulls.find(row => row.number === Number(args[2]));
+  answer({ reviewDecision: 'APPROVED', mergeStateStatus: 'CLEAN', baseRefName: pr.base.ref,
+    headRefName: pr.head.ref, headRefOid: pr.head.sha, files: [{ path: 'src/thing.js' }] });
+} else if (data.review && args[0] === 'pr' && args[1] === 'comment') {
+  const body = args[args.indexOf('--body') + 1];
+  const loss = data.review.loss;
+  delete data.review.loss;
+  data.review.calls.push(body);
+  if (loss !== 'absent') data.review.comments.push({ id: 21, body });
+  fs.writeFileSync(file, JSON.stringify(data));
+  if (loss) {
+    process.kill(Number(fs.readFileSync(${JSON.stringify(dyingHost)}, 'utf8')), 'SIGKILL');
+    process.exit(61);
+  }
 } else if (args[0] === 'api' && endpoint.includes('/pulls')) {
   const query = new URLSearchParams(endpoint.split('?')[1]);
   const head = query.get('head')?.split(':').at(-1);
@@ -527,6 +558,160 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
       NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: f.graph },
   };
+}
+
+for (const [tracked, loss] of [[true, 'accepted'], [false, 'accepted'], [true, 'absent']]) {
+  test(`restart recovers a reviewer request after owner loss (${tracked ? 'tracked' : 'ignored'}, ${loss})`,
+    { timeout: 30000 }, async t => {
+      const f = fixture(t, tracked);
+      const ticket = 'T-55-02';
+      const { branch, epic } = f.rows[ticket];
+      const repo = 'fixture/disposable';
+      const number = 42;
+      const head = 'a'.repeat(40);
+      const base = 'b'.repeat(40);
+      f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+      f.git('config', 'protocol.allow', 'never');
+      fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+      const pr = { number, state: 'open', draft: false, title: ticket + ': Review', body: 'Ticket: ' + ticket,
+        html_url: `https://github.com/${repo}/pull/${number}`,
+        head: { ref: branch, sha: head, repo: { full_name: repo } },
+        base: { ref: epic, sha: base, repo: { full_name: repo } } };
+      const statuses = { [ticket]: { status: 'pr-open', matched_by: 'head', branch, pr: number,
+        pr_binding: { ticket, repo, branch, number }, head_sha: head, pr_base: epic, pr_base_sha: base, epic, repo,
+        checks: { total: 1, failing: 1, pending: 0 } } };
+      const remote = startRetargetFixture(f, [pr]);
+      const change = update => {
+        const data = remote.snapshot();
+        update(data);
+        fs.writeFileSync(remote.file, JSON.stringify(data));
+      };
+      change(data => { data.review = { loss, calls: [], comments: [], reviews: [{ id: 20, state: 'APPROVED',
+        commit_id: 'c'.repeat(40), submitted_at: '2026-09-07T09:00:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } }] }; });
+      const controllerPath = path.resolve(__dirname, scripts, 'run-controller.cjs');
+      const old = spawn(process.execPath, ['-e', `
+        const { bindEpic, createRunController } = require(${JSON.stringify(controllerPath)});
+        const { binding } = createRunController().beginEpic(bindEpic({ graphDir: process.argv[1], phase: 55 }));
+        console.log(JSON.stringify(binding));
+        setInterval(() => {}, 1000);
+      `, f.graph], { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
+      const oldExit = once(old, 'exit');
+      t.after(() => { if (old.exitCode === null && old.signalCode === null) old.kill('SIGKILL'); });
+      const [binding] = await once(old.stdout, 'data');
+      fs.writeFileSync(remote.dyingHost, String(old.pid));
+      publishFixture(f, statuses);
+      const act = reference => JSON.parse(execFileSync(process.execPath,
+        [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'act', ticket, '--graph', f.graph, '--action', 'rerequest', '--json'],
+        { cwd: f.root, env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(reference) }, encoding: 'utf8', timeout: 12000 }));
+      assert.ok(act(JSON.parse(binding)).error);
+      assert.equal((await oldExit)[1], 'SIGKILL');
+
+      const scope = bindEpic({ graphDir: f.graph, phase: 55 });
+      const controller = createRunController();
+      const id = reviewRequestIntent(repo, number, head);
+      const retained = () => controller.readEffect(scope, id);
+      const before = retained();
+      const [body] = remote.snapshot().review.calls;
+      assert.equal(before.claim.status, 'linked');
+      assert.equal(before.claim.progress.review.steps.coderabbit.done, undefined);
+      assert.equal(body, '@coderabbitai full review\n\n' + before.claim.progress.review.steps.coderabbit.marker);
+      assert.equal(remote.snapshot().review.comments.length, loss === 'accepted' ? 1 : 0);
+
+      const supervisor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      const supervisorExit = once(supervisor, 'exit');
+      t.after(() => { if (supervisor.exitCode === null && supervisor.signalCode === null) supervisor.kill('SIGKILL'); });
+      let interrupt = false;
+      let readComments = false;
+      const io = { step(script, args) {
+        if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+        if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+        if (script === 'git') {
+          assert.deepEqual(args, ['ls-remote', '--exit-code', '--refs', 'origin', 'refs/heads/' + epic]);
+          return true;
+        }
+        assert.equal(script, 'gh');
+        assert.equal(args[0], 'api');
+        assert.ok(!args.includes('POST'));
+        const result = JSON.parse(execFileSync('gh', args, { cwd: f.root, env: remote.env, encoding: 'utf8' }));
+        if (args[1]?.endsWith('/comments')) readComments = true;
+        if (interrupt && readComments && args[1] === `repos/${repo}/pulls/${number}`) {
+          throw new Error('injected interruption after reviewer readback');
+        }
+        return result;
+      } };
+      const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: supervisor.pid, fixtureIO: io });
+      const proof = approval(start.status().identity, Date.now());
+      const drained = start.request('resume', proof);
+      const evidence = () => inventory(f, drained, proof, {
+        effects: { [id]: { digest: digest(before), reference: 'supplied receipt cannot replace reviewer readback', disposition: 'applied' } },
+      });
+      const kill = process.kill;
+      const group = before.claim.review_helper_group;
+      const alive = t.mock.method(process, 'kill', (pid, signal) =>
+        pid === -group && signal === 0 ? true : kill(pid, signal));
+      const working = await start.reconcile(evidence());
+      alive.mock.restore();
+      assert.equal(working.restart.holds[0].code, 'RESTART_QUIESCENCE');
+      assert.equal(readComments, false);
+      assert.deepEqual(retained(), before);
+
+      const foreign = { id: 32, body: '@coderabbitai full review\n\n<!-- shipyard-review:11111111-1111-4111-8111-111111111111 -->' };
+      if (loss === 'accepted') {
+        change(data => { data.review.comments = [{ id: 21, body }, { id: 22, body }]; });
+        assert.match((await start.reconcile(evidence())).restart.holds[0].message, /identity, body or parent is unverified/);
+        change(data => { data.review.comments = null; });
+        assert.match((await start.reconcile(evidence())).restart.holds[0].message, /feedback is unreadable/);
+        change(data => {
+          data.review.comments = [{ id: 21, body }, foreign];
+          data.pulls[0].base.sha = 'e'.repeat(40);
+        });
+        assert.match((await start.reconcile(evidence())).restart.holds[0].message, /differs from the intended repository, head or base/);
+        assert.deepEqual(retained(), before);
+      }
+      change(data => {
+        data.review.comments = loss === 'accepted' ? [{ id: 21, body }, foreign] : [foreign];
+        data.pulls[0].base.sha = base;
+      });
+      interrupt = true;
+      readComments = false;
+      const interrupted = await start.reconcile(evidence());
+      assert.equal(interrupted.restart.stage, 'reconciling');
+      assert.match(interrupted.restart.holds[0].message, /injected interruption after reviewer readback/);
+      assert.deepEqual(retained(), before);
+      supervisor.kill('SIGTERM');
+      await supervisorExit;
+
+      interrupt = false;
+      const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: io });
+      const fresh = evidence();
+      Object.assign(fresh.epic, { restart_epoch: interrupted.owner.epoch, restart_lease: interrupted.owner.lease_id });
+      const publishing = await restart.reconcile(fresh);
+      assert.equal(publishing.restart.stage, 'publishing', JSON.stringify(publishing.restart.holds));
+      const { binding: current } = restart.complete(evidence());
+      assert.equal(current.epoch, before.claim.epoch + 2);
+      const after = retained();
+      const { settlement, ...settled } = after.claim;
+      assert.deepEqual(settled, { ...before.claim, status: 'settled' });
+      assert.equal(settlement.evidence.digest, digest(before));
+      assert.deepEqual(settlement.evidence.steps, { coderabbit: loss === 'accepted' ? { comment_id: 21 } : null });
+      assert.equal(settlement.disposition, loss === 'accepted' ? 'applied' : 'not_applied');
+      assert.deepEqual(remote.snapshot().review.calls, [body]);
+      if (loss === 'accepted') {
+        change(data => { data.review.reviews[0].commit_id = head; });
+        assert.deepEqual(act(current), { already: true, confirmed: true });
+        assert.deepEqual(remote.snapshot().review.calls, [body]);
+      } else {
+        assert.deepEqual(act(current), { confirmed: true, reviewers: ['coderabbitai', 'copilot'] });
+        assert.deepEqual(remote.snapshot().review.calls, [body, body, 'copilot']);
+        const renewed = controller.readEffect(scope, reviewRequestIntent(repo, number, head, id)).claim;
+        assert.equal(renewed.epoch, current.epoch);
+        assert.equal(renewed.submission_epoch, current.epoch);
+        assert.equal(renewed.operation.details.retry_of, id);
+        assert.equal(renewed.status, 'settled');
+        assert.deepEqual(retained(), after);
+        assert.deepEqual(act(current), { already: true, confirmed: true });
+      }
+    });
 }
 
 test('a stalled Sentinel rerun returns with its reservation and requires live evidence before settlement', { timeout: 20000 }, t => {

@@ -545,6 +545,10 @@ function sameIntent(left, right) {
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
+function reviewRequestIntent(repo, number, head, predecessor) {
+  return 'review-' + digest(predecessor ? [repo.toLowerCase(), number, head, predecessor] : [repo.toLowerCase(), number, head]);
+}
+
 function assertNoOrphanEpic(shared, scope) {
   if (shared.protections[scope.key] || Object.values(shared.intents).some(entry =>
     entry.epoch !== null && epicKey(entry.identity) === scope.key)) {
@@ -974,6 +978,39 @@ function createRunController(options = {}) {
     return changeRestart(binding, id, ({ record, scope }) => clone(restartInventoryData(record, scope)));
   }
 
+  function restartReviewObservation(binding, transition, id, expected) {
+    return withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      const key = intentKey(scope.identity, id);
+      const local = record.checkpoint.intents[key];
+      const claim = shared.intents[key];
+      if (record.restart?.id !== transition || record.restart.stage !== 'reconciling'
+          || !sameIntent(local, claim) || local.status !== 'linked' || claim.status !== 'linked'
+          || claim.operation.action !== 'review-rerequest' || claim.epoch === null
+          || Object.hasOwn(claim.operation.details, 'duty') || !Number.isSafeInteger(claim.submitter_pid) || claim.submitter_pid <= 1
+          || claim.epoch >= record.owner.epoch || claim.submission_epoch !== claim.epoch
+          || digest({ local, claim }) !== expected) {
+        refuse('RESTART_EFFECT', 'the reviewer observation lacks its exact linked restart reservation');
+      }
+      const prs = claim.resources.filter(item => item.kind === 'pr');
+      const { branch, canonical_branch: graphBranch, head, base, details } = claim.operation;
+      const { repository, value: number } = prs[0] || {};
+      const repo = repository?.slice('github:'.length);
+      const target = { repository, ticket: details.ticket, branch, graphBranch, resources: claim.resources };
+      const actual = targetProtection(shared, target);
+      if (prs.length !== 1 || repository !== 'github:' + repo || !REPO_SLUG.test(repo || '')
+          || !validOid(head) || !validOid(details.base_oid) || !base || !branch?.startsWith('refs/heads/')
+          || id !== reviewRequestIntent(repo, number, head, details.retry_of)
+          || !memberAllowsTarget(record.members, target)
+          || actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key) {
+        refuse('RESTART_EFFECT', 'the reviewer observation lacks an exact protected PR revision');
+      }
+      return { subject: { repo, number, branch: branch.slice('refs/heads/'.length), head, base, baseOid: details.base_oid },
+        review: clone(claim.progress?.review) };
+    });
+  }
+
   function protectRestartTargets(binding, id, reference, targets) {
     return changeRestart(binding, id, ({ record, scope, restart, now }) => {
       currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
@@ -1374,6 +1411,27 @@ function createRunController(options = {}) {
       fingerprint: digest({ operation, resources: target.resources }), owner_id: session?.owner_id ?? ownerId,
       lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
     };
+    function reviewPredecessor(record, shared) {
+      if (kind !== 'review-rerequest' || operation.details.retry_of === undefined) return null;
+      const { retry_of, ...inputs } = operation.details;
+      const previousKey = intentKey(scope.identity, retry_of);
+      const previous = shared.intents[previousKey];
+      const local = record?.checkpoint.intents[previousKey];
+      const proof = previous?.settlement?.evidence;
+      const pr = target.resources.find(item => item.kind === 'pr');
+      const repo = target.repository.slice('github:'.length);
+      const previousInputs = { ...previous?.operation.details };
+      delete previousInputs.retry_of;
+      if (!pr || id !== reviewRequestIntent(repo, pr.value, operation.head, retry_of)
+          || !sameIntent(local, previous) || local.status !== 'settled' || previous.status !== 'settled'
+          || previous.epoch >= entry.epoch || previous.settlement?.disposition !== 'not_applied'
+          || proof?.reference !== 'review-rerequest-readback' || !object(proof.steps)
+          || !Array.isArray(proof.reviewers) || proof.reviewers.length !== 0 || proof.repo !== repo || proof.pr !== pr.value
+          || stable({ ...previous.operation, details: previousInputs }) !== stable({ ...operation, details: inputs })) {
+        refuse('EFFECT_HELD', 'the renewed review request requires verified absence on the same PR revision');
+      }
+      return previous;
+    }
     function checkAdmission(record, current) {
       const compatibleAggregate = record && upgradedLegacy(record) && AGGREGATE_ACTIONS.has(kind) && !target.ticket
         && record.members.some(member => member.repository === target.repository && member.epic === target.graphBranch);
@@ -1392,6 +1450,7 @@ function createRunController(options = {}) {
     if (session) {
       withEffectOwner(binding, (_scope, record, current) => {
         checkAdmission(record, current);
+        if (kind === 'review-rerequest' && operation.details.retry_of !== undefined) reviewPredecessor(record, effects().read());
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
         if (resumePrepared && (RECONCILABLE_PR_ACTIONS.has(kind) || STAGED_ACTIONS.has(kind)) && existing?.status === 'prepared' && existing.epoch !== entry.epoch) {
@@ -1423,6 +1482,15 @@ function createRunController(options = {}) {
         }
         const protection = targetProtection(shared, target, { includeLegacy: Boolean(marker) });
         const predecessor = predecessorKey && shared.intents[predecessorKey];
+        const priorReview = reviewPredecessor(record, shared)?.progress?.review;
+        let review;
+        if (priorReview) {
+          review = { digest: priorReview.digest, steps: {} };
+          for (const [step, retained] of Object.entries(priorReview.steps)) {
+            if (retained.marker) review.steps[step] = { before: retained.before, marker: retained.marker,
+              ...(retained.submitted && { submitted: true, tracked: true }) };
+          }
+        }
         if (successor && (!predecessor || !(predecessor.status === 'linked' || predecessor.settlement?.disposition === 'applied')
             || !sameIntent(record.checkpoint.intents[predecessorKey], predecessor)
             || predecessor.operation.action !== 'create' || predecessor.operation.branch !== target.branch
@@ -1434,7 +1502,7 @@ function createRunController(options = {}) {
             || outstandingEffects(shared, target.resources).some(other => other !== predecessor)) {
           refuse('EFFECT_HELD', 'the repository target is protected or held by another intent');
         }
-        const claim = { ...entry, status: record ? 'reserved' : 'linked' };
+        const claim = { ...entry, status: record ? 'reserved' : 'linked', ...(review && { progress: { review } }) };
         shared.intents[key] = claim;
         if (predecessor?.status === 'linked') {
           const settlement = { disposition: 'applied', evidence: { publication: id, dispatch_id: details.dispatch_id } };
@@ -1467,7 +1535,8 @@ function createRunController(options = {}) {
           return { granted: false, claim: clone(claim) };
         }
         const fresh = newReservations.has(key) && claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id;
-        const resumable = resumeReserved && RECONCILABLE_PR_ACTIONS.has(claim.operation.action);
+        const resumable = resumeReserved && RECONCILABLE_PR_ACTIONS.has(claim.operation.action)
+          && (claim.operation.action !== 'review-rerequest' || claim.epoch === record.owner.epoch && claim.lease_id === record.owner.lease_id);
         const staged = resumeReserved && STAGED_ACTIONS.has(claim.operation.action);
         const legacyGit = record.mode === 'legacy' && record.restart?.stage === 'complete'
           && legacyLifecycleAction(claim.operation.action) && record.coordinator_writer?.action === claim.operation.action
@@ -1639,7 +1708,7 @@ function createRunController(options = {}) {
 
   function sentinelReviewBinding({ repo, number, branch, head, base }) {
     const shared = effects().read();
-    const id = 'review-' + digest([repo.toLowerCase(), number, head]);
+    const id = reviewRequestIntent(repo, number, head);
     const claims = Object.values(shared.intents).filter(entry => entry.intent_id === id && entry.status === 'linked'
       && entry.operation.action === 'review-rerequest' && entry.review_helper_group === process.ppid
       && entry.operation.branch === canonicalRef(branch, 'reviewer branch') && entry.operation.base === base
@@ -1693,7 +1762,9 @@ function createRunController(options = {}) {
         }
       } else if (kind === 'review-rerequest') {
         if (action !== 'reinit' || claim.status !== 'linked' || claim.review_helper_group !== process.ppid
-            || claim.epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
+            || id !== reviewRequestIntent(repo, number, head, claim.operation.details.retry_of)
+            || claim.epoch !== record.owner.epoch || claim.lease_id !== record.owner.lease_id
+            || claim.submission_epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
             || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')
             || claim.operation.details.base_oid !== undefined && claim.operation.details.base_oid !== baseOid
             || record.mode === 'legacy' && claim.operation.details.base_oid !== baseOid) {
@@ -2378,6 +2449,7 @@ function createRunController(options = {}) {
     restartHold,
     takeRestart,
     restartInventory,
+    restartReviewObservation,
     protectRestartTargets,
     recordRestartAttempt,
     recordRestartHandoff,
@@ -2583,6 +2655,7 @@ module.exports = Object.freeze({
   canonicalRef,
   effectProcessPresent,
   runEffectCommand,
+  reviewRequestIntent,
   statusFor,
   resumeEvidence,
   digest,
