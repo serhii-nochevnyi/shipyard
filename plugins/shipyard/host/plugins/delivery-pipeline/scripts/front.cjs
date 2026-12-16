@@ -1618,6 +1618,9 @@ function formatFront(front) {
         ? 'fixpoint: YES — nothing actionable and no checks running; only human actions and blockers remain → Step 5'
         : 'fixpoint: YES — everything in scope is delivered → Step 5'
     );
+  } else if (front.aggregate_ready?.length) {
+    const prs = front.aggregate_ready.map(target => target.repo + '#' + target.pr).join(', ');
+    lines.push(`fixpoint: NO — resume verified aggregate readiness for ${prs} with the current owner binding, then refresh`);
   } else if (front.actionable_count === 0 && front.counts.dispatched) {
     // Nothing to start, and the reason is that it has all been started. This
     // deserves its own sentence: the wording below sends the run to `ci-wait.cjs`,
@@ -1710,7 +1713,7 @@ function formatFront(front) {
 }
 
 const { repositoryIdentity } = require('./architecture-target.cjs');
-const { createGraphRunStore, createRepositoryEffectStore, epicKey: storeEpicKey, digest } = require('./run-store.cjs');
+const { createGraphRunStore, createRepositoryEffectStore, epicKey: storeEpicKey, intentKey, digest } = require('./run-store.cjs');
 const { normalizeTicketId, samePhase, projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { REPO_SLUG } = require('./repo-resolve.cjs');
 const { validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
@@ -1990,6 +1993,25 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
         .map(intent => intent.intent_id),
       ...pendingReruns.map(([id]) => id),
     ])].sort();
+    const readiness = [];
+    if (!requested && front.fixpoint && authorizedIds.every(id => state[id].status === 'merged')) {
+      for (const id of outstandingEffects) {
+        const key = intentKey(record.identity, id);
+        const claim = shared.intents[key];
+        const local = record.checkpoint.intents[key];
+        const { aggregateReadinessContinuation, effectProcessPresent } = require('./run-controller.cjs');
+        const observed = aggregateReadinessContinuation(record, claim);
+        if (!observed || local?.status !== 'linked' || local.fingerprint !== claim.fingerprint
+            || claim.runner && (effectProcessPresent(claim.runner.pid)
+              || claim.runner.group && effectProcessPresent(-claim.runner.group))) continue;
+        const { branch } = claim.operation;
+        const repo = claim.resources.find(resource => resource.kind === 'ref' && resource.value === branch)?.repository;
+        if (!repo?.startsWith('github:') || !record.members.some(member => member.repository === repo && member.epic === branch)) continue;
+        readiness.push({ ...observed, repo: repo.slice('github:'.length), epic: branch.slice('refs/heads/'.length),
+          phase: record.identity.phase });
+      }
+    }
+    if (readiness.length) front.aggregate_ready = readiness;
     if (outstandingEffects.length) front.fixpoint = false;
     const waitTargets = epicWaitTargets(front, state, true, legacy ? observed : undefined);
     const relevantObservations = Object.fromEntries(observedIds.map(id => [id, facts.observation.tickets[id]]));

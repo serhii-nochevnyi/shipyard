@@ -545,6 +545,38 @@ function sameIntent(left, right) {
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
+function aggregateReadinessReceipt(claim) {
+  const { runner: _runner, ...stableClaim } = claim;
+  if (stableClaim.progress?.readiness_attempt_epoch !== undefined) {
+    const { readiness_attempt_epoch: _attempt, ...progress } = stableClaim.progress;
+    stableClaim.progress = progress;
+  }
+  return digest(stableClaim);
+}
+
+function aggregateReadinessContinuation(record, claim) {
+  if (claim?.status !== 'linked' || claim.operation.action !== 'aggregate-ready') return null;
+  const proof = record?.restart?.reconciled?.continuations?.[claim.intent_id];
+  if (proof?.stage !== 'verified-unapplied-readiness') return null;
+  const { pr, head, baseOid } = claim.operation.details;
+  const observation = { intent_id: claim.intent_id, pr, head, base_oid: baseOid };
+  return aggregateReadinessReceipt(claim) === proof.receipt && digest(observation) === digest(proof.observation) ? observation : null;
+}
+
+function reviewRequestCanContinue(claim) {
+  const settlement = claim?.settlement;
+  const proof = settlement?.evidence;
+  if (claim?.status !== 'settled' || proof?.reference !== 'review-rerequest-readback'
+      || !object(proof.steps) || !Array.isArray(proof.reviewers)) return false;
+  if (settlement.disposition === 'not_applied') return proof.reviewers.length === 0;
+  if (settlement.disposition !== 'applied' || !proof.reviewers.length) return false;
+  if (proof.complete !== undefined) return proof.complete === false;
+  const retained = claim.progress?.review?.steps;
+  const steps = ['coderabbit', 'request'];
+  return steps.some(step => object(proof.steps[step])) && steps.some(step =>
+    !object(proof.steps[step]) && !(retained?.[step]?.done === true && retained[step].result === false));
+}
+
 function reviewRequestIntent(repo, number, head, predecessor) {
   return 'review-' + digest(predecessor ? [repo.toLowerCase(), number, head, predecessor] : [repo.toLowerCase(), number, head]);
 }
@@ -1426,11 +1458,9 @@ function createRunController(options = {}) {
       const repo = target.repository.slice('github:'.length);
       const previousInputs = { ...previous?.operation.details };
       delete previousInputs.retry_of;
-      const reclaimable = previous?.settlement?.disposition === 'not_applied' && proof?.reviewers?.length === 0
-        || previous?.settlement?.disposition === 'applied' && proof?.complete === false && proof.reviewers?.length > 0;
       if (!pr || id !== reviewRequestIntent(repo, pr.value, operation.head, retry_of)
           || !sameIntent(local, previous) || local.status !== 'settled' || previous.status !== 'settled'
-          || previous.epoch >= entry.epoch || !reclaimable
+          || previous.epoch >= entry.epoch || !reviewRequestCanContinue(previous)
           || proof?.reference !== 'review-rerequest-readback' || !object(proof.steps)
           || !Array.isArray(proof.reviewers) || proof.repo !== repo || proof.pr !== pr.value
           || stable({ ...previous.operation, details: previousInputs }) !== stable({ ...operation, details: inputs })) {
@@ -1861,11 +1891,14 @@ function createRunController(options = {}) {
     });
   }
 
-  function authorizeEffectCommand(binding, id, action, runner, { observe = false } = {}) {
+  function authorizeEffectCommand(binding, id, action, runner, { observe = false, continuedReadiness = false } = {}) {
     return stagedEffect(binding, id, action, (claim, context) => {
       if (claim.status !== 'linked' || (!observe && context.mode !== 'active')
           || claim.runner?.id !== runner || claim.runner.epoch !== context.epoch || claim.runner.group !== process.pid) {
         refuse('SESSION_FENCED', 'the effect subprocess has no current runner grant');
+      }
+      if (continuedReadiness && action === 'aggregate-ready' && !observe) {
+        claim.progress.readiness_attempt_epoch = context.epoch;
       }
     });
   }
@@ -2552,7 +2585,9 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
               ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase, membership: [grant.ticket] })
               : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
             if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
-            controller.authorizeEffectCommand(binding, grant.id, grant.action, grant.runner, { observe: grant.observe });
+            if (deadline !== null && Date.now() >= deadline) process.exit(1);
+            controller.authorizeEffectCommand(binding, grant.id, grant.action, grant.runner,
+              { observe: grant.observe, continuedReadiness: grant.readyPin?.continuedReadiness });
           } catch (error) {
             console.error(error.message);
             process.exit(1);
@@ -2666,7 +2701,7 @@ module.exports = Object.freeze({
   canonicalRef,
   effectProcessPresent,
   runEffectCommand,
-  reviewRequestIntent,
+  aggregateReadinessContinuation, aggregateReadinessReceipt, reviewRequestCanContinue, reviewRequestIntent,
   statusFor,
   resumeEvidence,
   digest,

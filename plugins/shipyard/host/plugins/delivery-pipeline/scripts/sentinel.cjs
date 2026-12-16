@@ -57,7 +57,7 @@ const {
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
 const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent,
-  reviewRequestIntent } = require('./run-controller.cjs');
+  reviewRequestCanContinue, reviewRequestIntent } = require('./run-controller.cjs');
 const { normalizeTicketId, projectPhaseDependencies, samePhase } = require('./phase-dependencies.cjs');
 const { matchPositiveTicketPr, sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { readLedger } = require('./pr-ledger.cjs');
@@ -764,10 +764,7 @@ function currentReviewRequest(live, pr = live.number, head = live.headRefOid) {
   const reconciled = new Set();
   for (;;) {
     const { claim, local } = controller.readEffect(owner, id);
-    const proof = claim?.settlement;
-    const resumable = proof?.disposition === 'not_applied' || proof?.disposition === 'applied' && proof.evidence.complete === false;
-    if (!resumable || proof.evidence.reference !== 'review-rerequest-readback'
-        || !proof.evidence.steps || claim.operation.base !== live.baseRefName
+    if (!reviewRequestCanContinue(claim) || claim.operation.base !== live.baseRefName
         || claim.operation.details.base_oid !== live.baseRefOid) return { id, claim, prepared: !claim && local?.status === 'prepared', reconciled };
     reconciled.add(id);
     id = reviewRequestIntent(live.repo, pr, head, id);
