@@ -1763,7 +1763,7 @@ function connectsToParentHead(root, base, head) {
 }
 
 // @security: a base move without ancestry is admitted only as the primary parent's merged squash, proven live.
-function repairSquashedParentBase(options, prepared, feedback, priorScope, currentScope) {
+function repairSquashedParentBase(options, prepared, feedback, priorScope, currentScope, contains = connectsToParentHead) {
   const root = prepared.commit.worktree;
   const branch = ref => String(ref || '').replace(/^origin[/]/, '');
   const graph = JSON.parse(fs.readFileSync(prepared.graphFile, 'utf8'));
@@ -1788,9 +1788,10 @@ function repairSquashedParentBase(options, prepared, feedback, priorScope, curre
     throw new Error('the base move is not the primary parent landing on its merged destination');
   const landing = repairMergedPullRequest(options, root, feedback.repo, parent.branch, state);
   if (!landing) throw new Error('primary parent PR #' + state.pr + ' is not a merged landing on ' + state.merged_into);
-  if (!connectsToParentHead(root, priorScope.base, landing.head))
+  if (!contains(root, priorScope.base, landing.head))
     throw new Error('prior base is not the merged primary parent head or its ancestor');
-  git(root, ['merge-base', '--is-ancestor', landing.merge_commit, currentScope.base]);
+  if (!contains(root, landing.merge_commit, currentScope.base))
+    throw new Error('the current base lacks the primary parent landing');
   return { ...(epic ? { epic } : { parent: parentId }), ...landing };
 }
 
@@ -2730,7 +2731,7 @@ function proveCiCarrier({ options, selector, subject }, snapshot, board, base) {
     proof = repairCascadeAuthority(stack, row.primary_parent, row.pr_base, board, readLanding, readHead);
   }
   if (!proof?.landings.length || proof.destination.branch !== base || proof.destination.head !== subject.base_head
-      || !proof.landings.every((landing, index) => connectsToParentHead(root, landing.merge_commit,
+      || !proof.landings.every((landing, index) => connectsToRawCiHead(root, landing.merge_commit,
         proof.landings[index + 1]?.head || proof.destination.head))) return null;
   ciContext.recheckCodexScope(selector, subject, options);
   return proof;
@@ -2746,21 +2747,25 @@ function proveCiRetarget({ options, selector, subject, prior }, snapshot, carrie
   if (carrierLanding) {
     const historical = carrierLanding.landings.find(landing => snapshot.tickets[landing.ticket]?.branch === prior.base);
     const anchor = historical?.head || subject.base_head;
-    if (!member(prior.base) || !connectsToParentHead(root, prior.base_head, anchor)) unproven();
+    if (!member(prior.base) || !connectsToRawCiHead(root, prior.base_head, anchor)) unproven();
     return;
   }
   let landing;
   try {
     const prepared = { graphFile, commit: { worktree: root, ticket: subject.ticket } };
+    const contains = (repo, ancestor, head) => {
+      if (!connectsToRawCiHead(repo, ancestor, head)) unproven();
+      return true;
+    };
     landing = repairSquashedParentBase(options, prepared, subject,
-      { base_ref: prior.base, base: prior.base_head }, { base_ref: subject.base, base: subject.base_head });
+      { base_ref: prior.base, base: prior.base_head }, { base_ref: subject.base, base: subject.base_head }, contains);
   } catch (error) {
     if (error.code) throw error;
   }
   if (landing?.into !== epic && landing?.epic !== epic) {
     if (!member(subject.base) || !member(prior.base)) unproven();
     const oldHead = repairBranchHead(options, root, subject.repo, prior.base);
-    if (!oldHead || !connectsToParentHead(root, prior.base_head, oldHead)) unproven();
+    if (!oldHead || !connectsToRawCiHead(root, prior.base_head, oldHead)) unproven();
   }
   ciContext.recheckCodexScope(selector, subject, options);
 }
@@ -2792,14 +2797,20 @@ function ciReceiptMatches(attempt, original) {
 }
 
 function ciNativeQuiescent(attempt) {
-  return ['launching', 'stopped', 'accepted', 'rejected'].includes(attempt.stage)
-    && (attempt.native_stopped === true || ciProcessIsGone(attempt.child_pid));
+  if (!['launching', 'stopped', 'accepted', 'rejected'].includes(attempt.stage)) return false;
+  if (attempt.native_stopped === true) return true;
+  if (attempt.native_group === undefined) return ciProcessIsGone(attempt.child_pid);
+  if (!Number.isSafeInteger(attempt.native_group) || attempt.native_group <= 1) return false;
+  try { process.kill(-attempt.native_group, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
 }
 
 function reconcileCiReservation(ledger, stateRoot, key, write) {
   const attempt = ledger.attempts.at(-1);
   if (attempt?.status !== 'pending') return;
-  const preLaunch = attempt.stage === 'reserved' && attempt.child_pid === undefined && attempt.native_stopped === undefined;
+  const preLaunch = attempt.stage === 'reserved' && attempt.native_group === undefined
+    && attempt.child_pid === undefined && attempt.native_stopped === undefined;
   if (!ciOwnerIsGone(attempt.owner) || (!preLaunch && !ciNativeQuiescent(attempt)))
     fail('REPAIR_PUBLICATION_PENDING', 'original CI reservation may still launch or publish');
   const directory = privateDirectory(stateRoot, 'candidates');
@@ -3111,7 +3122,8 @@ function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
   });
   const update = (facts, custody) => completeCiLineage({ prepared: subject }, dispatchId, { status: 'pending', ...facts },
     stateRoot, key, { launchOwner: owner, ...custody });
-  const begin = () => update({ stage: 'launching' }, { expected: reserved, recheck: readProof() });
+  const begin = group => update({ stage: 'launching', ...(group === undefined ? {} : { native_group: group }) },
+    { expected: reserved, recheck: readProof() });
   return { boundary, input: { ...input, model: selection.model, effort: selection.effort }, selection, recorder, update, begin };
 }
 
@@ -3127,7 +3139,7 @@ function ciRemoteHead(options, root, target) {
 
 function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
   const lock = acquireLock(privateDirectory(stateRoot, 'ci-publication-locks'), candidateId,
-    { waitMs: 0, ttlMs: PLAN_COMMAND_TIMEOUT_MS });
+    { waitMs: 0, requireDeadOwner: true });
   if (!lock) fail('REPAIR_PUBLICATION_PENDING', 'another host owns this signed CI publication');
   try {
     const candidate = readSealed(candidateFile(stateRoot, candidateId), key);
@@ -3153,6 +3165,20 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
       subject_sha256: sha256(canonical(subject)) };
     const file = path.join(privateDirectory(stateRoot, 'ci-publications'), candidateId + '.json');
     const stored = readSealed(file, key);
+    let last = stored;
+    const assertCustody = () => {
+      if (!lock.isOwner() || canonical(readSealed(file, key)) !== canonical(last))
+        fail('REPAIR_PUBLICATION_PENDING', 'original CI publication custody changed');
+    };
+    const record = (status, pushAttempts) => {
+      const next = { ...identity, status, push_attempts: pushAttempts };
+      assertCustody();
+      if (!atomicWrite(file, JSON.stringify(seal(next, key)) + '\n',
+        { exclusive: !last, beforeReplace: assertCustody }))
+        fail('REPAIR_PUBLICATION_PENDING', 'original signed CI candidate already has a publication reservation');
+      last = next;
+      assertCustody();
+    };
     const { status, push_attempts: pushes = stored ? 1 : 0, ...storedIdentity } = stored || {};
     if (stored && (canonical(storedIdentity) !== canonical(identity) || !['pending', 'confirmed'].includes(status)
         || ![1, 2].includes(pushes)))
@@ -3178,9 +3204,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
         if (remoteHead() !== candidate.expected_head)
           fail('REPAIR_PUBLICATION_PENDING', 'original CI lease head is no longer on the remote branch');
         pushAttempts++;
-        if (!atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'pending', push_attempts: pushAttempts }, key))
-            + '\n', { exclusive: !stored }))
-          fail('REPAIR_PUBLICATION_PENDING', 'original signed CI candidate already has a publication reservation');
+        record('pending', pushAttempts);
         try { run('git', ['push', '--porcelain', '--force-with-lease=' + target + ':' + candidate.expected_head,
           'origin', artifact.commit + ':' + target], gitOptions); }
         catch (_) { /* @contract: Only independent remote and PR reads can confirm a push. */ }
@@ -3198,8 +3222,7 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
         'signed CI publication needs independent confirmation; resume candidate ' + candidateId + ': ' + error.message, candidate);
       throw refusal;
     }
-    atomicWrite(file, JSON.stringify(seal({ ...identity, status: 'confirmed', push_attempts: pushAttempts }, key))
-      + '\n', { exclusive: false });
+    record('confirmed', pushAttempts);
     completeCiLineage(subject, candidate.dispatch_id, { status: 'confirmed', outcome: 'fixed',
       receipt_sha256: original.digest, result_head: artifact.commit, candidate_id: candidateId, hypothesis: subject.hypothesis },
       stateRoot, key, { expected: ledger });
@@ -4291,8 +4314,8 @@ function createCodexDeliveryHost(options = {}) {
                 ciNativeStopped = true;
               };
               return Promise.resolve(runtimeHost.launchStatic(selection, { ...launchContext,
-                onBeforeProcessSpawn() {
-                  ciDispatch.begin();
+                onBeforeProcessSpawn(group) {
+                  ciDispatch.begin(group);
                   ciNativeStarted = true;
                 },
                 onProcessSpawned(pid) {
