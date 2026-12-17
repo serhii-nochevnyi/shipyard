@@ -27,7 +27,7 @@ for (const base of ['epic/47-policy', 'develop']) test(`public base-merge preser
   } finally {fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test('exact CI base refresh fences the observed head and fetched base', t => {
+test('exact CI base refresh fences the observed head and fetched base', async t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-base-exact-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project');
@@ -62,20 +62,57 @@ test('exact CI base refresh fences the observed head and fetched base', t => {
   const graph = path.join(root, '.planning', 'graph');
   fs.mkdirSync(graph, { recursive: true });
   fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
-    [ticket]: { phase: 47, files: ['owned.txt'], branch, epic: base },
+    [ticket]: { phase: 47, files: ['owned.txt'], branch, epic: base, pr_base: base },
   } }));
+  const boardFile = path.join(graph, 'delivery-state.json');
+  const board = ref => fs.writeFileSync(boardFile, JSON.stringify({ [ticket]: { pr: 9, branch, base: ref } }));
+  board(base);
+  const bin = path.join(temp, 'bin');
+  fs.mkdirSync(bin);
+  const gitBinary = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.slice(-3).join(' ') === 'remote get-url origin') console.log('https://github.com/acme/demo.git');
+else {
   const { spawnSync } = require('node:child_process');
-  const refresh = (wantHead, wantBase) => spawnSync(process.execPath, [script, ticket,
-    '--worktree', root, '--graph', graph, '--base', base,
-    '--expect-head', wantHead, '--expect-base-oid', wantBase, '--json'], { encoding: 'utf8' });
-  assert.match(refresh(head, original).stderr, /fetched base changed/);
-  assert.equal(git('rev-parse', 'origin/' + base), current);
+  const r = spawnSync(${JSON.stringify(gitBinary)}, args, { stdio: 'inherit' });
+  if (r.status === 0 && args.includes('fetch') && process.env.FIXTURE_FETCH_TOUCH)
+    require('node:fs').writeFileSync(process.env.FIXTURE_FETCH_TOUCH, 'fetched');
+  if (args.includes('merge') && process.env.FIXTURE_MOVE_TRACKING) {
+    const moved = spawnSync(${JSON.stringify(gitBinary)}, args.slice(0, 2).concat('update-ref',
+      ${JSON.stringify('refs/remotes/origin/' + base)}, process.env.FIXTURE_MOVE_TRACKING), { stdio: 'inherit' });
+    if (moved.status !== 0) process.exit(3);
+  }
+  process.exitCode = r.status ?? 1;
+}
+`, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.slice(0, 5).join(' ') !== 'pr view 9 --repo github.com/acme/demo') process.exit(2);
+const fetched = process.env.FIXTURE_FETCH_TOUCH && require('node:fs').existsSync(process.env.FIXTURE_FETCH_TOUCH);
+console.log(JSON.stringify({ number: 9, state: 'OPEN', headRefName: ${JSON.stringify(branch)},
+  baseRefName: fetched ? 'epic/47-retargeted' : process.env.FIXTURE_LIVE_BASE, headRefOid: process.env.FIXTURE_LIVE_HEAD,
+  baseRefOid: process.env.FIXTURE_LIVE_BASE_OID, isCrossRepository: false }));
+`, { mode: 0o700 });
+  const { spawnSync } = require('node:child_process');
+  const refresh = (wantHead, wantBase, live = {}, wantRef = base) => spawnSync(process.execPath, [script, ticket,
+    '--worktree', root, '--graph', graph, '--base', wantRef,
+    '--expect-pr', '9', '--expect-head', wantHead, '--expect-base-oid', wantBase, '--json'], { encoding: 'utf8',
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, FIXTURE_LIVE_BASE: base,
+      FIXTURE_LIVE_HEAD: head, FIXTURE_LIVE_BASE_OID: current, ...live } });
+  const fetchHead = path.join(root, '.git', 'FETCH_HEAD');
+  fs.writeFileSync(fetchHead, 'previous fetch observation');
+  const previousFetch = fs.readFileSync(fetchHead);
+  assert.match(refresh(head, original, { FIXTURE_LIVE_BASE_OID: original }).stderr, /fetched base changed/);
+  assert.equal(git('rev-parse', 'refs/remotes/origin/' + base), original);
+  assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+  assert.equal(git('for-each-ref', 'refs/shipyard/ci-base-refresh'), '');
   assert.equal(git('rev-parse', 'HEAD'), head);
   assert.match(refresh(original, current).stderr, /head or fetched base changed/);
   assert.equal(git('rev-parse', 'HEAD'), head);
   git('-c', 'tag.gpgSign=false', 'tag', 'origin/' + base, original);
   git('branch', 'origin/' + base, original);
-  assert.match(refresh(head, original).stderr, /fetched base changed/);
+  assert.match(refresh(head, original, { FIXTURE_LIVE_BASE_OID: original }).stderr, /fetched base changed/);
   git('switch', '-qc', 'unrelated-same-head');
   assert.match(refresh(head, current).stderr, /branch differs from the ticket/);
   assert.equal(git('rev-parse', 'HEAD'), head);
@@ -83,11 +120,134 @@ test('exact CI base refresh fences the observed head and fetched base', t => {
   assert.match(refresh(head, current).stderr, /branch differs from the ticket/);
   assert.equal(git('rev-parse', 'HEAD'), head);
   git('switch', '-q', branch);
+  for (const live of [{ FIXTURE_LIVE_BASE: 'epic/47-retargeted' },
+    { FIXTURE_LIVE_HEAD: original }, { FIXTURE_LIVE_BASE_OID: original }]) {
+    const refused = refresh(head, current, live);
+    assert.match(refused.stderr, /live PR head or base changed/);
+    assert.equal(git('rev-parse', 'HEAD'), head);
+  }
+  await t.test('inherited Git metadata cannot redirect an exact base refresh', () => {
+    const other = path.join(temp, 'other-project');
+    const gitDir = path.join(other, '.git');
+    execFileSync('git', ['init', '-q', other]);
+    const override = { GIT_DIR: gitDir };
+    const reported = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel', '--absolute-git-dir'], {
+      env: { ...process.env, ...override }, encoding: 'utf8',
+    }).trim().split('\n');
+    assert.deepEqual(reported, [fs.realpathSync(root), fs.realpathSync(gitDir)]);
+    const refused = refresh(head, current, override);
+    assert.match(refused.stderr, /refuses inherited Git checkout overrides/);
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    assert.equal(git('rev-parse', 'refs/remotes/origin/' + base), original);
+    assert.equal(fs.existsSync(path.join(gitDir, 'FETCH_HEAD')), false);
+    assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+  });
+  await t.test('a foreign base cannot update shared tracking or FETCH_HEAD', () => {
+    const foreignBase = 'epic/47-retargeted';
+    const ref = 'refs/remotes/origin/' + foreignBase;
+    git('push', '-q', 'origin', current + ':refs/heads/' + foreignBase);
+    git('update-ref', '-d', ref);
+    board(foreignBase);
+    try {
+      assert.match(refresh(head, current, { FIXTURE_LIVE_BASE: foreignBase }, foreignBase).stderr, /graph base/);
+      assert.equal(git('rev-parse', 'HEAD'), head);
+      assert.throws(() => git('rev-parse', '--verify', '--quiet', ref));
+      assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+    } finally { board(base); }
+  });
+  await t.test('a PR retargeted during fetch cannot update shared tracking', () => {
+    const fetched = path.join(temp, 'retarget-fetched');
+    const refused = refresh(head, current, { FIXTURE_FETCH_TOUCH: fetched });
+    assert.ok(fs.existsSync(fetched));
+    assert.match(refused.stderr, /live PR head or base changed/);
+    assert.equal(git('rev-parse', 'refs/remotes/origin/' + base), original);
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+    assert.equal(git('for-each-ref', 'refs/shipyard/ci-base-refresh'), '');
+  });
+  await t.test('a missing remote branch cannot reuse a cached matching object', () => {
+    const ref = 'refs/heads/' + base;
+    const tracking = 'refs/remotes/origin/' + base;
+    git('--git-dir', remote, 'update-ref', '-d', ref);
+    git('update-ref', tracking, current);
+    try {
+      assert.match(refresh(head, current).stderr, /fetch failed; refusing cached origin refs/);
+      assert.equal(git('rev-parse', 'HEAD'), head);
+      assert.equal(git('rev-parse', tracking), current);
+      assert.equal(git('for-each-ref', 'refs/shipyard/ci-base-refresh'), '');
+      assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+    } finally { git('--git-dir', remote, 'update-ref', ref, current); }
+  });
+  await t.test('a local replacement cannot substitute the pinned clean merge tree', () => {
+    git('replace', current, original);
+    try {
+      assert.equal(git('show', current + ':base.txt'), 'original observed base');
+      const repaired = refresh(head, current);
+      assert.equal(repaired.status, 0, repaired.stderr);
+      assert.equal(JSON.parse(repaired.stdout).result, 'merged cleanly');
+      assert.equal(git('rev-parse', 'HEAD'), current);
+      assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+      git('--no-replace-objects', 'diff', '--quiet', 'HEAD', '--');
+    } finally {
+      git('replace', '-d', current);
+      git('reset', '--hard', head);
+    }
+  });
+  for (const substitution of ['replacement', 'graft']) {
+    await t.test(`a local ${substitution} cannot substitute the pinned conflict tree or ancestry`, () => {
+      fs.writeFileSync(path.join(root, 'base.txt'), 'old ticket snapshot');
+      git('add', 'base.txt');
+      git('commit', '-qm', 'diverged unowned path');
+      const conflictedHead = git('rev-parse', 'HEAD');
+      const env = { FIXTURE_LIVE_HEAD: conflictedHead };
+      if (substitution === 'replacement') git('replace', current, original);
+      else {
+        env.GIT_GRAFT_FILE = path.join(temp, 'inherited-grafts');
+        fs.writeFileSync(env.GIT_GRAFT_FILE, `${conflictedHead} ${current}\n`);
+        assert.equal(spawnSync('git', ['-C', root, 'merge-base', '--is-ancestor', current, conflictedHead],
+          { env: { ...process.env, GIT_GRAFT_FILE: env.GIT_GRAFT_FILE }, encoding: 'utf8' }).status, 0);
+      }
+      try {
+        const repaired = refresh(conflictedHead, current, env);
+        assert.equal(repaired.status, 0, repaired.stderr);
+        assert.equal(JSON.parse(repaired.stdout).result, 'resolved mechanically');
+        assert.equal(git('--no-replace-objects', 'show', '-s', '--format=%P', 'HEAD'), `${conflictedHead} ${current}`);
+        assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+      } finally {
+        if (substitution === 'replacement') git('replace', '-d', current);
+        git('reset', '--hard', head);
+      }
+    });
+  }
+  git('config', 'remote.origin.fetch', '+refs/heads/unrelated:refs/remotes/origin/unrelated');
+  git('update-ref', '-d', 'refs/remotes/origin/' + base);
   const accepted = refresh(head, current);
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.equal(JSON.parse(accepted.stdout).result, 'merged cleanly');
   assert.equal(git('rev-parse', 'HEAD'), current);
   assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+  for (const move of [false, true]) await t.test(move
+    ? 'a tracking ref that moves during merge cannot supply the conflict contents'
+    : 'a name collision cannot supply the mechanical conflict contents', () => {
+    git('reset', '--hard', head);
+    fs.writeFileSync(path.join(root, 'base.txt'), 'old ticket snapshot');
+    git('add', 'base.txt');
+    git('commit', '-qm', 'diverged unowned path');
+    const conflictedHead = git('rev-parse', 'HEAD');
+    if (move) {
+      git('tag', '-d', 'origin/' + base);
+      git('branch', '-D', 'origin/' + base);
+    }
+    const repaired = refresh(conflictedHead, current, { FIXTURE_LIVE_HEAD: conflictedHead,
+      ...(move ? { FIXTURE_MOVE_TRACKING: original } : {}) });
+    assert.equal(repaired.status, 0, repaired.stderr);
+    assert.equal(JSON.parse(repaired.stdout).result, 'resolved mechanically');
+    assert.equal(git('show', '-s', '--format=%P', 'HEAD'), `${conflictedHead} ${current}`);
+    assert.equal(fs.readFileSync(path.join(root, 'base.txt'), 'utf8'), 'current base');
+    if (move) assert.equal(git('rev-parse', 'refs/remotes/origin/' + base), original);
+    assert.equal(git('for-each-ref', 'refs/shipyard/ci-base-refresh'), '');
+    assert.deepEqual(fs.readFileSync(fetchHead), previousFetch);
+  });
 });
 
 test('failed default fetch refuses cached refs before changing the ticket HEAD', () => {

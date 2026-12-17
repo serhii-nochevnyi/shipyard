@@ -991,13 +991,18 @@ its own log, binds the repair lineage and returns `ci_outcome`. Use that result
 for the rerun, quarantine, PLAN-defect and escalation actions below. For
 `base_refresh`, re-read the exact PR head, base ref and base object named by the
 host. Use the existing guarded `base-merge.cjs` action with `--base` from
-`ci_outcome.base`, `--expect-head` from `ci_outcome.head`, and
-`--expect-base-oid` from `ci_outcome.base_head`. The helper checks both OIDs after
-fetching and merges the verified base object. Hold conflicts or mismatched refs.
+`ci_outcome.base`, `--expect-pr` from `ci_outcome.pr`, `--expect-head` from
+`ci_outcome.head`, and `--expect-base-oid` from `ci_outcome.base_head`. The
+helper checks the live PR before fetching and rechecks it before updating the
+shared tracking ref. It merges the verified base object and uses that object
+for mechanical conflict resolution. Hold conflicts or mismatched refs.
 After the base update, resync the
 board and require fresh terminal red checks on the new exact head before
 selecting another CI job. Run a Codex fallback duty pass with `--runtime codex`
-so a proven stale base is offered as `base-merge` before selecting a CI job. For
+so a proven stale base is offered as `base-merge` before selecting a CI job.
+When the duty includes `base_refresh`, pass its `pr`, `base`, `head` and
+`base_head` fields to the same guarded command. Resync if the live PR differs
+from the delivery board or cannot be verified. For
 `flake_candidate`, request a single rerun and record the observed red or green
 result with the host's signature and head. A red result needs a fresh locator
 from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
