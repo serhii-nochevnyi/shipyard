@@ -88,6 +88,14 @@ else {
 `, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
 const args = process.argv.slice(2);
+if (args.join(' ') === 'api repos/acme/demo/pulls/10' && process.env.FIXTURE_LANDING) {
+  const identity = { repo: { full_name: 'acme/demo' } };
+  console.log(JSON.stringify({ number: 10, state: 'closed', merged: true,
+    merge_commit_sha: process.env.FIXTURE_LANDING,
+    head: { ...identity, ref: 'ticket/T-47-01-parent', sha: process.env.FIXTURE_LANDING },
+    base: { ...identity, ref: ${JSON.stringify(base)} } }));
+  process.exit(0);
+}
 if (args.slice(0, 5).join(' ') !== 'pr view 9 --repo github.com/acme/demo') process.exit(2);
 const fetched = process.env.FIXTURE_FETCH_TOUCH && require('node:fs').existsSync(process.env.FIXTURE_FETCH_TOUCH);
 console.log(JSON.stringify({ number: 9, state: 'OPEN', headRefName: ${JSON.stringify(branch)},
@@ -219,6 +227,37 @@ console.log(JSON.stringify({ number: 9, state: 'OPEN', headRefName: ${JSON.strin
       }
     });
   }
+  await t.test('a carrier with the verified epic landing goes through the exact merge command', () => {
+    const graphFile = path.join(graph, 'tickets.json');
+    const initialGraph = fs.readFileSync(graphFile);
+    const initialBoard = fs.readFileSync(boardFile);
+    const parentId = 'T-47-01';
+    const carrierId = 'T-47-03';
+    const parentBranch = 'ticket/T-47-01-parent';
+    const carrier = 'ticket/T-47-03-carrier';
+    const rows = JSON.parse(initialGraph).tickets;
+    rows[ticket] = { ...rows[ticket], pr_base: parentBranch, primary_parent: parentId };
+    rows[parentId] = { branch: parentBranch, phase: 47, epic: base, pr_base: base };
+    rows[carrierId] = { branch: carrier, phase: 47, epic: base, pr_base: base };
+    const bound = { ticket: parentId, repo: 'acme/demo', number: 10, branch: parentBranch };
+    fs.writeFileSync(graphFile, JSON.stringify({ tickets: rows }));
+    fs.writeFileSync(boardFile, JSON.stringify({
+      [ticket]: { pr: 9, branch, status: 'pr-open', base: carrier, pr_base: carrier },
+      [parentId]: { pr: 10, branch: parentBranch, status: 'merged', merged_into: base, merge_sha: original,
+        matched_by: 'recorded', pr_binding: bound },
+      [carrierId]: { branch: carrier, status: 'branched', base },
+    }));
+    git('push', '-q', 'origin', current + ':refs/heads/' + carrier);
+    try {
+      const applied = refresh(head, current, { FIXTURE_LIVE_BASE: carrier, FIXTURE_LANDING: original }, carrier);
+      assert.equal(applied.status, 0, applied.stderr);
+      assert.equal(git('rev-parse', 'HEAD'), current);
+    } finally {
+      git('reset', '--hard', head);
+      fs.writeFileSync(graphFile, initialGraph);
+      fs.writeFileSync(boardFile, initialBoard);
+    }
+  });
   git('config', 'remote.origin.fetch', '+refs/heads/unrelated:refs/remotes/origin/unrelated');
   git('update-ref', '-d', 'refs/remotes/origin/' + base);
   const accepted = refresh(head, current);

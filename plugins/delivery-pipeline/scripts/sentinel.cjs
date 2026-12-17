@@ -1557,13 +1557,18 @@ function codexCiBase(ticket, s, base, repo, handoffs) {
   const pin = { pr: live.number, base: live.baseRefName, head: live.headRefOid, base_head: live.baseRefOid };
   if (!ciRefreshMatchesGraph(ticket, base, tickets, state, () => {
     const slug = repositorySlug(repo);
-    const handoff = handoffs[tickets[ticket].primary_parent];
     return {
       graphDir: GRAPH_DIR,
-      authority: { graphDir: GRAPH_DIR, ticket, repo: slug, legacyPublication: !epicView,
-        handoff: handoff?.status === 'verified' ? handoff : undefined },
+      authority: { graphDir: GRAPH_DIR, ticket, repo: slug,
+        ...(epicView && { confirmLanding: (id, landing) => handoffs[id]?.status === 'verified'
+          && handoffs[id].landingOid === landing.merge && handoffs[id].target === landing.into }) },
       git: {
         resolveRef: ref => ref === `refs/remotes/origin/${base}` ? pin.base_head : null,
+        readLanding: number => {
+          const pr = exactPr(slug, number);
+          if (pr.state !== 'MERGED') return null;
+          return { branch: pr.headRefName, into: pr.baseRefName, merge: pr.mergeCommit?.oid, head: pr.headRefOid };
+        },
         isAncestor: (ancestor, descendant) => {
           if (ancestor === descendant) return true;
           const compare = remoteJson(slug, `compare/${ancestor}...${descendant}`);

@@ -466,11 +466,19 @@ async function main(argv) {
     const liveTickets = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
     const stackProof = () => ({
       graphDir: graph,
-      authority: { graphDir: graph, ticket, repo: slug, legacyPublication: !owner,
-        handoff: owner && board[t.primary_parent]?.status === 'merged'
-          ? controller.readMergeHandoff(owner, t.primary_parent, ticket, { publication: true }) : undefined },
+      authority: { graphDir: graph, ticket, repo: slug,
+        ...(owner && { confirmLanding: (id, landing) => {
+          const handoff = controller.readMergeHandoff(owner, id, undefined, { publication: true });
+          return handoff?.landingOid === landing.merge && handoff.target === landing.into;
+        } }) },
       git: {
         resolveRef: ref => ref === tracking ? exact.baseOid : null,
+        readLanding: number => {
+          const pull = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/pulls/${number}`]));
+          if (pull.number !== number || pull.state !== 'closed' || pull.merged !== true
+              || pull.head?.repo?.full_name?.toLowerCase() !== slug || pull.base?.repo?.full_name?.toLowerCase() !== slug) return null;
+          return { branch: pull.head.ref, into: pull.base.ref, merge: pull.merge_commit_sha, head: pull.head.sha };
+        },
         isAncestor: (from, to) => {
           if (!OID.test(from) || !OID.test(to)) return false;
           if (git(['merge-base', '--is-ancestor', from, to], { tolerate: true }).status === 0) return true;

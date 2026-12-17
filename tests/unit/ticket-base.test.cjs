@@ -299,12 +299,35 @@ test('CI refresh requires authority, exact base, and ancestry for an open landin
   const value = boundFixture(true);
   const { graph, state, destination, authority, git } = value;
   const matches = proof => ciRefreshMatchesGraph(CHILD, destination, graph.tickets, state, proof);
-  const verified = { graphDir: GRAPH_DIR, authority, git };
+  const landings = new Map([[31, { branch: HISTORICAL, into: destination, merge: LANDING, head: HEAD }]]);
+  const verified = { graphDir: GRAPH_DIR,
+    authority: { ...authority, confirmLanding: (id, landing) => id === PARENT && landing.merge === LANDING },
+    git: { ...git, readLanding: number => landings.get(number) } };
   assert.equal(matches(), false);
   assert.equal(matches(() => verified), true);
-  assert.equal(matches(() => ({ ...verified, authority: { ...authority, handoff: undefined } })), false);
-  assert.equal(matches(() => ({ ...verified, git: { ...git, resolveRef: () => HEAD } })), false);
-  assert.equal(matches(() => ({ ...verified, git: { ...git, isAncestor: () => false } })), false);
+  assert.equal(matches(() => ({ ...verified, authority: { ...authority, confirmLanding: () => false } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...verified.git, resolveRef: () => HEAD } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...verified.git, isAncestor: () => false } })), false);
+  state[PARENT].merged_into = 'epic/43';
+  landings.get(31).into = 'epic/43';
+  assert.equal(matches(() => verified), true);
+  state[PARENT].merged_into = destination;
+  landings.get(31).into = destination;
+  const nextId = 'T-43-10';
+  const nextBase = 'ticket/T-43-10-final';
+  graph.tickets[nextId] = { ...graph.tickets[CARRIER], branch: nextBase };
+  state[nextId] = { branch: nextBase, status: 'branched', repo: REPO, base: 'epic/43' };
+  state[CHILD].base = state[CHILD].pr_base = nextBase;
+  Object.assign(state[CARRIER], { status: 'merged', merged_into: nextBase, merge_sha: HEAD });
+  landings.set(32, { branch: destination, into: nextBase, merge: HEAD, head: CARRIER_HEAD });
+  const chain = { ...verified,
+    authority: { ...authority, confirmLanding: (id, landing) => [PARENT, CARRIER].includes(id)
+      && state[id].merge_sha === landing.merge },
+    git: { ...verified.git, resolveRef: ref => ref === `refs/remotes/origin/${nextBase}` ? LANDING : null,
+      isAncestor: (from, to) => (from === LANDING && to === CARRIER_HEAD) || (from === HEAD && to === LANDING) } };
+  assert.equal(ciRefreshMatchesGraph(CHILD, nextBase, graph.tickets, state, () => chain), true);
+  landings.get(32).head = HEAD;
+  assert.equal(ciRefreshMatchesGraph(CHILD, nextBase, graph.tickets, state, () => chain), false);
 });
 
 test('legacy create selects a committed carrier before inspecting its local tracking ref', () => {
