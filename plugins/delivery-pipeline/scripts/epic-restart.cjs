@@ -491,7 +491,7 @@ function observedReceipt(records, id, value) {
     evidence: { digest: observation.digest, reference: observation.reference } };
 }
 
-function releaseCapacity(graphDir, attempt, reservation, evidence) {
+function capacityForAttempt(graphDir, attempt, reservation, evidence) {
   const runtime = attempt.runtime || reservation?.operation.details.runtime || attempt.native_dispatch?.runtime;
   if (!runtime) return;
   const provider = { claude: 'anthropic', codex: 'openai' }[runtime];
@@ -499,8 +499,13 @@ function releaseCapacity(graphDir, attempt, reservation, evidence) {
   if (!provider || !text(settings?.account) || !path.isAbsolute(settings?.store || '')) {
     hold('RESTART_CAPACITY', 'the attempt capacity account and store are unresolved', [attempt.ticket]);
   }
-  const admission = createCapacityCoordinator({ provider, accountScope: settings.account,
+  return createCapacityCoordinator({ provider, accountScope: settings.account,
     storeDir: settings.store, projectId: graphDir, max: 1 });
+}
+
+function releaseCapacity(graphDir, attempt, reservation, evidence) {
+  const admission = capacityForAttempt(graphDir, attempt, reservation, evidence);
+  if (!admission) return;
   const status = admission.snapshot();
   if (status.coverage !== 'shared') hold('RESTART_CAPACITY', 'the shared capacity store is unavailable', [attempt.ticket]);
   const slot = status.leases.find(lease => lease.lease_id === attempt.attempt && lease.project_id === graphDir);
@@ -511,6 +516,39 @@ function releaseCapacity(graphDir, attempt, reservation, evidence) {
   }
   const released = admission.releaseAttempt(attempt.attempt, fingerprint);
   if (released.coverage !== 'shared' || released.reason) hold('RESTART_CAPACITY', 'the attempt capacity receipt could not be reconciled', [attempt.ticket]);
+}
+
+function recoverSettledCapacity(graphDir, attempt, current, reference, effectStore, evidence) {
+  const selector = attempt.attempt;
+  const epic = epicKey(reference);
+  const key = intentKey(reference, selector);
+  const local = current.checkpoint.intents[key];
+  const claim = current.claims[key];
+  const admission = capacityForAttempt(graphDir, attempt, claim || local, evidence);
+  if (!admission) return;
+  const refuse = () => hold('RESTART_CAPACITY', 'the settled attempt has no exact capacity release proof', [attempt.ticket]);
+  const fingerprint = attempt.fingerprint;
+  if (!/^[a-f0-9]{64}$/.test(fingerprint || '')) {
+    const status = admission.snapshot();
+    if (status.coverage !== 'shared' || status.leases.some(slot => slot.lease_id === selector)) refuse();
+    return;
+  }
+  const slot = admission.hasAttempt(selector, fingerprint);
+  if (slot.coverage !== 'shared' || slot.reason) refuse();
+  if (!slot.reserved) return;
+  if (claim?.status !== 'settled' || !['applied', 'not_applied'].includes(claim.settlement?.disposition)
+      || !isObject(claim.settlement.evidence) || !Object.keys(claim.settlement.evidence).length
+      || claim.intent_id !== selector || claim.epoch !== attempt.epoch || claim.fingerprint !== fingerprint
+      || digest({ operation: claim.operation, resources: claim.resources }) !== fingerprint
+      || epicKey(claim.identity) !== epic || digest(local ?? null) !== digest(claim)) refuse();
+  // @invariant: compare the shared receipt under lock before atomically releasing the exact slot.
+  effectStore.transact(shared => {
+    const marker = shared.protections[epic];
+    if (marker?.epoch !== reference.epoch || marker.lease_id !== reference.lease_id
+        || digest(shared.intents[key] ?? null) !== digest(claim)) refuse();
+    const released = admission.releaseAttempt(selector, fingerprint);
+    if (released.coverage !== 'shared' || released.reason) refuse();
+  });
 }
 
 async function observeHandoffs(inventory, facts, tickets, repositories, step, reference, resumeReserved) {
@@ -774,7 +812,11 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
     finally { observedSettlements.delete(digest(pair)); }
   }
   for (const attempt of Object.values(before.checkpoint.recovery.admission?.attempts || {})) {
-    if (DONE_ATTEMPTS.has(attempt.status)) continue;
+    if (attempt.status === 'invalid') continue;
+    if (attempt.status === 'settled') {
+      recoverSettledCapacity(graphDir, attempt, before, reference, effectStore, evidence);
+      continue;
+    }
     const journal = controller.readEffect(reference, attempt.attempt);
     const reservation = journal.claim || journal.local;
     if (reservation?.status !== 'settled' && (reservation || attempt.status !== 'pending' || attempt.dispatched)

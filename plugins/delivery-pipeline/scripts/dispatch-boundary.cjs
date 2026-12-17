@@ -640,7 +640,7 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
     items.set(request.ticket, request);
   }
   epic.receipt();
-  const { guardAdmit, verifyGuard } = require('./epic-admission.cjs');
+  const { assertGuardDuty, guardAdmit, verifyGuard } = require('./epic-admission.cjs');
   for (const member of members) {
     const ticket = member.ticket;
     const { duty, evidence } = items.get(ticket) || {};
@@ -657,6 +657,8 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
         return member;
       };
       if (NATIVE_GUARD_DUTIES.has(duty)) {
+        // @invariant: refusing an incompatible authenticated duty must not reserve a child.
+        assertGuardDuty(duty, member);
         const admitted = epic.mutate(ticket + '-' + duty, observe, () =>
           guardAdmit({ ...input, action: duty }, settings));
         const nested = await guardNativeResult(epic, admitted, evidence, options);

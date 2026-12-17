@@ -224,6 +224,108 @@ function inventory(f, drained, proof, extra = {}) {
     ...extra };
 }
 
+for (const mode of ['exact', 'foreign slot', 'ambiguous receipt']) {
+  test(`restart releases only a protected settled admission capacity slot (${mode})`, { timeout: 30000 }, async t => {
+    const f = fixture(t);
+    const repo = 'fixture/disposable';
+    const ticket = 'T-55-01';
+    const { branch, epic } = f.rows[ticket];
+    f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+    f.git('config', 'protocol.allow', 'never');
+    const head = f.git('rev-parse', 'HEAD');
+    f.git('update-ref', 'refs/remotes/origin/main', head);
+    f.git('update-ref', 'refs/remotes/origin/' + epic, head);
+    f.admission = { oid: head };
+    const number = 31;
+    const remoteRepo = { full_name: repo };
+    const live = { number, state: 'OPEN', headRefName: branch, headRefOid: head,
+      baseRefName: epic, baseRefOid: head, isCrossRepository: false };
+    const statuses = { [ticket]: { status: 'pr-open', matched_by: 'head', branch, pr: number, draft: false,
+      head_sha: head, base: epic, pr_base: epic, pr_base_sha: head, merge_state: 'CLEAN',
+      checks: { total: 1, failing: 1, pending: 0 }, pr_binding: { ticket, repo, branch, number } } };
+    const remote = startRetargetFixture(f, [{
+      number, state: 'open', title: ticket + ': Parent', body: 'Ticket: ' + ticket,
+      head: { ref: branch, sha: head, repo: remoteRepo }, base: { ref: epic, sha: head, repo: remoteRepo },
+    }]);
+    const controllerPath = path.resolve(__dirname, scripts, 'run-controller.cjs');
+    const predecessor = spawn(process.execPath, ['-e', `
+      const { bindEpic, createRunController } = require(${JSON.stringify(controllerPath)});
+      const { binding } = createRunController().beginEpic(bindEpic({ graphDir: process.argv[1], phase: 55 }));
+      console.log(JSON.stringify(binding));
+      setInterval(() => {}, 1000);
+    `, f.graph], { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
+    const exited = once(predecessor, 'exit');
+    t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill('SIGKILL'); });
+    const [bound] = await Promise.race([once(predecessor.stdout, 'data'), exited]);
+    const binding = JSON.parse(bound);
+    publishFixture(f, statuses);
+    const capacityPath = require.resolve(scripts + 'capacity-lease.cjs');
+    const admissionPath = require.resolve(scripts + 'epic-admission.cjs');
+    const store = path.join(f.area, 'capacity');
+    const interrupted = spawnSync(process.execPath, ['-e', `
+      const [graphDir, ticket, live] = JSON.parse(process.argv[1]);
+      const coordinator = require(${JSON.stringify(capacityPath)});
+      require.cache[${JSON.stringify(capacityPath)}].exports = { ...coordinator, createCapacityCoordinator(options) {
+        return { ...coordinator.createCapacityCoordinator(options), releaseAttempt() { process.kill(process.pid, 'SIGKILL'); } };
+      } };
+      const admission = require(${JSON.stringify(admissionPath)});
+      const options = { observePr: () => live };
+      const { guard } = admission.guardAttempt({ graphDir, ticket, runtime: 'codex' }, options);
+      console.log(guard);
+      admission.reconcileAttempt({ graphDir, guard }, options);
+    `, JSON.stringify([f.graph, ticket, live])], { cwd: f.root, encoding: 'utf8', timeout: 10000,
+      env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding), SHIPYARD_CAPACITY_PROVIDER: 'openai',
+        SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture', SHIPYARD_CAPACITY_STORE: store } });
+    assert.equal(interrupted.signal, 'SIGKILL', interrupted.stderr);
+    const id = interrupted.stdout.trim();
+    const key = intentKey(binding, id);
+    const graph = createGraphRunStore(f.graph);
+    const checkpoint = graph.read().epics[epicKey(binding)].checkpoint;
+    const attempt = checkpoint.recovery.admission.attempts[id];
+    const effects = createRepositoryEffectStore();
+    assert.equal(attempt.status, 'settled');
+    assert.deepEqual(effects.read().intents[key], checkpoint.intents[key]);
+    assert.equal(checkpoint.intents[key].settlement.disposition, 'not_applied');
+    const { createCapacityCoordinator } = require(capacityPath);
+    const settings = { provider: 'openai', accountScope: 'fixture', storeDir: store, max: 8 };
+    const coordinator = createCapacityCoordinator({ ...settings, projectId: f.graph });
+    const foreign = createCapacityCoordinator({ ...settings, projectId: path.join(f.area, 'foreign') });
+    assert.equal(coordinator.hasAttempt(id, attempt.fingerprint).reserved, true);
+    assert.equal(foreign.reserveAttempt({ attempt: 'neighbor-attempt', fingerprint: 'a'.repeat(64), role: 'guard' }).admitted, true);
+    if (mode === 'foreign slot') {
+      assert.equal(coordinator.releaseAttempt(id, attempt.fingerprint).released, true);
+      assert.equal(foreign.reserveAttempt({ attempt: id, fingerprint: attempt.fingerprint, role: 'guard' }).admitted, true);
+    }
+    if (mode === 'ambiguous receipt') graph.transact(state => {
+      state.epics[epicKey(binding)].checkpoint.intents[key].settlement.evidence = { altered: true };
+    });
+    predecessor.kill('SIGKILL');
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+    const restart = createRestart({ graphDir: f.graph, phase: 55, fixtureIO: { step(script, args) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+      if (script === 'git') return true;
+      assert.equal(script, 'gh');
+      return JSON.parse(execFileSync('gh', args, { cwd: f.root, env: remote.env, encoding: 'utf8' }));
+    } } });
+    const proof = approval(restart.status().identity, Date.now());
+    const drained = restart.request('resume', proof);
+    const evidence = () => inventory(f, drained, proof, { capacity: { openai: { account: 'fixture', store } } });
+    const result = await restart.reconcile(evidence());
+    assert.equal(foreign.hasAttempt('neighbor-attempt', 'a'.repeat(64)).reserved, true);
+    if (mode !== 'exact') {
+      assert.equal(result.restart.holds[0]?.code, 'RESTART_CAPACITY', JSON.stringify(result.restart.holds));
+      assert.equal((mode === 'foreign slot' ? foreign : coordinator).hasAttempt(id, attempt.fingerprint).reserved, true);
+      return;
+    }
+    assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+    assert.equal(coordinator.hasAttempt(id, attempt.fingerprint).reserved, false);
+    assert.deepEqual((await restart.reconcile(evidence())).restart.holds, []);
+    assert.deepEqual(effects.read().intents[key], checkpoint.intents[key]);
+    assert.equal(restart.complete(evidence()).mode, 'active');
+  });
+}
+
 function bindLegacyFixture(f, controller, statuses) {
   const scope = bindEpic({ graphDir: f.graph, phase: 56 });
   const identity = controller.readEpic(scope).identity;

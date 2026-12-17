@@ -1088,13 +1088,19 @@ function settleGuardRef(input, options = {}) {
   });
 }
 
+function assertGuardDuty(action, member) {
+  if (!Object.hasOwn(DUTIES, action) || !DUTIES[action].includes(member.duty)) {
+    hold('GUARD_DUTY_REFUSED', 'the requested action is outside the current scoped duty');
+  }
+}
+
 function guardAdmit(input, options = {}) {
   const ctx = context(input, options, true);
   const parent = input.guard ? verifyGuard(input, options) : null;
   const rows = withView(ctx, snapshot => guardMembers(ctx, snapshot, { ticket: input.ticket }));
   const member = observeMember(ctx, rows[0]);
-  if (!Object.hasOwn(DUTIES, input.action) || !DUTIES[input.action].includes(member.duty)
-      || (parent && !parent.members.some(expected => digest(expected) === digest(member)))) {
+  assertGuardDuty(input.action, member);
+  if (parent && !parent.members.some(expected => digest(expected) === digest(member))) {
     hold('GUARD_DUTY_REFUSED', 'the requested action is outside the current scoped duty');
   }
   const attempt = 'duty-' + crypto.randomUUID();
@@ -1283,6 +1289,7 @@ function reconcileAttempt(input, options = {}) {
 
 module.exports = Object.freeze({
   advanceDispatch, authorizeGuardRef, baseProtectedByOther, candidateDigests, confirmSetup, consumeDuty, consumeGuard, consumeNative,
+  assertGuardDuty,
   checkGuardTargets, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
   recordTracker, repositoryAndRoot, reserveGuardRef, resolveClaimBase, scopedFront, settleGuardRef, shellQuote, targetMode,
   trackerChallenge, verifyDuty, verifyGuard,

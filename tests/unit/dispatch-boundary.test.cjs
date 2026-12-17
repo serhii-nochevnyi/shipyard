@@ -3329,7 +3329,8 @@ function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibil
     Object.assign(state[id], { dependency_epoch: epoch, dependency_mode: 'independent',
       dependency_digest: script('run-store').digest([row.branch, row.epic, row.repo ?? null, row.depends_on, row.primary_parent]) });
   }
-  const schedule = { admission_policy: policyFingerprint(config), maxConcurrentAgents: config.max_concurrent_agents };
+  const schedule = { admission_policy: policyFingerprint(config), maxConcurrentAgents: config.max_concurrent_agents,
+    autoMerge: config.auto_merge === 'epic' && config.integration_mode === 'epic-stacked' };
   if (admissionEligibility) schedule.admission_eligibility = admissionEligibility;
   const observation = { scheduling: schedule, tickets: Object.fromEntries(ids.map(id => [id, {
     status: state[id].status, pr: state[id].pr || null, head: state[id].head_sha || null,
@@ -3349,7 +3350,7 @@ function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibil
   createGraphRunStore(graphDir).transact(facts => { facts.publication_head = publicationHead(graphDir); });
 }
 
-async function prepareNativeFixture(tmp, runtime, landing, { guardOnly = false, link = true } = {}) {
+async function prepareNativeFixture(tmp, runtime, landing, { guardOnly = false, link = true, guardDuty = 'fix' } = {}) {
   const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
   const root = path.join(tmp, 'project');
   const graphDir = path.join(root, '.planning', 'graph');
@@ -3408,6 +3409,8 @@ async function prepareNativeFixture(tmp, runtime, landing, { guardOnly = false, 
   const state = {
     [ticket]: { status: 'pending', branch, base, base_oid: oid, ready: true },
     [parent]: { ...prState(parent, renamedParent, 31),
+      ...(guardDuty === 'merge' ? { checks: { total: 1, failing: 0, pending: 0 }, merge_scope: 'stacked',
+        integration_branch: 'main', epic: epicBranch, review_decision: 'APPROVED' } : {}),
       ...(landing ? { status: 'merged', merged_into: carrierBranch, merge_sha: oid } : {}) },
     ...(landing ? { [carrier]: prState(carrier, carrierBranch, 32) } : {}),
   };
@@ -3604,6 +3607,67 @@ nativeFixtureTest('epic claim launches both native delivery hosts once from each
 function gitCommon(root) {
   return require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs').repositoryIdentity(root);
 }
+
+nativeFixtureTest('epic ineligible guard duty settles without submitting and a later exact guard can run', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-guard-refusal-')));
+  const family = { userInfo: os.userInfo, homedir: os.homedir };
+  os.userInfo = () => ({ homedir: tmp });
+  os.homedir = () => tmp;
+  try {
+    const runtime = 'codex';
+    const role = 'pr-sentinel';
+    const f = await prepareNativeFixture(tmp, runtime, false, { guardOnly: true, guardDuty: 'merge' });
+    const admission = f.script('epic-admission');
+    const recorder = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+    const host = boundaryModule.createDispatchBoundary({ recorder, adapters: { codex: fakeAdapter() } });
+    const { createGraphRunStore, epicKey, digest } = f.script('run-store');
+    const graph = createGraphRunStore(f.graphDir);
+    const attempts = () => graph.read().epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts;
+    const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: f.settings.env.SHIPYARD_CAPACITY_STORE,
+      projectId: f.graphDir, provider: 'openai', accountScope: 'test', max: 1 });
+    const consume = env => boundaryModule.consumeEpicAdmission({ graphDir: f.graphDir, ticket: f.ticket,
+      worktree: f.root, runtime, role }, { ...f.settings, env });
+    const run = async (epic, duty, execGuardCommand) => {
+      await boundaryModule.withEpicAdmission(epic, () => host.dispatch({ runtime, role },
+        { ticket: f.ticket, worktreePath: f.root }));
+      const result = await boundaryModule.applyGuardRequests(epic, [{ ticket: f.ticket, duty }],
+        { ...f.settings, execGuardCommand });
+      epic.complete(result, result.pending_duties);
+      return result;
+    };
+    const epic = consume(f.settings.env);
+    assert.equal(epic.checked.members[0].duty, 'merge');
+    const blocked = await run(epic, 'ci-fix', () => assert.fail('an ineligible request cannot invoke the guard helper'));
+    assert.equal(blocked.outcome, 'blocked');
+    assert.match(blocked.refused[0].reason, /outside the current scoped duty/);
+    assert.deepEqual(blocked.pending_duties, []);
+    assert.deepEqual(Object.keys(attempts()), [f.guard]);
+    assert.equal(attempts()[f.guard].status, 'settled');
+    assert.deepEqual(Object.keys(attempts()[f.guard].native_dispatch.mutations || {}), []);
+    assert.equal(attempts()[f.guard].native_dispatch.result_digest, digest(blocked));
+    assert.equal(capacity.snapshot().in_flight, 0);
+    const env = { ...f.settings.env, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding), SHIPYARD_EPIC_ATTEMPT: undefined };
+    const request = { graphDir: f.graphDir, runtime, ticket: f.ticket, dispatchId: 'dd-' + crypto.randomUUID() };
+    const settings = { ...f.settings, env };
+    const { guard } = admission.guardAttempt(request, settings);
+    admission.advanceDispatch({ ...request, guard }, settings);
+    admission.advanceDispatch({ ...request, guard, pid: process.pid }, settings);
+    let commands = 0;
+    const allowed = await run(consume({ ...env, SHIPYARD_EPIC_ATTEMPT: guard }), 'merge', (_node, args) => {
+      commands++;
+      assert.equal(args[args.indexOf('--guard') + 1], guard);
+      assert.equal(args[args.indexOf('--action') + 1], 'merge');
+      return JSON.stringify({ merged: true });
+    });
+    assert.equal(allowed.outcome, 'clear');
+    assert.equal(commands, 1);
+    assert.equal(attempts()[guard].status, 'settled');
+    assert.equal(capacity.snapshot().in_flight, 0);
+  } finally {
+    Object.assign(os, family);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 nativeFixtureTest('epic guard admits existing PRs and hands native duties back with one shared slot', async () => {
   for (const runtime of ['codex', 'claude']) {
