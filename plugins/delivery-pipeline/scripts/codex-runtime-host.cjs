@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { CODEX_MODEL_IDS } = require('./runtime-adapters.cjs');
-const { createDurableRecorder } = require('./dispatch-boundary.cjs');
+const { createDurableRecorder, epicNativeSpawn, recordCodexSpawnRefusal, authorizeGatedCodexSpawn } = require('./dispatch-boundary.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, probeReasonToCode } = require('./runtime-context.cjs');
 
 const SCHEMA = 'shipyard.codex-runtime-host.v1';
@@ -45,6 +45,14 @@ function hostError(code, message, details = {}) {
 
 function fail(code, message, details = {}) {
   throw hostError(code, message, details);
+}
+
+const nativeSpawnFailures = new WeakMap();
+
+function isNativeSpawnFailure(error, scope, dispatchId) {
+  const failure = nativeSpawnFailures.get(error);
+  return !!failure && failure.dispatchId === dispatchId && failure.runId === scope.run_id
+    && failure.worktree === scope.worktree;
 }
 
 function text(value, field, max = 2048) {
@@ -1241,30 +1249,75 @@ function createCodexCliLauncher(options = {}) {
       applied_model: model, applied_effort: effort,
       observed_model: model, observed_effort: effort,
     });
+    const gated = spawnImpl === spawn && typeof launchOptions.onBeforeProcessSpawn === 'function';
+    const launcher = gated ? '/bin/sh' : executable;
     let child;
+    const hasPid = () => Number.isSafeInteger(child?.pid) && child.pid > 0;
+    const killChild = () => {
+      if (hasPid()) {
+        try {
+          if (gated) process.kill(-child.pid, 'SIGTERM');
+          else child.kill();
+        } catch (_) {}
+      }
+    };
+    const failBeforeSpawn = error => {
+      const failure = hostError('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
+      nativeSpawnFailures.set(failure, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
+      throw failure;
+    };
     const stdout = [], stderr = [];
     try {
+    if (!gated) launchOptions.onBeforeProcessSpawn?.();
     try {
-      child = spawnImpl(executable, args, {
+      // @invariant: the detached launcher cannot exec Codex until its group has durable custody.
+      const launchArgs = gated
+        ? ['-c', 'IFS= read -r permit <&3 && [ "$permit" = start ] || exit 1; exec 3<&-; exec "$@"',
+          'shipyard-codex-launch', executable, ...args]
+        : args;
+      child = epicNativeSpawn('codex', spawnImpl, { gatedCodex: gated })(launcher, launchArgs, {
         cwd: scope.worktree,
         env,
-        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: gated,
+        stdio: gated ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
-      fail('RUNTIME_UNAVAILABLE', 'Codex process could not start: ' + error.message);
+      if (spawnImpl === spawn) throw error;
+      failBeforeSpawn(error);
+    }
+    let spawned = hasPid();
+    let streamsClosed = false;
+    const completion = typeof child?.on === 'function' ? new Promise(resolve => {
+      child.on('spawn', () => { spawned = true; });
+      child.on('error', error => resolve({ error }));
+      child.on('close', (code, signal) => {
+        streamsClosed = true;
+        resolve({ code, signal });
+      });
+      child.on('exit', (code, signal) => resolve({ code, signal }));
+    }) : null;
+    if (completion && spawnImpl === spawn && !spawned) {
+      const { error } = await completion;
+      if (!spawned && !hasPid() && error?.path === launcher && error.syscall === 'spawn ' + launcher
+          && Number.isInteger(error.errno) && error.errno < 0) {
+        recordCodexSpawnRefusal();
+        failBeforeSpawn(error);
+      }
+      fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
     }
     if (!child || !child.stdout || !child.stderr || !child.stdin || typeof child.on !== 'function') {
-      try { child?.kill?.(); } catch {}
+      killChild();
       fail('RUNTIME_UNAVAILABLE', 'Codex launcher returned an invalid child process');
     }
-    if (typeof launchOptions.onProcessSpawned === 'function') {
+    if (gated || typeof launchOptions.onProcessSpawned === 'function') {
       try {
         if (!Number.isSafeInteger(child.pid) || child.pid <= 0) {
           fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
         }
-        launchOptions.onProcessSpawned(child.pid);
+        if (gated) launchOptions.onBeforeProcessSpawn(child.pid);
+        launchOptions.onProcessSpawned?.(child.pid);
       } catch (error) {
-        try { child.kill(); } catch (_) {}
+        killChild();
         throw error;
       }
     }
@@ -1277,7 +1330,7 @@ function createCodexCliLauncher(options = {}) {
       const sessionId = record.thread_id.trim();
       if (announcedSessionId && announcedSessionId !== sessionId) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex output reported conflicting thread identities');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       if (announcedSessionId) return;
@@ -1291,7 +1344,7 @@ function createCodexCliLauncher(options = {}) {
           }));
         } catch (error) {
           sessionCallbackError = error;
-          try { child.kill(); } catch (_) {}
+          killChild();
         }
       }
     };
@@ -1316,7 +1369,7 @@ function createCodexCliLauncher(options = {}) {
       stdoutBytes += bytes.length;
       if (stdoutBytes > NATIVE_SESSION_MAX_BYTES) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex output exceeds its transcript bound');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       stdout.push(bytes);
@@ -1327,30 +1380,45 @@ function createCodexCliLauncher(options = {}) {
       stderrBytes += bytes.length;
       if (stderrBytes > NATIVE_SESSION_MAX_BYTES) {
         sessionCallbackError = hostError('RUNTIME_EVIDENCE_INVALID', 'Codex stderr exceeds its transcript bound');
-        try { child.kill(); } catch (_) {}
+        killChild();
         return;
       }
       stderr.push(bytes);
     });
     try {
+      if (gated) {
+        authorizeGatedCodexSpawn(child.pid);
+        launchOptions.onProcessAuthorized?.();
+        const gate = child.stdio[3];
+        gate.on('error', error => {
+          sessionCallbackError = hostError('RUNTIME_UNAVAILABLE', 'Codex launch authorization failed: ' + error.message);
+          killChild();
+        });
+        gate.end('start\n');
+      }
       const input = agent ? taskRelayInput(agent.role, model, effort, task) : staticInput;
       child.stdin.write(input);
       child.stdin.end();
     } catch (error) {
-      try { child.kill(); } catch (_) {}
+      killChild();
       fail('RUNTIME_UNAVAILABLE', 'Codex process input failed: ' + error.message);
     }
-    const exit = await new Promise((resolve) => {
-      let settled = false;
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        resolve(value);
+    const exit = await completion;
+    if (gated) {
+      // @invariant: leader exit does not prove that the process group has stopped.
+      const groupGone = () => {
+        try { process.kill(-child.pid, 0); }
+        catch (error) { return error.code === 'ESRCH'; }
+        return false;
       };
-      child.on('error', (error) => finish({ error }));
-      child.on('close', (code, signal) => finish({ code, signal }));
-      child.on('exit', (code, signal) => finish({ code, signal }));
-    });
+      const deadline = Date.now() + 2000;
+      while ((!streamsClosed || !groupGone()) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (!streamsClosed || !groupGone()) {
+        fail('RUNTIME_EVIDENCE_MISSING', 'Codex process group did not become quiescent after leader exit');
+      }
+    }
     inspectSessionRecords(Buffer.alloc(0), true);
     if (sessionCallbackError) throw sessionCallbackError;
     const rawStdout = Buffer.concat(stdout).toString('utf8');
@@ -1504,7 +1572,7 @@ function createCodexCliLauncher(options = {}) {
       fail('RUNTIME_EVIDENCE_INVALID', error.message);
     }
     } catch (error) {
-      try { child?.kill?.(); } catch {}
+      killChild();
       throw error;
     }
     } finally {
@@ -1594,7 +1662,9 @@ function createCodexRuntimeHost(options = {}) {
         review_prepared: input.review_prepared,
         sandbox_mode: selection.sandbox_mode || input.sandbox_mode,
         gsd_role: input.gsd_role,
+        onBeforeProcessSpawn: input.onBeforeProcessSpawn,
         onProcessSpawned: input.onProcessSpawned,
+        onProcessAuthorized: input.onProcessAuthorized,
         onSessionStarted: input.onSessionStarted,
         onNativeCompleted: input.onNativeCompleted,
         onTranscriptWritten: input.onTranscriptWritten,
@@ -1704,6 +1774,7 @@ module.exports = Object.freeze({
   taskRelayInput,
   verifyTaskRelay,
   createCodexCliLauncher,
+  isNativeSpawnFailure,
   generatedInstructions,
   createCodexRuntimeHost,
 });

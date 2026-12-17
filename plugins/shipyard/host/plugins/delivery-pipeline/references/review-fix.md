@@ -44,7 +44,7 @@ the base in — never rebase, it re-anchors the very threads you are about to
 resolve:
 
 ```
-node <plugin-root>/scripts/base-merge.cjs <ticket> --worktree <yours> --base <base ref>
+node <plugin-root>/scripts/sentinel.cjs act <ticket> --action base-merge --graph <graph> --duty <id>
 ```
 
 Then re-read the threads: some will have gone outdated by themselves.
@@ -62,8 +62,8 @@ and escalate rather than cycle through one of them again.
    Verification commands, include it in the batch commit.
 3. If the comment is INVALID or out of the ticket's scope: do NOT change code.
    Reply on the thread with a short technical justification
-   (`gh api repos/{owner}/{repo}/pulls/<pr>/comments/<id>/replies -f body=...`
-   or `gh pr comment` referencing the file/line), e.g. why the suggestion is
+   with `reviewers.cjs reply <pr> --comment <id> --body <reason> --graph <graph>
+   --ticket <ticket> --duty <id>` and explain why the suggestion is
    incorrect here, or that it belongs to another ticket (name it).
 4. Never apply a change you cannot justify from the code itself. "The bot
    said so" is not a justification.
@@ -75,7 +75,8 @@ and escalate rather than cycle through one of them again.
    serviced again and again and the PR never merges.
 
    ```
-   node <plugin-root>/scripts/reviewers.cjs resolve <pr> <threadId> [<threadId> ...] [--repo owner/name]
+   node <plugin-root>/scripts/reviewers.cjs resolve <pr> <threadId> [<threadId> ...] [--repo owner/name] \
+     --graph <graph> --ticket <ticket> --duty <id>
    ```
 
    Each entry from `reviewers.cjs unresolved <pr>` carries its `id`; pass those.
@@ -107,25 +108,22 @@ and escalate rather than cycle through one of them again.
   after reviewing its output, `clean --apply` may remove only listed full-line
   additions. It leaves inline and multiline comments for manual handling. If
   cleanup runs, rerun Verification, amend the commit, and run the check again.
-  Push only after the gate passes. **If the PR is APPROVED**, the push dismisses
+  Return the verified candidate to the trusted repair publisher after the gate passes. **If the PR is APPROVED**, the push dismisses
   that approval — push anyway (an open thread on an approved PR is real work),
   but leave a PR comment naming what changed and that the approval was dismissed
   by it, so the reviewer is re-approving knowingly rather than discovering the
   dismissal. **If the push is rejected because the base moved** (a parent squashed into
   the epic while you were working), merge the base in — never rebase onto it:
 
-  ```
-  git fetch origin && git merge origin/<base>
+  ```bash
+  node <plugin-root>/scripts/sentinel.cjs act <ticket> --action base-merge --graph <graph> --duty <id>
   ```
 
-  Rebasing a pushed branch IS a force-push, and it re-anchors the very threads you
-  just resolved: they reopen against the new commits and the round starts over.
-  `node <plugin-root>/scripts/base-merge.cjs <ticket> --worktree <yours> --base <ref>`
-  does it and takes the base's edition for conflicts in files this ticket does not
-  declare; conflicts inside your own `files_modified` are left uncommitted for you
-  to judge. It locates the ticket graph through your worktree's repository, so it
-  runs from where you are; a cross-repo ticket also needs
-  `--graph <conveyor project>/.planning/graph`.
+  The helper takes the base's edition for undeclared paths and leaves owned
+  conflicts for you to resolve in the bound worktree. Edit those paths and
+  resume the same action. Sentinel verifies and publishes the clean result
+  against the live PR. After an interruption, reconcile that duty before
+  retrying publication.
 - Re-read `reviewers.cjs unresolved <pr>`: anything still listed is either
   unfinished or something you deliberately escalated. Do not report done over an
   unresolved thread you meant to close — that is the loop above, one round later.

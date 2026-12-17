@@ -3,12 +3,14 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { createHash } = require('crypto');
 const { spawnSync } = require('child_process');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
 const { needsHuman } = require('../../plugins/delivery-pipeline/scripts/front.cjs');
 
 const ROOT = path.join(__dirname, '..', '..');
 const SCRIPT = path.join(ROOT, 'plugins', 'delivery-pipeline', 'scripts', 'state-sync.cjs');
+const GSD_SYNC = path.join(path.dirname(SCRIPT), 'gsd-sync.cjs');
 const TICKET = 'T-43-01';
 const BRANCH = `ticket/${TICKET}-demo`;
 const EPIC = 'epic/43-demo';
@@ -103,7 +105,7 @@ function fixture(options = {}) {
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
     git: { base_branch: 'main' },
-    delivery_pipeline: { integration_mode: 'epic-stacked', gsd_sync: false, pr_fetch_limit: options.limit || 10 },
+    delivery_pipeline: { integration_mode: 'epic-stacked', gsd_sync: options.gsdSync ?? false, pr_fetch_limit: options.limit || 10 },
     pipeline: options.pipeline || {},
   }));
   fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({
@@ -129,7 +131,7 @@ function fixture(options = {}) {
   return { root, graphDir, bin, responseFile, callsFile };
 }
 
-function run(f, args = [], extraEnv = {}) {
+function run(f, args = [], extraEnv = {}, script = SCRIPT) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (/^(?:SHIPYARD_|GSD_|CLAUDE_|CODEX_|GH_|GITHUB_)/.test(key)
@@ -140,7 +142,7 @@ function run(f, args = [], extraEnv = {}) {
   env.STATE_SYNC_GH_FIXTURE = f.responseFile;
   env.STATE_SYNC_GH_CALLS = f.callsFile;
   fs.mkdirSync(env.HOME, { recursive: true });
-  return spawnSync(process.execPath, [SCRIPT, ...args], {
+  return spawnSync(process.execPath, [script, ...args], {
     cwd: f.root, env: {...env,...extraEnv}, encoding: 'utf8', timeout: 20000,
   });
 }
@@ -186,7 +188,7 @@ test('run from a linked worktree it rebuilds the main checkout board, not a copy
   try {
     git('init', '-q'); git('config', 'user.email', 'a@b.c'); git('config', 'user.name', 'n');
     fs.writeFileSync(path.join(f.root, '.gitignore'), '.planning/graph/*\n!.planning/graph/tickets.json\nbin/\ngh-*\nhome/\n');
-    git('add', '.'); git('commit', '-q', '-m', 'seed');
+    git('add', '.'); git('commit', '-q', '--no-gpg-sign', '-m', 'seed');
     assert.equal(git('worktree', 'add', '-q', '-b', 'ticket/x', linked).status, 0);
     fs.rmSync(path.join(f.graphDir, 'delivery-state-meta.json'), { force: true });
     const result = run({ ...f, root: linked });
@@ -195,6 +197,169 @@ test('run from a linked worktree it rebuilds the main checkout board, not a copy
     assert.deepEqual(fs.readdirSync(path.join(linked, '.planning', 'graph')).sort(), ['tickets.json']);
   } finally {
     git('worktree', 'remove', '--force', linked);
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+function planningDigests(root) {
+  const planning = path.join(root, '.planning');
+  const digests = {};
+  function visit(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(file);
+      else digests[path.relative(planning, file)] = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    }
+  }
+  visit(planning);
+  return digests;
+}
+
+test('explicit linked graph binds the board, tracker, ledger and both GSD invocations', () => {
+  const renamed = 'ticket/T-43-01-renamed';
+  const child = 'T-43-02';
+  const children = {
+    [TICKET]: ticket({ branch: renamed, pr_base: EPIC }),
+    [child]: ticket({ branch: 'ticket/T-43-02-child', primary_parent: TICKET, pr_base: renamed,
+      depends_on: [TICKET], jira: 'DEMO-2' }),
+  };
+  const f = fixture({ ledger: 301, tickets: children, gsdSync: true, pipeline: { jira_todo_statuses: 'To Do' } });
+  const linked = path.join(path.dirname(f.root), `${path.basename(f.root)}-linked`);
+  const competing = { ...f, root: linked, graphDir: path.join(linked, '.planning', 'graph') };
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: f.root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  function installPlanning(root, label) {
+    const planning = path.join(root, '.planning');
+    const phase = path.join(planning, 'phases', '43-identity');
+    fs.mkdirSync(phase, { recursive: true });
+    fs.writeFileSync(path.join(planning, 'PROJECT.md'), `# Project\n\n## Core Value\n${label}\n`);
+    fs.writeFileSync(path.join(planning, 'ROADMAP.md'), '# Roadmap\n\n### Phase 43: Identity\n');
+    for (const [index, id] of [TICKET, child].entries()) {
+      const plan = String(index + 1).padStart(2, '0');
+      fs.writeFileSync(path.join(phase, `43-${plan}-PLAN.md`), [
+        '---', 'phase: 43', `plan: ${plan}`, `title: ${label} ${id}`, 'delivery:', `  ticket: ${id}`, '---', '',
+      ].join('\n'));
+    }
+    return phase;
+  }
+  try {
+    git('init', '-q');
+    git('-c', 'user.name=State Sync Test', '-c', 'user.email=state-sync@example.test',
+      'commit', '-q', '--no-gpg-sign', '--allow-empty', '-m', 'seed');
+    git('worktree', 'add', '-q', '-b', 'competing', linked);
+    git('remote', 'add', 'origin', 'https://github.com/acme/demo.git');
+    const head = git('rev-parse', 'HEAD');
+    git('update-ref', `refs/remotes/origin/${BRANCH}`, head);
+    const open = { ...pr(301, 'OPEN'), headRefOid: head };
+    const merged = pr(301, 'MERGED');
+    const responses = (row) => fs.writeFileSync(f.responseFile, JSON.stringify({
+      open: row.state === 'OPEN' ? [row] : [], view: { 301: row }, branches: ['main', EPIC, BRANCH],
+    }));
+    responses(open);
+    const phase = installPlanning(f.root, 'Selected project');
+    installPlanning(linked, 'Competing project');
+    fs.mkdirSync(competing.graphDir, { recursive: true });
+    fs.copyFileSync(path.join(f.graphDir, 'tickets.json'), path.join(competing.graphDir, 'tickets.json'));
+    fs.writeFileSync(path.join(competing.graphDir, 'delivery-state.json'), JSON.stringify({
+      [TICKET]: { ...priorMergedRow(999), branch: renamed }, [child]: { status: 'pending' },
+    }));
+    fs.writeFileSync(path.join(competing.graphDir, 'pr-ledger.json'), JSON.stringify({
+      schema: LEDGER_SCHEMA, entries: { [TICKET]: { number: 999, head: BRANCH, repo: null } },
+    }));
+    fs.writeFileSync(path.join(competing.graphDir, 'tracker.json'), '{}');
+    const alias = path.join(linked, 'selected-graph');
+    fs.symlinkSync(f.graphDir, alias, 'dir');
+    const env = { SHIPYARD_GRAPH_DIR: competing.graphDir };
+    const direct = (args) => run(competing, args, env, GSD_SYNC);
+    const sync = (args) => run(competing, args, env);
+    const seeded = direct(['--json']);
+    assert.equal(seeded.status, 0, seeded.stderr || seeded.stdout);
+    const competitorBefore = planningDigests(linked);
+
+    for (const bad of [['--graph'], ['--graph', ''], ['--graph', '-x'], ['--graph', '--full'],
+      ['--graph', alias, '--graph', competing.graphDir], ['--graph', path.join(linked, 'missing')],
+      ['--graph', path.join(linked, 'missing'), '--help']]) {
+      const selectedBefore = planningDigests(f.root);
+      const previousCalls = calls(f).length;
+      assert.notEqual(sync(bad).status, 0, JSON.stringify(bad));
+      assert.notEqual(direct(bad).status, 0, JSON.stringify(bad));
+      assert.deepEqual(planningDigests(f.root), selectedBefore);
+      assert.deepEqual(planningDigests(linked), competitorBefore);
+      assert.equal(calls(f).length, previousCalls, 'invalid graph must refuse before probing GitHub');
+    }
+
+    const resolveChild = (...args) => spawnSync(process.execPath, [path.join(path.dirname(SCRIPT), 'ticket-base.cjs'),
+      'resolve', '--graph-dir', f.graphDir, '--ticket', child, '--requested-base', renamed, ...args],
+    { cwd: linked, encoding: 'utf8' });
+    for (let generation = 1; generation <= 2; generation++) {
+      const result = sync(['--graph', alias]);
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const board = state(f);
+      assert.equal(board[TICKET].pr, 301);
+      assert.equal(board[TICKET].pr_branch, BRANCH);
+      assert.equal(board[TICKET].status, 'pr-open');
+      assert.equal(board[child].base, BRANCH);
+      assert.equal(metadata(f).generation, generation);
+      assert.equal(metadata(f).observation_projection.tickets[TICKET].pr, 301);
+      assert.equal(metadata(f).binding.state_digest, planningDigests(f.root)['graph/delivery-state.json']);
+      assert.equal(metadata(f).binding.front_digest, planningDigests(f.root)['graph/delivery-front.json']);
+      const resolved = resolveChild();
+      assert.equal(resolved.status, 0, resolved.stderr);
+      assert.equal(resolved.stdout.trim(), BRANCH);
+      const strict = resolveChild('--strict');
+      assert.equal(strict.status, 0, strict.stderr);
+      assert.equal(JSON.parse(strict.stdout).oid, head);
+      assert.match(fs.readFileSync(path.join(f.root, '.planning', 'STATE.md'), 'utf8'), /Selected project/);
+      assert.match(fs.readFileSync(path.join(phase, '43-01-SUMMARY.md'), 'utf8'), /301/);
+      assert.ok(fs.existsSync(path.join(phase, '43-identity-VERIFICATION.md')));
+      assert.deepEqual(planningDigests(linked), competitorBefore);
+      const front = JSON.parse(fs.readFileSync(path.join(f.graphDir, 'delivery-front.json')));
+      if (generation === 1) {
+        assert.ok(!front.actionable.execute.includes(child), 'the selected tracker observation is required');
+        const { observe } = require('../../plugins/delivery-pipeline/scripts/tracker-record.cjs');
+        observe(f.graphDir, { ticket: child, jiraKey: 'DEMO-2', status: 'To Do', assigneeProvided: true, assignee: 'none' });
+      } else {
+        assert.ok(front.actionable.execute.includes(child), 'the selected tracker observation was read');
+      }
+    }
+    const publishedBoard = fs.readFileSync(path.join(f.graphDir, 'delivery-state.json'));
+    fs.appendFileSync(path.join(f.graphDir, 'delivery-state.json'), '\n');
+    const tampered = resolveChild('--strict');
+    assert.notEqual(tampered.status, 0);
+    assert.match(tampered.stderr, /committed delivery-board snapshot/);
+    fs.writeFileSync(path.join(f.graphDir, 'delivery-state.json'), publishedBoard);
+    fs.unlinkSync(path.join(f.graphDir, 'pr-ledger.json'));
+    responses(merged);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const landed = sync(['--graph', alias]);
+      assert.equal(landed.status, 0, landed.stderr || landed.stdout);
+      assert.equal(state(f)[TICKET].pr, 301);
+      assert.equal(state(f)[TICKET].pr_branch, BRANCH);
+      assert.equal(state(f)[TICKET].merged_into, EPIC);
+      assert.equal(state(f)[TICKET].merge_sha, MERGE_SHA);
+      assert.equal(state(f)[child].base, EPIC);
+      assert.equal(resolveChild().stdout.trim(), EPIC);
+    }
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.graphDir, 'pr-ledger.json'))).entries[TICKET].number, 301);
+    fs.unlinkSync(path.join(phase, '43-identity-VERIFICATION.md'));
+    const projected = direct(['--graph', alias, '--phase', '43', '--json']);
+    assert.equal(projected.status, 0, projected.stderr || projected.stdout);
+    assert.ok(fs.existsSync(path.join(phase, '43-identity-VERIFICATION.md')));
+    const check = direct(['--graph', alias, '--check', '--json']);
+    assert.equal(check.status, 0, check.stderr || check.stdout);
+    responses(pr(307, 'OPEN', renamed));
+    const newWork = sync(['--graph', alias]);
+    assert.equal(newWork.status, 0, newWork.stderr || newWork.stdout);
+    assert.equal(state(f)[TICKET].pr, 307);
+    assert.equal(state(f)[TICKET].pr_branch, undefined);
+    assert.equal(state(f)[child].base, renamed);
+    assert.equal(state(f)[TICKET].reapable, false);
+    assert.deepEqual(planningDigests(linked), competitorBefore);
+  } finally {
+    fs.rmSync(linked, { recursive: true, force: true });
     fs.rmSync(f.root, { recursive: true, force: true });
   }
 });
@@ -245,6 +410,85 @@ test('an old ledger branch does not authorize a skip after the canonical branch 
   assert.equal(state(f)[TICKET].status, 'merged');
   assert.equal(state(f)[TICKET].branch, renamedBranch);
   assert.equal(state(f)[TICKET].pr_branch, BRANCH);
+});
+
+test('same-title decoys and prior marker rows never publish positive merge or cleanup evidence', () => {
+  const renamed = 'ticket/T-43-01-renamed-plan-title';
+  const child = 'T-43-02';
+  const decoy = pr(301, 'MERGED');
+  for (const variation of ['listing decoy', 'marker history', 'marker with ledger', 'conflicting head', 'conflicting number', 'conflicting repository']) {
+    const marker = variation.startsWith('marker');
+    const previous = { ...priorMergedRow(), branch: renamed, pr_branch: BRANCH, matched_by: 'marker' };
+    const observed = variation === 'conflicting head' ? { ...decoy, headRefName: 'ticket/different' }
+      : variation === 'conflicting number' ? { ...decoy, number: 999, headRefName: renamed }
+        : variation === 'conflicting repository' ? { ...decoy, repo: 'other/repository' } : decoy;
+    const f = fixture({
+      tickets: {
+        [TICKET]: ticket({ branch: renamed, pr_base: EPIC }),
+        [child]: ticket({ branch: 'ticket/T-43-02-child', primary_parent: TICKET, pr_base: renamed, depends_on: [TICKET] }),
+      },
+      previousState: marker ? { [TICKET]: previous } : undefined,
+      ledger: ['listing decoy', 'marker history'].includes(variation) ? undefined : 301,
+      responses: { all: [decoy], view: { 301: observed } },
+    });
+    try {
+      const result = run(f, variation === 'listing decoy' ? ['--full'] : []);
+      assert.equal(result.status, 0, result.stderr);
+      const parent = state(f)[TICKET];
+      assert.equal(parent.status, 'pending', variation);
+      assert.equal(parent.pr, null, variation);
+      assert.equal(parent.merge_sha, undefined, variation);
+      assert.equal(parent.reapable, false, variation);
+      assert.equal(state(f)[child].ready, false, variation);
+      if (variation === 'marker history') assert.equal(fs.existsSync(path.join(f.graphDir, 'pr-ledger.json')), false);
+      if (variation === 'marker with ledger') {
+        assert.ok(calls(f).some((args) => args[0] === 'pr' && args[1] === 'view' && args[2] === '301'));
+        assert.equal(run(f).status, 0);
+        assert.equal(state(f)[TICKET].pr, null, 'the weak binding stays unresolved on the next sync');
+      }
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('a canonical-head lookup keeps conflicts between the listed and numbered PR observations', () => {
+  const renamed = 'ticket/T-43-01-renamed';
+  const conflicting = { ...pr(301, 'OPEN', 'ticket/unrelated'), title: 'Unrelated work' };
+  const canonical = pr(302, 'MERGED', renamed);
+  for (const exact of [[], [canonical]]) {
+    const f = fixture({ ticket: { branch: renamed }, ledger: 301, responses: {
+      open: [conflicting], view: { 301: pr(301, 'MERGED') }, head: { [renamed]: exact },
+    } });
+    try {
+      const result = run(f);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(state(f)[TICKET].pr, exact.length ? 302 : null);
+      assert.equal(state(f)[TICKET].status, exact.length ? 'merged' : 'pending');
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('a renamed live PR supplies its observed head for a non-primary cascade', () => {
+  const primary = 'T-43-02';
+  const primaryBranch = 'ticket/T-43-02-primary';
+  const child = 'T-43-03';
+  const f = fixture({
+    ledger: 301,
+    tickets: {
+      [TICKET]: ticket({ branch: 'ticket/T-43-01-renamed', pr_base: EPIC }),
+      [primary]: ticket({ branch: primaryBranch, pr_base: EPIC }),
+      [child]: ticket({ branch: 'ticket/T-43-03-child', pr_base: primaryBranch,
+        primary_parent: primary, depends_on: [primary, TICKET] }),
+    },
+    responses: { open: [pr(301, 'OPEN')], branches: ['main', EPIC, BRANCH, primaryBranch] },
+  });
+  try {
+    const result = run(f);
+    assert.equal(result.status, 0, result.stderr);
+    const row = state(f)[child];
+    assert.equal(row.base, primaryBranch);
+    assert.equal(row.ready, true);
+    assert.deepEqual(row.cascade_merge, [BRANCH]);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test('an open ticket-ID follow-up prevents reuse of its previous landed PR', () => {

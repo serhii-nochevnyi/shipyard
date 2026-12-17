@@ -205,13 +205,14 @@ Agent or the current session.
 
 **Fallback: a duty pass every round (no typed background host, or
 `pipeline.sentinel: off`).** At the TOP of each round, before new work, run
-`sentinel.cjs duty` and serve every item. `undraft`, `merge` and `base-merge` are
+`sentinel.cjs duty --graph "$GRAPH" --scope "$AUTHORIZED_TICKETS"` and serve its selected items. `undraft`, `merge` and `base-merge` are
 mechanical; every ci-fix, review-fix or arch-review still goes through the runtime
 host and its boundary. Announce it: `⚠ no typed background host → sentinel duty runs each round`.
 
 ```text
-node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs duty   [--json] [--parked T,T] [--scope T,T]
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs duty   [--json] [--parked T,T] [--scope T,T] [--runtime codex|claude]
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs merge  <ticket|--all> [--dry-run] [--json]
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs act <ticket> --action <action> --graph <graph> [--guard <id>] [--duty <id>] --json
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs report [--json] [--since <iso>]
 ```
 
@@ -314,8 +315,8 @@ ACT on it.
 - **the phase finale** is one epic PR → the default branch, merged by a human
   after all tickets are green and the integrator said `passed` — never automatically;
 - each ticket's base is already in `delivery-state.json` `state[id].base` — never
-  construct it by hand. When a primary parent merges, retarget its open child PRs
-  onto the epic: `epic-branch.sh retarget <child-pr> <epic>` (idempotent).
+  construct it by hand. After a primary parent lands, its Sentinel handoff
+  verifies each open child and reconciles the retarget to the epic.
 
 ## Multi-repo phases (a ticket can live in ANOTHER repository)
 
@@ -548,6 +549,11 @@ blocked` before prompt construction, spawning or recording.
 
 ## Step 0 — Cold start (MANDATORY on EVERY run)
 
+Resolve the canonical graph from the clean project worktree and select the exact
+phase before arming Stop, syncing, or running any lifecycle effect. Use the same
+absolute graph in every nested command and verify each foreign repository from its
+own execution checkout. Set `SCRIPTS` to the resolved delivery scripts directory.
+
 For a Codex call with `--epic-enrollment ID`, resolve the runtime, validate
 the graph and identify the canonical project and phase as usual. Use the normal
 repository preflight to refresh the authenticated integration ref when its
@@ -555,6 +561,73 @@ current commit needs to be fetched. Use the existing board for scope selection.
 Leave foreground state publication, epic refresh, worktree reaping and
 other writer steps to the applicable owner or cutover workflow. For Codex
 without the selector and for Claude, use the ordinary cold start below.
+
+```sh
+node "$SCRIPTS/epic-restart.cjs" status --graph "$GRAPH" --phase "$PHASE"
+```
+
+A pending transition closes intake. Only the operator's coordinator host runs
+`request`, `reconcile`, and `complete` with its approved evidence file. Supply the
+same graph and phase each time. `request --direction activate` closes legacy
+intake, `request --direction rollback` fences the current independent owner, and
+`request --direction bind-legacy` binds a disjoint upgraded legacy phase without
+switching its dependency rules. To recover a stopped independent coordinator,
+use `request --direction resume` and reconcile the same pending effects before
+issuing the next binding. Keep the Git guard on after scheduling rollback.
+Before reintroducing an older runtime, run `epic-restart.cjs downgrade-check
+--graph "$GRAPH" --phase "$PHASE" --worktree "$REPO_CHECKOUT" --evidence
+"$HOST_EVIDENCE"`. Include `new_ingress_closed: true` in the repository inventory
+and account for all linked checkouts and pending lock removers.
+
+The `--evidence` JSON records `approval` with `kind`, canonical `identity`,
+`approved_by`, `approved_at` in epoch milliseconds, written `reference`, and
+`abort_by`. For activation include `pilot.tracked` and `pilot.ignored` set to
+`pass`, `platforms.macos` and `platforms.ci` set to `quiescent`, and `bounds` with
+`measured` and `accepted` values for `idle_poll`, `gsd_rebuild`, `observer`, and
+`quiescence`. Include the absolute `deadline_at` and positive `grace_ms` of up to
+30 seconds. Live evidence records `fallback_ingress: guarded`. Fixture approval
+is restricted to private disposable checkouts and local fixture remotes.
+
+After `request`, return its `restart.id` as `transition` and record the scoped
+`epic` inventory with `intake_closed`, `complete`, `observed_at` and `processes`
+with each writer's `pid` and `pgid`. For a previous owner, include `prior_lease`
+and `prior_epoch` from the restart. To take over an interrupted reconciliation
+or publication, also record the interrupted coordinator's `restart_lease`
+and `restart_epoch` in the scoped inventory. Keep the approved deadline and
+grace for the life of the transition. Each entry in `repositories` adds `checkout`,
+`common`, the full canonical `worktrees` list, and the current `generation` and
+`legacy_lock` identity from `lock.cjs git-status <checkout>`. The repository
+inventory covers stopped older ingress in every linked checkout and all writers,
+Git descendants, and pending lock removers. When the guard changes generation,
+refresh the observation before completion. Per-ticket `parks` recordings name the
+`identity`, `parkFingerprint` as `fingerprint`, and an operator `reference`.
+Unattributed parks, live writers, or uncertain receipts leave a durable hold.
+Attach receipt evidence to the exact stored `digest` under its selector in
+`dispatches`, `effects`, `attempts`, or `reruns`. Record its `disposition` and
+written `reference`. If an attempt has shared capacity, include the `account`
+and absolute `store` under `capacity.openai` or `capacity.anthropic` as recorded
+at dispatch. Keep the prior checkpoint and all durable escalations.
+
+```sh
+node "$SCRIPTS/epic-restart.cjs" request --graph "$GRAPH" --phase "$PHASE" --direction "$DIRECTION" --evidence "$HOST_EVIDENCE"
+node "$SCRIPTS/epic-restart.cjs" reconcile --graph "$GRAPH" --phase "$PHASE" --owner-pid "$COORDINATOR_PID" --evidence "$HOST_EVIDENCE"
+node "$SCRIPTS/epic-restart.cjs" complete --graph "$GRAPH" --phase "$PHASE" --owner-pid "$COORDINATOR_PID" --evidence "$HOST_EVIDENCE"
+```
+
+`complete` returns the canonical `binding` only after a publication for the new
+mode and epoch. Retain the selector in the coordinator session. Pass it as
+`--epic-binding` to sync, front, CI wait and Stop in either bound mode. Supply
+`SHIPYARD_EPIC_BINDING` to Sentinel and native guard admission in both bound modes.
+For upgraded legacy, pass `--binding` explicitly to `epic-restart.cjs view`,
+lifecycle effects and aggregate operations. On restart, load outstanding publish, guard, repair and aggregate
+intents before admitting any new work. A hold names the blocked scope or ticket.
+
+At each bound front, check `aggregate_ready` before the fixpoint decision. For
+each entry, use its exact repository checkout and run
+`deliver-dispatch.cjs aggregate-pr ready "$EPIC" --graph-dir "$GRAPH" --phase "$PHASE" --binding "$BINDING" --repo "$REPO" --pr "$PR" --head "$HEAD" --base-oid "$BASE_OID" --continuation "$INTENT_ID"`
+with values from the entry and the current binding. The live readiness gate
+rechecks the original revision and current reviews. Refresh the front after
+each result. A refusal still holds the intent and completion.
 
 - **Arm the stop gate (Claude only).** Run
   `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/stop-gate-arm.cjs arm`. It reads the session
@@ -566,7 +639,10 @@ without the selector and for Claude, use the ordinary cold start below.
   --graph-dir <canonical graph>` and read `front.cjs` with the same selectors.
   Host results and dispatch status expose `run_id` and `run_store`. This binding
   keeps other sessions' tickets out of this session's fixpoint. Disarm before
-  switching to another run; never infer a run ID from a branch name.
+  switching to another run; never infer a run ID from a branch name. For an
+  epic with a current binding use `arm --graph-dir "$GRAPH" --epic-binding "$BINDING"` and the
+  session’s normal Stop payload. If Stop reports a scope hold, keep the current
+  session and resolve its binding before continuing.
 0. `gsd-tune.cjs` — the GSD settings this project needs on THIS runtime. Report
    only (exit 1 on drift; writes nothing without `--apply`).
    - REQUIRED drift (`git.branching_strategy`) means the conveyor is INCORRECT here
@@ -584,46 +660,27 @@ without the selector and for Claude, use the ordinary cold start below.
    return from `/shipyard:deliver` and resume after a later Gate 2 passes), and with
    none route to `/shipyard:decompose`. NEVER construct tickets.json by hand,
    bypassing validate-graph.
-2. `state-sync.cjs` — rebuild delivery-state from the actual GitHub (the local file
+2. `state-sync.cjs --graph "$GRAPH"` (with `--epic-binding "$BINDING"` when bound) rebuilds delivery-state from GitHub (the local file
    is a cache). It also publishes the native GSD read model via `gsd-sync.cjs`
    (honours `delivery_pipeline.gsd_sync: false`; otherwise a projection refusal is
    a delivery error).
-2a. **`epic-branch.sh refresh <epic>`** — once per repo the phase spans, inside that
-   checkout, for each epic on the board (`epic phase 26: epic/26-… — 0 ahead of
-   main, PR #41 merged`) whose integration PR is **not `merged` and not `closed`**
-   (`no epic PR yet`, `not started`, `PR #N open`).
-   - **Never refresh a phase that SHIPPED** (PR `merged`): a refresh would push
-     onto a dead branch. Do NOT pre-filter by "whose base has moved" — the script
-     measures that and says `already up to date`.
-   - `nothing to refresh: origin/<epic> does not exist` is EXPECTED (exit 0); do
-     NOT `ensure` an epic because a refresh mentioned it.
-   - A CONFLICT is a refusal, never a resolution: the paths are named, the epic is
-     untouched; show it to the user and continue with other epics.
-   - Under `delivery_pipeline.cross_phase_contention: merge-on-land`, Gate 2
-     accepted cross-phase contested paths with a landing order, so this refresh is
-     where the later epic adapts after the earlier one lands. Nothing is rebased
-     or force-pushed. After a pushed refresh, the later epic's PRs, CI and phase
-     reviews run against the merged head, and judgments bound to its old head are
-     stale. A conflict on a contested path is the expected stop: name the earlier
-     phase and the paths to the user.
-   - **If ANY refresh printed `"pushed":true`, run `state-sync.cjs` once more
-     before showing the board** — the push moved the base under every open ticket
-     PR stacked on that epic.
-2b. **Reaper (`reapable`-only).** For EACH ticket with `state[id].reapable: true`
-   (merged AND no open PR from its branch AND none targeting it as a base) that
-   still has a worktree (`ticket-worktree.sh list --json`) or local branch:
-   `ticket-worktree.sh remove <T>` (idempotent), then `git branch -D <branch>`
-   (`-D`: a squash-merge is not seen by git as merged). `merged` but
-   `reapable: false` → state-sync prints `⚠ … NOT reapable` with the open PR
-   numbers: retarget those first (`epic-branch.sh retarget`). Clean the
-   integrator/COMBINED worktree the same way once its combined PR is `merged`.
-   **NEVER** touch the worktree or branch of a ticket that is not `reapable`.
-2c. **Worktree gc.** Past a few dozen worktrees the sandbox profile exceeds the argv
-   limit (E2BIG). Run `ticket-worktree.sh gc` (read-only) after the reaper: it
-   classifies `live` / `landed` / `dirty` / `review` / `gone` and warns past
-   `SHIPYARD_WORKTREE_WARN_AT` (default 20). `landed` + `gone` →
-   `ticket-worktree.sh gc --prune`. `dirty` and `review` are NEVER removed — report
-   them with their paths.
+2a. **Refresh only the selected phase.** Read `epic-restart.cjs view --graph
+   "$GRAPH" --phase "$PHASE" --binding "$BINDING"` and use its authorized members to select the
+   exact aggregate ref and checkout. Run `epic-restart.cjs git-effect --graph
+   "$GRAPH" --phase "$PHASE" --binding "$BINDING" --action refresh --branch "$EPIC"
+   --worktree "$REPO_CHECKOUT"`. Omit `--binding` for an unbound legacy phase. A closed or merged aggregate, an ambiguous
+   target or a conflict holds that refresh. Sync again after any pushed refresh.
+2b. **Reap the selected phase.** For each authorized ticket with `reapable: true`,
+   run `epic-restart.cjs git-effect --graph "$GRAPH" --phase "$PHASE" --binding
+   "$BINDING" --action cleanup --ticket "$TICKET" --worktree "$REPO_CHECKOUT"`.
+   The helper verifies the merged head, exact worktree and live absence of open
+   children. The upgraded legacy owner and active owner use an exact reservation
+   to remove the worktree and delete the branch at its verified OID. For an
+   unbound legacy ticket, the guarded helper removes the verified worktree. A
+   parent with live children goes through the cascade recovery below.
+2c. `ticket-worktree.sh gc --json` can report worktree pressure. When a repository
+   contains a protected epic, skip repository-wide prune and use the exact
+   cleanup path above. Preserve paths whose ownership or reapability is unclear.
 3. Show the BOARD from state-sync stdout + tickets.json: integration mode, model
    policy / max attempts, then the buckets (`ready`, `branched-needs-pr`,
    `blocked` with `← awaiting …`, `pr-open` with checks/review, `merged`), one
@@ -831,17 +888,32 @@ nor merge.
 ## Step 3 — Executors (in parallel as they become ready)
 
 **Step 3.0 — epic branch (epic-stacked, once per phase before the first executor).**
-For EACH phase whose tickets are in scope — once per repo when the phase spans
-repos, inside that checkout: `epic-branch.sh ensure <epic-branch>` (the branch from
-`tickets.json.epics[<phase>].branch`; the base is resolved by the script:
-`git.base_branch` if set, else the repo default). It creates and pushes the epic
-if missing, idempotently, and guarantees a LOCAL ref for ticket worktrees. Do NOT
-open the epic → base PR now (no commits yet; Step 4/5). In direct-to-main skip it.
+For the selected phase, run this once from each authorized repository checkout.
+Use the exact phase branch from the graph and omit `--binding` for an unbound
+legacy phase.
+
+```sh
+node "$SCRIPTS/epic-restart.cjs" git-effect --graph "$GRAPH" --phase "$PHASE" \
+  --binding "$BINDING" --action ensure --branch "$EPIC" --worktree "$REPO_CHECKOUT"
+```
+
+The guarded helper creates the epic if it is missing and supplies the local ref
+for ticket worktrees. The aggregate PR opens in Step 4 or 5. Direct-to-main
+skips epic branch setup.
 
 For each ticket T in scope shown as `ready` (epic-stacked: same-phase parents ≥
 `branched`, cross-phase parents landed on the default branch; direct-to-main: all
 depends_on merged) — or as `branched-needs-pr` (the branch exists, only the
 publish half is missing: skip straight to 5):
+
+For an active binding, choose candidates with `deliver-dispatch.cjs epic-front
+--graph-dir "$GRAPH"`. Follow the three-stage coordinator Jira contract in
+`references/tracker.md` for each candidate. Stage 1 supplies the `claim` to
+`epic-restart.cjs prepare --graph "$GRAPH" --phase "$PHASE" --ticket "$TICKET"
+--runtime "$RUNTIME" --claim "$CLAIM"`. The returned setup and native challenges
+must be consumed through the same graph and binding. Continue below only with
+the host-authorized worktree and selected base. Upgraded legacy uses the
+phase-selected view and the existing tracker projection and ticket admission.
 
 **Phase A — prepare (main loop, SERIAL).** `git worktree add` writes to the shared
 `.git`; parallel creation races for the index lock.
@@ -855,7 +927,7 @@ publish half is missing: skip straight to 5):
 2. Preflight (GSD 1.7): if available, `node ~/.claude/gsd-core/bin/gsd-tools.cjs
    worktree base-check` catches a HEAD divergence from the fork base (absence is
    not an error).
-3. `ticket-worktree.sh create <T> <branch from tickets.json> <base>`. The branch
+3. For a legacy ticket use `ticket-worktree.sh create <T> <branch from tickets.json> <base>`. The branch
    name comes ONLY from tickets.json (`ticket/<ID>-<slug>`). `create` is idempotent
    (an existing worktree on that branch is reused) and cuts from `origin/<base>`
    whenever it exists. A reused branch that is behind is not re-cut (it may hold
@@ -875,9 +947,10 @@ prints `0 agents` the project config does not parse: fix the file.
    ticket's own worktree:
 
    ```bash
-   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs launch --runtime <r> --ticket <T> --role executor [--graph-dir <project>/.planning/graph]
+   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs launch --runtime <r> --ticket <T> --role executor --graph-dir "$GRAPH" [--claim "$CLAIM"]
    ```
 
+   Active launch passes the prepared claim after the native Jira stage.
    `launch` reads the board and the dispatch and escalation records from the main
    checkout's `.planning/graph` of this worktree's repository, never from the
    worktree's own copy. Pass `--graph-dir` for a graph outside that
@@ -925,7 +998,7 @@ prints `0 agents` the project config does not parse: fix the file.
 4a. **Record the dispatch — AFTER the boundary returned a verified receipt, never
     before** (marking earlier makes the board describe an agent that does not
     exist). For every ticket just handed out:
-    `dispatch-record.cjs mark <T> executor --boundary-store <receipt-store> --dispatch-id <dispatch-id> --task-level <task-level> --graph <project>/.planning/graph`
+    Legacy coordinators use `dispatch-record.cjs mark <T> executor --boundary-store <receipt-store> --dispatch-id <dispatch-id> --task-level <task-level> --graph <project>/.planning/graph`
     with `--effort-applied <receipt-applied-effort>` from the verified receipt (none
     → the launch was refused, no mark) and the selector's concrete `model` as
     `--observed-model`. A Claude batch may expose one enclosing task id —
@@ -940,7 +1013,10 @@ prints `0 agents` the project config does not parse: fix the file.
 4c. The executor returned, so the ticket is yours again. BEFORE the gates, clear the
    exact dispatch returned by the launch:
    `dispatch-record.cjs clear <T> <dispatch_id> --graph <project>/.planning/graph`
-   (a record left standing over an escalation would hide it from the next run).
+   for a legacy dispatch. Active native hosts own their receipt bookkeeping.
+   Recheck the epoch and reconcile the exact claim or guard when an active
+   receipt is outstanding. A stale round or ticket clear leaves newer records
+   intact. Recheck scope and dispatch ID at the clear boundary.
 
 5. **Gate and publish (MECHANICAL — one command).** A `no-contract`/`blocked`
    result is never published: status `blocked`, escalate with the reason. Otherwise
@@ -950,8 +1026,14 @@ prints `0 agents` the project config does not parse: fix the file.
    node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs publish <T> \
      --boundary-store <receipt-store> --dispatch-id <receipt.dispatch_id> \
      --artifact <result.artifact_ref> --artifact-digest <result.artifact_digest> \
-     [--graph-dir <project>/.planning/graph]
+     --graph-dir "$GRAPH" [--claim "$CLAIM"]
    ```
+
+   Supply the bound claim for an active executor. On retry or restart run
+   `deliver-dispatch.cjs publish-reconcile "$TICKET" --claim "$CLAIM"
+   --graph-dir "$GRAPH"` with the current owner. It observes the reserved repair
+   stage, push, unique draft and ledger before the ordinary publisher resumes.
+   Hold on ambiguous remote evidence and keep the same claim and intent ID.
 
    It takes the base from `state[T].base`, never from the graph's decompose-time
    `pr_base`: **the base decides what the review diff shows AND where the squash
@@ -992,8 +1074,25 @@ point, standing in the project's own clean phase worktree (never a ticket
 worktree), and return to Step 3 for the cascade:
 
 ```bash
-node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs launch --runtime <r> --ticket <T> --role pr-sentinel
+node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs launch --runtime <r> --ticket <T> --role pr-sentinel --graph-dir "$GRAPH"
 ```
+
+Use the authenticated phase front and the current `SHIPYARD_EPIC_BINDING` in
+active and upgraded legacy delivery. Both can guard already-open PRs after the
+executor claim has been consumed. Carry the returned `attempt` as the guard
+selector. For fallback in either bound mode, run `guard-admit "$TICKET"
+--graph-dir "$GRAPH" --action "$ACTION" [--guard "$GUARD"]` through
+`deliver-dispatch.cjs`. Carry its `duty` and `graph_dir` into the typed builder
+as `--duty "$DUTY" --graph "$GRAPH"`. Supply `SHIPYARD_EPIC_DUTY="$DUTY"`,
+`SHIPYARD_GRAPH_DIR="$GRAPH"` and the current `SHIPYARD_EPIC_BINDING` to the native
+host. The guard attempt selector is used only for the detached guard. When the
+detached host is unavailable, the fallback uses the same exact PR duty and
+owner. Recover an outstanding round with
+`deliver-dispatch.cjs guard-reconcile --graph-dir "$GRAPH" --guard "$GUARD"`.
+An unresolved receipt holds the round. Upgraded legacy can also start the
+same typed guard with `epic-restart.cjs legacy-guard
+--graph "$GRAPH" --phase "$PHASE" --binding "$BINDING" --ticket "$TICKET"
+--runtime "$RUNTIME"`. Its preflight uses only the authorized phase.
 
 `<T>` is any one ticket the front lists under `fix`/`finalize`/`merge`; the entry
 point reads the WHOLE round from the front, one repository at a time. Before
@@ -1013,10 +1112,20 @@ identity (Sonnet/low) before launch, so `front` and the stop gate see the guard
 while it runs; a merge, head change or base move expires that member alone. Do not
 pass a caller-owned member list, invoke native Workflow, or call
 `dispatch-record.cjs mark`/`mark-many` for this shared round receipt. When the guard
-reports, clear only its returned id with `dispatch-record.cjs
-clear-round <round_dispatch_id> --graph <project>/.planning/graph` (a stale clear
-leaves newer ownership intact). Round membership is immutable: a PR opened after
-launch belongs to a fresh round, started only after that exact id was cleared.
+reports, its authenticated native receipt owns the compare-and-delete operation
+in both bound modes. Recover an interrupted round with `guard-reconcile` using
+the current binding. For a standalone legacy round, clear only the returned ID
+with `dispatch-record.cjs clear-round <round_dispatch_id> --graph "$GRAPH"`.
+Round membership is immutable. A newly opened PR belongs to a later round.
+
+For an interrupted Codex repair, retain the original dispatch ID, scope file
+and any signed candidate ID. With the canonical graph and current epic binding,
+use `codex-delivery-host.cjs --resume-repair-actions "$DISPATCH_ID" --scope-file "$SCOPE_FILE"`
+for a pending review action, or
+`codex-delivery-host.cjs --resume-finalization "$CANDIDATE_ID" --scope-file "$RECOVERY_SCOPE_FILE"`
+for a signed candidate. Use a fresh run ID in the finalization scope. The host
+checks the original duty reservation and receipt against the live PR before it
+resumes. Keep the duty held if the host cannot establish its outcome.
 
 Codex uses `codex-delivery-host.cjs`, the host that
 `deliver-dispatch.cjs launch --runtime codex --ticket <T> --role pr-sentinel` runs
@@ -1037,6 +1146,64 @@ The loop below IS the sentinel's contract (`references/pr-sentinel.md` states th
 same rules for the agent); you run it YOURSELF only on the fallback path, as a
 duty pass at the top of each round, never as a place to camp.
 
+### Codex CI duty
+
+From the canonical ticket worktree, identify the terminal red Actions check on
+the open PR's exact head. Use the repository's exact-head check runs and the
+current workflow run attempt's jobs to locate the check run ID and corresponding
+job ID. If the check or job is ambiguous, keep the duty on HOLD. Put just the
+two numeric IDs in a bounded regular JSON file in the ticket worktree, for
+example `{"check_run_id":123,"job_id":456}`. Use an untracked scratch path under
+`.shipyard-role-artifacts/` so the locator stays outside the candidate tree.
+Place the request outside the worktree. Run the builder and host from the same
+installed bundle.
+
+```bash
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs" build ci-fix <T> \
+  --runtime codex --pr <N> --graph <project>/.planning/graph --failure-file <locator.json> > <request.json>
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/codex-delivery-host.cjs" --args-file <request.json>
+```
+
+Continue only when the builder succeeds. The selector file carries no logs,
+digest claims, signals or predecessor data. The host resolves the job, downloads
+its own log, binds the repair lineage and returns `ci_outcome`. Use that result
+for the rerun, quarantine, PLAN-defect and escalation actions below. For
+`base_refresh`, re-read the exact PR head, base ref and base object named by the
+host. Under a protected epic, run `sentinel.cjs act <T> --action base-merge
+--runtime codex --duty <duty> --graph <graph> --json` with the original admitted
+duty. Sentinel rechecks the exact observation, merges the pinned base and
+confirms publication under that duty. For a legacy checkout without a duty, use
+`base-merge.cjs` with `--base` from
+`ci_outcome.base`, `--expect-pr` from `ci_outcome.pr`, `--expect-head` from
+`ci_outcome.head`, and `--expect-base-oid` from `ci_outcome.base_head`. The
+helper checks the live PR before fetching and rechecks it before updating the
+shared tracking ref. It merges the verified base object and uses that object
+for mechanical conflict resolution. Hold conflicts or mismatched refs.
+After the base update, resync the
+board and require fresh terminal red checks on the new exact head before
+selecting another CI job. Run a Codex fallback duty pass with `--runtime codex`
+so a proven stale base is offered as `base-merge` before selecting a CI job.
+When a legacy duty pass includes `base_refresh`, pass its `pr`, `base`, `head`
+and `base_head` fields to the same pinned command. Resync if the live PR differs
+from the delivery board or cannot be verified. For
+`flake_candidate`, request a single rerun and record the observed red or green
+result with the host's signature and head. A red result needs a fresh locator
+from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
+request and uncertain publication as holds. Reconcile a pending signed
+publication through its candidate before dispatching again. When a verified
+no-source repair leaves its checked job red, use the same one-shot rerun
+procedure. An explicit `repair_result.status=escalate` follows the human path.
+
+Use the returned verified receipt and `boundary_store` for telemetry.
+A source repair is publishable only after the host verifies and signs it and
+reports `publication.status=confirmed`. Resync the board at the published head
+and apply the existing CI, review and human gates. For a verified no-source
+completion use the host's checked head. Keep live logs out of the journal.
+
+The aggregate log signing and caller-assembled fix-round instructions in the
+loop apply to Claude CI only. Send each Codex CI duty through the entry above,
+including on the mechanical fallback pass.
+
 Attempt number per PR: **read it, never keep it.** `attempt-history.cjs <T> --json`
 → `next_n` is the number this round logs as `n=`, `attempts` the rounds already
 charged; both derive from the journal, so a resumed session continues at N+1.
@@ -1052,7 +1219,8 @@ stops the repair decision.
 ```text
 loop:
   a. state-sync.cjs → this PR's checks
-     failing → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
+     failing on Codex → follow Codex CI duty above.
+     failing on Claude → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
        the right move. Never dispatch straight off a red check.
        a1. gh run view <run-id> --log-failed
              | failure-signature.cjs compute --job <check name> --json
@@ -1067,12 +1235,12 @@ loop:
        flake — already quarantined. No fixer and do NOT CHARGE THE ATTEMPT: log
          `log-event.cjs attempt … n=<next_n> outcome=flake signature=<sig>
          head=<full 40-char sha>` (`next_n` does not move), re-run the job
-         (`gh run rerun <run-id> --failed`) or leave it for the next round, and
+         (`sentinel.cjs act <T> --graph "$GRAPH" --action rerun`) or leave it for the next round, and
          CONTINUE the front. If it turns out to be real,
          `failure-signature.cjs lift <T> --signature <sig>` makes it count again.
 
        flake_candidate — same signature at the same head: possible instability.
-         Re-run the failed job ONCE before any dispatch, then record the proof:
+         Re-run the failed job through the same guarded `rerun` action before any dispatch, then record its proof:
          `failure-signature.cjs rerun <T> --signature <sig> --head <sha>
           --outcome green|red`. Green → quarantined, nothing charged, continue the
          front. Red → deterministic; the next verdict reads `repeat`.
@@ -1089,7 +1257,7 @@ loop:
 
          ```text
          node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build ci-fix <T> \
-           --runtime <r> --pr <p.pr> --failure-file <failure-evidence-path>
+           --runtime <r> --graph "$GRAPH" --pr <p.pr> --failure-file <failure-evidence-path> [--duty "$DUTY"]
          ```
 
          The evidence must be a nonempty regular file inside the canonical ticket
@@ -1102,9 +1270,7 @@ loop:
          Derive the caller-owned fixer strategy as `first` → `fix`, `progress` →
          `continue`, and `repeat`/`repeat_exhausted` → `rethink`; strategy and receipt-chain facts
          remain host inputs, never boundary results. The boundary validates the
-         ordered receipt chain (Codex `shipyard-ci-fix.toml` →
-         `shipyard-ci-fix-repeat.toml` → `shipyard-ci-fix-deep.toml`; Claude
-         Sonnet/high → Sonnet/xhigh → Opus/high); a repeat is refused without the
+         ordered Claude receipt chain (Sonnet/high → Sonnet/xhigh → Opus/high); a repeat is refused without the
          prior receipt, and another failure after the ceiling is a human
          escalation, not a third launch.
 
@@ -1134,7 +1300,7 @@ loop:
 
        ```text
        node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build review-fix <T> \
-         --runtime <r> --pr <p.pr> --review-file <review-evidence-path>
+         --runtime <r> --graph "$GRAPH" --pr <p.pr> --review-file <review-evidence-path> [--duty "$DUTY"]
        ```
 
        The builder behaves as for ci-fix (path + SHA-256, exit 2 = named refusal,
@@ -1194,9 +1360,21 @@ loop:
        --worktree <worktree> --role arch-review
      ```
 
+     For protected delivery or verified upgraded legacy, use `guard-admit`
+     for `arch-review`. Set `GRAPH`, `TICKET`, and `DUTY` from its `graph_dir`,
+     `ticket`, and `duty`, and use the exact admitted live PR number as `PR`.
+
+     ```text
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review "$TICKET" \
+       --runtime <r> --pr "$PR" --graph "$GRAPH" --duty "$DUTY"
+     ```
+
+     Only for a verified ordinary legacy PR with no epic binding, use the
+     unbound build for the same canonical graph, ticket, and live PR.
+
      ```text
      node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review <T> \
-       --runtime <r> --pr <N> --graph <project-root>/.planning/graph
+       --runtime <r> --pr <N> --graph "$GRAPH"
      ```
 
      The Codex builder returns a request validated by the Codex host, which
@@ -1248,25 +1426,34 @@ loop:
      adr-outdated → `escalation-record.cjs mark <T> "adr-outdated: …"` (changing the ADR is a human's call), continue the front
      conform      → check the green criteria:
        all checks passed ∧ unresolved=0 ∧ arch conform
-       → record the verdicts in the PR body as a trailer (survives squash-merge):
-         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write <pr> [--repo owner/name] --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree <base_tree>
-         `<base_tree>` is arch-review's own `base_tree:` output field, copied
-         verbatim: all forty hex characters of the merge-base TREE the judge
-         measured (references/arch-review.md). Never a branch name and never an
-         abbreviation — the writer refuses both, and there is no fallback that
-         computes one here, because a base_tree nobody measured is an assertion
-         rather than a proof. The writer checks the authenticated current artifact,
-         then publishes a `merge-gate` status for telemetry. It preserves the PR
-         body and retained reviews. Statuses and legacy trailers are history;
-         only the complete current artifact is integration merge authority.
-         Unresolved feedback still refuses publication and merge.
-         NOT to be confused with GSD 1.13's `gate-status:` COMMIT trailer, which
-         its TDD audit reads: one hyphen apart, different mechanism, different
-         place (PR body vs commit message), and neither reads the other.
-         Consequence to expect: an integration-target push AFTER the verdict re-owes arch-review
-         instead of inheriting it — the trailer names the old head, so the front
-         says `finalize` and the guard refuses the merge, naming both SHAs.
-       → gh pr ready <pr> (remove draft)
+       → publish the `merge-gate` status for the reviewed PR. Use `REPO` and `PR`
+         from the same live PR subject, including its exact head and base. Copy
+         `BASE_TREE` verbatim from the validated arch-review result's `base_tree` field,
+         using the full forty hex characters of the merge-base tree the judge
+         measured (references/arch-review.md).
+
+         For protected delivery or verified upgraded legacy, both native hosts
+         settle the duty before returning the verdict. Under the same current
+         `SHIPYARD_EPIC_BINDING`, reuse the exact `GRAPH`, `TICKET`, and native-admitted
+         `DUTY` passed to the preceding build. A verdict alone cannot supply a duty.
+
+         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write "$PR" --repo "$REPO" \
+           --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+           --graph "$GRAPH" --ticket "$TICKET" --duty "$DUTY"
+
+         Only after a verified ordinary legacy build with no epic binding, use
+         the unbound writer with the same graph and reviewed PR subject.
+
+         node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs write "$PR" --repo "$REPO" \
+           --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+           --graph "$GRAPH"
+
+         The writer checks the authenticated current artifact and preserves the
+         PR body and retained reviews. Unresolved feedback blocks publication and merge.
+         The complete current artifact is required for integration merge.
+         An integration-target push or base change requires a fresh authenticated
+         review before publication or merge.
+       → sentinel.cjs act <T> --graph "$GRAPH" --action undraft [--guard "$GUARD"]
        → then split on the checkpoint:
            human_checkpoint: review → mark `awaiting-human` until the board shows
              a fresh human approval on this head; then the guard rechecks the
@@ -1276,7 +1463,7 @@ loop:
              owns the merge), notify, and CONTINUE the front — do NOT block the
              cycle while waiting
            human_checkpoint: false → status green → LAND IT:
-             node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs merge <T>
+             node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/sentinel.cjs act <T> --graph "$GRAPH" --action merge [--guard "$GUARD"]
                merged  → the ticket is IN THE EPIC; the script retargets cascade
                          children onto the epic and journals the `merge` event.
                          Next state-sync shows it `merged`; the reaper cleans up
@@ -1295,7 +1482,7 @@ loop:
      confirm the push actually landed before charging an attempt — a `pushed: true`
        from an agent is a CLAIM: `git -C <worktree> rev-parse HEAD` must equal
        `git -C <worktree> rev-parse origin/<branch>` (or the PR's head SHA)
-     reviewers.cjs reinit <pr>
+     Recover interrupted guarded pushes through `sentinel.cjs act <T> --graph "$GRAPH" --action reconcile`.
      the LOG LINE below is what charges the attempt — there is no session counter;
        the next round reads `attempt-history.cjs <T> --json` → `next_n`
      log the round with the keys the NEXT round reads back:
@@ -1349,9 +1536,11 @@ log-event refuses the bare events).
 
 1. `state-sync.cjs` → per open PR `needsCiFix` (checks failing) and `needsReviewFix`
    (`reviewers.cjs unresolved` > 0); skip PRs waiting on pending checks.
-2. Sign each failing PR and take its verdict FIRST (a1–a3): `flake`,
+2. For Codex CI, use the per-ticket locator builder and host above. Use the host
+   outcome and publication evidence before returning to the front. For Claude CI,
+   sign each failing PR and take its verdict first (a1–a3): `flake`,
    `flake_candidate` and `plan_defect` are served THERE and do not enter the round.
-   Pass the remaining ci-fix/review-fix items to the mandatory boundary with
+   Pass the remaining Claude ci-fix and review-fix items to the mandatory boundary with
    complete signals and evidence through the fix-round args literal above.
    `needsBaseMerge` is a MEASUREMENT off the board, not a judgement: true when
    `state[T].merge_state` is `BEHIND` or `DIRTY`, or `state[T].behind_by > 0`;
@@ -1403,7 +1592,7 @@ the front below.
    the same snapshot. Then, as a SEPARATE act from the project directory, run the
    tracker projection ("Tracker projection — the acting half"): it is neither
    actionable nor a reason to block.
-2. Repeat the tracker eligibility pass above for every pending/ready ticket in
+2. For active delivery, select from the scoped front and keep the three-stage Jira contract. For legacy delivery, repeat the tracker eligibility pass for every pending/ready ticket in
    the expanded scope, especially tickets newly unblocked by the round. Take one
    issue read per pending candidate per loop-back round/generation, record
    `eligible`, `ineligible`, or `unknown`, and do not treat a prior generation's
@@ -1422,16 +1611,20 @@ the front below.
    judgement:
 
    ```sh
-   GRAPH="<project>/.planning/graph"; RUN_ID="${SHIPYARD_RUN_ID:-ci-wait:$GRAPH}"
-   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/ci-wait.cjs --graph "$GRAPH" --run-id "$RUN_ID" --json
-   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/state-sync.cjs
+   node "$SCRIPTS/ci-wait.cjs" --graph "$GRAPH" --epic-binding "$BINDING" --json
+   node "$SCRIPTS/state-sync.cjs" --graph "$GRAPH" --epic-binding "$BINDING"
    ```
 
-   It persists a compact durable `wait_event` before returning. When the result
-   carries one, consume the identity IT returned (`ticket`, `repository`, `pr`) —
+   The active waiter keeps its checkpoint under the bound epic. The upgraded
+   legacy waiter observes the bound phase. Route any retry through the exact
+   Sentinel action after refreshing its target. On an unbound legacy board,
+   keep the original `--run-id`
+   and use that run identity for its durable wait events. When the legacy result
+   carries one, consume the identity it returned (`ticket`, `repository`, `pr`) —
    never a stale caller-side one:
 
    ```sh
+   RUN_ID="${SHIPYARD_RUN_ID:-ci-wait:$GRAPH}"
    node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/wait-events.cjs pending --graph "$GRAPH" --run-id "$RUN_ID" \
      --ticket <T> --repository <repo> --pr <N> --json     # → {action_id, dispatch_id}
    node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/wait-events.cjs acknowledge --graph "$GRAPH" --run-id "$RUN_ID" \
@@ -1484,10 +1677,17 @@ history, so the next child goes `DIRTY` the moment its base lands — base-merge
 push, and the push re-runs every check. An N-ticket stack costs **N rounds and N
 CI waits**, each one `ci-wait.cjs`'s, not a stop; "merge everything" is done when
 the board says `fixpoint: YES`. After each parent merge:
-- rerun `state-sync.cjs` (the children of the merged parent now get the base `epic`);
-- retarget their open PRs: `epic-branch.sh retarget <child-pr> <epic>` (idempotent);
-- when the epic first receives commits, open the integration PR:
-  `epic-branch.sh pr <epic>` (`no-diff-yet` before there are commits — a no-op).
+- Refresh observations for the canonical graph. In either bound mode the parent's
+  `sentinel.cjs merge <parent> --graph "$GRAPH" --epic-binding "$BINDING"` recovers
+  the durable merge handoff and reconciles each child's exact base.
+- If a child needs a base repair, use `sentinel.cjs act "$TICKET" --graph "$GRAPH"
+  --action base-merge` with its duty when required. Reconcile any interrupted
+  repair before retry. Use `--action push` with the same authority after the
+  verification gates. Both caller modes use `base-merge.cjs` through Sentinel.
+- For a verified aggregate in the exact repository checkout, run
+  `epic-branch.sh pr "$EPIC" --graph "$GRAPH" --phase "$PHASE" --binding "$BINDING"`
+  and pass `--repo "$SLUG"` for a foreign checkout. Creation and retry share the
+  same reservation; direct-to-integration phases skip this aggregate step.
 
 A green/branched parent unblocks the next tickets in scope → return to Step 3 via
 the loop-back above. Do NOT end while the front is not empty.
@@ -1513,9 +1713,8 @@ driving PRs hands the user a half-truth.
    escalations on low-risk) explicitly — that's the input for tuning the model ladder.
 2. If these were the LAST tickets of the phase (all phase tickets flowed into the epic) →
    finalize the epic — once per repo the phase touches:
-   - make sure the integration PR exists: `epic-branch.sh pr <epic>` (in each repo's
-     checkout; state-sync's `⚠ epic … has N commit(s) but no PR` line is the trigger
-     and it is actionable work, not a note);
+   - Ensure the integration PR exists with the same guarded `epic-branch.sh pr`
+     command from cascade, in each verified repository checkout.
    - **Phase code review.** `delivery_pipeline.code_review` defaults to `hold`;
      `report` observes without holding and applies to the whole project until it
      is set back to `hold`; restore `hold` once the PR merges.
@@ -1801,23 +2000,17 @@ driving PRs hands the user a half-truth.
      existing architecture verdict handling: only `conform` continues; faults
      or refusal park with their reason. Any push re-owes code review first, then
      integration and architecture review on the final head.
-   - Only after a conform phase architecture verdict, remove the draft with
-     `gh pr ready <integration-pr>` and hand the epic → integration PR to the
-     human to merge (the phase lands as one PR). In `hold`, readiness and hand-off
-     also require a current complete code-review pass with no blocking finding
-     for the exact head; re-read status before hand-off. In both modes the status
-     remains on the PR. It is non-required: a human can still merge.
-3. Clean up (`reapable`-only, exactly like the reaper in Step 0): for EACH ticket
-   whose `state[id].reapable` is true — `ticket-worktree.sh remove <T>` +
-   `git branch -D <branch>` (squash-merge → `-D`; the verdict comes from
-   delivery-state, never from the git merge base). **epic-stacked**: a merged parent
-   with still-open child-PRs is reported by state-sync as `merged but NOT reapable` —
-   retarget those children onto the epic first (`epic-branch.sh retarget`), then it
-   becomes reapable. Delete the epic branch itself ONLY when the integration epic-PR
-   is merged into the default branch (the whole phase landed); at that same time
-   remove all the phase's ticket branches.
-   Anything not `reapable` — don't touch it; the reaper of the next start will sweep
-   it once nothing live depends on it.
+   - Recheck the conform phase architecture verdict and, in hold mode, the
+     complete passing code review against the confirmed aggregate PR and its
+     reviewed head. Run `epic-branch.sh ready "$EPIC" --graph "$GRAPH" --phase
+     "$PHASE" --binding "$BINDING" --pr "$PR" --head "$REVIEWED_HEAD"` from its
+     exact repository checkout. For foreign targets include `--repo "$SLUG"`.
+     If the checked head or base changes, hold for the existing gate. Reconcile
+     a lost create or ready acknowledgement with `deliver-dispatch.cjs
+     aggregate-pr reconcile --graph-dir "$GRAPH" --phase "$PHASE" --binding
+     "$BINDING"` in the same checkout. The human merges the integration PR.
+3. Run the exact scoped cleanup from Step 0 after completion. Leave a ticket with
+   an open child to Sentinel cascade recovery before rechecking reapability.
 
 ## Rules
 
@@ -1835,16 +2028,10 @@ driving PRs hands the user a half-truth.
 - A `human_checkpoint: review` ticket may be merged by the guard only after a fresh human approval on the current head, which the guard rechecks live. `merge` and legacy `true` remain human-merged, however green they are.
 - Never force-push. Never commit directly into the default branch/epic (only via
   a ticket PR into the base); the epic moves only by ticket-PR merges.
-- **When the base moves under an OPEN PR, merge it in — never rebase.**
-  `git fetch origin && git merge origin/<base>` in the ticket's worktree, resolve,
-  commit, push. A rebase of a pushed branch is a force-push, and in a cascade
-  that would be one per landing parent, each dismissing human approvals and
-  re-anchoring threads. Rebase is legitimate in exactly one window: a branch
-  never pushed, before its PR exists. `base-merge.cjs <T> --worktree <p> --base
-  <ref>` does the mechanical half: a conflict in a file the ticket does NOT declare
-  takes the base's edition; a conflict in a file it DOES declare
-  (`files_modified`) is real work, left for an agent or a human with the merge in
-  progress and nothing committed.
+- **When the base moves under an open PR, use the guarded repair stages.**
+  Sentinel's `act` command verifies the live PR and its owner before base merge,
+  reconciliation or push. Use the same stages in serial rounds. A conflict in
+  declared ticket files holds for resolution and verification before publication.
 - **Never hand execution to GSD's wave parallelism.** No `/gsd-execute-phase`, no
   `/gsd-autonomous`: this loop fans out its own executors, one per ticket, each in
   a worktree the main loop created (two orchestrators isolating the same plans

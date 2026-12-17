@@ -4,7 +4,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 const { preparePackageManager } = require('./verification-package-manager.cjs');
 
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -72,9 +73,238 @@ function runBounded(file, args = [], options = {}) {
   };
 }
 
+function deadlineError(stage) {
+  return Object.assign(new Error(`deadline reached during ${stage}`), { code: 'ETIMEDOUT' });
+}
+
+function remainingDeadlineMs(deadline, limit = Infinity) {
+  return Math.max(0, Math.min(limit, Math.floor(deadline - Date.now())));
+}
+
+function withDeadlineLock(dir, name, deadline, fn, options = {}) {
+  const { acquire, withLock } = require('./lock.cjs');
+  if (!Number.isFinite(deadline)) return withLock(dir, name, fn, options);
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const until = Math.min(deadline, Date.now() + (options.waitMs ?? 60_000));
+  while (remainingDeadlineMs(until)) {
+    const handle = acquire(dir, name, { ...options, waitMs: 0 });
+    if (handle) {
+      try {
+        if (Date.now() >= until) throw deadlineError(name);
+        return fn();
+      } finally {
+        handle.release();
+      }
+    }
+    Atomics.wait(pause, 0, 0, Math.min(20, remainingDeadlineMs(until)));
+  }
+  throw deadlineError(name);
+}
+
+function groupAbsent(group) {
+  if (!Number.isSafeInteger(group) || group <= 1) return false;
+  return processAbsent(-group);
+}
+
+function processAbsent(pid) {
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+// @invariant: the watchdog survives both the waiter and the guarded process group.
+function armGroupDeadline(group, deadline) {
+  if (!Number.isSafeInteger(group) || group <= 1 || !Number.isSafeInteger(deadline) || deadline <= Date.now()) {
+    return Promise.reject(deadlineError('process group registration'));
+  }
+  const monitor = `
+    const [group, deadline] = process.argv.slice(1).map(Number);
+    const processAbsent = ${processAbsent.toString()};
+    const groupAbsent = ${groupAbsent.toString()};
+    const poll = () => {
+      if (groupAbsent(group)) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        try { process.kill(-group, 'SIGKILL'); } catch {}
+        return;
+      }
+      setTimeout(poll, Math.min(50, remaining));
+    };
+    poll();
+    process.send('armed', () => { if (process.connected) process.disconnect(); });
+  `;
+  return new Promise((resolve, reject) => {
+    const watchdog = spawn(process.execPath, ['-e', monitor, String(group), String(deadline)],
+      { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    watchdog.once('error', reject);
+    watchdog.once('disconnect', () => reject(new Error('process group deadline monitor disconnected before arming')));
+    watchdog.once('message', message => {
+      if (message !== 'armed') return;
+      watchdog.unref();
+      resolve();
+    });
+  });
+}
+
+function scopedGroupFile(dir) {
+  return path.join(dir, 'scoped-child.json');
+}
+
+function readScopedGroup(dir) {
+  try {
+    const owner = JSON.parse(fs.readFileSync(scopedGroupFile(dir), 'utf8'));
+    if (!Number.isSafeInteger(owner?.group) || owner.group <= 1
+        || !Number.isSafeInteger(owner.supervisor) || owner.supervisor <= 1) {
+      throw new Error('invalid scoped child owner');
+    }
+    return owner;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function scopedChildActive(dir) {
+  const owner = readScopedGroup(dir);
+  return owner !== null && (owner.uncertain || !groupAbsent(owner.group)
+    || owner.supervising !== false && !processAbsent(owner.supervisor));
+}
+
+function isScopedChild(dir) {
+  return readScopedGroup(dir)?.group === process.pid;
+}
+
+async function runScoped(file, args = [], options = {}) {
+  const { cwd, env, guardDir, captureProgress } = options;
+  const deadline = Math.min(options.deadline, Date.now() + (options.timeoutMs ?? Infinity));
+  const timeoutMs = remainingDeadlineMs(deadline);
+  const started = process.hrtime.bigint();
+  const command = displayCommand(file, args);
+  const maxBuffer = integer(options.maxBuffer, DEFAULT_MAX_BUFFER_BYTES, 256 * 1024 * 1024);
+  let child;
+  let owner;
+  let error;
+  let status = null;
+  let signal = null;
+  let stdout = '';
+  let stderr = '';
+  let progress = '';
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let progressBytes = 0;
+  let closed = false;
+  let quiescent = true;
+  let stopSignal;
+  const interrupt = (sig) => { stopSignal ||= sig; };
+  const capture = (stream, append) => {
+    stream.setEncoding('utf8');
+    stream.on('data', append);
+  };
+  const start = () => {
+    if (!Number.isFinite(deadline) || remainingDeadlineMs(deadline) <= 100) throw deadlineError(command);
+    if (guardDir && scopedChildActive(guardDir)) {
+      throw Object.assign(new Error('a scoped child may still be active'), { code: 'CHILD_NON_QUIESCENT' });
+    }
+    const stdio = captureProgress ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'];
+    child = spawn('/bin/sh', ['-c', 'IFS= read -r start && exec "$@"', 'shipyard', file, ...args],
+      { cwd, env, detached: true, stdio });
+    child.once('error', (cause) => { error ||= cause; });
+    child.once('close', (code, sig) => {
+      status = code;
+      signal = sig;
+      closed = true;
+    });
+    child.stdin.on('error', () => {});
+    capture(child.stdout, (chunk) => {
+      stdoutBytes += Buffer.byteLength(chunk);
+      if (stdoutBytes <= maxBuffer) stdout += chunk;
+    });
+    capture(child.stderr, (chunk) => {
+      stderrBytes += Buffer.byteLength(chunk);
+      if (stderrBytes <= maxBuffer) stderr += chunk;
+    });
+    if (captureProgress) capture(child.stdio[3], (chunk) => {
+      progressBytes += Buffer.byteLength(chunk);
+      if (progressBytes <= maxBuffer) progress += chunk;
+    });
+    if (guardDir && child.pid) {
+      owner = { group: child.pid, supervisor: process.pid, token: crypto.randomUUID() };
+      require('./lock.cjs').writeAtomic(scopedGroupFile(guardDir), JSON.stringify(owner) + '\n');
+    }
+  };
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  try {
+    if (guardDir && Number.isFinite(deadline)) withDeadlineLock(guardDir, 'scoped-child', deadline - 100, start);
+    else start();
+    if (child.pid) await armGroupDeadline(child.pid, deadline);
+    if (stopSignal) throw Object.assign(new Error(`interrupted by ${stopSignal}`), { code: 'EINTR' });
+    if (remainingDeadlineMs(deadline) <= 100) throw deadlineError(command);
+    child.stdin.end('start\n');
+  } catch (cause) {
+    error = cause;
+    child?.stdin.destroy();
+  }
+  try {
+    let terminateAt = null;
+    let killed = false;
+    while (child) {
+      const now = Date.now();
+      if (now >= deadline - 100) error ||= deadlineError(command);
+      if (stopSignal) error ||= Object.assign(new Error(`interrupted by ${stopSignal}`), { code: 'EINTR' });
+      if (stdoutBytes > maxBuffer || stderrBytes > maxBuffer || progressBytes > maxBuffer) {
+        error ||= Object.assign(new Error('scoped child exceeded its output limit'), { code: 'ENOBUFS' });
+      }
+      if (closed && (!child.pid || groupAbsent(child.pid))) break;
+      const signalGroup = (sig) => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, sig); }
+        catch (cause) { if (cause.code !== 'ESRCH') error ||= cause; }
+      };
+      if (now >= deadline) {
+        signalGroup('SIGKILL');
+        quiescent = false;
+        break;
+      }
+      if (error && terminateAt === null) {
+        signalGroup('SIGTERM');
+        terminateAt = Math.min(now + 50, deadline - 25);
+      } else if (terminateAt !== null && now >= terminateAt && !killed) {
+        signalGroup('SIGKILL');
+        killed = true;
+      }
+      await delay(Math.min(10, Math.max(1, deadline - now)));
+    }
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+    if (!quiescent) {
+      if (owner) {
+        const hold = { ...owner, supervising: false, uncertain: groupAbsent(owner.group) && !closed };
+        require('./lock.cjs').writeAtomic(scopedGroupFile(guardDir), JSON.stringify(hold) + '\n');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdio[3]?.destroy();
+      child.unref();
+    } else if (owner) {
+      const { acquire } = require('./lock.cjs');
+      const latch = acquire(guardDir, 'scoped-child', { waitMs: 0 });
+      try {
+        if (latch && readScopedGroup(guardDir)?.token === owner.token) fs.unlinkSync(scopedGroupFile(guardDir));
+      } finally { latch?.release(); }
+    }
+  }
+  if (error?.code === 'CHILD_NON_QUIESCENT') quiescent = false;
+  return { command, status, signal, stdout, stderr, progress, error: error ?? null, errorCode: error?.code ?? null,
+    timedOut: error?.code === 'ETIMEDOUT', quiescent, group: child?.pid ?? null, timeoutMs,
+    elapsedMilliseconds: Math.round(Number(process.hrtime.bigint() - started) / 1e6) };
+}
+
 function diagnostic(result, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   if (!result) return 'command did not return a result';
   const parts = [];
+  if (result.quiescent === false) parts.push('child process group is non-quiescent');
   if (result.timedOut) parts.push(`timed out after ${result.timeoutMs}ms`);
   else if (result.error) parts.push(redact(result.error.message || String(result.error)));
   else if (result.status !== 0) parts.push(`exited ${result.status}${result.signal ? ` (${result.signal})` : ''}`);
@@ -321,9 +551,16 @@ module.exports = {
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_BUFFER_BYTES,
   diagnostic,
+  deadlineError,
   displayCommand,
   redact,
   runBounded,
+  armGroupDeadline,
+  runScoped,
+  isScopedChild,
+  scopedChildActive,
+  remainingDeadlineMs,
+  withDeadlineLock,
   runChecked,
   tail,
   timeoutFromEnv,

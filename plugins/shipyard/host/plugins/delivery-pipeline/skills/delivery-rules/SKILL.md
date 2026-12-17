@@ -135,9 +135,9 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    dependent stays blocked behind a ticket that will never move. Paths in
    `files_modified` are then relative to THAT repo — never `../other-repo/x.ts`,
    which no worktree can reach (Gate 2 warns, state-sync parks the ticket).
-   Cross-repo dependencies do not cascade: the parent must MERGE first, so slice
-   the contract side (types/tool names) into its own ticket rather than making the
-   consumer wait for a full feature.
+   A scheduling dependency across repositories requires positive evidence that
+   the parent's PR merged there. Slice contract changes (types and tool names)
+   into their own ticket so the consumer can work against the agreed shape.
 
 3. **Do not invent branch names.** In a target project the canonical branch
    is `<type>/<slug>` or `<type>/<JIRA-KEY>-<slug>` (the phase epic is
@@ -151,13 +151,19 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
 4. **files_modified is a contract, not a guess** — list every path the plan
    touches. An EMPTY `files_modified` fails Gate 2 (it is what makes
    "dependency-unordered tickets never collide" checkable, and it is the
-   executor's scope). Dependency-unordered plans with overlapping paths also
-   fail Gate 2; resolve with a dependency or a re-slice, never by widening
-   globs (a bare glob that matches everything is flagged). Across phases a
-   project may instead set `delivery_pipeline.cross_phase_contention:
-   merge-on-land`: the clash becomes a warning, the lower phase lands first,
-   and the later epic adapts when it lands. An unordered pair inside one phase
-   still fails.
+   executor's scope). Dependency-unordered plans in the same phase and
+   repository fail Gate 2 when their scopes intersect. Resolve the overlap with
+   a valid dependency or a re-slice and keep globs specific. Across legacy
+   phases the default is to block unordered overlap. With
+   `delivery_pipeline.cross_phase_contention` set to `merge-on-land`, the
+   validator warns and the lower legacy phase lands first.
+
+   When a live cross-phase overlap involves independent delivery, the validator
+   reports the intersecting scope declarations and affected tickets as
+   investigation evidence. The live delivery workflow determines launch and
+   merge order. The later merger refreshes its epic against the current
+   integration branch with `epic-branch.sh refresh`, stops for a person to
+   resolve conflicts, and reruns CI and reviews on the combined head.
 5. **Name what already does this, before planning to write it.** Every plan's
    Context reads must either point at the existing implementation the ticket
    extends (`path:line` — the transformer, sorter, middleware, helper, endpoint
@@ -211,10 +217,13 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    `pr_base`. A real import dependency can still trigger this warning (e.g.
    the parent's code lives outside its declared `files_modified`), so treat
    it as a prompt to verify, not an automatic instruction to delete the edge.
-   **Keep dependencies inside one phase.** A cross-phase dependency cannot
-   cascade — there is no shared branch to stack on — so the dependent ticket
-   stays blocked until the parent's whole phase has landed on the default
-   branch. The validator warns about every one of them; re-slice instead.
+   **Keep dependencies inside one phase.** In an active independent epic,
+   foreign-phase references are preserved in `declared_depends_on` and excluded
+   from scheduling. The effective `depends_on` retains same-phase prerequisites,
+   including cross-repository merge evidence, and unknown references fail
+   validation in every mode. Legacy scopes still wait for the foreign epic to
+   land on the default branch when the dependency is in the same repository,
+   or for the foreign ticket's PR to merge when it is in another repository.
 8. **Ids are canonical**: `T-<2-digit phase>-<2-digit plan>`. Write
    `T-01-02`, never `T-1-2` — the validator normalizes both, but branches,
    PR titles and Jira labels are string-compared everywhere else.

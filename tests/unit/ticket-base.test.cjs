@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
-  resolveTicketBase, retiredEpicBase, mergedParentBase, rootTicketBase,
+  resolveTicketBase, ciRefreshMatchesGraph, retiredEpicBase, mergedParentBase, rootTicketBase,
 } = require('../../plugins/delivery-pipeline/scripts/ticket-base.cjs');
 
 function fixture(parentStatus = 'merged', boardBase = 'epic/43') {
@@ -86,6 +86,17 @@ test('a verified merged epic and a PR retargeted to the integration branch resol
   assert.equal(resolve(value), 'main');
   assert.equal(resolve(value, value.parentBranch), 'main');
   assert.equal(value.state['T-43-06'].merged_into, 'epic/43');
+});
+
+test('pinned CI base refresh accepts a canonical merged-parent or retired-epic base', () => {
+  const ticket = 'T-43-17';
+  const merged = fixture();
+  assert.equal(ciRefreshMatchesGraph(ticket, 'epic/43', merged.graph.tickets, merged.state), true);
+  assert.equal(ciRefreshMatchesGraph(ticket, merged.parentBranch, merged.graph.tickets, merged.state), false);
+  const retired = retiredFixture();
+  assert.equal(ciRefreshMatchesGraph(ticket, 'main', retired.graph.tickets, retired.state), true);
+  retired.graph.tickets['T-43-06'].phase = 42;
+  assert.equal(ciRefreshMatchesGraph(ticket, 'main', retired.graph.tickets, retired.state), false);
 });
 
 test('a merged parent inside a still-open epic keeps the epic as the base', () => {
@@ -181,11 +192,11 @@ function stackFixture(destinationStatus, boardBase) {
   return { ...value, destination };
 }
 
-test('a parent merged into an open ticket branch resolves that branch, not the epic', () => {
+test('an open stack board row alone cannot authorize a landing base', () => {
   const value = stackFixture('pr-open', 'ticket/T-43-09-destination');
-  assert.equal(resolveTicketBase({
+  assert.throws(() => resolveTicketBase({
     ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
-  }), value.destination);
+  }), { code: 'BASE_PROOF_REQUIRED' });
 });
 
 test('a board that flattens that landing to the epic is refused', () => {
@@ -200,4 +211,204 @@ test('once the destination ticket lands in the epic, the epic is the base again'
   assert.equal(resolveTicketBase({
     ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
   }), 'epic/43');
+});
+
+test('a marker-only destination cannot flatten a verified landing to the epic', () => {
+  const value = stackFixture('merged', 'epic/43');
+  value.state['T-43-09'].matched_by = 'marker';
+  assert.throws(() => resolveTicketBase({
+    ticket: 'T-43-17', requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+  }), { code: 'BOARD_MISMATCH' });
+});
+
+const REPO = 'acme/shipyard';
+const GRAPH_DIR = '/trusted/project/.planning/graph';
+const CHILD = 'T-43-17';
+const PARENT = 'T-43-06';
+const CARRIER = 'T-43-09';
+const HISTORICAL = 'ticket/T-43-06-old-slug';
+const HEAD = 'a'.repeat(40);
+const LANDING = 'b'.repeat(40);
+const CARRIER_HEAD = 'c'.repeat(40);
+
+function bindPr(value, ticket, { number, branch, oid, base, matchedBy = 'recorded' }) {
+  const row = value.state[ticket];
+  Object.assign(row, {
+    repo: REPO, pr: number, pr_branch: branch, head_sha: oid, pr_base: base, matched_by: matchedBy,
+    pr_binding: { ticket, repo: REPO, number, branch },
+  });
+}
+
+function boundFixture(landing = false) {
+  const value = landing ? stackFixture('pr-open', 'ticket/T-43-09-destination') : fixture('pr-open', HISTORICAL);
+  for (const [id, row] of Object.entries(value.graph.tickets)) {
+    Object.assign(row, { repo: REPO, phase: '43' });
+    value.state[id].repo = REPO;
+  }
+  const branch = landing ? value.destination : HISTORICAL;
+  const ref = `refs/remotes/origin/${branch}`;
+  value.ref = ref;
+  bindPr(value, PARENT, { number: 31, branch: HISTORICAL, oid: HEAD });
+  value.authority = { graphDir: GRAPH_DIR, ticket: CHILD, repo: REPO };
+  const tip = landing ? CARRIER_HEAD : HEAD;
+  value.git = { resolveRef: (name) => name === ref ? tip : null,
+    isAncestor: (ancestor, descendant) => ancestor === LANDING && descendant === tip };
+  if (landing) {
+    value.state[PARENT].merge_sha = LANDING;
+    bindPr(value, CARRIER, { number: 32, branch, oid: CARRIER_HEAD, base: 'epic/43', matchedBy: 'head' });
+    value.authority.handoff = {
+      parent: { ticket: PARENT, number: 31, branch: HISTORICAL },
+      landingOid: LANDING,
+      target: branch,
+      carrier: { ticket: CARRIER, number: 32, branch, headOid: CARRIER_HEAD, base: 'epic/43' },
+      childBases: { [CHILD]: branch },
+    };
+  }
+  return value;
+}
+
+function resolveBound(value, requestedBase = value.parentBranch) {
+  return resolveTicketBase({
+    ticket: CHILD, requestedBase, graph: value.graph, state: value.state, graphDir: GRAPH_DIR,
+    authority: value.authority, git: value.git, strict: true,
+  });
+}
+
+test('strict preparation pins the positively bound renamed open parent', () => {
+  const value = boundFixture();
+  const result = resolveBound(value);
+  assert.equal(result.base, HISTORICAL);
+  assert.equal(result.ref, value.ref);
+  assert.equal(result.oid, HEAD);
+  assert.deepEqual(result.proof, { kind: 'open-parent', repo: REPO, ticket: PARENT, number: 31, branch: HISTORICAL });
+  assert.throws(() => resolveBound(value, HISTORICAL), { code: 'BASE_MISMATCH' });
+});
+
+test('strict preparation pins an independently confirmed same-phase landing carrier', () => {
+  const value = boundFixture(true);
+  const result = resolveBound(value);
+  assert.equal(result.base, value.destination);
+  assert.equal(result.ref, value.ref);
+  assert.equal(result.oid, CARRIER_HEAD);
+  assert.equal(result.proof.kind, 'stack-landing');
+  assert.equal(result.proof.landingOid, LANDING);
+  assert.deepEqual(result.proof.carrier, value.authority.handoff.carrier);
+});
+
+test('CI refresh requires authority, exact base, and ancestry for an open landing carrier', () => {
+  const value = boundFixture(true);
+  const { graph, state, destination, authority, git } = value;
+  const matches = proof => ciRefreshMatchesGraph(CHILD, destination, graph.tickets, state, proof);
+  const landings = new Map([[31, { branch: HISTORICAL, into: destination, merge: LANDING, head: HEAD }]]);
+  const verified = { graphDir: GRAPH_DIR,
+    authority: { ...authority, confirmLanding: (id, landing) => id === PARENT && landing.merge === LANDING },
+    git: { ...git, readLanding: number => landings.get(number) } };
+  assert.equal(matches(), false);
+  assert.equal(matches(() => verified), true);
+  assert.equal(matches(() => ({ ...verified, authority: { ...authority, confirmLanding: () => false } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...verified.git, resolveRef: () => HEAD } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...verified.git, isAncestor: () => false } })), false);
+  state[PARENT].merged_into = 'epic/43';
+  landings.get(31).into = 'epic/43';
+  assert.equal(matches(() => verified), true);
+  state[CHILD].base = state[CHILD].pr_base = 'epic/43';
+  const direct = { ...verified,
+    git: { ...verified.git, resolveRef: ref => ref === 'refs/remotes/origin/epic/43' ? CARRIER_HEAD : null } };
+  assert.equal(ciRefreshMatchesGraph(CHILD, 'epic/43', graph.tickets, state, () => direct), true);
+  assert.equal(ciRefreshMatchesGraph(CHILD, 'epic/43', graph.tickets, state,
+    () => ({ ...direct, git: { ...direct.git, isAncestor: () => false } })), false);
+  state[CHILD].base = state[CHILD].pr_base = destination;
+  state[PARENT].merged_into = destination;
+  landings.get(31).into = destination;
+  const nextId = 'T-43-10';
+  const nextBase = 'ticket/T-43-10-final';
+  graph.tickets[nextId] = { ...graph.tickets[CARRIER], branch: nextBase };
+  state[nextId] = { branch: nextBase, status: 'branched', repo: REPO, base: 'epic/43' };
+  state[CHILD].base = state[CHILD].pr_base = nextBase;
+  Object.assign(state[CARRIER], { status: 'merged', merged_into: nextBase, merge_sha: HEAD });
+  landings.set(32, { branch: destination, into: nextBase, merge: HEAD, head: CARRIER_HEAD });
+  const chain = { ...verified,
+    authority: { ...authority, confirmLanding: (id, landing) => [PARENT, CARRIER].includes(id)
+      && state[id].merge_sha === landing.merge },
+    git: { ...verified.git, resolveRef: ref => ref === `refs/remotes/origin/${nextBase}` ? LANDING : null,
+      isAncestor: (from, to) => (from === LANDING && to === CARRIER_HEAD) || (from === HEAD && to === LANDING) } };
+  assert.equal(ciRefreshMatchesGraph(CHILD, nextBase, graph.tickets, state, () => chain), true);
+  landings.get(32).head = HEAD;
+  assert.equal(ciRefreshMatchesGraph(CHILD, nextBase, graph.tickets, state, () => chain), false);
+});
+
+test('legacy create selects a committed carrier before inspecting its local tracking ref', () => {
+  const value = boundFixture(true);
+  const { handoff, ...authority } = value.authority;
+  const input = { ticket: CHILD, requestedBase: value.parentBranch, graph: value.graph, state: value.state,
+    graphDir: GRAPH_DIR, authority: { ...authority, legacyPublication: true }, forCreate: true };
+  const selected = resolveTicketBase(input);
+  assert.equal(selected.oid, CARRIER_HEAD);
+  assert.equal(selected.proof.landingOid, LANDING);
+  assert.deepEqual(selected.proof.carrier, handoff.carrier);
+  assert.throws(() => resolveTicketBase({ ...input, forCreate: false, git: { resolveRef: () => HEAD } }),
+    { code: 'BASE_REF_MISMATCH' });
+  assert.throws(() => resolveTicketBase({ ...input, authority }), { code: 'BASE_PROOF_REQUIRED' });
+  value.state[CARRIER].pr_binding.repo = 'other/shipyard';
+  assert.throws(() => resolveTicketBase(input), { code: 'BASE_PROOF_REQUIRED' });
+});
+
+test('strict preparation retains the local root base for a foreign dependency', () => {
+  const value = boundFixture();
+  value.graph.tickets[PARENT].repo = 'other/shipyard';
+  value.graph.tickets[CHILD].pr_base = 'epic/43';
+  value.state[CHILD].base = 'epic/43';
+  value.git.resolveRef = (ref) => ref === 'refs/remotes/origin/epic/43' ? HEAD : null;
+  assert.deepEqual(resolveBound(value, 'epic/43'), {
+    base: 'epic/43', ref: 'refs/remotes/origin/epic/43', oid: HEAD, proof: null,
+  });
+});
+
+test('strict preparation refuses stale or conflicting open-parent evidence', () => {
+  const cases = {
+    'wrong graph': (v) => { v.authority.graphDir = '/other/.planning/graph'; },
+    'wrong claim ticket': (v) => { v.authority.ticket = PARENT; },
+    'wrong repository': (v) => { v.authority.repo = 'other/shipyard'; },
+    'canonical base in a foreign repository': (v) => {
+      v.graph.tickets[PARENT].repo = 'other/shipyard';
+      v.state[CHILD].base = v.parentBranch;
+    },
+    'wrong parent repository': (v) => { v.state[PARENT].pr_binding.repo = 'other/shipyard'; },
+    'different parent ticket': (v) => { v.state[PARENT].pr_binding.ticket = CARRIER; },
+    'wrong PR number': (v) => { v.state[PARENT].pr++; },
+    'no positive match': (v) => { v.state[PARENT].matched_by = 'marker'; },
+    'unproven renamed branch': (v) => { delete v.state[PARENT].pr_binding; },
+    'arbitrary child base': (v) => { v.state[CHILD].base = 'ticket/unrelated'; },
+    'stale OID': (v) => { v.git.resolveRef = () => LANDING; },
+  };
+  for (const [name, mutate] of Object.entries(cases)) {
+    const value = boundFixture();
+    mutate(value);
+    assert.throws(() => resolveBound(value), /ticket T-43-17/, name);
+  }
+});
+
+test('strict preparation refuses incomplete or conflicting stack-landing evidence', () => {
+  const cases = {
+    'no handoff': (v) => { delete v.authority.handoff; },
+    'wrong target': (v) => { v.authority.handoff.target = 'epic/43'; },
+    'unconfirmed child base': (v) => { delete v.authority.handoff.childBases[CHILD]; },
+    'retargeted child PR': (v) => { Object.assign(v.state[CHILD], { status: 'pr-open', pr_base: 'main' }); },
+    'different parent PR': (v) => { v.authority.handoff.parent.number++; },
+    'wrong merge OID': (v) => { v.authority.handoff.landingOid = HEAD; },
+    'wrong carrier': (v) => { v.authority.handoff.carrier.number++; },
+    'closed carrier': (v) => { v.state[CARRIER].status = 'branched'; },
+    'wrong carrier base': (v) => { v.state[CARRIER].pr_base = 'main'; },
+    'stale carrier head': (v) => { v.git.resolveRef = () => HEAD; },
+    'landing absent from carrier ancestry': (v) => { v.git.isAncestor = () => false; },
+    'cross-phase target': (v) => { v.graph.tickets[CARRIER].phase = '44'; },
+    'ambiguous carrier branch': (v) => {
+      v.graph.tickets['T-43-10'] = { ...v.graph.tickets[CARRIER] };
+    },
+  };
+  for (const [name, mutate] of Object.entries(cases)) {
+    const value = boundFixture(true);
+    mutate(value);
+    assert.throws(() => resolveBound(value), /ticket T-43-17/, name);
+  }
 });

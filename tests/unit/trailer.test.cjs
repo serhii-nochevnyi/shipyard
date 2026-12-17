@@ -1248,4 +1248,251 @@ for (const jira of [null, 'PRJ-42']) test(`verify prints code_review and follows
   }
 });
 
+function architectureRemote() {
+  const fs = require('node:fs');
+  const args = process.argv.slice(2);
+  const file = process.env.ARCHITECTURE_REMOTE;
+  const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const answer = value => process.stdout.write(JSON.stringify(value));
+  if (process.env.GH_HOST !== 'github.com' || process.env.GH_REPO) process.exit(19);
+  if (args[0] === 'repo') return process.stdout.write('main\n');
+  if (args[0] === 'pr' && args[1] === 'view') return answer(remote.view);
+  const endpoint = args[1];
+  if (endpoint === 'graphql') {
+    const nodes = remote.openThread ? [{ id: 'Thread1', isResolved: false, path: 'src/thing.js', line: 1,
+      comments: { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false } } }] : [];
+    return answer({ data: { repository: { pullRequest: {
+      reviewThreads: { nodes, pageInfo: { hasNextPage: false } },
+    } } } });
+  }
+  if (endpoint.endsWith('/pulls/' + remote.view.number)) return answer(remote.rest);
+  if (endpoint.endsWith('/statuses') && endpoint.includes('/commits/')) return answer(remote.statuses);
+  if (endpoint.includes('/statuses/')) {
+    const fields = Object.fromEntries(args.filter(value => /^(?:state|context|description|target_url)=/.test(value))
+      .map(value => value.split(/=(.*)/s).slice(0, 2)));
+    remote.statuses.unshift({ id: remote.statuses[0].id + 1, ...fields });
+    const lost = remote.lostAcknowledgement;
+    delete remote.lostAcknowledgement;
+    fs.writeFileSync(file, JSON.stringify(remote));
+    if (lost) process.exit(21);
+    return answer(remote.statuses[0]);
+  }
+  return answer([]);
+}
+
+let statusFixture = Promise.resolve();
+function statusTest(name, exercise) {
+  test(name, () => {
+    const result = statusFixture.then(exercise);
+    statusFixture = result.catch(() => {});
+    return result;
+  });
+}
+
+statusTest('the status CLI publishes the exact completed Codex and Claude architecture reviews', async () => {
+  const codex = require('./helpers/codex-arch-review-fixtures.cjs');
+  const claude = require('./helpers/claude-role-fixtures.cjs');
+  const load = name => require(path.join(path.dirname(TRAILER), name + '.cjs'));
+  const { bindEpic, bindRemotePrTarget, createRunController, digest } = load('run-controller');
+  const { createGraphRunStore, createRepositoryEffectStore, epicKey } = load('run-store');
+  const repo = 'acme/demo';
+  const { homedir, userInfo } = os;
+  for (const runtime of ['codex', 'claude']) {
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(W, runtime + '-status-')));
+    const f = runtime === 'codex' ? codex.fixture() : claude.setupRepository('arch-review');
+    const view = runtime === 'codex' ? f.pr : claude.livePr(f);
+    const ticket = codex.TICKET;
+    const graphDir = path.join(f.root, '.planning', 'graph');
+    const remotePath = path.join(temp, 'remote.json');
+    os.homedir = () => temp;
+    os.userInfo = () => ({ homedir: temp });
+    try {
+      codex.git(f.root, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+      const completed = runtime === 'codex' ? (await codex.unitJudgment(f)).result
+        : await load('claude-role-host').createClaudeRoleHost(claude.hostOptions(f)).run(claude.request(f));
+      assert.equal(completed.artifact.outcome, 'conform');
+      const dispatchId = completed.dispatch.dispatch_id;
+      const receiptDigest = digest(completed.dispatch);
+      const scope = bindEpic({ graphDir, phase: 38 });
+      const controller = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'applied',
+        evidence: { receipt_digest: receiptDigest } }) });
+      const { binding: owner } = controller.beginEpic(scope);
+      const duty = 'duty-' + require('node:crypto').randomUUID();
+      const target = bindRemotePrTarget({ repo, number: view.number, ticket, branch: view.headRefName });
+      const { claim } = controller.reserveEffect(owner, { intentId: duty, target, action: 'arch-review',
+        head: f.head, base: 'main' });
+      assert.equal(controller.linkEffect(owner, duty).granted, true);
+      const member = { slug: repo, repository: 'github:' + repo, ticket, pr: view.number,
+        head: view.headRefName, canonical_branch: view.headRefName, head_oid: f.head, base: 'main', base_oid: f.base };
+      controller.updateEpic(owner, checkpoint => {
+        checkpoint.recovery.admission = { attempts: { [duty]: { kind: 'duty', status: 'native', action: 'arch-review',
+          epoch: owner.epoch, ticket, fingerprint: claim.fingerprint, member,
+          native_dispatch: { dispatch_id: dispatchId, receipt_digest: receiptDigest, result_digest: digest(completed),
+            quiescent: true } } } };
+      });
+      const entry = () => controller.readEpic(scope).checkpoint.recovery.admission.attempts[duty];
+      trailerReader.recordArchitectureCompletion({ dispatchId, liveRepair: () => member,
+        fence: (_stages, callback) => controller.updateEpic(owner, checkpoint => callback(checkpoint.recovery.admission.attempts[duty])) },
+      completed.result, dispatchId);
+      assert.deepStrictEqual(entry().native_dispatch.architecture_status, { dispatch_id: dispatchId, base_tree: completed.result.base_tree });
+
+      const rest = { number: view.number, state: 'open', draft: false, title: view.title, body: view.body,
+        html_url: `https://github.com/${repo}/pull/${view.number}`,
+        head: { ref: view.headRefName, sha: f.head, repo: { full_name: repo } },
+        base: { ref: 'main', sha: f.base, repo: { full_name: repo } } };
+      const description = `arch-review=conform, drift-check=fresh, degenerate-green=clean, checks=green, base_tree=${completed.result.base_tree}`;
+      const remote = { view, rest, statuses: [{ id: 1, context: 'merge-gate', state: 'success', description }],
+        lostAcknowledgement: true };
+      const readRemote = () => JSON.parse(fs.readFileSync(remotePath, 'utf8'));
+      const setRemote = state => fs.writeFileSync(remotePath, JSON.stringify(state));
+      setRemote(remote);
+      const preload = path.join(temp, 'authority.cjs');
+      fs.writeFileSync(preload, `const os = require('node:os'); os.homedir = () => ${JSON.stringify(temp)};
+os.userInfo = () => ({ homedir: os.homedir() });\n`);
+      fs.writeFileSync(path.join(temp, 'gh'), `#!${process.execPath}\n(${architectureRemote.toString()})();\n`, { mode: 0o755 });
+      const invoke = (extra = {}) => spawnSync(process.execPath, [TRAILER, 'write', String(view.number), '--repo', repo,
+        '--graph', graphDir, '--ticket', ticket, '--duty', duty, '--arch-review', 'conform', '--drift-check', 'fresh',
+        '--degenerate-green', 'clean', '--base-tree', completed.result.base_tree], { cwd: f.root, encoding: 'utf8',
+        env: { ...process.env, PATH: temp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+          ARCHITECTURE_REMOTE: remotePath, SHIPYARD_EPIC_BINDING: JSON.stringify(owner),
+          GH_HOST: 'enterprise.example.invalid', GH_REPO: 'other/repo', ...extra } });
+      assert.match(invoke().stderr, /durable member duty/);
+      controller.settleEffect(owner, duty);
+      controller.updateEpic(owner, checkpoint => { checkpoint.recovery.admission.attempts[duty].status = 'settled'; });
+      if (runtime === 'claude') {
+        createGraphRunStore(graphDir).transact(state => {
+          const epic = state.epics[epicKey(owner)];
+          epic.mode = 'legacy';
+          epic.restart = { stage: 'complete' };
+        });
+        createRepositoryEffectStore().transact(state => {
+          const marker = state.protections[epicKey(owner)];
+          marker.legacy_targets = marker.targets;
+          marker.targets = [{ repository: 'git:' + path.join(graphDir, 'runs', '.legacy-binding'),
+            kind: 'ref', value: 'refs/shipyard/legacy/' + digest(marker.identity) }];
+        });
+      }
+      assert.match(invoke({ SHIPYARD_EPIC_BINDING: JSON.stringify({ ...owner, epoch: owner.epoch + 1 }) }).stderr, /epoch|lease|owner/);
+      setRemote({ ...remote, openThread: true });
+      assert.match(invoke().stderr, /unresolved review thread/);
+      setRemote({ ...remote, rest: { ...rest, base: { ...rest.base, sha: 'f'.repeat(40) } } });
+      assert.match(invoke().stderr, /durable member duty|verified verdict target/);
+      setRemote(remote);
+      assert.notEqual(invoke().status, 0);
+      const recovered = invoke();
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.equal(invoke().status, 0);
+      const statuses = readRemote().statuses;
+      assert.equal(statuses.length, 2);
+      assert.equal(statuses[0].description, description);
+      const url = new URL(statuses[0].target_url);
+      assert.equal(url.pathname, `/${repo}/pull/${view.number}/commits/${f.head}`);
+      assert.equal(url.searchParams.get('base'), f.base);
+      assert.equal(url.searchParams.get('shipyard_review'), dispatchId);
+    } finally {
+      if (runtime === 'codex') codex.cleanupJudgment(f);
+      else claude.cleanupFixture(f);
+      os.homedir = homedir;
+      os.userInfo = userInfo;
+    }
+  }
+});
+
+for (const interruption of ['lost acknowledgement', 'pre-submission interruption']) {
+  statusTest(`the legacy status CLI reconciles a ${interruption}`, async () => {
+    const codex = require('./helpers/codex-arch-review-fixtures.cjs');
+    const load = name => require(path.join(path.dirname(TRAILER), name + '.cjs'));
+    const { createRepositoryEffectStore } = load('run-store');
+    const { effectProcessPresent } = load('run-controller');
+    const f = codex.fixture();
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(W, 'legacy-status-')));
+    const { homedir, userInfo } = os;
+    os.homedir = () => temp;
+    os.userInfo = () => ({ homedir: temp });
+    try {
+      const repo = 'acme/demo';
+      codex.git(f.root, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+      const completed = (await codex.unitJudgment(f)).result;
+      assert.equal(completed.artifact.outcome, 'conform');
+      const { pr: view, head, base } = f;
+      const graphDir = path.join(f.root, '.planning', 'graph');
+      const rest = { number: view.number, state: 'open', draft: false, title: view.title, body: view.body,
+        html_url: `https://github.com/${repo}/pull/${view.number}`,
+        head: { ref: view.headRefName, sha: head, repo: { full_name: repo } },
+        base: { ref: 'main', sha: base, repo: { full_name: repo } } };
+      const remotePath = path.join(temp, 'remote.json');
+      const readRemote = () => JSON.parse(fs.readFileSync(remotePath, 'utf8'));
+      const setRemote = state => fs.writeFileSync(remotePath, JSON.stringify(state));
+      const lost = interruption === 'lost acknowledgement';
+      setRemote({ view, rest, statuses: [{ id: 21, context: 'merge-gate', state: 'pending', description: 'baseline' }],
+        lostAcknowledgement: lost });
+      const preload = path.join(temp, 'legacy.cjs');
+      fs.writeFileSync(preload, `const os = require('node:os'); os.homedir = () => ${JSON.stringify(temp)};
+os.userInfo = () => ({ homedir: os.homedir() });
+if (process.env.ARCHITECTURE_STOP_BEFORE_SUBMISSION === '1' && process.argv[1] === ${JSON.stringify(TRAILER)}) {
+  const cp = require('node:child_process');
+  const spawn = cp.spawn;
+  cp.spawn = (...args) => {
+    const child = spawn(...args);
+    if (args[1]?.[0] === '-e' && args[2]?.detached && child.connected) child.send = () => {
+      child.once('close', () => process.kill(process.pid, 'SIGKILL'));
+      child.kill('SIGKILL');
+    };
+    return child;
+  };
+}
+`);
+      fs.writeFileSync(path.join(temp, 'gh'), `#!${process.execPath}\n(${architectureRemote.toString()})();\n`, { mode: 0o755 });
+      const invoke = (stop = false) => spawnSync(process.execPath, [TRAILER, 'write', String(view.number), '--repo', repo,
+        '--graph', graphDir, '--arch-review', 'conform', '--drift-check', 'fresh', '--degenerate-green', 'clean',
+        '--base-tree', completed.result.base_tree], { cwd: f.root, encoding: 'utf8', env: { ...process.env,
+          PATH: temp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+          ARCHITECTURE_REMOTE: remotePath, SHIPYARD_EPIC_BINDING: '',
+          ARCHITECTURE_STOP_BEFORE_SUBMISSION: stop ? '1' : '' } });
+      const claim = () => {
+        const claims = Object.values(createRepositoryEffectStore().read().intents);
+        assert.equal(claims.length, 1);
+        return claims[0];
+      };
+      const first = invoke(!lost);
+      if (lost) assert.equal(first.status, 1, first.stderr);
+      else assert.equal(first.signal, 'SIGKILL', first.stderr);
+      const pending = claim();
+      assert.equal(pending.status, 'linked');
+      assert.equal(pending.runner.submitted, lost ? true : undefined);
+      assert.equal(effectProcessPresent(pending.runner.pid), false);
+      assert.equal(effectProcessPresent(-pending.runner.group), false);
+      assert.equal(readRemote().statuses.length, lost ? 2 : 1);
+      if (lost) {
+        const applied = readRemote();
+        setRemote({ ...applied, statuses: applied.statuses.slice(1) });
+        assert.match(invoke().stderr, /the live status does not confirm the requested verdict/);
+        assert.equal(readRemote().statuses.length, 1);
+        assert.equal(claim().status, 'linked');
+        setRemote(applied);
+      }
+      const retry = invoke();
+      assert.equal(retry.status, 0, retry.stderr);
+      const settled = claim();
+      const after = readRemote();
+      assert.equal(settled.status, 'settled');
+      assert.equal(settled.settlement.evidence.status_id, 22);
+      assert.equal(settled.settlement.evidence.status_id, after.statuses[0].id);
+      const url = new URL(settled.settlement.evidence.target_url);
+      assert.match(url.searchParams.get('shipyard_status'), new RegExp(`^${settled.intent_id}-[0-9a-f]{32}$`));
+      assert.equal(url.searchParams.get('base'), base);
+      assert.equal(after.statuses.length, 2);
+      assert.equal(invoke().status, 0);
+      assert.equal(readRemote().statuses.length, 2);
+      setRemote({ ...after, statuses: [{ ...after.statuses[0], id: 23 }, ...after.statuses] });
+      assert.match(invoke().stderr, /confirmed architecture status changed/);
+      assert.equal(readRemote().statuses.length, 3);
+    } finally {
+      codex.cleanupJudgment(f);
+      os.homedir = homedir;
+      os.userInfo = userInfo;
+    }
+  });
+}
+
 done();

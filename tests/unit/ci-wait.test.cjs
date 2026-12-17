@@ -14,6 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { setImmediate: nextTurn, setTimeout: delay } = require('node:timers/promises');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
 
 const SCRIPT = path.join(
@@ -125,7 +126,11 @@ function run(front, state, args = [], opts = {}) {
   const env = { ...process.env };
   for (const k of ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_CODE_ENTRYPOINT', 'SHIPYARD_GRAPH_DIR']) delete env[k];
   Object.assign(env, opts.env || {});
-  if (opts.bin) env.PATH = `${opts.bin}:${env.PATH}`;
+  if (opts.bin) {
+    env.PATH = `${opts.bin}:${env.PATH}`;
+    const preload = path.join(opts.bin, 'authority.cjs');
+    if (fs.existsSync(preload)) env.NODE_OPTIONS = `--require=${preload}`;
+  }
   const r = spawnSync('node', [SCRIPT, ...args], { cwd: dir, encoding: 'utf8', env, timeout: 60000 });
   return { code: r.status, out: (r.stdout || '') + (r.stderr || ''), dir };
 }
@@ -139,15 +144,20 @@ function runAsync(dir, args = [], opts = {}) {
   const env = { ...process.env };
   for (const k of ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_CODE_ENTRYPOINT', 'SHIPYARD_GRAPH_DIR']) delete env[k];
   Object.assign(env, opts.env || {});
-  if (opts.bin) env.PATH = `${opts.bin}:${env.PATH}`;
+  if (opts.bin) {
+    env.PATH = `${opts.bin}:${env.PATH}`;
+    const preload = path.join(opts.bin, 'authority.cjs');
+    if (fs.existsSync(preload)) env.NODE_OPTIONS = `--require=${preload}`;
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: dir, env });
+    opts.onSpawn?.(child);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk) => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
 }
 
@@ -875,20 +885,44 @@ function stubGhRerun(dir, options = {}) {
   fs.mkdirSync(bin, { recursive: true });
   const rows = path.join(dir, 'rows.json');
   const log = path.join(dir, 'reruns.log');
+  const head = options.head || HEAD;
+  const runId = options.runId || 777;
+  const authorityHome = options.authorityHome || dir;
+  const liveRepo = { id: 42, full_name: 'acme/widgets' };
+  const branch = 'ticket/live';
+  fs.writeFileSync(path.join(bin, 'authority.cjs'),
+    `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome)} });`);
+  const barrier = options.barrier
+    ? `touch ${JSON.stringify(options.barrier)}/"${'$'}{PWD##*/}"; ` +
+      `for tick in $(seq 1 200); do [ "$(ls -1 ${JSON.stringify(options.barrier)} | wc -l)" -ge 2 ] && break; sleep 0.01; done; `
+    : '';
   const rerunDelay = Number(options.rerunDelaySeconds) > 0
     ? `sleep ${Number(options.rerunDelaySeconds)}; ` : '';
+  const stall = options.stallRerun ? `exec node ${JSON.stringify(options.stallRerun)}; ` : '';
   const journalFailure = options.journalDirectoryAfterRerun
     ? `mkdir ${JSON.stringify(options.journalDirectoryAfterRerun)}; ` : '';
+  const acknowledge = path.join(dir, 'show-rerun-attempt');
+  const visible = options.delayedAttempt ? ` && [ -f ${JSON.stringify(acknowledge)} ]` : '';
+  const afterClaim = options.protectAfterClaim ? `    if [ -f .planning/graph/ci-waits.json ]; then
+      node ${JSON.stringify(options.protectAfterClaim)} || exit 1
+    fi\n` : '';
   fs.writeFileSync(path.join(bin, 'gh'),
     '#!/bin/sh\n' +
     'case "$1 $2" in\n' +
-    `  "pr checks") cat ${JSON.stringify(rows)}; exit 8 ;;\n` +
-    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${rerunDelay}${journalFailure}exit 0 ;;\n` +
+    `  "pr checks") ${barrier}cat ${JSON.stringify(rows)}; exit 8 ;;\n` +
+    '  "api repos/"*"/pulls/"*)\n' +
+    afterClaim +
+    '    pr=${2##*/}\n' +
+    `    printf '{"number":%s,"state":"open","head":{"sha":"${head}","ref":"${branch}","repo":${JSON.stringify(liveRepo)}},"base":{"ref":"main","repo":${JSON.stringify(liveRepo)}}}\\n' "$pr"; exit 0 ;;\n` +
+    '  "api repos/"*"/actions/runs/"*)\n' +
+    `    attempt=1; if [ -s ${JSON.stringify(log)} ]${visible}; then attempt=2; fi\n` +
+    `    printf '{"id":${runId},"head_sha":"${head}","repository":${JSON.stringify(liveRepo)},"head_repository":${JSON.stringify(liveRepo)},"head_branch":"${branch}","run_attempt":%s,"status":"completed","conclusion":"cancelled"}\\n' "$attempt"; exit 0 ;;\n` +
+    `  "run rerun") echo "$3" >> ${JSON.stringify(log)}; ${stall}${rerunDelay}${journalFailure}exit ${options.lostAck ? 1 : 0} ;;\n` +
     '  *) echo "stub gh: unhandled: $*" >&2; exit 1 ;;\n' +
     'esac\n', { mode: 0o755 });
   const setRows = (r) => fs.writeFileSync(rows, JSON.stringify(r));
   const reruns = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
-  return { bin, setRows, reruns };
+  return { bin, setRows, reruns, showAttempt: () => fs.writeFileSync(acknowledge, '') };
 }
 
 function stubGhSlowChecks(dir, delayMs) {
@@ -906,10 +940,61 @@ function stubGhSlowChecks(dir, delayMs) {
   return { bin, called: () => fs.existsSync(called) };
 }
 
-const cancelRow = (startedAt) => ({
+const cancelRow = (startedAt, runId = 777) => ({
   name: 'publish', state: 'CANCELLED', bucket: 'cancel', startedAt,
-  link: 'https://github.com/acme/widgets/actions/runs/777/job/1',
+  link: `https://github.com/acme/widgets/actions/runs/${runId}/job/1`,
 });
+
+for (const timing of ['before reservation', 'before submission']) {
+  test(`an unbound waiter cannot rerun the live PR of another graph protected ${timing}`, () => {
+    const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+    const dir = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+    const owned = project(null, null);
+    const graph = path.join(owned, '.planning', 'graph');
+    const scripts = path.dirname(SCRIPT);
+    const { createRepositoryEffectStore } = require(path.join(scripts, 'run-store.cjs'));
+    const git = (...args) => {
+      const result = spawnSync('git', args, { cwd: owned, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const userInfo = os.userInfo;
+    try {
+      git('init', '-q');
+      git('remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
+      fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+        'T-01-02': { phase: 1, branch: 'ticket/registered' },
+      } }));
+      os.userInfo = () => ({ homedir: dir });
+      const protection = path.join(dir, 'protect.cjs');
+      fs.writeFileSync(protection, `
+const { bindEpic, bindRemotePrTarget, createRunController } = require(${JSON.stringify(path.join(scripts, 'run-controller.cjs'))});
+const target = bindRemotePrTarget({ repo: 'acme/widgets', number: 101, branch: 'ticket/registered', ticket: 'T-01-02' });
+createRunController().beginEpic(bindEpic({ graphDir: ${JSON.stringify(graph)}, phase: 1 }), { targets: [target] });
+  `);
+      const gh = stubGhRerun(dir, timing === 'before submission' ? { protectAfterClaim: protection } : {});
+      if (timing === 'before reservation') {
+        const protect = spawnSync(process.execPath, ['--require', path.join(gh.bin, 'authority.cjs'), protection], { encoding: 'utf8' });
+        assert.equal(protect.status, 0, protect.stderr);
+      }
+      gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+      const outcome = asJson(null, null, shortWait, { dir, bin: gh.bin });
+      assert.equal(outcome.code, 0);
+      assert.match(outcome.json.watched[0].checks.rerun.error, /repository effect authority/);
+      assert.deepEqual(gh.reruns(), []);
+      const { reruns } = createRepositoryEffectStore().read();
+      if (timing === 'before reservation') assert.equal(reruns, undefined);
+      else {
+        const [claim] = Object.values(reruns);
+        assert.equal(claim.status, 'claimed');
+        assert.equal(claim.submission, null);
+        assert.ok(claim.runner.pid > 1);
+      }
+    } finally {
+      os.userInfo = userInfo;
+      for (const root of [dir, owned]) fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test('a lone cancel is rerun once and journalled; a second cancel on the head is failing, no second rerun', () => {
   const dir = project(ciOnly(), stateWith({ 'T-01-01': { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD } }));
@@ -1347,6 +1432,273 @@ test('a changed head resets accumulated wait time when check tallies are unchang
   assert.equal(rec.empty_windows, 1, 'a new head begins a fresh run of empty windows');
   assert.ok(rec.waited_s < 2, `new-head waited budget should be fresh, got ${rec.waited_s}s`);
   assert.equal(json.escalated.length, 0, 'old-head elapsed time cannot park the new head');
+});
+
+test('a remote rerun claim survives contention and a lost acknowledgement across graph roots', async () => {
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const a = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const b = project(ciOnly(), stateWith({ 'T-01-01': { ...subject, pr: 102, repo: 'ACME/Widgets' } }));
+  const barrier = path.join(a, 'barrier');
+  fs.mkdirSync(barrier);
+  const gh = stubGhRerun(a, { rerunDelaySeconds: 0.3, lostAck: true, barrier, delayedAttempt: true });
+  gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+  const args = ['--json', ...shortWait];
+  const options = { bin: gh.bin };
+  try {
+    const results = await Promise.all([runAsync(a, args, options), runAsync(b, args, options)]);
+    for (const result of results) assert.equal(result.code, 0, result.stderr);
+    for (const root of [a, b]) {
+      for (const file of ['ci-waits.json', 'delivery-log.jsonl']) {
+        fs.rmSync(path.join(root, '.planning', 'graph', file), { force: true });
+      }
+    }
+    const replay = asJson(null, null, shortWait, { dir: b, ...options });
+    assert.equal(replay.code, 0);
+    assert.deepEqual(gh.reruns(), ['777']);
+    const result = replay.json.watched[0].checks.rerun;
+    assert.equal(result.awaiting_rerun, '777');
+    assert.equal(result.error, undefined);
+    gh.showAttempt();
+    const observed = asJson(null, null, shortWait, { dir: b, ...options });
+    assert.equal(observed.code, 0);
+    assert.equal(waits(b).reruns[`T-01-01:${HEAD}`].status, 'applied');
+    assert.deepEqual(gh.reruns(), ['777']);
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('a submitted rerun group expires after waiter loss and keeps its reservation until a live receipt', async () => {
+  // @invariant: start the deadline fixture after the harness runs the remaining synchronous tests.
+  await nextTurn();
+  const { effectProcessPresent } = require(path.join(path.dirname(SCRIPT), 'run-controller.cjs'));
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const dir = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const ready = path.join(dir, 'rerun-ready');
+  const stall = path.join(dir, 'stall.cjs');
+  fs.writeFileSync(stall, `
+    const fs = require('node:fs');
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'], { stdio: 'ignore' });
+    const ready = ${JSON.stringify(ready)};
+    fs.writeFileSync(ready + '.tmp', JSON.stringify([process.pid, child.pid]));
+    fs.renameSync(ready + '.tmp', ready);
+    setTimeout(() => {}, 12000);
+  `);
+  const gh = stubGhRerun(dir, { stallRerun: stall, delayedAttempt: true });
+  gh.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+  const options = { dir, bin: gh.bin };
+  const graphArgs = ['--graph', path.join(dir, '.planning', 'graph')];
+  let waiter;
+  const done = runAsync(dir, ['--json', ...graphArgs, '--timeout', '10', '--interval', '1'], {
+    ...options, env: { SHIPYARD_GH_TIMEOUT_MS: '3500' }, onSpawn(child) { waiter = child; },
+  });
+  const store = path.join(dir, '.local', 'state', 'shipyard', 'delivery-effects', 'effects.json');
+  const claim = () => Object.values(JSON.parse(fs.readFileSync(store, 'utf8')).reruns)[0];
+  let group;
+  try {
+    const readyBy = Date.now() + 7000;
+    while (!fs.existsSync(ready) && Date.now() < readyBy) await delay(15);
+    assert.ok(fs.existsSync(ready), 'rerun never entered the stalled CLI fixture');
+    const pids = JSON.parse(fs.readFileSync(ready, 'utf8'));
+    const before = claim();
+    ({ group } = before.runner);
+    assert.equal(before.submitter_pid, waiter.pid);
+    assert.equal(group, before.runner.pid);
+    assert.ok(before.runner.deadline > Date.now());
+    assert.equal(before.attempt, 1);
+    assert.ok(before.submission.started_at);
+    assert.ok(pids.every(effectProcessPresent));
+    assert.equal(waiter.kill('SIGKILL'), true);
+    assert.equal((await done).signal, 'SIGKILL');
+    assert.ok(effectProcessPresent(-group));
+    const stoppedBy = before.runner.deadline + 4000;
+    while (effectProcessPresent(-group) && Date.now() < stoppedBy) await delay(20);
+    assert.equal(effectProcessPresent(-group), false);
+    assert.ok(pids.every(pid => !effectProcessPresent(pid)));
+    assert.deepEqual(claim(), before);
+
+    const replay = asJson(null, null, [...graphArgs, ...shortWait], options);
+    assert.equal(replay.code, 0);
+    assert.equal(replay.json.watched[0].checks.rerun.awaiting_rerun, '777');
+    assert.deepEqual(gh.reruns(), ['777']);
+    assert.deepEqual(claim(), before);
+    gh.showAttempt();
+    assert.equal(asJson(null, null, [...graphArgs, ...shortWait], options).code, 0);
+    const applied = claim();
+    assert.equal(applied.status, 'applied');
+    assert.equal(applied.reservation_id, before.reservation_id);
+    assert.deepEqual(applied.receipt, { run_attempt: 2 });
+    assert.deepEqual(gh.reruns(), ['777']);
+  } finally {
+    waiter?.kill('SIGKILL');
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+    await done;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a remote rerun claim for the previous head leaves a new head eligible', () => {
+  const subject = { pr: 101, repo: 'acme/widgets', status: 'pr-open', head_sha: HEAD };
+  const nextHead = 'e'.repeat(40);
+  const a = project(ciOnly(), stateWith({ 'T-01-01': subject }));
+  const b = project(ciOnly(), stateWith({ 'T-01-01': { ...subject, head_sha: nextHead } }));
+  try {
+    const first = stubGhRerun(a);
+    const second = stubGhRerun(b, { head: nextHead, runId: 778, authorityHome: a });
+    first.setRows([cancelRow('2020-01-01T00:00:00Z')]);
+    second.setRows([cancelRow('2020-01-01T00:00:00Z', 778)]);
+    assert.equal(asJson(null, null, shortWait, { dir: a, bin: first.bin }).code, 0);
+    assert.equal(asJson(null, null, shortWait, { dir: b, bin: second.bin }).code, 0);
+    assert.deepEqual(first.reruns(), ['777']);
+    assert.deepEqual(second.reruns(), ['778']);
+  } finally {
+    fs.rmSync(a, { recursive: true, force: true });
+    fs.rmSync(b, { recursive: true, force: true });
+  }
+});
+
+test('epic view waiter refreshes its explicit linked graph and ignores foreign publication and parks', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-wait-epic-')));
+  const main = path.join(root, 'main');
+  const linked = path.join(root, 'linked');
+  const graphIn = dir => path.join(dir, '.planning', 'graph');
+  const graph = graphIn(linked);
+  const scripts = path.dirname(SCRIPT);
+  const { execFileSync } = require('node:child_process');
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { authenticateEpicBinding, readEpicView } = require(path.join(scripts, 'front.cjs'));
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' });
+  const a = 'T-55-01';
+  const parked = 'T-55-02';
+  const b = 'T-56-01';
+  const tickets = {
+    [a]: { phase: 55, branch: 'ticket/a', epic: 'epic/a', declared_depends_on: [b] },
+    [parked]: { phase: 55, branch: 'ticket/parked', epic: 'epic/a' },
+    [b]: { phase: 56, branch: 'ticket/b', epic: 'epic/b' },
+  };
+  const foreign = path.join(root, 'foreign-progress');
+  const headRace = path.join(root, 'head-race');
+  const calls = path.join(root, 'gh-cwds');
+  const original = os.userInfo;
+  try {
+    os.userInfo = () => ({ homedir: root });
+    fs.mkdirSync(graphIn(main), { recursive: true });
+    git(main, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(graphIn(main), 'tickets.json'), JSON.stringify({ tickets: { [b]: tickets[b] } }));
+    git(main, 'add', '.planning/graph/tickets.json');
+    git(main, 'commit', '-qm', 'track main graph');
+    git(main, 'worktree', 'add', '-qb', 'linked-board', linked);
+    fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets }));
+    fs.writeFileSync(path.join(linked, '.planning', 'config.json'), JSON.stringify({
+      git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false, integration_mode: 'direct-to-main' },
+    }));
+    const controller = createRunController({ storeDir: path.join(graph, 'runs') });
+    const epic = controller.beginEpic(bindEpic({ graphDir: graph, phase: 55 }));
+    controller.beginEpic(bindEpic({ graphDir: graph, phase: 56 }));
+    controller.updateEpic(epic.binding, cp => { cp.parks[parked] = { reason: 'owned park' }; });
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'authority.cjs'),
+      `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(root)} });`);
+    const pr = { number: 101, state: 'OPEN', title: a, headRefName: 'ticket/a', baseRefName: 'main',
+      headRefOid: HEAD, baseRefOid: 'd'.repeat(40), url: 'https://github.com/acme/widgets/pull/101' };
+    fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { digest, publicationHead } = require(${JSON.stringify(path.join(scripts, 'wait-events.cjs'))});
+const { createGraphRunStore } = require(${JSON.stringify(path.join(scripts, 'run-store.cjs'))});
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify([process.cwd(), args]) + '\\n');
+const write = value => process.stdout.write(value);
+const operation = args.slice(0, 2).join(' ');
+function checks() {
+  const race = ${JSON.stringify(headRace)};
+  if (fs.existsSync(race)) {
+    const stage = fs.readFileSync(race, 'utf8');
+    if (stage === 'settlement-observed') {
+      fs.unlinkSync(race);
+      return write('[{"name":"Tests","state":"SUCCESS","bucket":"pass"}]');
+    }
+    if (stage === 'cancellation-observed') {
+      const graphDir = ${JSON.stringify(graph)};
+      const stateFile = path.join(graphDir, 'delivery-state.json');
+      const metaFile = path.join(graphDir, 'delivery-state-meta.json');
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      const id = ${JSON.stringify(a)};
+      state[id].head_sha = meta.observation_projection.tickets[id].head = 'e'.repeat(40);
+      const stateBody = JSON.stringify(state);
+      meta.binding.state_digest = digest(stateBody);
+      meta.binding.observation_digest = digest(meta.observation_projection);
+      fs.writeFileSync(stateFile, stateBody);
+      fs.writeFileSync(metaFile, JSON.stringify(meta));
+      const store = createGraphRunStore(graphDir);
+      if (!store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graphDir))) process.exit(1);
+      fs.unlinkSync(race);
+      return write(${JSON.stringify(JSON.stringify([cancelRow('2020-01-01T00:00:00Z')]))});
+    }
+    fs.writeFileSync(race, stage + '-observed');
+  }
+  write('[{"name":"Tests","state":"IN_PROGRESS","bucket":"pending"}]');
+}
+if (operation === 'pr list') write(JSON.stringify(args.includes('--head') ? [] : [${JSON.stringify(pr)}]));
+else if (operation === 'pr checks') checks();
+else if (operation === 'repo view') write('{"owner":{"login":"acme"},"name":"widgets"}');
+else if (args[1]?.endsWith('/pulls/101')) write(JSON.stringify({ state: 'open', head: { sha: 'e'.repeat(40) } }));
+else if (args[1]?.endsWith('/branches')) write('main\\nticket/a\\n' + (fs.existsSync(${JSON.stringify(foreign)}) ? 'ticket/b\\n' : ''));
+else if (args[1]?.includes('/compare/')) write('0');
+else if (args[1]?.endsWith('/reviews')) write('[]');
+else process.exit(1);
+`, { mode: 0o755 });
+    const opts = { dir: main, bin };
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, NODE_OPTIONS: `--require=${path.join(bin, 'authority.cjs')}` };
+    const args = ['--graph', graph, '--epic-binding', JSON.stringify(epic.binding)];
+    const missingPublication = asJson(null, null, args, opts);
+    assert.equal(missingPublication.code, 3);
+    assert.match(missingPublication.json.refusal, /needs recovery/);
+    const sync = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args, '--parked', `${a},${parked}`],
+      { cwd: main, env, encoding: 'utf8' });
+    assert.equal(sync.status, 0, sync.stderr || sync.stdout);
+    const first = readEpicView({ graphDir: graph, epicBinding: authenticateEpicBinding(graph, epic.binding) });
+    assert.equal(first.ok, true, first.reason);
+    assert.deepEqual(first.front.waiting.ci, [a]);
+    assert.deepEqual(first.front.parked.blocked, [parked]);
+    const noBinding = asJson(null, null, ['--graph', graph], opts);
+    assert.equal(noBinding.code, 3);
+    assert.match(noBinding.json.refusal, /authenticated epic binding/);
+    fs.writeFileSync(foreign, '');
+    const waited = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    assert.equal(waited.code, 0, JSON.stringify(waited.json));
+    assert.equal(waited.json.timed_out, true);
+    assert.deepEqual(waited.json.watched.map(row => row.id), [a]);
+    const checkpoint = controller.readEpic(bindEpic({ graphDir: graph, phase: 55 })).checkpoint;
+    assert.deepEqual(Object.keys(checkpoint.parks), [parked]);
+    assert.equal(checkpoint.wait.ci_window.status, 'timed_out');
+    assert.equal(checkpoint.wait.ci_tickets[a].empty_windows, 1);
+    assert.equal(waits(linked), null);
+    assert.equal(waitEvents(linked), null);
+    const updated = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-state.json'), 'utf8'));
+    assert.equal(updated[b].status, 'branched');
+    assert.equal(fs.existsSync(path.join(graphIn(main), 'delivery-state-meta.json')), false);
+    fs.writeFileSync(headRace, 'cancellation');
+    const changed = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    assert.equal(changed.code, 0, JSON.stringify(changed.json));
+    assert.equal(changed.json.interrupted, true, JSON.stringify(changed.json));
+    const reset = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args],
+      { cwd: main, env, encoding: 'utf8' });
+    assert.equal(reset.status, 0, reset.stderr || reset.stdout);
+    fs.writeFileSync(headRace, 'settlement');
+    const stale = asJson(null, null, [...args, '--timeout', '15', '--interval', '5'], opts);
+    assert.equal(stale.code, 3, JSON.stringify(stale.json));
+    assert.match(stale.json.refusal, /live pull request differs from the committed wait target/);
+    const requests = fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(requests.every(([cwd]) => cwd === linked), JSON.stringify(requests));
+    assert.ok(requests.every(([, args]) => args[0] !== 'run' || args[1] !== 'rerun'));
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 done();

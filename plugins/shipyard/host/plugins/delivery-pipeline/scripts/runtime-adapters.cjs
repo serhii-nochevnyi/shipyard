@@ -5,7 +5,15 @@
 // keys are intentionally not translations of Codex's Luna/Sol vocabulary.
 // Astra remains registered for compatibility, but is not selected by the grid.
 
+const CI_FIX_ASTRA_PROFILE = 'ci-fix-astra-pilot';
+const CI_FIX_ASTRA_MARKER = CI_FIX_ASTRA_PROFILE + '.json';
+const CI_FIX_ASTRA_BYTES = JSON.stringify({ profile: CI_FIX_ASTRA_PROFILE, version: 1 }) + '\n';
+const ciFixAstraPilot = require('node:fs').existsSync(require('node:path').join(__dirname, CI_FIX_ASTRA_MARKER));
+
+const CI_FIX_ASTRA_MODEL = 'gpt-6.3-astra';
+
 const CODEX_MODEL_IDS = Object.freeze({
+  ...(ciFixAstraPilot ? { astra63: CI_FIX_ASTRA_MODEL } : {}),
   luna: 'gpt-6-luna',
   astra: 'gpt-6-astra',
   sol: 'gpt-6.2-sol',
@@ -69,6 +77,7 @@ function adapterForRuntime(runtime) {
 // resolution captures its own mapping snapshot and never dispatches through
 // these replaceable entrypoints.
 module.exports = Object.freeze({
+  CI_FIX_ASTRA_PROFILE, CI_FIX_ASTRA_MARKER, CI_FIX_ASTRA_BYTES, CI_FIX_ASTRA_MODEL, ciFixAstraPilot,
   recordedPalette,
   recordedPolicyFor,
   CODEX_MODEL_IDS,

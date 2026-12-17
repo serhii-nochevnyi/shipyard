@@ -725,11 +725,12 @@ test('the reader registry recognizes direct imports and path-built requires', ()
 const readerSources = () => fs.readdirSync(scripts, { recursive: true }).filter(file => /\.[cm]?js$/.test(file))
   .map(file => [file, fs.readFileSync(path.join(scripts, file), 'utf8')]);
 function assertReaderRegistry(sources) {
+  // @contract: ci-fix-context reads the rollup only to admit an exact-head, current red job for repair.
   const message = 're-audit the check-rollup readers (plan 52-11)';
   assert.deepEqual(sources.filter(([, source]) => importsCheckState(source))
-    .map(([file]) => file).sort(), ['ci-wait.cjs', 'epic-runtime.cjs', 'front.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
+    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'epic-runtime.cjs', 'front.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
   assert.deepEqual(sources.filter(([, source]) => /['"]pr['"]\s*,\s*['"]checks['"]\s*,\s*String\(/.test(source))
-    .map(([file]) => file).sort(), ['ci-wait.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
+    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
 }
 
 test('check rollup reader registry requires a new audit for any added reader', () => {

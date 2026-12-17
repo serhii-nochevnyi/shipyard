@@ -4176,6 +4176,17 @@ function withHostTicketSet(input) {
     'host ticket-set digest') ?? digest(JSON.stringify(ticketSet)) };
 }
 
+function guardOutcomeEvidence(trusted, role, result) {
+  const link = trusted.record.epic;
+  if (role !== 'pr-sentinel' || trusted.receipt.runtime !== 'claude' || link?.runtime !== 'claude'
+      || link.role !== role || link.dispatch_id !== trusted.dispatchId || !/^guard-[a-f0-9-]{36}$/.test(link.attempt || '')) {
+    fail('ARTIFACT_IDENTITY_MISMATCH', 'host guard evidence requires a verified bound Claude guard receipt');
+  }
+  const { outcome, blocking_count, finding_count, performed, refused, pending_duties } = result;
+  return Buffer.from('# Guard outcomes\n\n' + JSON.stringify({ outcome, blocking_count, finding_count,
+    performed, refused, pending_duties }, null, 2) + '\n', 'utf8');
+}
+
 function sealJudgment(value, options) {
   const input = normalizeCall(value, options);
   const fsApi = ioFor(input).fs;
@@ -4190,19 +4201,21 @@ function sealJudgment(value, options) {
   const result = withHostTicketSet(input);
   const data = judgmentResultData(result, metadata, input, identity);
   assertCodeReviewLineage(data, identity, trusted, result);
-  const sourceEvidenceName = judgmentEvidenceName(role, input.phase);
-  const requestedEvidence = input.evidencePath || input.evidence_path || sourceEvidenceName;
-  const evidencePath = judgmentEvidencePath(
-    fsApi,
-    worktree,
-    role,
-    requestedEvidence,
-    'complete judgment evidence',
-    input.phase,
-  );
-  assertContainedRegularPath(fsApi, worktree, evidencePath, 'complete judgment evidence');
-  const sourceEvidence = readImmutableFile(fsApi, evidencePath, 'complete judgment evidence',
-    judgmentEvidenceMaximum(role, trusted.receipt.runtime));
+  const maximumEvidence = judgmentEvidenceMaximum(role, trusted.receipt.runtime);
+  let sourceRelative;
+  let sourceEvidence;
+  if (input.hostGuardEvidence === true) {
+    sourceRelative = archiveRelative(trusted.dispatchId, JUDGMENT_EVIDENCE_NAMES[role]);
+    sourceEvidence = guardOutcomeEvidence(trusted, role, result);
+    if (sourceEvidence.length > maximumEvidence) fail('INVALID_ARTIFACT', 'host guard evidence exceeds its complete-byte bound');
+  } else {
+    const sourceEvidenceName = judgmentEvidenceName(role, input.phase);
+    const requestedEvidence = input.evidencePath || input.evidence_path || sourceEvidenceName;
+    const evidencePath = judgmentEvidencePath(fsApi, worktree, role, requestedEvidence, 'complete judgment evidence', input.phase);
+    assertContainedRegularPath(fsApi, worktree, evidencePath, 'complete judgment evidence');
+    sourceRelative = path.relative(worktree, evidencePath);
+    sourceEvidence = readImmutableFile(fsApi, evidencePath, 'complete judgment evidence', maximumEvidence);
+  }
   if (!sourceEvidence.length) fail('MISSING_ARTIFACT', 'complete judgment evidence is empty');
   if (role === 'arch-review' && trusted.receipt.runtime === 'codex' && result.coverage === undefined
       && digest(sourceEvidence) !== result?.host_context?.evidence_sha256)
@@ -4229,7 +4242,7 @@ function sealJudgment(value, options) {
   const files = {
     evidence: {
       relative: path.relative(worktree, archiveEvidence),
-      source_relative: path.relative(worktree, evidencePath),
+      source_relative: sourceRelative,
       content: evidenceBytes,
     },
     findings: { relative: path.relative(worktree, archiveFindings), content: findingsFileBytes },
@@ -4331,20 +4344,19 @@ function validateJudgmentManifest(value, options) {
     judgmentEvidenceMaximum(role, trusted.receipt.runtime));
   const findings = expectedRoleReference(fsApi, worktree, dispatchId, FINDINGS_NAME, manifest.files.findings, 'judgment findings', maximum);
   if (!evidence.content.length) fail('MISSING_ARTIFACT', 'judgment evidence archive is empty');
-  if (manifest.source_evidence_path !== sourceEvidenceName) {
-    fail('MISSING_ARTIFACT', 'judgment artifact manifest is missing the complete evidence source path');
-  }
-  const sourceEvidencePath = path.resolve(worktree, manifest.source_evidence_path);
-  assertContainedRegularPath(fsApi, worktree, sourceEvidencePath, 'complete judgment evidence');
-  const currentEvidence = readImmutableFile(
-    fsApi,
-    sourceEvidencePath,
-    'complete judgment evidence',
-    judgmentEvidenceMaximum(role, trusted.receipt.runtime),
-  );
-  if (!currentEvidence.length) fail('MISSING_ARTIFACT', 'complete judgment evidence is empty');
-  if (!currentEvidence.equals(evidence.content)) {
-    fail('ARTIFACT_DIGEST_MISMATCH', 'complete judgment evidence changed after the judgment was sealed');
+  const archivedGuardSource = manifest.source_evidence_path === archiveRelative(dispatchId, JUDGMENT_EVIDENCE_NAMES[role]);
+  if (!archivedGuardSource) {
+    if (manifest.source_evidence_path !== sourceEvidenceName) {
+      fail('MISSING_ARTIFACT', 'judgment artifact manifest is missing the complete evidence source path');
+    }
+    const sourceEvidencePath = path.resolve(worktree, manifest.source_evidence_path);
+    assertContainedRegularPath(fsApi, worktree, sourceEvidencePath, 'complete judgment evidence');
+    const currentEvidence = readImmutableFile(fsApi, sourceEvidencePath, 'complete judgment evidence',
+      judgmentEvidenceMaximum(role, trusted.receipt.runtime));
+    if (!currentEvidence.length) fail('MISSING_ARTIFACT', 'complete judgment evidence is empty');
+    if (!currentEvidence.equals(evidence.content)) {
+      fail('ARTIFACT_DIGEST_MISMATCH', 'complete judgment evidence changed after the judgment was sealed');
+    }
   }
   let result;
   try {
@@ -4352,6 +4364,8 @@ function validateJudgmentManifest(value, options) {
   } catch (error) {
     fail('INVALID_ARTIFACT', `archived judgment findings are not valid JSON: ${error.message}`);
   }
+  if (archivedGuardSource && !guardOutcomeEvidence(trusted, role, result).equals(evidence.content))
+    fail('ARTIFACT_DIGEST_MISMATCH', 'host guard evidence differs from its archived outcomes');
   const data = judgmentResultData(result, metadata, input, identity);
   assertCodeReviewLineage(data, identity, trusted, result);
   if (manifest.subject !== data.subject

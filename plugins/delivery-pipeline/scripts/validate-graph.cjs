@@ -37,6 +37,7 @@ const { applies, conventionalType, CONVENTIONAL_TYPES } = require(path.join(__di
 const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
 const { deliverPlan } = require('./plan-delivery.cjs');
 const { loadConfig, repoValue, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
+const { normalizeTicketId, samePhase, projectPhaseDependencies, readIndependentEpics } = require('./phase-dependencies.cjs');
 
 const ROOT = process.cwd();
 const PHASES_DIR = path.join(ROOT, '.planning', 'phases');
@@ -45,25 +46,6 @@ const GRAPH_DIR = path.join(ROOT, '.planning', 'graph');
 function fail(msg) {
   console.error(`validate-graph: ${msg}`);
   process.exit(1);
-}
-
-function pad(n) {
-  const s = String(n);
-  return s.length >= 2 ? s : '0' + s;
-}
-
-// Ticket ids are compared as strings all over the conveyor (frontmatter,
-// branches, PR titles, Jira labels), so they must normalize to ONE spelling:
-// every numeric segment zero-padded to two digits. `T-1-1`, `01-02` and `5`
-// (with phase 2) all resolve into the canonical `T-01-01` / `T-01-02` / `T-02-05`.
-function normTicketId(id, phase) {
-  if (id == null) return null;
-  let s = String(id).trim();
-  if (s === '') return null;
-  if (/^t-/i.test(s)) s = s.slice(2);
-  else if (/^\d+$/.test(s) && phase != null) s = `${phase}-${s}`;
-  const parts = s.split('-').map((p) => (/^\d+$/.test(p) ? pad(p) : p.toUpperCase()));
-  return 'T-' + parts.join('-');
 }
 
 // Branch naming: ticket/<ID>-<slug(title)>. The slug is the ticket title with
@@ -163,7 +145,7 @@ for (const phaseDir of fs.readdirSync(PHASES_DIR).sort()) {
 }
 if (planFiles.length === 0) fail('no *-PLAN.md files under .planning/phases/');
 
-const tickets = {};
+let tickets = {};
 const errors = [];
 const warnings = [];
 
@@ -184,25 +166,8 @@ for (const file of planFiles.sort()) {
   }
   const base = path.basename(file).replace(/-PLAN\.md$/, ''); // e.g. "01-02"
   const [fPhase] = base.split('-');
-  const id = normTicketId(delivery.ticket, fm.phase ?? fPhase) || normTicketId(base, fPhase);
+  const id = normalizeTicketId(delivery.ticket, fm.phase ?? fPhase) || normalizeTicketId(base, fPhase);
   if (tickets[id]) { errors.push(`${rel}: duplicate ticket id ${id} (also in ${tickets[id].file})`); continue; }
-
-  // Duplicate deps would double-count in the topological sort and surface as a
-  // phantom cycle, so they are collapsed here and surfaced as a warning.
-  const rawDeps = Array.isArray(fm.depends_on) ? fm.depends_on : [];
-  const deps = [];
-  for (const d of rawDeps) {
-    const nd = normTicketId(d, null);
-    if (nd == null) continue;
-    if (deps.includes(nd)) {
-      warnings.push(`${id}: depends_on lists ${nd} more than once — collapsed`);
-      continue;
-    }
-    deps.push(nd);
-  }
-  if (deps.includes(id)) {
-    errors.push(`${id}: depends_on includes itself`);
-  }
 
   const title = typeof fm.title === 'string' && fm.title.trim() ? fm.title.trim() : base;
   const ticketType = fm.type ?? 'implementation';
@@ -214,7 +179,7 @@ for (const file of planFiles.sort()) {
     phase: String(fm.phase ?? fPhase),
     phaseDir: path.basename(path.dirname(rel)),
     type: ticketType,
-    depends_on: deps.filter((d) => d !== id),
+    declared_depends_on: Array.isArray(fm.depends_on) ? fm.depends_on : [],
     files: Array.isArray(fm.files_modified) ? fm.files_modified.map(String) : [],
     risk: String(delivery.risk ?? 'medium'),
     human_checkpoint: delivery.human_checkpoint === true || delivery.human_checkpoint === 'merge' || delivery.human_checkpoint === 'review',
@@ -482,56 +447,16 @@ for (const file of planFiles.sort()) {
   }
 }
 
-// --- referential integrity ---
-for (const t of Object.values(tickets)) {
-  for (const d of t.depends_on) {
-    if (!tickets[d]) errors.push(`${t.id}: depends_on ${d} does not exist`);
-  }
+let projection;
+try {
+  projection = projectPhaseDependencies(tickets, readIndependentEpics(GRAPH_DIR));
+  tickets = projection.tickets;
+  errors.push(...projection.errors);
+  warnings.push(...projection.warnings);
+} catch (error) {
+  errors.push(`could not verify epic dependency modes: ${error.code || 'ERROR'}: ${error.message}`);
 }
-
-// --- cycle check + topo order (Kahn) ---
-const order = [];
-{
-  const indeg = {};
-  for (const id of Object.keys(tickets)) indeg[id] = 0;
-  for (const t of Object.values(tickets)) {
-    for (const d of t.depends_on) if (tickets[d]) indeg[t.id]++;
-  }
-  const q = Object.keys(indeg).filter((id) => indeg[id] === 0).sort();
-  while (q.length) {
-    const id = q.shift();
-    order.push(id);
-    for (const t of Object.values(tickets)) {
-      if (t.depends_on.includes(id) && --indeg[t.id] === 0) q.push(t.id);
-    }
-    q.sort();
-  }
-  if (order.length !== Object.keys(tickets).length) {
-    const cyclic = Object.keys(tickets).filter((id) => !order.includes(id)).sort();
-    errors.push(`dependency cycle involving: ${cyclic.join(', ')}`);
-  }
-}
-const acyclic = order.length === Object.keys(tickets).length;
-
-// --- transitive ancestors ---
-// Computed iteratively over the TOPOLOGICAL order, so every dependency's closure
-// is already complete before its dependents read it. (The previous recursive
-// version shared one `visited` set across sibling branches and then memoized the
-// truncated result — in a diamond that cached an EMPTY ancestor set for the
-// second branch, which made Gate 2 report a properly-ordered pair as
-// "dependency-unordered" and reject a valid graph.)
-const ancestors = {};
-if (acyclic) {
-  for (const id of order) {
-    const acc = new Set();
-    for (const d of tickets[id].depends_on) {
-      if (!tickets[d]) continue;
-      acc.add(d);
-      for (const a of ancestors[d]) acc.add(a);
-    }
-    ancestors[id] = acc;
-  }
-}
+const { order, ancestors, samePhaseParents } = projection || {};
 
 // --- files overlap between dependency-unordered tickets ---
 // `mayIntersect` asks the real question — could ANY single path satisfy both
@@ -561,32 +486,41 @@ const mergedIds = new Set(
     .map(([id]) => id)
 );
 
-if (acyclic) {
+const advisoryOverlaps = new Set();
+if (projection && !projection.errors.length) {
   const contested = new Map();
   const ids = Object.keys(tickets).sort();
   for (let i = 0; i < ids.length; i++) {
     for (let j = i + 1; j < ids.length; j++) {
       const a = tickets[ids[i]];
       const b = tickets[ids[j]];
-      if (ancestors[a.id].has(b.id) || ancestors[b.id].has(a.id)) continue;
       if (mergedIds.has(a.id) || mergedIds.has(b.id)) continue;
       // Different repositories = different file systems: an identical path in two
       // repos is not a conflict, and treating it as one would force a bogus
       // dependency between a backend and a frontend ticket.
       if ((a.repo || null) !== (b.repo || null)) continue;
+      const advisory = !samePhase(a, b) &&
+        (a.dependency_mode === 'independent' || b.dependency_mode === 'independent');
+      if (!advisory && (ancestors[a.id].has(b.id) || ancestors[b.id].has(a.id))) continue;
       for (const fa of a.files.filter(ownable)) {
         for (const fb of b.files.filter(ownable)) {
           if (mayIntersect(fa, fb)) {
+            const key = fa === fb ? fa : `${fa} ~ ${fb}`;
+            if (advisory) {
+              advisoryOverlaps.add(`independent cross-phase overlap "${key}" in ${a.repo || 'this repo'} — `
+                + `${a.id} (phase ${a.phase}) and ${b.id} (phase ${b.phase}); the later merger refreshes against `
+                + 'the current integration branch, stops for conflicts to be resolved, and reruns checks and reviews on the combined head');
+              continue;
+            }
             // Group by the CONTESTED PATH, not by the ticket pair. Reporting
             // every (pair × file) restates one fact once per combination: a
             // single hot file touched by four tickets produced six lines, and a
             // real graph produced 52 errors that were really a handful of files.
             // A gate whose output cannot be read is a gate that gets skimmed.
-            const key = fa === fb ? fa : `${fa} ~ ${fb}`;
             const entry = contested.get(key) || { ids: new Set(), phases: new Set(), samePhase: false };
             entry.ids.add(a.id); entry.ids.add(b.id);
             entry.phases.add(String(a.phase)); entry.phases.add(String(b.phase));
-            if (String(a.phase) === String(b.phase)) entry.samePhase = true;
+            if (samePhase(a, b)) entry.samePhase = true;
             contested.set(key, entry);
           }
         }
@@ -617,8 +551,6 @@ if (acyclic) {
       : 'add a dependency between them, or re-slice';
     errors.push(`contested path "${path_}" — ${who} are dependency-unordered but all touch it; ${remedy}`);
   }
-} else {
-  warnings.push('file-overlap check skipped — fix the dependency cycle first');
 }
 
 // --- risk policy ---
@@ -642,21 +574,16 @@ for (const t of Object.values(tickets)) {
 if (errors.length) {
   console.error(`validate-graph: INVALID (${errors.length} error(s))`);
   for (const e of errors) console.error(`  - ${e}`);
+  for (const warning of advisoryOverlaps) console.error(`  warning: ${warning}`);
   process.exit(1);
 }
 
-// --- waves (longest dependency depth) ---
-const depth = {};
-for (const id of order) {
-  const deps = tickets[id].depends_on.filter((d) => tickets[d]);
-  depth[id] = deps.length ? Math.max(...deps.map((d) => depth[d])) + 1 : 1;
-}
 // `wave` in the frontmatter is documentation for the human reader; the graph is
 // authoritative. Surface a disagreement instead of silently overriding it.
 for (const id of order) {
-  const declared = tickets[id].declaredWave;
-  if (declared != null && declared !== depth[id]) {
-    warnings.push(`${id}: frontmatter wave: ${declared} disagrees with the computed dependency depth ${depth[id]} — the graph wins; fix the frontmatter`);
+  const { declaredWave, wave } = tickets[id];
+  if (declaredWave != null && declaredWave !== wave) {
+    warnings.push(`${id}: frontmatter wave: ${declaredWave} disagrees with the computed dependency depth ${wave} — the graph wins; fix the frontmatter`);
   }
 }
 
@@ -699,27 +626,11 @@ for (const e of Object.values(epics)) {
     ? `feat/${e.jira ? `${e.jira}-` : ''}${e.phaseDir.replace(/^\d+-?/, '')}`
     : `epic/${e.phaseDir}`;
 }
-// primary parent = deepest same-phase, SAME-REPO dependency (tie-break: lowest
-// id). Cascading means "PR into the parent's branch", and a branch does not
-// exist outside its own repo — a cross-REPO parent (even in the same phase)
-// therefore cannot be cascaded from and must merge first. Getting this wrong
-// produced a `pr_base` pointing at a branch in another repository, so
-// `gh pr create --base …` failed and the ticket stalled with no recovery path.
-// A CROSS-phase dependency likewise cannot stack onto a branch in another epic:
-// it is satisfied only once its own phase has landed on the default branch.
-function primaryParent(t) {
-  const same = t.depends_on.filter((d) => tickets[d] && tickets[d].phase === t.phase && (tickets[d].repo || null) === (t.repo || null));
-  if (!same.length) return null;
-  return same.slice().sort((a, b) => depth[b] - depth[a] || (a < b ? -1 : 1))[0];
-}
 for (const id of order) {
   const t = tickets[id];
   t.epic = epics[t.phase].branch;
-  t.primary_parent = primaryParent(t);
-  t.pr_base = t.primary_parent ? tickets[t.primary_parent].branch : t.epic;
-  const same = t.depends_on.filter((d) => tickets[d] && tickets[d].phase === t.phase && (tickets[d].repo || null) === (t.repo || null));
-  t.cross_repo_deps = t.depends_on.filter((d) => tickets[d] && (tickets[d].repo || null) !== (t.repo || null));
-  t.cross_phase_deps = t.depends_on.filter((d) => tickets[d] && tickets[d].phase !== t.phase && (tickets[d].repo || null) === (t.repo || null));
+  t.pr_base ??= t.epic;
+  const same = samePhaseParents[id];
   if (t.cross_repo_deps.length) {
     warnings.push(
       `${id}: dependency on ${t.cross_repo_deps.join(', ')} crosses a repository boundary (${t.repo || 'this repo'} ← ` +
@@ -765,8 +676,11 @@ for (const id of order) {
     plan: t.file,
     phase: t.phase,
     repo: t.repo,
-    wave: depth[id],
+    wave: t.wave,
+    declared_depends_on: t.declared_depends_on,
     depends_on: t.depends_on,
+    dependency_mode: t.dependency_mode,
+    dependency_epoch: t.dependency_epoch,
     cross_phase_deps: t.cross_phase_deps,
     cross_repo_deps: t.cross_repo_deps,
     unreachable_paths: t.unreachable_paths === true,
@@ -816,7 +730,12 @@ for (const [id, t] of Object.entries(view.tickets)) {
   yaml.push(`    phase: ${yamlScalar(t.phase)}`);
   yaml.push(`    repo: ${yamlScalar(t.repo)}`);
   yaml.push(`    wave: ${t.wave}`);
+  yaml.push(`    declared_depends_on: ${yamlList(t.declared_depends_on)}`);
   yaml.push(`    depends_on: ${yamlList(t.depends_on)}`);
+  yaml.push(`    dependency_mode: ${yamlScalar(t.dependency_mode)}`);
+  yaml.push(`    dependency_epoch: ${yamlScalar(t.dependency_epoch)}`);
+  yaml.push(`    cross_phase_deps: ${yamlList(t.cross_phase_deps)}`);
+  yaml.push(`    cross_repo_deps: ${yamlList(t.cross_repo_deps)}`);
   yaml.push(`    files: ${yamlList(t.files)}`);
   yaml.push(`    risk: ${yamlScalar(t.risk)}`);
   yaml.push(`    human_checkpoint: ${t.human_checkpoint}`);
@@ -830,7 +749,8 @@ for (const [id, t] of Object.entries(view.tickets)) {
 }
 fs.writeFileSync(path.join(GRAPH_DIR, 'tickets.yaml'), yaml.join('\n') + '\n');
 
-const maxWave = order.length ? Math.max(...order.map((id) => depth[id])) : 0;
+const maxWave = order.length ? Math.max(...order.map((id) => tickets[id].wave)) : 0;
 console.log(`validate-graph: OK — ${order.length} ticket(s), ${maxWave} wave(s)`);
 for (const w of warnings) console.log(`  warning: ${w}`);
+for (const warning of advisoryOverlaps) console.log(`  warning: ${warning}`);
 console.log('wrote .planning/graph/tickets.json and tickets.yaml');

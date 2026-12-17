@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { parse, owns } = require('./path-owner.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
-const { scopeBase, cascadeRefs } = require('./diamond-parents.cjs');
+const { scopeBase, cascadeInputs } = require('./diamond-parents.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { SCRATCH_FILES, isScratch } = require('./conveyor-scratch.cjs');
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
@@ -38,8 +38,8 @@ function graphRow(root, ticket) {
 }
 
 // @security: hygiene comes from the committed base and the title from the canonical graph, never agent text.
-function finalizedSubject(ticket, root, base) {
-  if (!prHygiene.applies({ root, ref: base })) {
+function finalizedSubject(ticket, root, base, gitEnv) {
+  if (!prHygiene.applies({ root, ref: base, gitEnv })) {
     return `(${ticket}): finalize scoped changes`;
   }
   const row = graphRow(root, ticket);
@@ -157,7 +157,7 @@ function indexEntries(worktree, env) {
   return entries;
 }
 
-function diamondTree(root, base, expectedBranch, env, graphDir) {
+function diamondTree(root, base, ticket, env, graphDir, inherited) {
   const { dir, how } = resolveGraphDir(graphDir ? ['--graph', graphDir] : [], root);
   if (how === 'none') return null;
   let tickets;
@@ -166,12 +166,12 @@ function diamondTree(root, base, expectedBranch, env, graphDir) {
   } catch {
     return null;
   }
-  const id = Object.keys(tickets).find((key) => tickets[key] && tickets[key].branch === expectedBranch);
-  const row = id ? tickets[id] : null;
+  const row = tickets[ticket];
   if (!row) return null;
   let measured;
   try {
-    measured = scopeBase({ root, base, row, tickets, env, cascade: cascadeRefs(id, tickets, dir) });
+    const cascade = inherited ? Object.entries(inherited) : cascadeInputs(ticket, tickets, dir, { worktree: root });
+    measured = scopeBase({ root, base, row, tickets, env, cascade });
   } catch (error) {
     fail(error.message);
   }
@@ -217,7 +217,7 @@ function scopeMatcher(declared, ignoreCase) {
   });
 }
 
-function finalizeDeliveryCommit(options) {
+function finalizeDeliveryCommit(options, beforeIndexUpdate) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) fail('trusted host options are required');
   const { ticket, worktree, expectedBranch, expectedBase, expectedHead, expectedSigner } = options;
   const declared = options.files_modified;
@@ -238,6 +238,7 @@ function finalizeDeliveryCommit(options) {
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_COMMON_DIR;
+  applyRawObjectPolicy(env, options);
 
   if (path.resolve(git(root, ['rev-parse', '--show-toplevel'], env).trim()) !== root) fail('worktree is not the repository root');
   const branchRef = git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim();
@@ -253,11 +254,11 @@ function finalizeDeliveryCommit(options) {
     fail('expectedBase is not an ancestor of HEAD');
   }
   if (ancestor !== base) fail('expectedBase is not an ancestor of HEAD');
-  const subject = finalizedSubject(ticket, root, base);
+  const subject = finalizedSubject(ticket, root, base, options.requireRawAncestry ? env : undefined);
 
   const matcher = scopeMatcher(declared, ignoresCase(root, env));
   const covered = matcher.covered;
-  const from = diamondTree(root, base, expectedBranch, env, options.graphDir) || base;
+  const from = diamondTree(root, base, ticket, env, options.graphDir, options.inherited) || base;
   const committed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
   const status = scopedStatus(root, env);
   const outside = [...new Set([...committed, ...status].filter((file) => !covered(file)))];
@@ -285,6 +286,8 @@ function finalizeDeliveryCommit(options) {
 
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'delivery-commit-index-'));
   const privateEnv = { ...env, GIT_INDEX_FILE: path.join(temporary, 'index') };
+  const cleanup = () => fs.rmSync(temporary, { recursive: true, force: true });
+  let deferredCleanup = false;
   try {
     git(root, ['read-tree', head], privateEnv);
     if (status.length) stageStatus(root, privateEnv, status, options.caseOnlyRenames);
@@ -329,42 +332,47 @@ function finalizeDeliveryCommit(options) {
     if (recordedEvidenceDigest !== verificationEvidenceDigest) {
       fail('signed commit does not bind the supplied verification evidence digest');
     }
-    const lockPath = `${indexPath}.lock`;
-    let lockFd;
-    let ownsLock = false;
-    try {
-      lockFd = fs.openSync(lockPath, 'wx', 0o600);
-      ownsLock = true;
-      if (!sameIndex(indexPath, originalIndex)) fail('ordinary Git index changed during finalization');
-      const finalStatus = scopedStatus(root, env);
-      if (finalStatus.length !== status.length || finalStatus.some((file) => !status.includes(file)) ||
-          nulPaths(git(root, ['diff', '--name-only', '-z'], privateEnv, { binary: true })).length) {
-        fail('worktree changed during signing');
-      }
-      if (git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim() !== branchRef ||
-          git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim() !== head) {
-        fail('branch moved during signing');
-      }
-      fs.writeFileSync(lockFd, fs.readFileSync(privateEnv.GIT_INDEX_FILE));
-      fs.fsyncSync(lockFd);
-      fs.closeSync(lockFd);
-      lockFd = undefined;
-      git(root, ['update-ref', branchRef, commit, head], env);
+    const updateIndexAndRef = () => {
+      const lockPath = `${indexPath}.lock`;
+      let lockFd;
+      let ownsLock = false;
       try {
-        fs.renameSync(lockPath, indexPath);
-        ownsLock = false;
-      } catch (error) {
-        git(root, ['update-ref', branchRef, head, commit], env);
-        throw error;
+        lockFd = fs.openSync(lockPath, 'wx', 0o600);
+        ownsLock = true;
+        if (!sameIndex(indexPath, originalIndex)) fail('ordinary Git index changed during finalization');
+        const finalStatus = scopedStatus(root, env);
+        if (finalStatus.length !== status.length || finalStatus.some((file) => !status.includes(file)) ||
+            nulPaths(git(root, ['diff', '--name-only', '-z'], privateEnv, { binary: true })).length) {
+          fail('worktree changed during signing');
+        }
+        if (git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim() !== branchRef ||
+            git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim() !== head) {
+          fail('branch moved during signing');
+        }
+        fs.writeFileSync(lockFd, fs.readFileSync(privateEnv.GIT_INDEX_FILE));
+        fs.fsyncSync(lockFd);
+        fs.closeSync(lockFd);
+        lockFd = undefined;
+        git(root, ['update-ref', branchRef, commit, head], env);
+        try {
+          fs.renameSync(lockPath, indexPath);
+          ownsLock = false;
+        } catch (error) {
+          git(root, ['update-ref', branchRef, head, commit], env);
+          throw error;
+        }
+      } finally {
+        if (lockFd !== undefined) fs.closeSync(lockFd);
+        if (ownsLock) fs.rmSync(lockPath, { force: true });
       }
-    } finally {
-      if (lockFd !== undefined) fs.closeSync(lockFd);
-      if (ownsLock) fs.rmSync(lockPath, { force: true });
-    }
-    return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature.signer, changed: resume ? committed : staged,
-      verificationEvidenceDigest });
+      return Object.freeze({ ticket, worktree: root, base, previousHead: head, commit, tree, signer: signature.signer, changed: resume ? committed : staged,
+        verificationEvidenceDigest });
+    };
+    if (!beforeIndexUpdate) return updateIndexAndRef();
+    deferredCleanup = true;
+    return Promise.resolve().then(beforeIndexUpdate).then(updateIndexAndRef).finally(cleanup);
   } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
+    if (!deferredCleanup) cleanup();
   }
 }
 
@@ -438,7 +446,7 @@ function executorCandidate(options) {
   if (git(root, ['merge-base', options.expectedBase, head], env).trim() !== options.expectedBase) {
     fail('executor base is not an ancestor of HEAD');
   }
-  const from = diamondTree(root, options.expectedBase, options.expectedBranch, env, options.graphDir) || options.expectedBase;
+  const from = diamondTree(root, options.expectedBase, options.ticket, env, options.graphDir, options.inherited) || options.expectedBase;
   const changed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
   const status = scopedStatus(root, env);
   if (head !== options.expectedHead && status.length) fail('executor HEAD moved and the worktree is not clean for resume');
@@ -457,6 +465,12 @@ function verificationEvidenceDigestFromMessage(message) {
   return match ? match[1] : null;
 }
 
+function applyRawObjectPolicy(env, options) {
+  if (options.requireRawAncestry) Object.assign(env, {
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1',
+  });
+}
+
 function scopedTree(options) {
   if (!options || typeof options !== 'object') fail('trusted host options are required');
   const declared = options.files_modified;
@@ -466,6 +480,7 @@ function scopedTree(options) {
   const root = fs.realpathSync(options.worktree);
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of ['GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR']) delete env[key];
+  applyRawObjectPolicy(env, options);
   const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim();
   if (options.expectedHead !== undefined && head !== requireOid(options.expectedHead, 'expectedHead')) {
     fail('HEAD differs from expectedHead');

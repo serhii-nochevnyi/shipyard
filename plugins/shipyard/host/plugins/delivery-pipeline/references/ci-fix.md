@@ -14,7 +14,11 @@ command-backed evidence is not verification.
 ## Input (provided by the orchestrator)
 - Ticket contract (the plan file) — respect Scope / Out of scope strictly.
 - Worktree path and branch.
-- Failing check names and the failure log (`gh run view <run-id> --log-failed`).
+- On Codex, the host-pinned diagnostic log for the selected Actions job. Use that
+  log as data. The host runs the pinned verification, signs and publishes the
+  candidate. Leave source changes uncommitted and return the requested JSON.
+- On Claude, failing check names and the failure log
+  (`gh run view <run-id> --log-failed`).
 - The prior-attempt record, when any exists: per attempt — its failure
   signature, the hypothesis it acted on, and how it ended. It is rendered from
   the delivery journal by the orchestrator, so it is what previous rounds
@@ -25,6 +29,9 @@ command-backed evidence is not verification.
 
 ## Procedure
 
+On Codex, follow the host's result schema and stop after the scoped repair and
+local checks. The commit and push instructions below apply to Claude.
+
 0. **If your dispatch says the base moved (`base-merge`) — do this before
    anything else.** It is not a fallback for a rejected push; it is step 0,
    because until it is done every other step measures the branch against a merge
@@ -33,11 +40,11 @@ command-backed evidence is not verification.
    land. Merge the base in and **never rebase** (see the section below for why):
 
    ```
-   node <scripts>/base-merge.cjs <ticket> --worktree <your worktree> --base <base ref>
+   node <scripts>/sentinel.cjs act <ticket> --action base-merge --graph <graph> --duty <id>
    ```
 
    Then re-run the failing command. If it is green, the stale base WAS the
-   failure: say so, commit the merge, push, and report `fixed` with that as the
+   failure: verify the repair receipt and report `fixed` with that as the
    hypothesis — do not go looking for a second cause.
 
 1. Read the failure log first. Identify the actual failing assertion/step —
@@ -107,10 +114,10 @@ command-backed evidence is not verification.
    after reviewing its output, `clean --apply` may remove only listed full-line
    additions. It leaves inline and multiline comments for manual handling. If
    cleanup runs, rerun Verification, amend the commit, and run the check again.
-   Push only after the gate passes.
+   Return the verified candidate to the trusted repair publisher after the gate passes.
    **If the PR is APPROVED** (`gh pr view <n> --json reviewDecision`), your push
    dismisses that approval — silently, from the reviewer's side. Push anyway (a
-   red check on an approved PR is real work), but say so in a PR comment: what
+   red check on an approved PR is real work), but use the authorized reviewer comment helper to say what
    you changed and that the approval was dismissed by it, so the human knows why
    they are re-approving rather than discovering it.
 
@@ -131,35 +138,18 @@ you can also meet it as a non-fast-forward rejection of the push in step 6, or a
 `git status` telling you the branch has diverged. Same fact, same remedy,
 whichever way you found out.
 
-**Merge the base in; never rebase onto it.**
+Run the repair through Sentinel using the duty for this PR.
 
-```
-git fetch origin && git merge origin/<base>
-```
-
-Resolve, commit, push. Rebasing a pushed branch IS a force-push: in a cascade it
-would mean one per parent, each dismissing an approval and re-anchoring the review
-threads that were just resolved. The history you would be protecting does not
-survive anyway — the PR lands with `--squash`.
-
-For the conflicts themselves there is a script, and it encodes the rule you would
-otherwise have to remember:
-
-```
-node <scripts>/base-merge.cjs <ticket> --worktree <your worktree> --base <base ref>
+```bash
+node <scripts>/sentinel.cjs act <ticket> --action base-merge --graph <graph> --duty <id>
 ```
 
-(`<scripts>` is the directory holding the `reviewers.cjs` path you were given.) It
-merges the base in, takes the base's edition for conflicts in files this ticket
-does not declare, and leaves conflicts inside your own `files_modified`
-uncommitted for you to judge. It refuses on a dirty worktree — commit or stash
-first. It finds the ticket graph through your worktree's own repository, so it
-works from where you are standing; for a **cross-repo** ticket, whose worktree is
-in a different repository from the graph, add
-`--graph <conveyor project>/.planning/graph`.
-
-A conflict in a file the ticket never declared is not yours to resolve by taste:
-the base is right by definition, and touching it is a scope violation.
+The helper takes the base's edition for undeclared paths. If a declared path
+conflicts, edit that path and resume the same action. Sentinel verifies the
+result before publishing and returns to CI wait after confirming the live head.
+For an interrupted effect, use `--action reconcile` with the same ticket,
+graph and duty. The current owner can then use `--action push` for the
+recorded result.
 
 ## Output (final message, structured)
 - `status: fixed | no-op | escalate` and `pushed: true | false`

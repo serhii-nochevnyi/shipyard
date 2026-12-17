@@ -18,6 +18,65 @@ const realHomedir = os.homedir;
 os.homedir = () => stateHome;
 process.on('exit', () => { os.homedir = realHomedir; fs.rmSync(stateHome, { recursive: true, force: true }); });
 
+test('epic guard direct role ingress refuses a protected phase before preflight or native effects', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'claude-epic-guard-ingress-')));
+  const graphDir = path.join(root, '.planning', 'graph');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  git(root, ['init', '-q', '-b', 'main']);
+  write(root, '.planning/graph/tickets.json', JSON.stringify({
+    tickets: { 'T-38-01': { phase: '38', branch: 'ticket/protected', pr_base: 'main' } },
+  }));
+  const scripts = '../../plugins/delivery-pipeline/scripts/';
+  const { bindEpic, createRunController } = require(scripts + 'run-controller.cjs');
+  createRunController().beginEpic(bindEpic({ graphDir, phase: 38 }), { mode: 'draining' });
+  let effects = 0;
+  const options = { graphDir, preflightRound() { effects++; }, createRuntimeHost() { effects++; } };
+  await assert.rejects(createClaudeRoleHost(options).run({ schema: REQUEST_SCHEMA, role: 'pr-sentinel',
+    worktree: root, phase: '38' }), { code: 'NATIVE_ADMISSION_REQUIRED' });
+  await assert.rejects(createClaudeRoleHost({ ...options,
+    env: { SHIPYARD_EPIC_ATTEMPT: 'guard-' + crypto.randomUUID() } }).run({
+    schema: REQUEST_SCHEMA, role: 'pr-sentinel', worktree: root, phase: '38',
+  }), { code: 'NATIVE_ADMISSION_REQUIRED' });
+  assert.equal(effects, 0);
+  assert.equal(fs.existsSync(path.join(graphDir, 'dispatches.json')), false);
+});
+
+test('protected repair refuses direct Claude fix-round and Codex resume before a host effect', async t => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-protected-cli-')));
+  const root = path.join(tmp, 'project');
+  fs.mkdirSync(root);
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: tmp }));
+  git(root, ['init', '-q', '-b', 'ticket/protected']);
+  const ticket = 'T-38-01';
+  write(root, '.planning/graph/tickets.json', JSON.stringify({
+    tickets: { [ticket]: { phase: '38', branch: 'ticket/protected', pr_base: 'main' } },
+  }));
+  const graphDir = path.join(root, '.planning', 'graph');
+  const scripts = '../../plugins/delivery-pipeline/scripts/';
+  const { bindEpic, createRunController } = require(scripts + 'run-controller.cjs');
+  createRunController().beginEpic(bindEpic({ graphDir, phase: 38 }));
+  const claude = require(scripts + 'claude-delivery-host.cjs');
+  const codex = require(scripts + 'codex-delivery-host.cjs');
+  const requestFile = path.join(root, 'repair.json');
+  const scope = { run_id: 'repair-cli', worktree: root, ticket, phase: 38 };
+  fs.writeFileSync(requestFile, JSON.stringify({ schema: claude.REQUEST_SCHEMA, scope, args: {
+    prs: [{ id: ticket, pr: 7, worktreePath: root, needsBaseMerge: true }],
+  } }));
+  let effects = 0;
+  const options = { graphDir, probe() { effects++; }, createRuntimeHost() { effects++; },
+    execHostCommand() { effects++; }, finalizeCommit() { effects++; }, storageRoot: path.join(tmp, 'host') };
+  await assert.rejects(claude.runClaudeDeliveryCli(['--workflow', 'fix-round', '--request-file', requestFile],
+    { write() {} }, options), { code: 'NATIVE_ADMISSION_REQUIRED' });
+  fs.writeFileSync(requestFile, JSON.stringify(scope));
+  await assert.rejects(codex.runCli(['--resume-finalization', 'a'.repeat(64), '--scope-file', requestFile],
+    { write() {} }, options), { code: 'EPIC_BINDING_REQUIRED' });
+  assert.equal(effects, 0);
+  assert.equal(fs.existsSync(options.storageRoot), false);
+  assert.equal(fs.existsSync(path.join(graphDir, 'dispatches.json')), false);
+});
+
 function preparationOnlyHost() {
   const Module = require('node:module');
   const file = require.resolve('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
@@ -1286,7 +1345,9 @@ test('integrator refuses a stale local base when refreshing origin fails', async
 test('arch-review refuses a fetch failure even when the local base already matches the expected oid', async () => {
   const fixture = setupRepository('arch-review');
   try {
-    git(fixture.root, ['remote', 'add', 'origin', path.join(fixture.root, 'missing-remote.git')]);
+    const remote = path.join(git(fixture.root, ['rev-parse', '--absolute-git-dir']), 'empty-remote.git');
+    git(fixture.root, ['init', '--bare', remote]);
+    git(fixture.root, ['remote', 'add', 'origin', remote]);
     const options = hostOptions(fixture);
     options.refreshGit = true;
     await assert.rejects(createClaudeRoleHost(options).run(request(fixture)), /cannot refresh live base branch/);

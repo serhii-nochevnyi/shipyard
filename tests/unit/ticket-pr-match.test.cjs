@@ -6,7 +6,7 @@
 
 const path = require('path');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
-const { matchTicketPr, titleSimilarity } =
+const { matchTicketPr, matchPositiveTicketPr, titleSimilarity } =
   require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'ticket-pr-match.cjs'));
 
 const ticket = { branch: 'ticket/T-01-02-add-undo-endpoint', title: 'Add undo endpoint' };
@@ -132,6 +132,84 @@ test('identical titles score 1, unrelated ones score 0', () => {
 
 test('an empty ticket title scores 0 rather than dividing by zero', () => {
   assert.strictEqual(titleSimilarity('', 'anything'), 0);
+});
+
+suite('matchPositiveTicketPr — identity used for publication and handoff');
+
+const historicalHead = 'ticket/T-01-02-old-slug';
+const repository = 'acme/shipyard';
+const recorded = { number: 7, head: historicalHead, repo: repository };
+const strictMatch = (options) => matchPositiveTicketPr({ ticket, repo: repository, ...options });
+
+test('a same-title historical merge is advisory without independent identity', () => {
+  const decoy = pr({ number: 7, state: 'MERGED', headRefName: historicalHead });
+  assert.equal(strictMatch({ prs: [decoy] }), null);
+});
+
+test('a repository-scoped recorded head preserves its precise historical binding', () => {
+  const old = pr({ number: 7, headRefName: historicalHead });
+  assert.deepEqual(strictMatch({ prs: [], recorded, numberPrs: [old] }), { pr: old, matchedBy: 'recorded' });
+});
+
+test('missing, conflicting or forked number observations cannot claim the ledger binding', () => {
+  const conflicts = [
+    pr({ number: 8, headRefName: historicalHead }),
+    pr({ number: 7, headRefName: 'ticket/unrelated' }),
+    pr({ number: 7, headRefName: historicalHead, repo: 'other/shipyard' }),
+    pr({ number: 7, headRefName: historicalHead, isCrossRepository: true }),
+  ];
+  for (const observed of conflicts) {
+    assert.equal(strictMatch({ prs: [], recorded, numberPrs: [observed] }), null);
+  }
+  const canonical = pr({ number: 9 });
+  assert.deepEqual(strictMatch({ prs: [canonical], recorded, numberPrs: conflicts }), {
+    pr: canonical, matchedBy: 'head',
+  });
+  assert.equal(strictMatch({ prs: [], numberPrs: [canonical], recorded }), null);
+  assert.equal(strictMatch({ prs: [], numberPrs: [pr({ number: 7, headRefName: historicalHead })],
+    recorded: { ...recorded, repo: 'other/shipyard' } }), null);
+});
+
+test('live canonical work supersedes a positively recorded historical merge', () => {
+  const canonical = pr({ number: 9 });
+  const old = pr({ number: 7, state: 'MERGED', headRefName: historicalHead });
+  assert.deepEqual(strictMatch({ prs: [old, canonical], recorded }), { pr: canonical, matchedBy: 'head' });
+});
+
+test('a marker-only prior row cannot be laundered through a number lookup', () => {
+  const old = pr({ number: 7, state: 'MERGED', headRefName: historicalHead });
+  const previous = { pr: 7, branch: ticket.branch, pr_branch: historicalHead, matched_by: 'marker' };
+  assert.equal(strictMatch({ prs: [], previous, recorded, numberPrs: [old] }), null);
+});
+
+test('a legacy recovered rename without positive provenance cannot authorize a merge on repeat', () => {
+  const old = pr({ number: 7, state: 'MERGED', headRefName: historicalHead });
+  const previous = { pr: 7, branch: ticket.branch, pr_branch: historicalHead, matched_by: 'previous-merged' };
+  assert.equal(strictMatch({ previous, recorded, numberPrs: [old] }), null);
+});
+
+test('a recorded number conflicts with a prior positive binding in a different repository', () => {
+  const old = pr({ number: 7, headRefName: historicalHead });
+  const id = 'T-01-02';
+  const previous = { pr: 7, pr_binding: { ticket: id, number: 7, branch: historicalHead, repo: 'other/shipyard' } };
+  assert.equal(strictMatch({ id, previous, recorded, numberPrs: [old] }), null);
+  const exact = pr({ number: 8 });
+  assert.deepEqual(strictMatch({ id, previous, recorded, prs: [exact] }), { pr: exact, matchedBy: 'head' });
+});
+
+test('prior landing recovery checks the exact number, head, target and squash', () => {
+  const squash = 'a'.repeat(40);
+  const previous = {
+    repo: repository, pr: 7, status: 'merged', branch: historicalHead, merged_into: 'epic/1', merge_sha: squash,
+  };
+  const old = pr({ number: 7, state: 'MERGED', headRefName: historicalHead,
+    baseRefName: previous.merged_into, mergeCommit: { oid: squash } });
+  assert.deepEqual(strictMatch({ previous, numberPrs: [old] }), { pr: old, matchedBy: 'previous-merged' });
+  for (const change of [{ number: 9 }, { headRefName: 'ticket/other' }, { baseRefName: 'main' },
+    { mergeCommit: { oid: 'b'.repeat(40) } }, { mergeCommit: null }]) {
+    assert.equal(strictMatch({ previous, numberPrs: [{ ...old, ...change }] }), null);
+    assert.equal(strictMatch({ previous, recorded, numberPrs: [{ ...old, ...change }] }), null);
+  }
 });
 
 done();
