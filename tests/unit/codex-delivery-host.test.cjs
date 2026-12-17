@@ -2514,7 +2514,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const carrierChain = mutation?.startsWith('ci-carrier-chain-');
   const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
-  const ciSavedCandidate = ['ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
+  const ciSavedCandidate = ['ci-previous-deployment-candidate', 'ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
     'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only',
     'ci-stale-signing-group'].includes(mutation) || legacyCandidate;
   const ciScopeChange = ciRetarget || ['ci-base-moved', 'ci-plan-edited'].includes(mutation);
@@ -3470,6 +3470,26 @@ exec gpg "$@"
         assert.equal(attempt.stage, 'accepted');
         assert.equal(attempt.rung, legacyRepeat ? 'repeat' : 'base');
         const saved = fs.readFileSync(candidatePath(f, candidateId));
+        if (mutation === 'ci-previous-deployment-candidate') {
+          const legacyId = resealCandidate(f, candidateId, candidate => {
+            const subject = candidate.ci_subject.prepared;
+            const fields = ['ticket', 'pr', 'worktree', 'head', 'base', 'plan_sha256', 'graph_sha256'];
+            candidate.ci_subject.prepared = Object.fromEntries(fields.map(field => [field, subject[field]]));
+            candidate.ci_subject.prepared.evidence = { text: subject.failure.text };
+            delete candidate.ci_subject.hypothesis;
+            delete candidate.signing_protocol;
+          });
+          const legacyPath = candidatePath(f, legacyId);
+          const before = fs.readFileSync(legacyPath);
+          const recover = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live,
+            execFileSync: transport, verification: undefined, verificationAllowList });
+          await assert.rejects(() => recover.resumeFinalization(legacyId, f.scope),
+            { code: 'LEGACY_CI_RECOVERY_REQUIRED', candidate_id: legacyId });
+          assert.deepEqual(fs.readFileSync(legacyPath), before);
+          assert.deepEqual(readLineage().ledger, ledger);
+          assert.equal(pushes, 0);
+          return;
+        }
         if (legacyCandidate) {
           const legacyId = resealCandidate(f, candidateId, candidate => { delete candidate.signing_protocol; });
           const candidate = JSON.parse(fs.readFileSync(candidatePath(f, legacyId))).payload;
@@ -6506,6 +6526,7 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-legacy-signing-candidate', 'ci-legacy-signing-repeat', 'ci-legacy-signing-takeover', 'ci-live-signing-group',
   'ci-signing-deadline', 'ci-signing-drain', 'ci-signing-index-transaction', 'ci-async-signing-custody', 'ci-grafted-base',
   'ci-interrupted-after-spawn', 'ci-interrupted-without-pid', 'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
+  'ci-previous-deployment-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));

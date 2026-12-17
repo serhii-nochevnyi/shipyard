@@ -295,6 +295,18 @@ test('strict preparation pins an independently confirmed same-phase landing carr
   assert.deepEqual(result.proof.carrier, value.authority.handoff.carrier);
 });
 
+test('CI refresh requires authority, exact base, and ancestry for an open landing carrier', () => {
+  const value = boundFixture(true);
+  const { graph, state, destination, authority, git } = value;
+  const matches = proof => ciRefreshMatchesGraph(CHILD, destination, graph.tickets, state, proof);
+  const verified = { graphDir: GRAPH_DIR, authority, git };
+  assert.equal(matches(), false);
+  assert.equal(matches(() => verified), true);
+  assert.equal(matches(() => ({ ...verified, authority: { ...authority, handoff: undefined } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...git, resolveRef: () => HEAD } })), false);
+  assert.equal(matches(() => ({ ...verified, git: { ...git, isAncestor: () => false } })), false);
+});
+
 test('legacy create selects a committed carrier before inspecting its local tracking ref', () => {
   const value = boundFixture(true);
   const { handoff, ...authority } = value.authority;

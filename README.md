@@ -191,6 +191,12 @@ integration branch, so dogfooding cannot reach a default-branch merge.
 
 ### Operator activation for the isolated Astra CI pilot
 
+Before upgrading Shipyard, finish pending Codex CI finalization and
+publication with the installation that created the candidate. Keep that
+installation available until those attempts are settled. The newer host
+reports `LEGACY_CI_RECOVERY_REQUIRED` for a pre-lineage candidate and preserves
+its sealed state for recovery by the original host.
+
 Install the phase-2 pilot into its own absolute dogfood root using the direct
 installer. Use a current Codex CLI and measured capability evidence with the exact
 Astra 6.3 High pair. The installer uses `codex debug models` or the supported

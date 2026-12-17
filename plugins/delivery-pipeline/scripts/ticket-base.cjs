@@ -271,7 +271,7 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
   return resolution || { ...pinnedRef(ticket, board.base, git), proof: null };
 }
 
-function ciRefreshMatchesGraph(ticket, base, tickets, state) {
+function ciRefreshMatchesGraph(ticket, base, tickets, state, carrierProof) {
   const rows = object(state?.tickets) ? state.tickets : state;
   const row = tickets[ticket];
   const board = rows?.[ticket];
@@ -280,10 +280,29 @@ function ciRefreshMatchesGraph(ticket, base, tickets, state) {
   if (!row.primary_parent) return rootTicketBase(row, board) === base;
   const parent = tickets[row.primary_parent];
   if (!parent || repoOf(parent) !== repoOf(row) || String(parent.phase) !== String(row.phase)) return false;
-  try {
-    const compatible = board.base ? rows : { ...rows, [ticket]: { ...board, base } };
-    return resolveTicketBase({ ticket, requestedBase: base, graph: { tickets }, state: compatible }) === base;
-  } catch { return false; }
+  const compatible = board.base ? rows : { ...rows, [ticket]: { ...board, base } };
+  const input = { ticket, requestedBase: base, graph: { tickets }, state: compatible };
+  try { return resolveTicketBase(input) === base; }
+  catch (error) {
+    if (error.code !== 'BASE_PROOF_REQUIRED' || !carrierProof) return false;
+    try {
+      const { graphDir, authority, git } = carrierProof();
+      const handoff = authority?.handoff;
+      if (!handoff) return resolveTicketBase({ ...input, graphDir, authority, git }) === base;
+      const candidates = Object.entries(tickets).filter(([id, member]) => id !== ticket
+        && member.epic === row.epic && String(member.phase) === String(row.phase) && repoOf(member) === repoOf(row)
+        && rows[id]?.status === 'pr-open' && (rows[id].pr_branch || member.branch) === base);
+      if (candidates.length !== 1) return false;
+      const [id, member] = candidates[0];
+      const carrierBoard = rows[id];
+      const carrier = { ...boundPr(ticket, id, member, carrierBoard, authority.repo),
+        headOid: carrierBoard.head_sha, base: carrierBoard.pr_base };
+      if (handoff.carrier && (handoff.carrier.ticket !== carrier.ticket || handoff.carrier.number !== carrier.number
+          || handoff.carrier.branch !== carrier.branch || handoff.carrier.base !== carrier.base)) return false;
+      return resolveTicketBase({ ...input, graphDir, git,
+        authority: { ...authority, handoff: { ...handoff, carrier } } }) === base;
+    } catch { return false; }
+  }
 }
 
 function readJson(file, label) {

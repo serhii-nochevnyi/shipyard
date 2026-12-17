@@ -1541,9 +1541,8 @@ function baseMergeDuty(item, moved, base) {
   item.why = baseMergeWhy(moved, base);
 }
 
-function codexCiBase(ticket, s, base, repo) {
+function codexCiBase(ticket, s, base, repo, handoffs) {
   const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
-  if (!ciRefreshMatchesGraph(ticket, base, tickets, state)) return null;
   const oid = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
   const view = gh(['pr', 'view', String(s.pr), ...repoArg(repo), '--json',
     'number,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeStateStatus,isCrossRepository'], { tolerate: true });
@@ -1556,6 +1555,23 @@ function codexCiBase(ticket, s, base, repo) {
   const mergeState = live.mergeStateStatus;
   const moved = baseMoved({ merge_state: mergeState });
   const pin = { pr: live.number, base: live.baseRefName, head: live.headRefOid, base_head: live.baseRefOid };
+  if (!ciRefreshMatchesGraph(ticket, base, tickets, state, () => {
+    const slug = repositorySlug(repo);
+    const handoff = handoffs[tickets[ticket].primary_parent];
+    return {
+      graphDir: GRAPH_DIR,
+      authority: { graphDir: GRAPH_DIR, ticket, repo: slug, legacyPublication: !epicView,
+        handoff: handoff?.status === 'verified' ? handoff : undefined },
+      git: {
+        resolveRef: ref => ref === `refs/remotes/origin/${base}` ? pin.base_head : null,
+        isAncestor: (ancestor, descendant) => {
+          if (ancestor === descendant) return true;
+          const compare = remoteJson(slug, `compare/${ancestor}...${descendant}`);
+          return compare?.status === 'ahead' && compare.merge_base_commit?.sha === ancestor;
+        },
+      },
+    };
+  })) return null;
   if (moved) return { moved, pin };
   const behind = behindBy(pin.base_head, pin.head, repo);
   if (!Number.isSafeInteger(behind) || behind < 0) return null;
@@ -1615,7 +1631,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
     } else if ((c.failing || 0) > 0) {
       // @invariant: a Codex CI repair requires the current base to be incorporated.
-      const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null) : null;
+      const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null, handoffs) : null;
       if (runtime === 'codex' && !currentBase) {
         item.base_check = 'unknown';
         item.action = 'wait-ci';

@@ -4092,6 +4092,14 @@ function candidatePolicy(candidate, original) {
   return original.policy_version;
 }
 
+function requireCurrentCiRecoverySchema(candidate) {
+  const subject = candidate.ci_subject?.prepared;
+  if (candidate.expected_role === 'ci-fix' && !subject?.failure && object(subject?.evidence)) {
+    throw candidateRefusal('LEGACY_CI_RECOVERY_REQUIRED',
+      'resume this sealed CI candidate using the Shipyard installation that created it before upgrading', candidate);
+  }
+}
+
 // @security: signing can leave an object before the branch advances.
 async function ciCandidateHasSignedObject(candidate) {
   const deadline = Date.now() + 30_000;
@@ -4283,6 +4291,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
   catch (error) { throw candidateRefusal('MISSING_RECEIPT', error.message.replace(/^codex-delivery-host: /, ''), candidate, ['receipt']); }
   assertResumeReceipt(options, recorder, candidate.dispatch_id);
   candidatePolicy(candidate, original);
+  requireCurrentCiRecoverySchema(candidate);
 
   const lock = acquireLock(privateDirectory(stateRoot, 'recovery'), candidateId,
     { ttlMs: LOCK_TTL_MS, waitMs: 0, label: 'resume-finalization:' + liveScope.run_id,
@@ -5150,6 +5159,7 @@ async function runResumeCli(argv, stdout, options) {
   const original = authenticatedReceipt(recorder, candidate.dispatch_id, candidate.expected_role || 'executor');
   assertResumeReceipt(options, recorder, candidate.dispatch_id);
   const policyVersion = candidatePolicy(candidate, original);
+  requireCurrentCiRecoverySchema(candidate);
   controller.begin(createRunScope({
     run_id: scope.run_id, repository_id: scope.repository, phase: scope.phase, ticket: scope.ticket,
     worktree: scope.worktree, runtime: 'codex', provider: 'openai', owner_id: controller.owner_id,

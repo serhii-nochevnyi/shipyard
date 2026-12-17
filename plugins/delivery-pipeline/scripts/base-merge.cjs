@@ -5,7 +5,6 @@
 // mechanical half of the conflicts and leaving only the real ones.
 //
 //   base-merge.cjs <ticket> --worktree <path> --base <ref> [--json] [--no-fetch]
-//   Exact open-PR merge: --expect-pr <number> --expect-head <oid> --expect-base-oid <oid>
 //
 // WHY MERGE AND NOT REBASE. A ticket branch with an open PR has been pushed, so
 // rebasing it is a force-push — which resets review threads and can erase a
@@ -465,10 +464,26 @@ async function main(argv) {
     const current = board[ticket];
     const canonicalRepo = t.repo || origin(path.resolve(graph, '../..')) || current?.repo;
     const liveTickets = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
+    const stackProof = () => ({
+      graphDir: graph,
+      authority: { graphDir: graph, ticket, repo: slug, legacyPublication: !owner,
+        handoff: owner && board[t.primary_parent]?.status === 'merged'
+          ? controller.readMergeHandoff(owner, t.primary_parent, ticket, { publication: true }) : undefined },
+      git: {
+        resolveRef: ref => ref === tracking ? exact.baseOid : null,
+        isAncestor: (from, to) => {
+          if (!OID.test(from) || !OID.test(to)) return false;
+          if (git(['merge-base', '--is-ancestor', from, to], { tolerate: true }).status === 0) return true;
+          const comparison = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/compare/${from}...${to}`]));
+          return ['ahead', 'identical'].includes(comparison?.status) && comparison.merge_base_commit?.sha === from;
+        },
+      },
+    });
     requireFact(slug && (!repo.slug || repo.slug.toLowerCase() === slug) && typeof canonicalRepo === 'string'
       && canonicalRepo.toLowerCase() === slug
       && (!current?.repo || current.repo.toLowerCase() === slug) && Number(current?.pr) === exact.pr
-      && digest(liveTickets?.[ticket] ?? null) === digest(t) && ciRefreshMatchesGraph(ticket, base, liveTickets, board),
+      && digest(liveTickets?.[ticket] ?? null) === digest(t)
+      && ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof),
     'exact base refresh cannot verify the ticket PR, graph base and origin repository');
     const result = spawnSync('gh', ['pr', 'view', String(exact.pr), '--repo', 'github.com/' + slug, '--json',
       'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
@@ -871,18 +886,16 @@ async function main(argv) {
         }
       };
       authorize();
+      if (exact && (stage === 'fetch' || stage === 'tracking' || stage === 'merge')) {
+        requireLiveBaseRefresh();
+        requireExactCheckout();
+      }
       if (guarded) {
         if (prePr) controller.recordPublishRepairProgress(owner || scope, selector, subjectForPublish,
           { mutation_started: true, ...(stage === 'fetch' ? {} : { head: initial }) });
         saveReceipt({ substage: stage, ...(stage === 'merge' ? { merge_started: true } : {}) });
       }
-      const result = await run(args, { fetch: stage === 'fetch', authorize() {
-        authorize();
-        if (exact && (stage === 'fetch' || stage === 'tracking' || stage === 'merge')) {
-          requireLiveBaseRefresh();
-          requireExactCheckout();
-        }
-      }, env: guarded
+      const result = await run(args, { fetch: stage === 'fetch', authorize, env: guarded
         ? { ...env, GIT_REFLOG_ACTION: `shipyard-repair-${selector}:${stage}` } : env });
       if (!tolerate && result.status !== 0) fail(`git ${args[0]} failed: ${result.err}`);
       return result;
