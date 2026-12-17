@@ -2597,6 +2597,8 @@ async function act(id, action) {
     return admit(action);
   }
   if (['base-merge', 'push', 'reconcile'].includes(action)) {
+    if (action === 'base-merge' && runtime === 'codex' && item?.base_check === 'unknown')
+      throw new Error('the live CI base could not be verified; resync before merging');
     const worktree = registeredCheckout(repo, id, pr.headRefName);
     if (!worktree) throw new Error('the ticket branch has no verified worktree');
     const refresh = action === 'base-merge' ? item?.base_refresh : null;
