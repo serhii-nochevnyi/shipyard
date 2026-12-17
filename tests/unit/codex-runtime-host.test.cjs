@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { spawnSync } = require('node:child_process');
 const { suite, test: harnessTest, done, assert } = require('./assert-harness.cjs');
 const originalRuntimeCases = [];
 function test(name, callback) {
@@ -19,6 +20,7 @@ const {
   EFFORTS,
   createCodexCliLauncher,
   createCodexRuntimeHost,
+  isNativeSpawnFailure,
   observedSelection,
   parseNativeCodexTranscript,
   parseNativeParentSpawn,
@@ -1231,8 +1233,125 @@ test('actual launcher refuses a nonexistent worktree without requiring Git for e
     }, (error) => ((error.code === 'ENOENT' || error.code === 'ENOTDIR') && error.path === worktree)
       || (error.code === 'RUNTIME_UNAVAILABLE'
         && ['ENOENT', 'ENOTDIR'].some((code) => error.message
-          === 'codex-runtime-host: Codex process failed: spawn ' + process.execPath + ' ' + code)));
+          === 'codex-runtime-host: Codex process could not start: spawn ' + process.execPath + ' ' + code)));
     assert.equal(fs.existsSync(worktree), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a synchronous native spawn throw proves that this dispatch did not start', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-spawn-outcome-'));
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  const scope = { ...SCOPE, worktree };
+  const dispatchId = 'original-dispatch';
+  const launch = spawn => createCodexCliLauncher({
+    scope, capabilities, executable: 'codex', taskDir: path.join(root, 'tasks'), spawn,
+  })('fixture', { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write', dispatch_id: dispatchId });
+  try {
+    await assert.rejects(() => launch(() => { throw new Error('synchronous spawn failure'); }), error => {
+      assert.equal(error.code, 'RUNTIME_UNAVAILABLE');
+      assert.equal(isNativeSpawnFailure(error, scope, dispatchId), true);
+      assert.equal(isNativeSpawnFailure(error, scope, 'different-dispatch'), false);
+      assert.equal(isNativeSpawnFailure(error, { ...scope, run_id: 'different-run' }, dispatchId), false);
+      assert.equal(isNativeSpawnFailure({ ...error }, scope, dispatchId), false);
+      return true;
+    });
+    await assert.rejects(() => launch(() => ({})), error => {
+      assert.equal(error.code, 'RUNTIME_UNAVAILABLE');
+      assert.equal(isNativeSpawnFailure(error, scope, dispatchId), false);
+      return true;
+    });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('actual asynchronous pre-PID spawn failure preserves its dispatch evidence without signaling the caller', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-pre-pid-runtime-')));
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  try {
+    const scope = { ...SCOPE, worktree };
+    const module = require.resolve('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
+    const child = spawnSync(process.execPath, ['-e', `
+const { createCodexCliLauncher, isNativeSpawnFailure } = require(process.argv[1]);
+const options = JSON.parse(process.argv[2]);
+const dispatchId = 'original-dispatch';
+createCodexCliLauncher(options)('fixture', { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write',
+  dispatch_id: dispatchId, onProcessSpawned() { throw new Error('an absent executable reported a PID'); } })
+  .then(() => { process.exitCode = 1; }, error => {
+    console.log(JSON.stringify({ code: error.code, current: isNativeSpawnFailure(error, options.scope, dispatchId),
+      foreign: isNativeSpawnFailure(error, options.scope, 'different-dispatch') }));
+  });
+`, module, JSON.stringify({ scope, capabilities, executable: path.join(root, 'missing-codex'), taskDir: path.join(root, 'tasks') })],
+    { detached: true, timeout: 5000, encoding: 'utf8' });
+    assert.equal(child.signal, null, 'the launcher must not signal its own process for a missing PID');
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { code: 'RUNTIME_UNAVAILABLE', current: true, foreign: false });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('native CI gates a dedicated group before Codex can start or inherit the caller group', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gated-runtime-')));
+  const executable = path.join(root, 'codex-fixture');
+  const started = path.join(root, 'started');
+  const identity = path.join(root, 'group.json');
+  const runtime = require.resolve('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
+  const worktree = path.join(root, 'worktree');
+  fs.mkdirSync(worktree);
+  const options = { scope: { ...SCOPE, worktree }, capabilities, executable, taskDir: path.join(root, 'tasks') };
+  try {
+    fs.writeFileSync(executable, `#!/bin/sh\ncat > ${JSON.stringify(started)}\nexit 23\n`, { mode: 0o700 });
+    const driver = `
+      const fs = require('node:fs');
+      const { createCodexCliLauncher } = require(process.argv[1]);
+      const mode = process.argv[4];
+      const exit = () => process.kill(process.pid, 'SIGKILL');
+      const hasGroup = group => {
+        try { process.kill(-group, 0); return true; }
+        catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+      };
+      createCodexCliLauncher(JSON.parse(process.argv[2]))('fixture prompt', {
+        model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'workspace-write', dispatch_id: 'gated-fixture',
+        onBeforeProcessSpawn(group) {
+          fs.writeFileSync(process.argv[3], JSON.stringify({ group, present: hasGroup(group), caller: process.pid }));
+          if (mode === 'before-pid') exit();
+        },
+        onProcessSpawned() { if (mode === 'after-pid') exit(); },
+      }).then(() => { process.exitCode = 1; }, error => {
+        const expected = mode === 'lingering' ? 'Codex process group did not become quiescent after leader exit'
+          : 'Codex process exited 23';
+        if (!error.message.endsWith(expected)) {
+          console.error(error.message);
+          process.exitCode = 1;
+        }
+      });
+    `;
+    for (const mode of ['before-pid', 'after-pid', 'normal', 'lingering']) {
+      if (mode === 'lingering') {
+        fs.writeFileSync(executable, '#!/bin/sh\ncat >/dev/null\nsleep 10 </dev/null >/dev/null 2>&1 &\nexit 23\n');
+      }
+      const host = spawnSync(process.execPath, ['-e', driver, runtime, JSON.stringify(options), identity, mode],
+        { timeout: 5000, encoding: 'utf8' });
+      assert.ok(fs.existsSync(identity), `${mode}: ${host.stderr || host.error || host.signal}`);
+      const { group, present, caller } = JSON.parse(fs.readFileSync(identity, 'utf8'));
+      assert.ok(Number.isSafeInteger(group) && group > 1);
+      assert.equal(present, true);
+      assert.notEqual(caller, group);
+      if (mode === 'lingering') {
+        assert.equal(host.status, 0, host.stderr);
+      } else if (mode === 'normal') {
+        assert.equal(host.status, 0, host.stderr);
+        assert.equal(fs.readFileSync(started, 'utf8').trim(), 'fixture prompt');
+      } else {
+        assert.equal(host.signal, 'SIGKILL', host.stderr);
+        const running = () => {
+          try { process.kill(-group, 0); return true; }
+          catch (error) { return error.code !== 'ESRCH'; }
+        };
+        for (let poll = 0; poll < 50 && running(); poll++) await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(running(), false);
+        assert.equal(fs.existsSync(started), false);
+      }
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -375,7 +375,7 @@ function stubGh() {
     // default — an absent head on both sides is the pre-head-binding case, and
     // `${VAR:+…}` adds nothing at all rather than an empty `head=`.
     '  "pr view "*)',
-    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green","title":"%s","url":"%s"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" "${STUB_PR_TITLE:-}" "${STUB_PR_URL:-}" ;;',
+    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green","title":"%s","url":"%s"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" "${STUB_PR_TITLE:-}" "${STUB_PR_URL:-}" ;;',
     // The rows carry gh's own `bucket`, because check-state.cjs reads that
     // field and a row without one is PENDING by its fail-closed rule — a
     // bucket-less stub would leave every merge case waiting on CI forever.
@@ -1433,6 +1433,39 @@ test('duty: a MOVED BASE still outranks it — the same order the board holds', 
     env: onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-BM', STUB_PR: '9', STUB_MERGE_STATE: 'BEHIND' }),
   }).stdout);
   assert.strictEqual(d.items[0].action, 'base-merge', d.items[0].why);
+});
+
+test('Codex red-check duty refreshes a proven stale base before offering CI repair again', () => {
+  const head = 'a'.repeat(40);
+  const baseHead = 'b'.repeat(40);
+  const root = project({
+    tickets: { 'T-BM': { branch: 'ticket/T-BM', epic: 'epic/21-x', pr_base: 'epic/21-x' } },
+    state: { 'T-BM': { ...openGreen(9, 'ticket/T-BM', 'epic/21-x'), checks: checks(1), head_sha: head } },
+    config: epicConfig,
+  });
+  const duty = (runtime, status, extra = {}) => {
+    const result = run(root, ['duty', '--json', '--runtime', runtime], {
+      env: onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-BM',
+        STUB_HEAD_OID: head, STUB_BASE_OID: baseHead, STUB_PR: '9', STUB_MERGE_STATE: status, ...extra }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout).items[0];
+  };
+  const eligible = duty('codex', 'BEHIND');
+  assert.equal(eligible.action, 'base-merge');
+  assert.deepEqual(eligible.base_refresh, { pr: 9, base: 'epic/21-x', head, base_head: baseHead });
+  for (const change of [{ STUB_BASE: 'epic/21-retargeted' }, { STUB_HEAD_OID: 'c'.repeat(40) }, { STUB_BASE_OID: '' }]) {
+    const held = duty('codex', 'BEHIND', change);
+    assert.equal(held.action, 'wait-ci');
+    assert.equal(held.base_refresh, undefined);
+  }
+  assert.equal(duty('claude', 'BEHIND').action, 'ci-fix');
+  assert.equal(duty('codex', 'CLEAN').action, 'ci-fix');
+  const stateFile = path.join(root, '.planning', 'graph', 'delivery-state.json');
+  const board = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  board['T-BM'].pr_base = 'epic/21-retargeted';
+  fs.writeFileSync(stateFile, JSON.stringify(board));
+  assert.equal(duty('codex', 'BEHIND', { STUB_BASE: 'epic/21-retargeted' }).action, 'wait-ci');
 });
 
 // The live read, and the path that actually lands PRs.

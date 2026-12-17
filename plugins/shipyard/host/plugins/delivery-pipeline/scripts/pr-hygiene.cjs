@@ -19,12 +19,12 @@ function fail(code, message, details) {
 }
 
 // @security: fail-closed — an unreadable or unparsable manifest means hygiene applies.
-function applies({ root, ref } = {}) {
+function applies({ root, ref, gitEnv } = {}) {
   if (typeof root !== 'string' || !root) return true;
   try {
     const raw = ref
       ? execFileSync('git', ['-C', root, 'show', `${ref}:${MANIFEST_RELATIVE.join('/')}`],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+        { encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] })
       : fs.readFileSync(path.join(root, ...MANIFEST_RELATIVE), 'utf8');
     const manifest = JSON.parse(raw);
     return !manifest || manifest.name !== 'shipyard';

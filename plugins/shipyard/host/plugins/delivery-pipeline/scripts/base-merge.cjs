@@ -48,6 +48,8 @@ const { createRepositoryEffectStore, epicKey, intentKey, resourceKey } = require
 const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const EXACT_OPTIONS = ['expect-pr', 'expect-head', 'expect-base-oid'];
+const RAW_GIT = Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
 const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
 const REPAIR_DUTIES = new Set(['ci-fix', 'review-fix', 'finalize', 'merge']);
 const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
@@ -296,7 +298,7 @@ function verifyNoPr(graphDir, repo, details) {
 
 function cliOptions(argv) {
   const options = {};
-  const values = new Set(['worktree', 'base', 'graph', 'duty', 'stage', 'publish-intent', 'parent']);
+  const values = new Set(['worktree', 'base', 'graph', 'duty', 'stage', 'publish-intent', 'parent', ...EXACT_OPTIONS]);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) {
@@ -315,12 +317,22 @@ function cliOptions(argv) {
     }
   }
   requireFact(options.ticket && options.worktree && options.base,
-    'usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--graph <graph>] [--duty <id>] [--stage <stage>]');
+    'usage: base-merge.cjs <ticket> --worktree <path> --base <ref> [--graph <graph>] [--duty <id>] [--stage <stage>] '
+    + '[--expect-pr <number> --expect-head <oid> --expect-base-oid <oid>]');
   options.explicitStage = Object.hasOwn(options, 'stage');
   options.stage ||= 'merge';
   const prePr = PRE_PR_STAGES.includes(options.stage);
   requireFact(prePr === Boolean(options['publish-intent']) && !(options['publish-intent'] && (options.duty || options.parent))
     && (prePr || ['merge', 'publish', 'reconcile'].includes(options.stage)), 'incompatible repair stage or authority selectors');
+  if (EXACT_OPTIONS.some(key => Object.hasOwn(options, key))) {
+    const pr = Number(options['expect-pr']);
+    const head = options['expect-head'];
+    const baseOid = options['expect-base-oid'];
+    requireFact(options.stage === 'merge' && !options['no-fetch'] && /^[1-9]\d*$/.test(options['expect-pr'] || '')
+      && Number.isSafeInteger(pr) && OID.test(head || '') && OID.test(baseOid || ''),
+    'exact base refresh requires the PR number, both full object IDs and a fresh fetch at the merge stage');
+    options.exact = { pr, head, baseOid };
+  }
   return options;
 }
 
@@ -331,10 +343,18 @@ async function main(argv) {
   }
   const opts = cliOptions(argv);
   const { ticket } = opts;
+  let exact = opts.exact;
   const asJson = opts.json;
   const noFetch = opts['no-fetch'];
   const worktree = fs.realpathSync(opts.worktree);
   const base = opts.base;
+  function enableRawGit() {
+    requireFact(!require('./architecture-target.cjs').GIT_SCOPE_KEYS.some(key => Object.hasOwn(process.env, key)),
+      'exact base refresh refuses inherited Git checkout overrides');
+    // @invariant: All Git probes and mutations use the recorded objects and ancestry.
+    Object.assign(process.env, RAW_GIT);
+  }
+  if (exact) enableRawGit();
   const env = gitEnvironment();
   process.env.GIT_CONFIG_PARAMETERS = [process.env.GIT_CONFIG_PARAMETERS,
     ...['maintenance.auto=false', 'gc.auto=0'].map(admission.shellQuote)].filter(Boolean).join(' ');
@@ -344,6 +364,18 @@ async function main(argv) {
   const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
   const t = tickets[ticket];
   if (!t) fail(`ticket ${ticket} is not in the graph`);
+
+  function requireExactCheckout() {
+    const fact = args => {
+      const result = spawnSync('git', gitArgs(worktree, args), { encoding: 'utf8', env, timeout: 30000 });
+      return result.status === 0 ? result.stdout.trim() : null;
+    };
+    requireFact(fact(['rev-parse', '--show-toplevel']) === worktree
+      && fact(['symbolic-ref', '--quiet', 'HEAD']) === `refs/heads/${t.branch}`
+      && fact(['rev-parse', '--verify', 'HEAD^{commit}']) === exact.head,
+    'the worktree head or fetched base changed since the CI repair observation, or the branch differs from the ticket');
+  }
+  if (exact) requireExactCheckout();
   const declared = Array.isArray(t.files) ? t.files : [];
   if (!declared.length) fail(`ticket ${ticket} declares no files — Gate 2 should have rejected that graph`);
 
@@ -386,7 +418,7 @@ async function main(argv) {
   const graph = fs.realpathSync(graphDir);
   const row = readBoard(graph)[ticket] || {};
   const branchBase = base.replace(/^(?:refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '');
-  requireFact(/^[a-zA-Z0-9._/-]+$/.test(branchBase)
+  requireFact((!exact || base === branchBase) && /^[a-zA-Z0-9._/-]+$/.test(branchBase)
     && gitProbe(worktree, ['check-ref-format', `refs/heads/${branchBase}`], env) === '', 'invalid exact base');
   const tracking = `refs/remotes/origin/${branchBase}`;
   const branch = gitProbe(worktree, ['symbolic-ref', '--short', 'HEAD'], env).trim();
@@ -394,7 +426,7 @@ async function main(argv) {
   let protection;
   try {
     protection = controller.lookupProtectedTarget(bindEffectTarget({ worktree, ticket, branch,
-      canonicalBranch: t.branch, managedWorktree: worktree, relatedBranches: [branchBase] }));
+      canonicalBranch: t.branch, managedWorktree: worktree, relatedBranches: [branchBase], ...(exact && { pr: exact.pr }) }));
   } catch (error) {
     if (!noFetch && !binding && !opts.explicitStage && !opts.duty) fail(`fetch failed; refusing cached origin refs before merge: ${error.message}`);
     throw error;
@@ -422,6 +454,59 @@ async function main(argv) {
     return result.out;
   };
   const head = () => oid('HEAD');
+  function requireLiveBaseRefresh() {
+    const { normalizeOrigin } = require('./repo-resolve.cjs');
+    const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
+    const origin = root => {
+      const result = spawnSync('git', gitArgs(root, ['remote', 'get-url', 'origin']),
+        { encoding: 'utf8', env, timeout: 30000 });
+      return result.status === 0 ? normalizeOrigin(result.stdout.trim()) : null;
+    };
+    const slug = origin(worktree);
+    const board = readBoard(graph);
+    const current = board[ticket];
+    const canonicalRepo = t.repo || origin(path.resolve(graph, '../..')) || current?.repo;
+    const liveTickets = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
+    const stackProof = () => ({
+      graphDir: graph,
+      authority: { graphDir: graph, ticket, repo: slug,
+        ...(owner && { confirmLanding: (id, landing) => {
+          const handoff = controller.readMergeHandoff(owner, id, undefined, { publication: true });
+          return handoff?.landingOid === landing.merge && handoff.target === landing.into;
+        } }) },
+      git: {
+        resolveRef: ref => ref === tracking ? exact.baseOid : null,
+        readLanding: number => {
+          const pull = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/pulls/${number}`]));
+          if (pull.number !== number || pull.state !== 'closed' || pull.merged !== true
+              || pull.head?.repo?.full_name?.toLowerCase() !== slug || pull.base?.repo?.full_name?.toLowerCase() !== slug) return null;
+          return { branch: pull.head.ref, into: pull.base.ref, merge: pull.merge_commit_sha, head: pull.head.sha };
+        },
+        isAncestor: (from, to) => {
+          if (!OID.test(from) || !OID.test(to)) return false;
+          if (git(['merge-base', '--is-ancestor', from, to], { tolerate: true }).status === 0) return true;
+          const comparison = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/compare/${from}...${to}`]));
+          return ['ahead', 'identical'].includes(comparison?.status) && comparison.merge_base_commit?.sha === from;
+        },
+      },
+    });
+    requireFact(slug && (!repo.slug || repo.slug.toLowerCase() === slug) && typeof canonicalRepo === 'string'
+      && canonicalRepo.toLowerCase() === slug
+      && (!current?.repo || current.repo.toLowerCase() === slug) && Number(current?.pr) === exact.pr
+      && digest(liveTickets?.[ticket] ?? null) === digest(t)
+      && ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof),
+    'exact base refresh cannot verify the ticket PR, graph base and origin repository');
+    const result = spawnSync('gh', ['pr', 'view', String(exact.pr), '--repo', 'github.com/' + slug, '--json',
+      'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
+      cwd: worktree, encoding: 'utf8', env, timeout: 30000, maxBuffer: 64 * 1024,
+    });
+    let live;
+    try { if (result.status === 0 && !result.error) live = JSON.parse(result.stdout); } catch {}
+    requireFact(live?.number === exact.pr && live.state === 'OPEN' && live.isCrossRepository === false
+      && live.headRefName === t.branch && live.headRefOid === exact.head
+      && live.baseRefName === base && live.baseRefOid === exact.baseOid,
+    'the live PR head or base changed or could not be verified; resync before merging');
+  }
   const lookUpRepo = () => {
     const checked = admission.repositoryAndRoot(worktree, env);
     requireFact(digest(checked) === digest(repo) && git(['symbolic-ref', 'HEAD']).out === `refs/heads/${branch}`,
@@ -489,6 +574,8 @@ async function main(argv) {
       'repair requires one verified open ticket PR');
       const live = livePull(worktree, slug, pr);
       subject = { repo: slug, pr, branch, base: branchBase, baseOid: live.base.sha, worktree, common: repo.common };
+      requireFact(!exact || exact.pr === pr && exact.head === live.head.sha && exact.baseOid === subject.baseOid,
+        'the CI repair observation differs from the live ticket PR');
       requireFact(live.head.ref === branch && live.base.ref === branchBase && branch !== branchBase
         && ticketPulls(worktree, slug, ticket, [branch, t.branch], [pr]).filter(p => p.state === 'open')
           .map(p => p.number).join(',') === String(pr), 'the exact ticket PR or base is ambiguous');
@@ -536,6 +623,8 @@ async function main(argv) {
           requireFact(false, 'the prior cascade repair reservation requires reconciliation');
         }
       }
+      requireFact(!exact || exact.head === initial,
+        'the CI repair observation differs from the reserved ticket PR');
     }
     claim = controller.readEffect(owner || scope, selector).claim;
     requireFact(claim && (claim.status === 'linked' || !prePr && opts.stage !== 'merge' && claim.status === 'settled'),
@@ -555,7 +644,7 @@ async function main(argv) {
     return JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   }
   function saveReceipt(update) {
-    const next = { ...receipt, fingerprint, ...update };
+    const next = { ...receipt, fingerprint, ...update, ...(exact && { exact }) };
     if (owner) {
       if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
         controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
@@ -580,7 +669,7 @@ async function main(argv) {
     lookUpRepo();
     if (!guarded) {
       const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch, managedWorktree: worktree,
-        relatedBranches: [branchBase] });
+        relatedBranches: [branchBase], ...(exact && { pr: exact.pr }) });
       requireFact(controller.lookupProtectedTarget(target, { includeOutstanding: true }).status === 'legacy',
         'the Git target is now protected');
       refAuthority(repo, branchBase);
@@ -697,10 +786,18 @@ async function main(argv) {
   async function protectedRepair(run) {
     receipt = readReceipt();
     requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
+    if (receipt?.exact) {
+      const bound = receipt.exact;
+      requireFact(subject && bound.pr === subject.pr && bound.head === initial && bound.baseOid === expectedBase
+        && (!exact || digest(exact) === digest(bound)), 'the recorded exact refresh differs from its repair reservation');
+      exact = bound;
+      enableRawGit();
+      Object.assign(env, RAW_GIT);
+    }
     if (!guarded) {
       authority();
-      initial = head();
-      expectedBase = remoteOid(repo, branchBase, env);
+      initial = exact?.head || head();
+      expectedBase = exact?.baseOid || remoteOid(repo, branchBase, env);
       requireFact(expectedBase && branch === t.branch && branch !== branchBase, 'legacy repair has no exact branch and base');
       return mergeWork(run);
     }
@@ -802,10 +899,16 @@ async function main(argv) {
       if (!governed) return git(args, { tolerate });
       const authorize = () => {
         authority({ mutation: true });
-        requireFact(!guarded || head() === initial, 'ticket head moved before completing the reserved repair');
-        if (stage !== 'fetch') requireFact(oid(tracking) === expectedBase, 'the tracking OID moved');
+        requireFact(!(guarded || exact) || head() === initial, 'ticket head moved before completing the reserved repair');
+        if (stage !== 'fetch' && stage !== 'tracking' && (!exact || guarded || stage === 'merge')) {
+          requireFact(oid(tracking) === expectedBase, 'the tracking OID moved');
+        }
       };
       authorize();
+      if (exact && (stage === 'fetch' || stage === 'tracking' || stage === 'merge')) {
+        requireLiveBaseRefresh();
+        requireExactCheckout();
+      }
       if (guarded) {
         if (prePr) controller.recordPublishRepairProgress(owner || scope, selector, subjectForPublish,
           { mutation_started: true, ...(stage === 'fetch' ? {} : { head: initial }) });
@@ -816,6 +919,33 @@ async function main(argv) {
       if (!tolerate && result.status !== 0) fail(`git ${args[0]} failed: ${result.err}`);
       return result;
     };
+    function requireAbsent(ref) {
+      const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
+      if (probe.status !== 1 || probe.raw || probe.err) fail(`cannot establish absent ${ref}; refusing merge`);
+    }
+    async function fetchExactBase() {
+      requireAbsent('MERGE_HEAD');
+      requireAbsent('AUTO_MERGE');
+      const previous = git(['rev-parse', '--verify', '--quiet', tracking], { tolerate: true });
+      const old = previous.status === 0 && OID.test(previous.out) ? previous.out
+        : previous.status === 1 && !previous.raw && !previous.err ? '0'.repeat(expectedBase.length) : null;
+      requireFact(old, 'cannot establish the exact tracking ref before fetch');
+      // @invariant: A fetch can write only this private ref until the branch and live PR agree.
+      const staged = `refs/shipyard/ci-base-refresh/${crypto.randomUUID()}`;
+      try {
+        const fetched = await mutate(isolatedFetch(repo, `refs/heads/${branchBase}`, staged, env), 'fetch', true);
+        requireFact(fetched.status === 0, `fetch failed; refusing cached origin refs before merge: ${fetched.err || fetched.out}`);
+        requireFact(oid(staged) === expectedBase, 'the fetched base changed since the CI repair observation');
+        const updated = await mutate(['update-ref', '--no-deref', tracking, expectedBase, old], 'tracking', true);
+        requireFact(updated.status === 0, 'the shared tracking ref moved during the exact base fetch');
+      } finally {
+        const retired = await run(['update-ref', '--no-deref', '-d', staged], { env, authorize() {
+          requireFact(digest(admission.repositoryAndRoot(worktree, env)) === digest(repo),
+            'the repository changed before retiring the private base fetch ref');
+        } });
+        requireFact(retired.status === 0, 'the private base fetch ref could not be retired');
+      }
+    }
     const finishMerge = async () => {
       if (!guarded) return {};
       authority();
@@ -860,7 +990,10 @@ async function main(argv) {
     }
 
     let baseRef;
-    if (governed) {
+    if (exact) {
+      await fetchExactBase();
+      baseRef = `origin/${base}`;
+    } else if (governed) {
       baseRef = tracking;
       if (noFetch) requireFact(oid(baseRef) === expectedBase, 'no-fetch requires the verified tracking OID');
       if (!noFetch && (oid(baseRef) !== expectedBase || !receipt && (opts.stage === 'merge' || prePr))) {
@@ -876,14 +1009,13 @@ async function main(argv) {
       baseRef = resolveBaseRef(worktree, base);
     }
 
-    function requireAbsent(ref) {
-      const probe = git(['rev-parse', '--verify', '--quiet', ref], { tolerate: true });
-      if (probe.status !== 1 || probe.raw || probe.err) fail(`cannot establish absent ${ref}; refusing merge`);
-    }
     requireAbsent('MERGE_HEAD');
     requireAbsent('AUTO_MERGE');
     const preMergeHead = git(['rev-parse', '--verify', 'HEAD^{commit}']).out;
-    const preMergeBase = git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out;
+    const measuredRef = exact ? tracking : baseRef;
+    const preMergeBase = git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out;
+    requireFact(!exact || preMergeHead === initial && preMergeBase === expectedBase,
+      'the worktree head or fetched base changed since the CI repair observation');
     const preMergeTree = git(['rev-parse', '--verify', `${preMergeHead}^{tree}`]).out;
     const incomingTree = git(['rev-parse', '--verify', `${preMergeBase}^{tree}`]).out;
 
@@ -917,7 +1049,7 @@ async function main(argv) {
       : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
     const merge = await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
-      ...(guarded && requiresSignature() ? ['--no-ff'] : []), baseRef], 'merge', true);
+      ...(guarded && requiresSignature() ? ['--no-ff'] : []), exact ? preMergeBase : baseRef], 'merge', true);
     if (merge.status === 0) {
       const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
       const repaired = await finishMerge();
@@ -941,8 +1073,8 @@ async function main(argv) {
     if (!conflicted.length) {
       const refuse = reason => fail(`git merge failed but reported no conflicted paths — not guessing: ${reason}\n${merge.err || merge.out}`);
       if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-          || resolveBaseRef(worktree, base) !== baseRef
-          || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase)
+          || (!governed && resolveBaseRef(worktree, base) !== baseRef)
+          || git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out !== preMergeBase)
         refuse('merge pins changed');
       const mergeHeadPath = git(['rev-parse', '--git-path', 'MERGE_HEAD']).out;
       let pending;
@@ -959,8 +1091,8 @@ async function main(argv) {
       const paths = nulPaths(git(['diff', '--no-renames', '--name-only', '-z', automatic, index, '--']));
       if (!paths.length || !paths.every(owns)) refuse('missing or unowned AUTO_MERGE resolution paths');
       if (git(['rev-parse', '--verify', 'HEAD^{commit}']).out !== preMergeHead
-          || resolveBaseRef(worktree, base) !== baseRef
-          || git(['rev-parse', '--verify', `${baseRef}^{commit}`]).out !== preMergeBase
+          || (!governed && resolveBaseRef(worktree, base) !== baseRef)
+          || git(['rev-parse', '--verify', `${measuredRef}^{commit}`]).out !== preMergeBase
           || (await mutate(['write-tree'], 'resolve')).out !== preMergeTree
           || fs.readFileSync(path.resolve(worktree, mergeHeadPath), 'utf8') !== `${preMergeBase}\n`)
         refuse('merge evidence moved before commit');
@@ -992,7 +1124,7 @@ async function main(argv) {
         if (claims.length) contested.push({ path: p, also_claimed_by: claims });
         continue;
       }
-      const co = await mutate(['checkout', baseRef, '--', p], 'resolve', true);
+      const co = await mutate(['checkout', exact ? preMergeBase : baseRef, '--', p], 'resolve', true);
       if (co.status === 0) { await mutate(['add', '--', p], 'resolve'); taken.push(p); continue; }
       const rm = await mutate(['rm', '-q', '--', p], 'resolve', true);
       if (rm.status === 0) { taken.push(p); continue; }

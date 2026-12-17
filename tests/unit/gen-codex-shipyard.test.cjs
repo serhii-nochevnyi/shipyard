@@ -50,6 +50,7 @@ function snapshot(dir) {
 
 function withFixture(opts, check) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-codexgen-'));
+  let pending;
   try {
     const home = path.join(dir, 'home');
     const codexHome = path.join(home, '.codex');
@@ -95,10 +96,11 @@ function withFixture(opts, check) {
         cwd: dir, encoding: 'utf8', env: { ...env, ...overrides },
       });
     const options = { codexHome, phase, capabilities: CAPABILITIES };
-    check({ dir, home, codexHome, sharedDefaultsPath, sharedDefaultsBytes, isolatedDefaultsPath,
+    pending = check({ dir, home, codexHome, sharedDefaultsPath, sharedDefaultsBytes, isolatedDefaultsPath,
       proj, out, converter, capabilitiesFile, catalogFile, codexFile, env, run, options });
+    if (pending) return pending.finally(() => fs.rmSync(dir, { recursive: true, force: true }));
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (!pending) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -142,6 +144,159 @@ function assertCanonical(f) {
   }
   return manifest;
 }
+
+test('isolated pilot generation stamps every role with the staged policy', () => withFixture({}, f => {
+  const pilot = path.join(fs.realpathSync(f.dir), 'pilot');
+  fs.mkdirSync(pilot);
+  const capabilities = structuredClone(CAPABILITIES);
+  capabilities.supportedModels.push('gpt-6.3-astra');
+  capabilities.supportedSelections.push({ model: 'gpt-6.3-astra', effort: 'high' });
+  writeJson(f.capabilitiesFile, capabilities);
+  const args = ['--capabilities', f.capabilitiesFile, '--gsd-lib', f.converter,
+    '--codex-home', pilot, '--dogfood-root', pilot, '--ci-fix-astra-pilot'];
+  const result = f.run(args);
+  assert.strictEqual(result.status, 0, result.stderr);
+  const manifest = json(path.join(f.out, 'manifest.json'));
+  assert.strictEqual(manifest.profile, 'ci-fix-astra-pilot');
+  assert.notStrictEqual(manifest.policy_hash, policy.POLICY_HASH);
+  const marker = 'scripts/ci-fix-astra-pilot.json';
+  assert.strictEqual(manifest.bundle_digests[marker], hash(read(path.join(f.out, 'bundle', marker))));
+  for (const agent of manifest.agent_files) {
+    assert.ok(read(path.join(f.out, 'agents', agent)).includes('# shipyard-policy-hash = "' + manifest.policy_hash + '"'));
+  }
+  assert.match(read(path.join(f.out, 'agents/shipyard-ci-fix-repeat.toml')), /model = "gpt-6.3-astra"/);
+  const before = snapshot(f.out);
+  const inherited = path.join(f.dir, 'inherited-profile');
+  fs.cpSync(PLUGIN, inherited, { recursive: true });
+  write(path.join(inherited, marker), read(path.join(f.out, 'bundle', marker)));
+  const rejectedSource = f.run([...args, '--plugin', inherited]);
+  assert.notStrictEqual(rejectedSource.status, 0);
+  assert.match(rejectedSource.stderr, /inherited pilot marker/);
+  assert.deepStrictEqual(snapshot(f.out), before);
+  capabilities.supportedSelections.at(-1).effort = 'xhigh';
+  writeJson(f.capabilitiesFile, capabilities);
+  const refused = f.run(args);
+  assert.notStrictEqual(refused.status, 0);
+  assert.match(refused.stderr, /ci-fix\/repeat|gpt-6.3-astra\/high/);
+  assert.deepStrictEqual(snapshot(f.out), before);
+}));
+
+test('checked-in marketplace package matches a fresh build', () => withFixture({}, f => {
+  const fresh = path.join(f.dir, 'package');
+  require('../../scripts/package-shipyard-codex.cjs').build(fresh);
+  assert.deepStrictEqual(snapshot(fresh), snapshot(path.join(ROOT, 'plugins/shipyard')));
+}));
+
+test('CI observation joins one current provider job to the live PR check', () => withFixture({}, async f => {
+  const worktree = fs.realpathSync(f.proj);
+  const globalConfig = path.join(f.dir, 'fixture-global.gitconfig');
+  write(globalConfig, '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = nonexistent-fixture-signer\n');
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: globalConfig,
+    GIT_AUTHOR_NAME: 'Provider Fixture', GIT_AUTHOR_EMAIL: 'provider@example.test',
+    GIT_COMMITTER_NAME: 'Fixture Committer', GIT_COMMITTER_EMAIL: 'committer@example.test' };
+  const git = (...args) => {
+    const run = spawnSync('git', args, { cwd: worktree, encoding: 'utf8', env: gitEnv });
+    assert.strictEqual(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  git('init', '-q', '-b', 'main');
+  git('remote', 'add', 'origin', 'https://github.com/example/project.git');
+  git('commit', '-qm', 'Fixture', '--allow-empty', '--no-gpg-sign');
+  const head = git('rev-parse', 'HEAD');
+  assert.strictEqual(git('show', '-s', '--format=%an <%ae>%n%cn <%ce>%n%G?', head),
+    'Provider Fixture <provider@example.test>\nFixture Committer <committer@example.test>\nN');
+  const branch = 'ticket/T-01-01';
+  git('checkout', '-qb', branch);
+  const plan = '.planning/PLAN.md';
+  write(path.join(worktree, plan), '# Fixture PLAN\n\n## Verification commands\n\n- `node --version`\n');
+  const graphDir = path.join(worktree, '.planning', 'graph');
+  writeJson(path.join(graphDir, 'tickets.json'), {
+    tickets: { 'T-01-01': { branch, plan, repo: 'example/project', phase: '01', pr_base: 'main', files: [plan] } },
+  });
+  writeJson(path.join(graphDir, 'delivery-state.json'), { 'T-01-01': {
+    pr: 7, base: 'main', branch, repo_resolution: { repository_root: worktree },
+  } });
+  const file = path.join(worktree, 'locator.json');
+  write(path.join(worktree, '.git/info/exclude'), '\n.planning/\nlocator.json\n');
+  const prefix = 'repos/example/project';
+  const diagnostics = Buffer.from('TypeError: selected failure at src/chosen.js:12:8\n');
+  const { prepareCodex } = require(path.join(PLUGIN, 'scripts', 'ci-fix-context.cjs'));
+  const { computeSignature } = require(path.join(PLUGIN, 'scripts', 'failure-signature.cjs'));
+  const checkLink = job => 'https://github.com/example/project/actions/runs/50/job/' + job;
+  const checks = [41, 42].map((check, index) => ({ id: check, head_sha: head, status: 'completed', conclusion: 'failure',
+    details_url: checkLink(check + 20), name: ['selected', 'sibling'][index], app: { slug: 'github-actions' },
+    check_suite: { id: 8 }, started_at: '2026-01-01T10:00:00Z' }));
+  const jobs = [61, 62].map(job => ({ id: job, run_id: 50, head_sha: head, status: 'completed',
+    conclusion: 'failure', check_run_url: 'https://api.github.com/' + prefix + '/check-runs/' + (job - 20) }));
+  const downloads = [];
+  let metadata = jobs;
+  const options = { execFileSync(program, argv, request) {
+    assert.strictEqual(program, 'gh');
+    if (argv[0] === 'pr' && argv[1] === 'view') return JSON.stringify({ number: 7, state: 'OPEN',
+      headRefName: branch, headRefOid: head, baseRefName: 'main', baseRefOid: head, isCrossRepository: false,
+      url: 'https://github.com/example/project/pull/7' });
+    if (argv[0] === 'pr' && argv[1] === 'checks') return JSON.stringify(checks.map(check => ({
+      name: check.name, link: check.details_url, bucket: 'fail', state: 'FAILURE',
+    })));
+    assert.strictEqual(argv.at(-1), 'github.com');
+    const endpoint = argv[1].split('?')[0];
+    if (endpoint === prefix + '/commits/' + head + '/check-runs')
+      return JSON.stringify({ total_count: 2, check_runs: checks });
+    if (endpoint === prefix + '/actions/runs/50') return JSON.stringify({
+      id: 50, head_sha: head, run_attempt: 2, check_suite_id: 8, repository: { full_name: 'example/project' },
+    });
+    if (endpoint === prefix + '/actions/runs/50/attempts/2/jobs')
+      return JSON.stringify({ total_count: metadata.length, jobs: metadata });
+    assert.strictEqual(request.timeout > 0 && request.maxBuffer > 0, true);
+    downloads.push(endpoint);
+    return diagnostics;
+  } };
+  const observe = input => {
+    writeJson(file, input);
+    return prepareCodex({ graphDir, ticket: 'T-01-01', worktree, pr: 7, expected_head: head,
+      plan_sha256: hash(read(path.join(worktree, plan))), evidence_path: file, evidence_sha256: hash(read(file)) }, options);
+  };
+  const observed = observe({ check_run_id: 41, job_id: 61 });
+  assert.strictEqual(observed.failure.signature, computeSignature(diagnostics, 'selected').signature);
+  assert.strictEqual(observed.failure.log_sha256, hash(diagnostics));
+  assert.deepStrictEqual(downloads, [prefix + '/actions/jobs/61/logs']);
+  for (const locator of [{ check_run_id: 41, job_id: 62 }, { check_run_id: 42, job_id: 61 },
+    { check_run_id: 41, job_id: 61, log_sha256: hash(diagnostics) }])
+    assert.throws(() => observe(locator), { code: 'CI_FIX_SUBJECT_CHANGED' });
+  checks[1].name = 'selected';
+  assert.throws(() => observe({ check_run_id: 41, job_id: 61 }), /ambiguous/);
+  checks[1].name = 'sibling';
+  metadata = [jobs[1]];
+  assert.throws(() => observe({ check_run_id: 41, job_id: 61 }), /superseded/);
+  assert.strictEqual(downloads.length, 1);
+
+  git('config', 'gpg.format', 'ssh');
+  git('config', 'user.signingkey', 'key::ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea');
+  const { build } = require(path.join(PLUGIN, 'scripts', 'deliver-dispatch.cjs'));
+  const { createCodexDeliveryHost } = require(path.join(PLUGIN, 'scripts', 'codex-delivery-host.cjs'));
+  const { createDurableRecorder } = require(path.join(PLUGIN, 'scripts', 'dispatch-boundary.cjs'));
+  metadata = jobs;
+  const { scope, graph_dir, ...request } = build(['ci-fix', 'T-01-01', '--runtime', 'codex', '--pr', '7',
+    '--failure-file', file, '--graph', graphDir], { cwd: worktree });
+  generated(f);
+  let launches = 0;
+  const host = createCodexDeliveryHost({ ...options, scope, graphDir: graph_dir, storageRoot: path.join(f.dir, 'host-state'),
+    agentDir: path.join(f.out, 'agents'), agentManifest: path.join(f.out, 'manifest.json'),
+    verificationAllowList: [{ argv: ['node', '--version'], profile: 'host' }],
+    host: { scope, capabilities: CAPABILITIES, recorder: createDurableRecorder(path.join(f.dir, 'receipts')),
+      launchStatic(selection, context) {
+        launches++;
+        assert.deepStrictEqual([selection.model, selection.reasoning_effort], ['gpt-6.2-sol', 'low']);
+        assert.match(context.prompt, /TypeError: selected failure/);
+        throw Object.assign(new Error('Fixture reached native launch'), { code: 'FIXTURE_NATIVE_STOP' });
+      } },
+  });
+  await assert.rejects(() => host.run({ ...request, context: { ...request.context, prompt: 'Caller prompt' } }),
+    { code: 'INVALID_INPUT' });
+  assert.strictEqual(launches, 0);
+  await assert.rejects(() => host.run(request), { code: 'FIXTURE_NATIVE_STOP' });
+  assert.strictEqual(launches, 1);
+}));
 
 suite('the shipped palette');
 
@@ -192,7 +347,8 @@ test('a model id is DATA — the palette default, or a comment that quotes a mea
     path.join(PLUGIN, 'commands', 'deliver.md'),
     path.join(PLUGIN, 'scripts', 'auto-route.cjs'),
   ]);
-  const runtimeAdapterModels = new Set(Object.values(require(RUNTIME_ADAPTER_FILE).CODEX_MODEL_IDS));
+  const adapters = require(RUNTIME_ADAPTER_FILE);
+  const runtimeAdapterModels = new Set([...Object.values(adapters.CODEX_MODEL_IDS), adapters.CI_FIX_ASTRA_MODEL]);
   const ID = /gpt-[0-9][A-Za-z0-9._-]*/;
   const COMMENT = /^\s*(\/\/|#|\*|\/\*|>)/;
   const walk = (dir, acc = []) => {
@@ -793,22 +949,216 @@ for (const [name, mutate] of Object.entries(agentMutations)) {
 
 suite('offline installation preserves foreign ownership');
 
-function install(f, phase = 2, { capabilities = true } = {}) {
+function install(f, phase = 2, { capabilities = true, pilotRoot } = {}) {
   // GSD's capability boundary is the only external installer dependency.
-  write(path.join(f.codexHome, 'gsd-core/bin/gsd-tools.cjs'), [
+  const destination = pilotRoot || f.codexHome;
+  if (pilotRoot) write(path.join(pilotRoot, 'gsd-core/bin/lib/runtime-artifact-conversion.cjs'),
+    `module.exports = {
+      convertClaudeCommandToCodexSkill: (text, name) =>
+        '---\\nname: ' + name + '\\ndescription: Offline Shipyard fixture.\\n---\\n\\n' + text.split('---').slice(2).join('---'),
+      convertClaudeToCodexMarkdown: text => text,
+    };\n`);
+  write(path.join(destination, 'gsd-core/bin/gsd-tools.cjs'), [
     "const fs = require('fs'); const path = require('path');",
     "const args = process.argv.slice(2);",
     "if (args[0] !== 'capability' || args[1] !== 'install') process.exit(99);",
     "fs.cpSync(args[2], path.join(process.env.GSD_CAPABILITIES_DIR, 'delivery-pipeline'), { recursive: true });",
   ].join('\n'));
   const env = { ...f.env };
+  if (pilotRoot) for (const key of ['AGENTS_SKILLS_DIR', 'GSD_HOME', 'GSD_CAPABILITIES_DIR', 'CODEX_AGENTS_MD',
+    'GSD_DEFAULTS_PATH', 'TMPDIR']) delete env[key];
   if (capabilities) env.SHIPYARD_CODEX_CAPABILITIES_FILE = f.capabilitiesFile;
   return spawnSync('/bin/bash', [path.join(ROOT, 'scripts/install-shipyard-codex.sh'),
-    '--phase', String(phase), '--project-dir', f.proj], {
+    '--phase', String(phase), '--project-dir', f.proj,
+    ...(pilotRoot ? ['--dogfood-root', pilotRoot, '--ci-fix-astra-pilot'] : [])], {
     cwd: f.dir, encoding: 'utf8',
     env,
   });
 }
+
+function discoverThroughAppServer() {
+  const { spawn } = require('node:child_process');
+  const cwd = process.cwd();
+  const child = spawn(process.argv[1], ['app-server', '--listen', 'stdio://']);
+  let buffer = '', response;
+  const quit = setTimeout(() => child.kill(), 10000);
+  const send = row => child.stdin.write(JSON.stringify(row) + '\n');
+  child.stdin.on('error', () => {});
+  child.stderr.resume();
+  child.stdout.on('data', chunk => {
+    buffer += chunk;
+    let end;
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const row = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (row.id === 1 && row.result) {
+        send({ method: 'initialized' });
+        send({ id: 25, method: 'skills/list', params: { cwds: [cwd], forceReload: true } });
+      } else if (row.id === 25) {
+        response = row;
+        child.stdin.end();
+        child.kill();
+      }
+    }
+  });
+  child.on('error', error => { console.error(error.message); process.exitCode = 1; });
+  child.on('close', () => {
+    clearTimeout(quit);
+    if (!response?.result) { console.error('Codex did not return skills/list'); process.exitCode = 1; }
+    else console.log(JSON.stringify(response));
+  });
+  send({ id: 1, method: 'initialize', params: {
+    clientInfo: { name: 'shipyard-discovery-fixture', title: 'Shipyard discovery fixture', version: '1' },
+  } });
+}
+
+test('direct pilot and packaged control agree on their own policy across fresh startup and rollback', () => withFixture({}, f => {
+  const temp = fs.realpathSync(f.dir);
+  const project = fs.realpathSync(f.proj);
+  const pilot = path.join(temp, 'astra');
+  const profile = 'ci-fix-astra-pilot';
+  const launcher = path.join(ROOT, 'plugins/shipyard/host/scripts/ensure-gsd-core.sh');
+  const invocations = path.join(temp, 'cli-invocations');
+  write(f.codexFile, `#!/bin/sh
+printf '%s\n' "$*" >> "${invocations}"
+case "$*" in
+  --version) echo 'codex-cli 0.169.1' ;;
+  'exec --help') echo '--json --model --config --cd --ignore-user-config' ;;
+  'plugin marketplace list --json') echo '{"marketplaces":[{"name":"gsd-core"}]}' ;;
+  'plugin list --json') echo '{"installed":[{"pluginId":"gsd-core@gsd-core","version":"1.13.0","enabled":true}]}' ;;
+  *) exit 99 ;;
+esac
+`);
+  const native = (exe, argv, env, cwd = temp) => spawnSync(exe, argv, { cwd, env, encoding: 'utf8', timeout: 90000 });
+  const controlInstall = install(f);
+  assert.strictEqual(controlInstall.status, 0, controlInstall.stderr + controlInstall.stdout);
+  write(path.join(f.codexHome, 'gsd-core/VERSION'), '1.13.0\n');
+  const controlStart = native('/bin/bash', [launcher, '--launch-bootstrap'],
+    { ...f.env, SHIPYARD_CODEX_CAPABILITIES_FILE: f.capabilitiesFile }, project);
+  assert.strictEqual(controlStart.status, 0, controlStart.stderr + controlStart.stdout);
+  assert.match(read(invocations), /plugin list --json/);
+
+  const caps = structuredClone(CAPABILITIES);
+  caps.supportedModels.push('gpt-6.3-astra');
+  caps.supportedSelections.push({ model: 'gpt-6.3-astra', effort: 'high' });
+  writeJson(f.capabilitiesFile, caps);
+  const direct = install(f, 2, { pilotRoot: pilot });
+  assert.strictEqual(direct.status, 0, direct.stderr + direct.stdout);
+  const pilotHome = path.join(pilot, '.shipyard-home');
+  const pilotSkills = path.join(pilotHome, '.agents', 'skills');
+  assert.ok(direct.stdout.includes('installing skills → ' + pilotSkills));
+  const pilotEnv = { PATH: f.env.PATH, HOME: pilotHome, CODEX_HOME: pilot, AGENTS_SKILLS_DIR: pilotSkills };
+  const controlEnv = { PATH: f.env.PATH, HOME: fs.realpathSync(f.home), CODEX_HOME: fs.realpathSync(f.codexHome) };
+  const manifestPath = home => path.join(home, 'agents/.shipyard-manifest.json');
+  const scriptsPath = home => path.join(home, 'shipyard/scripts');
+  const start = (home, env) => ({
+    preflight: native(process.execPath, [path.join(scriptsPath(home), 'codex-delivery-host.cjs'), '--preflight'], env),
+    drift: native(process.execPath, [path.join(scriptsPath(home), 'codex-agent.cjs'),
+      'select', 'drift-check', '--json', '--project-dir', project], env),
+  });
+  const manifest = json(manifestPath(pilot));
+  assert.strictEqual(manifest.profile, profile);
+  assert.strictEqual(manifest.capabilities_digest, hash(read(f.capabilitiesFile)));
+  for (const [home, env] of [[controlEnv.CODEX_HOME, controlEnv], [pilot, pilotEnv]]) {
+    const installed = json(manifestPath(home));
+    const { preflight, drift } = start(home, env);
+    assert.strictEqual(preflight.status, 0, preflight.stderr);
+    assert.strictEqual(drift.status, 0, drift.stderr);
+    const selection = JSON.parse(drift.stdout);
+    assert.deepStrictEqual([selection.model, selection.effort], ['gpt-6.2-sol', 'low']);
+    assert.strictEqual(selection.policy_hash, installed.policy_hash);
+    const exported = native(process.execPath, ['-e', 'console.log(require(process.argv[1]).POLICY_HASH)',
+      path.join(scriptsPath(home), 'model-policy.cjs')], env);
+    assert.strictEqual(exported.stdout.trim(), installed.policy_hash);
+    for (const name of installed.agent_files) {
+      const bytes = read(path.join(home, 'agents', name));
+      assert.ok(bytes.includes('# shipyard-policy-hash = "' + installed.policy_hash + '"'));
+      assert.strictEqual(installed.agent_digests[name], hash(bytes));
+    }
+  }
+  assert.notStrictEqual(manifest.policy_hash, json(manifestPath(f.codexHome)).policy_hash);
+
+  const appServer = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'codex'))
+    .find(file => { try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); } catch { return false; } });
+  const discover = env => appServer
+    ? native(process.execPath, ['-e', '(' + discoverThroughAppServer.toString() + ')()', appServer], env, project)
+    : native(process.execPath, ['-e', `
+    const fs = require('node:fs'), path = require('node:path');
+    const cwd = process.cwd();
+    const skills = [path.join(cwd, '.agents/skills'), path.join(process.env.HOME, '.agents/skills')]
+      .map(root => path.join(root, 'shipyard-deliver/SKILL.md')).filter(file => fs.existsSync(file))
+      .map(file => ({name:'shipyard-deliver', enabled:true, path:fs.realpathSync(file)}));
+    console.log(JSON.stringify({id: 25, result: {data: [{cwd, errors: [], skills}]}}));
+  `], env, project);
+  const activation = path.join(temp, 'discovery.json');
+  const activate = (from, env) => {
+    const found = discover(from);
+    assert.strictEqual(found.status, 0, found.stderr);
+    write(activation, found.stdout);
+    return native(process.execPath, [path.join(scriptsPath(pilot), 'runtime-context.cjs'),
+      '--verify-ci-pilot-skill', activation], env, project);
+  };
+  const discovery = activate(pilotEnv, pilotEnv);
+  assert.strictEqual(discovery.status, 0, discovery.stderr);
+  const selectedSkill = JSON.parse(discovery.stdout);
+  assert.strictEqual(selectedSkill.sha256, manifest.skill_digests['shipyard-deliver']);
+  assert.strictEqual(selectedSkill.policy_hash, manifest.policy_hash);
+  const route = read(selectedSkill.path).split('\n').find(line => line.includes('/pipeline-config.cjs resolve --json'));
+  assert.ok(route?.includes(selectedSkill.scripts + '/pipeline-config.cjs'));
+  const runtime = native(process.execPath, [path.join(selectedSkill.scripts, 'pipeline-config.cjs'), 'resolve', '--json'], pilotEnv, project);
+  assert.strictEqual(runtime.status, 0, runtime.stderr);
+  assert.strictEqual(JSON.parse(runtime.stdout).config.gsd.runtime, 'codex');
+
+  const ambientSkill = path.join(controlEnv.HOME, '.agents/skills/shipyard-deliver/SKILL.md');
+  write(ambientSkill, '---\nname: shipyard-deliver\ndescription: Ambient fixture.\n---\n\nAmbient copy.\n');
+  const ambient = { ...pilotEnv, HOME: controlEnv.HOME };
+  const ambientResult = JSON.parse(discover(ambient).stdout);
+  assert.ok(ambientResult.result.data[0].skills.some(skill => skill.name === 'shipyard-deliver' && skill.path === ambientSkill));
+  assert.notStrictEqual(activate(ambient, ambient).status, 0);
+  assert.notStrictEqual(activate(ambient, pilotEnv).status, 0);
+  assert.notStrictEqual(activate({ ...pilotEnv, HOME: temp }, pilotEnv).status, 0);
+  const competingSkill = path.join(project, '.agents/skills/shipyard-deliver/SKILL.md');
+  write(competingSkill, '---\nname: shipyard-deliver\ndescription: Competing fixture.\n---\n\nCompeting copy.\n');
+  assert.notStrictEqual(activate(pilotEnv, pilotEnv).status, 0);
+  fs.rmSync(competingSkill);
+
+  const checks = [
+    [null, null],
+    [manifestPath(pilot), JSON.stringify({ ...json(manifestPath(f.codexHome)), codexHome: pilot, scriptsRoot: path.join(pilot, 'shipyard') })],
+    [path.join(scriptsPath(pilot), profile + '.json'), null],
+    [path.join(scriptsPath(pilot), profile + '.json'), '{}\n'],
+    [path.join(pilot, 'agents/shipyard-drift-check.toml'), 'model = "drifted"\n'],
+  ];
+  for (const [file, changed] of checks) {
+    const original = file && read(file);
+    if (file && changed === null) fs.rmSync(file);
+    else if (file) write(file, changed);
+    const before = snapshot(pilot);
+    const invocationLog = read(invocations);
+    const bootstrap = native('/bin/bash', [launcher, '--launch-bootstrap'], pilotEnv, project);
+    assert.notStrictEqual(bootstrap.status, 0);
+    assert.match(bootstrap.stderr, /Marketplace SessionStart.*isolated Astra CI pilot/);
+    assert.deepStrictEqual(snapshot(pilot), before);
+    assert.strictEqual(read(invocations), invocationLog);
+    if (file) {
+      const { preflight, drift } = start(pilot, pilotEnv);
+      assert.notStrictEqual(preflight.status, 0, file);
+      assert.notStrictEqual(drift.status, 0, file);
+      write(file, original);
+    }
+  }
+  const installedBefore = snapshot(pilot);
+  caps.supportedSelections.at(-1).effort = 'xhigh';
+  writeJson(f.capabilitiesFile, caps);
+  const refused = install(f, 2, { pilotRoot: pilot });
+  assert.notStrictEqual(refused.status, 0);
+  assert.match(refused.stderr, /ci-fix\/repeat|gpt-6.3-astra\/high/);
+  assert.deepStrictEqual(snapshot(pilot), installedBefore);
+  assert.strictEqual(start(pilot, pilotEnv).drift.status, 0);
+  const rollback = start(controlEnv.CODEX_HOME, controlEnv);
+  assert.strictEqual(rollback.preflight.status, 0, rollback.preflight.stderr);
+  assert.strictEqual(JSON.parse(rollback.drift.stdout).policy_hash, policy.POLICY_HASH);
+}));
 
 function seedForeign(f) {
   for (const role of ['gsd-planner', 'gsd-executor']) {

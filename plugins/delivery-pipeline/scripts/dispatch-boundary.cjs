@@ -317,7 +317,7 @@ function consumeEpicAdmission(subject, options = {}) {
           ...(group ? { host_group: group } : {}) };
       });
     },
-    beforeSpawn() {
+    beforeSpawn(gatedCodex) {
       if (kind === 'successor') liveSuccessor();
       else if (kind === 'guard') admission.verifyGuard(inputs, { ...settings, native: true });
       else authority.liveRepair();
@@ -327,7 +327,8 @@ function consumeEpicAdmission(subject, options = {}) {
             || digest(recorder.getReservation(dispatchId)?.epic || null) !== digest(link)) {
           refuse('RECONCILE_REQUIRED', 'native process lacks its authenticated receipt reservation');
         }
-        if (current.native_dispatch.spawn_started) refuse('RECONCILE_REQUIRED', 'native process already started');
+        if (current.native_dispatch.spawn_started || current.native_dispatch.spawn_refused)
+          refuse('RECONCILE_REQUIRED', 'native process already has a launch observation');
         if (kind === 'successor') {
           const events = require('./wait-events.cjs');
           const published = events.readPublishedUnlocked(graphDir);
@@ -340,11 +341,36 @@ function consumeEpicAdmission(subject, options = {}) {
           }
         }
         current.native_dispatch.spawn_started = true;
+        if (gatedCodex && runtime === 'codex' && role === 'ci-fix') {
+          current.native_dispatch.spawn_authorized = false;
+        }
       });
     },
     child(pid) {
       if (!Number.isSafeInteger(pid) || pid <= 0) return;
       fence(['native'], current => { current.native_dispatch.child_pid = pid; });
+    },
+    authorizeCodexSpawn(pid) {
+      if (runtime !== 'codex' || role !== 'ci-fix') return;
+      authority.liveRepair();
+      fence(['native'], current => {
+        const native = current.native_dispatch;
+        if (native.host_pid !== process.pid || native.child_pid !== pid || !native.spawn_started
+            || native.spawn_authorized !== false) {
+          refuse('RECONCILE_REQUIRED', 'the Codex launcher lacks its original gated reservation');
+        }
+        native.spawn_authorized = true;
+      });
+    },
+    codexSpawnRefused() {
+      if (runtime !== 'codex' || role !== 'ci-fix') return;
+      fence(['native'], current => {
+        const native = current.native_dispatch;
+        if (!native.spawn_started || native.child_pid)
+          refuse('RECONCILE_REQUIRED', 'the failed spawn does not match the reserved native launch');
+        native.spawn_started = false;
+        native.spawn_refused = true;
+      });
     },
     receipt() {
       const current = recorder?.getVerifiedRecord(dispatchId);
@@ -596,7 +622,12 @@ async function guardNativeResult(epic, admitted, evidence, options) {
             ...(workflow ? ['--workflow', 'fix-round', '--request-file', file] : ['--args-file', file])], {
             cwd: entry.worktree, env, authorize(group) { epic.linkMutationProcess(stage, group); },
           });
-          return JSON.parse(stdout.trim().split('\n').at(-1));
+          const result = JSON.parse(stdout.trim().split('\n').at(-1));
+          const current = storedDuty();
+          if (admitted.action === 'ci-fix' && result?.ci_outcome
+              && result.status === result.ci_outcome.outcome && current?.status === 'registered'
+              && !current.native_dispatch && !current.runtime) return { ci_outcome: result.ci_outcome };
+          return result;
         } catch (error) {
           const current = storedDuty();
           if (current?.status === 'registered' && !current.native_dispatch && !current.runtime
@@ -611,6 +642,8 @@ async function guardNativeResult(epic, admitted, evidence, options) {
     if (response === null) return null;
     const row = Array.isArray(response) && response.length === 1 ? response[0] : response;
     const current = storedDuty();
+    if (admitted.action === 'ci-fix' && row?.ci_outcome && current?.status === 'registered'
+        && !current.native_dispatch && !current.runtime) return { handback: row.ci_outcome };
     const receipt = current?.status === 'settled' ? createDurableRecorder(current.native_dispatch.receipt_store)
       .getVerifiedRecord(current.native_dispatch.dispatch_id) : null;
     if (!isObject(row) || receipt?.epic?.attempt !== admitted.duty || receipt.epic.runtime !== runtime
@@ -664,17 +697,17 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
         const admitted = epic.mutate(ticket + '-' + duty, observe, () =>
           guardAdmit({ ...input, action: duty }, settings));
         const nested = await guardNativeResult(epic, admitted, evidence, options);
-        if (nested) {
+        if (nested && !nested.handback) {
           performed.push({ ticket, duty, status: 'complete', duty_id: admitted.duty });
           continue;
         }
-        pending.push(admitted);
+        pending.push(nested?.handback ? { ...admitted, ci_outcome: nested.handback } : admitted);
         performed.push({ ticket, duty, status: 'handed-back', duty_id: admitted.duty });
       } else {
         const result = epic.mutate(ticket + '-' + duty, observe, () =>
           JSON.parse((options.execGuardCommand || execFileSync)(process.execPath,
           [path.join(__dirname, 'sentinel.cjs'), 'act', ticket, '--graph', epic.graphDir,
-            '--guard', guard, '--action', duty, '--json'],
+            '--guard', guard, '--action', duty, '--runtime', epic.link.runtime, '--json'],
           { cwd: path.resolve(epic.graphDir, '../..'), env: epic.env, encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, maxBuffer: 128 * 1024 })));
         const confirmed = result?.applied === true || result?.confirmed === true || result?.pushed === true
@@ -709,7 +742,8 @@ function nativeQuiescent(entry) {
   const mutations = Object.values(native?.mutations || {});
   const starting = mutations.some(step => step.state === 'starting');
   const group = native?.recovery ? native.recovery.group : native?.host_group;
-  return entry.dispatched !== 'starting' && !(native?.spawn_started && !native.child_pid) && !(starting && !group)
+  const unidentifiedAuthorizedLaunch = native?.spawn_started && !native.child_pid && native.spawn_authorized !== false;
+  return entry.dispatched !== 'starting' && !unidentifiedAuthorizedLaunch && !(starting && !group)
     && ![native?.host_pid, entry.detached_pid, -entry.detached_pid, native?.child_pid, -native?.child_pid,
       native?.recovery?.pid, ...mutations.map(step => -step.group),
       ...(starting ? [-native.host_group, -native.recovery?.group] : [])].some(live);
@@ -725,6 +759,16 @@ function observeNativeDisposition(entry, graphDir, options = {}) {
   }
   const recorder = createDurableRecorder(native.receipt_store);
   const record = recorder.getVerifiedRecord(native.dispatch_id);
+  if (native.spawn_authorized === false) {
+    if (record || recorder.getReservation(native.dispatch_id)?.recorded || native.receipt_digest
+        || native.result_digest || Object.keys(native.mutations || {}).length) return null;
+    return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
+  }
+  if (!record && entry.kind === 'duty' && entry.action === 'ci-fix' && native.runtime === 'codex'
+      && !native.receipt_digest && !native.result_digest && !Object.keys(native.mutations || {}).length
+      && require('./codex-delivery-host.cjs').observeAbandonedCiDuty(entry, graphDir, options)) {
+    return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
+  }
   if (!record || record.epic?.attempt !== attempt || record.epic.epoch !== entry.epoch
       || record.epic.graph_dir !== graphDir || record.epic.capacity_id !== attempt
       || record.epic.ticket !== entry.ticket || record.epic.dispatch_id !== native.dispatch_id
@@ -775,7 +819,17 @@ function reconcileEpicNative({ graphDir, attempt }, options = {}) {
   return { ...recovered, ...recovery };
 }
 
-function epicNativeSpawn(runtime, run = spawn) {
+function recordCodexSpawnRefusal() {
+  const epic = epicLaunch.getStore();
+  if (isEpicAdmission(epic)) epic.codexSpawnRefused();
+}
+
+function authorizeGatedCodexSpawn(pid) {
+  const epic = epicLaunch.getStore();
+  if (isEpicAdmission(epic)) epic.authorizeCodexSpawn(pid);
+}
+
+function epicNativeSpawn(runtime, run = spawn, { gatedCodex = false } = {}) {
   return (executable, args, options) => {
     const epic = epicLaunch.getStore();
     if (!epic) return run(executable, args, options);
@@ -845,7 +899,7 @@ function epicNativeSpawn(runtime, run = spawn) {
         refuse('RUNTIME_CAPABILITY_MISSING', 'Codex cannot enforce the protected native sandbox');
       }
     }
-    epic.beforeSpawn();
+    epic.beforeSpawn(gatedCodex);
     const child = run(executable, restricted, { ...options, detached: true, env: childEnv });
     try { epic.child(child?.pid); }
     catch (error) {
@@ -3551,6 +3605,8 @@ module.exports = Object.freeze({
   isEpicAdmission,
   nativeTarget,
   epicNativeSpawn,
+  recordCodexSpawnRefusal,
+  authorizeGatedCodexSpawn,
   epicProtectedPaths,
   applyGuardRequests,
   reconcileEpicNative,

@@ -116,9 +116,11 @@ const valueFlag = (name) => {
   return i === -1 ? null : argv[i + 1] || null;
 };
 
+const runtime = valueFlag('runtime') || process.env.SHIPYARD_RUNTIME || null;
+
 if (cmd === 'act') {
   if (!actions.has(valueFlag('action'))) fail('unknown Sentinel action', 2);
-  const positionals = new Set(['action', 'graph', 'guard', 'duty', 'run', 'scope', 'parked', 'epic-binding']);
+  const positionals = new Set(['action', 'graph', 'guard', 'duty', 'run', 'scope', 'parked', 'epic-binding', 'runtime']);
   const allowed = new Set();
   for (let i = 2; i < argv.length; i++) {
     const key = argv[i].slice(2);
@@ -133,7 +135,7 @@ if (cmd === 'act') {
   }
 }
 if (!['duty', 'merge', 'report', 'legacy-retarget', 'act'].includes(cmd)) {
-  console.error('usage: sentinel.cjs <duty|merge <ticket|--all>|report> [--json] [--dry-run] [--parked a,b] [--scope a,b] [--since <iso>]\n'
+  console.error('usage: sentinel.cjs <duty|merge <ticket|--all>|report> [--json] [--dry-run] [--parked a,b] [--scope a,b] [--runtime codex|claude] [--since <iso>]\n'
     + '       sentinel.cjs act <ticket> --action <action> --graph <dir> [--guard <id>]');
   process.exit(2);
 }
@@ -1533,6 +1535,54 @@ const limbBaseOf = (id, base) => limbBaseOfIn(id, base, { tickets, state });
 const limbRemedy = (id, base, limbId) => limbRemedyIn(id, base, limbId, { tickets, state });
 const diamondHold = (id) => diamondHoldIn(id, { tickets, state });
 
+function baseMergeDuty(item, moved, base) {
+  item.action = 'base-merge';
+  if (moved.behind !== null) item.behind_by = moved.behind;
+  item.why = baseMergeWhy(moved, base);
+}
+
+function codexCiBase(ticket, s, base, repo, handoffs) {
+  const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
+  const oid = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+  const view = gh(['pr', 'view', String(s.pr), ...repoArg(repo), '--json',
+    'number,state,headRefName,headRefOid,baseRefName,baseRefOid,mergeStateStatus,isCrossRepository'], { tolerate: true });
+  let live;
+  try { live = JSON.parse(view); } catch { return null; }
+  if (!live || live.number !== s.pr || live.state !== 'OPEN' || live.isCrossRepository !== false
+      || !base || live.baseRefName !== base || !s.branch || live.headRefName !== s.branch
+      || !oid.test(live.headRefOid || '') || !oid.test(live.baseRefOid || '')
+      || (s.head_sha && s.head_sha !== live.headRefOid)) return null;
+  const mergeState = live.mergeStateStatus;
+  const moved = baseMoved({ merge_state: mergeState });
+  const pin = { pr: live.number, base: live.baseRefName, head: live.headRefOid, base_head: live.baseRefOid };
+  if (!ciRefreshMatchesGraph(ticket, base, tickets, state, () => {
+    const slug = repositorySlug(repo);
+    return {
+      graphDir: GRAPH_DIR,
+      authority: { graphDir: GRAPH_DIR, ticket, repo: slug,
+        ...(epicView && { confirmLanding: (id, landing) => handoffs[id]?.status === 'verified'
+          && handoffs[id].landingOid === landing.merge && handoffs[id].target === landing.into }) },
+      git: {
+        resolveRef: ref => ref === `refs/remotes/origin/${base}` ? pin.base_head : null,
+        readLanding: number => {
+          const pr = exactPr(slug, number);
+          if (pr.state !== 'MERGED') return null;
+          return { branch: pr.headRefName, into: pr.baseRefName, merge: pr.mergeCommit?.oid, head: pr.headRefOid };
+        },
+        isAncestor: (ancestor, descendant) => {
+          if (ancestor === descendant) return true;
+          const compare = remoteJson(slug, `compare/${ancestor}...${descendant}`);
+          return compare?.status === 'ahead' && compare.merge_base_commit?.sha === ancestor;
+        },
+      },
+    };
+  })) return null;
+  if (moved) return { moved, pin };
+  const behind = behindBy(pin.base_head, pin.head, repo);
+  if (!Number.isSafeInteger(behind) || behind < 0) return null;
+  return { moved: baseMoved({ merge_state: mergeState, behind_by: behind }), pin };
+}
+
 function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
   const items = [];
   for (const [id, s] of Object.entries(state)) {
@@ -1585,8 +1635,22 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       item.action = 'wait-parent';
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
     } else if ((c.failing || 0) > 0) {
-      item.action = 'ci-fix';
-      item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;
+      // @invariant: a Codex CI repair requires the current base to be incorporated.
+      const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null, handoffs) : null;
+      if (runtime === 'codex' && !currentBase) {
+        item.base_check = 'unknown';
+        item.action = 'wait-ci';
+        item.why = 'the live PR head or base differs or could not be verified; resync before selecting a repair';
+      } else if (currentBase?.moved) {
+        item.base_check = 'stale';
+        item.action = 'base-merge';
+        if (currentBase.moved.behind !== null) item.behind_by = currentBase.moved.behind;
+        item.base_refresh = currentBase.pin;
+        item.why = 'the live PR base needs an update; use the pinned CI base refresh for this PR';
+      } else {
+        item.action = 'ci-fix';
+        item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;
+      }
     } else {
     // Threads are read here, BEFORE the pending-CI branch, and only when nothing
     // is failing (a red PR is ci-fix's regardless, and the fetch is a GraphQL
@@ -1618,12 +1682,8 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       // FIRST inside this block, ahead of threads and of pending CI. Everything
       // else here measures the branch against a merge base that no longer exists:
       // a thread serviced now is answered against the wrong diff, and a run we
-      // wait for is validating code that is about to change anyway. It sits AFTER
-      // `ci-fix` for the mirror-image reason — a failing check is the louder fact,
-      // and that fixer is told to merge the base in as its own step 0.
-      item.action = 'base-merge';
-      if (bc.moved.behind !== null) item.behind_by = bc.moved.behind;
-      item.why = baseMergeWhy(bc.moved, base);
+      // wait for is validating code that is about to change anyway.
+      baseMergeDuty(item, bc.moved, base);
     } else if (typeof unresolved === 'number' && unresolved > 0) {
       item.action = 'review-fix';
       item.unresolved = unresolved;
@@ -2382,12 +2442,15 @@ function registeredCheckout(repo, ticket, branch) {
   return worktree;
 }
 
-async function repairChild(ticket, pr, worktree, { parent, duty, stage } = {}) {
+async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh } = {}) {
   const selectors = [...(parent ? ['--parent', parent] : []), ...(duty ? ['--duty', duty] : [])];
   const args = [path.join(__dirname, 'base-merge.cjs'), ticket, '--worktree', worktree, '--base', pr.baseRefName,
     '--graph', GRAPH_DIR, '--json', ...selectors];
   const env = remoteContext.env || gitEnv;
-  const invoke = async name => JSON.parse(await runEffectCommand(process.execPath, [...args, '--stage', name], {
+  const exact = refresh ? ['--expect-pr', String(refresh.pr), '--expect-head', refresh.head,
+    '--expect-base-oid', refresh.base_head] : [];
+  const invoke = async name => JSON.parse(await runEffectCommand(process.execPath,
+    [...args, '--stage', name, ...(name === 'merge' ? exact : [])], {
     cwd: worktree, env, authorize() {},
   }) || '{}');
   if (stage === 'reconcile') return invoke('reconcile');
@@ -2534,8 +2597,13 @@ async function act(id, action) {
     return admit(action);
   }
   if (['base-merge', 'push', 'reconcile'].includes(action)) {
+    if (action === 'base-merge' && runtime === 'codex' && item?.base_check === 'unknown')
+      throw new Error('the live CI base could not be verified; resync before merging');
     const worktree = registeredCheckout(repo, id, pr.headRefName);
     if (!worktree) throw new Error('the ticket branch has no verified worktree');
+    const refresh = action === 'base-merge' ? item?.base_refresh : null;
+    if (refresh && (refresh.pr !== pr.number || refresh.head !== pr.headRefOid || refresh.base !== pr.baseRefName
+        || refresh.base_head !== pr.baseRefOid)) throw new Error('the pinned CI refresh differs from the live PR');
     const parent = tickets[id].primary_parent;
     const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id, { publication: upgradedLegacy });
     let duty = valueFlag('duty');
@@ -2547,7 +2615,7 @@ async function act(id, action) {
     if (!owner && !['base-merge', 'ci-fix'].includes(item?.action) && action === 'base-merge') {
       throw new Error('the current legacy PR does not require base repair');
     }
-    return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty,
+    return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty, refresh,
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
   }
   if (action === 'rerequest') {

@@ -139,7 +139,8 @@ boundary is called.
 | Duty | Codex | Workflow runtime |
 | --- | --- | --- |
 | sentinel | Luna/medium, fixed | Sonnet/low, fixed |
-| ci-fix / review-fix | Sol/low → Sol/high on verified `repeat` → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
+| ci-fix | Sol/low → Sol/high on verified `repeat` (Astra 6.3/high with the installed CI repair pilot enabled) → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
+| review-fix | Sol/low → Sol/high on verified `repeat` → Sol/xhigh on verified `repeat_exhausted` | Sonnet/high → Sonnet/xhigh on verified `repeat` → Opus/high on verified `repeat_exhausted` |
 | arch-review | Sol/high → Sol/xhigh for measured-window, contested, critical, or checkpoint evidence | Sonnet/xhigh → Opus/high for critical/contested/checkpoint evidence → Fable/medium for a measured window |
 | integrator | Sol/high → Sol/xhigh for measured-window, contested, critical, or checkpoint evidence | Sonnet/xhigh → Opus/high for the same evidence |
 
@@ -180,7 +181,40 @@ guessing, but the message names a missing graph, which is not what went wrong.
 
 `duty` gives each PR exactly one action. Serve it:
 
-**`ci-fix`** — failing checks. **Sign the failure before you touch it.** A red
+**Codex `ci-fix`** — select the terminal red check run and its corresponding
+Actions job from the current attempt at the exact open PR head. Write a regular
+JSON locator on an untracked scratch path under the ticket worktree's
+`.shipyard-role-artifacts/` directory. Include only positive `check_run_id`
+and `job_id` values. Build the selector request and submit it to the installed host
+using the same bundle.
+
+```bash
+node "$SHIPYARD_ROOT/scripts/deliver-dispatch.cjs" build ci-fix <T> \
+  --runtime codex --graph <project>/.planning/graph --pr <N> --failure-file <locator.json> > <request.json>
+node "$SHIPYARD_ROOT/scripts/codex-delivery-host.cjs" --args-file <request.json>
+```
+
+The host obtains the exact job log and derives the verdict and predecessor.
+Follow its `ci_outcome` for quarantine, a single observed rerun, PLAN defect or
+human escalation. On `base_refresh`, verify the exact PR head, base ref and base
+object and pass `ci_outcome.base` as `--base`, `ci_outcome.head` as
+`--expect-head`, `ci_outcome.pr` as `--expect-pr`, and `ci_outcome.base_head`
+as `--expect-base-oid` to the guarded `base-merge.cjs` action. It checks the
+live PR before fetching and rechecks it before updating the shared tracking
+ref. Mechanical conflict resolution uses the verified base object. Keep
+conflicts or changed refs on hold. Resync and wait for fresh exact-head checks before
+selecting another repair. A `sentinel.cjs duty --runtime codex` pass offers a proven stale base
+as `base-merge` even while checks are red. Use its `base_refresh` fields with
+the same guarded command. Resync if the live PR differs from the delivery
+board or cannot be verified.
+Record the rerun outcome with the returned head and signature.
+Use a fresh locator after a red rerun. Hold missing, ambiguous or unknown
+observations, repeated selectors and uncertain publication. Resume the original
+candidate when publication is uncertain. Use the host's verified receipt, store
+and confirmed publication to resync the PR and continue through the existing
+gates.
+
+**Claude `ci-fix`** — failing checks. **Sign the failure before you touch it.** A red
 check is not yet a reason to fix anything: the verdict decides, and for three of
 its six values the right move is NOT a fix.
 
@@ -237,9 +271,8 @@ node $SHIPYARD_ROOT/scripts/failure-signature.cjs verdict <T> --signature <sig> 
   On `repeat`, the strategy is `rethink`: a different hypothesis at the next
   receipt-verified rung. On `repeat_exhausted`, only the receipt-verified ceiling
   rung is allowed; one more failure is a human escalation, not another launch.
-  Codex resolves and validates `shipyard-ci-fix.toml` →
-  `shipyard-ci-fix-repeat.toml` → `shipyard-ci-fix-deep.toml`; the Workflow runtime resolves
-  Sonnet/high → Sonnet/xhigh → Opus/high with explicit native effort. The boundary refuses a
+  The Workflow runtime resolves Sonnet/high → Sonnet/xhigh → Opus/high with
+  explicit native effort. The boundary refuses a
   missing predecessor receipt, undocumented escalation, literal model, omitted
   effort, inline callback, or inherited session.
 
@@ -286,6 +319,23 @@ base that no longer exists, so `duty` puts this AHEAD of unresolved threads and
 of a still-running CI — a thread answered now is answered against the wrong diff.
 No agent and no model: run the script in the ticket's worktree yourself, then
 push and go to 1.
+
+When a protected epic duty includes `base_refresh`, use its original duty ID
+with the Codex Sentinel action:
+
+```bash
+node "$SHIPYARD_ROOT/scripts/sentinel.cjs" act <T> --action base-merge \
+  --runtime codex --duty <duty> --graph <graph> --json
+```
+
+In a legacy checkout, use the four observed values in the pinned command:
+
+```bash
+node "$SHIPYARD_ROOT/scripts/base-merge.cjs" <T> --worktree <worktree> --base <base> \
+  --expect-pr <pr> --expect-head <head> --expect-base-oid <base_head>
+```
+
+For base-merge duties without `base_refresh`:
 
 ```bash
 node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action base-merge --graph <graph> [--guard <id>] [--duty <id>]

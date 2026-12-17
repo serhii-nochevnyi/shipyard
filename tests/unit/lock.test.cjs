@@ -72,6 +72,70 @@ test('a stale lock is taken over — a killed session must not wedge the next ru
   h.release();
 });
 
+test('proven-dead takeover keeps an expired lock while its owner is alive or unproven', () => {
+  const opts = { requireDeadOwner: true, ttlMs: 0, waitMs: 0 };
+  const name = 'live-or-unproven';
+  const held = acquire(tmp, name, opts);
+  try {
+    assert.equal(acquire(tmp, name, opts), null);
+    assert.equal(held.isOwner(), true);
+    const ownerFile = path.join(held.path, 'owner.json');
+    const exited = spawnSync(process.execPath, ['-e', '']);
+    assert.equal(exited.status, 0);
+    for (const owner of [
+      { ...held.owner, host: os.hostname() + '-remote', pid: exited.pid },
+      { ...held.owner, pid: exited.pid, token: undefined },
+    ]) {
+      fs.writeFileSync(ownerFile, JSON.stringify(owner));
+      fs.utimesSync(held.path, new Date(0), new Date(0));
+      assert.equal(acquire(tmp, name, opts), null);
+    }
+    fs.writeFileSync(ownerFile, JSON.stringify(held.owner));
+  } finally { held.release(); }
+  assert.equal(held.isOwner(), false);
+});
+
+test('interruption before a strict lock publishes its owner cannot strand the lock', () => {
+  const name = 'interrupted-owner-publication';
+  const child = spawnSync(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const open = fs.openSync;
+    fs.openSync = (file, ...rest) => {
+      if (String(file).endsWith('/owner.json')) process.exit(99);
+      return open(file, ...rest);
+    };
+    require(process.argv[1]).acquire(process.argv[2], process.argv[3], { requireDeadOwner: true });
+  `, LOCK, tmp, name]);
+  assert.equal(child.status, 99);
+  assert.equal(fs.existsSync(path.join(tmp, name + '.lock')), false);
+  const opts = { requireDeadOwner: true, ttlMs: 0, waitMs: 0 };
+  const recovered = acquire(tmp, name, opts);
+  assert.equal(recovered.isOwner(), true);
+  recovered.release();
+  const legacyLock = path.join(tmp, name + '.lock');
+  fs.mkdirSync(legacyLock);
+  fs.utimesSync(legacyLock, new Date(0), new Date(0));
+  const reclaimed = acquire(tmp, name, opts);
+  assert.equal(reclaimed.isOwner(), true);
+  reclaimed.release();
+});
+
+test('proven-dead takeover leaves a claim for the exact displaced owner', () => {
+  const name = 'proven-dead';
+  const child = spawnSync(process.execPath, ['-e',
+    'require(process.argv[1]).acquire(process.argv[2], process.argv[3], { requireDeadOwner: true })', LOCK, tmp, name]);
+  assert.equal(child.status, 0);
+  const old = JSON.parse(fs.readFileSync(path.join(tmp, name + '.lock', 'owner.json')));
+  const next = acquire(tmp, name, { requireDeadOwner: true, ttlMs: 0, waitMs: 0 });
+  assert.ok(next);
+  try {
+    assert.equal(next.isOwner(), true);
+    assert.notEqual(next.owner.token, old.token);
+    const claim = fs.readdirSync(tmp).find(entry => entry.startsWith(name + '.lock.stale-'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp, claim, 'dead', 'owner.json'))), old);
+  } finally { next.release(); }
+});
+
 suite('lock — the owner-less window (mkdir has happened, owner.json has not)');
 
 // Every live acquire passes through a window in which its lock directory exists
