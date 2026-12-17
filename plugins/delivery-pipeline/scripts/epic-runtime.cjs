@@ -213,7 +213,8 @@ function probeCapabilities(seams) {
     candidate('linked_receipt', exact(seams.boundary, ['reconcileEpicNative']), 'verify_exact_reservation_receipt_and_group'),
     candidate('scoped_publication', seams.publish, 'qualify_bound_publish_and_journal'),
     candidate('publication_reconciliation', seams.publish, 'qualify_bound_publish_reconcile'),
-    candidate('recovered_publication', false, 'qualify_prior_epoch_publication_adoption'),
+    candidate('recovered_publication', seams.publish && seams.dispatcher?.priorEpochPublicationVersion === 1,
+      'qualify_prior_epoch_publication_adoption'),
     candidate('open_pr_repair', seams.guard, 'qualify_current_open_pr_repair_and_rerun_fence'),
     candidate('open_pr_finalization', seams.guard, 'qualify_protected_step4_finalization'),
     candidate('ticket_merge', seams.guard, 'qualify_exact_head_merge_fence'),
@@ -652,10 +653,11 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const aggregateScoped = [aggregateBranch, aggregateBase].every(branch => typeof branch === 'string'
     && /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-') && !branch.includes('..'))
     && aggregateBranch !== aggregateBase && info.members.every(id => info.tickets[id]?.epic === aggregateBranch);
-  const aggregateIntent = (kind, pr, head) => kind === 'aggregate-create'
-    ? kind + '-' + digest([repository, ref, baseRef])
-    : kind + '-' + digest([repository, ref, baseRef, pr, head]);
-  const aggregateCapability = () => seams.aggregate && exact(seams.dispatcher, ['aggregatePr'])
+  function aggregateIntent(kind, pr, head, baseOid) {
+    if (kind === 'aggregate-create') return kind + '-' + digest([repository, ref, baseRef]);
+    return seams.dispatcher.aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, controller.readEffect);
+  }
+  const aggregateCapability = () => seams.aggregate && exact(seams.dispatcher, ['aggregatePr', 'aggregateReadyIntent'])
     && exact(seams.controller, ['bindEffectTarget']) && exact(controller.api, ['attachEpic', 'pendingStagedEffects'])
     && exact(controller, ['readEffect']);
   const aggregateRefusal = (reason, action) => refusal('aggregate_handoff', reason,
@@ -727,7 +729,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         || effect.intent_id !== id || !Number.isSafeInteger(effect.epoch) || effect.epoch < 0 || effect.epoch > context.binding.epoch
         || effect.operation.head !== details.head || effect.operation.base !== aggregateBase
         || effect.operation.branch !== ref || effect.operation.canonical_branch !== ref
-        || id !== aggregateIntent(operation, pr, details.head)
+        || id !== aggregateIntent(operation, pr, details.head, details.baseOid)
         || (claim && (claim.intent_id !== id || claim.epoch !== effect.epoch || claim.lease_id !== effect.lease_id
           || claim.owner_id !== effect.owner_id || (claim.original_fingerprint || claim.fingerprint) !== effect.fingerprint
           || digest(claim.operation) !== digest(effect.operation)))
@@ -740,8 +742,10 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   }
 
   async function dispatchAggregate(operation, action, context, worktree, aggregateReview) {
-    if (!aggregateCapability()) throw aggregateRefusal('aggregate_protected_dispatch_unavailable', action);
-    const args = operation === 'create' ? ['create', aggregateBranch, aggregateBase]
+    if (!aggregateCapability() || operation === 'create' && seams.dispatcher.aggregateCreatePinsVersion !== 1) {
+      throw aggregateRefusal('aggregate_protected_dispatch_unavailable', action);
+    }
+    const args = operation === 'create' ? ['create', aggregateBranch, aggregateBase, '--expected-head', action.head, '--expected-base', action.base]
       : operation === 'ready' ? ['ready', aggregateBranch, '--pr', String(action.pr), '--head', action.head] : ['reconcile'];
     args.push('--graph', graphDir, '--phase', String(info.scope.phase), '--binding', JSON.stringify(context.binding), '--repo', info.repository);
     try {
@@ -905,7 +909,8 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const create = action.kind === 'aggregate_create';
     if (!sameAggregateSubject(observed, action) || observed.kind !== (create ? 'absent' : 'open')
         || (!create && observed.draft === mergeHandoff)
-        || (!mergeHandoff && action.attempt?.intent_id !== aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready', action.pr, action.head))) {
+        || (!mergeHandoff && action.attempt?.intent_id !== aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready',
+          action.pr, action.head, action.base))) {
       const disposition = ['open', 'absent', 'merged'].includes(observed.kind) ? 'aggregate_subject_changed' : observed.kind;
       throw aggregateRefusal(disposition, action);
     }
@@ -1295,7 +1300,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     }
     const action = actionFor(info, 'publish', context.binding.epoch, { ticket, runtime: 'codex',
       head: validated.head, base: entry.base.oid, base_ref: entry.base.base, attempt: lineage });
-    if (entry.epoch !== context.binding.epoch) {
+    if (entry.epoch !== context.binding.epoch && seams.dispatcher.priorEpochPublicationVersion !== 1) {
       throw refusal('recovered_publication', 'prior_epoch_publication_adoption_unavailable',
         'qualify_prior_epoch_publication_adoption', { action, original_epoch: entry.epoch });
     }
@@ -1474,6 +1479,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     }
     const pending = pendingWork(view, context);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
+    if (context.intake === false) return base;
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
     const scoped = exact(seams.admission, ['scopedFront'])
       ? await seams.admission.scopedFront({ graphDir }, admissionOptions(info, context)) : null;
@@ -1530,7 +1536,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         kind: 'verify_handoff', action: actionFor(info, 'aggregate_merge_handoff', epoch, subject),
       } };
       const create = observed.kind === 'absent';
-      const id = aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready', pr, head);
+      const id = aggregateIntent(create ? 'aggregate-create' : 'aggregate-ready', pr, head, oid);
       if (create && controller.readEffect(id).claim?.status === 'settled') {
         return { ...base, hold: aggregateRefusal('aggregate_history_conflicting').epicHold };
       }
@@ -1658,7 +1664,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         await seams.dispatcher.publish([action.ticket, '--graph-dir', graphDir, '--claim', entry.attempt,
           '--boundary-store', entry.native_dispatch.receipt_store, '--dispatch-id', action.attempt.native_dispatch_id,
           '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest],
-        { ...admissionOptions(info, context, entry.worktree), run(file, args, cwd) {
+        { ...admissionOptions(info, context, entry.worktree), beforeEffect(file, args, cwd) {
           const script = file === process.execPath && path.dirname(args[0]) === __dirname && path.basename(args[0]);
           const handoff = script === 'base-merge.cjs';
           const push = file === 'git' && args[0] === 'push';
@@ -1671,22 +1677,9 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
                 || (open && (args[args.indexOf('--base') + 1] !== action.base_ref || args[args.indexOf('--head') + 1] !== branch))) {
               throw refusal('scoped_publication', 'publication_subject_changed', 'verify_bound_executor_artifact_and_receipt', { action });
             }
-            // @invariant: The candidate already contains the pinned base. Fetching and merging here could move its sealed head.
-            if (handoff) {
-              requireUnchangedHandoff(entry, action, context);
-              return '';
-            }
+            if (handoff) requireUnchangedHandoff(entry, action, context);
           }
-          if (file === 'git' && args[0] === 'log' && args[2] === `${action.base_ref}..HEAD`) {
-            args = [...args.slice(0, 2), `${action.base}..HEAD`, ...args.slice(3)];
-          }
-          if (script === 'role-artifact.cjs' && ['validate', 'read'].includes(args[1])) {
-            const baseAt = args.indexOf('--base');
-            if (baseAt < 0 || args[baseAt + 1] !== action.base_ref || cwd !== entry.worktree) {
-              throw refusal('scoped_publication', 'publication_subject_changed', 'verify_bound_executor_artifact_and_receipt', { action });
-            }
-            args = [...args.slice(0, baseAt + 1), artifact.base, ...args.slice(baseAt + 2), '--expected-base-commit', action.base];
-          }
+        }, read(file, args, cwd) {
           return publisherStep(file, args, cwd, context);
         } });
         if (publicationReadback(action, entry, artifact, context)) return action.attempt.intent_id;
