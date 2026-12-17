@@ -749,15 +749,22 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
   }
 
   for (const [key, effect] of Object.entries({ ...before.checkpoint.intents, ...before.claims })) {
+    const localStatus = before.checkpoint.intents[key]?.status;
+    const splitCleanup = effect.operation.action === 'cleanup' && (localStatus === 'linked'
+      || localStatus === 'prepared' && effect.settlement?.evidence.worktree_unchanged === true);
     if (continuations[effect.intent_id] || effect.status === 'settled'
-        && !(['review-rerequest', 'aggregate-create', 'aggregate-ready'].includes(effect.operation.action)
-          && ['prepared', 'linked'].includes(before.checkpoint.intents[key]?.status))) continue;
+        && !splitCleanup && !(['review-rerequest', 'aggregate-create', 'aggregate-ready'].includes(effect.operation.action)
+          && ['prepared', 'linked'].includes(localStatus))) continue;
     if (epicKey(effect.identity) !== epicKey(reference)) {
       hold('RESTART_EFFECT', 'a different graph has an unresolved effect on a protected target', [effect.intent_id]);
     }
     const pair = controller.readEffect(reference, effect.intent_id);
     if (pair.claim?.status === 'settled') {
-      if (pair.local && pair.local.status !== 'settled') controller.settleEffect(reference, effect.intent_id);
+      if (pair.local && pair.local.status !== 'settled') {
+        if (effect.operation.action === 'cleanup') {
+          controller.reconcileRestartCleanupSettlement(reference, id, effect.intent_id, digest(pair));
+        } else controller.settleEffect(reference, effect.intent_id);
+      }
       continue;
     }
     if (pair.claim?.status === 'linked' && pair.claim.epoch !== null
@@ -790,6 +797,48 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
         disposition: result.reviewers.length ? 'applied' : 'not_applied',
       } }, effect.intent_id, pair);
       Object.assign(receipt.evidence, result);
+    } else if (pair.claim?.status === 'linked' && claim.operation.action === 'cleanup' && claim.epoch !== null) {
+      const { checkout, cleanup } = claim.operation.details;
+      const repo = repositories.find(entry => entry.root === checkout);
+      const branchRef = claim.operation.branch;
+      const branch = branchRef?.startsWith('refs/heads/') ? branchRef.slice('refs/heads/'.length) : branchRef;
+      const head = claim.operation.head;
+      if (!repo?.slug || !text(branch) || !validOid(head) || !path.isAbsolute(cleanup?.worktree || '')
+          || cleanup.worktree === checkout || path.basename(cleanup.worktree) !== cleanup.ticket
+          || !claim.resources.some(target => target.kind === 'worktree' && target.repository === repo.repository
+            && target.value === cleanup.worktree)
+          || !before.members.some(member => member.ticket === cleanup.ticket
+            && member.repository === repo.repository && member.branch === branchRef)) {
+        hold('RESTART_EFFECT', 'the original cleanup has no exact worktree and branch', [effect.intent_id]);
+      }
+      if (fs.lstatSync(cleanup.worktree, { throwIfNoEntry: false })) {
+        await controller.withRestartCleanupWriter(reference, id, effect.intent_id, () => {
+          const guard = gitGuardStatus(checkout);
+          const rows = worktrees(checkout).filter(row => row.dir === cleanup.worktree || row.fields.includes('branch ' + branchRef));
+          if (guard.lock || guard.mode !== 'active' || guard.generation !== repo.guard.generation
+              || guard.verification !== repo.guard.verification || rows.length !== 1
+              || rows[0].dir !== cleanup.worktree || !rows[0].fields.includes('branch ' + branchRef)
+              || !rows[0].fields.includes('HEAD ' + head)
+              || git(cleanup.worktree, ['rev-parse', '--show-toplevel']).trim() !== cleanup.worktree
+              || fs.realpathSync(git(cleanup.worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim()) !== repo.common
+              || git(cleanup.worktree, ['symbolic-ref', 'HEAD']).trim() !== branchRef
+              || git(checkout, ['rev-parse', '--verify', branchRef]).trim() !== head
+              || git(cleanup.worktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal']).trim()
+              || digest(gitGuardStatus(checkout)) !== digest(guard)) {
+            hold('RESTART_EFFECT', 'the original registered cleanup target is no longer untouched', [effect.intent_id]);
+          }
+        }, { observeUntouched: true });
+        receipt = { owner_quiescent: true, disposition: 'not_applied', evidence: { action: 'cleanup', branch, before: head,
+          worktree: cleanup.worktree, worktree_unchanged: true, restart: id } };
+      } else {
+        const result = await controller.withRestartCleanupWriter(reference, id, effect.intent_id, restartCleanup =>
+          runReservedGit(repo.root, 'ticket-worktree', ['cleanup', cleanup.ticket, branch, head, '--resume-ref'],
+            { controller, owner: reference, intentId: effect.intent_id, restartCleanup, stdout: process.stderr,
+              env: { ...process.env, SHIPYARD_GRAPH_DIR: graphDir, SHIPYARD_WORKTREE_ROOT: path.dirname(cleanup.worktree) } }));
+        if (result !== 0) hold('RESTART_EFFECT', 'the guarded cleanup has no confirmed ref deletion', [effect.intent_id]);
+        receipt = { owner_quiescent: true, disposition: 'applied', evidence: { action: 'cleanup', branch, before: head,
+          worktree: cleanup.worktree, worktree_absent: true, branch_absent: true, restart: id } };
+      }
     } else if (attempt?.native_dispatch) {
       const observed = require('./dispatch-boundary.cjs').observeNativeDisposition(attempt, graphDir);
       if (!observed || pair.claim?.status !== 'linked' || pair.claim.fingerprint !== attempt.fingerprint
@@ -1084,15 +1133,15 @@ async function gitEffect({ graphDir, phase, reference, worktree, action, ticket,
     }
     branch = tickets[ticket].branch;
     const managedWorktree = checkout(branch);
-    if (!managedWorktree) hold('TARGET_UNVERIFIED', 'cleanup requires the exact registered worktree', [ticket]);
-    if (git(managedWorktree, ['status', '--porcelain', '--untracked-files=normal']).trim()) {
+    if (!managedWorktree && !coordinator.binding) hold('TARGET_UNVERIFIED', 'cleanup requires the exact registered worktree', [ticket]);
+    if (managedWorktree && git(managedWorktree, ['status', '--porcelain', '--untracked-files=normal']).trim()) {
       hold('TARGET_UNVERIFIED', 'the managed worktree contains uncommitted changes', [ticket]);
     }
-    expected = git(repo.root, ['rev-parse', '--verify', 'refs/heads/' + branch]).trim();
+    expected = managedWorktree ? git(repo.root, ['rev-parse', '--verify', 'refs/heads/' + branch]).trim() : state.head_sha;
     command = 'ticket-worktree';
     args = coordinator.binding ? ['cleanup', ticket, branch, expected] : ['remove', ticket];
     cleanup = { ticket, pr: state.pr, branch: state.pr_binding.branch, worktree: managedWorktree };
-    if (!text(cleanup.branch) || state.pr_binding.number !== state.pr || state.head_sha !== expected) {
+    if (!text(cleanup.branch) || state.pr_binding.number !== state.pr || !validOid(expected) || state.head_sha !== expected) {
       hold('TARGET_UNVERIFIED', 'cleanup needs the published PR branch and its exact local head', [ticket]);
     }
     if (!coordinator.binding) {
@@ -1127,9 +1176,29 @@ async function gitEffect({ graphDir, phase, reference, worktree, action, ticket,
   const controller = createRunController({ observeEffect: () => settlement });
   const owner = controller.attachEpic(graphDir, coordinator.binding, { publication: coordinator.mode === 'legacy' });
   const intentId = action + '-' + digest([repo.repository, branch, expected ?? null, facts.metadata.generation,
-    ...(action === 'ensure' ? [owner.epoch] : [])]);
+    ...(['ensure', 'cleanup'].includes(action) ? [owner.epoch] : [])]);
   return controller.withEpicWriter(owner, async () => {
     controller.assertTargetOwner(owner, related || subject);
+    const retained = cleanup ? controller.pendingStagedEffects(owner, subject, ['cleanup']) : [];
+    if (cleanup && (retained.length || !cleanup.worktree)) {
+      const claim = retained[0];
+      const prior = claim?.operation.details.cleanup;
+      if (retained.length !== 1 || claim.status !== 'linked' || claim.operation.details.checkout !== repo.root
+          || claim.operation.branch !== 'refs/heads/' + branch || claim.operation.head !== expected
+          || prior?.ticket !== ticket || prior.pr !== cleanup.pr || prior.branch !== cleanup.branch
+          || !text(prior.worktree) || !path.isAbsolute(prior.worktree)
+          || cleanup.worktree && cleanup.worktree !== prior.worktree) {
+        hold('TARGET_UNVERIFIED', 'cleanup needs one exact linked reservation for the original worktree', [ticket]);
+      }
+      const resumeArgs = cleanup.worktree ? args : [...args, '--resume-ref'];
+      const result = await runReservedGit(repo.root, command, resumeArgs,
+        { controller, owner, intentId: claim.intent_id, resumeCleanup: Boolean(cleanup.worktree), env, stdout: process.stderr });
+      if (result !== 0) hold('EFFECT_HELD', 'the guarded Git action requires reconciliation', [claim.intent_id]);
+      settlement = { owner_quiescent: true, disposition: 'applied', evidence: { action, branch, before: expected,
+        worktree: prior.worktree, worktree_absent: true, branch_absent: true } };
+      controller.settleEffect(owner, claim.intent_id);
+      return { action, branch, ticket, intent: claim.intent_id };
+    }
     const reserved = controller.reserveEffect(owner, { intentId, action, target: subject, head: expected,
       details: { checkout: repo.root, ...(cleanup ? { cleanup } : {}) } });
     if (action === 'ensure' && reserved.claim.settlement?.disposition === 'applied') {

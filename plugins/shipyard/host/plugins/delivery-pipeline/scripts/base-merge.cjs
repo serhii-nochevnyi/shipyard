@@ -41,7 +41,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const crypto = require('node:crypto');
-const { gitGuardStatus, writeAtomic } = require('./lock.cjs');
+const { gitGuardStatus, withRepairGitLock, writeAtomic } = require('./lock.cjs');
 const admission = require('./epic-admission.cjs');
 const { createRepositoryEffectStore, epicKey, intentKey, resourceKey } = require('./run-store.cjs');
 const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
@@ -157,68 +157,25 @@ function refAuthority(repo, base, binding, except) {
         && names.includes(resource.value))), 'the base is protected by another owner or outstanding effect');
 }
 
-async function gitLifetime(repo, operation, callback) {
-  const before = gitGuardStatus(repo.root);
-  requireFact(before.common === repo.common && before.mode !== 'migrating', 'Git lifetime guard is unavailable');
-  const lock = path.join(repo.common, 'shipyard-git.lock');
-  const latch = path.join(repo.common, 'shipyard-git.control');
-  const file = path.join(lock, 'owner.json');
-  const owner = { protocol: before.protocol || 'shipyard.git-legacy-supervision.v1',
-    generation: before.generation, operation, token: crypto.randomBytes(24).toString('hex'), pid: process.pid,
-    repair_supervisor: true, quiescent: false };
-  const transaction = fn => {
-    fs.mkdirSync(latch, { mode: 0o700 });
-    try { return fn(); }
-    finally { fs.rmdirSync(latch); }
-  };
-  const readOwner = () => JSON.parse(fs.readFileSync(file, 'utf8'));
-  const gone = pid => Number.isSafeInteger(pid) && pid > 1 && !effectProcessPresent(pid);
-  transaction(() => {
-    const markerFile = path.join(repo.common, 'shipyard-git.generation.json');
-    const marker = fs.existsSync(markerFile) ? JSON.parse(fs.readFileSync(markerFile, 'utf8')) : null;
-    requireFact((marker?.generation ?? null) === before.generation && (marker?.mode ?? 'legacy') === before.mode
-      && (!marker || marker.common === before.common && marker.verification === before.verification),
-    'Git lifetime generation changed');
-    if (before.lock) {
-      const prior = readOwner();
-      requireFact(digest(prior) === digest(before.lock.owner) && prior.repair_supervisor === true
-        && prior.operation === operation && prior.generation === before.generation && gone(prior.pid)
-        && (!prior.group || !effectProcessPresent(-prior.group)), 'Git lifetime guard is held or prior descendants are live');
-      fs.unlinkSync(file);
-      fs.rmdirSync(lock);
-    }
-    fs.mkdirSync(lock, { mode: 0o700 });
-    writeAtomic(file, JSON.stringify(owner));
-  });
-  const checkLock = () => requireFact(digest(readOwner()) === digest(owner), 'Git lifetime ownership changed');
-  const run = async (args, { fetch = false, env = gitEnvironment(), authorize }) => {
+function gitLifetime(repo, operation, callback) {
+  return withRepairGitLock(repo.root, repo.common, operation, register => callback(async (args, {
+    fetch = false, env = gitEnvironment(), authorize,
+  }) => {
+    let group;
     try {
       const out = await runEffectCommand('git', gitArgs(repo.root, args, fetch), { cwd: repo.root, env,
-        authorize(group) {
-          transaction(() => {
-            checkLock();
-            requireFact(!owner.group || !effectProcessPresent(-owner.group), 'prior Git process group is still live');
-            owner.group = group;
-            writeAtomic(file, JSON.stringify(owner));
-          });
+        authorize(pid) {
+          register(pid);
+          group = pid;
           authorize();
         },
       });
       return { status: 0, out: out.trim(), raw: out, err: '' };
     } catch (error) {
-      if (!Number.isInteger(error.status) || error.signal || owner.group && effectProcessPresent(-owner.group)) throw error;
+      if (!Number.isInteger(error.status) || error.signal || group && effectProcessPresent(-group)) throw error;
       return { status: error.status, out: (error.stdout || '').trim(), raw: error.stdout || '', err: (error.stderr || '').trim() };
     }
-  };
-  try { return await callback(run); }
-  finally {
-    transaction(() => {
-      checkLock();
-      if (owner.group && effectProcessPresent(-owner.group)) return;
-      fs.unlinkSync(file);
-      fs.rmdirSync(lock);
-    });
-  }
+  }));
 }
 
 function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false, architecture } = {}) {

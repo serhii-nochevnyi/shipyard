@@ -443,6 +443,11 @@ case "$cmd" in
       echo "no worktree for $ticket at $wt_dir — nothing to remove" >&2
       exit 0
     fi
+    if [[ "$cmd" == cleanup && "$#" -eq 5 && "$5" == --resume-ref ]]; then
+      git_guard git-cleanup-ref "$3" "$ticket" "$wt_dir" "$4"
+      echo "finished cleanup for $wt_dir"
+      exit 0
+    fi
     branch="$(git_guard git-worktree '' "$ticket" "$wt_dir" "${4:-}")"
     if [[ "$cmd" == cleanup ]]; then
       [[ "$#" -eq 4 && "$branch" == "$3" && "$4" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&

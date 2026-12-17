@@ -1199,6 +1199,67 @@ function createRunController(options = {}) {
     }
   }
 
+  async function withRestartCleanupWriter(binding, transition, id, operation, { observeUntouched = false } = {}) {
+    const stamp = crypto.randomUUID();
+    withEpicOwner(binding, (record, scope) => {
+      const shared = effects().read();
+      checkProtection(shared, scope, record);
+      const key = intentKey(scope.identity, id);
+      const claim = shared.intents[key];
+      const local = record.checkpoint.intents[key];
+      const restart = record.restart;
+      const previous = restart?.prior_owner;
+      const exactLocal = claim?.status === 'linked' && (local?.status === 'linked' && digest(local) === digest(claim)
+        || observeUntouched && local?.status === 'prepared' && digest({ ...local, status: 'linked' }) === digest(claim));
+      if (restart?.id !== transition || restart.stage !== 'reconciling'
+          || restart.quiescence?.transition !== transition || record.coordinator_writer
+          || !exactLocal
+          || claim.operation.action !== 'cleanup' || !claim.operation.details.cleanup
+          || claim.intent_id !== id || epicKey(claim.identity) !== scope.key
+          || digest({ operation: claim.operation, resources: claim.resources }) !== claim.fingerprint
+          || claim.epoch !== previous?.epoch || claim.lease_id !== previous?.lease_id || claim.owner_id !== previous?.owner_id
+          || claim.epoch >= record.owner.epoch) {
+        refuse('EFFECT_HELD', 'cleanup does not have the original linked restart reservation');
+      }
+      record.coordinator_writer = { id: stamp, coordinator_pid: record.owner.pid, pid: process.pid,
+        action: 'restart-cleanup', transition, intent_id: id, receipt: digest(claim) };
+    });
+    try { return await operation(observeUntouched ? undefined : { stamp, transition }); }
+    finally {
+      withEpicOwner(binding, record => {
+        if (record.coordinator_writer?.id === stamp) delete record.coordinator_writer;
+      });
+    }
+  }
+
+  function reconcileRestartCleanupSettlement(binding, transition, id, expected) {
+    return withEpicOwner(binding, (record, scope) => effects().transact(shared => {
+      checkProtection(shared, scope, record);
+      const key = intentKey(scope.identity, id);
+      const claim = shared.intents[key];
+      const local = record.checkpoint.intents[key];
+      const { restart } = record;
+      const previous = restart?.prior_owner;
+      const untouched = local?.status === 'prepared' && claim?.settlement?.disposition === 'not_applied'
+        && claim.settlement.evidence.worktree_unchanged === true && claim.settlement.evidence.restart === transition;
+      if (restart?.id !== transition || restart.stage !== 'reconciling'
+          || restart.quiescence?.transition !== transition || record.coordinator_writer
+          || claim?.status !== 'settled' || !(local?.status === 'linked' || untouched) || digest({ claim, local }) !== expected
+          || claim.operation.action !== 'cleanup' || !claim.operation.details.cleanup
+          || claim.intent_id !== id || epicKey(claim.identity) !== scope.key
+          || claim.epoch !== previous?.epoch || claim.lease_id !== previous?.lease_id || claim.owner_id !== previous?.owner_id
+          || claim.epoch >= record.owner.epoch
+          || digest({ operation: claim.operation, resources: claim.resources }) !== claim.fingerprint) {
+        refuse('EFFECT_HELD', 'cleanup does not have the original settled restart reservation');
+      }
+      const { settlement, ...retained } = claim;
+      if (digest({ ...retained, status: local.status }) !== digest(local)) {
+        refuse('EFFECT_HELD', 'the settled cleanup differs from its original graph reservation');
+      }
+      Object.assign(local, { status: 'settled', settlement: clone(settlement) });
+    }));
+  }
+
   function protectEpicTargets(binding, bindings) {
     if (!Array.isArray(bindings) || !bindings.length) refuse('INVALID_INPUT', 'verified targets are required');
     const targets = bindings.map(verifiedTarget);
@@ -2530,6 +2591,7 @@ function createRunController(options = {}) {
     recordRestartPublication,
     finishRestart,
     withEpicWriter,
+    withRestartCleanupWriter,
     updateEpic,
     readMergeHandoff,
     recordRestartRepair,
@@ -2557,6 +2619,7 @@ function createRunController(options = {}) {
     reserveEffect,
     linkEffect,
     settleEffect,
+    reconcileRestartCleanupSettlement,
     begin,
     start,
     heartbeat,
