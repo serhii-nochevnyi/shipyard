@@ -1388,6 +1388,7 @@ function createCodexCliLauncher(options = {}) {
     try {
       if (gated) {
         authorizeGatedCodexSpawn(child.pid);
+        launchOptions.onProcessAuthorized?.();
         const gate = child.stdio[3];
         gate.on('error', error => {
           sessionCallbackError = hostError('RUNTIME_UNAVAILABLE', 'Codex launch authorization failed: ' + error.message);
@@ -1663,6 +1664,7 @@ function createCodexRuntimeHost(options = {}) {
         gsd_role: input.gsd_role,
         onBeforeProcessSpawn: input.onBeforeProcessSpawn,
         onProcessSpawned: input.onProcessSpawned,
+        onProcessAuthorized: input.onProcessAuthorized,
         onSessionStarted: input.onSessionStarted,
         onNativeCompleted: input.onNativeCompleted,
         onTranscriptWritten: input.onTranscriptWritten,

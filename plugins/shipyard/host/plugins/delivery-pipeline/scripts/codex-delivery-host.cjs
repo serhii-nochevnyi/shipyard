@@ -3112,6 +3112,8 @@ function reconcileCiReservation(ledger, stateRoot, key, write) {
   if (attempt?.status !== 'pending') return;
   const preLaunch = attempt.stage === 'reserved' && attempt.native_group === undefined
     && attempt.child_pid === undefined && attempt.native_stopped === undefined;
+  const gateClosed = attempt.stage === 'launching' && attempt.native_authorized === false
+    && Number.isSafeInteger(attempt.native_group) && attempt.native_group > 1;
   if (!ciOwnerIsGone(attempt.owner) || (!preLaunch && !ciNativeQuiescent(attempt)))
     fail('REPAIR_PUBLICATION_PENDING', 'original CI reservation may still launch or publish');
   const directory = privateDirectory(stateRoot, 'candidates');
@@ -3126,13 +3128,14 @@ function reconcileCiReservation(ledger, stateRoot, key, write) {
   if (!preLaunch && !boundary)
     fail('MISSING_RECEIPT', 'interrupted native CI dispatch has no original boundary reservation');
   if (boundary?.recorded || attempt.receipt_sha256 !== undefined || attempt.stage === 'accepted') {
-    if (preLaunch) fail('CI_PREDECESSOR_INVALID', 'pre-launch CI reservation has a native receipt');
+    if (preLaunch || gateClosed) fail('CI_PREDECESSOR_INVALID', 'pre-launch CI reservation has a native receipt');
     const original = authenticatedReceipt(recorder, attempt.dispatch_id, 'ci-fix');
     if (!ciReceiptMatches(attempt, original)
         || (attempt.receipt_sha256 !== undefined && attempt.receipt_sha256 !== original.digest))
       fail('CI_PREDECESSOR_INVALID', 'interrupted CI receipt differs from the original reservation');
     attempt.receipt_sha256 = original.digest;
   }
+  if (gateClosed) attempt.stage = 'not-spawned';
   attempt.status = 'abandoned';
   write();
 }
@@ -3423,7 +3426,8 @@ function reserveCi(options, scope, dispatchId, observed, runtimeHost, adapter) {
   });
   const update = (facts, custody) => completeCiLineage({ prepared: subject }, dispatchId, { status: 'pending', ...facts },
     stateRoot, key, { launchOwner: owner, ...custody });
-  const begin = group => update({ stage: 'launching', ...(group === undefined ? {} : { native_group: group }) },
+  const begin = group => update({ stage: 'launching',
+    ...(group === undefined ? {} : { native_group: group, native_authorized: false }) },
     { expected: reserved, recheck: readProof() });
   return { boundary, input: { ...input, model: selection.model, effort: selection.effort }, selection, recorder, update, begin };
 }
@@ -4763,6 +4767,9 @@ function createCodexDeliveryHost(options = {}) {
                 onProcessSpawned(pid) {
                   if (!ciNativeStarted) fail('CI_PREDECESSOR_INVALID', 'native spawn has no protected CI reservation');
                   ciDispatch.update({ child_pid: pid });
+                },
+                onProcessAuthorized() {
+                  ciDispatch.update({ native_authorized: true });
                 },
                 onCompleted(completed) {
                   if (ciCompleted) fail('INVALID_RESULT', 'CI repair completed twice');
