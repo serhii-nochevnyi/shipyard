@@ -924,42 +924,66 @@ function testGeneratedRoute(t) {
   assert.equal(fs.existsSync(path.join(f.graph, 'runs')), false, 'ordinary route created an enrolled owner store');
 }
 
+function installApprovalFixture(directory, remote, { boardReads = false } = {}) {
+  write(path.join(directory, 'bin/gh'), `#!/usr/bin/env node
+const assert = require('node:assert/strict'), { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (${boardReads} && args[0] === 'pr' && args[1] === 'list') {
+  console.log('[]');
+  process.exit(0);
+}
+if (${boardReads} && args.slice(0, 4).join(' ') === 'api --method GET repos/example/phase57/pulls') {
+  assert.ok(args.includes('--paginate'));
+  assert.ok(args[args.indexOf('--jq') + 1].endsWith('| @json'));
+  console.log('[]');
+  process.exit(0);
+}
+if (${boardReads} && args[0] === 'api' && args[1] === 'repos/{owner}/{repo}/branches') {
+  process.stdout.write(execFileSync('git', ['-C', ${JSON.stringify(remote)}, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/']));
+  process.exit(0);
+}
+if (${boardReads} && args[0] === 'repo' && args[1] === 'view') {
+  console.log(JSON.stringify({ defaultBranchRef: { name: 'main' }, nameWithOwner: 'example/phase57' }));
+  process.exit(0);
+}
+assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
+const prefix = 'repos/example/phase57';
+let result;
+if (args[3] === prefix) result = { full_name: 'example/phase57', default_branch: 'main' };
+else if (args[3] === prefix + '/rules/branches/main') result = [{ type: 'pull_request' }];
+else {
+  assert.equal(args[3], prefix + '/branches/main');
+  const sha = execFileSync('git', ['-C', ${JSON.stringify(remote)}, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+  result = { name: 'main', protected: true, commit: { sha } };
+}
+console.log(JSON.stringify(result));
+`, 0o755);
+}
+
 function testProductionRefusal(t) {
   const fixture = withPackage(t);
   const f = projectFixture(fixture.directory, fixture.env);
   const installed = installAndVerify(fixture, 'refusal', f.root);
-  const approval = enroll(f, installed.env, installed.scripts,
-    { ...fixture.identity, installed_bundle_sha256: installed.verified.installed_bundle_sha256 });
+  installApprovalFixture(fixture.directory, f.remote);
+  installProcessObservationFixture(fixture.directory, { preferNative: installed.env });
+  const identity = { ...fixture.identity, installed_bundle_sha256: installed.verified.installed_bundle_sha256 };
+  enroll(f, installed.env, installed.scripts, identity);
+  const fallback = installedRoute(installed, f, 'probe');
+  assert.equal(fallback.code, 2);
+  assert.equal(fallback.result.reason, 'cutover_inventory_incompatible');
+  const approval = enroll(f, installed.env, installed.scripts, identity,
+    { pilot: 57 }, { cutover_evidence_path: path.join(fixture.directory, 'absent-native-inventory.json') });
   const file = path.join(f.graph, 'tickets.json');
   const before = fs.readFileSync(file);
   const refs = git(f.root, installed.env, 'show-ref');
   const remoteRefs = git(f.remote, installed.env, 'show-ref');
   const { code, result } = installedRoute(installed, f, 'probe');
-  assert.equal(code, 2);
-  assert.equal(result.kind, 'hold');
-  assert.equal(result.reason, 'github_approval_read_unavailable');
-  assert.equal(result.next_observation, 'verify_authenticated_repository_branch_and_rules');
-  assert.equal(installedRoute(installed, f, 'start').result.reason, 'github_approval_read_unavailable');
-  const capabilities = JSON.parse(checked(process.execPath, ['-e',
-    'console.log(JSON.stringify(require(process.argv[1]).inspectCapabilities()))', path.join(installed.scripts, 'epic-runtime.cjs')],
-  { cwd: f.root, env: installed.env }));
-  assert.equal(capabilities.cutover.state, 'unavailable');
-  assert.equal(capabilities.cutover.blocks_start, true);
-  assert.equal(typeof require(path.join(installed.scripts, 'epic-restart.cjs')).protectedCutover, 'undefined');
-  write(path.join(fixture.directory, 'bin/gh'), `#!/usr/bin/env node
-const endpoint = process.argv[5];
-const responses = {
-  'repos/example/phase57': { full_name: 'example/phase57', default_branch: 'main' },
-  'repos/example/phase57/branches/main': { name: 'main', protected: true, commit: { sha: ${JSON.stringify(approval)} } },
-  'repos/example/phase57/rules/branches/main': [{ type: 'pull_request' }],
-};
-if (!Object.hasOwn(responses, endpoint)) process.exit(91);
-console.log(JSON.stringify(responses[endpoint]));
-`, 0o755);
-  const blocked = installedRoute(installed, f, 'start');
-  assert.equal(blocked.code, 2);
-  assert.equal(blocked.result.capability, 'cutover');
-  assert.equal(blocked.result.reason, capabilities.cutover.reason);
+  assert.equal(code, 0, JSON.stringify(result));
+  assert.equal(result.kind, 'supported');
+  assert.equal(result.capabilities.epic_controller.state, 'proven');
+  assert.equal(result.capabilities.cutover.state, 'unproven');
+  assert.equal(result.capabilities.cutover.reason, 'cutover_requires_native_restart_evidence');
+  assert.equal(installedRoute(installed, f, 'start').result.reason, 'native_restart_evidence_unavailable');
   assert.equal(git(f.root, installed.env, 'rev-parse', 'HEAD'), approval);
   assert.equal(git(f.root, installed.env, 'status', '--porcelain', '--untracked-files=all'), '');
   assert.equal(git(f.root, installed.env, 'show-ref'), refs);
@@ -1228,6 +1252,133 @@ console.log(JSON.stringify(controller.readEffect(owner, process.argv[3]).claim))
   assert.deepEqual(claim.settlement.evidence, { pr: 77, head, ledger: true, reviewers: true });
 }
 
+function testInstalledNativeRestartCustody(t) {
+  const fixture = withPackage(t);
+  const f = projectFixture(fixture.directory, fixture.env);
+  const installed = installAndVerify(fixture, 'native-restart', f.root);
+  const scriptLink = path.join(fixture.directory, 'plugins', 'delivery-pipeline', 'scripts');
+  fs.mkdirSync(path.dirname(scriptLink), { recursive: true });
+  fs.symlinkSync(installed.scripts, scriptLink, 'dir');
+  const testFile = path.join(fixture.directory, 'tests', 'unit', 'epic-restart.test.cjs');
+  write(testFile, fs.readFileSync(path.join(__dirname, 'epic-restart.test.cjs')));
+  const result = checked(process.execPath, ['--test',
+    '--test-name-pattern=enrolled coordinator (activates|takes over)|cutover resumes after the publication window', testFile],
+    { cwd: f.root, env: installed.env, timeout: 45_000 });
+  assert.match(result, /pass 4\b/);
+}
+
+async function testInstalledNativeCliStart(t) {
+  const fixture = withPackage(t);
+  const f = projectFixture(fixture.directory, fixture.env);
+  const installed = installAndVerify(fixture, 'native-cli', f.root);
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const node = path.join(fixture.directory, 'native-node');
+  const preload = path.join(fixture.directory, 'native-test-home.cjs');
+  write(preload, `process.execPath = ${JSON.stringify(node)};
+require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(installed.env.HOME)} });
+`);
+  write(node, `#!/bin/sh\nexec ${quote(process.execPath)} --require ${quote(preload)} "$@"\n`, 0o700);
+  const ssh = path.join(fixture.directory, 'native-ssh');
+  write(ssh, `#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = git@github.com ] || exit 75
+[ "$2" = "git-upload-pack 'example/phase57.git'" ] || exit 75
+exec git upload-pack ${quote(f.remote)}
+`, 0o700);
+  const env = { ...installed.env, GIT_SSH: ssh, GIT_SSH_VARIANT: 'simple' };
+  git(f.root, env, 'remote', 'set-url', 'origin', 'git@github.com:example/phase57.git');
+  installApprovalFixture(fixture.directory, f.remote, { boardReads: true });
+  installProcessObservationFixture(fixture.directory, { preferNative: env });
+  const directory = path.join(env.HOME, '.local', 'state', 'shipyard', 'epic-restart');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, 'phase-57.json');
+  const rollbackFile = path.join(directory, 'phase-57-rollback.json');
+  const identity = { ...fixture.identity, installed_bundle_sha256: installed.verified.installed_bundle_sha256 };
+  const integration = enroll(f, env, installed.scripts, identity, { pilot: 57 },
+    { cutover_evidence_path: file, rollback_evidence_path: rollbackFile, startup_timeout_ms: 20_000, grace_ms: 20_000 });
+  const { digest } = require(path.join(installed.scripts, 'epic-runtime.cjs'));
+  const { ship: { epic_enrollments: { pilot } }, ...policy } = json(f.config);
+  const enrollment = { id: 'pilot', digest: digest({ approval: pilot, branch: 'main', policy }), integration_oid: integration };
+  const snapshot = () => JSON.parse(checked(node, ['-e', `
+const path = require('node:path');
+const [scripts, graph, checkout] = process.argv.slice(1);
+const restart = require(path.join(scripts, 'epic-restart.cjs')).createRestart({ graphDir: graph, phase: 57 });
+let guard;
+try { guard = require(path.join(scripts, 'lock.cjs')).gitGuardStatus(checkout); }
+catch (error) { if (error.code !== 'GIT_CONTROL_BUSY') throw error; }
+process.stdout.write(JSON.stringify({ view: restart.status(), guard }));
+`, installed.scripts, f.graph, f.root], { cwd: f.root, env }));
+  const initial = snapshot();
+  const now = Date.now();
+  const proof = { direction: 'activate', fallback_ingress: 'guarded',
+    approval: { kind: 'live', identity: initial.view.identity, enrollment, approved_at: now,
+      approved_by: pilot.operator, reference: 'disposable offline native CLI', abort_by: pilot.abort_authority },
+    pilot: { tracked: 'pass', ignored: 'pass' }, platforms: { macos: 'quiescent', ci: 'quiescent' },
+    bounds: Object.fromEntries(['idle_poll', 'gsd_rebuild', 'observer', 'quiescence'].map(key => [key, { measured: 1, accepted: 2 }])),
+    deadline_at: now + 30_000, grace_ms: 1000 };
+  writeJson(file, proof);
+  const [, launcher] = deliveryRoutes(fs.readFileSync(installed.skill, 'utf8')).start;
+  const children = [];
+  const launch = (verb = 'start') => {
+    const child = spawn(node, [launcher, verb, '--graph-dir', f.graph, '--phase', '57', '--enrollment-id', 'pilot'],
+      { cwd: f.root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    children.push(child);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    return once(child, 'close').then(([code]) => ({ code, stdout, stderr }));
+  };
+  fixture.cleanup.push(() => {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) kill(child.pid);
+    const current = snapshot().view;
+    const owners = [current.owner?.pid, current.restart?.prior_owner?.pid].filter(Boolean);
+    for (const pid of new Set(owners)) if (pid !== process.pid) kill(-pid);
+  });
+  const requests = [launch(), launch()];
+  const followTransition = (evidenceFile, approval) => {
+    const holds = new Set();
+    return until(`native ${approval.direction}`, () => {
+      const { view, guard } = snapshot();
+      const transition = view.restart;
+      if (transition?.direction !== approval.direction) return false;
+      if (transition.stage === 'complete') return view;
+      for (const hold of transition.holds) holds.add(`${hold.code}: ${hold.message}`);
+      if (!guard) return false;
+      const observed = { intake_closed: true, complete: true, observed_at: Date.now(), processes: [] };
+      const prior = transition.prior_owner;
+      writeJson(evidenceFile, { ...approval, transition: transition.id,
+        epic: { ...observed, ...(prior && { prior_lease: prior.lease_id, prior_epoch: prior.epoch }) },
+        repositories: [{ ...observed, common: guard.common, checkout: f.root, worktrees: [f.root], generation: guard.generation,
+          legacy_lock: guard.lock?.identity ?? null }] });
+      return false;
+    }, 15_000).catch(error => { throw new Error(`${error.message}: ${[...holds].join('\n')}`, { cause: error }); });
+  };
+  const response = ({ code, stdout, stderr }) => {
+    assert.equal(code, 0, stdout + stderr);
+    return JSON.parse(stdout);
+  };
+  const active = await followTransition(file, proof);
+  const clients = (await Promise.all(requests)).map(response);
+  assert.deepEqual(clients.map(row => row.kind).sort(), ['attached', 'started']);
+  assert.ok(clients.every(row => row.owner.pid === active.owner.pid));
+
+  enroll(f, env, installed.scripts, identity, {});
+  const stopped = await until('withdrawn native owner exits with intake closed', () => {
+    const { view } = snapshot();
+    return view.mode === 'rollback' && absent(-active.owner.pid) && view;
+  }, 7000);
+  assert.equal(stopped.restart.id, active.restart.id, 'missing evidence left rollback closed before submitting a native transition');
+  assert.equal(stopped.checkpoint.recovery.coordinator.intake, false);
+  const withdrawal = stopped.checkpoint.recovery.rollback_authority;
+  const rollbackProof = { ...proof, direction: 'rollback', deadline_at: withdrawal.deadline };
+  writeJson(rollbackFile, rollbackProof);
+  const resumed = launch('resume');
+  const restored = await followTransition(rollbackFile, rollbackProof);
+  assert.equal(restored.mode, 'legacy');
+  assert.equal(restored.owner.epoch, active.owner.epoch + 1);
+  assert.equal(response(await resumed).kind, 'withdrawn');
+  assert.equal(response(await launch('resume')).kind, 'withdrawn');
+}
+
 function compatibleCutoverFixture() {
   const digest = value => require('./epic-runtime.cjs').digest(value);
   const directoryFor = graph => path.resolve(graph, '../../..');
@@ -1352,7 +1503,16 @@ module.exports = { ...module.exports, ...require('./cutover-fixture.cjs').${fixt
   fixture.identity = { ...fixture.identity, ...packageIdentity(fixture.packageDir) };
 }
 
-function installProcessObservationFixture(directory) {
+function installProcessObservationFixture(directory, { preferNative } = {}) {
+  if (preferNative) {
+    const probe = spawnSync('ps', ['-p', String(process.pid), '-o', 'pid=', '-o', 'pgid=', '-o', 'lstart='],
+      { env: preferNative, encoding: 'utf8' });
+    if (!['EPERM', 'EACCES'].includes(probe.error?.code)) {
+      assert.ifError(probe.error);
+      assert.equal(probe.status, 0, probe.stderr);
+      return;
+    }
+  }
   write(path.join(directory, 'bin/ps'), `#!/usr/bin/env node
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
 const { randomUUID } = require('node:crypto');
@@ -1384,21 +1544,7 @@ async function installedProtectedCutover(t, interrupted) {
   const approved = enroll(f, installed.env, installed.scripts,
     { ...fixture.identity, installed_bundle_sha256: installed.verified.installed_bundle_sha256 }, { pilot: 57 }, { grace_ms: 8000 });
   installProcessObservationFixture(fixture.directory);
-  write(path.join(fixture.directory, 'bin/gh'), `#!/usr/bin/env node
-const assert = require('node:assert/strict'), { execFileSync } = require('node:child_process');
-const args = process.argv.slice(2);
-assert.deepEqual(args.slice(0, 3), ['api', '--hostname', 'github.com']);
-const prefix = 'repos/example/phase57';
-let result;
-if (args[3] === prefix) result = { full_name: 'example/phase57', default_branch: 'main' };
-else if (args[3] === prefix + '/rules/branches/main') result = [{ type: 'pull_request' }];
-else {
-  assert.equal(args[3], prefix + '/branches/main');
-  const sha = execFileSync('git', ['-C', ${JSON.stringify(f.remote)}, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
-  result = { name: 'main', protected: true, commit: { sha } };
-}
-console.log(JSON.stringify(result));
-`, 0o755);
+  installApprovalFixture(fixture.directory, f.remote);
   const call = (verb, phase) => installedRoute(installed, f, verb, phase);
   const owner = () => readOptional(ownerFile(fixture.directory, 57));
   fixture.cleanup.push(() => { if (owner()?.owner?.pid) kill(-owner().owner.pid); });
@@ -1748,7 +1894,9 @@ function testDifferentCandidate(t) {
 
 const CASES = [
   ['generated installed skill preserves ordinary delivery with enrollment disabled by default', testGeneratedRoute],
-  ['actual installed enrolled probe refuses absent production capabilities without mutations', testProductionRefusal],
+  ['actual installed enrolled route requires private native restart evidence without mutations', testProductionRefusal],
+  ['installed native restart grants and recovers the actual scoped owner and rollback lease', testInstalledNativeRestartCustody],
+  ['installed production CLI shares the native lease and resumes withdrawal', testInstalledNativeCliStart],
   ['installed protected aggregate dispatcher fences either moved commit and creates one exact draft', testInstalledAggregatePins],
   ['installed protected publication adopts the original receipt and reconciles a lost draft acknowledgement', testInstalledRecoveredPublication],
   ['installed production cutover requires protected evidence and supports takeover and rollback', testInstalledProtectedCutover],

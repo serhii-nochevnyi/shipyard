@@ -771,6 +771,17 @@ same protected process. Intake closes at withdrawal or expiry. Existing
 controller fences stay in place while already-authorized attempts settle or
 an exact hold is visible.
 
+For native restart, the protected entry names an absolute
+`cutover_evidence_path` in the host operator's private
+`~/.local/state/shipyard/epic-restart/` directory. The directory is mode `0700`
+and the evidence is a regular JSON file belonging to that operator with mode
+`0600`. The evidence binds the direction, enrollment ID and digest, integration
+OID, and original approval deadline. After the worker requests a transition,
+refresh the inventory for that transition and the current Git guard generation.
+A separate `rollback_evidence_path` may be recorded for withdrawal. Resume a
+recorded rollback with the original approval after its previous worker exits
+and while its original grace window remains open.
+
 Report the proof state for the epic owner and cutover, native executor, Step 4
 guard consumer, linked receipts, scoped publication and reconciliation, open
 PR repair and rerun, head-pinned merge and child retarget, aggregate review
