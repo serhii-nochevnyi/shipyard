@@ -351,6 +351,7 @@ function fixtureMain(dir) {
   function scenario() { return JSON.parse(fs.readFileSync(path.join(dir, 'scenario.json'))); }
   function remote(endpoint) {
     const remote = JSON.parse(fs.readFileSync(path.join(dir, 'remote.json')));
+    if (remote.unavailable) throw new Error('fixture GitHub outage');
     if (endpoint === 'repos/example/project') return { full_name: 'example/project', default_branch: remote.defaultBranch };
     const route = /^repos\/example\/project\/(branches|rules\/branches)\/(.+)$/.exec(endpoint);
     if (!route) throw new Error('unexpected remote read');
@@ -713,6 +714,11 @@ function fixtureMain(dir) {
 
   return coordinator.cli(process.argv.slice(2), {
     entry: process.argv[1], github: remote, installedIdentity: () => installed, controller, runtime: runtimeAt, identifyProcess,
+    fetchIntegration(root, commit) {
+      execFileSync('git', ['-C', root, 'fetch', '-q', '--no-tags', path.join(dir, 'upstream'),
+        '+refs/heads/main:refs/remotes/upstream/main'], { stdio: 'ignore', timeout: 30_000 });
+      fs.writeFileSync(path.join(dir, 'fetched-' + commit), '');
+    },
   });
 }
 
@@ -1383,6 +1389,275 @@ if (require.main === module) {
     assert.equal(publishCalls, 1);
   });
 
+  function executorPublication(t) {
+    const f = fixture(t);
+    t.mock.method(os, 'homedir', () => f.dir);
+    const graphFile = path.join(f.graph, 'tickets.json');
+    const graph = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
+    const ticket = 'T-57-01';
+    const declared = graph.tickets[ticket];
+    declared.plan = '.planning/fixture-plan.md';
+    declared.title = 'Fixture publication';
+    fs.mkdirSync(path.join(f.root, 'plugins/delivery-pipeline/.claude-plugin'), { recursive: true });
+    write(path.join(f.root, 'plugins/delivery-pipeline/.claude-plugin/plugin.json'), { name: 'shipyard' });
+    fs.writeFileSync(path.join(f.root, declared.plan), 'Fixture PLAN\n');
+    write(graphFile, graph);
+    const base = f.commit({ git: { base_branch: 'main' }, ship: { epic_enrollments: { pilot: f.grant(57) } } });
+    f.remoteAt(base);
+    const baseRef = 'refs/remotes/origin/main';
+    git(f.root, 'update-ref', baseRef, base);
+    const info = coordinator.resolveScope(f.graph, 57);
+    const repository = 'github:' + info.repository;
+    const identity = { repository: info.common, graph_dir: f.graph, phase: 57 };
+    const worktree = path.join(f.dir, 'executor');
+    const receiptStore = path.join(f.dir, 'receipts');
+    const recorder = createDurableRecorder(receiptStore);
+    const attempts = {}, records = {}, outcomes = {}, state = {}, actionable = {};
+    const adapter = scopedAdapter(f, info, state, actionable, attempts, 0);
+    const pr = 710;
+    const counts = { launches: 0, publications: 0 };
+    let artifact, head;
+    const claimFor = claim => ({ kind: 'successor', attempt: claim, ticket, epoch: 0, status: 'pending', repository,
+      plan: runtime.digest(fs.readFileSync(path.join(f.root, declared.plan))), digest: sha('d'), policy: sha('e') });
+    function prepare(entry) {
+      if (!fs.existsSync(worktree)) git(f.root, 'worktree', 'add', '-b', declared.branch, worktree, base);
+      return Object.assign(entry, { status: 'prepared', runtime: 'codex', fingerprint: sha('7'), worktree, head: base,
+        branch: 'refs/heads/' + declared.branch, base: { base: 'main', oid: base, ref: baseRef },
+        checkout: { common: info.common, repository } });
+    }
+    function settle(entry, outcome) {
+      const dispatch = 'dd-' + randomUUID();
+      Object.assign(entry, { status: 'settled', dispatched: 'linked', dispatch_id: dispatch, dispatcher_pid: 4321, detached_pid: 1234 });
+      const effect = { intent_id: entry.attempt, identity, epoch: 0, fingerprint: entry.fingerprint, status: 'settled' };
+      if (outcome === 'released') {
+        effect.settlement = { disposition: 'not_applied', evidence: { receipt_digest: runtime.digest(entry) } };
+      } else {
+        const nativeId = 'native-' + entry.attempt;
+        const link = { attempt: entry.attempt, epoch: 0, graph_dir: f.graph, ticket, runtime: 'codex', role: 'executor',
+          dispatch_id: nativeId, controller_dispatch_id: dispatch, capacity_id: entry.attempt, fingerprint: entry.fingerprint };
+        const record = records[nativeId] = { ...fixtureReceipt(recorder, 'executor', nativeId, ticket), epic: link,
+          run_id: 'run-' + entry.attempt };
+        if (outcome === 'committed' && !artifact) {
+          git(worktree, 'commit', '--allow-empty', '-m', 'completed executor fixture');
+          head = git(worktree, 'rev-parse', 'HEAD');
+          fs.writeFileSync(path.join(worktree, artifacts.PR_BODY_NAME), `Ticket: ${ticket}\n\nFixture handback\n`);
+          fs.writeFileSync(path.join(worktree, artifacts.EVIDENCE_NAME), 'Fixture executor evidence\n');
+          artifact = artifacts.seal({ role: 'executor', ticket, base: baseRef, recorder, dispatchId: nativeId,
+            worktreePath: worktree, result: { id: ticket, status: 'committed', blocking_count: 0 } });
+        }
+        entry.native_dispatch = { dispatch_id: nativeId, spawn_started: true, quiescent: true, receipt_store: receiptStore,
+          receipt_digest: runtime.digest(record), ...(outcome === 'committed' && { result_digest: runtime.digest(artifact) }) };
+        outcomes[dispatch] = { nativeId, outcome, run_id: record.run_id };
+        effect.settlement = { disposition: 'applied', evidence: { receipt_digest: entry.native_dispatch.receipt_digest } };
+      }
+      adapter.effects[entry.attempt] = { local: effect, claim: { ...effect } };
+      return entry;
+    }
+    function settlePublication(claim) {
+      const entry = attempts[claim];
+      const intent = 'publish-' + claim;
+      const effect = { intent_id: intent, identity, epoch: 0, lease_id: 'current-owner', owner_id: 'current', fingerprint: sha('1'),
+        status: 'settled', settlement: { disposition: 'applied', evidence: { pr, head, ledger: true, reviewers: true } },
+        operation: { action: 'ticket-publish', head, base, branch: entry.branch, details: { ticket, attempt: claim,
+          initial_head: head, initial_ref: entry.branch, base_oid: base, base: 'main', graph_dir: f.graph, common: info.common,
+          repo: info.repository, worktree, dispatch_id: entry.native_dispatch.dispatch_id, boundary_store: receiptStore,
+          owner_epoch: 0, artifact: artifact.artifact_ref, artifact_digest: artifact.artifact_digest } } };
+      adapter.checkpoint.intents[intent] = effect;
+      adapter.effects[intent] = { local: effect, claim: { ...effect, fingerprint: sha('2'), original_fingerprint: sha('1'),
+        progress: { pr, head, ledger: true, reinit: 'complete' } } };
+    }
+    Object.assign(adapter.seams, {
+      publish: true,
+      boundary: { createDurableRecorder(store) {
+        assert.equal(store, receiptStore);
+        return { getVerifiedRecord: id => records[id] ?? null, getReservation: id => records[id] && { epic: records[id].epic } };
+      } },
+      dispatcher: {
+        statusOnce(id) {
+          const { nativeId, outcome, run_id } = outcomes[id];
+          const committed = outcome === 'committed';
+          return { dispatch_id: id, status: committed ? 'exited-ok' : 'exited-failed', role: 'executor', runtime: 'codex', ticket,
+            boundary_store: receiptStore, run_id, boundary_dispatch_id: nativeId,
+            result: committed ? { status: 'committed', artifact } : { status: 'failed' } };
+        },
+        launch() { assert.fail('the fixture did not expect an executor launch'); },
+        publish(argv, options) {
+          assert.equal(options.cwd, worktree);
+          counts.publications++;
+          settlePublication(argv[argv.indexOf('--claim') + 1]);
+        },
+      },
+      artifacts: { validate: input => artifacts.validate({ ...input, recorder }) },
+      readRemote(_scope, endpoint) {
+        if (endpoint.startsWith('branches/')) {
+          assert.equal(endpoint, 'branches/main');
+          return { name: 'main', commit: { sha: base } };
+        }
+        assert.equal(endpoint, 'pulls/' + pr);
+        const repo = { full_name: info.repository };
+        return { number: pr, state: 'open', head: { ref: declared.branch, sha: head, repo }, base: { ref: 'main', sha: base, repo } };
+      },
+    });
+    return { f, info, ticket, declared, base, worktree, attempts, state, actionable, adapter, counts, claimFor, prepare, settle,
+      head: () => head };
+  }
+
+  test('a committed executor whose branch is absent from the remote is published once and not launched again', async t => {
+    const fx = executorPublication(t);
+    const { f, info, ticket, attempts, state, actionable, adapter, counts } = fx;
+    const bin = path.join(f.dir, 'sync-bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'gh'), [
+      '#!/bin/sh',
+      'case "$1 $2" in',
+      '  "pr list") echo "[]";;',
+      '  "api "*) case "$2" in */branches) printf "main\\n";; *) exit 1;; esac;;',
+      '  *) exit 1;;',
+      'esac', '',
+    ].join('\n'), { mode: 0o700 });
+    const { runScopedStateSync } = require(path.join(scripts, 'state-sync.cjs'));
+    async function refresh() {
+      const previous = { PATH: process.env.PATH, HOME: process.env.HOME };
+      Object.assign(process.env, { PATH: bin + path.delimiter + previous.PATH, HOME: f.dir });
+      let result;
+      try { result = await runScopedStateSync(f.graph, ['--graph', f.graph], Date.now() + 120_000); }
+      finally { Object.assign(process.env, previous); }
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const board = JSON.parse(fs.readFileSync(path.join(f.graph, 'delivery-state.json'), 'utf8'));
+      const front = JSON.parse(fs.readFileSync(path.join(f.graph, 'delivery-front.json'), 'utf8'));
+      for (const id of info.members) state[id] = { ...board[id], base_oid: fx.base };
+      Object.assign(actionable, front.actionable);
+      return board[ticket];
+    }
+    Object.assign(adapter.seams, { executor: true, admission: {
+      scopedFront: () => ({ candidates: actionable.execute.filter(id => !Object.values(attempts)
+        .some(entry => entry.ticket === id && entry.status !== 'settled')) }),
+      trackerChallenge(input) {
+        const claim = input.claim || 'successor-' + randomUUID();
+        attempts[claim] ??= fx.claimFor(claim);
+        return { claim, stage: input.stage, tracker_required: false, challenge: 'nonce-' + input.stage,
+          expires_at: Date.now() + 60_000 };
+      },
+      prepare(input) {
+        const entry = fx.prepare(attempts[input.claim]);
+        entry.status = 'setup';
+        return { claim: input.claim, graph_dir: f.graph, worktree: fx.worktree, base: entry.base };
+      },
+      confirmSetup(input) {
+        const entry = attempts[input.claim];
+        entry.status = 'prepared';
+        return { claim: input.claim, graph_dir: f.graph, worktree: fx.worktree, base: entry.base, status: 'prepared' };
+      },
+    } });
+    adapter.seams.dispatcher.launch = (argv, options) => {
+      assert.equal(options.cwd, fx.worktree);
+      counts.launches++;
+      return { dispatch_id: fx.settle(attempts[argv[argv.indexOf('--claim') + 1]], 'committed').dispatch_id };
+    };
+
+    const before = await refresh();
+    assert.deepEqual([before.status, before.pr], ['pending', null]);
+    assert.ok(actionable.execute.includes(ticket));
+    const launched = await adapter.iterate();
+    assert.equal(launched.kind, 'effect_requested', JSON.stringify(launched));
+    assert.equal(launched.action.kind, 'launch_successor');
+
+    const after = await refresh();
+    assert.deepEqual([after.status, after.pr], ['pending', null]);
+    assert.ok(actionable.execute.includes(ticket));
+    assert.deepEqual(actionable.publish, []);
+    const published = await adapter.iterate();
+    assert.equal(published.kind, 'effect_requested', JSON.stringify(published));
+    assert.equal(published.action.kind, 'publish');
+    assert.deepEqual([published.action.head, published.action.base, published.action.base_ref], [fx.head(), fx.base, 'main']);
+    assert.deepEqual(counts, { launches: 1, publications: 1 });
+  });
+
+  for (const prior of ['released', 'failed']) {
+    test('publication selects the one committed retry after a ' + prior + ' executor attempt in the same epoch', async t => {
+      const fx = executorPublication(t);
+      const { ticket, declared, attempts, state, actionable, adapter, counts } = fx;
+      state[ticket] = { status: 'branched', branch: declared.branch, base: 'main', base_oid: fx.base };
+      actionable.publish = [ticket];
+      const first = 'successor-' + randomUUID(), retry = 'successor-' + randomUUID();
+      attempts[first] = fx.settle(fx.prepare(fx.claimFor(first)), prior);
+      attempts[retry] = fx.settle(fx.prepare(fx.claimFor(retry)), 'committed');
+      const duplicate = 'successor-' + randomUUID();
+      attempts[duplicate] = fx.settle(fx.prepare(fx.claimFor(duplicate)), 'committed');
+      assert.equal((await adapter.iterate()).reason, 'publication_artifact_unverified');
+      delete attempts[duplicate];
+      const published = await adapter.iterate();
+      assert.equal(published.kind, 'effect_requested', JSON.stringify(published));
+      assert.equal(published.action.attempt.attempt_id, retry);
+      assert.equal(published.action.head, fx.head());
+      assert.deepEqual(counts, { launches: 0, publications: 1 });
+    });
+  }
+
+  test('approval monitor pauses on unreadable approval, fetches a missing integration commit and withdraws on denial', () => {
+    let clock = 0, response = null;
+    const fetched = [];
+    const monitor = coordinator.approvalMonitor({ read: () => response, fetch: commit => fetched.push(commit),
+      windowMs: 1000, now: () => clock });
+    assert.equal(monitor(1).kind, 'current');
+    response = { reason: 'github_approval_read_unavailable' };
+    assert.equal(monitor(1).kind, 'unreadable');
+    clock = 999;
+    assert.equal(monitor(1).kind, 'unreadable');
+    response = null;
+    assert.equal(monitor(1).kind, 'current');
+    clock = 2000;
+    response = { reason: 'integration_object_missing', oid: oid('a') };
+    assert.deepEqual(monitor(1), { kind: 'unreadable', denied: response, fetched: true });
+    assert.deepEqual(fetched, [oid('a')]);
+    clock = 3000;
+    assert.equal(monitor(1).kind, 'withdrawn');
+    for (const reason of ['approval_withdrawn', 'approval_expired', 'approval_moved', 'integration_unprotected']) {
+      const denial = coordinator.approvalMonitor({ read: () => ({ reason }), fetch: () => assert.fail('fetched on denial'),
+        windowMs: 1000, now: () => 0 });
+      assert.equal(denial(1).kind, 'withdrawn', reason);
+    }
+  });
+
+  test('a running owner pauses intake on unreadable approval, fetches an advanced commit and rolls back only on withdrawal', async t => {
+    const f = fixture(t);
+    const head = f.approve({ pilot: f.grant(57, { retry_timeout_ms: 240_000, grace_ms: 120_000 }), other: f.grant(58) });
+    const bound = 120_000;
+    const observe = condition => until(() => {
+      const row = readState(f.dir, 57);
+      return row?.checkpoint?.recovery?.coordinator && condition(row) && row;
+    }, bound);
+    const coordinatorOf = row => row.checkpoint.recovery.coordinator;
+    const started = await call(f, 'start');
+    assert.equal(started.kind, 'started', JSON.stringify(started));
+    await observe(row => coordinatorOf(row).intake === true);
+
+    f.remoteAt(head, { unavailable: true });
+    const paused = await observe(row => coordinatorOf(row).outcome?.reason === 'github_approval_read_unavailable');
+    assert.equal(coordinatorOf(paused).intake, false);
+    assert.equal(paused.mode, 'active');
+    assert.equal(paused.checkpoint.recovery.rollback_authority, undefined);
+    f.remoteAt(head);
+    await observe(row => coordinatorOf(row).intake === true);
+
+    const upstream = path.join(f.dir, 'upstream');
+    execFileSync('git', ['clone', '-q', f.root, upstream], { stdio: 'ignore' });
+    git(upstream, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false',
+      'commit', '--allow-empty', '-m', 'advanced integration');
+    const advanced = git(upstream, 'rev-parse', 'HEAD');
+    assert.throws(() => git(f.root, 'cat-file', '-e', advanced + '^{commit}'));
+    f.remoteAt(advanced);
+    const resumed = await observe(row => coordinatorOf(row).intake === true && coordinatorOf(row).integration_oid === advanced);
+    assert.equal(resumed.mode, 'active');
+    assert.equal(resumed.checkpoint.recovery.rollback_authority, undefined);
+    assert.ok(fs.existsSync(path.join(f.dir, 'fetched-' + advanced)));
+
+    f.approve({ other: f.grant(58) });
+    const withdrawn = await observe(row => row.mode === 'legacy');
+    assert.deepEqual([coordinatorOf(withdrawn).outcome.kind, coordinatorOf(withdrawn).outcome.reason],
+      ['withdrawn', 'approval_withdrawn']);
+  });
+
   for (const moved of [false, true]) {
     test('production guard routes ' + (moved ? 'a base-moved PR' : 'green finalization') + ' through Step 4', async t => {
       const f = fixture(t);
@@ -1530,7 +1805,7 @@ if (require.main === module) {
     assert.deepEqual(calls, ['claim']);
   });
 
-  for (const interruptedStage of ['pending', 'prepared', 'outer_no_spawn', 'linked']) {
+  for (const interruptedStage of ['pending', 'claimed', 'setup', 'prepared', 'outer_no_spawn', 'native_no_spawn', 'linked']) {
     test('production runtime recovers the original ' + interruptedStage + ' successor after takeover', async t => {
       const f = fixture(t);
       const info = coordinator.resolveScope(f.graph, 57);
@@ -1603,7 +1878,8 @@ if (require.main === module) {
           }])), front: { actionable: {} },
         }) },
         tracker: issue => {
-          if (interruptedStage === 'pending' || (interruptedStage === 'prepared' && trackerStage === 'native')) {
+          if (interruptedStage === 'pending' || (interruptedStage === 'prepared' && trackerStage === 'native')
+              || (interruptedStage === 'setup' && trackerStage === 'setup')) {
             throw new Error('coordinator interrupted before dispatch');
           }
           return { authenticated: true, issue, status: 'Ready', assignee: null, checked_at: Date.now() };
@@ -1635,6 +1911,11 @@ if (require.main === module) {
               fingerprint, worktree: pickup, checkout: { repository, common: info.common, root: f.root } });
             capacity.set(claim, { attempt: claim, phase: 57, fingerprint });
             heldCapacity = true;
+            if (interruptedStage === 'claimed') {
+              attempts[claim].status = 'claimed';
+              delete attempts[claim].head;
+              throw new Error('coordinator interrupted while creating the worktree');
+            }
             return { claim, graph_dir: graphDir, worktree: pickup, base };
           },
           confirmSetup(input, options) {
@@ -1682,12 +1963,13 @@ if (require.main === module) {
           },
           launch(argv, options) {
             checkBinding(options);
-            assert.ok(['linked', 'outer_no_spawn'].includes(interruptedStage));
+            assert.ok(['linked', 'outer_no_spawn', 'native_no_spawn'].includes(interruptedStage));
             assert.equal(argv.at(-1), claim);
             launchCount++;
-            Object.assign(attempts[claim], { status: interruptedStage === 'linked' ? 'native' : 'prepared', dispatch_id: dispatch,
+            const native = interruptedStage !== 'outer_no_spawn';
+            Object.assign(attempts[claim], { status: native ? 'native' : 'prepared', dispatch_id: dispatch,
               dispatched: 'linked', detached_pid: 2147483647,
-              ...(interruptedStage === 'linked' && { native_dispatch: { dispatch_id: 'native-1', run_id: 'first-run' } }) });
+              ...(native && { native_dispatch: { dispatch_id: 'native-1', run_id: 'first-run' } }) });
             record.epic.fingerprint = attempts[claim].fingerprint;
             return { dispatch_id: dispatch };
           },
@@ -1699,6 +1981,13 @@ if (require.main === module) {
             linkedCalls++;
             if (disposition === 'unknown') throw new Error('native group is live');
             attempts[claim].status = 'settled';
+            if (attempts[claim].native_dispatch.spawn_started !== true) {
+              Object.assign(effects.claim, { status: 'settled', settlement: { disposition: 'not_applied',
+                evidence: { receipt_digest: runtime.digest({ ...attempts[claim], status: 'native' }) } } });
+              capacity.delete(claim);
+              heldCapacity = false;
+              return;
+            }
             Object.assign(attempts[claim].native_dispatch, { quiescent: true, receipt_store: 'fixture-store',
               receipt_digest: runtime.digest(record) });
             Object.assign(effects.claim, { status: 'settled', settlement: { disposition: 'applied' } });
@@ -1718,22 +2007,24 @@ if (require.main === module) {
       }
 
       const first = await iterate(production());
-      assert.equal(first.kind, ['linked', 'outer_no_spawn'].includes(interruptedStage) ? 'effect_requested' : 'hold');
+      const launched = ['linked', 'outer_no_spawn', 'native_no_spawn'].includes(interruptedStage);
+      assert.equal(first.kind, launched ? 'effect_requested' : 'hold');
       const originalReceipt = runtime.digest(record);
       let retained = structuredClone(attempts[claim]);
-      assert.equal(retained.status, interruptedStage === 'linked' ? 'native' : interruptedStage === 'pending' ? 'pending' : 'prepared');
+      assert.equal(retained.status, ['linked', 'native_no_spawn'].includes(interruptedStage) ? 'native'
+        : ['pending', 'claimed', 'setup'].includes(interruptedStage) ? interruptedStage : 'prepared');
       Object.assign(row.owner, { epoch: 1, lease_id: 'next-lease', owner_id: 'next-owner',
         reconciliation: { epoch: 0, lease_id: 'first-lease' } });
       const resumed = production();
       if (interruptedStage === 'linked') {
         assert.equal((await iterate(resumed)).reason, 'linked_native_disposition_unverified');
-        assert.equal(linkedCalls, 0);
+        assert.equal(linkedCalls, 1);
         assert.deepEqual(attempts[claim], retained);
         attempts[claim].native_dispatch.spawn_started = true;
         retained = structuredClone(attempts[claim]);
       }
       const unknown = await iterate(resumed);
-      assert.equal(unknown.reason, interruptedStage === 'linked'
+      assert.equal(unknown.reason, ['linked', 'native_no_spawn'].includes(interruptedStage)
         ? 'linked_native_disposition_unverified' : interruptedStage === 'outer_no_spawn'
           ? 'outer_dispatch_disposition_unverified' : 'pre_dispatch_disposition_unverified');
       assert.deepEqual(attempts[claim], retained);
@@ -1780,11 +2071,21 @@ if (require.main === module) {
       if (interruptedStage === 'linked') {
         assert.equal(launchCount, 1);
         assert.equal(releaseCalls, 0);
-        assert.equal(linkedCalls, 2);
+        assert.equal(linkedCalls, 3);
         assert.equal(verified.progress.kind, 'reused');
         assert.equal(verified.progress.lineage.dispatch_id, dispatch);
         assert.equal(verified.progress.lineage.receipt_id, originalReceipt);
         assert.equal(attempts[claim].native_dispatch.receipt_digest, originalReceipt);
+      } else if (interruptedStage === 'native_no_spawn') {
+        assert.equal(verified.reason, 'native_dispatch_claim_released');
+        assert.equal(verified.progress.kind, 'released');
+        assert.equal(verified.progress.lineage.dispatch_id, dispatch);
+        assert.equal(verified.progress.lineage.native_dispatch_id, null);
+        assert.equal(launchCount, 1);
+        assert.equal(releaseCalls, 0);
+        assert.equal(linkedCalls, 2);
+        assert.equal(effects.claim.settlement.disposition, 'not_applied');
+        assert.deepEqual([...capacity.values()], [foreignReservation]);
       } else if (interruptedStage === 'outer_no_spawn') {
         assert.equal(verified.reason, 'outer_dispatch_claim_released');
         assert.equal(verified.progress.lineage.dispatch_id, dispatch);

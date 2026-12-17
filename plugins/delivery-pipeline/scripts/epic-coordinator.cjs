@@ -18,6 +18,10 @@ const MAX_LEASE_MS = 15 * 60_000;
 const AUTHORITY_TIMEOUT_MS = 15_000;
 const OWNER_PREFIX = 'epic-coordinator-v1-';
 const PROCESS_OWNER = /^epic-coordinator-v1-([1-9][0-9]*)-([a-f0-9]{64})$/;
+const APPROVAL_DENIALS = new Set(['approval_withdrawn', 'approval_expired', 'approval_scope_mismatch', 'approval_invalid',
+  'approval_moved', 'approval_policy_mismatch', 'approval_installation_mismatch', 'integration_unprotected',
+  'integration_override_invalid', 'github_repository_mismatch', 'controller_membership_mismatch', 'graph_repository_mismatch',
+  'canonical_graph_required']);
 
 const { object, digest, readRegular, hold, refusal } = runtime;
 const safeId = value => typeof value === 'string' && ID.test(value)
@@ -114,7 +118,7 @@ function configAt(root, oid, deadline) {
   let resolved;
   try { resolved = read(['rev-parse', '--verify', oid + '^{commit}']).trimEnd(); }
   catch {
-    throw refusal('protected_approval', 'integration_object_missing', 'refresh_canonical_ref_in_delivery_preflight');
+    throw refusal('protected_approval', 'integration_object_missing', 'refresh_canonical_ref_in_delivery_preflight', { oid });
   }
   if (resolved !== oid) throw refusal('protected_approval', 'integration_commit_mismatch', 'refresh_canonical_ref_in_delivery_preflight');
   try {
@@ -172,6 +176,29 @@ function readProtectedConfig(info, readRemote, deadline) {
     throw refusal('protected_approval', 'integration_ref_moved', 'reread_protected_approval');
   }
   return { branch, integrationOid, config };
+}
+
+function fetchIntegration(root, oid, deadline) {
+  if (!OID.test(oid || '')) throw new Error('integration object');
+  git(root, ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', oid], deadline);
+}
+
+function approvalMonitor({ read, fetch, windowMs, now = Date.now }) {
+  let unreadableSince = null;
+  return deadline => {
+    const denied = read(deadline);
+    if (!denied) {
+      unreadableSince = null;
+      return { kind: 'current' };
+    }
+    unreadableSince ??= now();
+    if (APPROVAL_DENIALS.has(denied.reason) || now() - unreadableSince >= windowMs) return { kind: 'withdrawn', denied };
+    if (denied.reason !== 'integration_object_missing') return { kind: 'unreadable', denied };
+    try {
+      fetch(denied.oid, deadline);
+      return { kind: 'unreadable', denied, fetched: true };
+    } catch { return { kind: 'unreadable', denied, fetched: false }; }
+  };
 }
 
 function effectivePolicy(config) {
@@ -652,6 +679,7 @@ async function worker(request, info, grant, dependencies) {
 
     let stoppedAt = null;
     let approvalHold = null;
+    let approvalPaused = null;
     const closeIntake = denied => {
       stoppedAt = Date.now();
       approvalHold = denied;
@@ -660,13 +688,18 @@ async function worker(request, info, grant, dependencies) {
         ...(native && { native_restart: true }) };
       renewal(denied, false, Boolean(native));
     };
+    const observeApproval = approvalMonitor({ read: readCurrentApproval, windowMs: limits.retry_timeout_ms,
+      fetch: (oid, until) => dependencies.fetchIntegration(info.root, oid, until) });
+    const checkApproval = deadline => {
+      const observed = observeApproval(deadline);
+      approvalPaused = observed.kind === 'unreadable' ? observed.denied : null;
+      if (observed.kind === 'withdrawn') closeIntake(observed.denied);
+      return observed.kind === 'current';
+    };
     let wakeCursor = null;
     while (true) {
       const now = Date.now();
-      if (stoppedAt === null) {
-        const denied = readCurrentApproval(now + AUTHORITY_TIMEOUT_MS);
-        if (denied) closeIntake(denied);
-      }
+      if (stoppedAt === null) checkApproval(now + AUTHORITY_TIMEOUT_MS);
       const deadline = Math.min(Date.now() + limits.retry_timeout_ms,
         stoppedAt === null ? limits.expires_at : stoppedAt + limits.grace_ms);
       if (deadline <= Date.now()) {
@@ -679,17 +712,14 @@ async function worker(request, info, grant, dependencies) {
         return hold('cutover', 'native_rollback_requested', 'resume_after_predecessor_exits');
       }
       const loop = actual.iteration({
-        binding, deadline, intake: stoppedAt === null,
+        binding, deadline, intake: stoppedAt === null && !approvalPaused,
         authorizeNew: () => {
-          if (stoppedAt !== null || !intake) return false;
-          const denied = readCurrentApproval(Math.min(deadline, Date.now() + AUTHORITY_TIMEOUT_MS));
-          if (!denied) return true;
-          closeIntake(denied);
-          return false;
+          if (stoppedAt !== null || approvalPaused || !intake) return false;
+          return checkApproval(Math.min(deadline, Date.now() + AUTHORITY_TIMEOUT_MS));
         },
       });
       const snapshotHold = await loop.prepare();
-      intake = stoppedAt === null && !snapshotHold;
+      intake = stoppedAt === null && !approvalPaused && !snapshotHold;
       const outcome = snapshotHold || loop.outcome(await runIteration({ kind: 'epic', scope, epoch,
         deadline, poll_ms: limits.poll_ms, wakes: loop.wakes }, loop.ports));
       if (stoppedAt !== null) {
@@ -704,7 +734,7 @@ async function worker(request, info, grant, dependencies) {
         }
         renewal(settlement?.hold || outcome || approvalHold);
       } else {
-        renewal(outcome);
+        renewal(approvalPaused || outcome);
         if (outcome.kind === 'complete') return outcome;
       }
       wakeCursor = loop.cursor ?? wakeCursor;
@@ -802,7 +832,7 @@ async function client(request, info, grant, dependencies, controller) {
 async function main(argv, options = {}) {
   const dependencies = {
     github, installedIdentity: runtime.installedIdentity, controller: runtime.controllerFor,
-    runtime: runtime.productionRuntime, identifyProcess: processIdentity, entry: __filename, ...options,
+    runtime: runtime.productionRuntime, identifyProcess: processIdentity, entry: __filename, fetchIntegration, ...options,
   };
   let info;
   let request;
@@ -853,5 +883,5 @@ async function cli(argv, options) {
   process.exitCode = value.kind === 'hold' ? 2 : 0;
 }
 
-module.exports = Object.freeze({ cli, resolveScope, completeNativeRestart, completedNativeRollback });
+module.exports = Object.freeze({ cli, resolveScope, completeNativeRestart, completedNativeRollback, approvalMonitor });
 if (require.main === module) void cli(process.argv.slice(2));

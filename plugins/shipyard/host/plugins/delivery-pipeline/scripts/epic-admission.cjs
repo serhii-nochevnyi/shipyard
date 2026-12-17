@@ -269,6 +269,7 @@ function trackerChallenge(input, options = {}) {
     if (input.claim) entry = attemptFor(snapshot, input.claim);
     else {
       if (!snapshot.view.front.actionable.execute.includes(id)) hold('NOT_ACTIONABLE', 'the scoped front cannot dispatch this ticket');
+      if (unpublishedCommit(snapshot.attempts, id, snapshot.view.state[id])) hold('PUBLICATION_REQUIRED', 'the ticket has a committed executor result to publish');
       const prior = Object.values(snapshot.attempts).find(other => other.kind === 'successor' && other.ticket === id
         && !['settled', 'invalid'].includes(other.status) && other.epoch === snapshot.record.owner.epoch);
       if (prior && (prior.status !== 'pending' || prior.reserving)) {
@@ -337,12 +338,19 @@ function checkStage(entry, stage, facts, snapshot) {
       || entry.status !== STAGES[stage]) hold('TRACKER_REQUIRED', 'the attempt needs a fresh confirmed tracker stage');
 }
 
+function unpublishedCommit(attempts, ticket, board) {
+  return !board?.pr && !board?.pr_binding && Object.values(attempts).some(entry => entry.kind === 'successor' && entry.ticket === ticket
+    && entry.status === 'settled' && entry.dispatched === 'linked' && entry.native_dispatch?.spawn_started === true
+    && entry.native_dispatch.quiescent === true && /^[a-f0-9]{64}$/.test(entry.native_dispatch.result_digest || ''));
+}
+
 function scopedFront(input, options = {}) {
   const ctx = context(input, options);
   return withView(ctx, ({ attempts, config, view }) => {
     const claimed = new Set(Object.values(attempts).filter(entry => entry.kind === 'successor' &&
       (entry.reserving || !['pending', 'invalid', 'settled'].includes(entry.status))).map(entry => entry.ticket));
-    const pending = view.front.actionable.execute.filter(ticket => !claimed.has(ticket));
+    const pending = view.front.actionable.execute.filter(ticket => !claimed.has(ticket)
+      && !unpublishedCommit(attempts, ticket, view.state[ticket]));
     const trackerRequired = trackerPolicyEnabled(config.jira_todo_statuses);
     return {
       kind: pending.length ? (trackerRequired ? 'tracker' : 'candidate') : view.front.fixpoint && !claimed.size ? 'complete' : 'wait',
