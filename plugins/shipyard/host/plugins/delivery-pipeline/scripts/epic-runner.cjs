@@ -320,7 +320,9 @@ function validLineage(outstanding, proof) {
   if (!validAttempt(recovered) || recovered.intent_id !== recorded.intent_id || recovered.attempt_id !== recorded.attempt_id
     || ATTEMPT_FIELDS.some(key => recorded[key] !== null && recovered[key] !== recorded[key])) return false;
   if (outstanding.stage === 'pre_dispatch') return ATTEMPT_FIELDS.slice(2).every(key => recovered[key] === null);
-  if (outstanding.stage === 'outer_no_spawn') return ['run_id', 'native_dispatch_id', 'receipt_id'].every(key => recovered[key] === null);
+  if (['outer_no_spawn', 'native_no_spawn'].includes(outstanding.stage)) {
+    return ['run_id', 'native_dispatch_id', 'receipt_id'].every(key => recovered[key] === null);
+  }
   if (outstanding.stage === 'spawned' || outstanding.stage === 'linked') {
     if (recovered.dispatch_id === null || recovered.process_group === null) return false;
   }
@@ -481,13 +483,15 @@ async function runIteration(input, ports = {}) {
     const original = outstanding?.action;
     const beforeDispatch = outstanding?.stage === 'pre_dispatch';
     const outerNoSpawn = outstanding?.stage === 'outer_no_spawn';
-    const releaseClaim = beforeDispatch || outerNoSpawn;
-    const stages = ['pre_dispatch', 'outer_no_spawn', 'reserved', 'spawned', 'linked', 'remote_requested'];
+    const nativeNoSpawn = outstanding?.stage === 'native_no_spawn';
+    const releaseClaim = beforeDispatch || outerNoSpawn || nativeNoSpawn;
+    const stages = ['pre_dispatch', 'outer_no_spawn', 'native_no_spawn', 'reserved', 'spawned', 'linked', 'remote_requested'];
     if (!nonnegative(original?.epoch) || original.epoch > epoch || !validAction(original, scope, original.epoch, { beforeDispatch })
       || readAction(original) || !stages.includes(outstanding.stage)
-      || (releaseClaim && (original.kind !== 'launch_successor' || !matches(SHA, outstanding.claim_sha256)))
+      || (releaseClaim && (!(nativeNoSpawn ? NATIVE_ACTIONS.has(original.kind) : original.kind === 'launch_successor')
+        || !matches(SHA, outstanding.claim_sha256)))
       || (beforeDispatch ? ATTEMPT_FIELDS.slice(2).some(key => original.attempt[key] !== null) : attemptGap(original, true))
-      || (outerNoSpawn && (original.attempt.process_group === null
+      || ((outerNoSpawn || nativeNoSpawn) && (original.attempt.process_group === null
         || ['run_id', 'native_dispatch_id', 'receipt_id'].some(key => original.attempt[key] !== null)))) {
       return { kind: 'effect_uncertain', reason: 'original_intent_unverified' };
     }
@@ -512,7 +516,9 @@ async function runIteration(input, ports = {}) {
         || missingEvidence(proof.evidence, ['claim_released'])) {
         return { kind: 'effect_uncertain', reason: 'original_intent_disposition_unknown', ...fields };
       }
-      return { kind: 'verified', reason: outerNoSpawn ? 'outer_dispatch_claim_released' : 'pre_dispatch_claim_released',
+      const reason = nativeNoSpawn ? 'native_dispatch_claim_released'
+        : outerNoSpawn ? 'outer_dispatch_claim_released' : 'pre_dispatch_claim_released';
+      return { kind: 'verified', reason,
         ...fields, evidence: proof.evidence,
         progress: { kind: 'released', lineage: proof.lineage } };
     }
