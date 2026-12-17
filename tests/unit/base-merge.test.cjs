@@ -92,7 +92,7 @@ if (args.join(' ') === 'api repos/acme/demo/pulls/10' && process.env.FIXTURE_LAN
   const identity = { repo: { full_name: 'acme/demo' } };
   console.log(JSON.stringify({ number: 10, state: 'closed', merged: true,
     merge_commit_sha: process.env.FIXTURE_LANDING,
-    head: { ...identity, ref: 'ticket/T-47-01-parent', sha: process.env.FIXTURE_LANDING },
+    head: { ...identity, ref: 'ticket/T-47-02-parent', sha: process.env.FIXTURE_LANDING },
     base: { ...identity, ref: ${JSON.stringify(base)} } }));
   process.exit(0);
 }
@@ -231,9 +231,9 @@ console.log(JSON.stringify({ number: 9, state: 'OPEN', headRefName: ${JSON.strin
     const graphFile = path.join(graph, 'tickets.json');
     const initialGraph = fs.readFileSync(graphFile);
     const initialBoard = fs.readFileSync(boardFile);
-    const parentId = 'T-47-01';
+    const parentId = 'T-47-02';
     const carrierId = 'T-47-03';
-    const parentBranch = 'ticket/T-47-01-parent';
+    const parentBranch = 'ticket/T-47-02-parent';
     const carrier = 'ticket/T-47-03-carrier';
     const rows = JSON.parse(initialGraph).tickets;
     rows[ticket] = { ...rows[ticket], pr_base: parentBranch, primary_parent: parentId };
