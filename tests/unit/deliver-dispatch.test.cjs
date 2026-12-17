@@ -1236,6 +1236,9 @@ function epicDispatchFixture(root) {
 function publishEpicFixture(root, graphDir, tickets, state, store, admissionEligibility) {
   const { candidateDigests, policyFingerprint } = require('../../plugins/delivery-pipeline/scripts/epic-admission.cjs');
   const wait = require('../../plugins/delivery-pipeline/scripts/wait-events.cjs');
+  const previous = store.readPublicationHead();
+  const before = previous ? wait.readPublished({ graphDir }) : null;
+  const generation = (before?.metadata.generation || 0) + 1;
   const config = require('../../plugins/delivery-pipeline/scripts/pipeline-config.cjs').loadConfig(root).config;
   const observation = {
     tickets: Object.fromEntries(Object.entries(state).map(([id, row]) =>
@@ -1243,7 +1246,7 @@ function publishEpicFixture(root, graphDir, tickets, state, store, admissionElig
     scheduling: { maxConcurrentAgents: config.max_concurrent_agents, admission_policy: policyFingerprint(config) },
   };
   if (admissionEligibility) observation.scheduling.admission_eligibility = admissionEligibility;
-  observation.admission = wait.candidateRevisions(null, candidateDigests({
+  observation.admission = wait.candidateRevisions(before?.observation.admission ?? null, candidateDigests({
     graphDir, tickets, state, observation, ids: Object.keys(tickets),
   }));
   const rendered = JSON.stringify({ actionable: { finalize: ['T-02-01'] }, waiting: {} });
@@ -1252,15 +1255,15 @@ function publishEpicFixture(root, graphDir, tickets, state, store, admissionElig
   fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), stateBody);
   fs.writeFileSync(path.join(graphDir, 'delivery-front.json'), rendered);
   writeJson(path.join(graphDir, 'delivery-state-meta.json'), {
-    schema_version: 1, generation: 1, observation_generation: 1, generated_at: generated, observed_at: generated,
-    generation_identity: crypto.randomUUID(), previous_generation_identity: null,
+    schema_version: 1, generation, observation_generation: generation, generated_at: generated, observed_at: generated,
+    generation_identity: crypto.randomUUID(), previous_generation_identity: before?.metadata.generation_identity ?? null,
     observation_projection: observation,
-    binding: { schema_version: 1, observation_generation: 1,
+    binding: { schema_version: 1, observation_generation: generation,
       state_digest: wait.digest(stateBody), front_digest: wait.digest(rendered), observation_digest: wait.digest(observation) },
   });
   const published = wait.readPublished({ graphDir });
   assert.equal(published.ok, true, published.reason);
-  assert.equal(store.compareAndSetPublicationHead(null, wait.publicationHead(graphDir)), true);
+  assert.equal(store.compareAndSetPublicationHead(previous, wait.publicationHead(graphDir)), true);
 }
 
 let epicDispatchTests = Promise.resolve();
@@ -1411,6 +1414,30 @@ epicDispatchTest('epic guard protected preflight uses the scoped front and advan
       attempt: duty.duty, quiescent: true, disposition: 'not_applied', receipt_digest: 'e'.repeat(64),
     }) }).status, 'settled');
     assert.equal(fs.existsSync(env.SHIPYARD_CAPACITY_STORE), false);
+    const { createGraphRunStore, epicKey, intentKey } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
+    const binding = fixture.ownerA.binding;
+    const checkpoint = () => createGraphRunStore(fixture.graphDir).read().epics[epicKey(binding)].checkpoint;
+    let refused;
+    await assert.rejects(() => deliverDispatch.launch(args, { ...options, preflightRound({ guard }) {
+      refused = guard;
+      throw new Error('preflight refused before beginning Git work');
+    } }), /preflight refused before beginning Git work/);
+    assert.equal(checkpoint().recovery.admission.attempts[refused].status, 'settled');
+    assert.equal(checkpoint().intents[intentKey(binding, refused)].settlement.disposition, 'not_applied');
+    assert.equal(spawned, 0);
+
+    let interrupted;
+    await assert.rejects(() => deliverDispatch.launch(args, { ...options, preflightRound({ guard }) {
+      const request = { graphDir: fixture.graphDir, guard, ticket: fixture.a, worktree: root, base: 'epic/a' };
+      interrupted = { ...request, effect: admission.reserveGuardRef(request, options) };
+      throw new Error('preflight lost its Git outcome');
+    } }), /preflight lost its Git outcome/);
+    assert.equal(checkpoint().recovery.admission.attempts[interrupted.guard].status, 'registered');
+    assert.equal(checkpoint().intents[intentKey(binding, interrupted.effect)].status, 'linked');
+    await assert.rejects(() => deliverDispatch.launch(args, options), { code: 'RECONCILE_REQUIRED' });
+    admission.settleGuardRef({ ...interrupted, disposition: 'not_applied' }, options);
+    await deliverDispatch.main(['guard-reconcile', '--guard', interrupted.guard, '--graph-dir', fixture.graphDir],
+      { write() {} }, options);
     git(origin, 'update-ref', '-d', 'refs/heads/epic/a', next);
     let unresolved;
     await assert.rejects(() => deliverDispatch.launch(args, options), error => {
@@ -1422,8 +1449,7 @@ epicDispatchTest('epic guard protected preflight uses the scoped front and advan
     assert.equal(git(root, 'rev-parse', 'refs/remotes/origin/epic/b'), fixture.base);
     assert.deepEqual(gitRefs(), initialRefs);
     assert.equal(spawned, 0);
-    await deliverDispatch.main(['guard-reconcile', '--guard', unresolved, '--graph-dir', fixture.graphDir],
-      { write() {} }, options);
+    assert.equal(checkpoint().recovery.admission.attempts[unresolved].status, 'settled');
     git(origin, 'update-ref', 'refs/heads/epic/a', next);
     const result = await deliverDispatch.launch(args, options);
     assert.match(result.attempt, /^guard-/);
@@ -1471,9 +1497,7 @@ epicDispatchTest('epic guard protected preflight uses the scoped front and advan
     const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const fetches = events.filter(event => event.event === 'start' && event.argv.includes('fetch'));
     assert.equal(fetches.length, 3);
-    const { createGraphRunStore, epicKey, intentKey } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
-    const binding = fixture.ownerA.binding;
-    const { intents } = createGraphRunStore(fixture.graphDir).read().epics[epicKey(binding)].checkpoint;
+    const { intents } = checkpoint();
     const scratchRefs = new Set();
     for (const [index, { argv, sid }] of fetches.entries()) {
       const [remote, refspec] = argv.slice(-2);
@@ -1535,7 +1559,7 @@ epicDispatchTest('epic claim executor launch requires a prepared attempt before 
 });
 
 for (const landed of [false, true]) {
-  epicDispatchTest(`epic prepare binds a foreign diamond using ${landed ? 'the verified open carrier' : 'the renamed open parent'}`, async () => {
+  epicDispatchTest(`epic prepare binds a foreign diamond using ${landed ? 'the verified open carrier' : 'the renamed parents'}`, async () => {
     const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
     const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'epic-prepare-')));
     const planning = initRepo(path.join(area, 'planning'));
@@ -1551,13 +1575,20 @@ for (const landed of [false, true]) {
       const base = git(checkout, 'rev-parse', 'HEAD');
       const epic = 'epic/phase';
       const renamed = 'ticket/changed';
-      const carrier = 'ticket/carrier';
+      const carrierCanonical = 'ticket/carrier';
+      const carrier = landed ? carrierCanonical : 'ticket/changed-carrier';
       git(checkout, 'branch', epic);
       git(checkout, 'checkout', '-qb', renamed);
       fs.writeFileSync(path.join(checkout, 'src.js'), 'landed or renamed parent\n');
       commitAll(checkout, 'parent work');
       const pinned = git(checkout, 'rev-parse', 'HEAD');
-      git(checkout, 'branch', carrier, landed ? pinned : base);
+      if (landed) git(checkout, 'branch', carrier, pinned);
+      else {
+        git(checkout, 'checkout', '-qb', carrier, base);
+        fs.writeFileSync(path.join(checkout, 'carrier.txt'), 'non-primary parent\n');
+        commitAll(checkout, 'carrier work');
+      }
+      const carrierHead = git(checkout, 'rev-parse', carrier);
       git(checkout, 'checkout', '-q', 'main');
       git(checkout, 'remote', 'add', 'origin', origin);
       git(checkout, 'push', '-q', 'origin', 'main', epic, renamed, carrier);
@@ -1569,7 +1600,7 @@ for (const landed of [false, true]) {
         ticketRow({ branch, epic, plan, repo: 'acme/foreign', phase: '1', pr_base: prBase,
           depends_on: dependsOn, primary_parent: primary, files: ['src.js'] });
       const declared = {
-        [parent]: row('ticket/parent', epic), [other]: row(carrier, epic),
+        [parent]: row('ticket/parent', epic), [other]: row(carrierCanonical, epic),
         [child]: { ...row('ticket/child', 'ticket/parent', [parent, other], parent), jira: 'DEMO-3' },
       };
       writeJson(path.join(graphDir, 'tickets.json'), { tickets: declared });
@@ -1607,7 +1638,7 @@ for (const landed of [false, true]) {
       });
       state[parent] = open(parent, 30, renamed, pinned, landed ? carrier : epic);
       if (landed) Object.assign(state[parent], { status: 'merged', merged_into: carrier, merge_sha: pinned });
-      state[other] = open(other, 31, carrier, landed ? pinned : base, epic);
+      state[other] = open(other, 31, carrier, carrierHead, epic);
       const selected = landed ? carrier : renamed;
       Object.assign(state[child], { status: 'pending', ready: true, base: selected, base_oid: pinned,
         cascade_merge: [carrier], epic });
@@ -1645,12 +1676,21 @@ for (const landed of [false, true]) {
       const record = (challenge, assignee) => command('record-tracker', child, ...claimFlags,
         '--challenge', challenge, '--status', 'To Do', '--assignee', assignee);
       assert.equal((await record(claim.challenge, 'none')).eligible, true);
+      if (!landed) {
+        git(origin, 'update-ref', 'refs/heads/' + carrier, base, carrierHead);
+        await assert.rejects(() => command('prepare', child, '--runtime', 'codex', ...claimFlags), { code: 'BASE_MOVED' });
+        assert.equal(fs.existsSync(path.join(worktrees, child)), false);
+        git(origin, 'update-ref', 'refs/heads/' + carrier, carrierHead, base);
+      }
       const prepared = await command('prepare', child, '--runtime', 'codex', ...claimFlags);
       assert.equal(prepared.graph_dir, graphDir);
       assert.equal(prepared.base.base, selected);
       assert.equal(prepared.base.oid, pinned);
       assert.equal(prepared.base.proof.kind, landed ? 'stack-landing' : 'open-parent');
-      assert.equal(git(prepared.worktree, 'rev-parse', 'HEAD'), pinned);
+      assert.equal(prepared.base.inherited[carrier], carrierHead);
+      git(prepared.worktree, 'merge-base', '--is-ancestor', pinned, 'HEAD');
+      git(prepared.worktree, 'merge-base', '--is-ancestor', carrierHead, 'HEAD');
+      if (!landed) assert.equal(fs.readFileSync(path.join(prepared.worktree, 'carrier.txt'), 'utf8'), 'non-primary parent\n');
       assert.equal(git(prepared.worktree, 'branch', '--show-current'), 'ticket/child');
       const setup = await command('tracker-challenge', child, '--stage', 'setup', ...claimFlags);
       const launch = ['--runtime', 'codex', '--ticket', child, '--role', 'executor', ...claimFlags];
@@ -1668,6 +1708,27 @@ for (const landed of [false, true]) {
         await assert.rejects(() => command('confirm-setup', child, ...claimFlags), { code: 'TRACKER_REQUIRED' });
         await assert.rejects(() => deliverDispatch.launch(launch, launchOptions), { code: 'TRACKER_REQUIRED' });
         assert.equal(spawned, 0);
+        fs.appendFileSync(path.join(prepared.worktree, 'src.js'), 'child only\n');
+        commitAll(prepared.worktree, 'child work');
+        const advanced = git(checkout, 'commit-tree', git(checkout, 'rev-parse', carrier + '^{tree}'),
+          '-p', carrierHead, '-m', 'advance the renamed carrier');
+        git(checkout, 'push', '-q', origin, `${advanced}:refs/heads/${carrier}`);
+        git(checkout, 'fetch', '-q', origin, `refs/heads/${carrier}:refs/remotes/origin/${carrier}`);
+        state[other].head_sha = advanced;
+        publishEpicFixture(planning, graphDir, tickets, state, store);
+        const args = [path.join(scripts, 'scope-gate.cjs'), child, '--worktree', prepared.worktree, '--base', pinned, '--graph', graphDir, '--json'];
+        const gate = (...extra) => spawnSync(process.execPath, [...args, ...extra], {
+          cwd: prepared.worktree, encoding: 'utf8', env: { ...process.env, ...env },
+        });
+        const newerBoard = gate();
+        assert.equal(newerBoard.status, 2, newerBoard.stderr + newerBoard.stdout);
+        assert.match(newerBoard.stderr, /worktree does not contain the committed carrier head/);
+        const originalScope = gate('--claim', claim.claim);
+        assert.equal(originalScope.status, 0, originalScope.stderr + originalScope.stdout);
+        assert.deepEqual(JSON.parse(originalScope.stdout).outside, []);
+        const wrongClaim = gate('--claim', 'successor-' + crypto.randomUUID());
+        assert.equal(wrongClaim.status, 2, wrongClaim.stderr + wrongClaim.stdout);
+        assert.match(wrongClaim.stderr, /durable successor dispatch/);
       } else {
         assert.equal((await record(setup.challenge, 'none')).eligible, true);
         assert.equal((await command('confirm-setup', child, ...claimFlags)).status, 'prepared');

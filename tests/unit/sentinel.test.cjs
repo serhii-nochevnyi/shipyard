@@ -1060,6 +1060,22 @@ test('the same child is mergeable once its non-primary parent is in the epic', (
   assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
 });
 
+test('a renamed verified carrier lets the sentinel merge after its non-primary parent reaches the epic', () => {
+  const repo = 'acme/work';
+  const carrier = 'T-DM-R';
+  const child = 'T-DM-C';
+  const alias = 'ticket/T-DM-R-renamed';
+  const tickets = { ...dmTickets, [carrier]: { phase: '21', branch: 'ticket/T-DM-R', epic: 'epic/21-x' } };
+  const state = dmState('merged');
+  state['T-DM-Q'].merged_into = alias;
+  Object.assign(state[child], { matched_by: 'head', pr_binding: { ticket: child, repo, number: 33, branch: 'ticket/T-DM-C' } });
+  state[carrier] = { status: 'merged', branch: 'ticket/T-DM-R', pr_branch: alias, pr: 34, matched_by: 'recorded',
+    head_sha: 'a'.repeat(40), merged_into: 'epic/21-x', pr_binding: { ticket: carrier, repo, number: 34, branch: alias } };
+  const root = project({ tickets, state, config: epicConfig });
+  const result = JSON.parse(run(root, ['merge', child, '--json', '--dry-run'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(result.would_merge, true, (result.blockers || []).join('; '));
+});
+
 test('duty does not hand out a merge the gate above would refuse', () => {
   // Found by arch-review on this same ticket: the gate above refuses a limb
   // base, but `dutyItems()` had no matching arm, so it kept answering `merge`

@@ -671,6 +671,7 @@ function admitCandidate(prepared, verification, records, tree) {
     policy_version: prepared.identity.policy_version, policy_hash: prepared.identity.policy_hash, model: prepared.identity.model, effort: prepared.identity.effort,
     signer: prepared.commit.expectedSigner, expected_head: prepared.commit.expectedHead,
     expected_base: prepared.commit.expectedBase, base_ref: prepared.baseRef,
+    ...(prepared.commit.inherited && { inherited: prepared.commit.inherited }),
     ...(prepared.commit.resumeCommitted ? { resume_committed: true, resume_diff_base: prepared.commit.resumeDiffBase } : {}),
     graph_dir: path.dirname(prepared.graphFile),
     ...(prepared.commit.caseOnlyRenames?.length ? { case_only_renames: prepared.commit.caseOnlyRenames } : {}),
@@ -737,6 +738,7 @@ function finalizeCandidate(candidate, stateRoot, key, options) {
     resumeCommitted: candidate.resume_committed === true,
     caseOnlyRenames: candidate.case_only_renames || [],
     graphDir: candidate.graph_dir || options.graphDir,
+    ...(candidate.inherited && { inherited: candidate.inherited }),
     verificationEvidenceDigest: candidate.verification.evidence_digest,
   }));
   const artifact = signedArtifact(candidate.worktree, candidate, committed);
@@ -1149,6 +1151,7 @@ function executorPreflight(options, scope, expectedPlanSha256) {
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
     expectedSigner: signerFingerprint(worktree),
     files_modified: Object.freeze([...snapshot.row.files]),
+    ...(epic?.kind === 'successor' && { inherited: epic.entry.base.inherited }),
     caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(plan.text, snapshot.row.files),
   });
   const stateRoot = hostStateRoot(options, scope);

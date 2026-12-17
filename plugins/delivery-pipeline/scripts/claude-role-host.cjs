@@ -946,7 +946,7 @@ function prepareSentinel(options, request, canonical, graph) {
     phaseNumber: selection.phaseNumber, phaseTicketIds: selection.rows.map(({ id }) => id),
     ticketSet, ticketSetDigest, base: artifactBase.ref, baseCommit: artifactBase.oid, repoRoots,
     livePullRequests: pullRequests, canonical, graph, rows, sources, packet, prompt, signals, readOnlySmoke,
-    evidencePath: SENTINEL_EVIDENCE, epic });
+    evidencePath: epic?.kind === 'guard' ? null : SENTINEL_EVIDENCE, archivePins: canonical.archivePins, epic });
 }
 
 function packetBound(role) {
@@ -1061,7 +1061,7 @@ function estimatePromptTokens(role, packet, plan, pr, reference, readOnlySmoke =
 
 function prepareInvocation(options, request) {
   const canonical = canonicalWorktree(options, request.worktree, request.role === 'arch-review' && !!request.phase,
-    request.role === 'code-review' || request.role === 'integrator', request.repo);
+    request.role === 'code-review' || request.role === 'integrator' || options.epicAdmission?.kind === 'guard', request.repo);
   const graph = graphData(options, canonical.projectRoot);
   const rows = request.role === 'arch-review' && options.epicAdmission
     ? [{ id: options.epicAdmission.ticket, row: rowFor(graph, options.epicAdmission.ticket) }]
@@ -1336,6 +1336,8 @@ function buildBoundary(prepared, runtime, dispatchId, ownerId, options) {
             reject('role instructions changed before native launch', 'STALE_CONTEXT');
         }
         if (prepared.role === 'pr-sentinel') {
+          if (prepared.epic?.kind === 'guard')
+            roleArtifact.assertArchiveInventory(prepared.canonical.worktree, prepared.archivePins);
           require('./dispatch-record.cjs').reserveRound(
             path.resolve(prepared.graph.directory, '..', '..'),
             { dispatchId, phase: prepared.phase, phaseNumber: prepared.phaseNumber,
@@ -1422,7 +1424,8 @@ function assertEvidenceOnlyChanges(options, prepared, graphBaseline) {
     if (file === prepared.evidencePath) return ['arch-review', 'code-review'].includes(prepared.role);
     if (prepared.role !== 'code-review' && prepared.binding && untracked.includes(file) && !changed.includes(file)
         && file.startsWith(roleArtifact.ARTIFACT_ARCHIVE_DIR + '/')) return false;
-    if ((prepared.role === 'code-review' || prepared.role === 'integrator') && untracked.includes(file) && !changed.includes(file)) {
+    if ((prepared.role === 'code-review' || prepared.role === 'integrator' || prepared.epic?.kind === 'guard')
+        && untracked.includes(file) && !changed.includes(file)) {
       const pin = prepared.archivePins.find(pin => pin.path === file);
       if (pin) { roleArtifact.assertArchivePin(prepared.canonical.worktree, pin); return false; }
     }
@@ -1450,13 +1453,14 @@ function assertEvidenceOnlyChanges(options, prepared, graphBaseline) {
     prepared.canonical.planningReference);
   validateContextPacket(prepared.packet, { root: prepared.canonical.projectRoot, role: prepared.role,
     subject: prepared.packet.subject, sourceRevision: prepared.canonical.head, policyHash: policy.POLICY_HASH });
-  if (prepared.role === 'code-review' || prepared.role === 'integrator')
+  if (prepared.role === 'code-review' || prepared.role === 'integrator' || prepared.epic?.kind === 'guard')
     roleArtifact.assertArchiveInventory(prepared.canonical.worktree, prepared.archivePins);
 }
 
 function revalidateLiveInputs(options, prepared) {
+  // @invariant: Applying authenticated duties may advance the delivery board before the result is sealed.
   require('./context-packet.cjs').authenticatedPlanningRoot(prepared.canonical.worktree,
-    prepared.canonical.planningReference);
+    prepared.canonical.planningReference, { allowDeliveryStateChange: prepared.epic?.kind === 'guard' });
   const worktree = prepared.canonical.worktree;
   if (prepared.role === 'arch-review' || prepared.role === 'code-review') {
     if (prepared.role === 'code-review') {
@@ -1632,7 +1636,7 @@ function sealResult(prepared, result, recorder, dispatchId) {
   const common = { worktreePath: prepared.canonical.worktree, role: prepared.role,
     ticket: prepared.ticket, base: prepared.base, recorder, dispatchId, result,
     ...(prepared.binding ? { phase: prepared.binding.phase, ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest } : {}),
-    evidencePath: prepared.evidencePath };
+    ...(prepared.epic?.kind === 'guard' ? { hostGuardEvidence: true } : { evidencePath: prepared.evidencePath }) };
   const input = ['arch-review', 'code-review'].includes(prepared.role)
     ? { ...common, pr: prepared.pr }
     : { ...common, phase: prepared.phase, ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest };
@@ -1677,7 +1681,7 @@ async function dispatchRole(options, prepared) {
     }
     const runtime = options.runtimeHost || runtimeFor(options, scope, controller, storage, prepared);
     if (controller && runtime.controller !== controller) reject('runtime host is not bound to the active run controller');
-    roleArtifact.prepareRoleArtifact({ worktreePath: prepared.canonical.worktree, role: prepared.role,
+    if (epic?.kind !== 'guard') roleArtifact.prepareRoleArtifact({ worktreePath: prepared.canonical.worktree, role: prepared.role,
       ...(prepared.role !== 'arch-review' ? { phase: prepared.phase } : {}), evidencePath: prepared.evidencePath });
     const { boundary, getLaunched, getLaunchCount, getGraphBaseline } = buildBoundary(prepared, runtime, dispatchId, ownerId, options);
     const record = await withEpicAdmission(epic, () => boundary.dispatch({ runtime: 'claude', role: prepared.role,
@@ -1699,7 +1703,6 @@ async function dispatchRole(options, prepared) {
     if (epic?.kind === 'guard') {
       const observed = await applyGuardRequests(epic, output.requested_duties, options);
       output = { ...observed, head: prepared.canonical.head, head_tree: prepared.canonical.headTree };
-      writeEvidence(prepared, '# Guard outcomes\n\n' + JSON.stringify(observed, null, 2) + '\n');
     }
     const expiredTickets = revalidateLiveInputs(options, prepared) || [];
     if (output.pending_duties) expiredTickets.push(...output.pending_duties.map(duty => duty.ticket));

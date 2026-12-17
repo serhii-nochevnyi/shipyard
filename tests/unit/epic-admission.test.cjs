@@ -185,6 +185,12 @@ test('the production publisher preserves one A claim across B publishes and fenc
   assert.equal(recordTracker(response, { env }).eligible, true);
   assert.throws(() => recordTracker(response, { env }), { code: 'TRACKER_STALE' });
   const claim = { graphDir, ticket, claim: challenge.claim, runtime: 'codex' };
+  const capacityScope = { storeDir: env.SHIPYARD_CAPACITY_STORE, provider: 'openai', accountScope: 'test', max: 1 };
+  const neighbor = createCapacityCoordinator({ ...capacityScope, projectId: 'neighbor' });
+  const otherSlot = { attempt: 'neighbor-attempt', fingerprint: 'neighbor-fingerprint', role: 'successor' };
+  assert.equal(neighbor.reserveAttempt(otherSlot).created, true);
+  await assert.rejects(() => prepare(claim, { env }), { code: 'CAPACITY_HELD' });
+  assert.equal(neighbor.releaseAttempt(otherSlot.attempt, otherSlot.fingerprint).released, true);
   const prepared = await prepare(claim, { env });
   assert.equal(prepared.claim, challenge.claim);
   assert.equal(prepared.base.oid, pinned);
@@ -195,10 +201,7 @@ test('the production publisher preserves one A claim across B publishes and fenc
   assert.equal(reconcileAttempt(claim, { env, observeReceipt: () => ({
     attempt: challenge.claim, quiescent: true, disposition: 'applied', receipt_digest: 'f'.repeat(64),
   }) }).status, 'settled');
-  const capacityScope = { storeDir: env.SHIPYARD_CAPACITY_STORE, provider: 'openai', accountScope: 'test', max: 1 };
   const capacity = createCapacityCoordinator({ ...capacityScope, projectId: graphDir });
-  const neighbor = createCapacityCoordinator({ ...capacityScope, projectId: 'neighbor' });
-  const otherSlot = { attempt: 'neighbor-attempt', fingerprint: 'neighbor-fingerprint', role: 'successor' };
   const observeTracker = (attempt, challenge, assignee, options = { env }) =>
     recordTracker({ ...attempt, challenge: challenge.challenge, status: 'To Do', assignee }, options);
   for (const startingDispatch of [false, true]) {

@@ -262,14 +262,16 @@ case "$cmd" in
       diamond_cascade="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write((JSON.parse(s).cascade||[]).join("\n")))')"
       if [[ -n "$claim" ]]; then
         printf '%s' "$selected" | node -e '
-          const { inherited } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-          const [parents, epic, cascade] = process.argv.slice(1);
-          const refs = new Set(parents ? [epic, ...cascade.split("\n").filter(Boolean)] : []);
-          if (refs.size !== Object.keys(inherited).length || [...refs].some(ref => !Object.hasOwn(inherited, ref))) {
+          const fs = require("node:fs");
+          const { inherited } = JSON.parse(fs.readFileSync(0, "utf8"));
+          const { non_primary, epic, cascade, cascade_heads } = JSON.parse(process.argv[1]);
+          const refs = new Set(non_primary.length ? [epic, ...cascade] : []);
+          if (refs.size !== Object.keys(inherited).length || [...refs].some(ref => !Object.hasOwn(inherited, ref))
+              || Object.entries(cascade_heads).some(([branch, head]) => inherited[branch] !== head)) {
             process.stderr.write("diamond dependencies differ from the durable claim\n");
             process.exit(10);
           }
-        ' "$diamond_parents" "$diamond_epic" "$diamond_cascade"
+        ' "$diamond_json"
       fi
       if ! $pinned && [[ -n "$diamond_parents" && -n "$diamond_epic" && ! -e "$wt_dir" ]] &&
           ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -280,6 +282,18 @@ case "$cmd" in
             exit 13
           }
         done <<< "$diamond_epic"$'\n'"$diamond_cascade"
+      fi
+      if [[ -z "$claim" && ! -e "$wt_dir" ]] && ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
+        while IFS=$'\t' read -r inherited expected_head; do
+          [[ -n "$inherited" ]] || continue
+          if [[ "$(git -C "$repo_root" rev-parse --verify -q "refs/remotes/origin/$inherited^{commit}")" != "$expected_head" ]]; then
+            echo "diamond child $ticket: origin/$inherited differs from the committed carrier head" >&2
+            exit 13
+          fi
+        done < <(printf '%s' "$diamond_json" | node -e '
+          const { cascade_heads } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          for (const [branch, head] of Object.entries(cascade_heads)) console.log(branch + "\t" + head);
+        ')
       fi
     fi
     diamond_reuse_warning() {

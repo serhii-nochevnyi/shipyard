@@ -41,6 +41,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const crypto = require('node:crypto');
+const { scopeBase } = require('./diamond-parents.cjs');
 const { gitGuardStatus, withRepairGitLock, writeAtomic } = require('./lock.cjs');
 const admission = require('./epic-admission.cjs');
 const { createRepositoryEffectStore, epicKey, intentKey, resourceKey } = require('./run-store.cjs');
@@ -413,6 +414,7 @@ async function main(argv) {
   }
   const governed = guarded || Boolean(repo);
   let owner, scope, selector, initial, expectedBase, subject, claim, dutyEntry, publishDetails, receipt;
+  let publicationPins;
   const oid = ref => {
     const result = git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { tolerate: true });
     if (result.status === 1 && !result.err && !result.raw) return null;
@@ -471,6 +473,7 @@ async function main(argv) {
           && path.resolve(graph, '../..', t.plan || t.file) === plan
           && crypto.createHash('sha256').update(fs.readFileSync(plan)).digest('hex') === attempt.plan,
         'publication repair dispatch PLAN moved');
+        publicationPins = Object.entries(attempt.base?.inherited || {});
       }
       initial = publishDetails.initial_head;
       expectedBase = publishDetails.base_oid;
@@ -677,7 +680,10 @@ async function main(argv) {
     requireFact(receipt?.result === result && receipt.tree === git(['show', '-s', '--format=%T', result]).out
       || receipt?.merge_started === true && last.startsWith(`${result} shipyard-repair-${selector}:`) || resolved,
     'completed worktree head has no attributable repair evidence');
-    const delta = git(['diff', '--no-renames', '--name-only', '-z', expectedBase, result]).raw;
+    const measured = publicationPins?.length ? scopeBase({ root: worktree, base: expectedBase,
+      row: t, tickets, env, cascade: publicationPins }) : null;
+    const from = measured?.kind === 'tree' ? measured.tree : expectedBase;
+    const delta = git(['diff', '--no-renames', '--name-only', '-z', from, result]).raw;
     requireFact(delta.split('\0').filter(Boolean).every(owns), 'the repair result changes paths outside the ticket');
   }
 

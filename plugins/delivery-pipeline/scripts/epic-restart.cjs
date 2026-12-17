@@ -669,6 +669,37 @@ async function observeHandoffs(inventory, facts, tickets, repositories, step, re
   return { updates, effects, continuations };
 }
 
+async function observeLegacyStatus({ subject, submitted, targetUrl, baseline, description }, read) {
+  const { checkPullRequest } = require('./deliver-dispatch.cjs');
+  const { repo, number, head } = subject;
+  const exact = async () => {
+    const row = await read(['api', `repos/${repo}/pulls/${number}`]);
+    if (row?.number !== number || row.base?.repo?.full_name?.toLowerCase() !== repo) {
+      hold('RESTART_EFFECT', 'the architecture status readback returned another PR identity');
+    }
+    checkPullRequest(row, subject);
+  };
+  await exact();
+  const pages = await read(['api', `repos/${repo}/commits/${head}/statuses?per_page=100`, '--paginate', '--slurp']);
+  if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page))) {
+    hold('RESTART_EFFECT', 'the architecture status history is unreadable');
+  }
+  const rows = pages.flat();
+  if (rows.some(row => !Number.isSafeInteger(row?.id) || row.id < 1 || typeof row.context !== 'string')
+      || new Set(rows.map(row => row.id)).size !== rows.length) {
+    hold('RESTART_EFFECT', 'the architecture status history has incomplete or conflicting IDs');
+  }
+  const markers = rows.filter(row => row.target_url === targetUrl);
+  const latest = rows.find(row => row.context === 'merge-gate');
+  if (submitted ? markers.length !== 1 || markers[0] !== latest || latest.id === baseline
+        || latest.state !== 'success' || latest.description !== description
+      : markers.length !== 0) {
+    hold('RESTART_EFFECT', 'the live status history does not confirm the reserved architecture verdict');
+  }
+  await exact();
+  return submitted ? latest : null;
+}
+
 async function reconcileEffects({ controller, scope, id, reference, repositories, evidence, step, observedSettlements,
   effectStore, graphDir, facts, tickets, resumeReserved }) {
   const snapshot = () => controller.restartInventory(scope, id);
@@ -797,6 +828,16 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
         disposition: result.reviewers.length ? 'applied' : 'not_applied',
       } }, effect.intent_id, pair);
       Object.assign(receipt.evidence, result);
+    } else if (pair.claim?.status === 'linked' && claim.operation.action === 'architecture-status' && claim.epoch === null
+        && claim.operation.details.status_protocol === 1) {
+      const expected = digest(pair);
+      const retained = controller.restartLegacyStatusObservation(reference, id, effect.intent_id, expected);
+      const repository = repositories.find(entry => entry.repository === 'github:' + retained.subject.repo);
+      if (!repository?.slug) hold('RESTART_EFFECT', 'the architecture status PR has no verified repository', [effect.intent_id]);
+      const result = await observeLegacyStatus(retained, args => step('gh', args, { cwd: repository.root }));
+      stoppedProcesses(snapshot());
+      controller.settleRestartLegacyStatus(reference, id, effect.intent_id, expected, result);
+      continue;
     } else if (pair.claim?.status === 'linked' && claim.operation.action === 'cleanup' && claim.epoch !== null) {
       const { checkout, cleanup } = claim.operation.details;
       const repo = repositories.find(entry => entry.root === checkout);

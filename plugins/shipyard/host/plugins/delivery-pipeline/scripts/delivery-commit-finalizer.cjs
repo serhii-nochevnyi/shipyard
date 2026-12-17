@@ -7,7 +7,7 @@ const { execFileSync } = require('node:child_process');
 const { parse, owns } = require('./path-owner.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
-const { scopeBase, cascadeRefs } = require('./diamond-parents.cjs');
+const { scopeBase, cascadeInputs } = require('./diamond-parents.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { SCRATCH_FILES, isScratch } = require('./conveyor-scratch.cjs');
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
@@ -157,7 +157,7 @@ function indexEntries(worktree, env) {
   return entries;
 }
 
-function diamondTree(root, base, expectedBranch, env, graphDir) {
+function diamondTree(root, base, ticket, env, graphDir, inherited) {
   const { dir, how } = resolveGraphDir(graphDir ? ['--graph', graphDir] : [], root);
   if (how === 'none') return null;
   let tickets;
@@ -166,12 +166,12 @@ function diamondTree(root, base, expectedBranch, env, graphDir) {
   } catch {
     return null;
   }
-  const id = Object.keys(tickets).find((key) => tickets[key] && tickets[key].branch === expectedBranch);
-  const row = id ? tickets[id] : null;
+  const row = tickets[ticket];
   if (!row) return null;
   let measured;
   try {
-    measured = scopeBase({ root, base, row, tickets, env, cascade: cascadeRefs(id, tickets, dir) });
+    const cascade = inherited ? Object.entries(inherited) : cascadeInputs(ticket, tickets, dir, { worktree: root });
+    measured = scopeBase({ root, base, row, tickets, env, cascade });
   } catch (error) {
     fail(error.message);
   }
@@ -257,7 +257,7 @@ function finalizeDeliveryCommit(options) {
 
   const matcher = scopeMatcher(declared, ignoresCase(root, env));
   const covered = matcher.covered;
-  const from = diamondTree(root, base, expectedBranch, env, options.graphDir) || base;
+  const from = diamondTree(root, base, ticket, env, options.graphDir, options.inherited) || base;
   const committed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
   const status = scopedStatus(root, env);
   const outside = [...new Set([...committed, ...status].filter((file) => !covered(file)))];
@@ -438,7 +438,7 @@ function executorCandidate(options) {
   if (git(root, ['merge-base', options.expectedBase, head], env).trim() !== options.expectedBase) {
     fail('executor base is not an ancestor of HEAD');
   }
-  const from = diamondTree(root, options.expectedBase, options.expectedBranch, env, options.graphDir) || options.expectedBase;
+  const from = diamondTree(root, options.expectedBase, options.ticket, env, options.graphDir, options.inherited) || options.expectedBase;
   const changed = nulPaths(git(root, ['diff', '--name-only', '-z', '--no-renames', from, head], env, { binary: true }));
   const status = scopedStatus(root, env);
   if (head !== options.expectedHead && status.length) fail('executor HEAD moved and the worktree is not clean for resume');

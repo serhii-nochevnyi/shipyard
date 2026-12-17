@@ -1357,7 +1357,7 @@ for (const [id, t] of Object.entries(tickets)) {
     const diamond = nonPrimaryParents(id, tickets).filter((d) => state[d]);
     const cascade = [];
     for (const d of diamond) {
-      const carrier = cascadeCarrier(d, stackTickets, state, t.epic);
+      const carrier = cascadeCarrier(d, tickets, state, t.epic, repoOf(t) || ownRepositorySlug);
       if (carrier.landed) continue;
       if (carrier.branch) {
         cascade.push({ parent: d, branch: carrier.branch });

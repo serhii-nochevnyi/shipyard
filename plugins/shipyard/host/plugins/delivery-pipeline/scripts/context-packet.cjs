@@ -150,7 +150,7 @@ function canonicalRoot(value) {
   catch (error) { fail('INVALID_CONTEXT_SOURCE', `root cannot be canonicalized: ${error.message}`); }
 }
 
-function resolvePlanningReference({ worktree, graphDir, repo = null }) {
+function resolvePlanningReference({ worktree, graphDir, repo = null, includeDeliveryState = true }) {
   const reviewed = canonicalRoot(worktree);
   const directory = path.resolve(graphDir || path.join(reviewed, '.planning/graph'));
   const root = path.resolve(directory, '../..');
@@ -179,17 +179,21 @@ function resolvePlanningReference({ worktree, graphDir, repo = null }) {
     fail('MISSING_CONTEXT_SOURCE', 'relocated planning requires the canonical ticket graph');
   const pin = relative => planningReferencePin(root, relative);
   return deepFreeze({ root, directory, repository, planning_repository: planningRepository, repo,
-    graph: ['tickets.json', 'delivery-state.json'].filter(name => fs.existsSync(path.join(directory, name)))
+    graph: (includeDeliveryState ? ['tickets.json', 'delivery-state.json'] : ['tickets.json'])
+      .filter(name => fs.existsSync(path.join(directory, name)))
       .map(name => pin('.planning/graph/' + name)),
     config: fs.existsSync(path.join(root, '.planning/config.json')) ? pin('.planning/config.json') : null });
 }
 
-function authenticatedPlanningRoot(worktree, original) {
+function authenticatedPlanningRoot(worktree, original, { allowDeliveryStateChange = false } = {}) {
   if (original === undefined) return canonicalRoot(worktree);
   if (!object(original) || typeof original.directory !== 'string')
     fail('CONTEXT_PACKET_IDENTITY', 'original planning reference association is required');
-  const current = resolvePlanningReference({ worktree, graphDir: original.directory, repo: original.repo });
-  if (stableJson(current) !== stableJson(original))
+  const current = resolvePlanningReference({ worktree, graphDir: original.directory, repo: original.repo,
+    includeDeliveryState: !allowDeliveryStateChange });
+  const expected = allowDeliveryStateChange ? { ...original,
+    graph: original.graph.filter(pin => pin.path !== '.planning/graph/delivery-state.json') } : original;
+  if (stableJson(current) !== stableJson(expected))
     fail('STALE_CONTEXT_PACKET', 'original planning root, graph or config changed');
   return current.root;
 }

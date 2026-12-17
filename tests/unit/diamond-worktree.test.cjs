@@ -80,12 +80,12 @@ function create(p, ticket, branch, base, ...options) {
   });
 }
 
-function publishStack(p, rows) {
+function publishStack(p, rows, { diamond = false } = {}) {
   const { digest } = require(path.join(SCRIPTS, 'wait-events.cjs'));
   const graph = JSON.parse(fs.readFileSync(path.join(p.graph, 'tickets.json')));
   graph.tickets['T-90-01'].pr_base = EPIC;
   graph.tickets['T-90-02'].pr_base = EPIC;
-  Object.assign(graph.tickets['T-90-03'], { depends_on: ['T-90-01'], pr_base: B(1) });
+  Object.assign(graph.tickets['T-90-03'], { ...(!diamond && { depends_on: ['T-90-01'] }), pr_base: B(1) });
   write(p.graph, 'tickets.json', JSON.stringify(graph));
   const state = JSON.stringify(rows);
   const front = JSON.stringify({ actionable: {}, waiting: {} });
@@ -122,7 +122,7 @@ function scopeGate(p, wt, ticket, base) {
   });
 }
 
-function finalize(p, wt, ticket, baseRef) {
+function finalize(p, wt, ticket, baseRef, inherited) {
   const { finalizeDeliveryCommit } = require(path.join(SCRIPTS, 'delivery-commit-finalizer.cjs'));
   const previous = process.cwd();
   process.chdir(p.dir);
@@ -132,6 +132,7 @@ function finalize(p, wt, ticket, baseRef) {
       expectedBase: git(wt, 'rev-parse', `${baseRef}^{commit}`), expectedHead: git(wt, 'rev-parse', 'HEAD'),
       expectedSigner: 'D1A40D00000000000000000000000000DEADBEEF', files_modified: TICKETS[ticket].files,
       ticketTitle: 'Diamond child work', ticketType: 'implementation',
+      inherited,
     });
     return null;
   } catch (error) {
@@ -262,6 +263,84 @@ test('ordinary create refreshes the renamed parent and refuses a remote head new
   assert.equal(git(p.clone, 'rev-parse', ref), observed);
   assert.equal(git(p.clone, 'rev-parse', `origin/${B(1)}`), old);
 });
+
+for (const variant of ['exact', 'missing', 'uncommitted', 'foreign', 'other phase', 'ambiguous', 'moved']) {
+  test(`ordinary create verifies a renamed non-primary parent (${variant})`, () => {
+    const p = project({ carrier: true });
+    const branch = 'ticket/T-90-02-renamed';
+    git(p.seed, 'branch', '-m', B(2), branch);
+    git(p.seed, 'push', '-q', 'origin', branch, ':' + B(2));
+    const head = git(p.seed, 'rev-parse', branch);
+    useLocalTransport(p);
+    const rows = {
+      'T-90-01': { branch: B(1), status: 'branched' },
+      'T-90-02': stackPr(2, branch, head, EPIC),
+      'T-90-03': { branch: B(3), status: 'pending', base: B(1), base_merge: EPIC, cascade_merge: [branch] },
+    };
+    if (variant === 'missing') delete rows['T-90-02'].pr_binding;
+    if (variant === 'foreign') rows['T-90-02'].pr_binding.repo = 'acme/foreign';
+    if (variant === 'ambiguous') {
+      const graph = JSON.parse(fs.readFileSync(path.join(p.graph, 'tickets.json'), 'utf8'));
+      graph.tickets['T-90-04'] = { ...TICKETS['T-90-02'], branch: B(4) };
+      write(p.graph, 'tickets.json', JSON.stringify(graph));
+      rows['T-90-04'] = stackPr(4, branch, head, EPIC);
+    }
+    if (variant === 'moved') {
+      git(p.seed, 'checkout', '-q', branch);
+      write(p.seed, 'advance.txt', 'new carrier head\n');
+      commitAll(p.seed, 'advance renamed branch');
+      git(p.seed, 'push', '-q', 'origin', branch);
+    }
+    publishStack(p, rows, { diamond: true });
+    if (variant === 'uncommitted') fs.unlinkSync(path.join(p.graph, 'delivery-state-meta.json'));
+    if (variant === 'other phase') {
+      const graph = JSON.parse(fs.readFileSync(path.join(p.graph, 'tickets.json'), 'utf8'));
+      graph.tickets['T-90-02'].phase = '91';
+      write(p.graph, 'tickets.json', JSON.stringify(graph));
+    }
+    const result = create(p, 'T-90-03', B(3), B(1));
+    if (variant !== 'exact') {
+      assert.notEqual(result.status, 0, result.stderr);
+      assert.match(result.stderr, variant === 'moved' ? /differs from the committed carrier head/ : /no verified same-phase carrier/);
+      assert.equal(fs.existsSync(path.join(p.wtRoot, 'T-90-03')), false);
+      assert.equal(spawnSync('git', ['-C', p.clone, 'show-ref', '--verify', '--quiet', `refs/heads/${B(3)}`]).status, 1);
+      return;
+    }
+    assert.equal(result.status, 0, result.stderr);
+    const worktree = result.stdout.trim();
+    assert.equal(fs.readFileSync(path.join(worktree, 'b.txt'), 'utf8'), 'b\n');
+    git(worktree, 'merge-base', '--is-ancestor', head, 'HEAD');
+    assert.match(result.stderr, /cascade-merged ticket\/T-90-02-renamed/);
+    write(worktree, 'c.txt', 'child change\n');
+    commitAll(worktree, 'child change');
+    const scope = scopeGate(p, worktree, 'T-90-03', B(1));
+    assert.equal(scope.status, 0, scope.stderr + scope.stdout);
+    assert.deepEqual(JSON.parse(scope.stdout).cascade, [`origin/${branch}`]);
+
+    git(p.seed, 'checkout', '-q', branch);
+    write(p.seed, 'advance.txt', 'new carrier head\n');
+    commitAll(p.seed, 'advance renamed branch after worktree creation');
+    const advanced = git(p.seed, 'rev-parse', 'HEAD');
+    git(p.seed, 'push', '-q', 'origin', branch);
+    git(p.clone, 'fetch', '-q', p.origin, `refs/heads/${branch}:refs/remotes/origin/${branch}`);
+    assert.equal(git(p.clone, 'rev-parse', `origin/${branch}`), advanced);
+    const unchangedBoard = scopeGate(p, worktree, 'T-90-03', B(1));
+    assert.equal(unchangedBoard.status, 0, unchangedBoard.stderr + unchangedBoard.stdout);
+    assert.deepEqual(JSON.parse(unchangedBoard.stdout).outside, []);
+    git(worktree, 'reset', '-q', '--soft', 'HEAD~1');
+    const finalization = finalize(p, worktree, 'T-90-03', `origin/${B(1)}`);
+    assert.ok(!/out-of-scope|diamond scope base/.test(String(finalization || '')), String(finalization));
+
+    rows['T-90-02'].head_sha = advanced;
+    publishStack(p, rows, { diamond: true });
+    const advancedBoard = scopeGate(p, worktree, 'T-90-03', B(1));
+    assert.equal(advancedBoard.status, 2, advancedBoard.stderr + advancedBoard.stdout);
+    assert.match(advancedBoard.stderr, /worktree does not contain the committed carrier head/);
+    assert.match(String(finalize(p, worktree, 'T-90-03', `origin/${B(1)}`)), /worktree does not contain the committed carrier head/);
+    const preparedFinalization = finalize(p, worktree, 'T-90-03', `origin/${B(1)}`, { [branch]: head });
+    assert.ok(!/out-of-scope|diamond scope base/.test(String(preparedFinalization || '')), String(preparedFinalization));
+  });
+}
 
 for (const competing of [false, true]) {
   test(`bound create uses both parents in a foreign checkout (competing graph: ${competing})`, () => {

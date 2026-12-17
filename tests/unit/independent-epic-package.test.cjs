@@ -617,18 +617,30 @@ for (const runtime of ['codex', 'claude']) {
           },
         };
         const lock = path.join(common, 'shipyard-git.lock');
+        const priorAttempts = new Set(Object.keys(f.owner().checkpoint.recovery.admission?.attempts || {}));
         fs.mkdirSync(lock);
         try {
           await assert.rejects(() => dispatch.launch(launchArgs, launchOptions), { code: 'GIT_GUARD_HELD' });
           assert.equal(child, undefined);
         } finally { fs.rmdirSync(lock); }
-        const held = Object.values(f.owner().checkpoint.recovery.admission.attempts)
-          .find(row => row.kind === 'guard' && row.status === 'registered');
-        assert.equal(output(f.dispatch(['guard-reconcile', '--guard', held.attempt])).status, 'settled');
+        const refusedGuards = Object.values(f.owner().checkpoint.recovery.admission.attempts)
+          .filter(row => row.kind === 'guard' && !priorAttempts.has(row.attempt));
+        assert.equal(refusedGuards.length, 1);
+        const [refused] = refusedGuards;
+        assert.equal(refused.status, 'settled');
+        assert.equal(refused.dispatched, undefined);
+        const { intentKey, createRepositoryEffectStore } = f.mod('run-store');
+        const refusedKey = intentKey(f.bindings.a, refused.attempt);
+        const refusedIntent = f.owner().checkpoint.intents[refusedKey];
+        assert.equal(refusedIntent.status, 'settled');
+        assert.deepEqual(refusedIntent.settlement, { disposition: 'not_applied', evidence: { no_dispatch_journal: true } });
+        assert.deepEqual(createRepositoryEffectStore().read().intents[refusedKey], refusedIntent);
         assert.equal(capacityFor(f).snapshot().in_flight, 0);
         const launched = await dispatch.launch(launchArgs, launchOptions);
         const guard = launched.attempt;
+        assert.notEqual(guard, refused.attempt);
         await assert.rejects(() => dispatch.launch(launchArgs, launchOptions), { code: 'RECONCILE_REQUIRED' });
+        assert.deepEqual(foundAttempt(f, refused.attempt), refused);
         assert.equal(child.env.SHIPYARD_EPIC_ATTEMPT, guard);
         assert.equal(child.env.SHIPYARD_EPIC_BINDING, undefined);
         assert.equal(child.args[0], path.join(installed.scripts, runtime === 'codex' ? 'codex-delivery-host.cjs' : 'claude-role-host.cjs'));
