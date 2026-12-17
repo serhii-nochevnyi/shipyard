@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { CODEX_MODEL_IDS } = require('./runtime-adapters.cjs');
-const { createDurableRecorder, epicNativeSpawn } = require('./dispatch-boundary.cjs');
+const { createDurableRecorder, epicNativeSpawn, recordCodexSpawnRefusal } = require('./dispatch-boundary.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, probeReasonToCode } = require('./runtime-context.cjs');
 
 const SCHEMA = 'shipyard.codex-runtime-host.v1';
@@ -1282,6 +1282,7 @@ function createCodexCliLauncher(options = {}) {
         stdio: gated ? ['pipe', 'pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
+      if (spawnImpl === spawn) throw error;
       failBeforeSpawn(error);
     }
     let spawned = hasPid();
@@ -1298,7 +1299,10 @@ function createCodexCliLauncher(options = {}) {
     if (completion && spawnImpl === spawn && !spawned) {
       const { error } = await completion;
       if (!spawned && !hasPid() && error?.path === launcher && error.syscall === 'spawn ' + launcher
-          && Number.isInteger(error.errno) && error.errno < 0) failBeforeSpawn(error);
+          && Number.isInteger(error.errno) && error.errno < 0) {
+        recordCodexSpawnRefusal();
+        failBeforeSpawn(error);
+      }
       fail('RUNTIME_EVIDENCE_MISSING', 'Codex native process has no positive original pid');
     }
     if (!child || !child.stdout || !child.stderr || !child.stdin || typeof child.on !== 'function') {

@@ -320,7 +320,15 @@ of a still-running CI — a thread answered now is answered against the wrong di
 No agent and no model: run the script in the ticket's worktree yourself, then
 push and go to 1.
 
-When the duty includes `base_refresh`, use its four values in the pinned command:
+When a protected epic duty includes `base_refresh`, use its original duty ID
+with the Codex Sentinel action:
+
+```bash
+node "$SHIPYARD_ROOT/scripts/sentinel.cjs" act <T> --action base-merge \
+  --runtime codex --duty <duty> --graph <graph> --json
+```
+
+In a legacy checkout, use the four observed values in the pinned command:
 
 ```bash
 node "$SHIPYARD_ROOT/scripts/base-merge.cjs" <T> --worktree <worktree> --base <base> \

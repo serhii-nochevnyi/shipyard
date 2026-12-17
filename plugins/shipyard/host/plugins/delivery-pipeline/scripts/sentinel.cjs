@@ -120,7 +120,7 @@ const runtime = valueFlag('runtime') || process.env.SHIPYARD_RUNTIME || null;
 
 if (cmd === 'act') {
   if (!actions.has(valueFlag('action'))) fail('unknown Sentinel action', 2);
-  const positionals = new Set(['action', 'graph', 'guard', 'duty', 'run', 'scope', 'parked', 'epic-binding']);
+  const positionals = new Set(['action', 'graph', 'guard', 'duty', 'run', 'scope', 'parked', 'epic-binding', 'runtime']);
   const allowed = new Set();
   for (let i = 2; i < argv.length; i++) {
     const key = argv[i].slice(2);
@@ -2442,12 +2442,15 @@ function registeredCheckout(repo, ticket, branch) {
   return worktree;
 }
 
-async function repairChild(ticket, pr, worktree, { parent, duty, stage } = {}) {
+async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh } = {}) {
   const selectors = [...(parent ? ['--parent', parent] : []), ...(duty ? ['--duty', duty] : [])];
   const args = [path.join(__dirname, 'base-merge.cjs'), ticket, '--worktree', worktree, '--base', pr.baseRefName,
     '--graph', GRAPH_DIR, '--json', ...selectors];
   const env = remoteContext.env || gitEnv;
-  const invoke = async name => JSON.parse(await runEffectCommand(process.execPath, [...args, '--stage', name], {
+  const exact = refresh ? ['--expect-pr', String(refresh.pr), '--expect-head', refresh.head,
+    '--expect-base-oid', refresh.base_head] : [];
+  const invoke = async name => JSON.parse(await runEffectCommand(process.execPath,
+    [...args, '--stage', name, ...(name === 'merge' ? exact : [])], {
     cwd: worktree, env, authorize() {},
   }) || '{}');
   if (stage === 'reconcile') return invoke('reconcile');
@@ -2596,6 +2599,9 @@ async function act(id, action) {
   if (['base-merge', 'push', 'reconcile'].includes(action)) {
     const worktree = registeredCheckout(repo, id, pr.headRefName);
     if (!worktree) throw new Error('the ticket branch has no verified worktree');
+    const refresh = action === 'base-merge' ? item?.base_refresh : null;
+    if (refresh && (refresh.pr !== pr.number || refresh.head !== pr.headRefOid || refresh.base !== pr.baseRefName
+        || refresh.base_head !== pr.baseRefOid)) throw new Error('the pinned CI refresh differs from the live PR');
     const parent = tickets[id].primary_parent;
     const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id, { publication: upgradedLegacy });
     let duty = valueFlag('duty');
@@ -2607,7 +2613,7 @@ async function act(id, action) {
     if (!owner && !['base-merge', 'ci-fix'].includes(item?.action) && action === 'base-merge') {
       throw new Error('the current legacy PR does not require base repair');
     }
-    return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty,
+    return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty, refresh,
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
   }
   if (action === 'rerequest') {

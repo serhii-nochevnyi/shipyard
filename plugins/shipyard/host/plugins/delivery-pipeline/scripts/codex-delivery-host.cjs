@@ -878,7 +878,7 @@ async function runCiFinalizer(candidate, root, key, parameters, options) {
       fail('COMMIT_FINALIZATION_FAILED', 'CI signer did not register a process group');
     // @invariant: the finalizer cannot read its signing request before group custody is durable.
     write({ state: 'group', pid: child.pid }, previous);
-    options.epicAdmission?.linkMutationProcess('sign', child.pid);
+    options.epicAdmission?.linkMutationProcess(options.signStage || 'sign', child.pid);
     child.stdin.end(JSON.stringify(parameters));
   } catch (error) {
     child.stdin.destroy();
@@ -982,7 +982,7 @@ async function finalizeCandidate(candidate, stateRoot, key, options) {
     verificationEvidenceDigest: candidate.verification.evidence_digest,
     requireRawAncestry: candidate.expected_role === 'ci-fix',
   };
-  const committed = await repairEffect(options, 'sign', { commit: candidateCommit(candidate) }, () =>
+  const committed = await repairEffect(options, options.signStage || 'sign', { commit: candidateCommit(candidate) }, () =>
     candidate.expected_role === 'ci-fix'
     ? runCiFinalizer(candidate, stateRoot, key, parameters, options)
     : finalizer(options)(parameters));
@@ -992,6 +992,7 @@ async function finalizeCandidate(candidate, stateRoot, key, options) {
     schema: FINALIZATION_SCHEMA, version: 1, candidate_id: candidate.candidate_id,
     commit: artifact.commit, signer: artifact.signer, parent: candidate.expected_head,
     tree: candidate.scoped_tree, changed: [...artifact.changed],
+    ...(options.signStage === 'sign-recovery' && { sign_stage: options.signStage }),
   }, key)) + '\n', { exclusive: true });
   return artifact;
 }
@@ -3326,7 +3327,7 @@ function completeCiLineage(ciSubject, dispatchId, result, stateRoot, key, { laun
       fail('CI_PREDECESSOR_INVALID', 'CI completion has no matching protected reservation');
     if (result.stage === 'not-spawned') {
       const boundary = ciRecorder(attempt).getReservation(dispatchId);
-      if (!launchOwner || attempt.stage !== 'launching'
+      if (!launchOwner || !['reserved', 'launching'].includes(attempt.stage)
           || attempt.child_pid !== undefined || attempt.native_stopped !== undefined
           || attempt.receipt_sha256 !== undefined || !boundary || boundary.recorded)
         fail('CI_PREDECESSOR_INVALID', 'native spawn failure differs from its original CI reservation');
@@ -3474,9 +3475,15 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
     const run = options.execFileSync || execFileSync;
     const gitOptions = { cwd: root, env: scopeFreeEnv(), encoding: 'utf8', timeout: 120000 };
     const remoteHead = () => ciRemoteHead(options, root, target);
+    const publishedPr = () => ciContext.observeCodexPublication(subject.prepared, artifact.commit, options);
+    const confirmPublication = () => {
+      if (!publishedPr() || remoteHead() !== artifact.commit)
+        fail('REPAIR_PUBLICATION_PENDING', 'live PR and remote branch disagree on the signed CI commit');
+      options.epicAdmission?.fence(['native']);
+      return artifact.commit;
+    };
     let pushAttempts = pushes;
     try {
-      const publishedPr = () => ciContext.observeCodexPublication(subject.prepared, artifact.commit, options);
       if (!stored || !publishedPr()) {
         if (status === 'confirmed' || pushAttempts >= 2 || reservation.status !== 'pending')
           fail('REPAIR_PUBLICATION_PENDING', 'original CI publication cannot spend another push');
@@ -3487,9 +3494,14 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
           fail('CI_PREDECESSOR_INVALID', 'original CI publication journal prefix changed');
         if (remoteHead() !== candidate.expected_head)
           fail('REPAIR_PUBLICATION_PENDING', 'original CI lease head is no longer on the remote branch');
-        if (options.epicAdmission && pushAttempts)
-          fail('REPAIR_PUBLICATION_PENDING', 'native CI publication requires reconciliation before a new push');
-        repairEffect(options, 'push', { commit: candidateCommit(candidate) }, () => {
+        const retry = pushAttempts === 1;
+        if (retry) options.epicAdmission?.confirmMutation('push', () => {
+          options.epicAdmission.liveRepair(candidate.expected_head);
+          if (remoteHead() !== candidate.expected_head)
+            fail('REPAIR_PUBLICATION_PENDING', 'the original CI push cannot be reconciled as unapplied');
+          return { disposition: 'not-applied', head: candidate.expected_head };
+        });
+        repairEffect(options, retry ? 'push-retry' : 'push', { commit: candidateCommit(candidate) }, () => {
           record('pending', ++pushAttempts);
           try {
             run('git', ['push', '--porcelain', '--force-with-lease=' + target + ':' + candidate.expected_head,
@@ -3501,23 +3513,16 @@ function publishSignedCiRepair(candidateId, artifact, options, stateRoot, key) {
             if (attempt >= delays.length) fail('REPAIR_PUBLICATION_PENDING', 'signed CI push is not visible on the live PR');
             pauseSync(options, delays[attempt]);
           }
-          if (remoteHead() !== artifact.commit)
-            fail('REPAIR_PUBLICATION_PENDING', 'live PR and remote branch disagree on the signed CI commit');
-          options.epicAdmission?.liveRepair(artifact.commit);
+          confirmPublication();
         });
       }
-      if (remoteHead() !== artifact.commit)
-        fail('REPAIR_PUBLICATION_PENDING', 'live PR and remote branch disagree on the signed CI commit');
-      options.epicAdmission?.liveRepair(artifact.commit);
+      confirmPublication();
     } catch (error) {
       const refusal = candidateRefusal('REPAIR_PUBLICATION_PENDING',
         'signed CI publication needs independent confirmation; resume candidate ' + candidateId + ': ' + error.message, candidate);
       throw refusal;
     }
-    options.epicAdmission?.confirmMutation('push', () => {
-      options.epicAdmission.liveRepair(artifact.commit);
-      return artifact.commit;
-    });
+    options.epicAdmission?.confirmMutation(pushAttempts === 2 ? 'push-retry' : 'push', confirmPublication);
     record('confirmed', pushAttempts);
     completeCiLineage(subject, candidate.dispatch_id, { status: 'confirmed', outcome: 'fixed',
       receipt_sha256: original.digest, result_head: artifact.commit, candidate_id: candidateId, hypothesis: subject.hypothesis },
@@ -4309,7 +4314,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
         fail('GUARD_CHANGED', 'the signed recovery candidate differs from the native duty');
       }
       release = duty.beginRepairRecovery();
-      if (!finalized) duty.liveRepair();
+      if (!finalized && candidate.expected_role !== 'ci-fix') duty.liveRepair();
     }
     if (finalized) {
       const changed = git(worktree, ['diff', '--name-only', '--no-renames', candidate.resume_committed ? candidate.resume_diff_base || candidate.expected_base : candidate.expected_head, finalized.commit])
@@ -4329,10 +4334,12 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
           const published = readSealed(path.join(stateRoot, directory, candidateId + '.json'), key);
           if (!['pending', 'confirmed'].includes(published?.status) || published.candidate_id !== candidateId
               || published.commit !== finalized.commit) throw error;
-          duty.liveRepair(finalized.commit);
+          if (candidate.expected_role === 'ci-fix') duty.fence(['native']);
+          else duty.liveRepair(finalized.commit);
         }
       }
-      options.epicAdmission?.confirmMutation('sign', () => finalized.commit);
+      options.epicAdmission?.confirmMutation(finalized.sign_stage === 'sign-recovery' ? 'sign-recovery' : 'sign',
+        () => finalized.commit);
       const artifact = Object.freeze({ schema: 'shipyard.codex-delivery-artifact.v1', status: 'committed', ticket: candidate.ticket,
         commit: finalized.commit, signer: finalized.signer, changed: Object.freeze([...finalized.changed]),
         candidate_id: candidateId, tree: candidate.scoped_tree,
@@ -4348,7 +4355,13 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
 
     if (candidate.expected_role === 'ci-fix') {
       const stale = await retireStaleCiCandidate(candidate, recorder, options, stateRoot, key, lock);
-      if (stale) return stale;
+      if (stale) {
+        const discarded = () => ({ disposition: 'not-applied', candidate_id: candidateId });
+        duty?.confirmMutation('sign', discarded);
+        duty?.confirmMutation('sign-recovery', discarded);
+        duty?.complete(stale);
+        return stale;
+      }
     }
 
     const liveHead = git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
@@ -4433,7 +4446,12 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
       throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'a prior signing attempt may already have written the commit', candidate);
     }
     options.controller?.assertOwner(liveScope.run_id);
-    const artifact = await finalizeCandidate(candidate, stateRoot, key, { ...options, recorder, scope: liveScope });
+    const signStage = duty && candidate.expected_role === 'ci-fix' ? 'sign-recovery' : 'sign';
+    if (signStage === 'sign-recovery') duty.confirmMutation('sign', () => {
+      duty.liveRepair();
+      return { disposition: 'not-applied', head: candidate.expected_head };
+    });
+    const artifact = await finalizeCandidate(candidate, stateRoot, key, { ...options, recorder, scope: liveScope, signStage });
     const result = Object.freeze({ schema: SCHEMA, status: 'committed', resumed: true, idempotent: false,
       candidate_id: candidateId, artifact, ...sealExecutorPublication(candidate, artifact, recorder), ...(candidate.expected_role === 'review-fix'
         ? finishRepairRecovery(candidate, artifact, options, stateRoot, key, recorder)
@@ -4849,7 +4867,7 @@ function createCodexDeliveryHost(options = {}) {
       let result;
       try { result = await withEpicAdmission(epic, () => dispatchAgent(request.dispatch_id, context)); }
       catch (error) {
-        if (ciNativeStarted && isNativeSpawnFailure(error, scope, request.dispatch_id))
+        if (ciDispatch && isNativeSpawnFailure(error, scope, request.dispatch_id))
           ciDispatch.update({ status: 'abandoned', stage: 'not-spawned' });
         else if (ciNativeStarted && (ciNativeStopped || ['NONCOMPLIANT_RECEIPT', 'MISSING_RECEIPT',
           'RUNTIME_EVIDENCE_MISMATCH', 'RUNTIME_EVIDENCE_INVALID', 'RUNTIME_EVIDENCE_MISSING'].includes(error.code)))

@@ -213,7 +213,9 @@ test('CI observation joins one current provider job to the live PR check', () =>
   writeJson(path.join(graphDir, 'tickets.json'), {
     tickets: { 'T-01-01': { branch, plan, repo: 'example/project', phase: '01', pr_base: 'main', files: [plan] } },
   });
-  writeJson(path.join(graphDir, 'delivery-state.json'), { 'T-01-01': { pr: 7, base: 'main', branch } });
+  writeJson(path.join(graphDir, 'delivery-state.json'), { 'T-01-01': {
+    pr: 7, base: 'main', branch, repo_resolution: { repository_root: worktree },
+  } });
   const file = path.join(worktree, 'locator.json');
   write(path.join(worktree, '.git/info/exclude'), '\n.planning/\nlocator.json\n');
   const prefix = 'repos/example/project';

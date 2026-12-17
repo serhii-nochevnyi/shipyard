@@ -2474,7 +2474,7 @@ for (const pilot of [false, true]) {
   });
 }
 
-async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null) {
+async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null, nativeRecovery = false) {
   const f = fixture({ physicalPaths: true });
   const ci = mutation?.startsWith('ci-');
   const fixerRole = ci ? 'ci-fix' : 'review-fix';
@@ -4024,8 +4024,33 @@ exec gpg "$@"
         await assert.rejects(run, error => { refused = error; return error.code === 'REPAIR_PUBLICATION_PENDING'; });
         assert.equal(pushes, 1); assert.equal(launches, 1);
         const candidate = JSON.parse(fs.readFileSync(candidatePath(f, refused.candidate_id))).payload;
+        const recorder = createDurableRecorder(candidate.receipt_store);
+        const reconciled = new Map();
+        const retried = new Set();
+        const authority = nativeRecovery ? {
+          kind: 'duty',
+          checked: { head_oid: candidate.expected_head, base_oid: candidate.expected_base,
+            head: candidate.branch, pr: candidate.ci_subject.selector.pr },
+          receipt: () => recorder.getVerifiedRecord(candidate.dispatch_id),
+          beginRepairRecovery: () => () => {},
+          liveRepair: (head = candidate.expected_head) => {
+            if (publishedHead !== head || f.base !== candidate.expected_base)
+              throw Object.assign(new Error('native PR subject moved'), { code: 'GUARD_CHANGED' });
+          },
+          confirmMutation: (stage, observe) => reconciled.set(stage, observe()),
+          mutateRepair: (stage, head, apply) => {
+            assert.equal(stage, 'push-retry');
+            assert.equal(reconciled.get('push').disposition, 'not-applied');
+            assert.ok(!retried.has(stage));
+            authority.liveRepair(head);
+            retried.add(stage);
+            return apply();
+          },
+          fence: stages => assert.deepEqual(stages, ['native']),
+          complete: result => assert.equal(result.publication.status, 'confirmed'),
+        } : undefined;
         const recover = () => createFinalizationRecoveryHost({ ...cliOptions(f),
-          recorder: createDurableRecorder(candidate.receipt_store), getPullRequest: live, repairLiveRetryDelaysMs: [],
+          recorder, epicAdmission: authority, getPullRequest: live, repairLiveRetryDelaysMs: [],
           execFileSync: transport, verificationAllowList }).resumeFinalization(refused.candidate_id, f.scope);
         assert.equal(git(realCiRemote, 'rev-parse', ciTarget), publishedHead);
         ciConfirmation = true;
@@ -4040,6 +4065,7 @@ exec gpg "$@"
           assert.deepEqual((await recover()).publication, recovered.publication);
           assert.equal(git(realCiRemote, 'rev-parse', ciTarget), recovered.artifact.commit);
           assert.equal(pushes, 1);
+          if (authority) assert.equal(reconciled.get('push'), recovered.artifact.commit);
           assert.deepEqual(readLineage().ledger.attempts[0].scope, prior.scope);
           checkId += 10; jobId += 10; ciRun++;
           output.status = 'no-op';
@@ -4090,6 +4116,7 @@ exec gpg "$@"
           assert.equal(git(realCiRemote, 'rev-parse', ciTarget), recovered.artifact.commit);
           assert.equal(pushes, mutation === 'ci-pending-publication' ? 1 : 2);
           if (pushes === 2) assert.deepEqual(ciPushArguments[1], ciPushArguments[0]);
+          if (authority) assert.equal(reconciled.get('push-retry'), recovered.artifact.commit);
         } else {
           await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
           await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING' });
@@ -6531,6 +6558,10 @@ for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-ca
   'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
+for (const mutation of ['ci-push-before-update', 'ci-published-base-advanced']) {
+  test('protected CI publication recovery: ' + mutation, () =>
+    withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation, null, null, true)));
+}
 
 for (const variant of ['success', 'missing-body', 'missing-evidence', 'malformed', 'wrong-ticket', 'forged-receipt', 'unearned-committed', 'unresolved-ready', 'blocked', 'receipt-swap', 'files-after-signing', 'head-before-sealing']) {
   test('native executor publication contract: ' + variant, async () => {

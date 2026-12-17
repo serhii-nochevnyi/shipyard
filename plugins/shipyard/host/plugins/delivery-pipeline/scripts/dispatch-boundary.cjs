@@ -327,7 +327,8 @@ function consumeEpicAdmission(subject, options = {}) {
             || digest(recorder.getReservation(dispatchId)?.epic || null) !== digest(link)) {
           refuse('RECONCILE_REQUIRED', 'native process lacks its authenticated receipt reservation');
         }
-        if (current.native_dispatch.spawn_started) refuse('RECONCILE_REQUIRED', 'native process already started');
+        if (current.native_dispatch.spawn_started || current.native_dispatch.spawn_refused)
+          refuse('RECONCILE_REQUIRED', 'native process already has a launch observation');
         if (kind === 'successor') {
           const events = require('./wait-events.cjs');
           const published = events.readPublishedUnlocked(graphDir);
@@ -345,6 +346,16 @@ function consumeEpicAdmission(subject, options = {}) {
     child(pid) {
       if (!Number.isSafeInteger(pid) || pid <= 0) return;
       fence(['native'], current => { current.native_dispatch.child_pid = pid; });
+    },
+    codexSpawnRefused() {
+      if (runtime !== 'codex' || role !== 'ci-fix') return;
+      fence(['native'], current => {
+        const native = current.native_dispatch;
+        if (!native.spawn_started || native.child_pid)
+          refuse('RECONCILE_REQUIRED', 'the failed spawn does not match the reserved native launch');
+        native.spawn_started = false;
+        native.spawn_refused = true;
+      });
     },
     receipt() {
       const current = recorder?.getVerifiedRecord(dispatchId);
@@ -600,7 +611,7 @@ async function guardNativeResult(epic, admitted, evidence, options) {
           const current = storedDuty();
           if (admitted.action === 'ci-fix' && result?.ci_outcome
               && result.status === result.ci_outcome.outcome && current?.status === 'registered'
-              && !current.native_dispatch && !current.runtime) return null;
+              && !current.native_dispatch && !current.runtime) return { ci_outcome: result.ci_outcome };
           return result;
         } catch (error) {
           const current = storedDuty();
@@ -616,6 +627,8 @@ async function guardNativeResult(epic, admitted, evidence, options) {
     if (response === null) return null;
     const row = Array.isArray(response) && response.length === 1 ? response[0] : response;
     const current = storedDuty();
+    if (admitted.action === 'ci-fix' && row?.ci_outcome && current?.status === 'registered'
+        && !current.native_dispatch && !current.runtime) return { handback: row.ci_outcome };
     const receipt = current?.status === 'settled' ? createDurableRecorder(current.native_dispatch.receipt_store)
       .getVerifiedRecord(current.native_dispatch.dispatch_id) : null;
     if (!isObject(row) || receipt?.epic?.attempt !== admitted.duty || receipt.epic.runtime !== runtime
@@ -669,17 +682,17 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
         const admitted = epic.mutate(ticket + '-' + duty, observe, () =>
           guardAdmit({ ...input, action: duty }, settings));
         const nested = await guardNativeResult(epic, admitted, evidence, options);
-        if (nested) {
+        if (nested && !nested.handback) {
           performed.push({ ticket, duty, status: 'complete', duty_id: admitted.duty });
           continue;
         }
-        pending.push(admitted);
+        pending.push(nested?.handback ? { ...admitted, ci_outcome: nested.handback } : admitted);
         performed.push({ ticket, duty, status: 'handed-back', duty_id: admitted.duty });
       } else {
         const result = epic.mutate(ticket + '-' + duty, observe, () =>
           JSON.parse((options.execGuardCommand || execFileSync)(process.execPath,
           [path.join(__dirname, 'sentinel.cjs'), 'act', ticket, '--graph', epic.graphDir,
-            '--guard', guard, '--action', duty, '--json'],
+            '--guard', guard, '--action', duty, '--runtime', epic.link.runtime, '--json'],
           { cwd: path.resolve(epic.graphDir, '../..'), env: epic.env, encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, maxBuffer: 128 * 1024 })));
         const confirmed = result?.applied === true || result?.confirmed === true || result?.pushed === true
@@ -778,6 +791,11 @@ function reconcileEpicNative({ graphDir, attempt }, options = {}) {
     },
   });
   return { ...recovered, ...recovery };
+}
+
+function recordCodexSpawnRefusal() {
+  const epic = epicLaunch.getStore();
+  if (isEpicAdmission(epic)) epic.codexSpawnRefused();
 }
 
 function epicNativeSpawn(runtime, run = spawn) {
@@ -3556,6 +3574,7 @@ module.exports = Object.freeze({
   isEpicAdmission,
   nativeTarget,
   epicNativeSpawn,
+  recordCodexSpawnRefusal,
   epicProtectedPaths,
   applyGuardRequests,
   reconcileEpicNative,

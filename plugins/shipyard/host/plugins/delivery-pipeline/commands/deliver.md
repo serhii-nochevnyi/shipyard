@@ -1099,7 +1099,11 @@ digest claims, signals or predecessor data. The host resolves the job, downloads
 its own log, binds the repair lineage and returns `ci_outcome`. Use that result
 for the rerun, quarantine, PLAN-defect and escalation actions below. For
 `base_refresh`, re-read the exact PR head, base ref and base object named by the
-host. Use the existing guarded `base-merge.cjs` action with `--base` from
+host. Under a protected epic, run `sentinel.cjs act <T> --action base-merge
+--runtime codex --duty <duty> --graph <graph> --json` with the original admitted
+duty. Sentinel rechecks the exact observation, merges the pinned base and
+confirms publication under that duty. For a legacy checkout without a duty, use
+`base-merge.cjs` with `--base` from
 `ci_outcome.base`, `--expect-pr` from `ci_outcome.pr`, `--expect-head` from
 `ci_outcome.head`, and `--expect-base-oid` from `ci_outcome.base_head`. The
 helper checks the live PR before fetching and rechecks it before updating the
@@ -1109,8 +1113,8 @@ After the base update, resync the
 board and require fresh terminal red checks on the new exact head before
 selecting another CI job. Run a Codex fallback duty pass with `--runtime codex`
 so a proven stale base is offered as `base-merge` before selecting a CI job.
-When the duty includes `base_refresh`, pass its `pr`, `base`, `head` and
-`base_head` fields to the same guarded command. Resync if the live PR differs
+When a legacy duty pass includes `base_refresh`, pass its `pr`, `base`, `head`
+and `base_head` fields to the same pinned command. Resync if the live PR differs
 from the delivery board or cannot be verified. For
 `flake_candidate`, request a single rerun and record the observed red or green
 result with the host's signature and head. A red result needs a fresh locator
