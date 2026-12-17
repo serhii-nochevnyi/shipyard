@@ -5,7 +5,10 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
-const { suite, test, done, assert } = require('./assert-harness.cjs');
+const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
+const test = (name, body) => {
+  if (!process.argv.includes('--epic-native-only') || name.startsWith('epic ')) runTest(name, body);
+};
 const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const boundaryModule = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
 const { createPlanningWriterLease } = require('../../plugins/delivery-pipeline/scripts/planning-writer-lease.cjs');
@@ -64,7 +67,7 @@ function fakeAdapter({ receipt = receiptFor, extra = {}, onLaunch, validateGener
   };
 }
 
-function writeStaticAgent(agentsDir, resolution) {
+function writeStaticAgent(agentsDir, resolution, sandbox) {
   const name = resolution.agent_file.replace(/\.toml$/, '');
   const text = [
     `# shipyard-policy-id = "${policy.POLICY.id}"`,
@@ -76,6 +79,7 @@ function writeStaticAgent(agentsDir, resolution) {
     `name = "${name}"`,
     `model = "${resolution.model}"`,
     `model_reasoning_effort = "${resolution.effort}"`,
+    ...(sandbox ? [`sandbox_mode = "${sandbox}"`] : []),
     "developer_instructions = '''\nagent\n'''",
     '',
   ].join('\n');
@@ -3276,6 +3280,701 @@ test('rollback ancestry survives overlapping provisional dispatches in separate 
   } finally {
     if (child && child.exitCode === null) child.kill();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('epic claim rejects upgraded legacy ingress before a native effect', () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-ingress-')));
+  const home = os.userInfo;
+  os.userInfo = () => ({ homedir: tmp });
+  try {
+    const root = path.join(tmp, 'project');
+    const graphDir = path.join(root, '.planning', 'graph');
+    fs.mkdirSync(graphDir, { recursive: true });
+    const git = (...args) => require('child_process').execFileSync('git', ['-C', root, ...args], { stdio: 'pipe' });
+    git('init', '-q', '-b', 'ticket/protected');
+    git('commit', '-q', '--allow-empty', '-m', 'seed');
+    const ticket = 'T-55-11';
+    fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets: {
+      [ticket]: { phase: 55, branch: 'ticket/protected', pr_base: 'main' },
+    } }));
+    const { bindEpic, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+    createRunController().beginEpic(bindEpic({ graphDir, phase: 55 }));
+    let effects = 0;
+    const boundary = boundaryModule.createDispatchBoundary({
+      cwd: root,
+      adapters: { codex: fakeAdapter({ onLaunch: () => { effects++; } }) },
+      recorder: boundaryModule.createDurableRecorder(path.join(tmp, 'receipts')),
+    });
+    assert.throws(() => boundary.dispatch({ runtime: 'codex', role: 'executor' },
+      { ticket, worktreePath: root }), { code: 'NATIVE_ADMISSION_REQUIRED' });
+    assert.equal(effects, 0);
+  } finally {
+    os.userInfo = home;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibility, autoMerge = false) {
+  const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
+  const { candidateDigests, policyFingerprint } = script('epic-admission');
+  const { createGraphRunStore } = script('run-store');
+  const { candidateRevisions, publicationHead, digest, SCHEMA_VERSION } = script('wait-events');
+  const { config } = script('pipeline-config').loadConfig(path.resolve(graphDir, '../..'));
+  const ids = Object.keys(tickets);
+  const active = new Set([{ identity: { phase: 55 }, membership: ids, owner: { epoch } }]);
+  tickets = script('phase-dependencies').projectPhaseDependencies(tickets, active).tickets;
+  for (const id of ids) {
+    const row = tickets[id];
+    Object.assign(state[id], { dependency_epoch: epoch, dependency_mode: 'independent',
+      dependency_digest: script('run-store').digest([row.branch, row.epic, row.repo ?? null, row.depends_on, row.primary_parent]) });
+  }
+  const schedule = { admission_policy: policyFingerprint(config), maxConcurrentAgents: config.max_concurrent_agents,
+    autoMerge: autoMerge || config.auto_merge === 'epic' && config.integration_mode === 'epic-stacked' };
+  if (admissionEligibility) schedule.admission_eligibility = admissionEligibility;
+  const observation = { scheduling: schedule, tickets: Object.fromEntries(ids.map(id => [id, {
+    status: state[id].status, pr: state[id].pr || null, head: state[id].head_sha || null,
+  }])) };
+  observation.admission = candidateRevisions(null, candidateDigests({ graphDir, tickets, state, observation, ids }));
+  const board = JSON.stringify(state);
+  const front = JSON.stringify({ actionable: {}, waiting: {} });
+  const at = new Date().toISOString();
+  fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), board);
+  fs.writeFileSync(path.join(graphDir, 'delivery-front.json'), front);
+  fs.writeFileSync(path.join(graphDir, 'delivery-state-meta.json'), JSON.stringify({
+    schema_version: SCHEMA_VERSION, generation: 1, observed_at: at, generated_at: at,
+    observation_generation: 1, observation_projection: observation,
+    binding: { schema_version: SCHEMA_VERSION, state_digest: digest(board), front_digest: digest(front),
+      observation_digest: digest(observation), observation_generation: 1 },
+  }));
+  createGraphRunStore(graphDir).transact(facts => { facts.publication_head = publicationHead(graphDir); });
+}
+
+async function prepareNativeFixture(tmp, runtime, landing, {
+  guardOnly = false, link = true, guardDuty = 'fix', multipleGuards = false, visibleGuardArchives = false,
+} = {}) {
+  const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
+  const root = path.join(tmp, 'project');
+  const graphDir = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graphDir, { recursive: true });
+  const prRepo = 'acme/native-fixture';
+  const ticket = 'T-55-11';
+  const parent = 'T-55-01';
+  const carrier = 'T-55-02';
+  const epicBranch = 'epic/55';
+  const parentBranch = 'ticket/parent';
+  const renamedParent = 'ticket/renamed-parent';
+  const carrierBranch = 'ticket/carrier';
+  const base = landing ? carrierBranch : renamedParent;
+  const branch = 'ticket/successor';
+  const worktrees = path.join(tmp, 'worktrees');
+  const remote = path.join(tmp, 'origin.git');
+  const offlineSsh = path.join(tmp, 'offline-ssh');
+  fs.writeFileSync(offlineSsh, '#!/bin/sh\nexec git upload-pack "$T5511_ORIGIN"\n', { mode: 0o700 });
+  const preload = path.join(tmp, 'authority-home.cjs');
+  fs.writeFileSync(preload, "require('node:os').userInfo = () => ({ homedir: " + JSON.stringify(tmp) + ' });\n');
+  const git = (...args) => require('child_process').execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('init', '--bare', '-q', remote);
+  fs.writeFileSync(path.join(root, '.gitignore'), visibleGuardArchives ? '.planning/\n' : '.planning/\n.shipyard-*\n');
+  fs.writeFileSync(path.join(root, 'owned.txt'), 'base\n');
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  const oid = git('rev-parse', 'HEAD');
+  for (const name of [epicBranch, renamedParent, carrierBranch]) git('branch', name);
+  git('remote', 'add', 'origin', remote);
+  git('push', '-q', 'origin', 'main', epicBranch, renamedParent, carrierBranch);
+  git('remote', 'set-url', 'origin', 'git@github.com:' + prRepo + '.git');
+  const planPath = path.join(root, '.planning', 'phases', '55-native-test', '55-11-PLAN.md');
+  fs.mkdirSync(path.dirname(planPath), { recursive: true });
+  fs.mkdirSync(path.join(root, '.planning', 'architecture'));
+  fs.writeFileSync(path.join(root, '.planning', 'architecture', 'ADR-014-native.md'), '# ADR-014\n\nHonor selected models and effort.\n');
+  const planText = '# Successor\n\n## Context\nFollows ADR-014.\n\n## Acceptance criteria\n\n- Bind the approved base.\n\n## Verification commands\n\n- `node --version`\n';
+  fs.writeFileSync(planPath, planText);
+  const planSha256 = crypto.createHash('sha256').update(planText).digest('hex');
+  const row = branch => ({ phase: '55', title: branch, branch, epic: epicBranch,
+    pr_base: epicBranch, depends_on: [], files: ['owned.txt'], plan: path.relative(root, planPath), repo: null,
+    risk: 'low', human_checkpoint: false });
+  const tickets = { [ticket]: { ...row(branch), primary_parent: parent, pr_base: parentBranch, depends_on: [parent] },
+    [parent]: row(parentBranch), ...(landing || multipleGuards ? { [carrier]: row(carrierBranch) } : {}) };
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets }));
+  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
+    git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
+    pipeline: { integration_mode: 'epic-stacked', max_concurrent_agents: 1 },
+  }));
+  const prState = (id, name, number) => ({
+    status: 'pr-open', branch: tickets[id].branch, base: epicBranch, base_oid: oid,
+    pr_base: epicBranch, pr_base_sha: oid, head_sha: oid, pr: number, pr_branch: name,
+    matched_by: 'recorded', pr_binding: { ticket: id, repo: prRepo, number, branch: name },
+    checks: { total: 1, failing: 1 }, ready: true,
+  });
+  const state = {
+    [ticket]: { status: 'pending', branch, base, base_oid: oid, ready: true },
+    [parent]: { ...prState(parent, renamedParent, 31),
+      ...(multipleGuards ? { checks: { total: 1, passing: 1 }, epic: epicBranch, merge_scope: 'stacked' } : {}),
+      ...(guardDuty === 'merge' ? { checks: { total: 1, failing: 0, pending: 0 }, merge_scope: 'stacked',
+        integration_branch: 'main', epic: epicBranch, review_decision: 'APPROVED' } : {}),
+      ...(landing ? { status: 'merged', merged_into: carrierBranch, merge_sha: oid } : {}) },
+    ...(landing || multipleGuards ? { [carrier]: prState(carrier, carrierBranch, 32) } : {}),
+  };
+  const { bindEpic, createRunController } = script('run-controller');
+  const controller = createRunController({ leaseTtlMs: 120000 });
+  const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 55 }));
+  const verified = landing && controller.updateEpic(binding, cp => {
+    cp.handoff[parent] = {
+      status: 'verified', outcome: 'external', repository: prRepo, epic: epicBranch,
+      parent: { ticket: parent, number: 31, branch: renamedParent, headOid: oid },
+      intentId: 'external-merge', landingOid: oid, targetOid: oid,
+      target: carrierBranch, targetRef: 'refs/remotes/origin/' + carrierBranch,
+      children: { [ticket]: { status: 'absent' } }, childBases: { [ticket]: carrierBranch },
+    };
+  });
+  const admissionEligibility = verified
+    ? { [ticket]: { parked: false, handoff: script('run-store').digest(verified.checkpoint.handoff[parent]) } }
+    : undefined;
+  publishNativeFixture(graphDir, tickets, state, binding.epoch, admissionEligibility, multipleGuards);
+  script('lock').transitionGitGuard(root, facts => ({
+    ...facts, intakeClosed: true, inventoryComplete: true, processes: [],
+  }));
+  const prChanges = new Map();
+  const live = number => ({ number, state: 'OPEN', headRefName: number === 31 ? renamedParent : carrierBranch,
+    headRefOid: oid, baseRefName: epicBranch, baseRefOid: oid, isCrossRepository: false, ...prChanges.get(number) });
+  const gh = path.join(tmp, 'gh');
+  fs.writeFileSync(gh, [
+    '#!/bin/sh',
+    'case "$3" in',
+    `31) printf '%s' '${JSON.stringify(live(31))}' ;;`,
+    `*) printf '%s' '${JSON.stringify(live(32))}' ;;`,
+    'esac',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const env = {
+    ...process.env, PATH: tmp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+    GIT_SSH: offlineSsh, GIT_SSH_VARIANT: 'ssh', T5511_ORIGIN: remote, SHIPYARD_WORKTREE_ROOT: worktrees,
+    SHIPYARD_GRAPH_DIR: graphDir, SHIPYARD_EPIC_BINDING: JSON.stringify(binding),
+    SHIPYARD_RUNTIME: runtime,
+    SHIPYARD_CAPACITY_STORE: path.join(tmp, 'capacity'), SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',
+    SHIPYARD_CAPACITY_PROVIDER: runtime === 'codex' ? 'openai' : 'anthropic',
+  };
+  if (runtime === 'claude') {
+    delete env.CODEX_SANDBOX;
+    delete env.CODEX_SANDBOX_NETWORK_DISABLED;
+  }
+  const settings = { env, observePr: (_slug, number) => live(number) };
+  const admission = script('epic-admission');
+  if (guardOnly) {
+    const prWorktree = path.join(worktrees, parent);
+    git('worktree', 'add', '-q', prWorktree, renamedParent);
+    const openGuard = (anchor = parent) => {
+      env.SHIPYARD_EPIC_BINDING = JSON.stringify(binding);
+      try {
+        const request = { graphDir, runtime, ticket: anchor, dispatchId: 'dd-' + crypto.randomUUID() };
+        const guard = admission.guardAttempt(request, settings).guard;
+        admission.advanceDispatch({ ...request, guard }, settings);
+        admission.advanceDispatch({ ...request, guard, pid: process.pid }, settings);
+        env.SHIPYARD_EPIC_ATTEMPT = guard;
+        return guard;
+      } finally { delete env.SHIPYARD_EPIC_BINDING; }
+    };
+    const guard = openGuard();
+    const updatePr = (number, change, board) => {
+      prChanges.set(number, change);
+      if (board) {
+        Object.assign(state[number === 31 ? parent : carrier], board);
+        publishNativeFixture(graphDir, tickets, state, binding.epoch, admissionEligibility, multipleGuards);
+      }
+    };
+    return { script, guard, root, graphDir, settings, ticket: parent, second: carrier, oid, live, binding, prWorktree, openGuard, updatePr };
+  }
+  const claim = admission.trackerChallenge({ graphDir, ticket, stage: 'claim' }, settings).claim;
+  const request = { graphDir, ticket, claim, runtime };
+  const prepared = await admission.prepare(request, { ...settings, ensureDependencies() {} });
+  assert.equal(prepared.base.base, base);
+  assert.equal(prepared.base.proof.kind, landing ? 'stack-landing' : 'open-parent');
+  admission.trackerChallenge({ ...request, stage: 'setup' }, settings);
+  admission.confirmSetup(request, settings);
+  admission.trackerChallenge({ ...request, stage: 'native' }, settings);
+  const dispatch = { ...request, dispatchId: 'dd-' + crypto.randomUUID() };
+  admission.advanceDispatch(dispatch, settings);
+  if (link) admission.advanceDispatch({ ...dispatch, pid: process.pid }, settings);
+  delete env.SHIPYARD_EPIC_BINDING;
+  env.SHIPYARD_EPIC_ATTEMPT = claim;
+  const inheritedGraph = path.join(tmp, 'inherited', '.planning', 'graph');
+  fs.mkdirSync(inheritedGraph, { recursive: true });
+  fs.writeFileSync(path.join(inheritedGraph, 'tickets.json'), JSON.stringify({ tickets: {
+    [ticket]: { ...tickets[ticket], branch: 'ticket/inherited-graph-branch' },
+  } }));
+  env.SHIPYARD_GRAPH_DIR = inheritedGraph;
+  assert.equal(fs.existsSync(path.join(prepared.worktree, '.planning')), false);
+  return { ...prepared, ticket, root, row: tickets[ticket], branch, base, oid, planPath, planText,
+    planSha256, script, settings, inheritedGraph, binding, dispatch };
+}
+
+let fixtureQueue = Promise.resolve();
+const nativeFixtureTest = (name, body) => test(name, () => {
+  fixtureQueue = fixtureQueue.catch(() => {}).then(body);
+  return fixtureQueue;
+});
+
+nativeFixtureTest('epic claim launches both native delivery hosts once from each verified base', async () => {
+  for (const runtime of ['codex', 'claude']) {
+    for (const landing of [false, true]) {
+        const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-native-proof-')));
+        const { userInfo, homedir } = os;
+        os.userInfo = () => ({ homedir: tmp });
+        os.homedir = () => tmp;
+        const signer = require('../../plugins/delivery-pipeline/scripts/commit-signer.cjs');
+        const fingerprint = signer.signerFingerprint;
+        signer.signerFingerprint = () => 'A'.repeat(40);
+        try {
+          const f = await prepareNativeFixture(tmp, runtime, landing);
+          const storageRoot = path.join(tmp, 'host');
+          const recorder = boundaryModule.createDurableRecorder(path.join(storageRoot, 'receipts'));
+          const file = path.join(tmp, 'launch.json');
+          const delivery = f.script('deliver-dispatch');
+          const scope = { run_id: f.claim, ticket: f.ticket, worktree: f.worktree, phase: 55, runtime };
+          const status = { id: f.ticket, status: 'blocked', summary: 'Offline native result', blocking_count: 1 };
+          let actualEffects = 0;
+          const nativeEffect = boundaryModule.epicNativeSpawn(runtime, () => { actualEffects++; return {}; });
+          const execute = () => nativeEffect('offline-native', runtime === 'codex'
+            ? ['--ignore-user-config', 'default_permissions="shipyard-runtime"', 'permissions.shipyard-runtime.filesystem={}']
+            : ['--strict-mcp-config', '--settings', JSON.stringify({ sandbox: { enabled: true, failIfUnavailable: true,
+              filesystem: { denyRead: [], denyWrite: [] } }, permissions: { deny: [] } }), '--tools', 'Read', '--allowedTools', 'Read'],
+          { cwd: f.worktree, env: {} });
+          let run;
+          const options = { ...f.settings, graphDir: f.inheritedGraph, storageRoot, recorder,
+            verificationAllowList: [{ argv: ['node', '--version'], profile: 'host' }],
+            probe: { status: 'available' }, preflightStderr: { write() {} } };
+          if (runtime === 'codex') {
+            const request = delivery.buildCodexExecutorRequest({ id: f.ticket, row: f.row,
+              worktreePath: f.worktree, planSha256: f.planSha256, attempt: f.claim });
+            fs.writeFileSync(file, JSON.stringify(request));
+            const host = { scope: { ...scope, provider: 'openai' }, recorder, capabilities: {
+              supportedModels: ['gpt-6.2-sol', 'gpt-6-luna'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+            },
+              launch(selection, context) {
+                execute();
+                context.onCompleted({ launch_id: 'codex-offline', last_agent_message: JSON.stringify(status) });
+                return { launch_id: 'codex-offline', applied_model: selection.model, observed_model: selection.model,
+                  applied_effort: selection.reasoning_effort, observed_effort: selection.reasoning_effort };
+              },
+            };
+            run = () => f.script('codex-delivery-host').runCli(['--args-file', file], { write() {} }, { ...options, host });
+          } else {
+            const packet = delivery.buildExecutorPacket({ worktreePath: f.worktree, row: f.row, id: f.ticket,
+              planPath: f.planPath, planSha256: f.planSha256, planInWorktree: false, sourceRevision: f.oid, planText: f.planText });
+            const request = delivery.buildClaudeExecutorRequest({ id: f.ticket, row: { ...f.row, pr_base: f.base },
+              worktreePath: f.worktree, planPath: f.planPath, planSha256: f.planSha256,
+              packet, projectRoot: f.root, attempt: f.claim,
+              resolve: input => policy.resolveDispatch({ runtime: input.runtime, role: input.role, signals: input.signals }) });
+            fs.writeFileSync(file, JSON.stringify(request));
+            const evidence = new WeakMap();
+            const { transcriptEvidence } = require('./claude-test-evidence.cjs');
+            run = () => f.script('claude-delivery-host').runClaudeDeliveryCli(
+              ['--workflow', 'executors', '--request-file', file], { write() {} }, { ...options, preflightEnv: f.settings.env,
+                createRuntimeHost(runtimeOptions) {
+                  return { ...runtimeOptions, recorder, capabilities: {
+                    supportedModels: Object.values(f.script('claude-dispatch-adapter').CLAUDE_MODEL_ALIASES),
+                    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], observedModel: true, observedEffort: true,
+                  },
+                    agent(_prompt, selected) {
+                      execute();
+                      const result = { ...status };
+                      evidence.set(result, transcriptEvidence({ launch_id: 'claude-offline', applied_model: selected.model,
+                        observed_model: selected.model, applied_effort: selected.effort, observed_effort: selected.effort }));
+                      return result;
+                    },
+                    applicationEvidence: ({ result }) => evidence.get(result),
+                  };
+                },
+              });
+          }
+          const originalPr = f.settings.observePr;
+          options.now = () => Date.now() + 35000;
+          await assert.rejects(run, { code: 'TRACKER_REQUIRED' });
+          delete options.now;
+          options.observePr = (...args) => ({ ...originalPr(...args), headRefOid: 'a'.repeat(40) });
+          await assert.rejects(run, { code: 'BASE_PROOF_REQUIRED' });
+          assert.equal(actualEffects, 0);
+          options.observePr = originalPr;
+          const attempts = await Promise.allSettled([run(), run()]);
+          assert.equal(actualEffects, 1, JSON.stringify(attempts.map(item => item.reason?.stack || item.value)));
+          assert.equal(attempts.filter(item => item.status === 'fulfilled').length, 1);
+          const id = 'dispatch-' + f.claim.slice('successor-'.length);
+          const native = recorder.getVerifiedRecord(id);
+          assert.equal(native.epic.attempt, f.claim);
+          assert.equal(native.epic.capacity_id, f.claim);
+          assert.equal(native.epic.graph_dir, f.graph_dir);
+          assert.deepEqual(recorder.getReservation(id).epic, native.epic);
+          assert.equal(f.script('run-store').createGraphRunStore(f.graph_dir).read().epics[
+            f.script('run-store').epicKey({ ...native.epic, repository: gitCommon(f.root), phase: 55 })
+          ]?.checkpoint.recovery.admission.attempts[f.claim]?.status, 'native');
+        } catch (error) {
+          throw new Error(runtime + (landing ? ' verified landing carrier: ' : ' verified renamed parent: ') + error.stack);
+        } finally {
+          signer.signerFingerprint = fingerprint;
+          os.userInfo = userInfo;
+          os.homedir = homedir;
+          fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    }
+  }
+});
+
+function gitCommon(root) {
+  return require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs').repositoryIdentity(root);
+}
+
+nativeFixtureTest('epic ineligible guard duty settles without submitting and a later exact guard can run', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-guard-refusal-')));
+  const family = { userInfo: os.userInfo, homedir: os.homedir };
+  os.userInfo = () => ({ homedir: tmp });
+  os.homedir = () => tmp;
+  try {
+    const runtime = 'codex';
+    const role = 'pr-sentinel';
+    const f = await prepareNativeFixture(tmp, runtime, false, { guardOnly: true, guardDuty: 'merge' });
+    const admission = f.script('epic-admission');
+    const recorder = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+    const host = boundaryModule.createDispatchBoundary({ recorder, adapters: { codex: fakeAdapter() } });
+    const { createGraphRunStore, epicKey, digest } = f.script('run-store');
+    const graph = createGraphRunStore(f.graphDir);
+    const attempts = () => graph.read().epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts;
+    const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: f.settings.env.SHIPYARD_CAPACITY_STORE,
+      projectId: f.graphDir, provider: 'openai', accountScope: 'test', max: 1 });
+    const consume = env => boundaryModule.consumeEpicAdmission({ graphDir: f.graphDir, ticket: f.ticket,
+      worktree: f.root, runtime, role }, { ...f.settings, env });
+    const run = async (epic, duty, execGuardCommand) => {
+      await boundaryModule.withEpicAdmission(epic, () => host.dispatch({ runtime, role },
+        { ticket: f.ticket, worktreePath: f.root }));
+      const result = await boundaryModule.applyGuardRequests(epic, [{ ticket: f.ticket, duty }],
+        { ...f.settings, execGuardCommand });
+      epic.complete(result, result.pending_duties);
+      return result;
+    };
+    const epic = consume(f.settings.env);
+    assert.equal(epic.checked.members[0].duty, 'merge');
+    const blocked = await run(epic, 'ci-fix', () => assert.fail('an ineligible request cannot invoke the guard helper'));
+    assert.equal(blocked.outcome, 'blocked');
+    assert.match(blocked.refused[0].reason, /outside the current scoped duty/);
+    assert.deepEqual(blocked.pending_duties, []);
+    assert.deepEqual(Object.keys(attempts()), [f.guard]);
+    assert.equal(attempts()[f.guard].status, 'settled');
+    assert.deepEqual(Object.keys(attempts()[f.guard].native_dispatch.mutations || {}), []);
+    assert.equal(attempts()[f.guard].native_dispatch.result_digest, digest(blocked));
+    assert.equal(capacity.snapshot().in_flight, 0);
+    const env = { ...f.settings.env, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding), SHIPYARD_EPIC_ATTEMPT: undefined };
+    const request = { graphDir: f.graphDir, runtime, ticket: f.ticket, dispatchId: 'dd-' + crypto.randomUUID() };
+    const settings = { ...f.settings, env };
+    const sibling = f.script('capacity-lease').createCapacityCoordinator({ storeDir: env.SHIPYARD_CAPACITY_STORE,
+      projectId: 'sibling-epic', provider: 'openai', accountScope: 'test', max: 1 });
+    const slot = { attempt: 'sibling-slot', fingerprint: 'sibling-capacity', role: 'executor' };
+    assert.equal(sibling.reserveAttempt(slot).created, true);
+    assert.throws(() => admission.guardAttempt(request, settings), { code: 'CAPACITY_HELD' });
+    assert.equal(sibling.releaseAttempt(slot.attempt, slot.fingerprint).released, true);
+    const { guard } = admission.guardAttempt(request, settings);
+    admission.advanceDispatch({ ...request, guard }, settings);
+    admission.advanceDispatch({ ...request, guard, pid: process.pid }, settings);
+    let commands = 0;
+    const allowed = await run(consume({ ...env, SHIPYARD_EPIC_ATTEMPT: guard }), 'merge', (_node, args) => {
+      commands++;
+      assert.equal(args[args.indexOf('--guard') + 1], guard);
+      assert.equal(args[args.indexOf('--action') + 1], 'merge');
+      return JSON.stringify({ merged: true });
+    });
+    assert.equal(allowed.outcome, 'clear');
+    assert.equal(commands, 1);
+    assert.equal(attempts()[guard].status, 'settled');
+    assert.equal(capacity.snapshot().in_flight, 0);
+  } finally {
+    Object.assign(os, family);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+nativeFixtureTest('epic guard admits existing PRs and hands native duties back with one shared slot', async () => {
+  for (const runtime of ['codex', 'claude']) {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-guard-proof-')));
+    const family = { userInfo: os.userInfo, homedir: os.homedir };
+    os.userInfo = () => ({ homedir: tmp });
+    os.homedir = () => tmp;
+    try {
+      const f = await prepareNativeFixture(tmp, runtime, false, { guardOnly: true });
+      const dispatchId = 'dispatch-' + f.guard.slice('guard-'.length);
+      const storageRoot = path.join(tmp, 'host');
+      const recorder = boundaryModule.createDurableRecorder(path.join(storageRoot, 'receipts'));
+      const requested = { requested_duties: [{ ticket: f.ticket, duty: 'ci-fix' }] };
+      let actualEffects = 0;
+      const options = { ...f.settings, graphDir: f.graphDir, storageRoot };
+      let result;
+      if (runtime === 'codex') {
+        const role = 'pr-sentinel';
+        const selection = policy.resolveDispatch({ runtime, role, signals: {} });
+        const agentDir = path.join(tmp, 'agents');
+        writeStaticAgent(agentDir, selection, 'read-only');
+        const scope = { run_id: f.guard, worktree: f.root, ticket: f.ticket, phase: 55, runtime, provider: 'openai' };
+        const host = { scope, recorder, capabilities: {
+          supportedModels: ['gpt-6.2-sol', 'gpt-6-luna'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+        }, launchStatic(applied, context) {
+          actualEffects++;
+          context.onCompleted({ launch_id: 'codex-guard-offline', last_agent_message: JSON.stringify(requested) });
+          return { launch_id: 'codex-guard-offline', applied_model: applied.model,
+            applied_effort: applied.reasoning_effort, observed_model: applied.model,
+            observed_effort: applied.reasoning_effort, agent_file_digest: applied.agent_file_digest };
+        } };
+        const argsFile = path.join(tmp, 'guard.json');
+        fs.writeFileSync(argsFile, JSON.stringify({ scope, role, context: { prompt: 'Guard the verified PR' } }));
+        result = await f.script('codex-delivery-host').runCli(['--args-file', argsFile], { write() {} },
+          { ...options, host, agentDir, recorder, probe: { status: 'available' } });
+      } else {
+        const roleHost = f.script('claude-role-host');
+        const argsFile = path.join(tmp, 'guard.json');
+        fs.writeFileSync(argsFile, JSON.stringify({ schema: roleHost.REQUEST_SCHEMA,
+          role: 'pr-sentinel', worktree: f.root, phase: '55' }));
+        result = await roleHost.runClaudeRoleCli(['--args-file', argsFile], { write() {} }, {
+          ...options, preflightEnv: f.settings.env, probe: { status: 'available' },
+          getPullRequest: ({ pr }) => ({ ...f.live(pr), isDraft: false }),
+          defaultBranch: 'main',
+          preflightRound() { throw new Error('an installed guard must use its already verified round'); },
+          listPullRequests() { throw new Error('an installed guard must not enumerate its phase'); },
+          createRuntimeHost(runtimeOptions) {
+            let evidence;
+            return { ...runtimeOptions, scope: { worktree: f.root }, recorder, capabilities: {
+              supportedModels: Object.values(f.script('claude-dispatch-adapter').CLAUDE_MODEL_ALIASES),
+              supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], observedModel: true, observedEffort: true,
+            }, agent(_prompt, applied) {
+              actualEffects++;
+              evidence = require('./claude-test-evidence.cjs').transcriptEvidence({ launch_id: 'claude-guard-offline',
+                applied_model: applied.model, observed_model: applied.model,
+                applied_effort: applied.effort, observed_effort: applied.effort });
+              return { output: requested };
+            }, applicationEvidence: () => evidence };
+          },
+        });
+        assert.deepEqual(result.round.tickets, [f.ticket]);
+      }
+      assert.equal(actualEffects, 1);
+      assert.equal(recorder.getVerifiedRecord(dispatchId).epic.attempt, f.guard);
+      assert.equal(result.result.performed[0].status, 'handed-back');
+      const [pending] = result.result.pending_duties;
+      assert.equal(pending.ticket, f.ticket);
+      assert.equal(pending.action, 'ci-fix');
+      const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: f.settings.env.SHIPYARD_CAPACITY_STORE,
+        projectId: f.graphDir, provider: f.settings.env.SHIPYARD_CAPACITY_PROVIDER, accountScope: 'test', max: 1 });
+      assert.equal(capacity.snapshot().in_flight, 0);
+      const board = f.script('run-store').createGraphRunStore(f.graphDir).read();
+      const epic = board.epics[f.script('run-store').epicKey(f.binding)];
+      assert.equal(epic.checkpoint.recovery.admission.attempts[pending.duty].parent, f.guard);
+      const env = { ...f.settings.env, SHIPYARD_EPIC_ATTEMPT: undefined, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding) };
+      const fixer = boundaryModule.consumeEpicAdmission({ graphDir: f.graphDir, ticket: f.ticket,
+        worktree: f.prWorktree, runtime, role: 'ci-fix', duty: pending.duty }, { ...f.settings, env });
+      let nestedEffects = 0;
+      const roleBoundary = boundaryModule.createDispatchBoundary({ recorder,
+        adapters: { [runtime]: fakeAdapter({ onLaunch() { nestedEffects++; } }) } });
+      const fixed = await boundaryModule.withEpicAdmission(fixer, () => roleBoundary.dispatch({
+        runtime, role: 'ci-fix', signals: { signatureState: 'first' },
+      }, { ticket: f.ticket, worktreePath: f.prWorktree }));
+      assert.equal(nestedEffects, 1);
+      assert.equal(fixed.epic.capacity_id, pending.duty);
+      fixer.complete({ status: 'no-op' });
+      assert.equal(capacity.snapshot().in_flight, 0);
+    } catch (error) {
+      throw new Error(runtime + ' guard: ' + error.stack);
+    } finally {
+      Object.assign(os, family);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+for (const mode of ['recurring', 'terminal first member', 'published terminal first member', 'changed selected member']) {
+  nativeFixtureTest(`epic offline Claude guard preserves ${mode}`, async () => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-recurring-guard-')));
+    const family = { userInfo: os.userInfo, homedir: os.homedir };
+    os.userInfo = () => ({ homedir: tmp });
+    os.homedir = () => tmp;
+    try {
+      const recurring = mode === 'recurring';
+      const f = await prepareNativeFixture(tmp, 'claude', false, {
+        guardOnly: true, multipleGuards: !recurring, visibleGuardArchives: true,
+      });
+      const roleHost = f.script('claude-role-host');
+      const receipts = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+      const options = { ...f.settings, graphDir: f.graphDir, storageRoot: path.join(tmp, 'host'), defaultBranch: 'main',
+        getPullRequest: ({ pr }) => ({ ...f.live(pr), isDraft: false }),
+        listPullRequests() { assert.fail('offline bound guard must not enumerate the phase'); },
+      };
+      const ran = [];
+      let launches = 0;
+      const execute = requested => roleHost.createClaudeRoleHost({ ...options,
+        execGuardCommand(_file, args) {
+          const ticket = args[2];
+          const action = args[args.indexOf('--action') + 1];
+          const guard = args[args.indexOf('--guard') + 1];
+          const store = f.script('run-store');
+          const attempt = store.createGraphRunStore(f.graphDir).read().epics[store.epicKey(f.binding)]
+            .checkpoint.recovery.admission.attempts[guard];
+          assert.equal(action, !recurring && ticket === f.ticket ? 'merge' : 'rerun');
+          assert.equal(attempt.members.find(member => member.ticket === ticket)?.duty, action === 'merge' ? 'merge' : 'fix');
+          ran.push(ticket);
+          if (recurring) f.updatePr(31, { headRefOid: (ran.length === 1 ? 'b' : 'c').repeat(40) });
+          if (!recurring && ticket === f.ticket) {
+            f.updatePr(31, { state: 'MERGED' }, mode === 'published terminal first member' ? { status: 'merged' } : undefined);
+            if (mode === 'changed selected member') f.updatePr(32, { headRefOid: 'f'.repeat(40) });
+          }
+          return JSON.stringify(action === 'merge' ? { merged: true } : { applied: true });
+        },
+        createRuntimeHost(runtimeOptions) {
+          let evidence;
+          return { ...runtimeOptions, scope: { worktree: f.root }, recorder: receipts, capabilities: {
+            supportedModels: Object.values(f.script('claude-dispatch-adapter').CLAUDE_MODEL_ALIASES),
+            supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], observedModel: true, observedEffort: true,
+          }, agent(_prompt, applied) {
+            launches++;
+            evidence = require('./claude-test-evidence.cjs').transcriptEvidence({ launch_id: `offline-guard-${launches}`,
+              applied_model: applied.model, observed_model: applied.model,
+              applied_effort: applied.effort, observed_effort: applied.effort });
+            return { output: { requested_duties: requested.map(ticket => ({ ticket,
+              duty: !recurring && ticket === f.ticket ? 'merge' : 'rerun' })) } };
+          }, applicationEvidence: () => evidence };
+        },
+      }).run({ schema: roleHost.REQUEST_SCHEMA, role: 'pr-sentinel', worktree: f.root, phase: '55' });
+      const round = await execute(recurring ? [f.ticket] : [f.ticket, f.second]);
+      if (recurring) {
+        assert.equal(round.result.outcome, 'clear');
+        const previous = fs.readFileSync(round.artifact.ref);
+        const source = path.join(f.root, '.shipyard-sentinel-evidence.md');
+        const leftFixedSource = fs.existsSync(source);
+        fs.writeFileSync(source, 'legacy evidence stays intact');
+        f.updatePr(31, { headRefOid: 'b'.repeat(40) }, { head_sha: 'b'.repeat(40) });
+        f.openGuard();
+        const next = await execute([f.ticket]);
+        assert.equal(next.result.outcome, 'clear');
+        assert.notEqual(round.artifact.ref, next.artifact.ref);
+        assert.deepEqual(fs.readFileSync(round.artifact.ref), previous);
+        assert.equal(f.script('role-artifact').authenticatedArchivePins(f.root).length, 6);
+        assert.equal(leftFixedSource, false);
+        assert.equal(fs.readFileSync(source, 'utf8'), 'legacy evidence stays intact');
+        assert.deepEqual(ran, [f.ticket, f.ticket]);
+        f.updatePr(31, { headRefOid: 'c'.repeat(40) }, { head_sha: 'c'.repeat(40) });
+        const third = f.openGuard();
+        assert.throws(() => f.script('epic-admission').verifyGuardMember({ graphDir: f.graphDir, guard: third, ticket: 'T-55-11' },
+          { ...f.settings, env: { ...f.settings.env, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding) } }),
+        { code: 'EPIC_MEMBERSHIP_MISMATCH' });
+        fs.writeFileSync(path.join(path.dirname(round.artifact.ref), 'unsealed.txt'), 'unexpected');
+        await assert.rejects(() => execute([f.ticket]), { code: 'ARCHIVE_AUTHORITY_INVALID' });
+        assert.equal(launches, 2);
+      } else if (mode === 'terminal first member' || mode === 'published terminal first member') {
+        assert.equal(round.result.outcome, 'clear');
+        assert.deepEqual(ran, [f.ticket, f.second]);
+      } else {
+        assert.equal(round.result.outcome, 'blocked');
+        assert.deepEqual(ran, [f.ticket]);
+        assert.equal(round.result.refused[0].ticket, f.second);
+        assert.match(round.result.refused[0].reason, /guard member head or target moved/);
+      }
+    } finally {
+      Object.assign(os, family);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
+
+nativeFixtureTest('epic reservation survives an interrupted native receipt and refuses replay', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-crash-')));
+  const family = { userInfo: os.userInfo, homedir: os.homedir };
+  os.userInfo = () => ({ homedir: tmp });
+  os.homedir = () => tmp;
+  try {
+    const f = await prepareNativeFixture(tmp, 'codex', false);
+    const recorder = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+    const subject = { runtime: 'codex', role: 'executor', ticket: f.ticket, worktree: f.worktree,
+      phase: 55, graphDir: f.inheritedGraph, plan: f.planSha256 };
+    const epic = boundaryModule.consumeEpicAdmission(subject, f.settings);
+    let effects = 0;
+    const launch = boundaryModule.epicNativeSpawn('codex', () => {
+      effects++;
+      const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { detached: true });
+      assert.equal(child.status, 0);
+      return child;
+    });
+    const boundary = boundaryModule.createDispatchBoundary({ recorder, adapters: { codex: {
+      launch() {
+        launch('offline-native', ['--ignore-user-config', 'default_permissions="shipyard-runtime"',
+          'permissions.shipyard-runtime.filesystem={}'], { cwd: f.worktree, env: {} });
+        throw new Error('injected loss before the native receipt');
+      },
+    } } });
+    const invoke = () => boundaryModule.withEpicAdmission(epic, () => boundary.dispatch(
+      { runtime: 'codex', role: 'executor' }, { ticket: f.ticket, worktreePath: f.worktree }));
+    assert.throws(invoke, /injected loss before the native receipt/);
+    assert.throws(invoke, { code: 'NATIVE_ADMISSION_REQUIRED' });
+    assert.equal(effects, 1);
+    assert.equal(recorder.getVerifiedRecord(epic.dispatchId), null);
+    assert.equal(recorder.getReservation(epic.dispatchId).epic.capacity_id, f.claim);
+    const env = { ...f.settings.env, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding) };
+    assert.throws(() => boundaryModule.reconcileEpicNative({ graphDir: f.graph_dir, attempt: f.claim }, { env }),
+      { code: 'RECONCILE_REQUIRED' });
+    const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: env.SHIPYARD_CAPACITY_STORE,
+      projectId: f.graph_dir, provider: 'openai', accountScope: 'test', max: 1 });
+    assert.equal(capacity.hasAttempt(f.claim, epic.link.fingerprint).reserved, true);
+  } finally {
+    Object.assign(os, family);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+nativeFixtureTest('epic reservation reconciles a detached native receipt after the host exits', async () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-recovery-')));
+  const family = { userInfo: os.userInfo, homedir: os.homedir };
+  os.userInfo = () => ({ homedir: tmp });
+  os.homedir = () => tmp;
+  try {
+    const f = await prepareNativeFixture(tmp, 'codex', false, { link: false });
+    const recorderDir = path.join(tmp, 'receipts');
+    const countFile = path.join(tmp, 'native-effect');
+    const code = [
+      'const fs = require("node:fs");',
+      'const { spawnSync } = require("node:child_process");',
+      'const [boundaryPath, graphDir, ticket, recorderDir, countFile] = process.argv.slice(1);',
+      'const worktree = process.cwd();',
+      'const api = require(boundaryPath);',
+      'const epic = api.consumeEpicAdmission({ graphDir, ticket, worktree, runtime: "codex", role: "executor" });',
+      'const native = api.epicNativeSpawn("codex", (_file, _args, options) => {',
+      '  const child = spawnSync(process.execPath, ["-e", "process.exit(0)"], options);',
+      '  if (child.status !== 0) throw new Error("offline native spawn failed");',
+      '  fs.appendFileSync(countFile, ' + JSON.stringify('effect\n') + ');',
+      '  return child;',
+      '});',
+      'const boundary = api.createDispatchBoundary({ recorder: api.createDurableRecorder(recorderDir), adapters: { codex: {',
+      '  launch(resolution) {',
+      '    native("codex-fake", ["--ignore-user-config", "default_permissions=\\"shipyard-runtime\\"",',
+      '      "permissions.shipyard-runtime.filesystem={}"], { cwd: worktree, env: {} });',
+      '    return (' + receiptFor.toString() + ')(resolution);',
+      '  },',
+      '} } });',
+      'api.withEpicAdmission(epic, () => boundary.dispatch({ runtime: "codex", role: "executor" }, { ticket, worktreePath: worktree }));',
+    ].join('\n');
+    const child = spawn(process.execPath, ['-e', code, require.resolve('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs'),
+      f.inheritedGraph, f.ticket, recorderDir, countFile], { cwd: f.worktree, env: f.settings.env, detached: true });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const done = require('node:events').once(child, 'close');
+    const env = { ...f.settings.env, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding) };
+    f.script('epic-admission').advanceDispatch({ ...f.dispatch, pid: child.pid }, { ...f.settings, env });
+    const [exit] = await done;
+    assert.equal(exit, 0, stderr);
+    assert.equal(fs.readFileSync(countFile, 'utf8'), 'effect\n');
+    const recovery = boundaryModule.reconcileEpicNative({ graphDir: f.graph_dir, attempt: f.claim }, { ...f.settings, env });
+    assert.equal(recovery.status, 'settled');
+    assert.equal(recovery.dispatchId, 'dispatch-' + f.claim.slice('successor-'.length));
+    const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: env.SHIPYARD_CAPACITY_STORE,
+      projectId: f.graph_dir, provider: 'openai', accountScope: 'test', max: 1 });
+    assert.equal(capacity.snapshot().in_flight, 0);
+    assert.equal(fs.readFileSync(countFile, 'utf8'), 'effect\n');
+  } finally {
+    Object.assign(os, family);
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 

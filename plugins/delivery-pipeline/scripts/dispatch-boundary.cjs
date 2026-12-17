@@ -9,6 +9,8 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { execFileSync, spawn } = require('node:child_process');
 const defaultPolicy = require('./model-policy.cjs');
 const canonicalPolicy = require('./model-policy-internal.cjs');
 const canonicalResolveDispatch = canonicalPolicy.resolveDispatch;
@@ -40,6 +42,840 @@ const AUTHORITY_KEY_BYTES = 32;
 // JSON lookalike.  Only this module can add a value to the set; the exported
 // predicate deliberately exposes verification but no way to mint membership.
 const BOUNDARY_VERIFIED_RECEIPTS = new WeakSet();
+const epicLaunch = new AsyncLocalStorage();
+const epicAuthorities = new WeakSet();
+const EPIC_NATIVE_ROLES = new Set(['executor', 'pr-sentinel', 'ci-fix', 'review-fix', 'arch-review']);
+const EPIC_SELECTOR = /^(successor|guard|duty)-([a-f0-9-]{36})$/;
+
+function nativeGraphDocument(graphDir, name) {
+  const file = path.join(graphDir, name);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024) {
+    refuse('GRAPH_UNAVAILABLE', 'native admission requires a bounded graph document');
+  }
+  return JSON.parse(fs.readFileSync(file, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }));
+}
+
+function nativeTarget({ worktree, ticket, graphDir, phase }) {
+  const { repoRootOf } = require('./graph-dir.cjs');
+  const root = repoRootOf(worktree);
+  const candidates = new Set([graphDir, root && path.join(root, '.planning', 'graph')].filter(Boolean));
+  const { normalizeTicketId } = require('./phase-dependencies.cjs');
+  const id = typeof ticket === 'string' && /^T-\d+-\d+$/i.test(ticket) ? normalizeTicketId(ticket) : null;
+  const phaseNumber = Number(/^0*(\d+)(?:-|$)/.exec(String(phase))?.[1]);
+  const { bindEffectTarget, createRunController } = require('./run-controller.cjs');
+  const { createRepositoryEffectStore } = require('./run-store.cjs');
+  const controller = createRunController();
+  let declared = null;
+  for (const candidate of candidates) {
+    if (!fs.existsSync(path.join(candidate, 'tickets.json'))) continue;
+    const graph = fs.realpathSync(candidate);
+    const { graphEpicRecords } = require('./front.cjs');
+    const records = graphEpicRecords(graph);
+    const record = records.find(epic => (epic.requested_mode || epic.mode !== 'legacy')
+      && (id ? epic.membership.includes(id) : phaseNumber === epic.identity.phase));
+    if (record) declared = record.identity.graph_dir;
+    if (!id && records.some(epic => epic.mode === 'legacy' && epic.restart?.stage === 'complete'
+        && epic.identity.phase === phaseNumber)) declared = graph;
+    if (!root || !id) continue;
+    const row = nativeGraphDocument(graph, 'tickets.json').tickets?.[id];
+    if (!row?.branch) continue;
+    const file = path.join(graph, 'delivery-state.json');
+    const state = fs.existsSync(file) ? nativeGraphDocument(graph, 'delivery-state.json') : {};
+    const board = (state.tickets || state)[id];
+    const target = bindEffectTarget({ worktree: root, ticket: id,
+      branch: board?.pr_binding?.branch || board?.pr_branch || row.branch, canonicalBranch: row.branch,
+      ...(Number.isSafeInteger(board?.pr) ? { pr: board.pr } : {}) });
+    const result = controller.lookupProtectedTarget(target, { includeOutstanding: true });
+    if (!result.protection && require('./epic-admission.cjs').hasUpgradedLegacyPr(records, id, board)
+        && (result.status === 'legacy' || controller.lookupProtectedTarget(target).status === 'legacy')) {
+      return { status: 'legacy-duty', graphDir: graph };
+    }
+    if (result.status !== 'legacy') return { ...result, graphDir: result.protection?.identity.graph_dir || graph };
+  }
+  if (root && worktree) {
+    const env = { ...process.env };
+    for (const key of require('./architecture-target.cjs').GIT_SCOPE_KEYS) delete env[key];
+    let branch;
+    try { branch = execFileSync('git', ['-C', worktree, 'symbolic-ref', '--quiet', 'HEAD'],
+      { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim(); }
+    catch (error) { if (error.status !== 1) throw error; }
+    if (branch || id) {
+      const result = controller.lookupProtectedTarget(bindEffectTarget({ worktree,
+        ...(id ? { ticket: id } : {}), ...(branch ? { branch } : {}) }), { includeOutstanding: true });
+      if (result.status !== 'legacy') return { ...result, graphDir: result.protection?.identity.graph_dir };
+    }
+    const common = require('./architecture-target.cjs').repositoryIdentity(root);
+    const protects = Object.values(createRepositoryEffectStore().read().protections)
+      .filter(marker => marker.identity.repository === common && marker.targets.some(target =>
+        target.kind === 'ticket' && target.value === id || target.kind === 'ref' && target.value === branch));
+    if (protects.length) return { status: 'hold', graphDir: protects.length === 1 ? protects[0].identity.graph_dir : undefined };
+  }
+  return declared ? { status: 'hold', graphDir: declared } : { status: 'legacy' };
+}
+
+function nativeRole(role) {
+  return typeof role === 'string' && EPIC_NATIVE_ROLES.has(role.trim());
+}
+
+function consumeEpicAdmission(subject, options = {}) {
+  const { role, runtime, ticket, phase, worktree, plan, recoveryDispatchId } = subject;
+  if (!nativeRole(role) || role === 'arch-review' && (ticket?.startsWith('phase=') || !ticket && phase)) return null;
+  const env = { ...process.env, ...options.env };
+  const graphHint = subject.graphDir || env.SHIPYARD_GRAPH_DIR;
+  const target = nativeTarget({ worktree, ticket, graphDir: graphHint, phase });
+  if (env.SHIPYARD_EPIC_ATTEMPT && subject.duty && env.SHIPYARD_EPIC_ATTEMPT !== subject.duty) {
+    refuse('NATIVE_ADMISSION_REQUIRED', 'native request combines different attempt selectors');
+  }
+  let selector = env.SHIPYARD_EPIC_ATTEMPT || subject.duty;
+  const kind = role === 'executor' ? 'successor' : role === 'pr-sentinel' ? 'guard' : 'duty';
+  const authenticate = kind === 'successor' ? require('./front.cjs').authenticateEpicBinding
+    : require('./front.cjs').authenticateEpicObserver;
+  if (recoveryDispatchId && target.status !== 'legacy' && !selector) {
+    const graph = target.graphDir || graphHint;
+    const owner = authenticate(graph, env.SHIPYARD_EPIC_BINDING);
+    const { createGraphRunStore, epicKey } = require('./run-store.cjs');
+    const record = createGraphRunStore(graph).read().epics[epicKey(owner)];
+    const matches = Object.values(record.checkpoint.recovery.admission?.attempts || {}).filter(item =>
+      item.native_dispatch?.dispatch_id === recoveryDispatchId);
+    if (matches.length !== 1) refuse('RECONCILE_REQUIRED', 'recovery does not name one original native dispatch');
+    selector = matches[0].attempt;
+  }
+  if (!selector && target.status === 'legacy') return null;
+  const match = EPIC_SELECTOR.exec(selector || '');
+  if (!match || match[1] !== kind || target.status === 'legacy') {
+    refuse('NATIVE_ADMISSION_REQUIRED', 'the native role requires the current epic attempt for its actual target');
+  }
+  const graphDir = fs.realpathSync(target.graphDir || graphHint);
+  const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, digest } = require('./run-store.cjs');
+  const store = createGraphRunStore(graphDir);
+  const admission = require('./epic-admission.cjs');
+  const keyOf = epic => epicKey(epic.identity);
+  const detached = kind !== 'duty' && !recoveryDispatchId;
+  const belongs = record => {
+    const entry = record.checkpoint.recovery.admission?.attempts[selector];
+    return entry && entry.kind === kind && (detached ? entry.detached_pid === process.pid && entry.dispatched === 'linked' : true);
+  };
+  const deadline = Date.now() + 1000;
+  let records;
+  do {
+    records = Object.values(store.read().epics || {}).filter(belongs);
+    if (records.length || !detached || Date.now() >= deadline) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  } while (true);
+  if (records.length !== 1) refuse('NATIVE_ADMISSION_REQUIRED', 'the native selector is missing its durable dispatch linkage');
+  const [record] = records;
+  const entry = record.checkpoint.recovery.admission.attempts[selector];
+  const binding = { ...record.identity, epoch: record.owner.epoch, lease_id: record.owner.lease_id };
+  if (record.mode === 'legacy' && (subject.graphDir && fs.realpathSync(subject.graphDir) !== graphDir
+      || recoveryDispatchId && (target.status !== 'legacy-duty' || kind !== 'duty'))) {
+    refuse('NATIVE_ADMISSION_REQUIRED', 'the declared graph differs from the native target');
+  }
+  const authorityEnv = { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding), SHIPYARD_GRAPH_DIR: graphDir };
+  const inputs = { graphDir, ticket: entry.ticket, runtime, worktree, action: role,
+    [kind === 'successor' ? 'claim' : kind]: selector };
+  const settings = { ...options, env: authorityEnv };
+  const parent = entry.parent && record.checkpoint.recovery.admission.attempts[entry.parent];
+  if (phase != null && Number(/^0*(\d+)/.exec(String(phase))?.[1]) !== record.identity.phase
+      || (ticket && ticket !== entry.ticket) || (kind === 'successor' && plan && entry.plan !== plan)
+      || (kind === 'duty' && entry.action !== role)
+      || (kind === 'guard' && fs.realpathSync(worktree) !== path.resolve(graphDir, '../..'))
+      || (kind === 'duty' ? (parent ? parent.runtime || parent.native_dispatch?.runtime : entry.native_runtime) !== runtime
+        : entry.runtime !== runtime)) {
+    refuse('NATIVE_ADMISSION_REQUIRED', 'attempt ticket, phase, PLAN, runtime or worktree differs from the native request');
+  }
+  if ((kind === 'duty' || recoveryDispatchId) && digest(binding) !==
+      digest(authenticate(graphDir, env.SHIPYARD_EPIC_BINDING))) {
+    refuse('SESSION_FENCED', 'the duty does not belong to the supplied epic owner');
+  }
+  const effects = createRepositoryEffectStore({ now: options.now });
+  const dispatchId = 'dispatch-' + match[2];
+  const check = (facts, now, stages) => {
+    const epic = facts.epics?.[keyOf(record)];
+    const current = epic?.checkpoint.recovery.admission?.attempts[selector];
+    const shared = effects.read();
+    const protection = shared.protections[keyOf(record)];
+    const effect = shared.intents[intentKey(binding, selector)];
+    if (!current || !stages.includes(current.status) || current.fingerprint !== entry.fingerprint
+        || current.epoch !== binding.epoch || epic.owner.epoch !== binding.epoch || epic.owner.lease_id !== binding.lease_id
+        || epic.owner.expires_at <= now || epic.owner.heartbeat_at > now
+        || !admission.guardOwnerMode(epic, binding, protection) || kind === 'successor' && epic.mode !== 'active'
+        || epic.mode === 'legacy' && target.protection && !target.protection.legacy_targets
+        || effect?.status !== 'linked' || effect.epoch !== binding.epoch || effect.fingerprint !== entry.fingerprint
+        || effect.lease_id !== binding.lease_id
+        || digest(effect) !== digest(epic.checkpoint.intents[intentKey(binding, selector)])) {
+      refuse('SESSION_FENCED', 'native attempt or repository owner changed');
+    }
+    if (epic.mode === 'legacy') admission.checkGuardTargets({ key: keyOf(record) }, { record: epic }, shared,
+      kind === 'guard' ? current.members : [current.member]);
+    if (parent) {
+      const parentEffect = shared.intents[intentKey(binding, entry.parent)];
+      const parentNow = epic.checkpoint.recovery.admission.attempts[entry.parent];
+      if (parentNow?.epoch !== binding.epoch || parentNow.fingerprint !== parent.fingerprint
+          || parentEffect?.status !== 'linked' || parentEffect.epoch !== binding.epoch
+          || parentEffect.lease_id !== binding.lease_id || parentEffect.fingerprint !== parent.fingerprint
+          || digest(parentEffect) !== digest(epic.checkpoint.intents[intentKey(binding, entry.parent)])) {
+        refuse('SESSION_FENCED', 'parent guard changed');
+      }
+    }
+    if (current.status === 'native' && (!current.runtime
+        || !epicCapacity(authorityEnv, graphDir, options.now).hasAttempt(selector, entry.fingerprint).reserved)) {
+      refuse('CAPACITY_HELD', 'the native attempt no longer holds its shared capacity slot');
+    }
+    return current;
+  };
+  const fence = (stages, fn = () => {}) => store.transact((facts, now) => fn(check(facts, now, stages), now, facts));
+  const inspect = () => {
+    fence([kind === 'successor' ? 'prepared' : 'registered']);
+    if (kind === 'successor') return admission.inspectNative(inputs, { ...settings, native: true });
+    if (kind === 'guard') return admission.verifyGuard(inputs, { ...settings, native: true });
+    return admission.verifyDuty({ ...inputs, duty: selector }, settings);
+  };
+  const liveSuccessor = ({ originalHead = true } = {}) => {
+    const graph = nativeGraphDocument(graphDir, 'tickets.json');
+    const row = graph.tickets[entry.ticket];
+    const planFile = path.resolve(graphDir, '../..', row?.plan || '');
+    const stat = fs.lstatSync(planFile);
+    if (row?.branch !== entry.branch.slice('refs/heads/'.length)
+        || !planFile.startsWith(path.resolve(graphDir, '../..') + path.sep) || !stat.isFile() || stat.nlink !== 1
+        || stat.size > 8 * 1024 * 1024 || fs.realpathSync(planFile) !== planFile
+        || crypto.createHash('sha256').update(fs.readFileSync(planFile)).digest('hex') !== entry.plan) {
+      refuse('CANDIDATE_CHANGED', 'the original successor branch or PLAN changed');
+    }
+    const repo = admission.repositoryAndRoot(worktree, authorityEnv);
+    const run = args => execFileSync('git', args, { cwd: worktree, env: authorityEnv,
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, maxBuffer: 1024 * 1024 }).trim();
+    const ref = 'refs/heads/' + entry.base.base;
+    if (repo.root !== entry.worktree || repo.common !== entry.checkout.common || repo.repository !== entry.repository
+        || run(['symbolic-ref', 'HEAD']) !== entry.branch || originalHead && run(['rev-parse', 'HEAD']) !== entry.head
+        || run(['rev-parse', '--verify', entry.base.ref + '^{commit}']) !== entry.base.oid
+        || run(['ls-remote', '--exit-code', '--refs', 'origin', ref]) !== entry.base.oid + '\t' + ref) {
+      refuse('BASE_MOVED', 'the native worktree or remote base differs from the prepared successor');
+    }
+    const proof = entry.base.proof?.carrier || entry.base.proof;
+    if (proof) {
+      const current = options.observePr
+        ? options.observePr(entry.checkout.slug, proof.number, entry.checkout.root)
+        : JSON.parse(execFileSync('gh', ['pr', 'view', String(proof.number), '--repo', entry.checkout.slug, '--json',
+          'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
+          cwd: entry.checkout.root, env: authorityEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000,
+        }));
+      const board = nativeGraphDocument(graphDir, 'delivery-state.json');
+      const parent = (board.tickets || board)[proof.ticket];
+      if (current?.number !== proof.number || current.state !== 'OPEN' || current.isCrossRepository !== false
+          || current.headRefName !== proof.branch || current.headRefOid !== entry.base.oid
+          || current.baseRefName !== parent?.pr_base || current.baseRefOid !== parent?.pr_base_sha) {
+        refuse('BASE_MOVED', 'the live PR carrying the prepared base changed');
+      }
+    }
+  };
+  const checked = recoveryDispatchId ? kind === 'duty' ? entry.member : entry : inspect();
+  let started;
+  let recorder;
+  const link = Object.freeze({ attempt: selector, epoch: binding.epoch, graph_dir: graphDir,
+    ticket: entry.ticket, runtime, role, fingerprint: entry.fingerprint, capacity_id: selector,
+    controller_dispatch_id: entry.dispatch_id || null, dispatch_id: dispatchId });
+  if (recoveryDispatchId) {
+    const native = entry.native_dispatch;
+    if (dispatchId !== recoveryDispatchId || !native?.receipt_store || native.spawn_started !== true
+        || ![native.host_pid, native.child_pid].every(pid => Number.isSafeInteger(pid) && pid > 1)
+        || Object.keys(link).some(key => native[key] !== link[key]) || !nativeQuiescent(entry)) {
+      refuse('RECONCILE_REQUIRED', 'recovery requires the original native host and process group to be quiescent');
+    }
+    fence(['native']);
+    recorder = createDurableRecorder(native.receipt_store);
+  }
+  const authority = Object.freeze({
+    binding, graphDir, kind, entry: deepFreeze(snapshot(entry)), checked: deepFreeze(snapshot(checked)),
+    dispatchId, ticket: entry.ticket, link, env: authorityEnv, inspect, fence,
+    start(record, dispatch, context) {
+      if (recoveryDispatchId || started || !isDurableRecorder(record) || dispatch.runtime !== runtime || dispatch.role !== role
+          || dispatch.dispatch_id !== dispatchId || fs.realpathSync(context.worktreePath || worktree) !== worktree
+          || (context.subject_kind !== 'round' && context.ticket !== entry.ticket)
+          || (context.subject_kind === 'round' && !(kind === 'guard' && runtime === 'claude'))) {
+        refuse('NATIVE_ADMISSION_REQUIRED', 'native resolution does not match the durable attempt');
+      }
+      if (kind === 'successor') admission.consumeNative(inputs, settings);
+      else if (kind === 'guard') admission.consumeGuard(inputs, settings);
+      else {
+        const capacity = epicCapacity(authorityEnv, graphDir, options.now);
+        fence(['registered'], current => {
+          if (current.native_dispatch) refuse('RECONCILE_REQUIRED', 'the duty has a pending native dispatch');
+          const slot = capacity.reserveAttempt({ attempt: selector, fingerprint: entry.fingerprint, role });
+          if (!slot.admitted || !slot.created || slot.coverage !== 'shared') {
+            refuse('CAPACITY_HELD', 'the current duty needs its own shared capacity slot');
+          }
+          current.runtime = runtime;
+        });
+        admission.consumeDuty(inputs, settings);
+      }
+      started = true;
+      recorder = record;
+      const group = processGroup();
+      fence(['native'], current => {
+        current.native_dispatch = { ...link, receipt_store: record.storeDir, host_pid: process.pid,
+          ...(group ? { host_group: group } : {}) };
+      });
+    },
+    beforeSpawn() {
+      if (kind === 'successor') liveSuccessor();
+      else if (kind === 'guard') admission.verifyGuard(inputs, { ...settings, native: true });
+      else authority.liveRepair();
+      fence(['native'], (current, now, facts) => {
+        if (!started || current.native_dispatch?.host_pid !== process.pid
+            || current.native_dispatch.dispatch_id !== dispatchId
+            || digest(recorder.getReservation(dispatchId)?.epic || null) !== digest(link)) {
+          refuse('RECONCILE_REQUIRED', 'native process lacks its authenticated receipt reservation');
+        }
+        if (current.native_dispatch.spawn_started) refuse('RECONCILE_REQUIRED', 'native process already started');
+        if (kind === 'successor') {
+          const events = require('./wait-events.cjs');
+          const published = events.readPublishedUnlocked(graphDir);
+          const lineage = published.observation?.admission;
+          if (!published.ok || !events.matchesPublicationHead(graphDir, facts.publication_head)
+              || current.tracker.state !== 'consumed' || current.tracker.expires_at <= now
+              || lineage?.reset_epoch !== entry.reset_epoch || lineage.candidates?.[entry.ticket]?.revision !== entry.revision
+              || lineage.candidates[entry.ticket].digest !== entry.digest) {
+            refuse('TRACKER_REQUIRED', 'the native tracker observation or its committed candidate changed');
+          }
+        }
+        current.native_dispatch.spawn_started = true;
+      });
+    },
+    child(pid) {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return;
+      fence(['native'], current => { current.native_dispatch.child_pid = pid; });
+    },
+    receipt() {
+      const current = recorder?.getVerifiedRecord(dispatchId);
+      if (!current || digest(current.epic || null) !== digest(link)
+          || digest(recorder.getReservation(dispatchId)?.epic || null) !== digest(link)
+          || entry.native_dispatch?.receipt_digest && entry.native_dispatch.receipt_digest !== digest(current)) {
+        refuse('MISSING_RECEIPT', 'the native receipt does not authenticate its epic attempt and capacity');
+      }
+      return current;
+    },
+    receiptDirectory: () => recorder?.storeDir,
+    beginRepairRecovery() {
+      if (!recoveryDispatchId || kind !== 'duty') refuse('NATIVE_ADMISSION_REQUIRED', 'repair recovery requires its original native duty');
+      authority.receipt();
+      const group = processGroup();
+      fence(['native'], current => {
+        if (!nativeQuiescent(current)) refuse('RECONCILE_REQUIRED', 'another native repair process is still active');
+        current.native_dispatch.recovery = { pid: process.pid, ...(group ? { group } : {}) };
+      });
+      return () => {
+        store.transact(facts => {
+          const epic = facts.epics[keyOf(record)];
+          if (epic?.owner.epoch !== binding.epoch || epic.owner.lease_id !== binding.lease_id) return;
+          const current = epic.checkpoint.recovery.admission?.attempts[selector];
+          const native = current?.native_dispatch;
+          if (current?.epoch === binding.epoch && native?.dispatch_id === dispatchId
+              && native.recovery?.pid === process.pid
+              && !Object.values(native.mutations || {}).some(step => step.state === 'starting')) delete native.recovery;
+        });
+      };
+    },
+    liveSuccessor,
+    liveRepair(head = checked.head_oid, stages = ['native']) {
+      const member = kind === 'duty' ? checked : null;
+      if (!member) refuse('GUARD_DUTY_REFUSED', 'repair requires its exact member duty');
+      const actual = admission.repositoryAndRoot(worktree, authorityEnv);
+      const live = options.observePr
+        ? options.observePr(member.slug, member.pr, worktree)
+        : require('./base-merge.cjs').livePull(worktree, member.slug, member.pr);
+      const remote = live.head?.ref === undefined
+        ? { state: live.state, head: live.headRefName, oid: live.headRefOid, base: live.baseRefName, baseOid: live.baseRefOid }
+        : { state: live.state.toUpperCase(), head: live.head.ref, oid: live.head.sha, base: live.base.ref, baseOid: live.base.sha };
+      if (live.number !== member.pr || actual.root !== entry.worktree || actual.common !== member.common || actual.repository !== member.repository
+          || execFileSync('git', ['symbolic-ref', 'HEAD'], { cwd: worktree, env: authorityEnv,
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim() !== 'refs/heads/' + member.head
+          || (live.isCrossRepository ?? (live.head?.repo?.full_name?.toLowerCase() !== member.slug.toLowerCase()
+            || live.base?.repo?.full_name?.toLowerCase() !== member.slug.toLowerCase())) !== false
+          || remote.state !== 'OPEN' || remote.head !== member.head || remote.oid !== head
+          || remote.base !== member.base || remote.baseOid !== member.base_oid) {
+        refuse('GUARD_CHANGED', 'the repair checkout or live PR no longer matches the durable duty');
+      }
+      if (stages.includes('settled')) {
+        const epic = store.read().epics[keyOf(record)];
+        const durable = epic?.checkpoint.recovery.admission?.attempts[selector];
+        const shared = effects.read();
+        const key = intentKey(binding, selector);
+        const effect = shared.intents[key];
+        const now = options.now?.() ?? Date.now();
+        if (!admission.guardOwnerMode(epic, binding, shared.protections[keyOf(record)])
+            || epic.owner.expires_at <= now || epic.owner.heartbeat_at > now
+            || durable?.status !== 'settled' || durable.epoch !== binding.epoch
+            || effect?.status !== 'settled' || effect.epoch !== binding.epoch || effect.lease_id !== binding.lease_id
+            || effect.fingerprint !== durable.fingerprint || digest(effect) !== digest(epic.checkpoint.intents[key])
+            || durable.native_dispatch?.receipt_digest !== digest(authority.receipt())) {
+          refuse('SESSION_FENCED', 'the original repair no longer admits its reviewer handoff');
+        }
+        if (epic.mode === 'legacy') admission.checkGuardTargets({ key: keyOf(record) }, { record: epic }, shared, [member]);
+      } else fence(stages);
+      return member;
+    },
+    mutate(stage, observe, fn) {
+      authority.receipt();
+      const observed = observe();
+      fence(['native'], current => {
+        current.native_dispatch.mutations ||= {};
+        if (Object.hasOwn(current.native_dispatch.mutations, stage)) {
+          refuse('RECONCILE_REQUIRED', 'the existing repair stage requires reconciliation');
+        }
+        current.native_dispatch.mutations[stage] = { state: 'starting', subject: observed ?? null };
+      });
+      observe();
+      const finish = result => {
+        fence(['native'], current => { current.native_dispatch.mutations[stage].state = 'observed'; });
+        return result;
+      };
+      const result = fn();
+      return result && typeof result.then === 'function' ? result.then(finish) : finish(result);
+    },
+    mutateRepair(stage, expectedHead, fn) {
+      return authority.mutate(stage, () => {
+        authority.liveRepair(expectedHead);
+        return expectedHead;
+      }, fn);
+    },
+    confirmMutation(stage, observe) {
+      authority.receipt();
+      const evidence = observe();
+      fence(['native'], current => {
+        const step = current.native_dispatch.mutations?.[stage];
+        if (step) {
+          step.state = 'observed';
+          step.evidence = evidence;
+        }
+      });
+    },
+    linkMutationProcess(stage, group) {
+      fence(['native'], current => {
+        const step = current.native_dispatch.mutations?.[stage];
+        if (step?.state !== 'starting' || step.group || !Number.isSafeInteger(group) || group <= 0) {
+          refuse('RECONCILE_REQUIRED', 'the native duty runner has no matching reserved stage');
+        }
+        step.group = group;
+      });
+    },
+    complete(result, pending = []) {
+      const currentReceipt = authority.receipt();
+      const { effectProcessPresent } = require('./run-controller.cjs');
+      fence(['native'], current => {
+        const native = current.native_dispatch;
+        if (native.child_pid && effectProcessPresent(-native.child_pid)) {
+          refuse('RECONCILE_REQUIRED', 'native descendants are still running');
+        }
+        if (Object.values(native.mutations || {}).some(step => step.state === 'starting')) {
+          refuse('RECONCILE_REQUIRED', 'an original repair mutation still needs independent reconciliation');
+        }
+        native.result_digest = digest(result);
+        native.receipt_digest = digest(currentReceipt);
+        native.pending_duties = pending;
+        native.quiescent = true;
+      });
+      if (pending.length && kind === 'guard') {
+        fence(['native'], current => {
+          current.runtime = null;
+          current.status = 'handed-back';
+        });
+        const released = epicCapacity(authorityEnv, graphDir, options.now).releaseAttempt(selector, entry.fingerprint);
+        if (released.coverage !== 'shared' || released.reason) refuse('CAPACITY_HELD', 'guard capacity needs recovery');
+        return;
+      }
+      admission.reconcileAttempt(inputs, { ...settings, observeReceipt: proof => {
+        if (proof.entry?.native_dispatch?.receipt_digest !== digest(currentReceipt)) return null;
+        return { attempt: selector, disposition: 'applied', quiescent: true, receipt_digest: digest(currentReceipt) };
+      } });
+      if (parent?.status === 'handed-back') {
+        const current = store.read().epics[keyOf(record)].checkpoint.recovery.admission.attempts;
+        if (parent.native_dispatch.pending_duties.every(duty => current[duty.duty]?.status === 'settled')) {
+          admission.reconcileAttempt({ graphDir, guard: parent.attempt }, {
+            ...settings, observeReceipt: proof => proof.entry?.native_dispatch?.quiescent === true
+              ? { attempt: parent.attempt, disposition: 'applied', quiescent: true,
+                receipt_digest: parent.native_dispatch.receipt_digest } : null,
+          });
+        }
+      }
+    },
+  });
+  epicAuthorities.add(authority);
+  if (recoveryDispatchId) authority.receipt();
+  return authority;
+}
+
+function unchangedNativeSubject(entry, options, env) {
+  const { repositoryAndRoot } = require('./epic-admission.cjs');
+  if (entry.kind === 'successor') {
+    const checkout = repositoryAndRoot(entry.worktree, env);
+    if (checkout.common !== entry.checkout.common || checkout.repository !== entry.repository) return false;
+    const git = args => execFileSync('git', args, { cwd: checkout.root, env, encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 }).trim();
+    return git(['symbolic-ref', 'HEAD']) === entry.branch && git(['rev-parse', 'HEAD']) === entry.head
+      && git(['status', '--porcelain=v1', '--untracked-files=all']) === ''
+      && git(['ls-remote', '--exit-code', '--refs', 'origin', 'refs/heads/' + entry.base.base]) ===
+        entry.base.oid + '\trefs/heads/' + entry.base.base;
+  }
+  const members = entry.kind === 'guard' ? entry.members : [entry.member];
+  if (entry.kind === 'duty') {
+    const checkout = repositoryAndRoot(entry.worktree, env);
+    if (checkout.common !== entry.member.common || checkout.repository !== entry.member.repository) return false;
+    const git = args => execFileSync('git', args, { cwd: checkout.root, env, encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim();
+    if (git(['symbolic-ref', 'HEAD']) !== 'refs/heads/' + entry.member.head
+        || git(['rev-parse', 'HEAD']) !== entry.member.head_oid
+        || git(['status', '--porcelain=v1', '--untracked-files=all'])) return false;
+  }
+  return members.every(member => {
+    const live = options.observePr ? options.observePr(member.slug, member.pr, member.checkout)
+      : require('./base-merge.cjs').livePull(member.checkout, member.slug, member.pr);
+    return live.number === member.pr && String(live.state).toUpperCase() === 'OPEN'
+      && (live.head?.ref || live.headRefName) === member.head && (live.head?.sha || live.headRefOid) === member.head_oid
+      && (live.base?.ref || live.baseRefName) === member.base && (live.base?.sha || live.baseRefOid) === member.base_oid;
+  });
+}
+
+function withEpicAdmission(authority, run) {
+  if (authority && !epicAuthorities.has(authority)) refuse('NATIVE_ADMISSION_REQUIRED', 'invalid native host authority');
+  return epicLaunch.run(authority, run);
+}
+
+function isEpicAdmission(authority) {
+  return epicAuthorities.has(authority);
+}
+
+function epicCapacity(env, graphDir, now) {
+  const { config, valid } = require('./pipeline-config.cjs').loadConfig(path.resolve(graphDir, '../..'));
+  if (!valid || !env.SHIPYARD_CAPACITY_STORE || !env.SHIPYARD_CAPACITY_PROVIDER
+      || !(env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE || env.SHIPYARD_ACCOUNT_SCOPE)) {
+    refuse('CAPACITY_HELD', 'the native duty needs the configured shared pool');
+  }
+  return require('./capacity-lease.cjs').createCapacityCoordinator({ storeDir: env.SHIPYARD_CAPACITY_STORE,
+    provider: env.SHIPYARD_CAPACITY_PROVIDER, accountScope: env.SHIPYARD_CAPACITY_ACCOUNT_SCOPE || env.SHIPYARD_ACCOUNT_SCOPE,
+    projectId: graphDir, max: config.max_concurrent_agents, now });
+}
+
+const NATIVE_GUARD_DUTIES = new Set(['ci-fix', 'review-fix', 'arch-review']);
+const GUARD_ACTIONS = new Set([...NATIVE_GUARD_DUTIES, 'base-merge', 'undraft', 'merge', 'rerun', 'rerequest', 'retarget']);
+
+async function guardNativeResult(epic, admitted, evidence, options) {
+  const { graphDir } = epic;
+  const { createGraphRunStore, epicKey } = require('./run-store.cjs');
+  const storedDuty = () => createGraphRunStore(graphDir).read().epics[epicKey(epic.binding)]
+    ?.checkpoint.recovery.admission.attempts[admitted.duty];
+  const entry = storedDuty();
+  const capacity = epicCapacity(epic.env, graphDir, options.now).snapshot();
+  if (!entry?.worktree || capacity.coverage !== 'shared' || capacity.free < 1
+      || (entry.action !== 'arch-review' && evidence === undefined)) return null;
+  const env = { ...epic.env, SHIPYARD_EPIC_DUTY: admitted.duty };
+  delete env.SHIPYARD_EPIC_ATTEMPT;
+  const runtime = epic.link.runtime;
+  const input = { graphDir, ticket: admitted.ticket, duty: admitted.duty, action: admitted.action, worktree: entry.worktree };
+  const observe = () => {
+    const member = require('./epic-admission.cjs').verifyDuty(input, { ...options, env });
+    return { ticket: member.ticket, pr: member.pr, head: member.head_oid, base: member.base_oid };
+  };
+  const args = [admitted.action, admitted.ticket, '--runtime', runtime, '--graph', graphDir,
+    '--duty', admitted.duty, '--pr', String(entry.member.pr),
+    ...(evidence ? [admitted.action === 'ci-fix' ? '--failure-file' : '--review-file', evidence] : [])];
+  const request = require('./deliver-dispatch.cjs').build(args, { ...options, env, cwd: entry.worktree, graphDir });
+  const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'shipyard-guard-duty-'));
+  try {
+    const file = path.join(directory, 'request.json');
+    fs.writeFileSync(file, JSON.stringify(request), { flag: 'wx', mode: 0o600 });
+    const workflow = runtime === 'claude' && admitted.action !== 'arch-review';
+    const script = path.join(__dirname, runtime === 'codex' ? 'codex-delivery-host.cjs' :
+      workflow ? 'claude-delivery-host.cjs' : 'claude-role-host.cjs');
+    const stage = 'native-' + admitted.duty;
+    let response;
+    try {
+      response = await epic.mutate(stage, observe, async () => {
+        try {
+          const stdout = await require('./run-controller.cjs').runEffectCommand(process.execPath, [script,
+            ...(workflow ? ['--workflow', 'fix-round', '--request-file', file] : ['--args-file', file])], {
+            cwd: entry.worktree, env, authorize(group) { epic.linkMutationProcess(stage, group); },
+          });
+          const result = JSON.parse(stdout.trim().split('\n').at(-1));
+          const current = storedDuty();
+          if (admitted.action === 'ci-fix' && result?.ci_outcome
+              && result.status === result.ci_outcome.outcome && current?.status === 'registered'
+              && !current.native_dispatch && !current.runtime) return null;
+          return result;
+        } catch (error) {
+          const current = storedDuty();
+          if (current?.status === 'registered' && !current.native_dispatch && !current.runtime
+              && /shared capacity slot/.test(String(error.stderr || error.message))) return null;
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (storedDuty()?.status !== 'settled') throw error;
+      refuse('RECONCILE_REQUIRED', 'the completed duty lacks its bounded host result');
+    }
+    if (response === null) return null;
+    const row = Array.isArray(response) && response.length === 1 ? response[0] : response;
+    const current = storedDuty();
+    const receipt = current?.status === 'settled' ? createDurableRecorder(current.native_dispatch.receipt_store)
+      .getVerifiedRecord(current.native_dispatch.dispatch_id) : null;
+    if (!isObject(row) || receipt?.epic?.attempt !== admitted.duty || receipt.epic.runtime !== runtime
+        || receipt.epic.role !== admitted.action || receipt.epic.epoch !== epic.binding.epoch) {
+      refuse('RECONCILE_REQUIRED', 'the nested host has no authenticated completed native duty');
+    }
+    return { receipt: receipt.dispatch_id, status: row.status || row.result?.outcome || 'complete' };
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}
+
+async function applyGuardRequests(epic, requests = [], options = {}) {
+  const { members } = epic.checked;
+  const pending = [];
+  const performed = [];
+  const refused = [];
+  if (!Array.isArray(requests) || requests.length > members.length) refuse('GUARD_DUTY_REFUSED', 'invalid guard duty request count');
+  const items = new Map();
+  for (const request of requests) {
+    if (!isObject(request) || Object.keys(request).some(field => !['duty', 'ticket', 'evidence'].includes(field))
+        || !members.some(member => member.ticket === request.ticket)
+        || !GUARD_ACTIONS.has(request.duty) || items.has(request.ticket)
+        || request.evidence !== undefined && (!['ci-fix', 'review-fix'].includes(request.duty)
+          || typeof request.evidence !== 'string' || request.evidence.length > 1024 || path.isAbsolute(request.evidence)
+          || request.evidence.split('/').includes('..') || /[\u0000-\u001f]/.test(request.evidence))) {
+      refuse('GUARD_DUTY_REFUSED', 'each requested action needs one current guard member');
+    }
+    items.set(request.ticket, request);
+  }
+  epic.receipt();
+  const { assertGuardDuty, guardAdmit, verifyGuardMember } = require('./epic-admission.cjs');
+  for (const member of members) {
+    const ticket = member.ticket;
+    const { duty, evidence } = items.get(ticket) || {};
+    if (!duty) {
+      refused.push({ ticket, duty: 'wait-human', status: 'refused', reason: 'No action requested for this member' });
+      continue;
+    }
+    try {
+      const guard = epic.link.attempt;
+      const input = { graphDir: epic.graphDir, guard, ticket, runtime: epic.link.runtime };
+      const settings = { ...options, env: epic.env };
+      const observe = () => {
+        const current = verifyGuardMember(input, settings);
+        if (canonicalStableStringify(current) !== canonicalStableStringify(member))
+          refuse('GUARD_CHANGED', 'the selected guard member differs from the original native admission');
+        return current;
+      };
+      if (NATIVE_GUARD_DUTIES.has(duty)) {
+        // @invariant: refusing an incompatible authenticated duty must not reserve a child.
+        assertGuardDuty(duty, member);
+        const admitted = epic.mutate(ticket + '-' + duty, observe, () =>
+          guardAdmit({ ...input, action: duty }, settings));
+        const nested = await guardNativeResult(epic, admitted, evidence, options);
+        if (nested) {
+          performed.push({ ticket, duty, status: 'complete', duty_id: admitted.duty });
+          continue;
+        }
+        pending.push(admitted);
+        performed.push({ ticket, duty, status: 'handed-back', duty_id: admitted.duty });
+      } else {
+        const result = epic.mutate(ticket + '-' + duty, observe, () =>
+          JSON.parse((options.execGuardCommand || execFileSync)(process.execPath,
+          [path.join(__dirname, 'sentinel.cjs'), 'act', ticket, '--graph', epic.graphDir,
+            '--guard', guard, '--action', duty, '--json'],
+          { cwd: path.resolve(epic.graphDir, '../..'), env: epic.env, encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, maxBuffer: 128 * 1024 })));
+        const confirmed = result?.applied === true || result?.confirmed === true || result?.pushed === true
+          || result?.merged === true || duty === 'retarget' && result?.status === 'verified';
+        if (!confirmed) {
+          refuse('GUARD_DUTY_REFUSED', 'the host could not verify the requested action');
+        }
+        performed.push({ ticket, duty, status: 'complete' });
+      }
+    } catch (error) {
+      refused.push({ ticket, duty, status: 'refused', reason: String(error.message || error).slice(0, 400) });
+    }
+  }
+  return { outcome: refused.length ? 'blocked' : 'clear',
+    blocking_count: refused.length, finding_count: performed.length + refused.length,
+    performed, refused, pending_duties: pending };
+}
+
+function processGroup() {
+  try {
+    const group = Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(process.pid)],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim());
+    if (Number.isSafeInteger(group) && group > 0) return group;
+  } catch {}
+  return null;
+}
+
+function nativeQuiescent(entry) {
+  const native = entry.native_dispatch;
+  const { effectProcessPresent } = require('./run-controller.cjs');
+  const live = pid => Number.isSafeInteger(pid) && pid !== 0 && effectProcessPresent(pid);
+  const mutations = Object.values(native?.mutations || {});
+  const starting = mutations.some(step => step.state === 'starting');
+  const group = native?.recovery ? native.recovery.group : native?.host_group;
+  return entry.dispatched !== 'starting' && !(native?.spawn_started && !native.child_pid) && !(starting && !group)
+    && ![native?.host_pid, entry.detached_pid, -entry.detached_pid, native?.child_pid, -native?.child_pid,
+      native?.recovery?.pid, ...mutations.map(step => -step.group),
+      ...(starting ? [-native.host_group, -native.recovery?.group] : [])].some(live);
+}
+
+function observeNativeDisposition(entry, graphDir, options = {}) {
+  if (!nativeQuiescent(entry)) return null;
+  const { digest } = require('./run-store.cjs');
+  const attempt = entry.attempt;
+  const native = entry.native_dispatch;
+  if (native?.spawn_started !== true) {
+    return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
+  }
+  const recorder = createDurableRecorder(native.receipt_store);
+  const record = recorder.getVerifiedRecord(native.dispatch_id);
+  if (!record || record.epic?.attempt !== attempt || record.epic.epoch !== entry.epoch
+      || record.epic.graph_dir !== graphDir || record.epic.capacity_id !== attempt
+      || record.epic.ticket !== entry.ticket || record.epic.dispatch_id !== native.dispatch_id
+      || record.epic.fingerprint !== entry.fingerprint
+      || digest(record.epic) !== digest(recorder.getReservation(native.dispatch_id)?.epic || null)
+      || native.receipt_digest && native.receipt_digest !== digest(record)
+      || Object.values(native.mutations || {}).some(step => step.state !== 'observed')) return null;
+  if (!native.result_digest && (Object.keys(native.mutations || {}).length
+      || !unchangedNativeSubject(entry, options, { ...process.env, ...options.env }))) return null;
+  return { attempt, disposition: 'applied', quiescent: true, receipt_digest: digest(record) };
+}
+
+function reconcileEpicNative({ graphDir, attempt }, options = {}) {
+  const env = { ...process.env, ...options.env };
+  const { authenticateEpicBinding, authenticateEpicObserver } = require('./front.cjs');
+  const { createGraphRunStore, epicKey, digest } = require('./run-store.cjs');
+  const { reconcileAttempt } = require('./epic-admission.cjs');
+  const match = EPIC_SELECTOR.exec(attempt || '');
+  if (!match) refuse('ATTEMPT_UNKNOWN', 'recovery needs an exact native attempt');
+  const authenticate = match[1] === 'successor' ? authenticateEpicBinding : authenticateEpicObserver;
+  const binding = authenticate(graphDir, env.SHIPYARD_EPIC_BINDING);
+  const store = createGraphRunStore(binding.graph_dir);
+  const epic = store.read().epics[epicKey(binding)];
+  const entry = epic?.checkpoint.recovery.admission?.attempts[attempt];
+  if (!entry || entry.kind !== match[1]) refuse('ATTEMPT_UNKNOWN', 'the canonical graph has no matching attempt');
+  const native = entry.native_dispatch;
+  if (!nativeQuiescent(entry)) {
+    refuse('RECONCILE_REQUIRED', 'native launch or descendant process status is uncertain');
+  }
+  const selector = entry.kind === 'successor' ? 'claim' : entry.kind;
+  const recovery = { graphDir: binding.graph_dir, binding, ticket: entry.ticket, dispatchId: native?.dispatch_id,
+    predecessorEpoch: entry.epoch };
+  if (entry.status === 'handed-back' && native.pending_duties.some(duty =>
+    epic.checkpoint.recovery.admission.attempts[duty.duty]?.status !== 'settled')) {
+    const record = createDurableRecorder(native.receipt_store).getVerifiedRecord(native.dispatch_id);
+    if (!native.quiescent || !record || native.receipt_digest !== digest(record)) {
+      refuse('RECONCILE_REQUIRED', 'the guard handback lacks its authenticated native result');
+    }
+    const released = epicCapacity(env, binding.graph_dir, options.now).releaseAttempt(attempt, entry.fingerprint);
+    if (released.coverage !== 'shared' || released.reason) refuse('CAPACITY_HELD', 'guard capacity needs recovery');
+    return { ...recovery, attempt, status: 'handed-back' };
+  }
+  const recovered = reconcileAttempt({ graphDir: binding.graph_dir, [selector]: attempt }, { ...options, env,
+    observeReceipt({ entry: current }) {
+      return digest(current) === digest(entry) ? observeNativeDisposition(entry, binding.graph_dir, options) : null;
+    },
+  });
+  return { ...recovered, ...recovery };
+}
+
+function epicNativeSpawn(runtime, run = spawn) {
+  return (executable, args, options) => {
+    const epic = epicLaunch.getStore();
+    if (!epic) return run(executable, args, options);
+    if (!isEpicAdmission(epic)) {
+      assertLegacyNative(epic);
+      return run(executable, args, options);
+    }
+    if (fs.realpathSync(options.cwd) !== (epic.kind === 'guard' ? path.resolve(epic.graphDir, '../..') : epic.entry.worktree)) {
+      refuse('NATIVE_ADMISSION_REQUIRED', 'native adapter changed its admitted working directory');
+    }
+    const protectedPaths = epicProtectedPaths(epic, options.cwd);
+    const childEnv = { ...options.env };
+    for (const key of Object.keys(childEnv)) {
+      if (/^(SHIPYARD_(?:EPIC|CAPACITY|ACCOUNT_SCOPE|GRAPH_DIR)|GH_|GITHUB_|SSH_|GIT_(?:ASKPASS|CONFIG|SSH|CREDENTIAL)|GNUPG|GPG_|NODE_OPTIONS)/.test(key)) {
+        delete childEnv[key];
+      }
+    }
+    let restricted = args;
+    if (runtime === 'claude') {
+      const at = flag => {
+        const index = args.indexOf(flag) + 1;
+        if (!index || !args[index]) refuse('RUNTIME_CAPABILITY_MISSING', 'Claude cannot enforce the native scope');
+        return index;
+      };
+      const settings = JSON.parse(args[at('--settings')]);
+      if (!settings.sandbox?.enabled || !settings.sandbox.failIfUnavailable || !args.includes('--strict-mcp-config')) {
+        refuse('RUNTIME_CAPABILITY_MISSING', 'Claude sandbox enforcement is unavailable');
+      }
+      const executor = epic.kind === 'successor';
+      const fixer = epic.kind === 'duty' && epic.link.role !== 'arch-review';
+      settings.sandbox.allowUnsandboxedCommands = false;
+      settings.sandbox.filesystem.allowWrite = executor || fixer ? [options.cwd] : [];
+      settings.sandbox.filesystem.denyRead.push(...protectedPaths.filter(Boolean));
+      settings.sandbox.filesystem.denyWrite.push(...protectedPaths.filter(Boolean));
+      if (!executor) {
+        settings.sandbox.network = { allowedDomains: [] };
+        settings.permissions.allow = [];
+        settings.permissions.deny.push('Bash', 'WebFetch', 'WebSearch', 'Agent', 'Task');
+        if (fixer) {
+          const files = nativeGraphDocument(epic.graphDir, 'tickets.json').tickets[epic.ticket]?.files;
+          if (!Array.isArray(files) || files.some(file => typeof file !== 'string' || path.isAbsolute(file)
+              || file.split('/').includes('..') || /[\u0000-\u001f()]/.test(file))) {
+            refuse('RUNTIME_CAPABILITY_MISSING', 'Claude cannot enforce the repair PLAN file scope');
+          }
+          for (const file of [...files, '.shipyard-repair-evidence.md']) {
+            for (const tool of ['Edit', 'Write']) {
+              settings.permissions.allow.push(`${tool}(//${path.join(options.cwd, file).replace(/^\/+/, '')})`);
+            }
+          }
+        }
+        for (const file of protectedPaths.filter(Boolean)) {
+          for (const tool of ['Read', 'Glob', 'Grep', 'Edit', 'Write']) {
+            settings.permissions.deny.push(`${tool}(//${file.replace(/^\/+/, '')}/**)`);
+          }
+        }
+      }
+      restricted = [...args];
+      restricted[at('--settings')] = JSON.stringify(settings);
+      if (!executor) {
+        restricted[at('--tools')] = fixer ? 'Read,Glob,Grep,Edit,Write' : 'Read,Glob,Grep';
+        restricted[at('--allowedTools')] = 'Read,Glob,Grep';
+      }
+    } else {
+      if (!args.includes('--ignore-user-config') || args.includes('--approve-for-me')
+          || !args.some(arg => arg === 'default_permissions="shipyard-runtime"')
+          || !args.some(arg => arg.startsWith('permissions.shipyard-runtime.filesystem='))) {
+        refuse('RUNTIME_CAPABILITY_MISSING', 'Codex cannot enforce the protected native sandbox');
+      }
+    }
+    epic.beforeSpawn();
+    const child = run(executable, restricted, { ...options, detached: true, env: childEnv });
+    try { epic.child(child?.pid); }
+    catch (error) {
+      child?.kill?.();
+      throw error;
+    }
+    return child;
+  };
+}
+
+function assertLegacyNative(subject) {
+  if (nativeTarget(subject).status !== 'legacy') {
+    refuse('NATIVE_ADMISSION_REQUIRED', 'native target now requires its current epic authority');
+  }
+}
+
+function epicProtectedPaths(epic, worktree) {
+  const home = require('node:os').userInfo().homedir;
+  return [...new Set([epic.graphDir, path.join(worktree, '.planning', 'graph'), epic.env.SHIPYARD_CAPACITY_STORE,
+    epic.receiptDirectory(), path.join(home, '.ssh'), path.join(home, '.gitconfig'),
+    path.join(home, '.local', 'state', 'shipyard', 'delivery-effects'), path.join(home, '.git-credentials'),
+    path.join(home, '.config', 'gh'), path.join(home, '.config', 'git', 'credentials'),
+    epic.env.GH_CONFIG_DIR, epic.env.XDG_CONFIG_HOME && path.join(epic.env.XDG_CONFIG_HOME, 'gh'),
+  ].filter(Boolean))];
+}
 
 // GSD's decomposition callbacks are a narrower contract than the logical
 // research/decomposition policy roles.  The coordinator supplies the exact
@@ -664,12 +1500,14 @@ function createDurableRecorder(storeDir) {
 
   const recorder = Object.freeze({
     storeDir: root,
-    reserve(dispatchId) {
+    reserve(dispatchId, reservation, authority) {
       try {
-        return atomicCreateJson(reservationFile(dispatchId), {
+        const fields = {
           dispatch_id: dispatchId,
           reserved_at: new Date().toISOString(),
-        })
+          ...(authority === RECORDER_AUTHORITY && reservation?.epic ? { epic: reservation.epic } : {}),
+        };
+        return atomicCreateJson(reservationFile(dispatchId), fields.epic ? seal(fields) : fields)
           ? { reserved: true }
           : { reserved: false };
       } catch (error) {
@@ -820,12 +1658,15 @@ function createDurableRecorder(storeDir) {
     },
     getReservation(dispatchId) {
       if (typeof dispatchId !== 'string' || dispatchId.trim() === '') return null;
-      const stored = readJsonFile(reservationFile(dispatchId));
+      const raw = readStored(reservationFile(dispatchId));
+      const stored = raw?.payload;
       if (!isObject(stored) || stored.dispatch_id !== dispatchId) return null;
+      if (stored.epic && !raw.authenticated) return null;
       return Object.freeze({
         dispatch_id: dispatchId,
         reserved_at: typeof stored.reserved_at === 'string' ? stored.reserved_at : null,
         recorded: fs.existsSync(recordFile(dispatchId)),
+        ...(stored.epic ? { epic: deepFreeze(stored.epic) } : {}),
       });
     },
     getReceipt(dispatchId) {
@@ -1690,7 +2531,9 @@ function recorderReserve(recorder, dispatchId, reservation) {
   if (target) {
     let result;
     try {
-      result = invokeSync(target.fn, target.receiver, [dispatchId, reservation], 'dispatch reservation');
+      const args = DURABLE_RECORDERS.has(recorder)
+        ? [dispatchId, reservation, RECORDER_AUTHORITY] : [dispatchId, reservation];
+      result = invokeSync(target.fn, target.receiver, args, 'dispatch reservation');
     } catch (error) {
       if (error && (error.code === 'DUPLICATE_DISPATCH_ID' || error.code === 'EEXIST')) {
         refuse('DUPLICATE_DISPATCH_ID', 'dispatch id was already durably reserved; replay cannot launch', { dispatch_id: dispatchId });
@@ -2101,7 +2944,7 @@ function createDispatchBoundary(options = {}) {
     return stored;
   }
 
-  function reserveDispatchId(dispatchId, recorder, resolution) {
+  function reserveDispatchId(dispatchId, recorder, resolution, epic) {
     if (recoverReserved) {
       // @security: recovery never mints an id; it may only finish a durable reservation nobody recorded.
       if (!DURABLE_RECORDERS.has(recorder) || typeof recorder.getReservation !== 'function') {
@@ -2109,6 +2952,7 @@ function createDispatchBoundary(options = {}) {
       }
       const reservation = recorder.getReservation(dispatchId);
       if (!reservation) refuse('RECOVERY_NO_RESERVATION', 'dispatch id has no durable reservation to recover', { dispatch_id: dispatchId });
+      if (epic || reservation.epic) refuse('RECONCILE_REQUIRED', 'an epic native reservation cannot be relaunched');
       if (reservation.recorded || reservedDispatchIds.has(dispatchId) || trustedReceipts.has(dispatchId)) {
         refuse('RECOVERY_ALREADY_RECORDED', 'dispatch id already has a durable record; recovery cannot record twice', { dispatch_id: dispatchId });
       }
@@ -2123,6 +2967,7 @@ function createDispatchBoundary(options = {}) {
       runtime: resolution.runtime,
       role: resolution.role,
       policy_hash: resolution.policy_hash,
+      ...(epic ? { epic } : {}),
     });
     reservedDispatchIds.add(dispatchId);
   }
@@ -2397,6 +3242,15 @@ function createDispatchBoundary(options = {}) {
     }
     const ticket = ticketFromContext(context);
     const subjectKind = subjectKindFromContext(context, input.role, ticket);
+    const nativeRoleName = typeof input.role === 'string' ? input.role.trim() : input.role;
+    const nativeSubject = nativeRole(nativeRoleName) && !(nativeRoleName === 'arch-review' && subjectKind !== 'ticket') ? {
+      role: nativeRoleName, runtime: input.runtime, ticket, phase: context.phase,
+      worktree: context.worktreePath || context.worktree || options.cwd || process.cwd(),
+      graphDir: options.graphDir,
+    } : null;
+    const scoped = epicLaunch.getStore();
+    const epic = nativeSubject ? isEpicAdmission(scoped) ? scoped : consumeEpicAdmission(nativeSubject) : null;
+    if (epic) input = { ...input, dispatch_id: epic.dispatchId };
     guardUnboundDispatch(context, ticket);
     const runtime = typeof input.runtime === 'string' ? input.runtime.trim() : input.runtime;
     const adapter = adapterFor(adapters, runtime);
@@ -2431,7 +3285,7 @@ function createDispatchBoundary(options = {}) {
     let capacityLease = null;
     let capacityHeartbeat = null;
     try {
-      capacityLease = acquireCapacity(validatedResolution, context);
+      if (!epic) capacityLease = acquireCapacity(validatedResolution, context);
       capacityHeartbeat = startCapacityHeartbeat(capacityLease);
     } catch (error) {
       if (error && error.code === 'CAPACITY_FULL') throw error;
@@ -2453,7 +3307,10 @@ function createDispatchBoundary(options = {}) {
       throw error;
     }
     try {
-      reserveDispatchId(validatedResolution.dispatch_id, record, validatedResolution);
+      if (epic) {
+        epic.start(record, validatedResolution, context);
+        epic.fence(['native'], () => reserveDispatchId(validatedResolution.dispatch_id, record, validatedResolution, epic.link));
+      } else reserveDispatchId(validatedResolution.dispatch_id, record, validatedResolution);
     } catch (error) {
       if (capacityHeartbeat) capacityHeartbeat.stop();
       releaseCapacityBestEffort(capacityLease);
@@ -2526,6 +3383,7 @@ function createDispatchBoundary(options = {}) {
         observed_effort: applicationReceipt.observed_effort,
         application_evidence: strippedEvidence,
         receipt: applicationReceipt,
+        ...(epic ? { epic: epic.link } : {}),
         ...(handoffReservation ? {
           session_handoff: {
             scope_id: handoffReservation.scope_id,
@@ -2560,6 +3418,7 @@ function createDispatchBoundary(options = {}) {
         trace: [...stages],
       }));
       const validateBeforeMutation = () => {
+        if (epic) epic.fence(['native']);
         if (validatedResolution.gsd_role === undefined) return null;
         if (typeof context.preRecordValidation !== 'function') {
           refuse('WRITER_FENCED', 'typed judgment dispatch has no host-owned writer validation');
@@ -2635,13 +3494,16 @@ function createDispatchBoundary(options = {}) {
         handoffController.markLaunchStarted(handoffReservation);
         launchStarted = true;
       }
-      const launchResult = invokeLaunch(
+      if (epic) epic.fence(['native']);
+      if (nativeSubject && !epic) assertLegacyNative(nativeSubject);
+      const invoke = () => invokeLaunch(
         fn,
         adapter,
         staticHandoff
           ? [validatedResolution, context, staticHandoff]
           : [validatedResolution, context],
       );
+      const launchResult = nativeSubject && !epic ? epicLaunch.run(nativeSubject, invoke) : invoke();
       if (launchResult && typeof launchResult.then === 'function') {
         return launchResult.then(finish).catch(abortAsync);
       }
@@ -2689,6 +3551,15 @@ module.exports = Object.freeze({
   validateGsdRole,
   isBoundaryVerifiedReceipt,
   isDurableRecorder,
+  consumeEpicAdmission,
+  withEpicAdmission,
+  isEpicAdmission,
+  nativeTarget,
+  epicNativeSpawn,
+  epicProtectedPaths,
+  applyGuardRequests,
+  reconcileEpicNative,
+  observeNativeDisposition,
   resolveDispatch,
   validateDispatch,
   dispatch,

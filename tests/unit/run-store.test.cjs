@@ -144,3 +144,66 @@ test('runs recorded under a retired policy are skipped on read while current-pol
     assert.throws(() => store.read(), { code: 'UNSUPPORTED_POLICY_VERSION' });
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('graph publication heads compare and set independently of epic ownership and survive historical writes', (t) => {
+  const { execFileSync } = require('node:child_process');
+  const { createGraphRunStore, digest, PUBLICATION_HEAD_SCHEMA } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
+  const { bindEpic, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+  const { metadataIdentity } = require('../../plugins/delivery-pipeline/scripts/tracker-record.cjs');
+  const root = fs.realpathSync(tempDir());
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const graphDir = path.join(root, 'graph');
+  fs.mkdirSync(graphDir);
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets: {
+    'T-55-01': { phase: '55', branch: 'ticket/ticket-one' },
+  } }));
+  const alias = path.join(root, 'graph-alias');
+  fs.symlinkSync(graphDir, alias);
+  const publisher = createGraphRunStore(alias, { now: () => 1100 });
+  const reader = createGraphRunStore(graphDir);
+  const controller = createRunController({ storeDir: path.join(graphDir, 'runs'), now: () => 1000 });
+  const run = makeRun();
+  controller.begin(run);
+  assert.equal(Object.hasOwn(controller.store.read(), 'epics'), false);
+  assert.equal(reader.readPublicationHead(), null);
+  const epic = controller.beginEpic(bindEpic({ graphDir, phase: 55 }));
+  const metadata = path.join(graphDir, 'delivery-state-meta.json');
+  function publishMetadata(generation) {
+    const staged = metadata + '.tmp';
+    fs.writeFileSync(staged, JSON.stringify({ generation }));
+    fs.renameSync(staged, metadata);
+    return {
+      schema: PUBLICATION_HEAD_SCHEMA, version: 1, graph_dir: graphDir,
+      metadata_digest: digest(metadataIdentity(graphDir)),
+    };
+  }
+  const a = publishMetadata(1);
+  assert.equal(publisher.compareAndSetPublicationHead(null, a), true);
+  const b = publishMetadata(1);
+  assert.notEqual(a.metadata_digest, b.metadata_digest, 'replacement metadata has a different identity even with identical bytes');
+  assert.equal(publisher.compareAndSetPublicationHead(null, b), false);
+  assert.throws(() => publisher.compareAndSetPublicationHead(a, a), { code: 'PUBLICATION_METADATA_MISMATCH' });
+  assert.equal(publisher.compareAndSetPublicationHead(a, b), true);
+  assert.throws(() => publisher.compareAndSetPublicationHead(b, { ...b, graph_dir: root }), { code: 'SCOPE_MISMATCH' });
+  assert.throws(() => publisher.compareAndSetPublicationHead(b, { ...b, metadata_digest: 'x'.repeat(64) }), { code: 'INVALID_STORE' });
+  const read = reader.readPublicationHead();
+  read.metadata_digest = 'c'.repeat(64);
+  assert.deepEqual(reader.readPublicationHead(), b);
+  controller.updateEpic(epic.binding, checkpoint => { checkpoint.recovery = { resumed: true }; });
+  controller.checkpoint(run.run_id, { checkpoint_id: 'ticket-checkpoint' });
+  assert.deepEqual(reader.readPublicationHead(), b);
+  assert.deepEqual(Object.values(reader.read().epics)[0].checkpoint.recovery, { resumed: true });
+
+  const base = controller.store.read();
+  const invalidEpic = structuredClone(base);
+  Object.values(invalidEpic.epics)[0].owner = null;
+  fs.writeFileSync(controller.store.storeFile, JSON.stringify(invalidEpic));
+  assert.throws(() => reader.read(), { code: 'INVALID_STORE' });
+  const missingEpic = structuredClone(base);
+  delete missingEpic.epics;
+  fs.writeFileSync(controller.store.storeFile, JSON.stringify(missingEpic));
+  assert.throws(() => controller.readEpic(bindEpic({ graphDir, phase: 55 })), { code: 'EPIC_RECONCILIATION_REQUIRED' });
+  assert.throws(() => controller.beginEpic(bindEpic({ graphDir, phase: 55 })), { code: 'EPIC_RECONCILIATION_REQUIRED' });
+});

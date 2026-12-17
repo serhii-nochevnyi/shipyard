@@ -783,6 +783,9 @@ function readPublishedUnlocked(graphDir) {
       || Number(metadata.observation_generation) !== metadata.generation) {
     return refusal('RESYNC_REQUIRED', 'published observation binding is incomplete or inconsistent; no work was scheduled');
   }
+  if (Object.hasOwn(projection, 'admission') && !validAdmissionLineage(projection.admission)) {
+    return refusal('RESYNC_REQUIRED', 'published admission lineage is malformed; run state-sync again');
+  }
   const frontDigest = digest(front.raw);
   return {
     ok: true,
@@ -792,6 +795,40 @@ function readPublishedUnlocked(graphDir) {
     observation: projection,
     overlay_changed: !!binding.front_digest && binding.front_digest !== frontDigest,
   };
+}
+
+function validAdmissionLineage(value) {
+  const isId = text => typeof text === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(text);
+  return value && isId(value.reset_epoch) && value.candidates
+    && typeof value.candidates === 'object' && !Array.isArray(value.candidates)
+    && Object.values(value.candidates).every(row => row && isId(row.revision)
+      && typeof row.digest === 'string' && /^[a-f0-9]{64}$/.test(row.digest));
+}
+
+function candidateRevisions(previous, candidateDigests) {
+  return {
+    reset_epoch: previous?.reset_epoch || crypto.randomUUID(),
+    candidates: Object.fromEntries(Object.entries(candidateDigests).map(([id, fingerprint]) => {
+      const prior = previous?.candidates[id];
+      return [id, prior?.digest === fingerprint ? prior : { digest: fingerprint, revision: crypto.randomUUID() }];
+    })),
+  };
+}
+
+function publicationHead(graphDir) {
+  const { metadataIdentity } = require('./tracker-record.cjs');
+  const { digest: storeDigest, PUBLICATION_HEAD_SCHEMA, VERSION } = require('./run-store.cjs');
+  if (!fs.lstatSync(path.join(graphDir, META_NAME)).isFile()) return null;
+  const identity = metadataIdentity(graphDir);
+  return identity && identity !== 'missing' ? {
+    schema: PUBLICATION_HEAD_SCHEMA, version: VERSION, graph_dir: graphDir, metadata_digest: storeDigest(identity),
+  } : null;
+}
+
+function matchesPublicationHead(graphDir, anchor) {
+  if (!anchor || anchor.graph_dir !== graphDir) return false;
+  try { return anchor.metadata_digest === publicationHead(graphDir)?.metadata_digest; }
+  catch { return false; }
 }
 
 function readPublished(input = {}, io = {}) {
@@ -904,6 +941,10 @@ module.exports = Object.freeze({
   pending,
   acknowledge,
   readPublished,
+  readPublishedUnlocked,
+  candidateRevisions,
+  publicationHead,
+  matchesPublicationHead,
   observePublished,
   stableStringify: stable,
 });

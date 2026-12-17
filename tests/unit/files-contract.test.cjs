@@ -36,7 +36,7 @@ function cascade({ files, childTouchesShared = true, squashDiffers = false, base
   fs.mkdirSync(path.join(proj, '.planning', 'graph'), { recursive: true });
   fs.writeFileSync(
     path.join(proj, '.planning', 'graph', 'tickets.json'),
-    JSON.stringify({ tickets: { 'T-01-02': { phase: '1', files } } })
+    JSON.stringify({ tickets: { 'T-01-02': { phase: '1', branch: 'child', files } } })
   );
 
   fs.mkdirSync(repo);

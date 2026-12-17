@@ -84,7 +84,7 @@ function createCapacityCoordinator(options = {}) {
   function activeLeases(store, at) {
     let changed = false;
     for (const [id, lease] of Object.entries(store.leases)) {
-      if (!object(lease) || Number(lease.expires_at) <= at) {
+      if (!object(lease) || !lease.attempt_fingerprint && Number(lease.expires_at) <= at) {
         delete store.leases[id];
         changed = true;
       }
@@ -94,6 +94,7 @@ function createCapacityCoordinator(options = {}) {
 
   function agentKeys(leases) {
     return new Set(leases.map((lease) => {
+      if (lease.attempt_fingerprint) return `attempt:${lease.lease_id}`;
       const agent = clean(lease && lease.agent_id);
       return agent ? `agent:${agent}` : `lease:${lease && lease.lease_id}`;
     }));
@@ -132,7 +133,8 @@ function createCapacityCoordinator(options = {}) {
         const store = read();
         const at = nowValue(now);
         const current = activeLeases(store, at);
-        const existing = current.leases.find((lease) => lease.provider === provider && lease.account_scope === accountScope
+        const existing = current.leases.find((lease) => !lease.attempt_fingerprint
+          && lease.provider === provider && lease.account_scope === accountScope
           && lease.owner_id === ownerId && lease.project_id === projectId && lease.agent_id === agent && lease.role === role);
         if (existing) {
           const agents = agentKeys(current.leases.filter((l) => l.provider === provider && l.account_scope === accountScope));
@@ -159,6 +161,58 @@ function createCapacityCoordinator(options = {}) {
     }
   }
 
+  function attemptOperation(attempt, fingerprint, outcome, update) {
+    if (!knownScope || !clean(attempt) || !clean(fingerprint)) {
+      return { [outcome]: false, reason: 'account-scope-or-attempt-unknown', coverage: 'unknown-scope' };
+    }
+    try {
+      return withLock(lockDir, 'capacity', () => {
+        const store = read();
+        const nowAt = nowValue(now);
+        const current = activeLeases(store, nowAt);
+        const existing = Object.hasOwn(store.leases, attempt) ? store.leases[attempt] : null;
+        if (existing && (existing.attempt_fingerprint !== fingerprint || existing.project_id !== projectId
+            || existing.provider !== provider || existing.account_scope !== accountScope)) {
+          return { [outcome]: false, reason: 'attempt-conflict', coverage: 'shared' };
+        }
+        return update(store, existing, current.leases, nowAt);
+      }, { label: 'capacity attempt reservation', waitMs: 5000 });
+    } catch {
+      return { [outcome]: false, reason: 'store-failure', coverage: 'store-failure' };
+    }
+  }
+
+  function reserveAttempt({ attempt, fingerprint, role } = {}) {
+    return attemptOperation(attempt, fingerprint, 'admitted', (store, existing, leases, at) => {
+      if (existing) return { admitted: true, created: false, lease_id: attempt, coverage: 'shared' };
+      const scoped = leases.filter(lease => lease.provider === provider && lease.account_scope === accountScope);
+      if (agentKeys(scoped).size >= max) return { admitted: false, reason: 'capacity-full', coverage: 'shared' };
+      const lease = {
+        lease_id: attempt, agent_id: attempt, owner_id: ownerId, project_id: projectId,
+        provider, account_scope: accountScope, role, parent_lease_id: null,
+        acquired_at: at, heartbeat_at: at, expires_at: at + ttlMs, attempt_fingerprint: fingerprint,
+      };
+      Object.defineProperty(store.leases, attempt, { value: lease, enumerable: true, configurable: true, writable: true });
+      if (write(store) === false) throw new Error('shared capacity reservation could not be persisted');
+      return { admitted: true, created: true, lease_id: attempt, coverage: 'shared' };
+    });
+  }
+
+  function hasAttempt(attempt, fingerprint) {
+    return attemptOperation(attempt, fingerprint, 'reserved', (_store, existing) =>
+      ({ reserved: Boolean(existing), coverage: 'shared' }));
+  }
+
+  function releaseAttempt(attempt, fingerprint) {
+    return attemptOperation(attempt, fingerprint, 'released', (store, existing) => {
+      if (existing) {
+        delete store.leases[attempt];
+        if (write(store) === false) throw new Error('shared capacity release could not be persisted');
+      }
+      return { released: Boolean(existing), coverage: 'shared' };
+    });
+  }
+
   function heartbeat(id) {
     if (!memory.has(id) && !knownScope) return { renewed: false, reason: 'unknown-lease', coverage: 'unknown-scope' };
     if (memory.has(id)) {
@@ -171,7 +225,8 @@ function createCapacityCoordinator(options = {}) {
       return withLock(lockDir, 'capacity', () => {
         const store = read();
         const entry = store.leases[id];
-        if (!entry || entry.owner_id !== ownerId) return { renewed: false, reason: 'unknown-or-not-owner', coverage: 'shared' };
+        if (!entry || entry.attempt_fingerprint || entry.owner_id !== ownerId)
+          return { renewed: false, reason: 'unknown-or-not-owner', coverage: 'shared' };
         const at = nowValue(now);
         entry.heartbeat_at = at;
         entry.expires_at = at + ttlMs;
@@ -191,7 +246,8 @@ function createCapacityCoordinator(options = {}) {
         const store = read();
         const entry = store.leases[id];
         if (!entry) return { released: false, reason: 'unknown-lease', coverage: 'shared' };
-        if (entry.owner_id !== ownerId) return { released: false, reason: 'not-owner', coverage: 'shared' };
+        if (entry.attempt_fingerprint || entry.owner_id !== ownerId)
+          return { released: false, reason: 'not-owner', coverage: 'shared' };
         delete store.leases[id];
         write(store);
         return { released: true, lease_id: id, coverage: 'shared' };
@@ -209,6 +265,9 @@ function createCapacityCoordinator(options = {}) {
     ttl_ms: ttlMs,
     heartbeat_interval_ms: heartbeatMs,
     acquire,
+    reserveAttempt,
+    hasAttempt,
+    releaseAttempt,
     heartbeat,
     release,
     snapshot,

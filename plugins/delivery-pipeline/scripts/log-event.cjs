@@ -72,14 +72,21 @@ const LOG = path.join(GRAPH_DIR, 'delivery-log.jsonl');
 // Strip `--graph <dir>` wherever it sits, so it is neither mistaken for the
 // event name nor recorded as telemetry. Positional parsing that only tolerates
 // a flag at the end is a trap for the caller who puts it first.
-const ARGS = (() => {
-  const out = [];
-  for (let i = 0; i < argvAll.length; i++) {
-    if (argvAll[i] === '--graph') { i++; continue; }
-    out.push(argvAll[i]);
+const selectors = {};
+const ARGS = [];
+for (let i = 0; i < argvAll.length; i++) {
+  const arg = argvAll[i];
+  if (!['--graph', '--duty', '--effect'].includes(arg)) {
+    ARGS.push(arg);
+    continue;
   }
-  return out;
-})();
+  const value = argvAll[++i];
+  if (!value || value.startsWith('--') || selectors[arg]) {
+    console.error(`log-event: invalid graph, effect or duty selector ${arg}`);
+    process.exit(2);
+  }
+  selectors[arg] = value;
+}
 
 const [event, ...pairs] = ARGS;
 if (!event || !/^[a-z][a-z0-9_-]*$/.test(event)) {
@@ -399,8 +406,166 @@ if (rec.role) {
   } catch { /* resolver unavailable — never block telemetry on it */ }
 }
 
-fs.mkdirSync(GRAPH_DIR, { recursive: true });
-fs.appendFileSync(LOG, JSON.stringify(rec) + '\n');
+const DUTY_EVENTS = {
+  attempt: { 'ci-fix': ['ci-fix'], 'review-fix': ['review-fix'], 'pr-sentinel': ['ci-fix', 'review-fix'] },
+  fix_round: ['ci-fix', 'review-fix'],
+  arch_review: ['arch-review'],
+  degenerate_green: ['arch-review', 'finalize'],
+  base_merge: ['ci-fix', 'review-fix', 'finalize', 'merge'],
+  review_rerequest: ['review-fix', 'finalize'],
+  review_rerequest_attempt: ['review-fix', 'finalize'],
+};
+
+function journalAuthority() {
+  const duty = selectors['--duty'];
+  const effect = selectors['--effect'];
+  if (!rec.ticket && !duty && !effect && !DUTY_EVENTS[event]) return null;
+  const { createRunController, bindEpic, digest } = require('./run-controller.cjs');
+  const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
+  const { dutyContext, requireFact } = require('./base-merge.cjs');
+  requireFact(!(duty && effect), 'journal requires one authority selector');
+  const markers = Object.values(createRepositoryEffectStore().read().protections);
+  let rows = {};
+  let board = {};
+  try {
+    rows = JSON.parse(fs.readFileSync(path.join(GRAPH_DIR, 'tickets.json'), 'utf8')).tickets || {};
+    const view = JSON.parse(fs.readFileSync(path.join(GRAPH_DIR, 'delivery-state.json'), 'utf8'));
+    board = view.tickets || view;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const ticket = typeof rec.ticket === 'string' ? rec.ticket.toUpperCase() : null;
+  const graphRow = rows[ticket];
+  const stateRow = board[ticket];
+  let repository;
+  const graph = fs.existsSync(GRAPH_DIR) ? fs.realpathSync(GRAPH_DIR) : GRAPH_DIR;
+  try { repository = require('./architecture-target.cjs').repositoryIdentity(graph); } catch {}
+  const candidates = markers.filter(marker => marker.identity.repository === repository || marker.identity.graph_dir === graph
+    || marker.targets.some(item => item.kind === 'ticket' && item.value === ticket
+      || rec.repo && item.repository === 'github:' + String(rec.repo).toLowerCase()));
+  if (event === 'reuse_scan' && rec.pr === undefined && !duty && !effect && !process.env.SHIPYARD_EPIC_BINDING
+      && (candidates.length || markers.length && graphRow)) {
+    const root = graphRow?.repo ? stateRow?.repo_resolution?.repository_root : path.resolve(graph, '../..');
+    const { repositoryAndRoot, targetMode } = require('./epic-admission.cjs');
+    let checkout;
+    try { if (root) checkout = repositoryAndRoot(root); }
+    catch (error) { if (candidates.length) throw error; }
+    const executionRepo = checkout?.repository || (graphRow?.repo && `github:${String(graphRow.repo).toLowerCase()}`);
+    if (candidates.length || markers.some(marker => marker.targets.some(item => item.repository === executionRepo))) {
+      requireFact(/^T-[A-Z0-9][A-Z0-9._-]*$/.test(ticket || '') && graphRow?.branch && stateRow?.branch === graphRow.branch
+        && ['pending', 'branched'].includes(stateRow.status) && !stateRow.pr && !stateRow.pr_binding && !stateRow.unverified_pr,
+      'reuse_scan needs an exact pre-PR ticket binding');
+      requireFact(checkout && [graphRow.repo, stateRow.repo, rec.repo].filter(Boolean)
+        .every(repo => checkout.slug && String(repo).toLowerCase() === checkout.slug.toLowerCase()),
+      'journal repository does not match the ticket');
+      requireFact(!require('./pr-ledger.cjs').readLedger(graph).entries[ticket], 'reuse_scan ticket already has a recorded PR');
+      const relatedBranches = [graphRow.epic, graphRow.pr_base, stateRow.base].filter(Boolean);
+      requireFact(targetMode(graph, ticket, graphRow, stateRow, root, { relatedBranches }) === 'legacy',
+        'reuse_scan requires a disjoint legacy ticket');
+      return null;
+    }
+  }
+  if (!duty && !effect && !candidates.length && !process.env.SHIPYARD_EPIC_BINDING
+      && (ticket || !DUTY_EVENTS[event] || !markers.length)) return null;
+  requireFact(graphRow && ticket && Number.isSafeInteger(rec.pr) && rec.pr > 0
+    && ((effect || duty && event === 'base_merge') || stateRow?.pr === rec.pr || stateRow?.pr_binding?.number === rec.pr),
+  'journal duty has no exact graph and ticket PR binding');
+  const repo = graphRow.repo || stateRow?.pr_binding?.repo || stateRow?.repo
+    || require('./epic-admission.cjs').repositoryAndRoot(path.resolve(graph, '../..')).slug;
+  requireFact(repo && (!rec.repo || String(rec.repo).toLowerCase() === repo.toLowerCase()), 'journal repository does not match the ticket');
+  const kind = DUTY_EVENTS[event];
+  const kinds = new Set(Array.isArray(kind) ? kind : kind?.[rec.role] || []);
+  if (!effect) {
+    const auth = dutyContext({ cwd: path.resolve(graph, '../..'), graphDir: graph, repo, pr: rec.pr, ticket, duty,
+      kinds, head: rec.head ?? rec.head_sha, allowPostPush: Boolean(duty && event === 'base_merge') });
+    const check = () => {
+      const row = auth.check();
+      if (!auth.owner) return;
+      requireFact(kinds.has(row.entry.action) && (!rec.base || rec.base === auth.subject.base),
+        'journal event is outside this duty action or base');
+      if (event === 'base_merge') {
+        const proof = row.claim.settlement?.evidence;
+        requireFact(row.claim.status === 'settled' && row.claim.settlement.disposition === 'applied'
+          && proof?.ticket === ticket && proof.pr === rec.pr && proof.head === auth.live.head.sha && proof.base === rec.base
+          && proof.base_oid === auth.live.base.sha && rec.head === proof.head,
+        'base_merge requires the authenticated completed push');
+      } else {
+        requireFact(rec.head === auth.live.head.sha || rec.head_sha === auth.live.head.sha,
+          'the journal requires the exact validated PR head');
+        requireFact(rec.pushed !== true && rec.outcome !== 'pushed', 'post-push journal events require a completed effect');
+      }
+    };
+    check();
+    return { check, id: duty, commit: auth.owner
+      ? write => auth.controller.updateEpic(auth.owner, () => { auth.get(); write(); })
+      : null };
+  }
+  const controller = createRunController();
+  const binding = process.env.SHIPYARD_EPIC_BINDING;
+  const owner = binding ? controller.attachEpic(graph, binding, { publication: true }) : null;
+  const scope = bindEpic({ graphDir: graph, phase: owner?.phase ?? Number(/^\d+/.exec(String(graphRow.phase))?.[0]) });
+  const { livePull } = require('./base-merge.cjs');
+  const check = () => {
+    const { claim, local } = controller.readEffect(owner || scope, effect);
+    requireFact(claim?.operation.action === 'base-repair' && claim.status === 'settled', 'no completed repair effect matches the selector');
+    const proof = claim?.settlement?.evidence;
+    const live = livePull(path.resolve(graph, '../..'), repo, rec.pr);
+    const { common, repository: executionRepo } = require('./epic-admission.cjs').repositoryAndRoot(claim.operation.details.worktree);
+    if (owner) {
+      const epic = controller.readEpic(scope);
+      const marker = createRepositoryEffectStore().read().protections[epicKey(owner)];
+      requireFact(epic.owner?.epoch === owner.epoch && epic.owner.lease_id === owner.lease_id && epic.owner.expires_at > Date.now()
+        && marker?.epoch === owner.epoch && marker.lease_id === owner.lease_id && epic.membership.includes(ticket)
+        && local?.status === 'settled' && claim.fingerprint === local.fingerprint
+        && digest(claim.settlement) === digest(local.settlement), 'the journal effect owner or reservation changed');
+    } else {
+      requireFact(claim.epoch === null && controller.lookupReviewerTarget({ repo, number: rec.pr, branch: live.head.ref,
+        base: live.base.ref, title: live.title, body: live.body }).status === 'legacy', 'the journal PR requires its current epic owner');
+    }
+    requireFact(claim.status === 'settled' && claim.settlement.disposition === 'applied' && claim.operation.details.common === common
+      && claim.resources.some(item => item.repository === executionRepo && item.kind === 'pr' && item.value === rec.pr)
+      && event === 'base_merge' && claim.operation.action === 'base-repair' && proof?.ticket === ticket && proof.pr === rec.pr
+      && proof.repo?.toLowerCase() === repo.toLowerCase() && proof.head === rec.head && proof.head === live.head.sha
+      && proof.base === rec.base && proof.base === live.base.ref && proof.branch === live.head.ref && proof.base_oid === live.base.sha,
+    'journal effect does not establish a completed push on the exact live PR');
+  };
+  check();
+  return { check, id: effect, commit: owner ? write => controller.updateEpic(owner, () => {
+    const { claim } = controller.readEffect(owner, effect);
+    requireFact(claim?.status === 'settled' && claim.settlement.evidence.head === rec.head,
+      'the completed effect changed before the journal append');
+    write();
+  }) : write => write() };
+}
+
+try {
+  const authority = journalAuthority();
+  if (authority?.id) rec.intent_id = authority.id;
+  const append = () => {
+    if (authority?.id && fs.existsSync(LOG)) {
+      const lines = fs.readFileSync(LOG, 'utf8').trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      const prior = lines.find(line => line.event === rec.event && line.intent_id === authority.id
+        && line.ticket === rec.ticket && line.pr === rec.pr && (event !== 'attempt' || line.n === rec.n));
+      if (prior) {
+        const { ts: _old, ...before } = prior;
+        const { ts: _new, ...after } = rec;
+        if (require('./run-controller.cjs').digest(before) !== require('./run-controller.cjs').digest(after)) {
+          throw new Error('journal selector was already recorded with different evidence');
+        }
+        return;
+      }
+    }
+    fs.mkdirSync(GRAPH_DIR, { recursive: true });
+    fs.appendFileSync(LOG, JSON.stringify(rec) + '\n');
+  };
+  if (authority?.id) {
+    const { withLock, lockDirFor } = require('./lock.cjs');
+    authority.check();
+    withLock(lockDirFor(path.resolve(GRAPH_DIR, '../..')), 'state', () => authority.commit(append),
+      { label: 'epic duty journal' });
+  } else append();
+} catch (error) {
+  console.error(`log-event: duty authority refused: ${error.message}`);
+  process.exit(1);
+}
 // Relative only while it stays inside cwd; a `--graph` elsewhere otherwise
 // prints a ladder of `../..` that tells the operator nothing about where the
 // event actually went.

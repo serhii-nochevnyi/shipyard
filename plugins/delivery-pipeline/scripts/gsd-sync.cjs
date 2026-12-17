@@ -12,21 +12,50 @@ const path = require('path');
 const crypto = require('crypto');
 const { parseFrontmatter } = require('./frontmatter.cjs');
 const { withLock, writeAtomic, lockDirFor } = require('./lock.cjs');
+const { deadlineError, withDeadlineLock } = require('./command-runner.cjs');
+const { resolveGraphDir } = require('./graph-dir.cjs');
 
-const ROOT = process.cwd();
 const SYNC_VERSION = '1';
 const ROADMAP_BEGIN = '<!-- shipyard:gsd-sync:begin -->';
 const ROADMAP_END = '<!-- shipyard:gsd-sync:end -->';
 const FILE_MARKER = 'shipyard:gsd-sync generated';
-const GRAPH_DIR = require('./graph-dir.cjs').resolveGraphDir().dir;
-const PHASES_DIR = path.join(ROOT, '.planning', 'phases');
-const ROADMAP = path.join(ROOT, '.planning', 'ROADMAP.md');
-const PROJECT = path.join(ROOT, '.planning', 'PROJECT.md');
-const TICKETS = path.join(GRAPH_DIR, 'tickets.json');
-const DELIVERY_STATE = path.join(GRAPH_DIR, 'delivery-state.json');
-const DELIVERY_FRONT = path.join(GRAPH_DIR, 'delivery-front.json');
-const RUN_STORE = path.join(GRAPH_DIR, 'runs', 'runs.json');
-const USAGE_ATTRIBUTION = path.join(GRAPH_DIR, 'usage-attribution.jsonl');
+function graphSelector(argv) {
+  const index = argv.indexOf('--graph');
+  if (argv.some((token) => token.startsWith('--graph=')) || index !== argv.lastIndexOf('--graph')) {
+    throw new CliError('use a single --graph <directory> selector');
+  }
+  if (index === -1) return null;
+  const value = argv[index + 1];
+  if (!value?.trim() || value.trimStart().startsWith('-')) {
+    throw new CliError('--graph requires a directory');
+  }
+  return value;
+}
+
+function resolveSyncGraph(argv) {
+  const explicit = graphSelector(argv);
+  const { dir, how } = resolveGraphDir(argv);
+  try {
+    const real = fs.realpathSync(dir);
+    if (explicit && (!fs.statSync(real).isDirectory() || !fs.statSync(path.join(real, 'tickets.json')).isFile())) {
+      throw new Error('not a ticket graph directory');
+    }
+    return { dir: real, how };
+  } catch (error) {
+    if (explicit) throw new CliError(`--graph cannot select ${dir}: ${error.message}`);
+    return { dir, how };
+  }
+}
+
+function projectPaths(graphDir) {
+  const root = path.resolve(graphDir, '..', '..');
+  const planning = path.join(root, '.planning');
+  return {
+    root, planning, graphDir,
+    phases: path.join(planning, 'phases'),
+    roadmap: path.join(planning, 'ROADMAP.md'),
+  };
+}
 
 function pad(n) {
   const raw = String(n ?? '').trim();
@@ -74,7 +103,7 @@ function slugify(value, max = 64) {
     .replace(/-+$/g, '');
 }
 
-function readText(file, { required = false } = {}) {
+function readText(root, file, { required = false } = {}) {
   try {
     return fs.readFileSync(file, 'utf8');
   } catch (error) {
@@ -82,17 +111,17 @@ function readText(file, { required = false } = {}) {
     // unreadable source must fail closed instead of becoming a pending
     // projection that looks valid to a lifecycle gate.
     if (error && error.code === 'ENOENT' && !required) return null;
-    throw new Error(`cannot read ${path.relative(ROOT, file)}: ${error.message}`);
+    throw new Error(`cannot read ${posixRelative(root, file)}: ${error.message}`);
   }
 }
 
-function readJson(file, { required = false, fallback = null } = {}) {
-  const raw = readText(file, { required });
-  if (raw == null) return fallback;
+function readJson(root, file) {
+  const raw = readText(root, file);
+  if (raw == null) return null;
   try {
     return JSON.parse(raw);
   } catch (error) {
-    throw new Error(`invalid JSON in ${path.relative(ROOT, file)}: ${error.message}`);
+    throw new Error(`invalid JSON in ${posixRelative(root, file)}: ${error.message}`);
   }
 }
 
@@ -106,8 +135,8 @@ function hasDeliveryMarker(raw) {
   return /^\s*delivery\s*:/m.test(frontmatter ? frontmatter[1] : text);
 }
 
-function posixRelative(file) {
-  return path.relative(ROOT, file).split(path.sep).join('/');
+function posixRelative(root, file) {
+  return path.relative(root, file).split(path.sep).join('/');
 }
 
 function isoDate(value, fallback = new Date().toISOString()) {
@@ -292,12 +321,17 @@ function objectOrNull(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function readUsageRows(file) {
-  const raw = readText(file);
+function readUsageRows(root, file, metrics) {
+  const raw = readText(root, file);
   if (raw == null) return [];
-  return raw.split(/\r?\n/).filter(Boolean).map((line, index) => {
+  const rows = raw.split(/\r?\n/).filter(Boolean);
+  if (metrics) {
+    metrics.gsd_usage_rows += rows.length;
+    metrics.gsd_usage_bytes += Buffer.byteLength(raw);
+  }
+  return rows.map((line, index) => {
     try { return JSON.parse(line); } catch (error) {
-      throw new Error(`invalid JSON in ${posixRelative(file)} at line ${index + 1}: ${error.message}`);
+      throw new Error(`invalid JSON in ${posixRelative(root, file)} at line ${index + 1}: ${error.message}`);
     }
   });
 }
@@ -310,13 +344,15 @@ function sourceFingerprint(entries) {
 }
 
 function parseArgs(argv) {
-  const args = { check: false, json: false, phase: null, help: false, adoptNative: false };
+  const graph = graphSelector(argv);
+  const args = { check: false, json: false, phase: null, help: false, adoptNative: false, graph };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--check') args.check = true;
     else if (token === '--json') args.json = true;
     else if (token === '--adopt-native') args.adoptNative = true;
     else if (token === '--help' || token === '-h') args.help = true;
+    else if (token === '--graph') i += 1;
     else if (token === '--phase') {
       const value = argv[++i];
       if (!/^\d+$/.test(String(value || ''))) throw new CliError('--phase requires a numeric phase');
@@ -395,10 +431,10 @@ function parseProjectCore(projectText) {
   return 'Maintain a truthful, resumable synchronization between Shipyard delivery and GSD.';
 }
 
-function listPhaseDirs() {
-  if (!fs.existsSync(PHASES_DIR)) return [];
-  return fs.readdirSync(PHASES_DIR).filter((name) => {
-    try { return fs.statSync(path.join(PHASES_DIR, name)).isDirectory(); } catch { return false; }
+function listPhaseDirs(phasesDir) {
+  if (!fs.existsSync(phasesDir)) return [];
+  return fs.readdirSync(phasesDir).filter((name) => {
+    try { return fs.statSync(path.join(phasesDir, name)).isDirectory(); } catch { return false; }
   }).sort();
 }
 
@@ -408,25 +444,28 @@ function phaseDirFor(number, title, existingDirs) {
   return found || `${prefix}${slugify(title) || 'phase'}`;
 }
 
-function collectPlans(existingDirs) {
+function collectPlans({ root, phases }, existingDirs, deadline, metrics) {
+  if (metrics) metrics.plan_scans += 1;
   const plans = [];
   const errors = [];
   let planFileCount = 0;
   let deliveryPlanFileCount = 0;
   for (const dirName of existingDirs) {
-    const dir = path.join(PHASES_DIR, dirName);
+    const dir = path.join(phases, dirName);
     const planFiles = fs.readdirSync(dir).filter((name) => /-PLAN\.md$/.test(name)).sort();
     planFileCount += planFiles.length;
     for (const fileName of planFiles) {
+      if (Date.now() >= deadline) throw deadlineError('GSD plan scan');
+      if (metrics) metrics.plan_rows += 1;
       const file = path.join(dir, fileName);
-      const raw = readText(file, { required: true });
+      const raw = readText(root, file, { required: true });
       // Keep malformed Shipyard plans applicable so their parse error blocks
       // publication instead of making the synchronizer silently inert.
       const declaresDelivery = hasDeliveryMarker(raw);
       if (declaresDelivery) deliveryPlanFileCount += 1;
       const parsed = parseFrontmatter(raw);
       if (!parsed.data || parsed.errors.length) {
-        errors.push(`${posixRelative(file)}: malformed frontmatter`);
+        errors.push(`${posixRelative(root, file)}: malformed frontmatter`);
         continue;
       }
       const fm = parsed.data;
@@ -437,11 +476,12 @@ function collectPlans(existingDirs) {
       if (Object.keys(delivery).length && !declaresDelivery) deliveryPlanFileCount += 1;
       const ticket = canonicalTicket(delivery.ticket, phase);
       if (phase == null || !ticket) {
-        errors.push(`${posixRelative(file)}: missing phase or delivery.ticket`);
+        errors.push(`${posixRelative(root, file)}: missing phase or delivery.ticket`);
         continue;
       }
       plans.push({
         file,
+        relativeFile: posixRelative(root, file),
         dirName,
         fileName,
         phase,
@@ -593,7 +633,7 @@ function checkSource({ roadmapText, roadmapInfo, projectText, plans, planErrors,
   const stateEntries = state && typeof state === 'object' && !Array.isArray(state) ? state : null;
   const seen = new Set();
   for (const plan of plans) {
-    if (seen.has(plan.ticket)) blockers.push(`${posixRelative(plan.file)}: duplicate ticket ${plan.ticket}`);
+    if (seen.has(plan.ticket)) blockers.push(`${plan.relativeFile}: duplicate ticket ${plan.ticket}`);
     seen.add(plan.ticket);
     if (!graphTickets[plan.ticket]) blockers.push(`${plan.ticket}: PLAN is absent from tickets.json`);
     if (stateEntries && !Object.prototype.hasOwnProperty.call(stateEntries, plan.ticket)) {
@@ -859,7 +899,7 @@ function renderSummary(plan, fingerprint) {
     `- Ticket: ${plan.ticket}`,
     `- Delivery status: ${plan.delivery_status}`,
     `- PR: ${plan.delivery.pr ? `#${plan.delivery.pr}` : 'not observed'}`,
-    `- Source plan: ${posixRelative(plan.file)}`,
+    `- Source plan: ${plan.relativeFile}`,
     complete ? '- This summary is complete because the delivery state observes `merged`.' : '- This summary is halted until the delivery state observes `merged`.',
     '',
     '## Decisions & Deviations',
@@ -904,7 +944,7 @@ function renderUat(phase, evidence, fingerprint) {
     '',
     '### 2. Integration evidence is explicit',
     `result: ${integrationResult}`,
-    `expected: an explicit passed verdict in ${posixRelative(path.join(PHASES_DIR, phase.dirName, 'INTEGRATION.md'))}`,
+    `expected: an explicit passed verdict in ${path.posix.join('.planning', 'phases', phase.dirName, 'INTEGRATION.md')}`,
     `actual: ${evidence.integration.status} — ${evidence.integration.reason}`,
     '',
     '### 3. Phase verification is evidence-backed',
@@ -998,35 +1038,35 @@ function replaceRoadmapBlock(original, block) {
   );
 }
 
-function generatedFileContent(file, expected, { adoptNative = false } = {}) {
-  const existing = readText(file);
+function generatedFileContent({ root, roadmap }, file, expected, { adoptNative = false } = {}) {
+  const existing = readText(root, file);
   // ROADMAP is human-authored outside its marked block; all other projection
   // files are wholly owned and must carry our marker before they are replaced.
   // Adoption is an explicit direct-sync action. Lifecycle gates never pass the
   // flag, so an unmarked native file remains a hard error there.
-  const adopted = existing != null && file !== ROADMAP && !hasMarker(existing, file);
+  const adopted = existing != null && file !== roadmap && !hasMarker(existing, file);
   if (adopted && !adoptNative) {
-    throw new Error(`${posixRelative(file)} exists but is not owned by ${FILE_MARKER}`);
+    throw new Error(`${posixRelative(root, file)} exists but is not owned by ${FILE_MARKER}`);
   }
   return { file, existing, expected, adopted };
 }
 
-function leasedPhaseDirs(dirNames) {
+function leasedPhaseDirs({ root, phases }, dirNames) {
   const { activePhaseLease, sharedPlanningWriterRoot } = require('./planning-writer-lease.cjs');
   const stateRoot = sharedPlanningWriterRoot();
   return new Set(dirNames.filter((dirName) =>
-    activePhaseLease({ worktree: ROOT, phaseDir: path.join(PHASES_DIR, dirName), stateRoot })));
+    activePhaseLease({ worktree: root, phaseDir: path.join(phases, dirName), stateRoot })));
 }
 
-function findObsoleteGeneratedFiles(expected, { prune = true, leased = new Set() } = {}) {
+function findObsoleteGeneratedFiles({ root, phases }, expected, { prune = true, leased = new Set() } = {}) {
   if (!prune) return [];
   const expectedSet = new Set(expected.map((file) => path.resolve(file)));
   const obsolete = [];
   const candidates = [];
-  if (fs.existsSync(PHASES_DIR)) {
-    for (const dirName of listPhaseDirs()) {
+  if (fs.existsSync(phases)) {
+    for (const dirName of listPhaseDirs(phases)) {
       if (leased.has(dirName)) continue;
-      const dir = path.join(PHASES_DIR, dirName);
+      const dir = path.join(phases, dirName);
       for (const name of fs.readdirSync(dir)) {
         if (!/-SUMMARY\.md$|-UAT\.md$|-VERIFICATION\.md$/.test(name)) continue;
         candidates.push(path.join(dir, name));
@@ -1034,7 +1074,7 @@ function findObsoleteGeneratedFiles(expected, { prune = true, leased = new Set()
     }
   }
   for (const file of candidates) {
-    if (!expectedSet.has(path.resolve(file)) && hasMarker(readText(file) || '', file)) obsolete.push(file);
+    if (!expectedSet.has(path.resolve(file)) && hasMarker(readText(root, file) || '', file)) obsolete.push(file);
   }
   return obsolete;
 }
@@ -1060,7 +1100,7 @@ function phaseEvidenceSnapshot(phase, evidence) {
 
 function ticketFingerprint(plan, state) {
   return sourceFingerprint([
-    [posixRelative(plan.file), normalizeForHash(plan.raw)],
+    [plan.relativeFile, normalizeForHash(plan.raw)],
     ['delivery-facts', JSON.stringify(stablePlanFacts(state, plan))],
   ]);
 }
@@ -1121,19 +1161,24 @@ function roadmapBlockFingerprint({ roadmapInfo, phases, evidenceByPhase, planRec
   ]);
 }
 
-function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
-  const roadmapText = readText(ROADMAP);
-  const projectText = readText(PROJECT);
-  const graph = readJson(TICKETS, { fallback: null });
-  const state = readJson(DELIVERY_STATE, { fallback: null });
-  const front = readJson(DELIVERY_FRONT, { fallback: null });
-  const runStore = readJson(RUN_STORE, { fallback: null });
-  const usageRows = readUsageRows(USAGE_ATTRIBUTION);
+function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
+  project = projectPaths(resolveSyncGraph([]).dir), deadline = Infinity, metrics } = {}) {
+  if (Date.now() >= deadline) throw deadlineError('GSD build');
+  if (metrics) metrics.gsd_builds += 1;
+  const { root, planning, phases, roadmap, graphDir: GRAPH_DIR } = project;
+  const RUN_STORE = path.join(GRAPH_DIR, 'runs', 'runs.json');
+  const roadmapText = readText(root, roadmap);
+  const projectText = readText(root, path.join(planning, 'PROJECT.md'));
+  const graph = readJson(root, path.join(GRAPH_DIR, 'tickets.json'));
+  const state = readJson(root, path.join(GRAPH_DIR, 'delivery-state.json'));
+  const front = readJson(root, path.join(GRAPH_DIR, 'delivery-front.json'));
+  const runStore = readJson(root, RUN_STORE);
+  const usageRows = readUsageRows(root, path.join(GRAPH_DIR, 'usage-attribution.jsonl'), metrics);
   const controller = controllerStateProjection(runStore, usageRows);
   const roadmapInfo = parseRoadmap(roadmapText || '');
-  const existingDirs = listPhaseDirs();
+  const existingDirs = listPhaseDirs(phases);
   const phaseList = phaseNameMap(roadmapInfo, existingDirs);
-  const collected = collectPlans(existingDirs);
+  const collected = collectPlans(project, existingDirs, deadline, metrics);
   if (collected.deliveryPlanFileCount === 0) {
     return {
       applicable: false,
@@ -1155,7 +1200,7 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
   const planRecords = makePlanRecords(collected.plans, state || {});
   const evidenceByPhase = new Map();
   for (const phase of phaseList) {
-    const integration = integrationStatus(readText(path.join(PHASES_DIR, phase.dirName, 'INTEGRATION.md')));
+    const integration = integrationStatus(readText(root, path.join(phases, phase.dirName, 'INTEGRATION.md')));
     evidenceByPhase.set(phase.number, phaseEvidence(phase, planRecords, integration));
   }
   // delivery-front.json is a live dispatch cache. It carries generated_at,
@@ -1178,12 +1223,12 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
     ['roadmap', roadmapBlockFp],
   ].sort((a, b) => a[0].localeCompare(b[0])));
   // @invariant: no phase file is written while a planning writer holds that phase; it is projected on a later run.
-  const leased = leasedPhaseDirs(existingDirs);
+  const leased = leasedPhaseDirs(project, existingDirs);
   for (const dirName of [...leased].sort()) warnings.push(`phase ${dirName} projection deferred: a planning writer holds that phase`);
   const expected = new Map();
-  expected.set(path.join(ROOT, '.planning', 'STATE.md'), renderState({ phases: phaseList, planRecords, evidenceByPhase, fingerprint: stateFp, coreValue, blockers, lastActivity, controller }));
-  expected.set(path.join(ROOT, '.planning', 'REQUIREMENTS.md'), projectRequirements(roadmapInfo, phaseList, evidenceByPhase, requirementsFp, coreValue));
-  expected.set(ROADMAP, replaceRoadmapBlock(roadmapText || '', renderRoadmapBlock({ phases: phaseList, evidenceByPhase, planRecords, fingerprint: roadmapBlockFp })));
+  expected.set(path.join(planning, 'STATE.md'), renderState({ phases: phaseList, planRecords, evidenceByPhase, fingerprint: stateFp, coreValue, blockers, lastActivity, controller }));
+  expected.set(path.join(planning, 'REQUIREMENTS.md'), projectRequirements(roadmapInfo, phaseList, evidenceByPhase, requirementsFp, coreValue));
+  expected.set(roadmap, replaceRoadmapBlock(roadmapText || '', renderRoadmapBlock({ phases: phaseList, evidenceByPhase, planRecords, fingerprint: roadmapBlockFp })));
   for (const plan of planRecords.filter((record) => (focusPhase == null || record.phase === Number(focusPhase))
     && !leased.has(path.basename(path.dirname(record.file))))) {
     expected.set(path.join(path.dirname(plan.file), plan.fileName.replace(/-PLAN\.md$/, '-SUMMARY.md')), renderSummary(plan, ticketFingerprints.get(plan.ticket)));
@@ -1192,13 +1237,13 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
     if (focusPhase != null && phase.number !== Number(focusPhase)) continue;
     if (leased.has(phase.dirName)) continue;
     const evidence = evidenceByPhase.get(phase.number);
-    const dir = path.join(PHASES_DIR, phase.dirName);
+    const dir = path.join(phases, phase.dirName);
     const phaseFp = phaseFingerprints.get(phase.number);
     expected.set(path.join(dir, `${phase.dirName}-UAT.md`), renderUat(phase, evidence, phaseFp));
     expected.set(path.join(dir, `${phase.dirName}-VERIFICATION.md`), renderVerification(phase, evidence, phaseFp));
   }
-  const generated = [...expected.entries()].map(([file, content]) => generatedFileContent(file, content, { adoptNative }));
-  const obsolete = findObsoleteGeneratedFiles([...expected.keys()], { prune: focusPhase == null, leased });
+  const generated = [...expected.entries()].map(([file, content]) => generatedFileContent(project, file, content, { adoptNative }));
+  const obsolete = findObsoleteGeneratedFiles(project, [...expected.keys()], { prune: focusPhase == null, leased });
   const counts = {
     phases: phaseList.length,
     plans: planRecords.length,
@@ -1213,6 +1258,7 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
     blockers,
     warnings,
     source_fingerprint: fingerprint,
+    root,
     generated,
     obsolete,
     phases: phaseList.map((phase) => ({
@@ -1227,45 +1273,50 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false } = {}) {
   };
 }
 
-function isSame(file, expected) {
-  return readText(file) === expected;
+function isSame(root, file, expected) {
+  return readText(root, file) === expected;
 }
 
 function checkSnapshot(snapshot) {
+  const { root } = snapshot;
   const drift = [];
   for (const item of snapshot.generated) {
-    if (!isSame(item.file, item.expected)) drift.push(`${posixRelative(item.file)} is missing or stale`);
+    if (!isSame(root, item.file, item.expected)) drift.push(`${posixRelative(root, item.file)} is missing or stale`);
   }
-  for (const file of snapshot.obsolete) drift.push(`${posixRelative(file)} is obsolete generated output`);
+  for (const file of snapshot.obsolete) drift.push(`${posixRelative(root, file)} is obsolete generated output`);
   return drift;
 }
 
-function publishSnapshot(snapshot) {
+function publishSnapshot(snapshot, deadline) {
+  const { root } = snapshot;
   if (snapshot.blockers.length) throw new Error(snapshot.blockers.join('; '));
   for (const item of snapshot.generated) {
+    if (Date.now() >= deadline) throw deadlineError('GSD projection writes');
     // state-sync now calls this writer after every delivery round. Avoid
     // replacing identical files so a quiet heartbeat remains a no-op on disk.
-    if (isSame(item.file, item.expected)) continue;
+    if (isSame(root, item.file, item.expected)) continue;
     fs.mkdirSync(path.dirname(item.file), { recursive: true });
     writeAtomic(item.file, item.expected);
   }
   for (const file of snapshot.obsolete) {
+    if (Date.now() >= deadline) throw deadlineError('GSD projection cleanup');
     // Only delete files that were positively identified as ours in the snapshot.
     // No glob or recursive deletion is used here.
-    if (hasMarker(readText(file) || '', file)) fs.unlinkSync(file);
+    if (hasMarker(readText(root, file) || '', file)) fs.unlinkSync(file);
   }
 }
 
 function resultFor(snapshot, args, drift = []) {
+  const { root } = snapshot;
   return {
     ok: snapshot.blockers.length === 0 && drift.length === 0,
     mode: args.check ? 'check' : 'write',
     applicable: snapshot.applicable,
     phase: args.phase,
     source_fingerprint: snapshot.source_fingerprint,
-    generated_files: snapshot.generated.map((item) => posixRelative(item.file)),
-    adopted_files: args.check ? [] : snapshot.generated.filter((item) => item.adopted).map((item) => posixRelative(item.file)),
-    obsolete_files: snapshot.obsolete.map(posixRelative),
+    generated_files: snapshot.generated.map((item) => posixRelative(root, item.file)),
+    adopted_files: args.check ? [] : snapshot.generated.filter((item) => item.adopted).map((item) => posixRelative(root, item.file)),
+    obsolete_files: snapshot.obsolete.map((file) => posixRelative(root, file)),
     phases: snapshot.phases,
     counts: snapshot.counts,
     warnings: snapshot.warnings || [],
@@ -1275,7 +1326,7 @@ function resultFor(snapshot, args, drift = []) {
 
 function help() {
   return [
-    'usage: gsd-sync.cjs [--check] [--json] [--adopt-native] [--phase <number>]',
+    'usage: gsd-sync.cjs [--graph <directory>] [--check] [--json] [--adopt-native] [--phase <number>]',
     '',
     'Project Shipyard delivery evidence into native GSD artifacts.',
     'The command is local-only and inert only when no Shipyard delivery plans exist.',
@@ -1284,39 +1335,54 @@ function help() {
   ].join('\n');
 }
 
-function run(args) {
+function run(args, { deadline = Infinity, metrics } = {}) {
+  const project = projectPaths(resolveSyncGraph(args.graph === null || args.graph === undefined ? [] : ['--graph', args.graph]).dir);
   if (args.help) return { help: help(), code: 0 };
-  const snapshot = buildSnapshot({ phase: args.phase, adoptNative: args.adoptNative });
-  if (!snapshot.applicable) return { result: { ok: true, applicable: false }, code: 0 };
-  if (args.check) {
-    const drift = checkSnapshot(snapshot);
-    return { result: resultFor(snapshot, args, drift), code: snapshot.blockers.length || drift.length ? 1 : 0 };
+  const ROOT = project.root;
+  const build = () => buildSnapshot({ project, phase: args.phase, adoptNative: args.adoptNative, deadline, metrics });
+  if (!Number.isFinite(deadline) || args.check) {
+    const snapshot = build();
+    if (!snapshot.applicable) return { result: { ok: true, applicable: false }, code: 0 };
+    if (args.check) {
+      const drift = checkSnapshot(snapshot);
+      return { result: resultFor(snapshot, args, drift), code: snapshot.blockers.length || drift.length ? 1 : 0 };
+    }
   }
   // Share the state lock with state-sync and dispatch-record's front refresh.
   // The projection reads delivery-state/front while publishing generated
   // artifacts; a private lock would let a board update land between those
   // reads and produce a native projection for a different observation.
-  const published = withLock(lockDirFor(ROOT), 'state', () => {
-    // Rebuild inside the lock. A planning/delivery writer may have changed the
-    // source while the first read was in progress; publishing an old projection
-    // is worse than waiting for the next run.
-    const locked = buildSnapshot({ phase: args.phase, adoptNative: args.adoptNative });
-    publishSnapshot(locked);
-    return locked;
-  }, { label: 'gsd-sync' });
+  const buildAndPublish = () => {
+    const lockedAt = process.hrtime.bigint();
+    try {
+      const locked = build();
+      if (locked.applicable) publishSnapshot(locked, deadline);
+      return locked;
+    } finally {
+      if (metrics) metrics.gsd_state_lock_ms += Number(process.hrtime.bigint() - lockedAt) / 1e6;
+    }
+  };
+  const options = { label: 'gsd-sync' };
+  const published = Number.isFinite(deadline)
+    ? withDeadlineLock(lockDirFor(ROOT), 'state', deadline, buildAndPublish, options)
+    : withLock(lockDirFor(ROOT), 'state', buildAndPublish, options);
+  if (Date.now() >= deadline) throw deadlineError('GSD finalization');
+  if (!published.applicable) return { result: { ok: true, applicable: false }, code: 0 };
   return { result: resultFor(published, args), code: published.blockers.length ? 1 : 0 };
 }
 
 function main(argv = process.argv.slice(2)) {
   let args;
+  const inherited = Number(process.env.SHIPYARD_STATE_SYNC_DEADLINE_MS);
+  const deadline = Number.isFinite(inherited) ? inherited - 150 : Infinity;
+  const metrics = Number.isFinite(deadline) ? {
+    gsd_builds: 0, plan_scans: 0, plan_rows: 0, gsd_usage_rows: 0, gsd_usage_bytes: 0, gsd_state_lock_ms: 0,
+  } : undefined;
   try {
     args = parseArgs(argv);
-    if (args.help) {
-      console.log(help());
-      return 0;
-    }
-    const output = run(args);
-    if (args.json) console.log(JSON.stringify(output.result));
+    const output = run(args, { deadline, metrics });
+    if (output.help) console.log(output.help);
+    else if (args.json) console.log(JSON.stringify({ ...output.result, metrics }));
     else if (output.result && output.result.applicable === false) console.log('gsd-sync: not applicable — no Shipyard delivery plans');
     else if (output.result && output.result.ok) {
       for (const warning of output.result.warnings || []) console.error(`gsd-sync: warning: ${warning}`);
@@ -1330,7 +1396,8 @@ function main(argv = process.argv.slice(2)) {
     return output.code;
   } catch (error) {
     const code = error instanceof CliError ? 2 : 1;
-    if (args && args.json) console.log(JSON.stringify({ ok: false, error: error.message }));
+    if (args && args.json) console.log(JSON.stringify({ ok: false, error: error.message, metrics,
+      ...(error.code === 'ETIMEDOUT' ? { timed_out: true } : {}) }));
     else console.error(`gsd-sync: ${error.message}`);
     return code;
   }
@@ -1338,6 +1405,7 @@ function main(argv = process.argv.slice(2)) {
 
 module.exports = {
   parseArgs,
+  resolveSyncGraph,
   parseRoadmap,
   integrationStatus,
   verificationEvidence,

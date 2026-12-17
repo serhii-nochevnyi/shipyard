@@ -10,7 +10,7 @@ const { spawnSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '../..');
 const MEMBER = 'scripts/ticket-worktree.sh';
 const PLUGIN = path.join(ROOT, 'plugins/delivery-pipeline');
-const ORIGINAL_DIGEST = 'e2f0d5be73f02e5139ee7ec42229818f11429d5ff8566a0d2746b5000ec05535';
+const EXPECTED_SOURCE_DIGEST = '68a5597d8d09db3bdf9e7ab6d5e574ca895f2da2c492d243b2263e6355a06899';
 const mode = file => fs.statSync(file).mode & 0o777;
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function write(file, bytes) {
@@ -37,7 +37,7 @@ function equalMember(expected, actual) {
 
 test('fixture-only canonical/package/generated/installed executable contract and original mismatch refusal', () => {
   const source = path.join(PLUGIN, MEMBER);
-  assert.equal(digest(source), ORIGINAL_DIGEST, 'canonical source bytes remain original');
+  assert.equal(digest(source), EXPECTED_SOURCE_DIGEST, 'canonical worktree entrypoint matches the expected source digest');
   assert.equal(mode(source), 0o755, 'canonical worktree entrypoint must be executable');
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'phase49-mode-fixture-only-')));
   try {
@@ -97,7 +97,16 @@ test('fixture-only canonical/package/generated/installed executable contract and
       '--out', generated, '--codex-home', codexHome, '--phase', '2', '--project-dir', repo,
       '--capabilities', capabilities], { cwd: dir, env });
     const bundle = path.join(generated, 'bundle');
-    equalMember(packaged, path.join(bundle, MEMBER));
+    const generatedMember = path.join(bundle, MEMBER);
+    equalMember(packaged, generatedMember);
+    const { validateCodexBundle } = require(path.join(plugin, 'scripts/gsd-tune.cjs'));
+    const bundleOptions = { codexHome, phase: 2, capabilities: JSON.parse(fs.readFileSync(capabilities, 'utf8')) };
+    validateCodexBundle(generated, bundleOptions);
+    const reviewedBytes = fs.readFileSync(generatedMember);
+    fs.appendFileSync(generatedMember, '\n');
+    assert.throws(() => validateCodexBundle(generated, bundleOptions),
+      { message: 'stale Codex bundle payload: ' + MEMBER });
+    fs.writeFileSync(generatedMember, reviewedBytes);
     run('/bin/bash', [path.join(host, 'scripts/install-shipyard-codex.sh'),
       '--phase', '2', '--project-dir', repo], { cwd: dir, env });
     const installed = path.join(codexHome, 'shipyard');

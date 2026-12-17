@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { CODEX_MODEL_IDS } = require('./runtime-adapters.cjs');
-const { createDurableRecorder } = require('./dispatch-boundary.cjs');
+const { createDurableRecorder, epicNativeSpawn } = require('./dispatch-boundary.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, probeReasonToCode } = require('./runtime-context.cjs');
 
 const SCHEMA = 'shipyard.codex-runtime-host.v1';
@@ -1275,7 +1275,7 @@ function createCodexCliLauncher(options = {}) {
         ? ['-c', 'IFS= read -r permit <&3 && [ "$permit" = start ] || exit 1; exec 3<&-; exec "$@"',
           'shipyard-codex-launch', executable, ...args]
         : args;
-      child = spawnImpl(launcher, launchArgs, {
+      child = epicNativeSpawn('codex', spawnImpl)(launcher, launchArgs, {
         cwd: scope.worktree,
         env,
         detached: gated,

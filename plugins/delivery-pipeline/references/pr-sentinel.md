@@ -228,11 +228,12 @@ node $SHIPYARD_ROOT/scripts/failure-signature.cjs verdict <T> --signature <sig> 
 
 - **`flake`** — already quarantined. Do NOT fix and do NOT CHARGE THE ATTEMPT:
   log the round at the SAME `n` with `outcome=flake`, re-run the job
-  (`gh run rerun <run-id> --failed`) or leave it for the next tick, and serve
+  with `sentinel.cjs act <T> --action rerun --run <run-id> --graph <graph>`
+  or leave it for the next tick, and serve
   another PR. `failure-signature.cjs lift <T> --signature <sig>` makes that
   signature count again if it turns out to be real work.
 - **`flake_candidate`** — the same signature at the same head, so the tree did not
-  move. Re-run the failed job ONCE before any fix, then record what the re-run
+  move. Request one rerun through the same Sentinel action before fixing, then record what the rerun
   proved: `failure-signature.cjs rerun <T> --signature <sig> --head <sha>
   --outcome green|red`. Green → quarantined, nothing charged. Red → deterministic,
   and the next verdict reads it as `repeat`.
@@ -329,32 +330,20 @@ node "$SHIPYARD_ROOT/scripts/base-merge.cjs" <T> --worktree <worktree> --base <b
 For base-merge duties without `base_refresh`:
 
 ```bash
-node $SHIPYARD_ROOT/scripts/base-merge.cjs <T> --worktree <worktree> --base <base ref>
+node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action base-merge --graph <graph> [--guard <id>] [--duty <id>]
 ```
 
-It takes the BASE's edition for a conflict in a file the ticket does not declare
-and stops on a conflict in a DECLARED one, which is real work: serve that half as
-`ci-fix` (`references/ci-fix.md` names this merge as its step 0). **Never
-rebase** — see the hard rule below; the PR is pushed, so a rebase is a
-force-push. Before that push, run `node $SHIPYARD_ROOT/scripts/comment-policy.cjs
-check <T> --worktree <worktree> --base <base ref> --json`; a blocked result must
-be cleaned or escalated before publication.
+Sentinel verifies the live ticket PR and registered worktree. The repair takes the
+base's edition for undeclared paths and leaves conflicts in declared paths for the
+current fixer. Edit those paths in the bound worktree and resume the same duty.
+Sentinel verifies the clean result and publishes it as a fast-forward. After
+confirming the new PR head and reinitializing reviewers, `sentinel.cjs` owns the
+`log-event.cjs base_merge` invocation that records the confirmed head before
+returning to CI wait.
 
-**Journal the merge, and not as an attempt.** Once that push has landed:
-
-```bash
-node $SHIPYARD_ROOT/scripts/log-event.cjs base_merge ticket=<T> pr=<N> \
-     base=<the base ref you passed> head=<full 40-char sha> \
-     --graph <project>/.planning/graph
-```
-
-Nothing else writes this event: the duty is mechanical, so no agent reports it
-back, and the script does not journal itself whatever the comment beside its
-duty says. With no caller here the event is a contract with no writer and the
-journal cannot answer which base moved into what, or when. Two lines and not one
-field on the `attempt` row — charging a mechanical merge to the ticket's repair
-record would spend its attempt budget on work no hypothesis was ever wrong
-about.
+If the command was interrupted, use `sentinel.cjs act <T> --action reconcile
+--graph <graph> --duty <id>` before requesting publication again. A cascade uses the
+verified parent landing and child retarget for that ticket.
 
 **`review-fix`** — reviewer feedback. Read ALL of it in one call:
 `node $SHIPYARD_ROOT/scripts/reviewers.cjs feedback <pr> [--repo owner/name]`.
@@ -516,7 +505,7 @@ points here instead of creating a second launch protocol.
    ```bash
    node $SHIPYARD_ROOT/scripts/log-event.cjs arch_review ticket=<T> pr=<N> \
         verdict=<conform|violation|adr-outdated> head=<full 40-char sha> \
-        --graph <project>/.planning/graph
+        --graph <project>/.planning/graph --duty <id>
    ```
 
    This step is the ONLY writer of the fact step 1 reads. Skip it and step 2's
@@ -532,7 +521,7 @@ read, and record what it found beside the architecture verdict:
 node $SHIPYARD_ROOT/scripts/degenerate-green.cjs <T> --base <base> \
      --worktree <worktree> --json --graph <project>/.planning/graph
 node $SHIPYARD_ROOT/scripts/log-event.cjs degenerate_green ticket=<T> pr=<N> \
-     findings=<counts.total> modes=<mode:count,…> --graph <project>/.planning/graph
+     findings=<counts.total> modes=<mode:count,…> --graph <project>/.planning/graph --duty <id>
 ```
 
 `counts.total` is the value that goes in the trailer: `clean` at zero, the number
@@ -548,24 +537,27 @@ promise: with no accumulating record, nobody can say how often it fired or how
 often it was right.
 
 **`undraft`** — green ∧ threads = 0 ∧ architecture satisfied or skipped-by-target, and the PR is still a draft.
-One `gh pr ready`; no agent and no model are involved. It is a separate action
+Run `sentinel.cjs act <T> --action undraft --graph <graph>`. No agent or model is involved. It is a separate action
 because integration targets must have a current verdict and epic targets skip that gate.
 
-The trailer, written by `arch-review` through one script — never by hand:
+Publish the `merge-gate` status through the writer. For protected delivery or
+verified upgraded legacy, keep the same current `SHIPYARD_EPIC_BINDING` and
+reuse the exact `GRAPH`, `TICKET`, and native-admitted `DUTY` passed to the
+architecture review build. The native host settles that duty before returning
+the verdict. Use `REPO` and `PR` from the exact live PR subject reviewed by the
+host, including its head and base. The unbound form in `commands/deliver.md`
+applies only to a verified ordinary legacy PR with no epic binding.
 
-```bash
-node $SHIPYARD_ROOT/scripts/gate-trailer.cjs write <pr> --repo <owner/name> \
-     --arch-review conform --base-tree <base_tree> \
-     --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped>
-gh pr ready <pr> --repo <owner/name>
+```text
+node $SHIPYARD_ROOT/scripts/gate-trailer.cjs write "$PR" --repo "$REPO" \
+     --arch-review conform --drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> --base-tree "$BASE_TREE" \
+     --graph "$GRAPH" --ticket "$TICKET" --duty "$DUTY"
+node $SHIPYARD_ROOT/scripts/sentinel.cjs act "$TICKET" --action undraft --graph "$GRAPH"
 ```
 
-`<base_tree>` is arch-review's own `base_tree:` output field, copied verbatim —
-all forty hex characters of the merge-base TREE that judge measured, reported
-beside its verdict (`references/arch-review.md`). Never a branch name and never
-an abbreviation: the writer refuses both, and nothing here computes a substitute,
-because a base_tree nobody measured is an assertion rather than a proof. It is
-optional to the script; copy the measured value for review telemetry.
+Copy `BASE_TREE` verbatim from the validated arch-review result's `base_tree` field. It
+contains all forty hex characters of the merge-base tree the judge measured
+(`references/arch-review.md`).
 
 The writer preserves retained reviews and publishes a status only after the
 current authenticated artifact is validated. Statuses and legacy trailers alone
@@ -619,13 +611,13 @@ approval again against GitHub before merging it into the epic.
 ## After EVERY push
 ```bash
 git -C <worktree> rev-parse HEAD                     # must equal the pushed head
-node $SHIPYARD_ROOT/scripts/reviewers.cjs reinit <pr> [--repo owner/name]
+node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action rerequest --graph <graph> [--guard <id>]
 node $SHIPYARD_ROOT/scripts/log-event.cjs attempt ticket=<T> pr=<N> n=<next_n> \
      role=<ci-fix|review-fix> model=<tier> \
      effort_applied=<applied-level> \
-     outcome=<pushed|no-op|escalate|flake> \
+     outcome=<no-op|escalate|flake> \
      signature=<sig> head=<full 40-char sha> hypothesis="<one sentence: what you believed was wrong>" \
-     --graph <project>/.planning/graph
+     --graph <project>/.planning/graph --duty <id>
 ```
 `signature` and `head` are what the next `verdict` compares — without them every
 round looks like progress and the loop never notices it is repeating itself — and
@@ -683,13 +675,11 @@ reinit is not optional.
   The one exception is built in: a parent waiting on a PERSON (a checkpoint, or
   parked) does not hold its children, or a subtree would freeze for as long as
   the human takes.
-- **A moved base is merged in, not rebased onto.** `git fetch origin && git merge
-  origin/<base>` in the worktree, resolve, commit, push. Rebasing a pushed branch
-  IS a force-push, so the rule above already settles it — and in a cascade the
-  base moves once per parent that squashes into the epic, so rebasing would mean
-  a force-push per parent, each one dismissing an approval and re-anchoring the
-  threads you just resolved. The history you would be protecting does not survive:
-  the PR lands with `--squash`.
+- **Merge moved bases through Sentinel.** Use `sentinel.cjs act <T> --action
+  base-merge --graph <graph>` so fetch, merge, and publication use the ticket's
+  bound PR and checkout. Keep the existing ticket history and revalidate the
+  repaired head.
+
 - **Never create worktrees or branches for NEW tickets** — that is the main
   loop's half of the work, and the two would race on the shared `.git`. You work
   in the worktrees you were handed. (Both sides take the same lock, so a

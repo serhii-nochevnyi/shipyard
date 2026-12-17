@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 
 const repoKey = (row) => (row && row.repo) || null;
 
@@ -16,7 +17,7 @@ function nonPrimaryParents(id, tickets) {
   });
 }
 
-function landedInEpic(id, tickets, state, epic) {
+function landedInEpic(id, tickets, state, epic, repository = repoKey(tickets?.[id])) {
   const row = (tickets || {})[id];
   const visited = new Set();
   let cur = id;
@@ -27,8 +28,7 @@ function landedInEpic(id, tickets, state, epic) {
     if (s.status !== 'merged') return { landed: false, reason: `${cur} is ${s.status}` };
     if (!s.merged_into) return { landed: false, reason: `${cur} is merged but the branch it merged into was not recorded` };
     if (s.merged_into === epic) return { landed: true };
-    const owner = Object.entries(tickets).find(([tid, o]) => tid !== cur && o.branch === s.merged_into
-      && String(o.phase) === String(row.phase) && repoKey(o) === repoKey(row));
+    const owner = carrierOwner(s.merged_into, cur, row, tickets, state, repository);
     if (!owner) return { landed: false, reason: `${cur} merged into ${s.merged_into}, which is neither ${epic} nor a same-phase ticket branch` };
     if (visited.has(owner[0])) return { landed: false, reason: `${cur} merged into ${s.merged_into}, which loops back through ${owner[0]}` };
     const next = (state || {})[owner[0]];
@@ -45,8 +45,26 @@ function sameStack(row, other) {
   return Boolean(other) && String(other.phase) === String(row.phase) && repoKey(other) === repoKey(row);
 }
 
+function observedAlias(id, row, board, repository) {
+  const branch = board?.pr_branch;
+  return row && typeof branch === 'string' && /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-')
+    && !branch.startsWith('refs/') && !branch.includes('..') && branch !== row.branch && branch !== row.epic
+    && ['pr-open', 'merged'].includes(board.status)
+    && board.branch === row.branch && sameRepo(repoKey(row), repoKey(board)) && validOid(board.head_sha)
+    && verifiesPrBinding(board, id, repository) ? branch : null;
+}
+
+function carrierOwner(branch, except, row, tickets, state, repository) {
+  const matches = Object.entries(tickets).filter(([id, candidate]) => sameStack(row, candidate)
+    && (candidate.branch === branch || state?.[id]?.pr_branch === branch));
+  if (matches.length !== 1) return null;
+  const [id, candidate] = matches[0];
+  return id !== except && (candidate.branch === branch || observedAlias(id, candidate, state?.[id], repository) === branch)
+    ? matches[0] : null;
+}
+
 // @contract: a parent cascades only from a live same-phase branch; unknown or pending facts never resolve to one.
-function cascadeCarrier(id, tickets, state, epic) {
+function cascadeCarrier(id, tickets, state, epic, repository = repoKey(tickets?.[id])) {
   const row = (tickets || {})[id];
   if (!row) return { reason: `${id} is not in the graph` };
   const visited = new Set();
@@ -57,12 +75,14 @@ function cascadeCarrier(id, tickets, state, epic) {
     const t = tickets[cur];
     if (!s) return { reason: `${cur} has no entry in delivery state` };
     if (LIVE.has(s.status)) {
-      return t && t.branch ? { branch: t.branch, via: cur } : { reason: `${cur} is ${s.status} but carries no branch in the graph` };
+      const branch = s.pr_branch && s.pr_branch !== t?.branch ? observedAlias(cur, t, s, repository) : t?.branch;
+      return branch && carrierOwner(branch, null, row, tickets, state, repository)?.[0] === cur
+        ? { branch, via: cur } : { reason: `${cur} is ${s.status} but has no unambiguous branch identity` };
     }
     if (s.status !== 'merged') return { reason: `${cur} is ${s.status}` };
     if (!s.merged_into) return { reason: `${cur} is merged but the branch it merged into was not recorded` };
     if (s.merged_into === epic) return { landed: true };
-    const owner = Object.entries(tickets).find(([tid, o]) => tid !== cur && o.branch === s.merged_into && sameStack(row, o));
+    const owner = carrierOwner(s.merged_into, cur, row, tickets, state, repository);
     if (!owner) return { reason: `${cur} merged into ${s.merged_into}, which is neither ${epic} nor a same-phase ticket branch` };
     if (visited.has(owner[0])) return { reason: `${cur} merged into ${s.merged_into}, which loops back through ${owner[0]}` };
     cur = owner[0];
@@ -73,29 +93,71 @@ function cascadeCarrier(id, tickets, state, epic) {
 function diamondHold(id, tickets, state) {
   const row = (tickets || {})[id];
   if (!row || !row.epic) return null;
+  const child = state?.[id];
+  const boundRepo = child?.pr_binding?.repo;
+  const repository = repoKey(row) || (child?.branch === row.branch && sameRepo(repoKey(row), repoKey(child))
+    && verifiesPrBinding(child, id, boundRepo) ? boundRepo : null);
   for (const d of nonPrimaryParents(id, tickets)) {
     if (!(state || {})[d]) continue;
-    const landed = landedInEpic(d, tickets, state, row.epic);
+    const landed = landedInEpic(d, tickets, state, row.epic, repository);
     if (landed.landed) continue;
-    const carrier = cascadeCarrier(d, tickets, state, row.epic);
+    const carrier = cascadeCarrier(d, tickets, state, row.epic, repository);
     return { parent: d, via: carrier.via || d, reason: landed.reason };
   }
   return null;
 }
 
-function cascadeRefs(id, tickets, graphDir) {
+function cascadeInputs(id, tickets, graphDir, { state, repository, worktree } = {}) {
   const row = (tickets || {})[id];
   if (!row || !graphDir) return [];
-  let entry;
-  try {
-    entry = (JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8')) || {})[id];
-  } catch {
-    return [];
+  let board = state;
+  if (!board) {
+    try { board = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8')); }
+    catch { return []; }
   }
-  const listed = Array.isArray(entry && entry.cascade_merge) ? entry.cascade_merge : [];
-  const stack = new Set(Object.entries(tickets).filter(([tid, o]) => tid !== id && sameStack(row, o) && o.branch)
-    .map(([, o]) => o.branch));
-  return [...new Set(listed.filter((branch) => typeof branch === 'string' && stack.has(branch)))];
+  const listedIn = source => Array.isArray(source?.[id]?.cascade_merge)
+    ? [...new Set(source[id].cascade_merge.filter(branch => typeof branch === 'string'))] : [];
+  const listed = listedIn(board);
+  const stack = Object.entries(tickets).filter(([tid, candidate]) => tid !== id && sameStack(row, candidate) && candidate.branch);
+  const canonical = new Set(stack.map(([, candidate]) => candidate.branch));
+  const claimed = branch => stack.some(([tid, candidate]) => candidate.branch !== branch && board?.[tid]?.pr_branch === branch);
+  if (!listed.some(branch => !canonical.has(branch) || claimed(branch))) return listed.map(branch => [branch, null]);
+
+  const refuse = branch => {
+    throw Object.assign(new Error(`ticket ${id} has no verified same-phase carrier for ${branch}`), { code: 'BASE_PROOF_REQUIRED' });
+  };
+  if (!state) {
+    const { readPublished } = require('./wait-events.cjs');
+    const publication = readPublished({ graphDir });
+    if (!publication.ok) {
+      const unverified = listed.find(claimed);
+      if (unverified) refuse(unverified);
+      return listed.filter(branch => canonical.has(branch)).map(branch => [branch, null]);
+    }
+    board = publication.state;
+    if (JSON.stringify(listedIn(board)) !== JSON.stringify(listed)) refuse(listed[0]);
+  }
+  const { normalizeOrigin } = require('./repo-resolve.cjs');
+  const originRepo = root => {
+    const origin = git(root, ['remote', 'get-url', '--all', 'origin']);
+    return origin.status === 0 ? normalizeOrigin(origin.stdout) : null;
+  };
+  const expectedRepo = repoKey(row) || originRepo(path.resolve(graphDir, '..', '..'));
+  const executionRepo = repository ?? (worktree && originRepo(worktree));
+  const carriers = new Set(nonPrimaryParents(id, tickets)
+    .map(parent => cascadeCarrier(parent, tickets, board, row.epic, expectedRepo).via));
+  return listed.map(branch => {
+    if (canonical.has(branch) && !claimed(branch)) return [branch, null];
+    const owner = carrierOwner(branch, id, row, tickets, board, expectedRepo);
+    const observed = owner && board[owner[0]];
+    if (!executionRepo || !sameRepo(expectedRepo, executionRepo) || !owner || !carriers.has(owner[0])
+        || observed?.status !== 'pr-open' || observedAlias(owner[0], owner[1], observed, expectedRepo) !== branch) refuse(branch);
+    return [branch, observed.head_sha.toLowerCase()];
+  });
+}
+
+function cascadeRefs(id, tickets, graphDir, options) {
+  return cascadeInputs(id, tickets, graphDir, options).map(([branch]) => branch);
 }
 
 function git(root, args, env) {
@@ -109,11 +171,14 @@ function scopeBase({ root, base, row, tickets, env, cascade = [] }) {
   const id = Object.keys(tickets || {}).find((k) => tickets[k] === row);
   if (!id || !nonPrimaryParents(id, tickets).length) return plain;
   const merged = [];
-  for (const name of [row.epic, ...cascade]) {
-    const ref = resolveOriginRef(root, name, env);
+  for (const [name, pin] of new Map([[row.epic, null], ...cascade])) {
+    const ref = pin ? `origin/${name}` : resolveOriginRef(root, name, env);
     if (!ref) continue;
-    const sha = git(root, ['rev-parse', '--verify', `${ref}^{commit}`], env).stdout.trim();
-    if (!sha || git(root, ['merge-base', '--is-ancestor', sha, 'HEAD'], env).status !== 0) continue;
+    const sha = git(root, ['rev-parse', '--verify', `${pin || ref}^{commit}`], env).stdout.trim();
+    if (!sha || pin && sha !== pin || git(root, ['merge-base', '--is-ancestor', sha, 'HEAD'], env).status !== 0) {
+      if (pin) throw new Error(`diamond scope base: the worktree does not contain the committed carrier head for ${ref}`);
+      continue;
+    }
     if (git(root, ['merge-base', '--is-ancestor', sha, base], env).status === 0) continue;
     merged.push({ ref, sha, epic: name === row.epic });
   }
@@ -135,7 +200,7 @@ function scopeBase({ root, base, row, tickets, env, cascade = [] }) {
   return { kind: 'tree', tree, epic: epicMerge ? epicMerge.ref : null, cascade: merged.filter((m) => !m.epic).map((m) => m.ref) };
 }
 
-module.exports = { nonPrimaryParents, landedInEpic, cascadeCarrier, diamondHold, cascadeRefs, scopeBase };
+module.exports = { nonPrimaryParents, landedInEpic, cascadeCarrier, diamondHold, cascadeInputs, cascadeRefs, scopeBase };
 
 if (require.main === module) {
   const argv = process.argv.slice(2);
@@ -151,9 +216,15 @@ if (require.main === module) {
     process.stderr.write(`diamond-parents: ticket ${ticket} is not in the graph\n`);
     process.exit(2);
   }
-  process.stdout.write(JSON.stringify({
-    ticket, primary_parent: row.primary_parent || null, epic: row.epic || null,
-    non_primary: nonPrimaryParents(ticket, tickets),
-    cascade: cascadeRefs(ticket, tickets, graphDir),
-  }) + '\n');
+  try {
+    const inherited = cascadeInputs(ticket, tickets, graphDir, { worktree: process.cwd() });
+    process.stdout.write(JSON.stringify({
+      ticket, primary_parent: row.primary_parent || null, epic: row.epic || null,
+      non_primary: nonPrimaryParents(ticket, tickets), cascade: inherited.map(([branch]) => branch),
+      cascade_heads: Object.fromEntries(inherited.filter(([, head]) => head)),
+    }) + '\n');
+  } catch (error) {
+    process.stderr.write(`diamond-parents: ${error.message}\n`);
+    process.exitCode = 13;
+  }
 }
