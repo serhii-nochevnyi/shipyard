@@ -41,7 +41,8 @@ function project({ tickets, state, config, configRaw }) {
 }
 
 function run(root, args, opts = {}) {
-  const r = spawnSync(process.execPath, [SENTINEL, ...args], {
+  const graph = args.includes('--graph') ? [] : ['--graph', path.join(root, '.planning', 'graph')];
+  const r = spawnSync(process.execPath, [SENTINEL, ...args, ...graph], {
     cwd: root,
     encoding: 'utf8',
     // The merge path re-reads the PR from LIVE GitHub by design, so every case
@@ -374,7 +375,7 @@ function stubGh() {
     // default — an absent head on both sides is the pre-head-binding case, and
     // `${VAR:+…}` adds nothing at all rather than an empty `head=`.
     '  "pr view "*)',
-    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" ;;',
+    '    printf \'{"number":%s,"state":"OPEN","isDraft":false,"baseRefName":"%s","baseRefOid":"%s","headRefName":"%s","headRefOid":"%s","createdAt":"%s","mergeStateStatus":"%s","reviewDecision":%s,"author":{"login":"%s"},"body":"gate_status: arch-review=conform%s, checks=green","title":"%s","url":"%s"}\\n\' "${STUB_PR:-9}" "${STUB_BASE}" "${STUB_BASE_OID:-}" "${STUB_HEAD}" "${STUB_HEAD_OID:-}" "${STUB_CREATED_AT:-2026-09-30T12:00:00Z}" "${STUB_MERGE_STATE:-CLEAN}" "${STUB_REVIEW_DECISION:-null}" "${STUB_AUTHOR:-owner}" "${STUB_TRAILER_HEAD:+, head=$STUB_TRAILER_HEAD}" "${STUB_PR_TITLE:-}" "${STUB_PR_URL:-}" ;;',
     // The rows carry gh's own `bucket`, because check-state.cjs reads that
     // field and a row without one is PENDING by its fail-closed rule — a
     // bucket-less stub would leave every merge case waiting on CI forever.
@@ -399,6 +400,10 @@ function stubGh() {
     '  "api graphql"*) echo \'{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}\' ;;',
     '  "api repos/"*"/issues/"*"/comments"*) echo "${STUB_COMMENTS:-[]}" ;;',
     '  "api repos/"*"/pulls/"*"/reviews"*) echo "${STUB_REVIEWS:-[]}" ;;',
+    '  "api repos/"*"/pulls/"*)',
+    '    if [ "$2" = "${STUB_PR_ENDPOINT:-}" ]; then printf \'%s\\n\' "$STUB_REST_PR"; exit 0; fi',
+    '    number="${2##*/}"; repo="${2%/pulls/*}"; repo="${repo#repos/}"',
+    '    printf \'{"number":%s,"state":"open","head":{"ref":"%s","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"%s"}},"base":{"ref":"%s","repo":{"full_name":"%s"}}}\\n\' "$number" "${STUB_CHILD_ONLY_HEAD:-ticket/T-C}" "$repo" "$STUB_HEAD" "$repo" ;;',
     '  "api repos/"*"/rules/branches/"*)',
     '    if [ -n "${STUB_RULES_FAIL:-}" ]; then echo "HTTP 403" >&2; exit 1; fi',
     '    echo "${STUB_RULES:-[]}" ;;',
@@ -661,11 +666,11 @@ test('direct integration duty counts current architecture as a human merge hando
 
 test('foreign integration lookup uses planning Git identity and keeps checkout availability guard', () => {
   const repo = 'acme/other';
-  const root = project({
+  const root = fs.realpathSync(project({
     tickets: { 'T-FR': { phase: 24, branch: 'ticket/T-FR', epic: 'epic/24-x', repo } },
     state: { 'T-FR': { ...openGreen(9, 'ticket/T-FR', 'main'), repo, merge_scope: 'integration' } },
     config: epicConfig,
-  });
+  }));
   const foreign = fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-foreign-'));
   roots.push(foreign);
   for (const checkout of [root, foreign]) execFileSync('git', ['-C', checkout, 'init'], {stdio:'ignore'});
@@ -1053,6 +1058,22 @@ test('the same child is mergeable once its non-primary parent is in the epic', (
   const root = project({ tickets: dmTickets, state: dmState('merged'), config: epicConfig });
   const r = JSON.parse(run(root, ['merge', 'T-DM-C', '--json', '--dry-run'], { env: dmEnv() }).stdout).results[0];
   assert.strictEqual(r.would_merge, true, (r.blockers || []).join('; '));
+});
+
+test('a renamed verified carrier lets the sentinel merge after its non-primary parent reaches the epic', () => {
+  const repo = 'acme/work';
+  const carrier = 'T-DM-R';
+  const child = 'T-DM-C';
+  const alias = 'ticket/T-DM-R-renamed';
+  const tickets = { ...dmTickets, [carrier]: { phase: '21', branch: 'ticket/T-DM-R', epic: 'epic/21-x' } };
+  const state = dmState('merged');
+  state['T-DM-Q'].merged_into = alias;
+  Object.assign(state[child], { matched_by: 'head', pr_binding: { ticket: child, repo, number: 33, branch: 'ticket/T-DM-C' } });
+  state[carrier] = { status: 'merged', branch: 'ticket/T-DM-R', pr_branch: alias, pr: 34, matched_by: 'recorded',
+    head_sha: 'a'.repeat(40), merged_into: 'epic/21-x', pr_binding: { ticket: carrier, repo, number: 34, branch: alias } };
+  const root = project({ tickets, state, config: epicConfig });
+  const result = JSON.parse(run(root, ['merge', child, '--json', '--dry-run'], { env: dmEnv() }).stdout).results[0];
+  assert.strictEqual(result.would_merge, true, (result.blockers || []).join('; '));
 });
 
 test('duty does not hand out a merge the gate above would refuse', () => {
@@ -2341,16 +2362,29 @@ test('an ABSENT config is untouched by all of this — the defaults still apply'
 
 // @contract: a stale declared bot gets one applied request per head, then an actionable escalation.
 suite('merge — stale bot review recovery');
-const staleBotEnv = (extra = {}) => onPath(stubGh(), {
-  STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/T-AR', STUB_PR: '9',
-  STUB_HEAD_OID: SHA_LIVE, STUB_TRAILER_HEAD: SHA_LIVE,
-  STUB_REVIEW_DECISION: '"APPROVED"', STUB_RULES_FAIL: '1',
-  STUB_REVIEWS: JSON.stringify([{
-    user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
-    submitted_at: '2026-09-07T09:00:00Z', commit_id: '1'.repeat(40),
-  }]),
-  ...extra,
-});
+const staleBotEnv = (extra = {}) => {
+  const repo = { full_name: 'acme/demo' };
+  const pr = {
+    number: 9, state: 'open', draft: false, title: 'T-AR',
+    html_url: 'https://github.com/acme/demo/pull/9',
+    body: `gate_status: arch-review=conform, head=${SHA_LIVE}, checks=green`,
+    head: { ref: 'ticket/T-AR', sha: SHA_LIVE, repo },
+    base: { ref: 'epic/21-x', sha: 'b'.repeat(40), repo },
+  };
+  return onPath(stubGh(), {
+    STUB_BASE: pr.base.ref, STUB_BASE_OID: pr.base.sha,
+    STUB_HEAD: pr.head.ref, STUB_HEAD_OID: pr.head.sha, STUB_TRAILER_HEAD: pr.head.sha,
+    STUB_PR: String(pr.number), STUB_PR_TITLE: pr.title, STUB_PR_URL: pr.html_url,
+    STUB_PR_ENDPOINT: `repos/${repo.full_name}/pulls/${pr.number}`,
+    STUB_REST_PR: JSON.stringify(pr),
+    STUB_REVIEW_DECISION: '"APPROVED"', STUB_RULES_FAIL: '1',
+    STUB_REVIEWS: JSON.stringify([{
+      user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
+      submitted_at: '2026-09-07T09:00:00Z', commit_id: '1'.repeat(40),
+    }]),
+    ...extra,
+  });
+};
 const mergeReview = (root, env) => JSON.parse(run(root, ['merge', 'T-AR', '--json'], { env }).stdout).results[0];
 
 test('one review_rerequest is journalled, then the same head escalates with the command', () => {
@@ -2382,7 +2416,7 @@ test('a rejected re-request is recorded once and the next tick escalates', () =>
   const rows = fs.readFileSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl'), 'utf8')
     .split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.strictEqual(rows.filter((row) => row.event === 'review_rerequest').length, 1);
-  assert.deepStrictEqual(rows[0].reviewers, []);
+  assert.deepStrictEqual(rows.find(row => row.event === 'review_rerequest').reviewers, []);
   assert.strictEqual(callsIn(log).filter((line) => line.startsWith('pr comment ')).length, 1);
 });
 
@@ -2392,6 +2426,621 @@ test('GitHub BLOCKED still refuses when stale bot evidence is ignorable', () => 
   assert.match(result.blockers.join('; '), /BLOCKED/);
   assert.strictEqual(result.merged, false);
   assert.strictEqual(fs.existsSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl')), false);
+});
+
+suite('independent merge handoff');
+
+const handoffParent = 'T-55-01';
+const handoffChild = 'T-55-02';
+const handoffCarrier = 'T-55-04';
+const handoffEpic = 'epic/55-handoff';
+const handoffRepo = 'acme/demo';
+const handoffHead = 'a'.repeat(40);
+const handoffLanding = 'b'.repeat(40);
+const handoffTargetHead = 'c'.repeat(40);
+
+function handoffRemote() {
+  const fs = require('node:fs');
+  const { spawnSync } = require('node:child_process');
+  const args = process.argv.slice(2);
+  const file = process.env.HANDOFF_REMOTE;
+  const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const save = () => fs.writeFileSync(file, JSON.stringify(remote));
+  const answer = value => process.stdout.write(JSON.stringify(value));
+  const endpoint = args.find(arg => arg.startsWith('repos/')) || args[1] || '';
+  const number = Number(args[2]);
+  const operation = args.slice(0, 2).join(' ');
+  const exact = /^repos\/acme\/demo\/pulls\/(\d+)$/.exec(endpoint);
+  if (args[0] === 'api' && endpoint === 'repos/acme/demo/pulls') {
+    answer([Object.values(remote.prs)]);
+  } else if (args[0] === 'api' && exact) {
+    const row = remote.prs[exact[1]];
+    if (!row) process.exit(1);
+    answer(row);
+  } else if (args[0] === 'api' && endpoint.startsWith('repos/acme/demo/pulls?')) {
+    const query = new URLSearchParams(endpoint.split('?')[1]);
+    const head = query.get('head')?.split(':').at(-1);
+    if (query.get('state') === 'open' && remote.discoveryUnavailable) process.exit(1);
+    answer([Object.values(remote.prs).filter(pr => (!head || pr.head.ref === head)
+      && (query.get('state') === 'all' || pr.state === 'open'))]);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/files')) {
+    answer([[{ filename: 'src/thing.js' }]]);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/issues/9/comments')) {
+    answer(args.includes('--slurp') ? [remote.comments || []] : remote.comments || []);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/reviews')) {
+    answer(args.includes('--slurp') ? [remote.reviews] : remote.reviews);
+  } else if (remote.rerequest && args[0] === 'api' && endpoint.endsWith('/pulls/9/requested_reviewers')) {
+    if (args.includes('POST')) {
+      remote.calls.push(args);
+      remote.requested = [{ login: 'copilot-pull-request-reviewer[bot]' }];
+      save();
+    }
+    answer({ users: remote.requested || [] });
+  } else if (remote.rerequest && operation === 'pr comment') {
+    remote.calls.push(args);
+    const lost = remote.lostReview;
+    delete remote.lostReview;
+    remote.comments ??= [];
+    if (lost !== 'absent') remote.comments.push({ id: 21, body: args[args.indexOf('--body') + 1] });
+    save();
+    if (lost) process.exit(61);
+  } else if (remote.workflowRuns && args[0] === 'api' && endpoint.includes('/actions/runs/')) {
+    answer(remote.workflowRuns[endpoint.split('/').at(-1)]);
+  } else if (remote.workflowRuns && operation === 'run rerun') {
+    remote.calls.push(args);
+    remote.workflowRuns[args[2]].run_attempt++;
+    save();
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/files')) {
+    answer([[{ filename: 'child.txt' }]]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/issues/10/comments')) {
+    answer([remote.comments || []]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/reviews')) {
+    answer([[]]);
+  } else if (remote.realGit && args[0] === 'api' && endpoint.endsWith('/pulls/10/requested_reviewers')) {
+    if (args.includes('POST')) {
+      remote.reviewers = [{ login: 'copilot-pull-request-reviewer[bot]' }];
+      save();
+    }
+    answer({ users: remote.reviewers || [] });
+  } else if (remote.realGit && operation === 'pr comment') {
+    remote.comments ??= [];
+    remote.comments.push({ id: remote.comments.length + 1, body: args[args.indexOf('--body') + 1], created_at: new Date().toISOString(),
+      user: { login: 'shipyard' } });
+    save();
+  } else if (args[0] === 'api' && endpoint.includes('/git/ref/heads/')) {
+    answer({ ref: 'refs/heads/' + decodeURIComponent(endpoint.split('/').at(-1)),
+      object: { type: 'commit', sha: remote.targetHead } });
+  } else if (args[0] === 'api' && endpoint.includes('/compare/')) {
+    answer({ status: remote.unreachable ? 'diverged' : 'ahead',
+      merge_base_commit: { sha: remote.landing } });
+  } else if (operation === 'pr view' && remote.prs[number]) {
+    const pr = remote.prs[number];
+    answer({ number, state: pr.state.toUpperCase(), headRefName: pr.head.ref, headRefOid: pr.head.sha,
+      baseRefName: pr.base.ref, baseRefOid: pr.base.sha, mergeStateStatus: 'CLEAN',
+      ...(remote.rerequest ? { reviewDecision: 'APPROVED' } : {}) });
+  } else if (operation === 'pr merge') {
+    remote.calls.push(args);
+    if (remote.mergeMode !== 'queued') {
+      const pr = remote.prs[number];
+      Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: remote.landing });
+    }
+    save();
+    if (remote.mergeMode === 'crash') process.kill(Number(process.env.HANDOFF_SENTINEL_PID), 'SIGKILL');
+    if (remote.mergeMode === 'lost') process.exit(1);
+  } else if (operation === 'pr edit') {
+    remote.calls.push(args);
+    remote.prs[number].base.ref = args[args.indexOf('--base') + 1];
+    if (remote.realGit) remote.prs[number].base.sha = remote.targetHead;
+    const mode = remote.editMode;
+    delete remote.editMode;
+    save();
+    if (mode === 'crash') process.kill(Number(process.env.HANDOFF_SENTINEL_PID), 'SIGKILL');
+    if (mode === 'lost') process.exit(1);
+  } else {
+    const r = spawnSync(process.env.HANDOFF_GATE_STUB, args, { stdio: 'inherit' });
+    process.exitCode = r.status ?? 1;
+  }
+}
+
+function handoffFixture({ historical = false, carrier = false, childCount = 1, membership, authorityHome, sharedRemote } = {}) {
+  const scripts = path.dirname(SENTINEL);
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
+  const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { SCHEMA_VERSION, digest, publicationHead } = require(path.join(scripts, 'wait-events.cjs'));
+  const canonical = 'ticket/parent';
+  const branch = historical ? 'ticket/old-parent' : canonical;
+  const carrierBranch = 'ticket/carrier';
+  const target = carrier ? carrierBranch : handoffEpic;
+  const makeTicket = (branch, depends_on = []) => ({ phase: 55, branch, epic: handoffEpic, repo: handoffRepo, depends_on });
+  const tickets = { [handoffParent]: makeTicket(canonical, carrier ? [handoffCarrier] : []) };
+  const state = {};
+  const root = fs.realpathSync(project({ tickets, state, config: epicConfig }));
+  const graphDir = path.join(root, '.planning', 'graph');
+  gitIn(root, ['init', '-q']);
+  gitIn(root, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+  const pr = (number, ref, sha, base) => ({
+    number, state: 'open', merged: false, head: { ref, sha, repo: { full_name: handoffRepo } },
+    base: { ref: base, repo: { full_name: handoffRepo } },
+  });
+  const prs = { 9: pr(9, branch, handoffHead, target) };
+  state[handoffParent] = { pr: 9, head_sha: handoffHead, pr_base: target };
+  if (historical) state[handoffParent].pr_branch = branch;
+  for (let i = 0; i < childCount; i++) {
+    const id = `T-55-0${i + 2}`;
+    const childBranch = `ticket/child-${i}`;
+    tickets[id] = makeTicket(childBranch, [handoffParent]);
+    prs[10 + i] = pr(10 + i, childBranch, 'd'.repeat(40), branch);
+    state[id] = { pr: null, status: 'branched', base: canonical };
+  }
+  if (carrier) {
+    tickets[handoffCarrier] = makeTicket(carrierBranch);
+    prs[8] = pr(8, carrierBranch, handoffTargetHead, handoffEpic);
+    state[handoffCarrier] = { pr: 8, head_sha: handoffTargetHead, pr_base: handoffEpic, base: handoffEpic };
+  }
+  writeIn(root, '.planning/graph/tickets.json', JSON.stringify({ tickets }));
+  if (historical) require(path.join(scripts, 'pr-ledger.cjs')).recordPr({
+    graphDir, ticket: handoffParent, number: 9, head: branch, repo: handoffRepo,
+  });
+  const scoped = fn => {
+    const original = os.userInfo;
+    os.userInfo = () => ({ homedir: authorityHome || root });
+    try { return fn(); } finally { os.userInfo = original; }
+  };
+  const controller = scoped(() => createRunController());
+  const scope = bindEpic({ graphDir, phase: 55, membership });
+  const epic = scoped(() => controller.beginEpic(scope));
+  const projection = projectPhaseDependencies(tickets, new Set([epic])).tickets;
+  for (const [id, row] of Object.entries(state)) {
+    Object.assign(row, { branch: tickets[id].branch, epic: handoffEpic, repo: handoffRepo,
+      status: row.status || 'pr-open', dependency_mode: 'independent', dependency_epoch: epic.owner.epoch,
+      dependency_digest: dependencyDigest(projection[id]), checks: checks() });
+    if (row.pr && !(historical && id === handoffParent)) {
+      row.matched_by = 'head';
+      row.pr_binding = { ticket: id, number: row.pr, branch: row.branch, repo: handoffRepo };
+    }
+  }
+  const publish = () => {
+    const stateBody = JSON.stringify(state);
+    const front = JSON.stringify({ actionable: {}, waiting: {} });
+    const observation = { scheduling: { maxConcurrentAgents: 1 }, tickets: Object.fromEntries(
+      Object.entries(state).map(([id, row]) => [id, { status: row.status, pr: row.pr, head: row.head_sha ?? null }])) };
+    writeIn(root, '.planning/graph/delivery-state.json', stateBody);
+    writeIn(root, '.planning/graph/delivery-front.json', front);
+    writeIn(root, '.planning/graph/delivery-state-meta.json', JSON.stringify({
+      schema_version: SCHEMA_VERSION, generation: 1, observation_generation: 1, generated_at: new Date().toISOString(),
+      observation_projection: observation, binding: { schema_version: SCHEMA_VERSION, observation_generation: 1,
+        state_digest: digest(stateBody), front_digest: digest(front), observation_digest: digest(observation) },
+    }));
+    scoped(() => {
+      const store = createGraphRunStore(graphDir);
+      assert.equal(store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graphDir)), true);
+    });
+  };
+  publish();
+  const file = sharedRemote || path.join(root, 'remote.json');
+  if (!sharedRemote) fs.writeFileSync(file, JSON.stringify({ prs, calls: [], landing: handoffLanding, targetHead: handoffTargetHead }));
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin);
+  const preload = path.join(bin, 'authority.cjs');
+  fs.writeFileSync(preload, `
+    require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(authorityHome || root)} });
+    if (process.argv[1] === ${JSON.stringify(SENTINEL)}) process.env.HANDOFF_SENTINEL_PID = String(process.pid);
+  `);
+  fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node\n(${handoffRemote.toString()})();\n`, { mode: 0o755 });
+  const env = onPath(bin, { HANDOFF_REMOTE: file, HANDOFF_GATE_STUB: path.join(stubGh(), 'gh'),
+    NODE_OPTIONS: `--require=${preload}` });
+  const flags = ['--graph', graphDir, '--epic-binding', JSON.stringify(epic.binding)];
+  const remote = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const change = callback => {
+    const current = remote();
+    callback(current);
+    fs.writeFileSync(file, JSON.stringify(current));
+  };
+  const invoke = (args = ['merge', handoffParent]) => run(root, [...args, ...flags, '--json'], { env });
+  const result = () => {
+    const response = invoke();
+    assert.strictEqual(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout).results[0];
+  };
+  const checkpoint = () => scoped(() => controller.readEpic(scope)).checkpoint.handoff[handoffParent];
+  return { root, state, tickets, graphDir, env, flags, file, remote, change, invoke, checkpoint, result, publish, target, branch,
+    proof: child => scoped(() => controller.readMergeHandoff(epic.binding, handoffParent, child)) };
+}
+
+test('merge handoff records a queued submission and releases only after the actual squash is reachable', () => {
+  const f = handoffFixture();
+  f.change(remote => { remote.mergeMode = 'queued'; });
+  assert.strictEqual(f.result().merged, false);
+  const submitted = f.checkpoint();
+  assert.strictEqual(submitted.status, 'submitted');
+  assert.strictEqual(submitted.submission, 'queued');
+  assert.strictEqual(submitted.parent.headOid, handoffHead);
+  assert.strictEqual(f.proof(handoffChild), null);
+  const report = JSON.parse(f.invoke(['report']).stdout);
+  assert.strictEqual(report.items.find(item => item.ticket === handoffParent).action, 'merge');
+  assert.strictEqual(report.handoffs[handoffParent].submission, 'queued');
+  assert.strictEqual(report.clear, false);
+  assert.strictEqual(f.result().merged, false);
+  f.change(remote => {
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding });
+    remote.unreachable = true;
+  });
+  assert.match(f.result().blockers.join(' '), /not proven/);
+  assert.strictEqual(f.remote().calls.length, 1);
+  f.change(remote => { remote.unreachable = false; });
+  const landed = f.result();
+  assert.strictEqual(landed.merged, true, landed.blockers.join(' '));
+  assert.strictEqual(f.proof(handoffChild).landingOid, handoffLanding);
+  assert.strictEqual(f.proof(handoffChild).childBases[handoffChild], handoffEpic);
+  assert.strictEqual(JSON.parse(f.invoke(['report']).stdout).merged[0].intent_id, submitted.intentId);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge', 'edit']);
+  assert.ok(f.remote().calls[0].includes(handoffHead));
+});
+
+for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an interrupted ${lostReview} reviewer request`, () => {
+  const f = handoffFixture({ childCount: 0 });
+  f.env.STUB_RULES_FAIL = '1';
+  f.change(remote => {
+    Object.assign(remote.prs[9], { draft: false, title: `${handoffParent}: change`, body: `Ticket: ${handoffParent}`,
+      html_url: `https://github.com/${handoffRepo}/pull/9` });
+    remote.prs[9].base.sha = handoffTargetHead;
+    Object.assign(remote, { rerequest: true, lostReview, reviews: [{
+      id: 20, state: 'APPROVED', commit_id: 'f'.repeat(40), submitted_at: '2026-09-07T09:00:00Z',
+      user: { login: 'coderabbitai[bot]', type: 'Bot' },
+    }] });
+  });
+  const act = () => {
+    const response = f.invoke(['act', handoffParent, '--action', 'rerequest']);
+    assert.equal(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout);
+  };
+  assert.ok(act().error);
+  const first = f.remote();
+  assert.deepStrictEqual(first.calls.map(args => args[1]), ['comment']);
+  const body = first.calls[0][first.calls[0].indexOf('--body') + 1];
+  assert.match(body, /^@coderabbitai full review\n\n<!-- shipyard-review:[0-9a-f-]{36} -->$/);
+  assert.deepStrictEqual(first.comments.map(comment => comment.body), lostReview === 'accepted' ? [body] : []);
+  f.change(remote => { remote.prs[9].base.sha = 'e'.repeat(40); });
+  assert.match(act().error, /another PR base/);
+  f.change(remote => { remote.prs[9].base.sha = handoffTargetHead; });
+  assert.deepStrictEqual(act(), { confirmed: true, reviewers: ['coderabbitai', 'copilot'] });
+  assert.deepStrictEqual(act(), { already: true, confirmed: true });
+  assert.deepStrictEqual(f.remote().comments.map(comment => comment.body), [body]);
+  assert.equal(f.remote().calls.filter(args => args[1] === 'comment').length, lostReview === 'accepted' ? 1 : 2);
+  assert.equal(f.remote().calls.filter(args => args.includes('POST')).length, 1);
+  const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepStrictEqual(journal.filter(row => row.event === 'review_rerequest').map(row => row.reviewers), [['coderabbitai', 'copilot']]);
+});
+
+test('review request readback uses the retained marker and only new reviews on the exact head', async () => {
+  const { observeReviewRequest } = require(path.join(path.dirname(SENTINEL), 'reviewers.cjs'));
+  const { digest } = require(path.join(path.dirname(SENTINEL), 'run-controller.cjs'));
+  const branch = 'ticket/parent';
+  const login = 'copilot-pull-request-reviewer[bot]';
+  const subject = { repo: handoffRepo, number: 9, branch, head: handoffHead, base: handoffEpic, baseOid: handoffTargetHead };
+  const pr = { number: 9, state: 'open', html_url: `https://github.com/${handoffRepo}/pull/9`,
+    head: { ref: branch, sha: handoffHead, repo: { full_name: handoffRepo } },
+    base: { ref: handoffEpic, sha: handoffTargetHead, repo: { full_name: handoffRepo } } };
+  const marker = '<!-- shipyard-review:11111111-1111-4111-8111-111111111111 -->';
+  const foreign = '<!-- shipyard-review:22222222-2222-4222-8222-222222222222 -->';
+  const retained = { subject, review: {
+    digest: digest(['reinit', handoffRepo, 9, handoffHead, handoffEpic, handoffTargetHead, [], null, null, null, true]),
+    steps: { coderabbit: { marker, before: { lastRequest: 0, lastBot: 1 }, submitted: true, tracked: true },
+      request: { marker: foreign, before: [19], submitted: true, tracked: true } },
+  } };
+  const before = structuredClone(retained);
+  const apiReview = (id, commit_id = handoffHead) => ({ id, commit_id, user: { login } });
+  let reviews = [apiReview(19), apiReview(20, handoffLanding)];
+  let comments = [{ id: 21, body: `@coderabbitai full review\n\n${foreign}` }];
+  const read = async args => {
+    assert.equal(args[0], 'api');
+    assert.ok(args[1].startsWith('repos/' + handoffRepo + '/'));
+    if (args[1].endsWith('/pulls/9')) return pr;
+    if (args[1].endsWith('/requested_reviewers')) return { users: [] };
+    assert.deepEqual(args.slice(2), ['--paginate', '--slurp']);
+    if (args[1].endsWith('/comments')) return [comments];
+    assert.ok(args[1].endsWith('/reviews'));
+    return [reviews];
+  };
+  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: null });
+  reviews.push(apiReview(22));
+  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: { review_id: 22 } });
+  reviews.push(apiReview(23));
+  await assert.rejects(observeReviewRequest(retained, read), /exact-head review receipt is ambiguous/);
+  comments = [{ id: 21, body: `someone else quoted ${marker}` }];
+  await assert.rejects(observeReviewRequest(retained, read), /identity, body or parent is unverified/);
+  assert.deepEqual(retained, before);
+  delete retained.review.steps.coderabbit.marker;
+  await assert.rejects(observeReviewRequest(retained, read), /retained reviewer marker/);
+});
+
+test('Sentinel reruns only the selected workflow and refuses another run on the same head', () => {
+  const f = handoffFixture({ childCount: 0 });
+  const checksFor = runs => JSON.stringify(runs.map(id => ({
+    name: `workflow ${id}`, state: 'FAILURE', bucket: 'fail',
+    link: `https://github.com/${handoffRepo}/actions/runs/${id}/job/44`,
+  })));
+  f.env.STUB_CHECKS = checksFor([41, 42]);
+  f.change(remote => {
+    remote.prs[9].base.sha = handoffTargetHead;
+    remote.workflowRuns = Object.fromEntries([41, 42].map(id => [id, {
+      id, head_sha: handoffHead, head_branch: f.branch, run_attempt: 1, status: 'completed', conclusion: 'failure',
+      repository: { id: 10, full_name: handoffRepo }, head_repository: { full_name: handoffRepo },
+    }]));
+  });
+  const act = run => f.invoke(['act', handoffParent, '--action', 'rerun', '--run', String(run)]);
+  const first = act(41);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).details.run, '41');
+  f.env.STUB_CHECKS = checksFor([42]);
+  const other = act(42);
+  assert.equal(other.status, 3, other.stderr);
+  assert.match(other.stderr, /different workflow run/);
+  const replay = act(41);
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.deepStrictEqual(JSON.parse(replay.stdout), JSON.parse(first.stdout));
+  assert.deepStrictEqual(f.remote().calls.map(args => args.slice(0, 3)), [['run', 'rerun', '41']]);
+});
+
+test('merge handoff reopens after squash and after editing the first of two children', () => {
+  const f = handoffFixture({ childCount: 2 });
+  f.change(remote => { remote.mergeMode = remote.editMode = 'crash'; });
+  assert.strictEqual(f.invoke().status, null);
+  assert.strictEqual(f.checkpoint().status, 'pending');
+  assert.strictEqual(f.remote().prs[9].merge_commit_sha, handoffLanding);
+  assert.strictEqual(f.invoke().status, null);
+  assert.strictEqual(f.checkpoint().children[handoffChild].status, 'pending');
+  assert.strictEqual(f.remote().prs[10].base.ref, handoffEpic);
+  const recovered = f.result();
+  assert.strictEqual(recovered.merged, true, recovered.blockers.join(' '));
+  assert.deepStrictEqual(f.remote().calls.map(call => [call[1], call[2]]), [['merge', '9'], ['edit', '10'], ['edit', '11']]);
+});
+
+test('historical parent PR from the exact ledger keeps its open carrier and repairs a lost edit acknowledgement', () => {
+  const f = handoffFixture({ historical: true, carrier: true });
+  f.change(remote => {
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding });
+    remote.editMode = 'lost';
+  });
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join(' '));
+  const proof = f.proof(handoffChild);
+  assert.strictEqual(proof.outcome, 'external');
+  assert.strictEqual(proof.parent.branch, 'ticket/old-parent');
+  assert.strictEqual(proof.targetRef, 'refs/remotes/origin/ticket/carrier');
+  assert.deepStrictEqual(proof.carrier, { ticket: handoffCarrier, number: 8, branch: 'ticket/carrier', headOid: handoffTargetHead, base: handoffEpic });
+  assert.strictEqual(proof.childBases[handoffChild], 'ticket/carrier');
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['edit']);
+  const { resolveTicketBase } = require(path.join(path.dirname(SENTINEL), 'ticket-base.cjs'));
+  f.tickets[handoffChild].primary_parent = handoffParent;
+  f.tickets[handoffChild].pr_base = 'ticket/parent';
+  Object.assign(f.state[handoffChild], { base: proof.target, pr_base: proof.target, pr: 10, status: 'pr-open' });
+  Object.assign(f.state[handoffParent], {
+    status: 'merged', merge_sha: proof.landingOid, merged_into: proof.target, matched_by: 'recorded',
+    pr_binding: { ticket: handoffParent, number: 9, branch: proof.parent.branch, repo: handoffRepo },
+  });
+  const base = resolveTicketBase({ ticket: handoffChild, requestedBase: 'ticket/parent', graph: { tickets: f.tickets },
+    state: f.state, graphDir: f.graphDir, authority: { ticket: handoffChild, repo: handoffRepo, graphDir: f.graphDir, handoff: proof },
+    git: { resolveRef: ref => ref === proof.targetRef ? handoffTargetHead : null,
+      isAncestor: (landing, head) => landing === handoffLanding && head === handoffTargetHead }, strict: true });
+  assert.strictEqual(base.ref, proof.targetRef);
+  assert.strictEqual(base.oid, handoffTargetHead);
+  assert.strictEqual(base.proof.landingOid, handoffLanding);
+});
+
+test('merge handoff refuses changed head, repository and target before accepting an external last ticket', () => {
+  const f = handoffFixture({ childCount: 0 });
+  f.change(remote => { Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: handoffLanding }); });
+  for (const [part, field, wrong] of [
+    ['head', 'sha', 'f'.repeat(40)], ['head', 'repo', { full_name: 'acme/fork' }], ['base', 'ref', 'epic/other'],
+  ]) {
+    const before = f.remote().prs[9][part][field];
+    f.change(remote => { remote.prs[9][part][field] = wrong; });
+    assert.strictEqual(f.result().merged, false);
+    assert.strictEqual(f.proof(), null);
+    f.change(remote => { remote.prs[9][part][field] = before; });
+  }
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join(' '));
+  assert.strictEqual(f.proof().outcome, 'external');
+  assert.deepStrictEqual(f.proof().children, {});
+  assert.deepStrictEqual(f.remote().calls, []);
+});
+
+test('merge handoff holds when discovery fails or a live child is outside approved membership', () => {
+  const f = handoffFixture({ membership: [handoffParent] });
+  f.change(remote => { remote.discoveryUnavailable = true; remote.mergeMode = 'lost'; });
+  assert.match(f.result().blockers.join(' '), /evidence unavailable/);
+  assert.strictEqual(f.checkpoint().status, 'uncertain');
+  f.change(remote => { remote.discoveryUnavailable = false; });
+  assert.match(f.result().blockers.join(' '), /outside the approved child retarget scope/);
+  assert.strictEqual(f.proof(), null);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge']);
+});
+
+test('merge handoff protects the live PR from another graph and refuses raw independent retarget', () => {
+  const f = handoffFixture();
+  f.change(remote => { remote.mergeMode = 'queued'; });
+  assert.strictEqual(f.result().merged, false);
+  const other = project({ tickets: f.tickets, state: f.state, config: epicConfig });
+  const legacy = run(other, ['merge', handoffParent, '--json'], { env: f.env });
+  assert.match(JSON.parse(legacy.stdout).results[0].blockers.join(' '), /protected/);
+  const helper = path.join(path.dirname(SENTINEL), 'epic-branch.sh');
+  const raw = spawnSync('bash', [helper, 'retarget', '10', handoffEpic, ...f.flags], {
+    cwd: f.root, env: { ...process.env, ...f.env }, encoding: 'utf8',
+  });
+  assert.notStrictEqual(raw.status, 0);
+  assert.match(raw.stderr, /sentinel\.cjs merge/);
+  const rawLegacy = spawnSync('bash', [helper, 'retarget', '10', handoffEpic, '--graph', path.join(other, '.planning', 'graph')],
+    { cwd: f.root, env: { ...process.env, ...f.env }, encoding: 'utf8' });
+  assert.notStrictEqual(rawLegacy.status, 0);
+  assert.match(rawLegacy.stderr, /protected/);
+  assert.deepStrictEqual(f.remote().calls.map(call => call[1]), ['merge']);
+});
+
+test('epic repair refuses an unknown standalone action', () => {
+  const entry = require('node:path').resolve(__dirname, '../../plugins/delivery-pipeline/scripts/sentinel.cjs');
+  const result = require('node:child_process').spawnSync(process.execPath, [entry, 'act', 'T-55-14', '--action', 'push-anything'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unknown Sentinel action/);
+});
+
+for (const configuration of ['local', 'command']) test('protected repair uses the normal cascade with ' + configuration + ' fetch config', () => {
+  const f = handoffFixture();
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-repair-')));
+  roots.push(temp);
+  const origin = path.join(temp, 'origin.git'), writer = path.join(temp, 'writer'), child = path.join(temp, 'child');
+  const otherEpic = 'epic/56-neighbor', childBranch = f.tickets[handoffChild].branch;
+  gitIn(temp, ['init', '--bare', '-q', origin]);
+  gitIn(origin, ['config', 'receive.autogc', 'false']);
+  gitIn(temp, ['init', '-qb', 'main', writer]);
+  for (const dir of [writer, f.root]) {
+    gitIn(dir, ['config', 'user.name', 'Cascade Test']);
+    gitIn(dir, ['config', 'user.email', 'cascade@example.test']);
+    gitIn(dir, ['config', 'commit.gpgsign', 'false']);
+  }
+  writeIn(writer, 'seed.txt', 'seed\n');
+  gitIn(writer, ['add', 'seed.txt']);
+  gitIn(writer, ['commit', '-qm', 'seed']);
+  const seed = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['remote', 'add', 'origin', origin]);
+  gitIn(writer, ['branch', otherEpic]);
+  gitIn(writer, ['switch', '-qc', childBranch]);
+  writeIn(writer, 'child.txt', 'child change\n');
+  gitIn(writer, ['add', 'child.txt']);
+  gitIn(writer, ['commit', '-qm', 'child']);
+  const childOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['switch', '-qc', f.branch, seed]);
+  writeIn(writer, 'parent.txt', 'parent change\n');
+  gitIn(writer, ['add', 'parent.txt']);
+  gitIn(writer, ['commit', '-qm', 'parent']);
+  const parentOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['switch', '-qc', handoffEpic, seed]);
+  const landing = gitIn(writer, ['commit-tree', parentOid + '^{tree}', '-p', seed, '-m', 'squashed parent']);
+  gitIn(writer, ['reset', '--hard', landing]);
+  writeIn(writer, 'new-base.txt', 'base advanced\n');
+  gitIn(writer, ['add', 'new-base.txt']);
+  gitIn(writer, ['commit', '-qm', 'advance base']);
+  const baseOid = gitIn(writer, ['rev-parse', 'HEAD']);
+  gitIn(writer, ['tag', 'origin-only']);
+  gitIn(writer, ['switch', '-q', otherEpic]);
+  writeIn(writer, 'neighbor.txt', 'neighbor update\n');
+  gitIn(writer, ['add', 'neighbor.txt']);
+  gitIn(writer, ['commit', '-qm', 'advance neighbor']);
+  gitIn(writer, ['push', 'origin', f.branch, childBranch, handoffEpic, otherEpic, 'refs/tags/origin-only']);
+  gitIn(writer, ['bundle', 'create', path.join(temp, 'remote.bundle'), otherEpic]);
+  gitIn(f.root, ['fetch', '--no-tags', origin, `refs/heads/${childBranch}:refs/heads/${childBranch}`]);
+  gitIn(f.root, ['update-ref', 'refs/heads/main', seed]);
+  gitIn(f.root, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  gitIn(f.root, ['reset', '--hard', 'main']);
+  gitIn(f.root, ['worktree', 'add', '-q', child, childBranch]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/' + handoffEpic, seed]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/' + otherEpic, seed]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/deleted', seed]);
+  gitIn(f.root, ['tag', 'local-only', seed]);
+  const fetchHead = gitIn(child, ['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD']);
+  fs.writeFileSync(fetchHead, 'existing child FETCH_HEAD\n');
+  gitIn(f.root, ['config', '--add', 'remote.origin.fetch', `+refs/heads/${handoffEpic}:refs/remotes/origin/${otherEpic}`]);
+  for (const [key, value] of Object.entries({ 'fetch.prune': 'true', 'fetch.pruneTags': 'true', 'remote.origin.prune': 'true',
+    'remote.origin.pruneTags': 'true', 'remote.origin.tagOpt': '--tags', 'maintenance.auto': 'true', 'gc.auto': '1',
+    'fetch.unpackLimit': '1', 'fetch.bundleURI': path.join(temp, 'remote.bundle'), 'fetch.writeCommitGraph': 'true' })) {
+    gitIn(f.root, ['config', key, value]);
+  }
+  if (configuration === 'local') gitIn(f.root, ['commit-graph', 'write', '--reachable', '--split']);
+  const graphs = path.join(f.root, '.git', 'objects', 'info', 'commit-graphs');
+  const graphContents = () => fs.existsSync(graphs)
+    ? Object.fromEntries(fs.readdirSync(graphs).sort().map(name => [name, fs.readFileSync(path.join(graphs, name))])) : null;
+  const before = graphContents();
+  f.tickets[handoffParent].files = ['parent.txt'];
+  f.tickets[handoffChild].files = ['child.txt'];
+  f.tickets[handoffChild].primary_parent = handoffParent;
+  f.tickets[handoffChild].pr_base = f.branch;
+  f.state[handoffParent].head_sha = parentOid;
+  const { projectPhaseDependencies } = require(path.join(path.dirname(SENTINEL), 'phase-dependencies.cjs'));
+  const { dependencyDigest } = require(path.join(path.dirname(SENTINEL), 'front.cjs'));
+  const projection = projectPhaseDependencies(f.tickets, new Set([{
+    identity: { phase: 55 }, membership: Object.keys(f.tickets),
+  }])).tickets;
+  for (const [id, row] of Object.entries(f.state)) row.dependency_digest = dependencyDigest(projection[id]);
+  writeIn(f.root, '.planning/graph/tickets.json', JSON.stringify({ tickets: f.tickets }));
+  f.publish();
+  f.change(remote => {
+    remote.realGit = true;
+    Object.assign(remote, { landing, targetHead: baseOid });
+    for (const [number, row] of Object.entries(remote.prs)) {
+      row.title = (number === '9' ? handoffParent : handoffChild) + ': Repair';
+      row.body = 'Ticket: ' + row.title.split(':')[0];
+      row.html_url = `https://github.com/acme/demo/pull/${number}`;
+      row.draft = false;
+    }
+    Object.assign(remote.prs[9], { state: 'closed', merged: true, merge_commit_sha: landing });
+    remote.prs[9].head.sha = parentOid;
+    remote.prs[9].base.sha = baseOid;
+    remote.prs[10].head.sha = childOid;
+    remote.prs[10].base.sha = parentOid;
+  });
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const gitWrapper = path.join(f.root, 'bin', 'git');
+  fs.writeFileSync(gitWrapper, `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const operation = args.find(arg => ['fetch', 'push', 'ls-remote'].includes(arg));
+if (operation === 'fetch' && ${JSON.stringify([
+  path.join(f.graphDir, '.locks/state.lock'), path.join(f.graphDir, 'runs/.locks/runs.lock'),
+])}.some(lock => fs.existsSync(lock))) process.exit(11);
+if (operation) for (let i = 0; i < args.length; i++) {
+  if (i > args.indexOf(operation) && ['origin', 'https://github.com/acme/demo.git'].includes(args[i])) args[i] = ${JSON.stringify(origin)};
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+if (operation === 'push' && result.status === 0) {
+  const [head, ref] = args.at(-1).split(':');
+  if (ref !== ${JSON.stringify('refs/heads/' + childBranch)}) process.exit(9);
+  const file = process.env.HANDOFF_REMOTE;
+  const remote = JSON.parse(fs.readFileSync(file, 'utf8'));
+  remote.prs[10].head.sha = head;
+  remote.calls.push(['git', 'push', ref]);
+  fs.writeFileSync(file, JSON.stringify(remote));
+}
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  const trace = path.join(temp, 'git.jsonl');
+  Object.assign(f.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TRACE2_EVENT: trace,
+    GIT_TRACE2_CONFIG_PARAMS: 'fetch.bundleURI,fetch.writeCommitGraph,maintenance.auto,gc.auto',
+    ...(configuration === 'command' ? { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'fetch.bundleURI',
+      GIT_CONFIG_VALUE_0: path.join(temp, 'remote.bundle'), GIT_CONFIG_KEY_1: 'fetch.writeCommitGraph',
+      GIT_CONFIG_VALUE_1: 'true' } : {}) });
+  const result = f.result();
+  assert.strictEqual(result.merged, true, result.blockers.join('; '));
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/' + handoffEpic]), baseOid, JSON.stringify(result.cascade));
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/' + otherEpic]), seed);
+  assert.strictEqual(gitIn(child, ['merge-base', 'HEAD', baseOid]), baseOid);
+  assert.strictEqual(gitIn(f.root, ['tag', '--list']), 'local-only');
+  assert.strictEqual(gitIn(f.root, ['rev-parse', 'origin/deleted']), seed);
+  assert.strictEqual(fs.readFileSync(fetchHead, 'utf8'), 'existing child FETCH_HEAD\n');
+  assert.deepStrictEqual(graphContents(), before);
+  const rows = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const fetches = rows.filter(row => row.event === 'start' && row.argv.includes('fetch'));
+  const maintenance = rows.filter(row => row.event === 'child_start' && row.argv?.some(arg => /^(?:maintenance|gc)$/.test(arg)));
+  assert.deepStrictEqual(maintenance.map(row => row.argv), []);
+  const pushes = rows.filter(row => row.event === 'start' && row.argv.includes('push'));
+  assert.strictEqual(pushes.length, 1);
+  assert.ok(['maintenance.auto=false', 'gc.auto=0'].every(option => pushes[0].argv.includes(option)));
+  assert.strictEqual(fetches.length, 3);
+  assert.strictEqual(fetches.filter(row => row.argv.some(arg => arg.includes(':refs/shipyard/reachability/'))).length, 2);
+  assert.ok(fetches.every(row => ['--refmap=', '--no-auto-maintenance', '--no-write-fetch-head', '--no-tags',
+    '--no-prune', '--no-prune-tags', '--no-recurse-submodules', 'fetch.bundleURI=', 'fetch.writeCommitGraph=false']
+    .every(option => row.argv.includes(option))));
+  assert.strictEqual(gitIn(f.root, ['for-each-ref', 'refs/shipyard/reachability/']), '');
+  assert.strictEqual(f.remote().calls.filter(call => call[1] === 'push').length, 1, JSON.stringify(result.cascade));
+  assert.strictEqual(result.cascade[0].action, 'wait-ci', JSON.stringify(result.cascade));
+  assert.strictEqual(f.remote().comments.length, 1);
+  const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.strictEqual(journal.filter(row => row.event === 'base_merge' && row.ticket === handoffChild).length, 1);
 });
 
 for (const r of roots) {

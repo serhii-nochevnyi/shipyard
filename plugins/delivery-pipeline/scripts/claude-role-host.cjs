@@ -10,7 +10,8 @@ const { execFileSync } = require('node:child_process');
 const policy = require('./model-policy.cjs');
 const { createClaudeRuntimeHost, probeClaudeRuntime } = require('./claude-runtime-host.cjs');
 const { createClaudeDispatchAdapter } = require('./claude-dispatch-adapter.cjs');
-const { createDispatchBoundary, newDispatchId, isDurableRecorder } = require('./dispatch-boundary.cjs');
+const { createDispatchBoundary, newDispatchId, isDurableRecorder, consumeEpicAdmission,
+  withEpicAdmission, epicNativeSpawn, applyGuardRequests } = require('./dispatch-boundary.cjs');
 const { buildContextPacket, validateContextPacket, encodeUniqueContent, decodeUniqueContent } = require('./context-packet.cjs');
 const { preflightReviewMaterial } = require('./codex-arch-review-context.cjs');
 const { inventory: readBacklogInventory } = require('./backlog-index.cjs');
@@ -478,11 +479,14 @@ function diffBytes(options, worktree, range, pathspec = []) {
 
 function prepareArch(options, request, canonical, graph, rows) {
   const { id: ticketId, row } = rows[0];
+  const member = options.epicAdmission?.checked;
   let id = ticketId;
   let binding;
-  if (canonical.branch !== (request.phase ? row.epic : row.branch)) reject('architecture worktree branch differs from the canonical ticket branch');
-  const pr = request.phase ? { number: request.pr } : selectPullRequest(options, canonical.worktree, row, request, 'open');
-  const live = getPullRequest(options, canonical.worktree, pr.number, row.repo || null);
+  if (canonical.branch !== (member?.head || (request.phase ? row.epic : row.branch))) reject('architecture worktree branch differs from the canonical ticket branch');
+  if (member && request.pr && request.pr !== member.pr) reject('requested PR differs from the current architecture duty');
+  const pr = member ? { number: member.pr } : request.phase ? { number: request.pr }
+    : selectPullRequest(options, canonical.worktree, row, request, 'open');
+  const live = getPullRequest(options, canonical.worktree, pr.number, member?.slug || row.repo || null);
   if (!object(live) || live.number !== pr.number || live.state !== 'OPEN' || typeof live.isDraft !== 'boolean'
       || live.headRefName !== canonical.branch || live.headRefOid !== canonical.head) {
     reject('live PR identity differs from the ticket worktree');
@@ -784,6 +788,16 @@ function prepareIntegratorContext(options, request) {
 }
 
 function sentinelPreflightRound(options, canonical, graph, selection) {
+  const epic = options.epicAdmission;
+  if (epic) {
+    const guard = epic.inspect();
+    const roots = {};
+    for (const member of guard.members) {
+      branchOid(options, member.checkout, member.base, member.base_oid);
+      roots[member.foreign ? member.slug : ''] = member.checkout;
+    }
+    return Object.freeze(roots);
+  }
   const prs = [];
   for (const item of selection.rows) {
     const row = rowFor(graph, item.id);
@@ -806,6 +820,9 @@ function sentinelPreflightRound(options, canonical, graph, selection) {
 
 function prepareSentinel(options, request, canonical, graph) {
   const selection = phaseSelection(graph, request.phase);
+  const epic = options.epicAdmission;
+  const members = new Map((epic?.checked.members || []).map(member => [member.ticket, member]));
+  if (epic) selection.rows = selection.rows.filter(({ id }) => members.has(id));
   const readOnlySmoke = options.readOnlySmoke === true;
   const repoRoots = sentinelPreflightRound(options, canonical, graph, selection);
   const rootFor = (repo) => repoRoots[repo || ''] || canonical.worktree;
@@ -817,9 +834,12 @@ function prepareSentinel(options, request, canonical, graph) {
     const row = rowFor(graph, item.id);
     const state = graph.state[item.id];
     const root = rootFor(row.repo);
-    const listed = listPullRequests(options, root, row.branch, row.repo || null, 'open');
+    const member = members.get(item.id);
+    const branch = member?.head || row.branch;
+    const listed = member ? [{ number: member.pr, headRefName: member.head, state: 'OPEN' }]
+      : listPullRequests(options, root, row.branch, row.repo || null, 'open');
     if (!Array.isArray(listed)) reject(`GitHub returned an invalid PR list for ${item.id}`);
-    const candidates = listed.filter((pr) => object(pr) && pr.headRefName === row.branch && pr.state === 'OPEN');
+    const candidates = listed.filter((pr) => object(pr) && pr.headRefName === branch && pr.state === 'OPEN');
     if (!state || state.status !== 'pr-open') {
       if (candidates.length) reject(`${item.id} has an open PR but delivery state does not mark it pr-open`, 'STALE_CONTEXT');
       continue;
@@ -831,14 +851,14 @@ function prepareSentinel(options, request, canonical, graph) {
     if (candidates.length !== 1 || candidates[0].number !== state.pr) {
       reject(`${item.id} does not have exactly one live PR matching delivery state`, 'STALE_CONTEXT');
     }
-    const live = getPullRequest(options, root, state.pr, row.repo || null);
+    const live = getPullRequest(options, member?.checkout || root, state.pr, member?.slug || row.repo || null);
     if (!object(live) || live.number !== state.pr || live.state !== 'OPEN'
-        || live.headRefName !== row.branch || live.headRefOid !== state.head_sha
+        || live.headRefName !== branch || live.headRefOid !== state.head_sha
         || live.baseRefName !== state.pr_base || !/^[a-f0-9]{40}$/i.test(live.baseRefOid || '')) {
       reject(`${item.id} live PR identity differs from delivery state`, 'STALE_CONTEXT');
     }
     const baseRef = safeBranch(live.baseRefName, `${item.id} PR base`);
-    branchOid(options, root, baseRef, live.baseRefOid);
+    branchOid(options, member?.checkout || root, baseRef, live.baseRefOid);
     const repoKey = `${row.repo || ''}#${live.number}`;
     if (repoPrs.has(repoKey)) reject(`PR #${live.number} is assigned to more than one round ticket`);
     repoPrs.add(repoKey);
@@ -851,7 +871,7 @@ function prepareSentinel(options, request, canonical, graph) {
     pr: live.number,
     head: live.headRefOid.toLowerCase(),
     base: `${baseRef}#${baseOid}`,
-    branch: row.branch,
+    branch: live.headRefName,
   }));
   const ticketSetDigest = sha(JSON.stringify(ticketSet));
   const subject = `round:${ticketSetDigest}`;
@@ -863,7 +883,7 @@ function prepareSentinel(options, request, canonical, graph) {
   const guardedTickets = snapshots.map(({ id, row, live, baseRef, baseOid }) => ({
     ticket: id,
     pr: live.number,
-    branch: row.branch,
+    branch: live.headRefName,
     repo: row.repo || null,
     base: baseRef,
     base_oid: baseOid,
@@ -875,7 +895,7 @@ function prepareSentinel(options, request, canonical, graph) {
     pr: live.number,
     state: live.state,
     draft: live.isDraft === true,
-    branch: row.branch,
+    branch: live.headRefName,
     head: live.headRefOid.toLowerCase(),
     base: baseRef,
     base_oid: baseOid,
@@ -898,9 +918,9 @@ function prepareSentinel(options, request, canonical, graph) {
     guarded_tickets: guardedTickets,
     pr_state: prState,
     ci_review_observations: ciReviewObservations,
-    project_root: canonical.projectRoot,
-    graph_path: graph.directory,
-    scripts_path: path.resolve(__dirname),
+    ...(epic ? { guard_intent: epic.link.attempt } : {
+      project_root: canonical.projectRoot, graph_path: graph.directory, scripts_path: path.resolve(__dirname),
+    }),
     max_attempts: 5,
     plan_defect_signatures: 3,
     reference_digest: referenceDigest(reference),
@@ -914,12 +934,19 @@ function prepareSentinel(options, request, canonical, graph) {
   const pullRequests = snapshots.map(({ live }) => live);
   const signals = observedSignals(request, rows, pullRequests,
     estimatePromptTokens('pr-sentinel', packet, plan, null, reference, readOnlySmoke));
-  const prompt = makePrompt('pr-sentinel', subject, packet, reference, readOnlySmoke);
+  const prompt = epic ? [
+    'Inspect only the open PR members and observations in this packet.',
+    'Return JSON with requested_duties as an array of {ticket,duty,evidence?}. Evidence is a relative path to an existing scoped failure or review file.',
+    'The host checks and applies each requested duty.',
+    'Use ci-fix, review-fix, arch-review, base-merge, undraft, merge, rerun, rerequest or retarget for eligible members.',
+    'Omit members that need to wait.',
+    JSON.stringify(packet),
+  ].join('\n\n') : makePrompt('pr-sentinel', subject, packet, reference, readOnlySmoke);
   return Object.freeze({ role: 'pr-sentinel', ticket: subject, phase: selection.phase,
     phaseNumber: selection.phaseNumber, phaseTicketIds: selection.rows.map(({ id }) => id),
     ticketSet, ticketSetDigest, base: artifactBase.ref, baseCommit: artifactBase.oid, repoRoots,
     livePullRequests: pullRequests, canonical, graph, rows, sources, packet, prompt, signals, readOnlySmoke,
-    evidencePath: SENTINEL_EVIDENCE });
+    evidencePath: epic?.kind === 'guard' ? null : SENTINEL_EVIDENCE, archivePins: canonical.archivePins, epic });
 }
 
 function packetBound(role) {
@@ -1034,9 +1061,11 @@ function estimatePromptTokens(role, packet, plan, pr, reference, readOnlySmoke =
 
 function prepareInvocation(options, request) {
   const canonical = canonicalWorktree(options, request.worktree, request.role === 'arch-review' && !!request.phase,
-    request.role === 'code-review' || request.role === 'integrator', request.repo);
+    request.role === 'code-review' || request.role === 'integrator' || options.epicAdmission?.kind === 'guard', request.repo);
   const graph = graphData(options, canonical.projectRoot);
-  const rows = requestRows(request, graph, canonical);
+  const rows = request.role === 'arch-review' && options.epicAdmission
+    ? [{ id: options.epicAdmission.ticket, row: rowFor(graph, options.epicAdmission.ticket) }]
+    : requestRows(request, graph, canonical);
   const prepared = request.role === 'arch-review'
     ? prepareArch(options, request, canonical, graph, rows)
     : request.role === 'code-review'
@@ -1049,7 +1078,7 @@ function prepareInvocation(options, request) {
     'codex-arch-review-context.cjs', 'role-artifact.cjs', 'model-policy.cjs', 'model-policy-internal.cjs',
     'code-review-core.cjs', 'conveyor-scratch.cjs']
     .map(name => ({ path: path.join(__dirname, name), sha256: sha(fs.readFileSync(path.join(__dirname, name))) }));
-  return Object.freeze({ ...prepared, preflightPins });
+  return Object.freeze({ ...prepared, preflightPins, epic: options.epicAdmission });
 }
 
 function resultFrom(output) {
@@ -1095,7 +1124,7 @@ const FIX_TICKET_SCHEMA = Object.freeze({
   },
 });
 
-function roleOutputSchema(role) {
+function roleOutputSchema(role, epicGuard = false) {
   if (role === 'code-review') {
     const schema = roleOutputSchema('arch-review');
     schema.properties.review_contract.const = require('./codex-arch-review-context.cjs').CODE_REVIEW_CONTRACT;
@@ -1145,6 +1174,10 @@ function roleOutputSchema(role) {
     head: { type: 'string' }, head_tree: { type: 'string' },
     performed: { type: 'array', items: SENTINEL_DUTY_SCHEMA('performed') },
     refused: { type: 'array', items: SENTINEL_DUTY_SCHEMA('refused') },
+    ...(epicGuard && { requested_duties: { type: 'array', maxItems: 32, items: {
+      type: 'object', additionalProperties: false, required: ['ticket', 'duty'],
+      properties: { ticket: { type: 'string' }, duty: { type: 'string' }, evidence: { type: 'string', maxLength: 1024 } },
+    } } }),
     summary: { type: 'string' },
   });
   return { type: 'object', properties,
@@ -1236,7 +1269,8 @@ function storageDirectory(options, runId, worktree) {
 function runtimeFor(options, scope, controller, storage, prepared) {
   const runtimeOptions = { scope, controller, readOnlySmoke: options.readOnlySmoke === true,
     recorderDir: path.join(storage, 'receipts'), transcriptDir: path.join(storage, 'transcripts'),
-    ...(['arch-review', 'code-review', 'integrator'].includes(prepared.role) ? { spawn(executable, args, spawnOptions) {
+    ...(prepared.epic ? { spawn: epicNativeSpawn('claude', options.spawn) } :
+      ['arch-review', 'code-review', 'integrator'].includes(prepared.role) ? { spawn(executable, args, spawnOptions) {
       const at = flag => { const index = args.indexOf(flag) + 1; if (!index) reject(`review runtime lacks ${flag}`, 'RUNTIME_CAPABILITY_MISSING'); return index; };
       const settings = JSON.parse(args[at('--settings')]);
       settings.sandbox.filesystem.allowWrite = [];
@@ -1279,7 +1313,7 @@ function buildBoundary(prepared, runtime, dispatchId, ownerId, options) {
         if (launchCount !== 1 || context.ticket !== prepared.ticket || context.role !== prepared.role
             || (prepared.role === 'pr-sentinel' && context.subject_kind !== 'round')
             || (prepared.binding && context.subject_kind !== 'phase')
-            || context.worktreePath !== prepared.canonical.projectRoot
+            || context.worktreePath !== (prepared.epic ? prepared.canonical.worktree : prepared.canonical.projectRoot)
             || context.contextPacket !== prepared.packet || context.sourceRevision !== prepared.canonical.head) {
           reject('boundary launch context differs from the authenticated role request', 'CONFLICTING_OVERRIDE');
         }
@@ -1302,17 +1336,21 @@ function buildBoundary(prepared, runtime, dispatchId, ownerId, options) {
             reject('role instructions changed before native launch', 'STALE_CONTEXT');
         }
         if (prepared.role === 'pr-sentinel') {
+          if (prepared.epic?.kind === 'guard')
+            roleArtifact.assertArchiveInventory(prepared.canonical.worktree, prepared.archivePins);
           require('./dispatch-record.cjs').reserveRound(
             path.resolve(prepared.graph.directory, '..', '..'),
             { dispatchId, phase: prepared.phase, phaseNumber: prepared.phaseNumber,
-              ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest, agentId: ownerId },
+              ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest, agentId: ownerId,
+              epic: prepared.epic },
           );
         }
         graphBaseline = graphStateSnapshot(prepared);
         const child = await runtime.agent(prepared.prompt, {
           model: selection.model,
           effort: selection.effort,
-          schema: prepared.part ? require('./code-review-core.cjs').PART_SCHEMA : roleOutputSchema(prepared.role),
+          schema: prepared.part ? require('./code-review-core.cjs').PART_SCHEMA
+            : roleOutputSchema(prepared.role, prepared.epic?.kind === 'guard'),
           ...(prepared.readOnlySmoke ? { readOnly: true } : {}),
         });
         launched = child;
@@ -1386,7 +1424,8 @@ function assertEvidenceOnlyChanges(options, prepared, graphBaseline) {
     if (file === prepared.evidencePath) return ['arch-review', 'code-review'].includes(prepared.role);
     if (prepared.role !== 'code-review' && prepared.binding && untracked.includes(file) && !changed.includes(file)
         && file.startsWith(roleArtifact.ARTIFACT_ARCHIVE_DIR + '/')) return false;
-    if ((prepared.role === 'code-review' || prepared.role === 'integrator') && untracked.includes(file) && !changed.includes(file)) {
+    if ((prepared.role === 'code-review' || prepared.role === 'integrator' || prepared.epic?.kind === 'guard')
+        && untracked.includes(file) && !changed.includes(file)) {
       const pin = prepared.archivePins.find(pin => pin.path === file);
       if (pin) { roleArtifact.assertArchivePin(prepared.canonical.worktree, pin); return false; }
     }
@@ -1414,13 +1453,14 @@ function assertEvidenceOnlyChanges(options, prepared, graphBaseline) {
     prepared.canonical.planningReference);
   validateContextPacket(prepared.packet, { root: prepared.canonical.projectRoot, role: prepared.role,
     subject: prepared.packet.subject, sourceRevision: prepared.canonical.head, policyHash: policy.POLICY_HASH });
-  if (prepared.role === 'code-review' || prepared.role === 'integrator')
+  if (prepared.role === 'code-review' || prepared.role === 'integrator' || prepared.epic?.kind === 'guard')
     roleArtifact.assertArchiveInventory(prepared.canonical.worktree, prepared.archivePins);
 }
 
 function revalidateLiveInputs(options, prepared) {
+  // @invariant: Applying authenticated duties may advance the delivery board before the result is sealed.
   require('./context-packet.cjs').authenticatedPlanningRoot(prepared.canonical.worktree,
-    prepared.canonical.planningReference);
+    prepared.canonical.planningReference, { allowDeliveryStateChange: prepared.epic?.kind === 'guard' });
   const worktree = prepared.canonical.worktree;
   if (prepared.role === 'arch-review' || prepared.role === 'code-review') {
     if (prepared.role === 'code-review') {
@@ -1428,7 +1468,7 @@ function revalidateLiveInputs(options, prepared) {
       if (current.dispositions_digest !== prepared.disagreements.dispositions_digest)
         reject('recorded code-review disagreements changed after preparation', 'STALE_CONTEXT');
     }
-    const live = getPullRequest(options, worktree, prepared.pr, prepared.rows[0].row.repo || null);
+    const live = getPullRequest(options, worktree, prepared.pr, prepared.epic?.checked.slug || prepared.rows[0].row.repo || null);
     if (!object(live) || (prepared.role === 'code-review' && live.number !== prepared.pr)
         || live.state !== 'OPEN' || live.isDraft !== prepared.livePullRequests[0].isDraft
         || live.headRefName !== prepared.canonical.branch || live.headRefOid !== prepared.canonical.head
@@ -1447,7 +1487,8 @@ function revalidateLiveInputs(options, prepared) {
   }
   if (prepared.role === 'pr-sentinel') {
     const currentGraph = graphData(options, prepared.canonical.projectRoot);
-    const currentSelection = phaseSelection(currentGraph, prepared.phase);
+    const currentSelection = prepared.epic
+      ? { rows: prepared.rows } : phaseSelection(currentGraph, prepared.phase);
     const currentTicketIds = currentSelection.rows.map(({ id }) => id);
     if (canonicalJson(currentTicketIds) !== canonicalJson(prepared.phaseTicketIds)) {
       reject('phase ticket membership changed while sentinel was running', 'STALE_CONTEXT');
@@ -1474,7 +1515,7 @@ function revalidateLiveInputs(options, prepared) {
       if (!object(live) || live.number !== before.number) {
         reject(`live PR ${before.number} identity became unavailable while sentinel was running`, 'STALE_CONTEXT');
       }
-      const open = listPullRequests(options, root, row.branch, row.repo || null, 'open');
+      const open = prepared.epic ? [] : listPullRequests(options, root, row.branch, row.repo || null, 'open');
       if (!Array.isArray(open)) reject(`GitHub returned an invalid PR list for ${id}`);
       const currentOpen = open.filter((pr) => object(pr) && pr.state === 'OPEN' && pr.headRefName === row.branch);
       if (currentOpen.some((pr) => pr.number !== before.number)) {
@@ -1484,7 +1525,7 @@ function revalidateLiveInputs(options, prepared) {
       const baseOid = ticket.base.slice(ticket.base.lastIndexOf('#') + 1);
       const currentState = currentGraph.state[id] || {};
       const unchanged = live.state === 'OPEN' && live.isDraft !== true
-        && live.headRefName === row.branch && live.headRefOid === ticket.head
+        && live.headRefName === ticket.branch && live.headRefOid === ticket.head
         && live.baseRefName === baseRef && live.baseRefOid === baseOid
         && currentState.status === 'pr-open' && currentState.pr === live.number
         && currentState.head_sha === live.headRefOid && currentState.pr_base === live.baseRefName;
@@ -1595,7 +1636,7 @@ function sealResult(prepared, result, recorder, dispatchId) {
   const common = { worktreePath: prepared.canonical.worktree, role: prepared.role,
     ticket: prepared.ticket, base: prepared.base, recorder, dispatchId, result,
     ...(prepared.binding ? { phase: prepared.binding.phase, ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest } : {}),
-    evidencePath: prepared.evidencePath };
+    ...(prepared.epic?.kind === 'guard' ? { hostGuardEvidence: true } : { evidencePath: prepared.evidencePath }) };
   const input = ['arch-review', 'code-review'].includes(prepared.role)
     ? { ...common, pr: prepared.pr }
     : { ...common, phase: prepared.phase, ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest };
@@ -1615,8 +1656,9 @@ function writeEvidence(prepared, markdown) {
 }
 
 async function dispatchRole(options, prepared) {
-  const runId = `claude-role-${crypto.randomUUID()}`;
-  const dispatchId = newDispatchId();
+  const epic = prepared.epic;
+  const runId = epic?.link.attempt || `claude-role-${crypto.randomUUID()}`;
+  const dispatchId = epic?.dispatchId || newDispatchId();
   const ownerId = `claude-role-owner-${crypto.randomUUID()}`;
   const scope = makeRuntimeScope(prepared, runId, dispatchId, ownerId);
   const storage = storageDirectory(options, runId, prepared.canonical.worktree);
@@ -1632,30 +1674,38 @@ async function dispatchRole(options, prepared) {
   const inflight = { graphDir: prepared.graph.directory, worktree: prepared.canonical.worktree, dispatch_id: dispatchId, pid: process.pid };
   let inflightRecorded = false;
   try {
-    require('./dispatch-record.cjs').recordInflight({ ...inflight, role: prepared.role, host: 'claude',
-      ticket: ['arch-review', 'code-review'].includes(prepared.role) ? prepared.ticket : prepared.rows[0].id });
-    inflightRecorded = true;
+    if (!epic) {
+      require('./dispatch-record.cjs').recordInflight({ ...inflight, role: prepared.role, host: 'claude',
+        ticket: ['arch-review', 'code-review'].includes(prepared.role) ? prepared.ticket : prepared.rows[0].id });
+      inflightRecorded = true;
+    }
     const runtime = options.runtimeHost || runtimeFor(options, scope, controller, storage, prepared);
     if (controller && runtime.controller !== controller) reject('runtime host is not bound to the active run controller');
-    roleArtifact.prepareRoleArtifact({ worktreePath: prepared.canonical.worktree, role: prepared.role,
+    if (epic?.kind !== 'guard') roleArtifact.prepareRoleArtifact({ worktreePath: prepared.canonical.worktree, role: prepared.role,
       ...(prepared.role !== 'arch-review' ? { phase: prepared.phase } : {}), evidencePath: prepared.evidencePath });
     const { boundary, getLaunched, getLaunchCount, getGraphBaseline } = buildBoundary(prepared, runtime, dispatchId, ownerId, options);
-    const record = await boundary.dispatch({ runtime: 'claude', role: prepared.role,
+    const record = await withEpicAdmission(epic, () => boundary.dispatch({ runtime: 'claude', role: prepared.role,
       signals: prepared.signals, dispatch_id: dispatchId }, {
       ticket: prepared.ticket,
       ...(prepared.role === 'pr-sentinel' ? { subject_kind: 'round' } : prepared.binding ? { subject_kind: 'phase' } : {}),
       role: prepared.role,
       phase: prepared.phase,
       pr: prepared.pr,
-      worktreePath: prepared.canonical.projectRoot,
+      worktreePath: epic ? prepared.canonical.worktree : prepared.canonical.projectRoot,
       sourceRevision: prepared.canonical.head,
       contextPacket: prepared.packet,
-    });
+    }));
     if (getLaunchCount() !== 1 || !getLaunched()) reject('boundary did not perform exactly one authenticated model launch', 'MISSING_RECEIPT');
     if (heartbeatError) throw heartbeatError;
     assertEvidenceOnlyChanges(options, prepared, getGraphBaseline());
+    if (epic) epic.fence(['native']);
+    let output = resultFrom(getLaunched().output);
+    if (epic?.kind === 'guard') {
+      const observed = await applyGuardRequests(epic, output.requested_duties, options);
+      output = { ...observed, head: prepared.canonical.head, head_tree: prepared.canonical.headTree };
+    }
     const expiredTickets = revalidateLiveInputs(options, prepared) || [];
-    const output = resultFrom(getLaunched().output);
+    if (output.pending_duties) expiredTickets.push(...output.pending_duties.map(duty => duty.ticket));
     if (prepared.part) {
       if (controller) controller.complete(scope.run_id);
       return { ...require('./code-review-core.cjs').normalizePart(output, prepared.part, prepared.role === 'integrator'), dispatch_id: record.receipt.dispatch_id };
@@ -1678,9 +1728,16 @@ async function dispatchRole(options, prepared) {
         { recorder: runtime.recorder, dispatchId: record.receipt.dispatch_id,
           phase: prepared.phase, phaseNumber: prepared.phaseNumber,
           ticketSet: prepared.ticketSet, ticketSetDigest: prepared.ticketSetDigest,
-          expiredTickets },
+          expiredTickets, epic },
       )
       : null;
+    if (epic) {
+      if (prepared.role === 'arch-review') {
+        require('./gate-trailer.cjs').recordArchitectureCompletion(epic, result, record.receipt.dispatch_id);
+      }
+      if (epic.kind === 'duty') require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+      epic.complete(result, result.pending_duties);
+    }
     if (controller) controller.complete(scope.run_id);
     return Object.freeze({
       schema: 'shipyard.claude-role-result.v1',
@@ -1707,7 +1764,7 @@ async function dispatchRole(options, prepared) {
     });
   } catch (error) {
     if (prepared.role === 'pr-sentinel') {
-      try { require('./dispatch-record.cjs').clearRound(path.resolve(prepared.graph.directory, '..', '..'), dispatchId); } catch {}
+      try { require('./dispatch-record.cjs').clearRound(path.resolve(prepared.graph.directory, '..', '..'), dispatchId, epic); } catch {}
     }
     if (controller) {
       try { controller.fail(scope.run_id, { reason: String(error.message || error).slice(0, 500) }); } catch {}
@@ -1738,10 +1795,17 @@ function createClaudeRoleHost(options = {}) {
       const parsed = parseRequest(rawRequest);
       if (used) reject('one role host instance accepts only one request');
       used = true;
-      const prepared = prepareInvocation(options, parsed);
-      return prepared.groups?.length > 1 ? runParts(options, prepared) : dispatchRole(options, prepared);
+      const epic = options.epicAdmission || claudeRoleEpicAdmission(options, parsed);
+      const scoped = epic ? { ...options, epicAdmission: epic, graphDir: epic.graphDir, refreshGit: false } : options;
+      const prepared = prepareInvocation(scoped, parsed);
+      return prepared.groups?.length > 1 ? runParts(scoped, prepared) : dispatchRole(scoped, prepared);
     },
   });
+}
+
+function claudeRoleEpicAdmission(options, request) {
+  return consumeEpicAdmission({ ...request, graphDir: options.graphDir, runtime: 'claude',
+    duty: (options.env || process.env).SHIPYARD_EPIC_DUTY }, options);
 }
 
 function parseCli(argv) {
@@ -1804,6 +1868,15 @@ function runClaudeRoleCli(argv = process.argv.slice(2), output = process.stdout,
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > REQUEST_MAX_BYTES) reject('args file must be a bounded regular file');
     request = parseRequest(readJsonFile(args.argsFile, 'args file', REQUEST_MAX_BYTES));
   }
+  let epic, identityFailure;
+  if (request && !args.preflight) {
+    try { epic = claudeRoleEpicAdmission(hostOptions, request); }
+    catch (error) {
+      if (error.code !== 'REPOSITORY_IDENTITY_INVALID') throw error;
+      identityFailure = error;
+    }
+  }
+  if (epic) hostOptions = { ...hostOptions, epicAdmission: epic, graphDir: epic.graphDir };
   const checked = launchPreflight(request ? fs.realpathSync(request.worktree) : fs.realpathSync(process.cwd()), hostOptions,
     args.preflight ? output : { write() {} });
   if (args.preflight) return checked;
@@ -1813,6 +1886,7 @@ function runClaudeRoleCli(argv = process.argv.slice(2), output = process.stdout,
     error.hintPrinted = true;
     throw error;
   }
+  if (identityFailure) throw identityFailure;
   return createClaudeRoleHost(hostOptions).run(request).then((result) => {
     output.write(`${JSON.stringify(result)}\n`);
     return result;
@@ -1820,6 +1894,7 @@ function runClaudeRoleCli(argv = process.argv.slice(2), output = process.stdout,
 }
 
 module.exports = Object.freeze({
+  consumeEpicAdmission,
   DIFF_MAX_BYTES,
   RESULT_MAX_BYTES,
   ARCH_REVIEW_PACKET_TOKENS,

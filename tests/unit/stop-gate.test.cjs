@@ -318,8 +318,8 @@ function repoWithPhaseWorktree(mainFront, phaseFront) {
   return { main, phase };
 }
 
-function runIn(cwd, payload = {}, env = {}, doArm = true) {
-  const r = spawnSync('node', [SCRIPT], {
+function runIn(cwd, payload = {}, env = {}, doArm = true, script = SCRIPT) {
+  const r = spawnSync('node', [script], {
     cwd, input: JSON.stringify(doArm ? armedPayload(cwd, payload) : payload), encoding: 'utf8',
     env: { ...process.env, ...env },
   });
@@ -373,7 +373,9 @@ test('scoped mode refuses a missing run identity instead of selecting a global f
 });
 
 test('scoped mode refuses a graph that does not belong to the run', () => {
-  const { main, phase } = repoWithPhaseWorktree(live(), live());
+  const { main, phase } = repoWithPhaseWorktree(live(), live({
+    waiting: { ci: [], parent: [], dispatched: [] },
+  }));
   const root = path.dirname(main);
   const { storeDir } = scopedRun(root, phase, 'stop-gate-mismatch');
   const v = runIn(main, { run_id: 'stop-gate-mismatch' }, {
@@ -1142,6 +1144,14 @@ function inflightProject() {
   return { cwd, graph };
 }
 
+function recordTestInflight(cwd, args) {
+  const homedir = os.homedir;
+  try {
+    os.homedir = () => cwd;
+    return dispatchRecord.recordInflight(args);
+  } finally { os.homedir = homedir; }
+}
+
 function gateIn(cwd) {
   const r = spawnSync('node', [SCRIPT], {
     cwd, input: JSON.stringify(armedPayload(cwd, {})), encoding: 'utf8',
@@ -1157,25 +1167,25 @@ const reapedPid = () => spawnSync(process.execPath, ['-e', '']).pid;
 test('an armed gate stays silent while the host that launched the ticket is alive', () => {
   const { cwd, graph } = inflightProject();
   assert.equal(gateIn(cwd).decision, 'block', 'negative control: the seeded board must block');
-  dispatchRecord.recordInflight({ graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-live', pid: process.pid, host: 'claude' });
+  recordTestInflight(cwd, { graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-live', pid: process.pid, host: 'claude' });
   assert.equal(gateIn(cwd), null, 'a live in-flight dispatch must not be interrupted');
 });
 
 test('an armed gate blocks when the in-flight host pid is dead', () => {
   const { cwd, graph } = inflightProject();
-  dispatchRecord.recordInflight({ graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-dead', pid: reapedPid(), host: 'claude' });
+  recordTestInflight(cwd, { graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-dead', pid: reapedPid(), host: 'claude' });
   const v = gateIn(cwd);
   assert.ok(v && v.decision === 'block', 'a dead host pid must leave the ticket offered');
 });
 
 test('an armed gate blocks when the in-flight record outlived the TTL', () => {
   const { cwd, graph } = inflightProject();
-  dispatchRecord.recordInflight({ graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-old', pid: process.pid, host: 'claude' });
+  recordTestInflight(cwd, { graphDir: graph, ticket: 'T-01-01', role: 'executor', dispatch_id: 'dispatch-gate-old', pid: process.pid, host: 'claude' });
   const file = path.join(graph, 'dispatches.json');
   const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
   raw.inflight['dispatch-gate-old'].started_at = new Date(Date.now() - dispatchRecord.DISPATCH_TTL_MS - 1000).toISOString();
   fs.writeFileSync(file, JSON.stringify(raw));
-  dispatchRecord.recordInflight({ graphDir: graph, ticket: 'T-01-09', role: 'executor', dispatch_id: 'dispatch-gate-refresh', pid: process.pid, host: 'claude' });
+  recordTestInflight(cwd, { graphDir: graph, ticket: 'T-01-09', role: 'executor', dispatch_id: 'dispatch-gate-refresh', pid: process.pid, host: 'claude' });
   const v = gateIn(cwd);
   assert.ok(v && v.decision === 'block', 'an expired record must leave the ticket offered');
 });
@@ -1315,6 +1325,101 @@ test('after disarm the hook allows', () => {
   assert.ok(runIn(dir, { session_id: 'disarm-then-stop' }, {}, false).decision === 'block');
   armer.disarm(dir, 'disarm-then-stop');
   assert.equal(runIn(dir, { session_id: 'disarm-then-stop' }, {}, false), null);
+});
+
+test('scoped epic arm governs the ordinary installed Stop session payload', () => {
+  const { main, phase } = repoWithPhaseWorktree(live(), live({
+    waiting: { ci: [], parent: [], dispatched: [] },
+  }));
+  const root = path.dirname(main);
+  const graph = fs.realpathSync(path.join(phase, '.planning', 'graph'));
+  const scripts = path.dirname(SCRIPT);
+  const { bindEpic, bindEffectTarget } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { digest, publicationHead } = require(path.join(scripts, 'wait-events.cjs'));
+  const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+  const preload = path.join(root, 'test-authority.cjs');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(root)} });`);
+  const original = os.userInfo;
+  const env = { NODE_OPTIONS: `--require=${preload}` };
+  const session_id = 'ordinary-epic-session';
+  try {
+    os.userInfo = () => ({ homedir: root });
+    const a = 'T-55-01';
+    const b = 'T-56-01';
+    const tickets = {
+      [a]: { phase: 55, branch: 'ticket/a', epic: 'epic/a' },
+      [b]: { phase: 56, branch: 'ticket/b', epic: 'epic/b' },
+    };
+    fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets }));
+    git(phase, 'add', '.planning/graph/tickets.json');
+    git(phase, 'commit', '-qm', 'track the epic graph');
+    const controller = createRunController({ storeDir: path.join(graph, 'runs'),
+      observeEffect: () => ({ owner_quiescent: true, disposition: 'applied', evidence: { pr_merged: true } }) });
+    const epic = controller.beginEpic(bindEpic({ graphDir: graph, phase: 55 }));
+    controller.beginEpic(bindEpic({ graphDir: graph, phase: 56 }));
+    const claudeHome = path.join(root, '.claude');
+    const install = spawnSync('bash', [path.resolve(__dirname, '../../scripts/install-shipyard-claude-hook.sh')], {
+      cwd: main, env: { ...process.env, HOME: root, CLAUDE_HOME: claudeHome, CLAUDE_CONFIG_DIR: claudeHome,
+        SHIPYARD_GSD_AUTO_INSTALL: '0' }, encoding: 'utf8',
+    });
+    assert.equal(install.status, 0, install.stderr || install.stdout);
+    const settings = JSON.parse(fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8'));
+    const hook = path.join(claudeHome, 'hooks', 'shipyard-stop-gate', 'stop-gate.cjs');
+    assert.ok(settings.hooks.Stop.some(group => group.hooks.some(entry => entry.command === `node "${hook}"`)));
+    const arm = spawnSync(process.execPath, [path.join(path.dirname(hook), 'stop-gate-arm.cjs'), 'arm',
+      '--session-id', session_id, '--graph-dir', graph, '--epic-binding', JSON.stringify(epic.binding)],
+    { cwd: main, env: { ...process.env, ...env }, encoding: 'utf8' });
+    assert.equal(arm.status, 0, arm.stderr);
+    const stop = (payload = {}, extra = {}) => runIn(main, { session_id, ...payload }, { ...env, ...extra }, false, hook);
+    const store = createGraphRunStore(graph);
+    let generation = 0;
+    const publish = (status, otherStatus = 'pending') => {
+      generation++;
+      const row = { status, branch: 'ticket/a', dependency_mode: 'independent', dependency_epoch: epic.owner.epoch,
+        dependency_digest: dependencyDigest({ ...tickets[a], depends_on: [], primary_parent: null }),
+        ...(status === 'pr-open' ? { pr: 101, repo: 'acme/widgets', head_sha: 'a'.repeat(40),
+          checks: { total: 1, pending: 1, failing: 0 } } : {}) };
+      const state = JSON.stringify({ [a]: row, [b]: { status: otherStatus, ready: true } });
+      const front = fs.readFileSync(path.join(graph, 'delivery-front.json'), 'utf8');
+      const observation = { tickets: { [a]: { status, pr: row.pr ?? null, head: row.head_sha ?? null },
+        [b]: { status: otherStatus } },
+        scheduling: { maxConcurrentAgents: 4, mergeWithoutCi: false } };
+      fs.writeFileSync(path.join(graph, 'delivery-state.json'), state);
+      fs.writeFileSync(path.join(graph, 'delivery-state-meta.json'), JSON.stringify({
+        schema_version: 1, generation, observation_generation: generation, generated_at: fresh(),
+        observation_projection: observation, binding: { schema_version: 1, observation_generation: generation,
+          state_digest: digest(state), front_digest: digest(front), observation_digest: digest(observation) },
+      }));
+      assert.equal(store.compareAndSetPublicationHead(store.readPublicationHead(), publicationHead(graph)), true);
+    };
+    publish('pr-open');
+    const waiting = stop();
+    assert.match(waiting.reason, /T-55-01.*WAIT/s);
+    assert.doesNotMatch(waiting.reason, /T-56-01/);
+    publish('pr-open', 'branched');
+    assert.equal(stop({ stop_hook_active: true }), null);
+    assert.match(stop({ run_id: 'foreign-run' }).reason, /scope is pending/);
+    assert.match(stop({}, { SHIPYARD_GRAPH_DIR: boardIn(main) }).reason,
+      /graph selector conflicts/);
+    const target = bindEffectTarget({ worktree: phase, ticket: a, branch: tickets[a].branch });
+    controller.reserveEffect(epic.binding, { intentId: 'pending-a', target, action: 'publish' });
+    publish('merged', 'branched');
+    assert.match(stop().reason, /outstanding effects/);
+    controller.settleEffect(epic.binding, 'pending-a');
+    assert.equal(stop(), null);
+    const file = armer.markerPath(main, session_id);
+    const marker = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...marker, epic_binding: { ...epic.binding, epoch: epic.owner.epoch + 1 } }));
+    assert.match(stop().reason, /current active owner/);
+    fs.writeFileSync(file, '{');
+    assert.match(stop().reason, /session marker is invalid/);
+    fs.writeFileSync(file, JSON.stringify({ session_id, board: graph }));
+    assert.match(stop().reason, /needs an epic binding/);
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 done();

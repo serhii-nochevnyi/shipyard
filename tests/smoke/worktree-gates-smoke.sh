@@ -44,8 +44,8 @@ printf 'shared v1\n' > "$P/src/shared.ts"
 printf 'child v1\n'  > "$P/src/child.ts"
 cat > "$P/.planning/graph/tickets.json" <<'JSON'
 {"tickets":{
-  "T-01":{"files":["src/shared.ts"]},
-  "T-02":{"files":["src/child.ts"]}}}
+  "T-01":{"branch":"ticket/T-01","files":["src/shared.ts"]},
+  "T-02":{"branch":"ticket/T-02","files":["src/child.ts"]}}}
 JSON
 git -C "$P" add -A && git -C "$P" commit -qm init
 git -C "$P" branch epic/01
@@ -104,7 +104,7 @@ git init -q -b main "$P2"
 printf '.planning/\n' > "$P2/.gitignore"
 printf 'shared v1\n' > "$P2/src/shared.ts"
 cat > "$P2/.planning/graph/tickets.json" <<'JSON'
-{"tickets":{"T-01":{"files":["src/shared.ts"]},"T-02":{"files":["src/shared.ts"]}}}
+{"tickets":{"T-01":{"branch":"ticket/T-01","files":["src/shared.ts"]},"T-02":{"branch":"ticket/T-02","files":["src/shared.ts"]}}}
 JSON
 git -C "$P2" add -A && git -C "$P2" commit -qm init
 git -C "$P2" branch epic/01
@@ -156,6 +156,7 @@ grep -q 'working-directory' <<<"$out" || fail "the error must name the real caus
 ok "with no graph anywhere, the error names the cause and the flag"
 
 # ── an explicit --graph still wins (the cross-repo case) ─────────────────────
+git -C "$BARE" checkout -q -b ticket/T-02
 out="$(cd "$BARE" && node "$SCRIPTS/base-merge.cjs" T-02 --graph "$P/.planning/graph" --worktree "$BARE" --base main --no-fetch 2>&1)" || true
 grep -q 'not in the graph\|already up to date\|merged' <<<"$out" \
   || fail "--graph must be honoured over the worktree's own repository: $out"
@@ -182,7 +183,7 @@ git -C "$SEED" push -q "$O" main epic/01
 P3="$WORK/proj3"; git clone -q "$O" "$P3"
 mkdir -p "$P3/.planning/graph"
 cat > "$P3/.planning/graph/tickets.json" <<'JSON'
-{"tickets":{"T-01":{"files":["src/shared.ts"]},"T-02":{"files":["src/child.ts"]}}}
+{"tickets":{"T-01":{"branch":"ticket/T-01","files":["src/shared.ts"]},"T-02":{"branch":"ticket/T-02","files":["src/child.ts"]}}}
 JSON
 git -C "$P3" checkout -q -b epic/01 origin/epic/01     # a local snapshot, about to go stale
 git -C "$P3" checkout -q -b ticket/T-02 epic/01
@@ -238,8 +239,8 @@ printf 'fooBar v1\n' > "$P4/src/fooBar.ts"
 # T-01 is the sibling whose WILDCARD declaration also matches the contested path.
 cat > "$P4/.planning/graph/tickets.json" <<'JSON'
 {"tickets":{
-  "T-01":{"files":["src/*.ts"]},
-  "T-02":{"files":["src/foo*.ts"]}}}
+  "T-01":{"branch":"ticket/T-01","files":["src/*.ts"]},
+  "T-02":{"branch":"ticket/T-02","files":["src/foo*.ts"]}}}
 JSON
 git -C "$P4" add -A && git -C "$P4" commit -qm init
 git -C "$P4" branch epic/01
@@ -301,7 +302,7 @@ git init -q -b main "$P5"
 printf '.planning/\n' > "$P5/.gitignore"
 printf 'x\n' > "$P5/src/a.ts"
 cat > "$P5/.planning/graph/tickets.json" <<'JSON'
-{"tickets":{"T-09":{"files":["src/**/a.ts"]}}}
+{"tickets":{"T-09":{"branch":"ticket/T-09","files":["src/**/a.ts"]}}}
 JSON
 git -C "$P5" add -A && git -C "$P5" commit -qm init
 git -C "$P5" branch epic/09

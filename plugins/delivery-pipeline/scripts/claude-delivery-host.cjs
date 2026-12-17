@@ -15,12 +15,12 @@ const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVer
   failureReason: verificationFailureReason } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox } = require('./executor-sandbox.cjs');
-const { isDurableRecorder } = require('./dispatch-boundary.cjs');
+const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
 const { createRunController } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { resolveBaseRef, resolveGraphDir } = require('./graph-dir.cjs');
-const { mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
+const { resolveTicketBase, mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
 const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const { preflight, emitPreflight } = require('./runtime-context.cjs');
@@ -55,6 +55,25 @@ function commitVerificationMatches(finalized, digest) {
 function retryableVerificationFailure(result) {
   const failure = Array.isArray(result) ? result.find((entry) => entry?.status === 'verification_failed') : null;
   return retryableFailure(failure) ? failure : null;
+}
+
+function claudeEpicAdmission(options, scope, workflow, args) {
+  const entry = workflow === 'executors' ? args.tickets?.[0] : workflow === 'fix-round' ? args.prs?.[0] : null;
+  if (!entry) return null;
+  const role = workflow === 'executors' ? 'executor' : entry.needsCiFix ? 'ci-fix' : 'review-fix';
+  return consumeEpicAdmission({ ...scope, graphDir: options.graphDir, runtime: 'claude', role,
+    plan: entry.planSha256, duty: scope.run_id?.startsWith('duty-') ? scope.run_id
+      : (options.env || process.env).SHIPYARD_EPIC_DUTY }, options);
+}
+
+function repairEffect(options, repair, stage, head, fn) {
+  const epic = options.epicAdmission;
+  if (epic) return epic.mutateRepair(stage, head, fn);
+  if (nativeTarget({ worktree: repair.worktree, ticket: repair.ticket, graphDir: options.graphDir
+      || process.env.SHIPYARD_GRAPH_DIR }).status !== 'legacy') {
+    reject('the live repair target now requires its epic duty');
+  }
+  return fn();
 }
 
 const verificationFailureContext = (failure) => failureContext(failure, reject);
@@ -165,6 +184,7 @@ function runtimeOptions(options) {
   return {
     ...options,
     env,
+    spawn: epicNativeSpawn('claude', options.spawn),
     probe,
     recorderDir,
     transcriptDir: options.transcriptDir || path.join(storage, 'transcripts'),
@@ -323,21 +343,27 @@ function repairPreflight(options, entry) {
   const row = graphTicket(options, entry.id, worktree);
   canonicalPlan(options, row, entry);
   const board = boardTicket(options, entry, row, worktree);
-  if (entry.branch !== row.branch) reject('repair branch differs from the canonical graph');
-  const baseRef = canonicalBase(worktree, entry.base || entry.prBase, board.base);
+  const member = options.epicAdmission?.checked;
+  const branch = member?.head || row.branch;
+  if (entry.branch !== branch || (member && (member.pr !== entry.pr
+      || git(worktree, ['rev-parse', 'HEAD']) !== member.head_oid))) {
+    reject('repair branch or head differs from its current open PR duty');
+  }
+  const base = member?.base || board.base;
+  const baseRef = canonicalBase(worktree, entry.base || entry.prBase, base);
   const verification = verificationInput(options, worktree, row);
   return Object.freeze({
     ticket: entry.id,
     pr: entry.pr,
     worktree,
-    branch: row.branch,
-    base: board.base,
+    branch,
+    base,
     baseRef,
     expectedBase: git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]),
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
     files_modified: row.files,
     caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, row.files),
-    repo: row.repo || null,
+    repo: member?.slug || row.repo || null,
     ...verification,
     needsReviewFix: entry.needsReviewFix === true,
     planDelivery: deliverPlan({ graphDir: graphDirectory(options, worktree), row, worktree }),
@@ -350,7 +376,12 @@ function reconcileRepairBase(options, entry, repair) {
   if (outcome && typeof outcome.then === 'function') {
     reject('trusted base reconciliation must finish before dispatch');
   }
-  const refreshed = repairPreflight(options, entry);
+  const epic = options.epicAdmission;
+  const refreshed = epic ? { ...repair, expectedHead: git(repair.worktree, ['rev-parse', 'HEAD']) }
+    : repairPreflight(options, entry);
+  if (epic && (outcome.effect !== epic.link.attempt || outcome.head !== refreshed.expectedHead)) {
+    reject('base reconciliation does not bind the current duty and resulting head');
+  }
   if (git(refreshed.worktree, ['merge-base', refreshed.expectedBase, refreshed.expectedHead])
       !== refreshed.expectedBase) {
     reject('trusted base reconciliation did not incorporate the canonical base');
@@ -370,26 +401,17 @@ function hostCommand(options, executable, args, settings) {
 
 function reconcileBaseWithScript(options, repair) {
   if (hasRepairChanges(repair.worktree)) reject('repair worktree must be clean before base reconciliation');
-  git(repair.worktree, ['fetch', 'origin', '--prune']);
-  const liveBaseRef = resolveBaseRef(repair.worktree, repair.base);
-  const liveBase = git(repair.worktree, ['rev-parse', '--verify', `${liveBaseRef}^{commit}`]);
-  if (repair.expectedHead !== liveBase
-      && git(repair.worktree, ['merge-base', repair.expectedHead, liveBase]) === repair.expectedHead) {
-    signingFingerprint(repair.worktree);
-    git(repair.worktree, ['merge', '--ff-only', liveBaseRef]);
-    git(repair.worktree, ['commit', '--allow-empty', '-S', '-m', `chore(${repair.ticket}): reconcile base`]);
-    return { ticket: repair.ticket, requested_base: repair.base, base: liveBaseRef,
-      result: 'fast-forward signed marker', unresolved: [], contested: [] };
-  }
+  const epic = options.epicAdmission;
+  if (epic) epic.inspect();
   const script = path.join(__dirname, 'base-merge.cjs');
   let output;
   try {
     output = hostCommand(options, process.execPath, [script, repair.ticket,
       '--worktree', repair.worktree, '--base', repair.base, '--graph', graphDirectory(options, repair.worktree),
-      '--no-fetch', '--json'], {
+      ...(epic ? ['--duty', epic.link.attempt] : []), '--stage', 'merge', '--json'], {
       cwd: repair.worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120000, maxBuffer: 65536,
-      env: { ...process.env, ...commitSigner.forcedSigningConfig(process.env) },
+      env: { ...process.env, ...epic?.env, ...commitSigner.forcedSigningConfig(process.env) },
     });
   } catch (error) {
     reject(`trusted base reconciliation failed: ${String(error.stdout || error.stderr || error.message).trim().slice(0, 1000)}`);
@@ -536,7 +558,7 @@ function reviewDispositions(result, feedback) {
   return dispositions;
 }
 
-function applyReviewActionsWithReviewers(options, { repair, dispositions, feedback }) {
+function applyReviewActionsWithReviewers(options, { repair, dispositions, feedback, head }) {
   reviewDispositions({ status: 'fixed', review_dispositions: dispositions }, feedback);
   const current = fetchReviewFeedback(options, repair);
   const snapshot = (value) => JSON.stringify(value.threads.map((thread) => ({
@@ -550,12 +572,13 @@ function applyReviewActionsWithReviewers(options, { repair, dispositions, feedba
   for (const item of dispositions) {
     let reply;
     try {
-      reply = JSON.parse(hostCommand(options, 'gh', ['api', 'graphql',
+      reply = JSON.parse(repairEffect(options, repair, 'reply-' + item.thread_id, head, () =>
+        hostCommand(options, 'gh', ['api', 'graphql',
         '-f', 'query=mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id body}}}',
         '-f', `id=${item.thread_id}`, '-f', `body=${item.reply}`], {
         cwd: repair.worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 30000, maxBuffer: 8192,
-      }));
+      })));
     } catch (error) {
       reject(`trusted review reply failed for ${item.thread_id}: ${String(error.stderr || error.message).trim().slice(0, 500)}`);
     }
@@ -566,7 +589,16 @@ function applyReviewActionsWithReviewers(options, { repair, dispositions, feedba
     }
     let resolution;
     try {
-      resolution = JSON.parse(hostCommand(options, process.execPath, [path.join(__dirname, 'reviewers.cjs'),
+      if (options.epicAdmission) {
+        const remote = JSON.parse(repairEffect(options, repair, 'resolve-' + item.thread_id, head, () =>
+          hostCommand(options, 'gh', ['api', 'graphql', '-f',
+            'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}', '-f', `id=${item.thread_id}`], {
+            cwd: repair.worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 8192,
+          })));
+        const thread = remote.data?.resolveReviewThread?.thread;
+        if (thread?.id !== item.thread_id || thread.isResolved !== true) reject('thread resolution was not confirmed');
+        resolution = { pr: repair.pr, resolved: 1, failed: [] };
+      } else resolution = JSON.parse(hostCommand(options, process.execPath, [path.join(__dirname, 'reviewers.cjs'),
         'resolve', String(repair.pr), item.thread_id,
         ...(repair.repo ? ['--repo', repair.repo] : [])], {
         cwd: repair.worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -584,50 +616,31 @@ function applyReviewActionsWithReviewers(options, { repair, dispositions, feedba
 }
 
 function executorBaseRef(options, entry, row, worktree) {
+  if (options.epicAdmission?.kind === 'successor') return options.epicAdmission.inspect().base.ref;
   const graph = readGraphFile(options, 'tickets.json', worktree);
   const deliveryState = readGraphFile(options, 'delivery-state.json', worktree);
-  const live = deliveryState && deliveryState[entry.id];
-  if (!object(live) || live.branch !== row.branch || typeof live.base !== 'string' || !live.base.trim()) {
-    reject(`ticket ${entry.id} has no matching live delivery base`);
+  const live = (deliveryState.tickets || deliveryState)[entry.id];
+  if ((!row.primary_parent && live?.base !== rootTicketBase(row, live))
+      || (live?.epic && row.epic && live.epic !== row.epic)) {
+    reject('the live base or epic differs from the canonical ticket graph');
   }
-  if (typeof row.epic === 'string' && row.epic.trim()
-      && typeof live.epic === 'string' && live.epic !== row.epic) {
-    reject(`ticket ${entry.id} live epic differs from the canonical ticket graph`);
-  }
-
-  let base = row.pr_base;
-  if (row.primary_parent) {
-    const parent = graph.tickets && graph.tickets[row.primary_parent];
-    const parentState = deliveryState[row.primary_parent];
-    if (!object(parent) || parent.branch !== row.pr_base || !object(parentState)
-        || parentState.branch !== parent.branch) {
-      reject(`ticket ${entry.id} primary parent does not match the canonical delivery board`);
-    }
-    if (parentState.status === 'merged') {
-      if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
-          || live.base !== mergedParentBase(row, live, parentState)) {
-        reject(`ticket ${entry.id} live base does not match its merged primary parent`);
-      }
-      base = live.base;
-    } else if (live.base !== row.pr_base) {
-      reject(`ticket ${entry.id} live base is neither its open primary parent nor its merged destination`);
-    }
-  } else if (live.base !== rootTicketBase(row, live)) {
-    reject(`ticket ${entry.id} live base differs from its canonical plan base`);
-  } else {
-    base = live.base;
-  }
-  return resolveBaseRef(worktree, base);
+  return resolveBaseRef(worktree, resolveTicketBase({ ticket: entry.id, requestedBase: row.pr_base,
+    graph, state: deliveryState, graphDir: graphDirectory(options, worktree) }));
 }
 
 function executorCommitInput(options, entry) {
   const worktree = fs.realpathSync(entry.worktreePath);
   const row = graphTicket(options, entry.id, worktree);
   canonicalPlan(options, row, entry);
-  if (entry.branch !== row.branch || entry.prBase !== row.pr_base) {
+  const epic = options.epicAdmission;
+  if (entry.branch !== row.branch || entry.prBase !== (epic?.entry.base?.base || row.pr_base)) {
     reject('executor branch or base contradicts the canonical ticket graph');
   }
   const baseRef = executorBaseRef(options, entry, row, worktree);
+  if (epic && (epic.entry.plan !== entry.planSha256
+      || git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]) !== epic.entry.base.oid)) {
+    reject('executor PLAN and tracking ref must match the prepared successor');
+  }
   const verification = verificationInput(options, worktree, row);
   return Object.freeze({
     ticket: entry.id,
@@ -639,6 +652,7 @@ function executorCommitInput(options, entry) {
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
     expectedSigner: signingFingerprint(worktree),
     files_modified: row.files,
+    ...(epic?.kind === 'successor' && { inherited: epic.entry.base.inherited }),
     caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, row.files),
     repo: row.repo || null,
     ...verification,
@@ -743,7 +757,8 @@ function finalizedRepair(options, repair) {
   const expectedSigner = (options.signingFingerprint || signingFingerprint)(repair.worktree);
   return withHiddenRepairArtifacts(repair.worktree, () => {
     const verified = verifyCommit(options, repair);
-    const finalized = (options.finalizeCommit || finalizeDeliveryCommit)({
+    const finalized = repairEffect(options, repair, 'sign', repair.expectedHead, () =>
+      (options.finalizeCommit || finalizeDeliveryCommit)({
       ticket: repair.ticket,
       worktree: repair.worktree,
       expectedBranch: repair.branch,
@@ -754,18 +769,42 @@ function finalizedRepair(options, repair) {
       caseOnlyRenames: repair.caseOnlyRenames,
       graphDir: graphDirectory(options, repair.worktree),
       verificationEvidenceDigest: verified.digest,
-    });
+    }));
     return commitVerificationMatches(finalized, verified.digest);
   });
 }
 
-function reinitializeRepairReviewers(repair) {
+function reinitializeRepairReviewers(options, repair, head) {
+  const epic = options.epicAdmission;
   let reinit;
   try {
-    reinit = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit',
-      String(repair.pr), '--json', ...(repair.repo ? ['--repo', repair.repo] : [])], {
-      cwd: repair.worktree, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
-    }));
+    const invoke = (selectors = [], env = process.env) => JSON.parse(
+      hostCommand(options, process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit',
+        String(repair.pr), '--json', ...(repair.repo ? ['--repo', repair.repo] : []), ...selectors], {
+        cwd: repair.worktree, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
+      }));
+    if (epic) {
+      const { bindRemotePrTarget, digest } = require('./run-controller.cjs');
+      const member = epic.liveRepair(head, ['settled']);
+      const id = 'review-' + digest([member.slug.toLowerCase(), member.pr, head]);
+      const controller = createRunController({ observeEffect() {
+        epic.liveRepair(head, ['settled']);
+        return { owner_quiescent: true, disposition: 'applied', evidence: { pr: member.pr, head,
+          native_dispatch_id: epic.dispatchId, coderabbit: reinit.coderabbit, copilot: reinit.copilot } };
+      } });
+      const owner = controller.attachEpic(epic.graphDir, epic.binding);
+      const target = bindRemotePrTarget({ repo: member.slug, number: member.pr, ticket: member.ticket,
+        branch: member.head, canonicalBranch: member.canonical_branch });
+      const reservation = controller.reserveEffect(owner, { intentId: id, target, action: 'review-rerequest',
+        head, base: member.base, details: { ticket: member.ticket, duty: epic.link.attempt, base_oid: member.base_oid } });
+      if (!reservation.created || !controller.linkEffect(owner, id, { resumeReserved: true }).granted) {
+        reject('existing reviewer handoff requires reconciliation');
+      }
+      epic.liveRepair(head, ['settled']);
+      reinit = invoke(['--graph', epic.graphDir, '--effect', id], epic.env);
+      if (reinit.pr !== member.pr || reinit.pending) reject('reviewer handoff requires independent confirmation');
+      controller.settleEffect(owner, id);
+    } else reinit = repairEffect(options, repair, 'reinit', head, invoke);
   } catch (error) {
     return { reviewer_reinitialized: false,
       reviewer_error: String(error.stderr || error.message).trim().slice(0, 500) };
@@ -783,7 +822,8 @@ function reinitializeRepairReviewers(repair) {
 }
 
 function publishRepair(options, repair, commit, { deferReinit = false } = {}) {
-  if (typeof options.publishRepair === 'function') return options.publishRepair(repair, commit, { deferReinit });
+  if (typeof options.publishRepair === 'function') return repairEffect(options, repair, 'push', repair.expectedHead,
+    () => options.publishRepair(repair, commit, { deferReinit }));
   if (git(repair.worktree, ['rev-parse', '--verify', 'HEAD^{commit}']) !== commit.commit
       || git(repair.worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']) !== repair.branch) {
     reject('signed repair commit moved before publication');
@@ -802,18 +842,21 @@ function publishRepair(options, repair, commit, { deferReinit = false } = {}) {
     reject('live repair PR differs from the canonical branch or base');
   }
   try {
-    execFileSync('git', ['-C', repair.worktree, 'push', 'origin',
-      `${commit.commit}:refs/heads/${repair.branch}`], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000,
-    });
+    repairEffect(options, repair, 'push', repair.expectedHead, () =>
+      hostCommand(options, 'git', ['-C', repair.worktree, 'push',
+        ...(options.epicAdmission ? [`--force-with-lease=refs/heads/${repair.branch}:${repair.expectedHead}`] : []),
+        'origin', `${commit.commit}:refs/heads/${repair.branch}`], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000,
+      }));
   } catch (error) {
     reject(`trusted repair push failed: ${String(error.stderr || error.message).trim()}`);
   }
+  options.epicAdmission?.liveRepair(commit.commit);
   return Object.freeze({
     pushed: true,
     commit: commit.commit,
-    ...(deferReinit ? { reviewer_reinitialized: false }
-      : reinitializeRepairReviewers(repair)),
+    ...(deferReinit || options.epicAdmission ? { reviewer_reinitialized: false }
+      : reinitializeRepairReviewers(options, repair, commit.commit)),
   });
 }
 
@@ -882,9 +925,14 @@ function createClaudeDeliveryHost(options = {}) {
         if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
         throw error;
       }
-      const finalized = (options.finalizeCommit || finalizeDeliveryCommit)({ ...commit,
+      const sign = () => (options.finalizeCommit || finalizeDeliveryCommit)({ ...commit,
         expectedTree,
         verificationEvidenceDigest: verified.digest });
+      const epic = options.epicAdmission;
+      const finalized = epic ? epic.mutate('sign', () => {
+        epic.liveSuccessor();
+        return commit.expectedHead;
+      }, sign) : sign();
       commitVerificationMatches(finalized, verified.digest);
       input = { ...input, artifact: { ...input.artifact, expectedHead: finalized.commit,
         expectedTree, expectedFiles: files } };
@@ -930,12 +978,18 @@ function createClaudeDeliveryHost(options = {}) {
       suppliedController.assertOwner(scope.run_id);
       verificationFailure = null;
       assertScopedWork(name, args, scope);
+      const epic = options.epicAdmission || claudeEpicAdmission(options, scope, name, args);
+      if (epic && !options.epicAdmission) {
+        return createClaudeDeliveryHost({ ...options, epicAdmission: epic, graphDir: epic.graphDir }).run(name, args);
+      }
+      if (epic) epic.inspect();
       let deliveredArgs = args;
       if (name === 'executors' && Array.isArray(args.tickets) && args.tickets.length === 1) {
         const commit = executorCommitInput(options, args.tickets[0]);
         roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: commit.worktree, newAttempt: true });
         prepared.set(args.tickets[0].id, commit);
         deliveredArgs = { ...args, tickets: [{ ...args.tickets[0], prBase: commit.baseRef,
+          ...(epic ? { dispatch_id: epic.dispatchId } : {}),
           planDelivery: commit.planDelivery }] };
       }
       if (name === 'drift-gate' && Array.isArray(args.tickets)) {
@@ -956,6 +1010,7 @@ function createClaudeDeliveryHost(options = {}) {
         const entry = args.prs[0];
         ciCustody = null;
         const boundRole = entry.needsCiFix ? 'ci-fix' : entry.needsReviewFix && entry.reviewEvidence !== undefined ? 'review-fix' : null;
+        if (epic && !boundRole && !entry.needsBaseMerge) reject('protected repair requires host-bound failure or review evidence');
         if (boundRole) {
           if (entry.needsBaseMerge || (boundRole === 'ci-fix' ? entry.needsReviewFix : entry.needsCiFix)) {
             reject(`bound ${boundRole === 'ci-fix' ? 'CI' : 'review'} repair must run as a dedicated round`);
@@ -974,6 +1029,19 @@ function createClaudeDeliveryHost(options = {}) {
         if (args.prs[0].needsBaseMerge) {
           const previousHead = repair.expectedHead;
           repair = reconcileRepairBase(options, args.prs[0], repair);
+          if (epic) {
+            const published = JSON.parse(hostCommand(options, process.execPath, [path.join(__dirname, 'base-merge.cjs'),
+              repair.ticket, '--worktree', repair.worktree, '--base', repair.base, '--graph', epic.graphDir,
+              '--duty', epic.link.attempt, '--stage', 'publish', '--json'], {
+              cwd: repair.worktree, env: epic.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: 120000, maxBuffer: 65536,
+            }));
+            if (published.ticket !== repair.ticket || published.pr !== repair.pr
+                || published.head !== repair.expectedHead || published.pushed !== true) {
+              reject('guarded base repair publication could not be confirmed');
+            }
+            return Promise.resolve([{ id: repair.ticket, status: 'fixed', host_publication: published }]);
+          }
           if (repair.expectedHead !== previousHead) baseCommit = Object.freeze({ commit: repair.expectedHead });
         } else if (git(repair.worktree, ['merge-base', repair.expectedBase, repair.expectedHead])
             !== repair.expectedBase) {
@@ -989,6 +1057,7 @@ function createClaudeDeliveryHost(options = {}) {
         repairs.set(repair.ticket, repair);
         reviewFeedbacks.set(repair.ticket, feedback);
         deliveredArgs = { ...args, prs: [{ ...args.prs[0], planDelivery: repair.planDelivery,
+          ...(epic ? { dispatch_id: epic.dispatchId } : {}),
           ...(ciCustody ? { ...(ciCustody.role === 'ci-fix'
             ? { failureLog: ciCustody.prepared.evidence.text }
             : { reviewEvidence: { path: ciCustody.prepared.evidence.path, sha256: ciCustody.prepared.evidence.sha256 } }),
@@ -1008,14 +1077,16 @@ function createClaudeDeliveryHost(options = {}) {
         const workflowArgs = prepareArgs(name, argsForAttempt, feedback, scope);
         const finalArgs = verifiedSealedLines !== undefined
           ? { ...workflowArgs, sealedLines: verifiedSealedLines } : workflowArgs;
-        return Promise.resolve().then(() => registered.run(name, { args: finalArgs })).catch(verificationResult);
+        return Promise.resolve().then(() => withEpicAdmission(epic,
+          () => registered.run(name, { args: finalArgs }))).catch(verificationResult);
       };
       if (!repair) {
         return (async () => {
           let result = await runWorkflow(deliveredArgs);
+          if (epic && result?.[0]?.status === 'committed') epic.complete(result[0]);
           const failure = name === 'executors' && Array.isArray(deliveredArgs.tickets)
             && deliveredArgs.tickets.length === 1 ? retryableVerificationFailure(result) : null;
-          if (!failure) return result;
+          if (!failure || epic) return result;
           const diagnostic = verificationFailureContext(failure);
           if (!scheduleVerificationRetry(suppliedController, scope.run_id, diagnostic)) return result;
           const ticket = deliveredArgs.tickets[0];
@@ -1037,7 +1108,10 @@ function createClaudeDeliveryHost(options = {}) {
       catch (error) { repairActive = false; ciCustody = null; return Promise.resolve(verificationResult(error)); }
       return Promise.resolve(launched).then(async (result) => {
         const bounded = result && result[0];
-        if (!bounded || (bounded.status !== 'fixed' && !(bounded.status === 'no-op' && baseCommit))) return result;
+        if (!bounded || (bounded.status !== 'fixed' && !(bounded.status === 'no-op' && baseCommit))) {
+          if (epic && bounded?.receipt && ['no-op', 'escalate'].includes(bounded.status)) epic.complete(bounded);
+          return result;
+        }
         suppliedController.assertOwner(scope.run_id);
         const commit = committedRepairs.get(repair.ticket) || baseCommit;
         let publication;
@@ -1045,7 +1119,7 @@ function createClaudeDeliveryHost(options = {}) {
           publication = boundedPublication(await publishRepair(options, repair, commit, { deferReinit: true }));
         }
         if (repair.needsReviewFix) {
-          const input = Object.freeze({ repair, result: bounded,
+          const input = Object.freeze({ repair, result: bounded, head: publication ? commit.commit : repair.expectedHead,
             dispositions: reviewActions.get(repair.ticket), feedback });
           try {
             const applied = await (options.applyReviewActions || ((value) =>
@@ -1058,14 +1132,24 @@ function createClaudeDeliveryHost(options = {}) {
             throw error;
           }
         }
-        if (!commit) return result;
+        if (!commit) {
+          if (epic) epic.complete(result);
+          return result;
+        }
         if (!publication) publication = boundedPublication(await publishRepair(options, repair, commit));
-        if (repair.needsReviewFix && typeof options.publishRepair !== 'function') {
+        if (!epic && repair.needsReviewFix && typeof options.publishRepair !== 'function') {
           publication = boundedPublication(Object.freeze({
-            ...publication, ...reinitializeRepairReviewers(repair),
+            ...publication, ...reinitializeRepairReviewers(options, repair, commit.commit),
           }));
         }
         committedRepairs.delete(repair.ticket);
+        if (epic) {
+          require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
+          epic.complete({ result, publication });
+          if (typeof options.publishRepair !== 'function') publication = boundedPublication({
+            ...publication, ...reinitializeRepairReviewers(options, repair, commit.commit),
+          });
+        }
         return result.map((entry) => Object.freeze({ ...entry, status: 'fixed', host_publication: publication }));
       }).catch(verificationResult).finally(() => { repairActive = false; ciCustody = null; });
     },
@@ -1194,6 +1278,8 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
   if (worktree !== hostScope.worktree || git(worktree, ['rev-parse', '--show-toplevel']) !== worktree) {
     reject('CLI run scope must name the canonical repository root');
   }
+  const epic = !preflightOnly && claudeEpicAdmission(hostOptions, hostScope, workflow, request.args);
+  if (epic) hostOptions = { ...hostOptions, epicAdmission: epic, graphDir: epic.graphDir };
   const checked = launchPreflight(worktree, hostOptions, preflightOnly ? output : { write() {} },
     workflow === 'investigation-research');
   if (preflightOnly) return checked;
@@ -1205,6 +1291,7 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
   }
   const ownerId = `claude-cli-${crypto.randomUUID()}`;
   const dispatch = cliDispatch(workflow, request.args);
+  if (epic) dispatch.dispatch_id = epic.dispatchId;
   const scope = createRunScope({
     run_id: hostScope.run_id,
     repository_id: worktree,
@@ -1221,7 +1308,7 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
     ownerId,
   });
   controller.begin(scope);
-  const graphDir = inflightGraphDir(hostOptions, worktree);
+  const graphDir = !epic && inflightGraphDir(hostOptions, worktree);
   const inflight = graphDir ? { graphDir, worktree, dispatch_id: dispatch.dispatch_id, pid: process.pid } : null;
   let heartbeatError;
   const heartbeat = setInterval(() => {
@@ -1243,7 +1330,10 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
     } else controller.complete(scope.run_id);
     const location = boundaryStoreFor(hostScope, hostOptions);
     if (workflow !== 'investigation-research') {
-      if (Array.isArray(result)) result = result.map(entry => object(entry) ? { ...entry, boundary_store: location, run_id: scope.run_id,
+      if (Array.isArray(result)) result = result.map(entry => object(entry) ? { ...entry,
+        ...(epic && workflow === 'executors' && entry.status === 'committed' ? { artifact: { ...entry.artifact,
+          artifact_ref: entry.artifact_ref, artifact_digest: entry.artifact_digest } } : {}),
+        boundary_store: location, run_id: scope.run_id,
         run_store: path.join(storageDirectory({ ...hostOptions, scope: hostScope }), 'controller') } : entry);
       else if (object(result)) result = { ...result, boundary_store: location, run_id: scope.run_id,
         run_store: path.join(storageDirectory({ ...hostOptions, scope: hostScope }), 'controller') };
@@ -1263,6 +1353,7 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
 
 module.exports = Object.freeze({
   WORKFLOWS, REQUEST_SCHEMA, createClaudeDeliveryHost, runClaudeDeliveryCli, validateRequest, boundaryStoreFor,
+  consumeEpicAdmission,
   retryableVerificationFailure, verificationFailureContext, verificationFailureReason, scheduleVerificationRetry,
 });
 

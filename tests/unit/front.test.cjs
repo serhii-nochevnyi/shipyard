@@ -725,6 +725,21 @@ test('once the non-primary parent is in the epic the child is a merge again', ()
   assert.deepStrictEqual(f.actionable.merge, ['C']);
 });
 
+test('a renamed carrier releases the diamond only after its verified PR lands in the epic', () => {
+  const tickets = { ...dmTickets(), R: { phase: '01', branch: 'ticket/R', epic: 'epic/01-x' } };
+  const moved = 'ticket/R-renamed';
+  const repo = 'acme/work';
+  const state = dmState({ status: 'merged', merged_into: moved });
+  Object.assign(state.C, { matched_by: 'head', pr_binding: { ticket: 'C', repo, number: 3, branch: 'ticket/C' } });
+  state.R = { status: 'pr-open', matched_by: 'recorded', branch: 'ticket/R', pr_branch: moved, pr: 4,
+    head_sha: 'a'.repeat(40), pr_binding: { ticket: 'R', repo, number: 4, branch: moved }, checks: checks() };
+  assert.equal(computeFront(tickets, state, { autoMerge: true }).parent_of.C, 'R');
+  Object.assign(state.R, { status: 'merged', merged_into: 'epic/01-x' });
+  assert.deepStrictEqual(computeFront(tickets, state, { autoMerge: true }).actionable.merge, ['C']);
+  state.R.pr_binding.repo = 'foreign/work';
+  assert.deepStrictEqual(computeFront(tickets, state, { autoMerge: true }).actionable.merge, []);
+});
+
 suite('front — a parent that is still moving is a bucket, not work');
 
 // D4. The guard's `wait-parent` had no counterpart on the board, so a held child
@@ -3026,5 +3041,107 @@ test('formatFront prints the refusal before any bucket, and ahead of the behind-
   assert.ok(/^front: /.test(formatFront(clean)[0]), formatFront(clean)[0]);
 });
 
+
+test('epic view preserves membership, same-phase evidence, global capacity and controller parks', () => {
+  const scriptDir = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
+  const { bindEpic, createRunController } = require(path.join(scriptDir, 'run-controller.cjs'));
+  const { authenticateEpicBinding, readEpicView, dependencyDigest } = require(path.join(scriptDir, 'front.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scriptDir, 'phase-dependencies.cjs'));
+  const { createGraphRunStore } = require(path.join(scriptDir, 'run-store.cjs'));
+  const { digest: publicationDigest, publicationHead, readPublished } = require(path.join(scriptDir, 'wait-events.cjs'));
+  const { execFileSync } = require('node:child_process');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'front-epic-view-')));
+  const graphDir = path.join(root, '.planning', 'graph');
+  const original = os.userInfo;
+  try {
+    os.userInfo = () => ({ homedir: root });
+    execFileSync('git', ['-C', root, 'init', '-q']);
+    fs.mkdirSync(graphDir, { recursive: true });
+    const [ready, parked, child, parent, foreign, dispatched] =
+      ['T-55-01', 'T-55-02', 'T-55-03', 'T-55-04', 'T-56-01', 'T-56-02'];
+    const tickets = Object.fromEntries([ready, parked, child, parent, foreign, dispatched].map(id => [id, {
+      phase: Number(id.slice(2, 4)), branch: `ticket/${id}`, epic: `epic/${id.slice(2, 4)}`,
+    }]));
+    tickets[ready].declared_depends_on = [foreign];
+    tickets[child].declared_depends_on = [parent, foreign];
+    fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets }));
+    const controller = createRunController({ storeDir: path.join(graphDir, 'runs') });
+    const a = controller.beginEpic(bindEpic({ graphDir, phase: 55, membership: [ready, parked, child] }));
+    const b = controller.beginEpic(bindEpic({ graphDir, phase: 56 }));
+    controller.updateEpic(a.binding, cp => { cp.parks[parked] = { reason: 'needs a person' }; });
+    const projected = projectPhaseDependencies(tickets, new Set([a, b])).tickets;
+    const state = Object.fromEntries(Object.entries(projected).map(([id, ticket]) => [id, {
+      status: 'pending', ready: true, branch: ticket.branch,
+      dependency_mode: ticket.dependency_mode, dependency_epoch: ticket.dependency_epoch,
+      dependency_digest: dependencyDigest(ticket),
+    }]));
+    const head = 'c'.repeat(40);
+    for (const [id, pr] of [[child, 101], [parent, 102]]) Object.assign(state[id], {
+      status: 'pr-open', pr, repo: 'acme/widgets', head_sha: head, checks: checks(0, 1),
+    });
+    const observation = { tickets: Object.fromEntries(Object.entries(state).map(([id, row]) => [id, {
+        status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null,
+      }])), scheduling: { maxConcurrentAgents: 1, mergeWithoutCi: false, dispatched: {
+        [dispatched]: { role: 'executor', at: new Date().toISOString(), agent_id: 'b-agent' },
+      } } };
+    const store = createGraphRunStore(graphDir);
+    const files = ['delivery-state.json', 'delivery-front.json', 'delivery-state-meta.json'];
+    const write = payloads => files.forEach((file, i) => fs.writeFileSync(path.join(graphDir, file), payloads[i]));
+    const publish = generation => {
+      const stateBody = JSON.stringify(state);
+      const frontBody = JSON.stringify({ actionable: { execute: [foreign] }, waiting: {} });
+      const meta = { schema_version: 1, generation, generated_at: new Date().toISOString(),
+        observation_generation: generation, observation_projection: observation,
+        binding: { schema_version: 1, state_digest: publicationDigest(stateBody), front_digest: publicationDigest(frontBody),
+          observation_digest: publicationDigest(observation), observation_generation: generation } };
+      const payloads = [stateBody, frontBody, JSON.stringify(meta)];
+      write(payloads);
+      store.transact(facts => { facts.publication_head = publicationHead(graphDir); });
+      return payloads;
+    };
+    const firstPayloads = publish(1);
+    let published = readPublished({ graphDir });
+    const epicBinding = authenticateEpicBinding(graphDir, JSON.stringify(a.binding));
+    const read = (scope) => readEpicView({ graphDir, epicBinding, published, scope });
+    const first = read();
+    assert.equal(first.ok, true, first.reason);
+    assert.deepEqual(first.authorizedIds, [ready, parked, child]);
+    assert.deepEqual(first.observedIds, [ready, parked, child, parent]);
+    assert.deepEqual(first.front.actionable.execute, [ready]);
+    assert.deepEqual(first.front.parked.blocked, [parked]);
+    assert.equal(first.front.capacity.free, 0);
+    assert.deepEqual(first.waitTargets, [{ id: parent, pr: 102, repo: 'acme/widgets', head, via: [child] }]);
+    assert.deepEqual(read([child, parent, foreign]).authorizedIds, [child]);
+    const other = readEpicView({ graphDir, epicBinding: authenticateEpicBinding(graphDir, b.binding), published });
+    assert.deepEqual(other.front.actionable.execute, [foreign]);
+    assert.deepEqual(other.front.waiting.dispatched, [dispatched]);
+    state[foreign].status = 'merged';
+    observation.tickets[foreign].status = 'merged';
+    publish(2);
+    published = readPublished({ graphDir });
+    assert.equal(read().relevantDigest, first.relevantDigest);
+
+    const older = published;
+    assert.deepEqual(read([ready]).front.actionable.execute, [ready]);
+    state[ready].status = 'merged';
+    observation.tickets[ready].status = 'merged';
+    publish(3);
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready] }).front.fixpoint, true);
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready], published: older }).code, 'RESYNC_REQUIRED');
+    write(firstPayloads);
+    published = readPublished({ graphDir });
+    assert.equal(published.ok, true, 'the restored publication is internally coherent');
+    assert.equal(read([ready]).code, 'RESYNC_REQUIRED');
+    assert.equal(readEpicView({ graphDir, epicBinding, scope: [ready] }).code, 'RESYNC_REQUIRED');
+
+    state[child].dependency_epoch++;
+    publish(4);
+    published = readPublished({ graphDir });
+    assert.equal(read().code, 'RESYNC_REQUIRED');
+  } finally {
+    os.userInfo = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 done();

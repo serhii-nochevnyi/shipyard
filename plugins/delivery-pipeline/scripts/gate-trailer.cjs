@@ -68,7 +68,7 @@ const { spawnSync } = require('child_process');
 // against the script instead of against a copy of its usage.
 const USAGE = 'gate-trailer.cjs write <pr> [--repo owner/name] --arch-review conform '
   + '--drift-check <fresh|skipped> --degenerate-green <clean|N|skipped> [--checks green] '
-  + '[--base-tree <40-hex>]';
+  + '[--base-tree <40-hex>] [--graph <dir> --ticket <ticket> --duty <id>]';
 // The carry has its own usage because it has its own caller: `base-merge.cjs`,
 // which is the only thing in the conveyor that moves a head WITHOUT adding
 // content and therefore the only place a carry can be proved.
@@ -164,6 +164,12 @@ function gateWhy(gate, headSha) {
 
 const STATUS_CONTEXT = 'merge-gate';
 const STATUS_MAX = 140;
+
+function githubEnvironment() {
+  const env = { ...process.env, GH_HOST: 'github.com' };
+  delete env.GH_REPO;
+  return env;
+}
 const apiBase = (repo) => (repo ? `repos/${repo}` : 'repos/{owner}/{repo}');
 
 // @contract: a merge-gate status is a verdict about the sha it sits on, so head= is that sha.
@@ -179,7 +185,7 @@ function readGate({ repo, sha, body, cwd } = {}) {
   const head = normSha(sha);
   if (!head) return parseGate(body);
   const r = spawnSync('gh', ['api', `${apiBase(repo)}/commits/${head}/statuses`],
-    { encoding: 'utf8', ...(cwd ? { cwd } : {}) });
+    { encoding: 'utf8', env: githubEnvironment(), ...(cwd ? { cwd } : {}) });
   let rows = null;
   if (r.status === 0) {
     try { rows = JSON.parse(r.stdout); } catch { rows = null; }
@@ -189,19 +195,193 @@ function readGate({ repo, sha, body, cwd } = {}) {
   return newest ? gateFromStatus(newest, head) : parseGate(body);
 }
 
-function postGate({ repo, sha, description, cwd }) {
-  if (description.length > STATUS_MAX) {
-    return { ok: false, why: `the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}` };
+function recordArchitectureCompletion(epic, result, dispatchId) {
+  const member = epic.liveRepair();
+  if (result.verdict !== 'conform') return;
+  const { requireFact } = require('./base-merge.cjs');
+  requireFact(result.pr === member.pr && result.head === member.head_oid && TREE_SHA.test(result.base_tree)
+    && dispatchId === epic.dispatchId, 'the authenticated architecture result differs from the native duty');
+  epic.fence(['native'], entry => {
+    requireFact(entry.native_dispatch?.dispatch_id === dispatchId, 'the native architecture dispatch changed');
+    entry.native_dispatch.architecture_status = { dispatch_id: dispatchId, base_tree: result.base_tree };
+  });
+}
+
+function legacyGateAuthority({ cwd, graphDir, repo, pr, description }) {
+  const { bindEpic, bindRemotePrTarget, createRunController, legacyStatusIntent } = require('./run-controller.cjs');
+  const { livePull, requireFact } = require('./base-merge.cjs');
+  const controller = createRunController();
+  const live = livePull(cwd, repo, pr);
+  const subject = { repo, pr, branch: live.head.ref, base: live.base.ref, baseOid: live.base.sha };
+  const directory = require('./graph-dir.cjs').resolveGraphDir(graphDir ? ['--graph', graphDir] : [], cwd).dir;
+  const graph = JSON.parse(fs.readFileSync(path.join(directory, 'tickets.json'), 'utf8'));
+  const members = Object.entries(graph.tickets || {}).filter(([, row]) => row.branch === subject.branch
+    && (!row.repo || row.repo.toLowerCase() === repo));
+  const phases = [...new Set(members.length ? members.map(([, row]) => Number(row.phase))
+    : Object.values(graph.tickets || {}).filter(row => row.epic === subject.branch).map(row => Number(row.phase)))];
+  requireFact(members.length <= 1 && phases.length === 1 && Number.isSafeInteger(phases[0]),
+    'legacy architecture status requires a uniquely identified graph target');
+  const phase = phases[0];
+  const scope = bindEpic({ graphDir: directory, phase });
+  const target = bindRemotePrTarget({ repo, number: pr, branch: subject.branch, relatedBranches: [subject.base],
+    ...(members.length ? { ticket: members[0][0] } : {}) });
+  const revision = { repo, number: pr, head: live.head.sha, base: subject.base, baseOid: subject.baseOid };
+  let retryOf;
+  let intent = legacyStatusIntent(revision, description);
+  for (;;) {
+    const claim = controller.readEffect(scope, intent).claim;
+    if (claim?.status !== 'settled' || claim.settlement?.disposition !== 'not_applied'
+        || claim.operation.details.status_protocol !== 1 || !claim.settlement.evidence.restart) break;
+    retryOf = intent;
+    intent = legacyStatusIntent(revision, description, retryOf);
   }
-  const r = spawnSync('gh', ['api', `${apiBase(repo)}/statuses/${normSha(sha)}`, '-f', 'state=success',
-    '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`],
-  { encoding: 'utf8', ...(cwd ? { cwd } : {}) });
-  if (r.status !== 0) return { ok: false, why: (r.stderr || '').trim() || `exit ${r.status}` };
-  return { ok: true };
+  function check() {
+    const row = livePull(cwd, repo, pr);
+    requireFact(row.head.ref === subject.branch && row.head.sha === live.head.sha
+      && row.base.ref === subject.base && row.base.sha === subject.baseOid, 'live duty PR head or base changed');
+    const selected = controller.lookupReviewerTarget({ repo, number: pr, branch: subject.branch, head: live.head.sha,
+      base: subject.base, baseOid: subject.baseOid, title: row.title, body: row.body },
+    { owner: scope, id: intent, action: 'architecture-status' });
+    requireFact(selected.status === 'legacy', 'protected PR mutation requires its current member duty and graph');
+  }
+  check();
+  return { live, subject, controller, check, scope, target, intent, retryOf, directory, phase };
+}
+
+async function postLegacyGate({ authority, before, observe, description, cwd, args, verifyReview }) {
+  const { digest, runEffectCommand } = require('./run-controller.cjs');
+  const { requireFact } = require('./base-merge.cjs');
+  const { controller, scope, target, intent, retryOf, live, subject, directory, phase } = authority;
+  const head = live.head.sha;
+  const readClaim = () => controller.readEffect(scope, intent).claim;
+  const matches = row => row?.state === 'success' && row.description === description;
+  const hasId = row => Number.isSafeInteger(row?.id) && row.id > 0;
+  const recheck = () => { authority.check(); verifyReview(); };
+  let claim = readClaim();
+  if (!claim && matches(before)) return;
+  if (!claim) {
+    requireFact(!before || hasId(before), 'the prior merge-gate status has no exact identity');
+    const marker = `${intent}-${require('node:crypto').randomBytes(16).toString('hex')}`;
+    const targetUrl = `https://github.com/${subject.repo}/pull/${subject.pr}/commits/${head}?`
+      + new URLSearchParams({ shipyard_status: marker, base: subject.baseOid });
+    claim = controller.reserveEffect(scope, { intentId: intent, target, action: 'architecture-status',
+      head, base: subject.baseOid, details: { description, pr: subject.pr, repo: subject.repo, submitter_pid: process.pid,
+        baseline: before?.id ?? null, status_protocol: 1, target_url: targetUrl, ...(retryOf && { retry_of: retryOf }) } }).claim;
+  }
+  const details = claim.operation.details;
+  const targetUrl = details.target_url;
+  const matchesPinned = row => matches(row) && hasId(row) && row.target_url === targetUrl;
+  if (claim.status === 'settled') {
+    requireFact(claim.settlement?.disposition === 'applied' && (details.status_protocol === 1
+      ? matchesPinned(before) && before.id === claim.settlement.evidence.status_id
+      : matches(before)), 'the confirmed architecture status changed');
+    return;
+  }
+  requireFact(claim.status === 'linked' && details.status_protocol === 1 && typeof targetUrl === 'string',
+    'the prior legacy status attempt lacks exact runner custody');
+  const baseline = details.baseline;
+  if (!claim.runner?.submitted) {
+    requireFact((before?.id ?? null) === baseline, 'the current status differs from the reserved verdict baseline');
+    const grant = { graphDir: directory, phase, id: intent, action: 'architecture-status' };
+    await runEffectCommand('gh', [...args, '-f', `target_url=${targetUrl}`], {
+      cwd, env: githubEnvironment(), grant, authorize(group) {
+        recheck();
+        const latest = observe();
+        requireFact((latest?.id ?? null) === baseline, 'the status changed before submission');
+        controller.registerLegacyStatusRunner(scope, intent, digest(claim), group);
+        grant.runner = group;
+      },
+    });
+    claim = readClaim();
+  }
+  recheck();
+  const after = observe();
+  requireFact(matchesPinned(after) && after.id !== baseline, 'the live status does not confirm the requested verdict');
+  controller.settleLegacyStatus(scope, intent, digest(claim), after);
+}
+
+async function postGate({ authority, description, cwd, duty, review, verifyReview }) {
+  if (description.length > STATUS_MAX) {
+    throw new Error(`the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}`);
+  }
+  const { live, subject, owner, controller } = authority;
+  const { repo } = subject;
+  const head = live.head.sha;
+  const { effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
+  const { ghProbe, requireFact } = require('./base-merge.cjs');
+  const args = ['api', `repos/${repo}/statuses/${head}`, '-f', 'state=success',
+    '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`];
+  const targetUrl = `https://github.com/${repo}/pull/${subject.pr}/commits/${head}?`
+    + new URLSearchParams({ shipyard_review: review.dispatch_id, base: subject.baseOid });
+  const observe = () => {
+    const rows = JSON.parse(ghProbe(cwd, ['api', `repos/${repo}/commits/${head}/statuses`]));
+    requireFact(Array.isArray(rows) && rows.every(row => typeof row?.context === 'string'), 'current status evidence is unreadable');
+    return rows.find(row => row.context === STATUS_CONTEXT);
+  };
+  const matches = row => row?.state === 'success' && row.description === description && row.target_url === targetUrl;
+  const before = observe();
+  authority.check();
+  verifyReview();
+  if (!owner) {
+    return postLegacyGate({ authority, before, observe, description, cwd, args, verifyReview });
+  }
+  args.push('-f', `target_url=${targetUrl}`);
+
+  const attempt = { pr: subject.pr, repo, head, base: subject.base, base_oid: subject.baseOid, description,
+    dispatch_id: review.dispatch_id, target_url: targetUrl };
+  const eligible = (row, baseline) => matches(row) && Number.isSafeInteger(row.id) && row.id !== baseline;
+  let submit = false;
+  let baseline;
+  const change = fn => controller.updateEpic(owner, (checkpoint, epic) => {
+    requireFact(epic.mode === 'active' || epic.mode === 'legacy' && epic.restart?.stage === 'complete',
+      'the current owner cannot write this architecture status');
+    checkpoint.recovery.trailers ??= {};
+    const previous = checkpoint.recovery.trailers[duty];
+    requireFact(!previous || Object.keys(attempt).every(key => previous[key] === attempt[key]),
+      'this duty already names a different verdict or PR');
+    checkpoint.recovery.trailers[duty] = fn(previous);
+  });
+  change(previous => {
+    requireFact(!previous?.group || !effectProcessPresent(-previous.group), 'the prior verdict writer is still live');
+    requireFact(!previous?.pid || previous.pid === process.pid || !effectProcessPresent(previous.pid),
+      'the prior verdict runner is still live');
+    if (before) requireFact(Number.isSafeInteger(before.id), 'the prior merge-gate status has no exact identity');
+    baseline = previous ? previous.baseline : before?.id ?? null;
+    if (previous?.confirmed) {
+      requireFact(matches(before) && before.id === previous.status_id, 'the confirmed architecture status changed');
+      return previous;
+    }
+    if (previous && eligible(before, baseline)) return { ...attempt, baseline, confirmed: true, status_id: before.id };
+    requireFact((before?.id ?? null) === baseline, 'the current status differs from the reserved verdict baseline');
+    submit = true;
+    return { ...attempt, baseline, pid: process.pid };
+  });
+  if (submit) {
+    await runEffectCommand('gh', args, { cwd, env: githubEnvironment(), authorize(group) {
+      authority.check();
+      verifyReview();
+      const last = observe();
+      requireFact((last?.id ?? null) === baseline, 'the status changed before submission');
+      change(previous => {
+        requireFact(previous?.pid === process.pid && !previous?.group, 'the verdict runner changed');
+        return { ...previous, group };
+      });
+    } });
+  }
+  const after = observe();
+  requireFact(eligible(after, baseline), 'the live status does not confirm the requested verdict');
+  authority.check();
+  verifyReview();
+  change(previous => {
+    requireFact(!previous.confirmed || previous.status_id === after.id, 'the confirmed architecture status changed');
+    return { ...attempt, baseline, confirmed: true, status_id: after.id };
+  });
 }
 
 function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), graphDir, getPullRequest }) {
-  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(require('node:child_process').execFileSync('gh',
+  const { execFileSync } = require('node:child_process');
+  const execGitHub = (file, args, options) => execFileSync(file, args, { ...options, env: githubEnvironment() });
+  const read = () => getPullRequest ? getPullRequest({ pr, repo, worktree: worktreePath }) : JSON.parse(execGitHub('gh',
     ['pr', 'view', String(pr), ...(repo ? ['--repo', repo] : []), '--json', 'number,state,headRefName,headRefOid,baseRefName,baseRefOid'],
     { cwd: worktreePath, encoding: 'utf8', timeout: 30000, maxBuffer: 65536 }));
   const live = read();
@@ -209,7 +389,8 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
       || !TREE_SHA.test(live.baseRefOid || '') || typeof live.baseRefName !== 'string' || typeof live.headRefName !== 'string')
     throw new Error('live current review PR identity is incomplete');
   const target = require('./architecture-target.cjs');
-  const integrationBranch = target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+  const resolveTarget = () => target.resolveIntegrationBranch({ projectRoot: worktreePath, repo, exec: execGitHub });
+  const integrationBranch = resolveTarget();
   const architecture = target.architectureTarget({ base: live.baseRefName, integrationBranch });
   if (!architecture.required) return { architecture: { ...architecture, ready: true, pr, head: live.headRefOid } };
   const directory = graphDir || require('node:path').join(worktreePath, '.planning/graph');
@@ -232,7 +413,7 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
   const fields = ['number', 'state', 'headRefName', 'headRefOid', 'baseRefName', 'baseRefOid'];
   const unchanged = fields.every(field => after[field] === live[field])
     && JSON.stringify(before) === JSON.stringify(membership())
-    && integrationBranch === target.resolveIntegrationBranch({ projectRoot: worktreePath, repo });
+    && integrationBranch === resolveTarget();
   if (!unchanged) verdict = null;
   return { architecture: { ...architecture, ready: !!verdict, pr, head: live.headRefOid,
     base_commit: live.baseRefOid, verdict } };
@@ -241,6 +422,7 @@ function verifyCurrentReviews({ pr, repo = null, worktreePath = process.cwd(), g
 function verifyArchitectureTarget(input) { return verifyCurrentReviews(input).architecture; }
 
 module.exports = {
+  recordArchitectureCompletion,
   verifyArchitectureTarget,
   verifyCurrentReviews,
   USAGE, CARRY_USAGE, TREE_SHA, STATUS_CONTEXT, STATUS_MAX,
@@ -394,14 +576,14 @@ if (require.main === module) {
   if (!Number.isInteger(pr) || pr <= 0) die(`write needs a PR number\nusage: ${USAGE}`, 2);
 
   const given = parseFlags(
-    2, ['repo', 'arch-review', 'drift-check', 'degenerate-green', 'checks', 'base-tree'], USAGE
+    2, ['repo', 'arch-review', 'drift-check', 'degenerate-green', 'checks', 'base-tree', 'graph', 'ticket', 'duty'], USAGE
   );
   const flag = (name) => (given.has(name) ? given.get(name) : null);
 
   // Values are validated HERE, ahead of every `gh` call: a usage error must cost
   // no network round trip, and must never be discovered between reading the body
   // and writing it back.
-  const repo = flag('repo');
+  let repo = flag('repo');
   const repoArg = repo ? ['--repo', repo] : [];
   const archReview = flag('arch-review');
   if (!archReview) die(`--arch-review is required (the verdict IS the gate)\nusage: ${USAGE}`, 2);
@@ -436,7 +618,8 @@ if (require.main === module) {
   // The live PR: the body to rewrite and the head the verdict is about. A head
   // the writer cannot read is fatal — writing a head-less trailer would have
   // this script manufacture the very legacy shape the readers fail closed on.
-  const view = spawnSync('gh', ['pr', 'view', String(pr), ...repoArg, '--json', 'body,headRefOid,headRefName,baseRefName,baseRefOid,number,state'], { encoding: 'utf8' });
+  const view = spawnSync('gh', ['pr', 'view', String(pr), ...repoArg, '--json', 'body,headRefOid,headRefName,baseRefName,baseRefOid,number,state'],
+    { encoding: 'utf8', env: githubEnvironment() });
   if (view.status !== 0) {
     die(`gh pr view ${pr} failed: ${(view.stderr || '').trim() || `exit ${view.status}`}`);
   }
@@ -446,7 +629,7 @@ if (require.main === module) {
   if (!head) die(`PR #${pr} reports no headRefOid — refusing to write a trailer that names no diff`);
 
   let architecture;
-  try { architecture = verifyArchitectureTarget({ pr, repo }); }
+  try { architecture = verifyArchitectureTarget({ pr, repo, graphDir: flag('graph') || undefined }); }
   catch (error) { die(error.message); }
   if (!architecture.required) {
     console.log(JSON.stringify(architecture));
@@ -474,15 +657,40 @@ if (require.main === module) {
   const description = `arch-review=${archReview}, drift-check=${driftCheck}, `
     + `degenerate-green=${degenerateGreen}, checks=${checks}`
     + (baseTree ? `, base_tree=${normSha(baseTree)}` : '');
-  let finalReview;
-  try { finalReview = verifyArchitectureTarget({ pr, repo }); } catch (error) { die(error.message); }
-  if (!finalReview.required || !finalReview.ready || finalReview.head !== head
-      || finalReview.base_commit !== live.baseRefOid || finalReview.target !== live.baseRefName)
-    die('current architecture subject changed before admission; obtain a fresh current review');
-  const posted = postGate({ repo, sha: head, description });
-  if (!posted.ok) die(`could not record the ${STATUS_CONTEXT} status on ${shortSha(head)}: ${posted.why}`);
-
-  console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
+  const { dutyContext, ghProbe, gitProbe, requireFact } = require('./base-merge.cjs');
+  const review = architecture.verdict;
+  const architectureRepo = repo;
+  const verifyReview = () => {
+    const current = verifyArchitectureTarget({ pr, repo: architectureRepo, graphDir: flag('graph') || undefined });
+    requireFact(review?.authenticated === true && typeof review.dispatch_id === 'string'
+      && current.required && current.ready && current.verdict?.dispatch_id === review.dispatch_id
+      && current.head === head && current.base_commit === live.baseRefOid && current.target === live.baseRefName,
+    'current authenticated architecture review changed before publication');
+  };
+  let authority;
+  try {
+    if (!repo) repo = JSON.parse(ghProbe(process.cwd(), ['repo', 'view', '--json', 'nameWithOwner'])).nameWithOwner;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw new Error('the actual GitHub repository is unknown');
+    repo = repo.toLowerCase();
+    verifyReview();
+    if (baseTree) {
+      const mergeBase = gitProbe(process.cwd(), ['merge-base', live.baseRefOid, head]).trim();
+      requireFact(gitProbe(process.cwd(), ['rev-parse', `${mergeBase}^{tree}`]).trim() === normSha(baseTree),
+        'the supplied base tree differs from the authenticated architecture review');
+    }
+    const cwd = process.cwd();
+    const graphDir = flag('graph');
+    const duty = flag('duty');
+    authority = !duty && !process.env.SHIPYARD_EPIC_BINDING
+      ? legacyGateAuthority({ cwd, graphDir, repo, pr, description })
+      : dutyContext({ cwd, graphDir, repo, pr, ticket: flag('ticket'), duty, kinds: new Set(['arch-review']), head,
+        architecture: { dispatch_id: review.dispatch_id, base_tree: baseTree && normSha(baseTree) } });
+  } catch (error) { die(error.message); }
+  if (authority.live.head.sha !== head || authority.live.base.ref !== live.baseRefName
+      || authority.live.base.sha !== live.baseRefOid) die('the verified verdict target changed');
+  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), review, verifyReview }).then(() => {
+    console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
+  }).catch(error => die(error.message));
 
   // @contract: Historical carry proofs cannot authorize a new integration head.
   function runCarry() {

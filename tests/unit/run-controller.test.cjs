@@ -6,7 +6,127 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const scope = require('../../plugins/delivery-pipeline/scripts/run-scope.cjs');
-const { createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const controllerScript = require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
+const { bindEpic, bindEffectTarget, createRunController, effectProcessPresent } = require(controllerScript);
+
+test('a detached effect deadline survives loss of its dispatcher', { timeout: 10000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { setTimeout: delay } = require('node:timers/promises');
+  const root = tempDir();
+  const ready = path.join(root, 'started');
+  const command = `require('node:fs').writeFileSync(${JSON.stringify(ready)}, String(process.pid)); setInterval(() => {}, 1000);`;
+  const parent = spawn(process.execPath, ['-e', `
+    const { runEffectCommand } = require(${JSON.stringify(controllerScript)});
+    runEffectCommand(process.execPath, ['-e', ${JSON.stringify(command)}], {
+      deadline: Date.now() + 2000,
+      authorize(group) { console.log(group); },
+    }).then(console.log, error => { console.error(error.message); process.exitCode = 1; });
+  `], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let group;
+  t.after(() => {
+    parent.kill('SIGKILL');
+    if (group && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const exited = once(parent, 'exit');
+  const readline = require('node:readline').createInterface({ input: parent.stdout });
+  [group] = (await once(readline, 'line')).map(Number);
+  assert.ok(group > 1);
+  const startedBy = Date.now() + 1500;
+  while (!fs.existsSync(ready) && Date.now() < startedBy) await delay(10);
+  assert.ok(fs.existsSync(ready));
+  assert.ok(effectProcessPresent(Number(fs.readFileSync(ready, 'utf8'))));
+  parent.kill('SIGKILL');
+  assert.deepEqual(await exited, [null, 'SIGKILL']);
+  const end = Date.now() + 4000;
+  while (effectProcessPresent(-group) && Date.now() < end) await delay(20);
+  assert.equal(effectProcessPresent(-group), false);
+});
+
+test('a detached effect accounts for descendants after the direct command exits', { timeout: 15000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const { createInterface } = require('node:readline');
+  const { setTimeout: delay } = require('node:timers/promises');
+  for (const dispatcherLost of [false, true]) {
+    await t.test(dispatcherLost ? 'deadline after dispatcher loss' : 'normal completion', async t => {
+      const root = tempDir();
+      const ready = path.join(root, 'started');
+      const release = path.join(root, 'release');
+      const descendant = `
+        const fs = require('node:fs');
+        setInterval(() => { if (fs.existsSync(${JSON.stringify(release)})) process.exit(0); }, 10);
+        setTimeout(() => process.exit(0), 8000);
+      `;
+      const command = `
+        const fs = require('node:fs');
+        const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}],
+          { stdio: 'ignore' });
+        const ready = ${JSON.stringify(ready)};
+        fs.writeFileSync(ready + '.tmp', JSON.stringify({ commandPid: process.pid, descendantPid: child.pid }));
+        fs.renameSync(ready + '.tmp', ready);
+        child.unref();
+        console.log('command output');
+      `;
+      const parent = spawn(process.execPath, ['-e', `
+        const { runEffectCommand } = require(${JSON.stringify(controllerScript)});
+        const deadline = Date.now() + 3000;
+        runEffectCommand(process.execPath, ['-e', ${JSON.stringify(command)}], {
+          deadline,
+          authorize(group) { console.log(JSON.stringify({ group, deadline })); },
+        }).then(output => process.stdout.write(output), error => {
+          console.error(error.message);
+          process.exitCode = 1;
+        });
+      `], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let group;
+      t.after(() => {
+        parent.kill('SIGKILL');
+        try {
+          if (Number.isSafeInteger(group) && group > 1 && effectProcessPresent(-group)) process.kill(-group, 'SIGKILL');
+        } catch (error) {
+          if (error.code !== 'ESRCH') throw error;
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
+      const closed = once(parent, 'close');
+      let stdout = '';
+      let stderr = '';
+      parent.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+      parent.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+      const [registration] = await once(createInterface({ input: parent.stdout }), 'line');
+      const { group: registeredGroup, deadline } = JSON.parse(registration);
+      assert.ok(Number.isSafeInteger(registeredGroup) && registeredGroup > 1);
+      group = registeredGroup;
+
+      while (!fs.existsSync(ready) && Date.now() < deadline - 500) await delay(10);
+      assert.ok(fs.existsSync(ready));
+      const { commandPid, descendantPid } = JSON.parse(fs.readFileSync(ready, 'utf8'));
+      while (effectProcessPresent(commandPid) && Date.now() < deadline - 500) await delay(10);
+      assert.equal(effectProcessPresent(commandPid), false);
+      assert.ok(effectProcessPresent(descendantPid));
+      assert.ok(effectProcessPresent(-group));
+      assert.ok(Date.now() < deadline);
+
+      if (dispatcherLost) {
+        assert.ok(parent.kill('SIGKILL'));
+        assert.deepEqual(await closed, [null, 'SIGKILL']);
+        while (effectProcessPresent(-group) && Date.now() < deadline + 1500) await delay(20);
+        assert.equal(effectProcessPresent(-group), false);
+        assert.equal(effectProcessPresent(descendantPid), false);
+      } else {
+        const waiting = await Promise.race([closed.then(() => false), delay(100, true)]);
+        assert.ok(waiting, 'the dispatcher returned while the descendant was live');
+        fs.writeFileSync(release, '');
+        assert.deepEqual(await closed, [0, null], stderr);
+        assert.equal(stdout, registration + '\ncommand output\n');
+        assert.equal(effectProcessPresent(-group), false);
+      }
+    });
+  }
+});
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-run-controller-'));
@@ -182,4 +302,309 @@ test('an exhausted retry remains technical state and cannot wake without force',
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+function epicFixture(t, graphs) {
+  const { execFileSync } = require('node:child_process');
+  const root = tempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  const worktree = path.join(root, 'repo');
+  fs.mkdirSync(worktree);
+  const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { stdio: 'pipe' });
+  git('init', '-q');
+  git('remote', 'add', 'origin', 'git@github.com:Shipyard/Example.git');
+  const dirs = graphs.map((rows, index) => {
+    const dir = path.join(worktree, 'graph-' + index);
+    fs.mkdirSync(dir);
+    const tickets = Object.fromEntries(rows.map(([ticket, branch, phase = 55]) => [ticket, { branch, phase }]));
+    fs.writeFileSync(path.join(dir, 'tickets.json'), JSON.stringify({ tickets }));
+    return dir;
+  });
+  return { root, worktree, dirs };
+}
+
+function epicProof({ owner }) {
+  return { owner_quiescent: true, local_effects_accounted: true, lease_id: owner.lease_id,
+    epoch: owner.epoch, evidence: { supervised_process_and_children: 'quiescent' } };
+}
+
+test('merge handoff read requires the current epic owner and a verified checkpoint', (t) => {
+  const { dirs } = epicFixture(t, [[['T-55-01', 'ticket/one']]]);
+  const scope = bindEpic({ graphDir: dirs[0], phase: 55 });
+  let now = 100;
+  const controller = createRunController({ now: () => now, leaseTtlMs: 10 });
+  const epic = controller.beginEpic(scope);
+  assert.equal(controller.readMergeHandoff(epic.binding, 'T-55-01'), null);
+  controller.updateEpic(epic.binding, cp => {
+    cp.handoff['T-55-01'] = { status: 'pending', target: 'epic/55' };
+  });
+  assert.equal(controller.readMergeHandoff(epic.binding, 'T-55-01'), null);
+  now += 11;
+  assert.throws(() => controller.readMergeHandoff(epic.binding, 'T-55-01'), { code: 'LEASE_EXPIRED' });
+});
+
+async function raceEpicProcesses(t, root, entries, worker) {
+  const { spawn } = require('node:child_process');
+  const script = `
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const [modulePath, root, entry, slot] = process.argv.slice(1);
+    os.userInfo = () => ({ homedir: root });
+    function barrier() {
+      fs.writeFileSync(root + '/ready-' + slot, '');
+      const delay = new Int32Array(new SharedArrayBuffer(4));
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(root + '/go')) {
+        if (Date.now() > deadline) throw new Error('barrier timed out');
+        Atomics.wait(delay, 0, 0, 10);
+      }
+    }
+    (${worker.toString()})(require(modulePath), JSON.parse(entry), barrier);
+  `;
+  const children = entries.map((entry, index) => {
+    const child = spawn(process.execPath, ['-e', script,
+      require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs'), root, JSON.stringify(entry), String(index)]);
+    t.after(() => child.kill());
+    return new Promise((resolve) => {
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr }));
+    });
+  });
+  let aborted = false;
+  const ready = async () => {
+    const deadline = Date.now() + 10000;
+    while (!entries.every((_entry, index) => fs.existsSync(path.join(root, 'ready-' + index)))) {
+      if (aborted) return;
+      if (Date.now() > deadline) assert.fail('racer barrier timed out');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  await Promise.race([ready(), ...children.map(result => result.then(outcome => {
+    assert.fail('racer exited before the barrier: ' + outcome.stderr);
+  }))]).catch(error => {
+    aborted = true;
+    fs.writeFileSync(path.join(root, 'go'), '');
+    throw error;
+  });
+  fs.writeFileSync(path.join(root, 'go'), '');
+  const results = await Promise.all(children);
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  return results.map(result => result.stdout);
+}
+
+test('merge handoff admits one child retarget across roots and reopens its unlinked reservation', { timeout: 15000 }, async t => {
+  const { root, dirs, worktree } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
+  const entries = dirs.map((graphDir, index) => ({ graphDir, worktree, ticket: `T-55-0${index + 1}`,
+    branch: index ? 'ticket/two' : 'ticket/one', intentId: `retarget-${index}` }));
+  const outcomes = (await raceEpicProcesses(t, root, entries, ({ bindEpic, bindEffectTarget, createRunController }, entry, barrier) => {
+    const ctl = createRunController();
+    const epic = ctl.beginEpic(bindEpic({ graphDir: entry.graphDir, phase: 55 }));
+    const target = bindEffectTarget({ worktree: entry.worktree, ticket: entry.ticket, branch: entry.branch, pr: 91 });
+    barrier();
+    try {
+      ctl.reserveEffect(epic.binding, { intentId: entry.intentId, target, action: 'retarget', head: 'head', base: 'former' });
+      console.log(JSON.stringify({ binding: epic.binding, intentId: entry.intentId }));
+    } catch (error) {
+      if (error.code !== 'EFFECT_HELD') throw error;
+      console.log('null');
+    }
+  })).map(JSON.parse);
+  assert.equal(outcomes.filter(Boolean).length, 1);
+  const winner = outcomes.find(Boolean);
+  const reopened = createRunController();
+  const binding = reopened.attachEpic(winner.binding.graph_dir, winner.binding);
+  assert.equal(reopened.readEffect(binding, winner.intentId).claim.status, 'reserved');
+  assert.equal(reopened.linkEffect(binding, winner.intentId, { resumeReserved: true }).granted, true);
+  assert.equal(reopened.linkEffect(binding, winner.intentId, { resumeReserved: true }).granted, false);
+});
+
+test('epic owner race through graph aliases has one real process winner', { timeout: 15000 }, async (t) => {
+  const { root, dirs } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
+  const alias = path.join(root, 'alias');
+  fs.symlinkSync(dirs[0], alias);
+  const results = await raceEpicProcesses(t, root, [{ graphDir: dirs[0], phase: '55' }, { graphDir: alias, phase: '055' }],
+    ({ bindEpic, createRunController }, selector, barrier) => {
+      const scope = bindEpic(selector);
+      const controller = createRunController({ now: () => 1000 });
+      barrier();
+      try { controller.beginEpic(scope); console.log('acquired'); }
+      catch (error) {
+        if (error.code !== 'EPIC_LEASE_HELD') throw error;
+        console.log(error.code);
+      }
+    });
+  assert.deepEqual(results.sort(), ['EPIC_LEASE_HELD', 'acquired']);
+  const controller = createRunController({ now: () => 1000 });
+  assert.equal(controller.beginEpic(bindEpic({ graphDir: dirs[1], phase: 55 })).mode, 'active');
+  assert.throws(() => createRunController({ storeDir: path.join(root, 'alternate') })
+    .beginEpic(bindEpic({ graphDir: dirs[0], phase: 55 })), { code: 'EPIC_STORE_MISMATCH' });
+});
+
+test('epic takeover needs positive evidence and preserves scoped checkpoint and historical ticket runs', (t) => {
+  const { dirs } = epicFixture(t, [[['T-55-01', 'ticket/one'], ['T-55-02', 'ticket/two'], ['T-56-01', 'ticket/three', 56]]]);
+  const grant = bindEpic({ graphDir: dirs[0], phase: 55, membership: ['T-55-01'] });
+  const broad = bindEpic({ graphDir: dirs[0], phase: 55 });
+  const storeDir = path.join(dirs[0], 'runs');
+  let now = 1000;
+  let proof = null;
+  const first = createRunController({ storeDir, ownerId: 'original', now: () => now, leaseTtlMs: 10 });
+  const successor = createRunController({ storeDir, ownerId: 'next', now: () => now, leaseTtlMs: 10,
+    reconcileEpic: snapshot => snapshot.reason === 'takeover' && proof && epicProof(snapshot) });
+  const ticket = makeRun('original', 'historical-receipt');
+  const receipt = first.begin(ticket);
+  const ticketCheckpoint = first.checkpoint(ticket.run_id, { checkpoint_id: 'ticket-checkpoint' });
+  assert.equal(first.readEpic(grant).mode, 'legacy');
+  assert.throws(() => first.beginEpic(receipt.run), { code: 'EPIC_BINDING_REQUIRED' });
+  const acquired = first.beginEpic(grant);
+  assert.throws(() => first.updateEpic(first.readEpic(grant), () => {}), { code: 'EPIC_OWNER_REQUIRED' });
+  assert.throws(() => first.updateEpic(JSON.parse(JSON.stringify(acquired.binding)), () => {}), { code: 'EPIC_OWNER_REQUIRED' });
+  first.updateEpic(acquired.binding, checkpoint => {
+    checkpoint.parks['T-55-01'] = { reason: 'ci' };
+    checkpoint.wait = { cursor: 9 };
+    checkpoint.successor = { claim_id: 'prepared' };
+  });
+  assert.throws(() => first.updateEpic(acquired.binding, checkpoint => {
+    checkpoint.parks['T-56-01'] = { reason: 'foreign' };
+  }), { code: 'EPIC_MEMBERSHIP_MISMATCH' });
+  now = 1011;
+  assert.throws(() => successor.beginEpic(grant), { code: 'EPIC_RECONCILIATION_REQUIRED' });
+  proof = true;
+  const recovered = successor.beginEpic(broad);
+  assert.equal(recovered.owner.epoch, acquired.owner.epoch + 1);
+  assert.deepEqual(recovered.membership, ['T-55-01']);
+  assert.deepEqual(recovered.checkpoint.parks, { 'T-55-01': { reason: 'ci' } });
+  assert.deepEqual(recovered.checkpoint.wait, { cursor: 9 });
+  assert.deepEqual(recovered.checkpoint.successor, { claim_id: 'prepared' });
+  assert.throws(() => first.updateEpic(acquired.binding, () => assert.fail('late callback ran')), { code: 'SESSION_FENCED' });
+  assert.deepEqual(successor.status(ticket.run_id).checkpoint, ticketCheckpoint.status.checkpoint);
+  first.acknowledge(ticket.run_id, { successor_id: 'ticket-successor' });
+  assert.deepEqual(successor.readEpic(grant).checkpoint, recovered.checkpoint);
+});
+
+test('repository intent reservations survive an interrupted link and block changed PR fingerprints', (t) => {
+  const { dirs, worktree } = epicFixture(t, [
+    [['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']],
+  ]);
+  const scopeA = bindEpic({ graphDir: dirs[0], phase: 55 });
+  const scopeB = bindEpic({ graphDir: dirs[1], phase: 55 });
+  let now = 1000;
+  const first = createRunController({ now: () => now, leaseTtlMs: 10 });
+  const second = createRunController({ now: () => 1000 });
+  const a = first.beginEpic(scopeA);
+  const b = second.beginEpic(scopeB);
+  const targetA = bindEffectTarget({ worktree, ticket: 'T-55-01', branch: 'ticket/one', pr: 7 });
+  const targetB = bindEffectTarget({ worktree, ticket: 'T-55-02', branch: 'refs/heads/ticket/two', pr: '007' });
+  const intentA = { intentId: 'merge-a', target: targetA, action: 'merge', head: 'a', base: 'main' };
+  const intentB = { intentId: 'merge-b', target: targetB, action: 'retarget', head: 'changed', base: 'releases' };
+  assert.equal(first.reserveEffect(a.binding, intentA).created, true);
+  assert.equal(first.readEffect(scopeA, 'merge-a').local.status, 'prepared');
+  assert.throws(() => second.reserveEffect(b.binding, intentB), { code: 'EFFECT_HELD' });
+  const disjoint = { ...intentB, intentId: 'dispatch-b', action: 'dispatch',
+    target: bindEffectTarget({ worktree, ticket: 'T-55-02', branch: 'ticket/two' }) };
+  assert.equal(second.reserveEffect(b.binding, disjoint).created, true);
+  assert.equal(second.linkEffect(b.binding, disjoint.intentId).granted, true);
+  assert.equal(second.linkEffect(b.binding, disjoint.intentId).granted, false);
+  now = 1011;
+  let observation = null;
+  const recovery = createRunController({ now: () => now,
+    reconcileEpic: epicProof,
+    observeEffect: () => observation });
+  const recovered = recovery.beginEpic(scopeA);
+  assert.equal(recovery.readEffect(scopeA, 'merge-a').claim.status, 'reserved');
+  assert.throws(() => first.reserveEffect(a.binding, intentA), { code: 'SESSION_FENCED' });
+  assert.throws(() => first.linkEffect(a.binding, 'merge-a'), { code: 'SESSION_FENCED' });
+  assert.equal(recovery.reserveEffect(recovered.binding, intentA).created, false);
+  assert.equal(recovery.linkEffect(recovered.binding, 'merge-a').granted, false);
+  assert.throws(() => recovery.settleEffect(recovered.binding, 'merge-a'), { code: 'EFFECT_RECONCILIATION_REQUIRED' });
+  observation = { owner_quiescent: true, disposition: 'applied', evidence: { landed: 'commit-id' } };
+  assert.equal(recovery.settleEffect(recovered.binding, 'merge-a').claim.status, 'settled');
+  assert.equal(recovery.readEffect(scopeA, 'merge-a').local.status, 'settled');
+});
+
+test('draining and rollback serialize legacy target admission and preserve disjoint work', (t) => {
+  const { dirs, worktree } = epicFixture(t, [
+    [['T-55-01', 'ticket/one']],
+    [['T-55-09', 'refs/remotes/origin/ticket/one'], ['T-55-10', 'ticket/disjoint']],
+    [['T-55-01', 'ticket/ticket-alias']],
+  ]);
+  const [scopeA, legacy, alias] = dirs.map(graphDir => bindEpic({ graphDir, phase: 55 }));
+  const ctl = createRunController({ now: () => 1000, reconcileEpic: epicProof,
+    observeEffect: ({ claim }) => ({ owner_quiescent: true, disposition: 'applied', evidence: { receipt: claim.intent_id } }) });
+  const target = (ticket, branch, pr) => bindEffectTarget({ worktree, ticket, branch, pr });
+  const legacyAlias = target('T-55-09', 'origin/ticket/one', 19);
+  const active = target('T-55-01', 'ticket/one', 19);
+  const sameTicket = target('T-55-01', 'ticket/ticket-alias');
+  const disjoint = target('T-55-10', 'ticket/disjoint');
+  const request = (intentId, observed) => ({ intentId, action: 'dispatch', head: 'head', base: 'base', target: observed });
+
+  assert.equal(ctl.reserveEffect(legacy, request('already-running', legacyAlias)).created, true);
+  const epic = ctl.beginEpic(scopeA, { targets: [active] });
+  assert.equal(epic.mode, 'draining');
+  assert.equal(ctl.lookupProtectedTarget(legacyAlias).protection.mode, 'draining');
+  assert.throws(() => ctl.reserveEffect(legacy, request('new-legacy', legacyAlias)), { code: 'EFFECT_HELD' });
+  assert.throws(() => ctl.reserveEffect(alias, request('same-ticket', sameTicket)), { code: 'EFFECT_HELD' });
+  assert.throws(() => ctl.setEpicMode(epic.binding, 'active'), { code: 'EFFECT_HELD' });
+  assert.equal(ctl.reserveEffect(legacy, request('disjoint', disjoint)).created, true);
+  assert.equal(ctl.settleEffect(legacy, 'already-running').claim.status, 'settled');
+  assert.equal(ctl.setEpicMode(epic.binding, 'active').mode, 'active');
+  assert.equal(ctl.lookupProtectedTarget(bindEffectTarget({ worktree, pr: 19 })).status, 'protected');
+  assert.equal(ctl.lookupProtectedTarget(bindEffectTarget({ worktree, pr: 20 })).status, 'hold');
+  assert.equal(ctl.lookupProtectedTarget(disjoint).status, 'legacy');
+  assert.equal(ctl.lookupProtectedTarget(bindEffectTarget({ worktree, ref: 'refs/heads/ticket/disjoint' })).status, 'legacy');
+
+  assert.equal(ctl.reserveEffect(epic.binding, request('launch', active)).created, true);
+  assert.equal(ctl.linkEffect(epic.binding, 'launch').granted, true);
+  assert.equal(ctl.setEpicMode(epic.binding, 'rollback').mode, 'rollback');
+  assert.equal(ctl.lookupProtectedTarget(legacyAlias).protection.mode, 'rollback');
+  assert.throws(() => ctl.reserveEffect(legacy, request('during-rollback', legacyAlias)), { code: 'EFFECT_HELD' });
+  assert.throws(() => ctl.setEpicMode(epic.binding, 'legacy'), { code: 'EFFECT_HELD' });
+  assert.equal(ctl.settleEffect(epic.binding, 'launch').claim.status, 'settled');
+  assert.equal(ctl.setEpicMode(epic.binding, 'legacy').mode, 'legacy');
+  assert.equal(ctl.reserveEffect(legacy, request('after-rollback', legacyAlias)).created, true);
+});
+
+test('merge handoff deduplicates PR mutations across checkouts and origin spellings', { timeout: 15000 }, async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const { root, dirs, worktree } = epicFixture(t, [[['T-55-01', 'ticket/one']], [['T-55-02', 'ticket/two']]]);
+  const other = path.join(root, 'other');
+  fs.mkdirSync(other);
+  execFileSync('git', ['-C', other, 'init', '-q']);
+  execFileSync('git', ['-C', other, 'remote', 'add', 'origin', 'https://github.com/shipyard/example']);
+  const otherGraph = path.join(other, 'graph');
+  fs.renameSync(dirs[1], otherGraph);
+  const entries = [
+    { graphDir: dirs[0], worktree, ticket: 'T-55-01', branch: 'ticket/one', intentId: 'first' },
+    { graphDir: otherGraph, worktree: other, ticket: 'T-55-02', branch: 'ticket/two', intentId: 'second' },
+  ];
+  const results = await raceEpicProcesses(t, root, entries,
+    ({ bindEpic, bindEffectTarget, createRunController }, { graphDir, intentId, ...facts }, barrier) => {
+      const ctl = createRunController();
+      const epic = ctl.beginEpic(bindEpic({ graphDir, phase: 55 }));
+      const target = bindEffectTarget({ ...facts, pr: 99 });
+      barrier();
+      try {
+        const reservation = ctl.reserveEffect(epic.binding, { intentId, target, action: 'merge', head: 'head', base: 'base' });
+        if (!reservation.created) throw new Error('expected a fresh shared reservation');
+        console.log(JSON.stringify(epic.binding));
+      } catch (error) {
+        if (error.code !== 'EFFECT_HELD') throw error;
+        console.log(error.code);
+      }
+    });
+  assert.equal(results.filter(result => result === 'EFFECT_HELD').length, 1);
+  const ctl = createRunController();
+  const scopes = entries.map(({ graphDir }) => bindEpic({ graphDir, phase: 55 }));
+  assert.notEqual(ctl.readEpic(scopes[0]).identity.repository, ctl.readEpic(scopes[1]).identity.repository);
+  const winner = results.findIndex(result => result !== 'EFFECT_HELD');
+  const interrupted = ctl.readEffect(scopes[winner], entries[winner].intentId);
+  assert.equal(interrupted.local.status, 'prepared');
+  assert.equal(interrupted.claim.status, 'reserved');
+  const reopened = ctl.attachEpic(entries[winner].graphDir, JSON.parse(results[winner]));
+  assert.equal(ctl.linkEffect(reopened, entries[winner].intentId, { resumeReserved: true }).granted, true);
+  assert.equal(ctl.linkEffect(reopened, entries[winner].intentId, { resumeReserved: true }).granted, false);
+  assert.throws(() => bindEffectTarget({ worktree, ticket: 'T-55-01', branch: 'ticket/one', ref: 'refs/heads/other' }),
+    { code: 'EFFECT_TARGET_UNKNOWN' });
 });

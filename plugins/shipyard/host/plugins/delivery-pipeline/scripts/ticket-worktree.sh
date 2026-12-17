@@ -39,63 +39,26 @@ ticket="${2:-}"
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || { echo "not inside a git repository" >&2; exit 1; }
 repo_name="$(basename "$repo_root")"
 wt_base="${SHIPYARD_WORKTREE_ROOT:-$(dirname "$repo_root")/.wt-${repo_name}}"
-reachability_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/run-reachability.cjs"
-diamond_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/diamond-parents.cjs"
-scratch_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/conveyor-scratch.cjs"
-ticket_base_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/ticket-base.cjs"
+scripts_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+reachability_script="$scripts_dir/run-reachability.cjs"
+diamond_script="$scripts_dir/diamond-parents.cjs"
+scratch_script="$scripts_dir/conveyor-scratch.cjs"
+ticket_base_script="$scripts_dir/ticket-base.cjs"
+guard_script="$scripts_dir/lock.cjs"
 
-# Serialize everything that writes to the SHARED .git. `git worktree add` and
-# branch creation both take index.lock, and since the PR sentinel guards open PRs
-# CONCURRENTLY with the main loop creating new worktrees, two of them can collide
-# on it. mkdir is atomic on every POSIX filesystem; a holder older than the TTL is
-# presumed dead, so a killed run cannot wedge the next one forever.
-git_dir="$(git -C "$repo_root" rev-parse --git-common-dir)"
-[[ "$git_dir" = /* ]] || git_dir="$repo_root/$git_dir"
-git_lock="$git_dir/shipyard-git.lock"
+git_guard() { node "$guard_script" "$1" "$repo_root" "$$" "${@:2}"; }
 
-# `stat` disagrees about `-f` across platforms, and the disagreement is NOT a
-# clean failure: BSD/macOS reads it as the FORMAT flag, GNU reads it as
-# --file-system, so on Linux `stat -f %m <dir>` fails on the operand `%m` and
-# STILL prints the filesystem report for <dir> — to STDOUT. Chaining the two
-# spellings with `||` therefore concatenates that report onto the real answer,
-# and the caller's arithmetic then evaluates the word `File` from `File: "<dir>"`
-# as a variable: "File: unbound variable" under `set -u`, which killed the whole
-# run the first time anything ever contended this lock. So each spelling is tried
-# in isolation and only an all-digits answer is accepted; an unreadable mtime is
-# reported as such (non-zero) rather than smuggled through as 0.
-lock_mtime() {
-  local out
-  if out="$(stat -c %Y "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    printf '%s' "$out"; return 0
-  fi
-  if out="$(stat -f %m "$1" 2>/dev/null)" && [[ "$out" =~ ^[0-9]+$ ]]; then
-    printf '%s' "$out"; return 0
-  fi
-  return 1
-}
-
-acquire_git_lock() {
-  local ttl=120 waited=0 mtime
-  while ! mkdir "$git_lock" 2>/dev/null; do
-    # Stealing the lock is a mutation (`rm -rf`) on another process's state, so it
-    # needs positive evidence that the holder is gone: an mtime we could actually
-    # READ, older than the TTL. An unreadable one used to come back as 0 — epoch,
-    # which reads as "ancient" — and would force-remove a live holder's lock.
-    # Unknown means keep waiting; the 60s ceiling below is the bounded way out.
-    if [[ -d "$git_lock" ]] && mtime="$(lock_mtime "$git_lock")" \
-       && (( $(date +%s) - mtime > ttl )); then
-      rm -rf "$git_lock"
-      continue
+case "$cmd" in
+  create|remove|cleanup|gc)
+    if [[ -z "${SHIPYARD_GIT_GUARD_KEY:-}" ]]; then
+      exec node "$guard_script" git-run "$repo_root" ticket-worktree "$@"
     fi
-    sleep 0.2
-    waited=$((waited + 1))
-    if (( waited > 300 )); then
-      echo "could not acquire $git_lock after 60s — another shipyard process (the PR sentinel?) is mid-operation" >&2
-      return 1
-    fi
-  done
-  trap 'rm -rf "$git_lock"' EXIT INT TERM
-}
+    git_guard git-enter
+    git() { command git -c maintenance.auto=false -c gc.auto=0 "$@"; }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ;;
+esac
 
 # WHICH EDITION of <base> a worktree is cut from: ORIGIN's, whenever it exists.
 #
@@ -203,21 +166,91 @@ case "$cmd" in
   create)
     branch="${3:-}"
     base="${4:-}"
-    [[ -n "$ticket" && -n "$branch" && -n "$base" ]] || {
-      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref>" >&2; exit 2; }
-    wt_dir="$wt_base/$ticket"
-    acquire_git_lock
-
-    git -C "$repo_root" fetch origin --prune 1>&2 2>/dev/null || \
-      echo "warning: git fetch origin failed — working from the local refs" >&2
-
-    proof_args=(prove --repo "$repo_root" --base "$base" --branch "$branch" --worktree "$wt_dir" --json)
-    graph_dir="$repo_root/.planning/graph"
-    if [[ -f "$graph_dir/tickets.json" ]]; then
-      # @contract: the delivery board resolves a merged primary parent to its live landing base.
-      base="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base")"
-      proof_args=(prove --repo "$repo_root" --base "$base" --branch "$branch" --worktree "$wt_dir" --json)
+    [[ "$ticket" =~ ^T-[0-9]+-[0-9]+$ && -n "$branch" && -n "$base" ]] || {
+      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref> [--graph <dir> [--base-ref <ref> --base-oid <oid> [--claim <attempt>]]]" >&2
+      exit 2
+    }
+    graph_dir=""; pinned_ref=""; pinned_oid=""; claim=""
+    shift 4
+    while (( $# )); do
+      [[ -n "${2:-}" ]] || exit 2
+      case "$1" in
+        --graph|--graph-dir) [[ -z "$graph_dir" ]] || exit 2; graph_dir="$2" ;;
+        --base-ref) [[ -z "$pinned_ref" ]] || exit 2; pinned_ref="$2" ;;
+        --base-oid) [[ -z "$pinned_oid" ]] || exit 2; pinned_oid="$2" ;;
+        --claim) [[ -z "$claim" ]] || exit 2; claim="$2" ;;
+        *) echo "unknown create option: $1" >&2; exit 2 ;;
+      esac
+      shift 2
+    done
+    pinned=false
+    if [[ -n "$pinned_ref" || -n "$pinned_oid" ]]; then
+      [[ -n "$graph_dir" && "$pinned_ref" == refs/remotes/origin/* &&
+         "$pinned_oid" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || {
+        echo "pinned create requires a canonical graph, full origin tracking ref and commit OID" >&2
+        exit 2
+      }
+      pinned=true
     fi
+    if [[ -n "$claim" ]] && ! $pinned; then
+      echo "claimed create requires a pinned base" >&2
+      exit 2
+    fi
+    if [[ -n "$graph_dir" ]]; then
+      graph_dir="$(git_guard git-graph "$graph_dir" "$ticket" "$branch")"
+    else
+      graph_dir="$repo_root/.planning/graph"
+    fi
+    wt_dir="$wt_base/$ticket"
+    git_guard git-target "$branch" "$ticket" "$wt_dir"
+    selected=""
+    checked_ref="$pinned_ref"; checked_oid="$pinned_oid"; landing_oid=""
+    if [[ -n "$claim" ]]; then
+      selected="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base" --claim "$claim")"
+      base="$(printf '%s' "$selected" | node -e '
+        const selected = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        const [graph, ref, oid] = process.argv.slice(1);
+        if (selected.graph_dir !== graph || selected.ref !== ref || selected.oid !== oid) {
+          process.stderr.write("pinned create differs from the durable claim\n");
+          process.exit(10);
+        }
+        process.stdout.write(selected.base);
+      ' "$graph_dir" "$pinned_ref" "$pinned_oid")"
+    elif [[ -f "$graph_dir/tickets.json" ]]; then
+      legacy_selection="$(node "$ticket_base_script" resolve --graph-dir "$graph_dir" --ticket "$ticket" --requested-base "$base" --for-create)"
+      legacy_fields="$(printf '%s' "$legacy_selection" | node -e '
+        const { base, ref, oid, proof } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        if (/[\t\r\n]/.test(base)) process.exit(2);
+        console.log([base, ref, oid, proof?.landingOid].join("\t"));
+      ')"
+      IFS=$'\t' read -r base resolved_ref resolved_oid landing_oid <<< "$legacy_fields"
+      if [[ -n "$resolved_ref" && -n "$checked_ref" && ( "$checked_ref" != "$resolved_ref" || "$checked_oid" != "$resolved_oid" ) ]]; then
+        echo "pinned create differs from the graph-resolved base proof" >&2
+        exit 10
+      fi
+      checked_ref="${resolved_ref:-$checked_ref}"
+      checked_oid="${resolved_oid:-$checked_oid}"
+    fi
+    remote_base="${base#refs/remotes/origin/}"
+    if [[ "$remote_base" == "$base" ]]; then remote_base="${base#origin/}"; fi
+    if [[ "$remote_base" == "$base" ]]; then remote_base="${base#refs/heads/}"; fi
+    git_guard git-branch "$remote_base"
+    if [[ -n "$checked_ref" && "$checked_ref" != "refs/remotes/origin/$remote_base" ]]; then
+      echo "pinned base ref differs from the graph-resolved base" >&2
+      exit 2
+    fi
+    if ! $pinned; then
+      fetched_oid="$(git_guard git-fetch "$remote_base")"
+      if [[ -n "$checked_oid" && "$fetched_oid" != "$checked_oid" ]]; then
+        echo "fetched base differs from the committed base proof" >&2
+        exit 10
+      fi
+    fi
+    if [[ -n "$landing_oid" ]] && ! git -C "$repo_root" merge-base --is-ancestor "$landing_oid" "$checked_oid"; then
+      echo "the verified carrier does not contain the primary parent's landing commit" >&2
+      exit 10
+    fi
+    proof_args=(prove --repo "$repo_root" --base "$base" --branch "$branch" --worktree "$wt_dir" --json)
     diamond_epic=""
     diamond_parents=""
     diamond_cascade=""
@@ -227,6 +260,41 @@ case "$cmd" in
       diamond_parents="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).non_primary.join(", ")))')"
       diamond_epic="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).epic||""))')"
       diamond_cascade="$(printf '%s' "$diamond_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write((JSON.parse(s).cascade||[]).join("\n")))')"
+      if [[ -n "$claim" ]]; then
+        printf '%s' "$selected" | node -e '
+          const fs = require("node:fs");
+          const { inherited } = JSON.parse(fs.readFileSync(0, "utf8"));
+          const { non_primary, epic, cascade, cascade_heads } = JSON.parse(process.argv[1]);
+          const refs = new Set(non_primary.length ? [epic, ...cascade] : []);
+          if (refs.size !== Object.keys(inherited).length || [...refs].some(ref => !Object.hasOwn(inherited, ref))
+              || Object.entries(cascade_heads).some(([branch, head]) => inherited[branch] !== head)) {
+            process.stderr.write("diamond dependencies differ from the durable claim\n");
+            process.exit(10);
+          }
+        ' "$diamond_json"
+      fi
+      if ! $pinned && [[ -n "$diamond_parents" && -n "$diamond_epic" && ! -e "$wt_dir" ]] &&
+          ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
+        while IFS= read -r inherited; do
+          [[ -n "$inherited" && "$inherited" != "$remote_base" ]] || continue
+          git_guard git-fetch "$inherited" >/dev/null || {
+            echo "diamond child $ticket cannot verify origin/$inherited" >&2
+            exit 13
+          }
+        done <<< "$diamond_epic"$'\n'"$diamond_cascade"
+      fi
+      if [[ -z "$claim" && ! -e "$wt_dir" ]] && ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
+        while IFS=$'\t' read -r inherited expected_head; do
+          [[ -n "$inherited" ]] || continue
+          if [[ "$(git -C "$repo_root" rev-parse --verify -q "refs/remotes/origin/$inherited^{commit}")" != "$expected_head" ]]; then
+            echo "diamond child $ticket: origin/$inherited differs from the committed carrier head" >&2
+            exit 13
+          fi
+        done < <(printf '%s' "$diamond_json" | node -e '
+          const { cascade_heads } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          for (const [branch, head] of Object.entries(cascade_heads)) console.log(branch + "\t" + head);
+        ')
+      fi
     fi
     diamond_reuse_warning() {
       local ref="$1"
@@ -235,17 +303,33 @@ case "$cmd" in
         echo "warning: $ticket is a diamond child (non-primary parents $diamond_parents) and origin/$diamond_epic is not in $ref — run base-merge.cjs $ticket --worktree $wt_dir --base $diamond_epic" >&2
       fi
     }
+    emit_create() {
+      if $pinned; then
+        printf '%s' "$proof_json" | node -e '
+          const fs = require("node:fs");
+          const proof = JSON.parse(fs.readFileSync(0, "utf8"));
+          const [worktree, selected, report] = process.argv.slice(1);
+          const body = JSON.stringify({ worktree: selected ? fs.realpathSync(worktree) : worktree, proof,
+            ...(selected ? { selected: JSON.parse(selected) } : {}) }) + "\n";
+          if (report) fs.writeFileSync(report, body, { flag: "wx", mode: 0o600 });
+          else process.stdout.write(body);
+        ' "$wt_dir" "$selected" "${selected:+${SHIPYARD_PREPARE_REPORT:-}}"
+      else
+        printf '%s\n' "$wt_dir"
+      fi
+    }
     if proof_json="$(node "$reachability_script" "${proof_args[@]}" 2>/dev/null)"; then
       base_name="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin.ref))')"
       base_sha="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).origin.sha))')"
-      echo "reachability proven for $ticket from $base_name (${base_sha:0:7})" >&2
+      proven=true
     else
       proof_status=$?
+      proven=false
       proof_code="$(printf '%s' "$proof_json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).reason.code||"")}catch{}})')"
       reusable=false
       [[ -e "$wt_dir" ]] && reusable=true
       git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch" && reusable=true
-      if [[ "$proof_status" == "10" && "$proof_code" == "BASE_NOT_ANCESTOR" && "$reusable" == true ]]; then
+      if ! $pinned && [[ "$proof_status" == "10" && "$proof_code" == "BASE_NOT_ANCESTOR" && "$reusable" == true ]]; then
         if resolved="$(resolve_base "$base")"; then
           base_name="${resolved%%$'\t'*}"; base_sha="${resolved##*$'\t'}"
           echo "reachability pending for $ticket: $proof_code — preserving the existing branch and worktree for base-merge" >&2
@@ -257,6 +341,13 @@ case "$cmd" in
         printf '%s\n' "$proof_json" >&2
         exit "$proof_status"
       fi
+    fi
+    if [[ -n "$checked_ref" && ( "refs/remotes/$base_name" != "$checked_ref" || "$base_sha" != "$checked_oid" ) ]]; then
+      echo "pinned base differs from the live reachability proof" >&2
+      exit 10
+    fi
+    if $proven; then
+      echo "reachability proven for $ticket from $base_name (${base_sha:0:7})" >&2
     fi
 
     # Measured BEFORE the reuse branches, because both of them report a distance
@@ -270,7 +361,7 @@ case "$cmd" in
       if [[ "$current" == "$branch" ]]; then
         echo "reusing existing worktree for $ticket ($wt_dir, branch $branch) — $(reuse_distance "$branch" "$base_name")" >&2
         diamond_reuse_warning "$branch"
-        echo "$wt_dir"
+        emit_create
         exit 0
       fi
       echo "worktree $wt_dir exists but is on '${current:-unknown}', expected '$branch' — resolve by hand" >&2
@@ -289,6 +380,20 @@ case "$cmd" in
       echo "worktree root $wt_base is not writable — set SHIPYARD_WORKTREE_ROOT to a writable path" >&2
       exit 1; }
 
+    git_guard git-target "$branch" "$ticket" "$wt_dir"
+    diamond_oid() {
+      local ref="$1"
+      if [[ -n "$claim" ]]; then
+        printf '%s' "$selected" | node -e '
+          const { inherited } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          const ref = process.argv[1];
+          if (!Object.hasOwn(inherited, ref)) process.exit(10);
+          process.stdout.write(inherited[ref]);
+        ' "$ref"
+      else
+        git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$ref^{commit}"
+      fi
+    }
     # git worktree add chats on stdout; keep stdout clean — it is the API
     # (the orchestrator consumes the printed path).
     if git -C "$repo_root" show-ref --verify --quiet "refs/heads/$branch"; then
@@ -296,24 +401,23 @@ case "$cmd" in
       # work that exists nowhere else, so it is never re-cut onto the base. Say
       # how far from the base it is instead of reusing it silently.
       echo "reusing existing branch $branch — $(reuse_distance "$branch" "$base_name")" >&2
-      git -C "$repo_root" worktree add "$wt_dir" "$branch" 1>&2
+      git -C "$repo_root" worktree add -- "$wt_dir" "$branch" 1>&2
       diamond_reuse_warning "$branch"
     else
-      git -C "$repo_root" worktree add -b "$branch" "$wt_dir" "$base_sha" 1>&2
+      git -C "$repo_root" worktree add --no-track -b "$branch" -- "$wt_dir" "$base_sha" 1>&2
       # track the remote base's branch name so `git push` / `@{u}` behave
-      git -C "$wt_dir" branch --set-upstream-to="origin/$branch" "$branch" 1>&2 2>/dev/null || true
+      git -C "$wt_dir" branch --set-upstream-to="refs/remotes/origin/$branch" -- "$branch" 1>&2 2>/dev/null || true
       if [[ -n "$diamond_parents" ]]; then
         discard_fresh() {
-          git -C "$repo_root" worktree remove --force "$wt_dir" 1>&2 2>/dev/null || rm -rf "$wt_dir"
-          git -C "$repo_root" worktree prune 1>&2 2>/dev/null || true
-          git -C "$repo_root" branch -D "$branch" 1>&2 2>/dev/null || true
+          git -C "$repo_root" worktree remove --force -- "$wt_dir" >&2 &&
+            git -C "$repo_root" branch -D -- "$branch" >&2
         }
-        if [[ -z "$diamond_epic" ]] || ! epic_sha="$(git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$diamond_epic^{commit}")"; then
+        if [[ -z "$diamond_epic" ]] || ! epic_sha="$(diamond_oid "$diamond_epic")"; then
           discard_fresh
           echo "diamond child $ticket needs origin/${diamond_epic:-<epic>} for non-primary parents $diamond_parents, and it does not resolve — nothing was created" >&2
           exit 13
         fi
-        if ! git -C "$wt_dir" merge --no-ff --no-edit -m "Merge $diamond_epic into $branch" "$epic_sha" 1>&2 2>/dev/null; then
+        if ! git -C "$wt_dir" merge --no-ff --no-edit --no-autostash -m "Merge $diamond_epic into $branch" "$epic_sha" 1>&2 2>/dev/null; then
           conflicts="$(git -C "$wt_dir" diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
           git -C "$wt_dir" merge --abort 1>&2 2>/dev/null || true
           discard_fresh
@@ -328,12 +432,12 @@ case "$cmd" in
         echo "base-merged $diamond_epic (${epic_sha:0:7}) — non-primary parents $diamond_parents are in this tree" >&2
         while IFS= read -r carrier; do
           [[ -n "$carrier" ]] || continue
-          if ! carrier_sha="$(git -C "$wt_dir" rev-parse --verify -q "refs/remotes/origin/$carrier^{commit}")"; then
+          if ! carrier_sha="$(diamond_oid "$carrier")"; then
             discard_fresh
             echo "diamond child $ticket needs origin/$carrier to cascade from a non-primary parent, and it does not resolve — nothing was created" >&2
             exit 13
           fi
-          if ! git -C "$wt_dir" merge --no-ff --no-edit -m "Merge $carrier into $branch" "$carrier_sha" 1>&2 2>/dev/null; then
+          if ! git -C "$wt_dir" merge --no-ff --no-edit --no-autostash -m "Merge $carrier into $branch" "$carrier_sha" 1>&2 2>/dev/null; then
             conflicts="$(git -C "$wt_dir" diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')"
             git -C "$wt_dir" merge --abort 1>&2 2>/dev/null || true
             discard_fresh
@@ -344,18 +448,30 @@ case "$cmd" in
         done <<< "$diamond_cascade"
       fi
     fi
-    echo "$wt_dir"
+    emit_create
     ;;
-  remove)
-    [[ -n "$ticket" ]] || { echo "usage: ticket-worktree.sh remove <ticket-id>" >&2; exit 2; }
+  remove|cleanup)
+    [[ "$ticket" =~ ^T-[0-9]+-[0-9]+$ ]] || { echo "an exact ticket ID is required" >&2; exit 2; }
     wt_dir="$wt_base/$ticket"
-    if [[ ! -d "$wt_dir" ]]; then
+    if [[ "$cmd" == remove && ! -d "$wt_dir" ]]; then
       echo "no worktree for $ticket at $wt_dir — nothing to remove" >&2
       exit 0
     fi
-    acquire_git_lock
-    git -C "$repo_root" worktree remove --force "$wt_dir" 1>&2 2>/dev/null || rm -rf "$wt_dir"
-    git -C "$repo_root" worktree prune 1>&2 2>/dev/null || true
+    if [[ "$cmd" == cleanup && "$#" -eq 5 && "$5" == --resume-ref ]]; then
+      git_guard git-cleanup-ref "$3" "$ticket" "$wt_dir" "$4"
+      echo "finished cleanup for $wt_dir"
+      exit 0
+    fi
+    branch="$(git_guard git-worktree '' "$ticket" "$wt_dir" "${4:-}")"
+    if [[ "$cmd" == cleanup ]]; then
+      [[ "$#" -eq 4 && "$branch" == "$3" && "$4" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&
+         "$(git -C "$repo_root" rev-parse --verify "refs/heads/$branch")" == "$4" ]] || {
+        echo "cleanup requires the attributed worktree branch and its pinned OID" >&2; exit 75; }
+      git -C "$repo_root" worktree remove -- "$wt_dir" >&2
+      git -C "$repo_root" update-ref -d "refs/heads/$branch" "$4" >&2
+    else
+      git -C "$repo_root" worktree remove --force -- "$wt_dir" >&2
+    fi
     echo "removed $wt_dir"
     ;;
   path)
@@ -445,18 +561,24 @@ case "$cmd" in
       fi
     fi
 
-    # Refresh remote refs once: the whole classification turns on whether
-    # origin/<branch> still exists, and a stale remote-tracking ref would make a
-    # merged-and-deleted branch look alive (nothing pruned, silently).
-    git -C "$repo_root" fetch origin --prune 1>&2 2>/dev/null || \
-      echo "warning: git fetch origin failed — origin/* may be stale, so gc is being conservative" >&2
-
     rows=""; total=0; gone_count=0; landed_count=0
     while IFS=$'\t' read -r ticket wt_path branch; do
       [[ -n "$ticket" ]] || continue
       total=$((total + 1))
       verdict=""; reason=""; porcelain=""
-      if [[ ! -d "$wt_path" ]]; then
+      remote_state=unknown
+      if [[ -n "$branch" ]] && $graph_present && printf '%s\n' "$known" | grep -qxF "$ticket"; then
+        if git_guard git-probe "$branch" "$ticket" "$wt_path"; then
+          remote_state=live
+        elif [[ "$?" == 3 ]]; then
+          remote_state=absent
+        fi
+      fi
+      if [[ "$remote_state" == unknown ]]; then
+        verdict="review"; reason="origin could not verify the branch"
+      elif [[ "$remote_state" == live ]]; then
+        verdict="live"; reason="origin/$branch still exists"
+      elif [[ ! -d "$wt_path" ]]; then
         verdict="gone"; reason="registered but the directory is missing"
       elif ! porcelain="$(git -C "$wt_path" status --porcelain --untracked-files=no 2>/dev/null)"; then
         # `--untracked-files=no`: the question `dirty` answers is "is there
@@ -487,8 +609,6 @@ case "$cmd" in
         verdict="review"; reason="git status failed — cannot confirm the tree is clean; inspect by hand"
       elif [[ -n "$porcelain" ]]; then
         verdict="dirty"; reason="uncommitted changes — never removed by gc"
-      elif [[ -n "$branch" ]] && git -C "$repo_root" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-        verdict="live"; reason="origin/$branch still exists"
       elif $graph_present && printf '%s\n' "$known" | grep -qxF "$ticket"; then
         if printf '%s\n' "$merged_ids" | grep -qxF "$ticket"; then
           verdict="landed"; reason="delivery state says merged; tree clean"
@@ -561,21 +681,22 @@ case "$cmd" in
       exit 0
     fi
 
-    acquire_git_lock
-    # A registration whose directory is already gone has no tree to lose work in.
-    git -C "$repo_root" worktree prune 1>&2 2>/dev/null || true
-    removed=0; skipped=0; failed=0
+    removed=0; gone_removed=0; skipped=0; failed=0
     while IFS=$'\t' read -r verdict ticket branch wt_path reason; do
-      [[ "$verdict" == "landed" ]] || continue
-      # The classification above is a SNAPSHOT, taken before this lock was held,
-      # and `worktree remove --force` discards whatever it finds. Re-read the
-      # porcelain here, inside the lock, immediately before the removal: a tree
-      # that gained work while gc was deciding is skipped, not destroyed. The exit
-      # status is a SEPARATE outcome from a non-empty tree — a `git status` that
-      # FAILS prints nothing, and reading that silence as "clean" would fail open
-      # straight into `rm -rf` — and it gets its own reason, because "became
-      # dirty" sends a reader looking for edits that were never made when the
-      # real fault is a permission, an IO error or a broken worktree.
+      [[ "$verdict" == "landed" || "$verdict" == "gone" ]] || continue
+      if git_guard git-probe "$branch" "$ticket" "$wt_path"; then
+        continue
+      elif [[ "$?" != 3 ]]; then
+        continue
+      fi
+      if ! observed="$(git_guard git-worktree '' "$ticket" "$wt_path")" || [[ "$observed" != "$branch" ]]; then
+        skipped=$((skipped + 1))
+        continue
+      fi
+      if [[ "$verdict" == "gone" && -e "$wt_path" ]]; then
+        skipped=$((skipped + 1))
+        continue
+      fi
       if [[ -d "$wt_path" ]]; then
         skip_reason=""
         # `--untracked-files=no` for the same reason as the classification pass:
@@ -594,38 +715,16 @@ case "$cmd" in
           continue
         fi
       fi
-      # A removal is a MUTATION, so its OUTCOME is checked and not assumed —
-      # the same rule as the verdict above, one layer later. Both halves can
-      # fail (a registration git will not let go of, then `rm -rf` on a
-      # non-writable parent, a read-only mount, or a mount point inside the
-      # tree), and the exit status of either is the wrong thing to trust: what
-      # matters is whether the directory is still there, which is checkable
-      # without reasoning about how `rm -rf` reports a partial failure on two
-      # platforms. Counting it regardless printed "removed" over a worktree
-      # still on disk, under a summary that promises what actually happened.
-      # The `|| true` is what keeps `set -e` out of it: a failing `rm` is the
-      # last command of the `||` list, so it used to kill the whole prune
-      # mid-loop and take the remaining landed worktrees, every skip reason and
-      # the summary with it. `rm`'s own stderr is deliberately NOT suppressed —
-      # "Permission denied" is the diagnosis.
-      git -C "$repo_root" worktree remove --force "$wt_path" 1>&2 2>/dev/null \
-        || rm -rf "$wt_path" || true
-      if [[ -e "$wt_path" ]]; then
+      if ! git -C "$repo_root" worktree remove --force -- "$wt_path" >&2; then
         failed=$((failed + 1))
-        echo "FAILED to remove $ticket ($wt_path) — it is still present; remove it by hand" >&2
+        echo "FAILED to remove $ticket ($wt_path)" >&2
         continue
       fi
+      if [[ "$verdict" == gone ]]; then gone_removed=$((gone_removed + 1)); fi
       removed=$((removed + 1))
       echo "removed $ticket ($wt_path)" >&2
     done < <(printf '%s' "$rows")
-    git -C "$repo_root" worktree prune 1>&2 2>/dev/null || true
-    # Say what was left behind and why: a gc that reports only its successes reads
-    # as "everything is clean" when the interesting cases are the ones it skipped.
-    # Report what was actually removed, not what was classified: those two
-    # numbers differ exactly when a tree changed under the lock or a removal
-    # failed outright, which are the two cases worth naming.
-    landed_removed=$removed
-    removed=$((landed_removed + gone_count))
+    landed_removed=$((removed - gone_removed))
     kept=$((total - removed))
     skipped_note=""
     if (( skipped > 0 )); then
@@ -635,7 +734,7 @@ case "$cmd" in
     if (( failed > 0 )); then
       failed_note=" $failed landed worktree(s) could not be removed and are STILL PRESENT (see the per-worktree line above);"
     fi
-    echo "gc: removed $removed ($landed_removed landed, $gone_count stale registration(s)), kept $kept —${failed_note}${skipped_note} dirty/live/review are never removed automatically, inspect them by hand" >&2
+    echo "gc: removed $removed ($landed_removed landed, $gone_removed stale registration(s)), kept $kept —${failed_note}${skipped_note} dirty/live/review are never removed automatically, inspect them by hand" >&2
     ;;
   *)
     echo "usage: ticket-worktree.sh <create|remove|path|root|list [--json]|gc [--prune] [--json]> ..." >&2

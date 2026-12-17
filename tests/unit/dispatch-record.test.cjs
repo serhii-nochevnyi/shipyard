@@ -21,6 +21,21 @@ const crypto = require('crypto');
 const { spawnSync, execFileSync } = require('child_process');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
 
+const suiteHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dispatch-record-suite-')));
+const suitePreload = path.join(suiteHome, 'authority-home.cjs');
+fs.writeFileSync(suitePreload, "const os = require('node:os');\n"
+  + "os.homedir = () => process.env.T5511_TEST_AUTHORITY_HOME;\n"
+  + "os.userInfo = () => ({ homedir: os.homedir() });\n");
+process.env.T5511_TEST_AUTHORITY_HOME = suiteHome;
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, '--require=' + suitePreload].filter(Boolean).join(' ');
+const suiteOs = { homedir: os.homedir, userInfo: os.userInfo };
+os.homedir = () => suiteHome;
+os.userInfo = () => ({ homedir: suiteHome });
+process.on('exit', () => {
+  Object.assign(os, suiteOs);
+  fs.rmSync(suiteHome, { recursive: true, force: true });
+});
+
 const SCRIPTS = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts');
 const DISPATCH = path.join(SCRIPTS, 'dispatch-record.cjs');
 const STOP_GATE = path.join(SCRIPTS, 'stop-gate.cjs');
@@ -2018,7 +2033,7 @@ function normalizedStore(graph, root) {
 function cliOf(fixture, home) {
   return (args, input) => {
     const result = spawnSync('node', [DISPATCH, ...args], { cwd: fixture.project, encoding: 'utf8',
-      input, env: { ...process.env, SHIPYARD_GRAPH_DIR: '', HOME: home } });
+      input, env: { ...process.env, SHIPYARD_GRAPH_DIR: '', T5511_TEST_AUTHORITY_HOME: home } });
     assert.equal(result.status, 0, `${args.join(' ')}: ${result.stderr}`);
     return result;
   };
@@ -2053,7 +2068,8 @@ const NON_ADMISSION = {
 };
 
 test('every mutate() call site is either host admission or a named non-admission row', () => {
-  assert.deepStrictEqual(mutateCallSites(), [...Object.keys(NON_ADMISSION), 'recordInflight', 'clearInflight'].sort(),
+  assert.deepStrictEqual(mutateCallSites(),
+    [...Object.keys(NON_ADMISSION), 'recordInflight', 'clearInflight', 'markEpicTicket', 'reconcileEpicLedger'].sort(),
     'a mutate() call site without a row (or a row without a call site) changes which writers take the trusted path');
 });
 
@@ -2114,5 +2130,47 @@ test('an authenticated pin of the same dispatch id still short-circuits to false
     assert.ok(authority.historicalBookkeepingPins(project).some((pin) => pin.path.endsWith('/repeat-id.json')));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }));
+
+test('epic guard rejects a prior round receipt and keeps a mixed clear atomic', () => {
+  const f = roundProject();
+  const { userInfo, homedir } = os;
+  os.userInfo = () => ({ homedir: f.dir });
+  os.homedir = () => f.dir;
+  try {
+  execFileSync('git', ['init', '-q', f.project]);
+  const prior = launchRound(f);
+  const reservationInput = { phase: ROUND_PHASE, phaseNumber: 38, ticketSet: f.ticketSet,
+    ticketSetDigest: prior.digest, dispatchId: prior.dispatchId, agentId: 'old-guard' };
+  assert.equal(reserveRound(f.project, reservationInput).reserved, true);
+  const { bindEpic, createRunController } = require(path.join(SCRIPTS, 'run-controller.cjs'));
+  createRunController().beginEpic(bindEpic({ graphDir: f.graph, phase: 38 }));
+  const before = fs.readFileSync(path.join(f.graph, 'dispatches.json'), 'utf8');
+  assert.throws(() => recordRound(f.project, { ...reservationInput, recorder: f.recorder }), /current native receipt and owner/);
+  assert.throws(() => clearRound(f.project, prior.dispatchId), /current native receipt and owner/);
+  assert.equal(fs.readFileSync(path.join(f.graph, 'dispatches.json'), 'utf8'), before);
+  const legacy = 'T-39-01';
+  const protectedTicket = ROUND_IDS[0];
+  const dispatchFile = path.join(f.graph, 'dispatches.json');
+  const seeded = JSON.parse(before);
+  seeded.tickets = { [legacy]: { role: 'executor', dispatch_id: 'legacy-own' },
+    [protectedTicket]: { role: 'pr-sentinel', dispatch_id: 'guard-newer' } };
+  fs.writeFileSync(dispatchFile, JSON.stringify(seeded));
+  const preload = path.join(f.dir, 'home.cjs');
+  fs.writeFileSync(preload, "require('node:os').userInfo = () => ({ homedir: " + JSON.stringify(f.dir) + ' });\n');
+  const rc = spawnSync(process.execPath, [DISPATCH, 'clear-many', '--stdin', '--graph', f.graph], {
+    cwd: f.project, env: { ...process.env, T5511_TEST_AUTHORITY_HOME: f.dir,
+      NODE_OPTIONS: process.env.NODE_OPTIONS + ' --require=' + preload }, encoding: 'utf8',
+    input: JSON.stringify([{ ticket: legacy, dispatch_id: 'legacy-own' },
+      { ticket: protectedTicket.toLowerCase(), dispatch_id: 'stale-guard' }]),
+  });
+  assert.equal(rc.status, 1, rc.stderr);
+  assert.match(rc.stderr, /current native receipt and owner/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(dispatchFile)), seeded);
+  } finally {
+    os.userInfo = userInfo;
+    os.homedir = homedir;
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});
 
 done();
