@@ -67,6 +67,9 @@ for (const imported of [false, true]) {
     fs.writeFileSync(path.join(repo, 'src', 'owned.txt'), 'verified\n');
     const ci = { ...options, expectedHead: head, requireRawAncestry: true };
     if (imported) {
+      git(repo, 'branch', `origin/${epic}`, base);
+      git(repo, '-c', 'tag.gpgSign=false', 'tag', `origin/${epic}`, base);
+      assert.equal(git(repo, 'rev-parse', `refs/remotes/origin/${epic}`), secondary);
       assert.deepEqual(finalizeDeliveryCommit(ci).changed, ['src/owned.txt']);
     } else {
       assert.throws(() => finalizeDeliveryCommit(ci), /out-of-scope paths: outside.txt/);

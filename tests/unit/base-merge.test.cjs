@@ -538,6 +538,13 @@ const { execFileSync } = require('node:child_process');
 for (const pr of prs) pr.head.sha = execFileSync(${JSON.stringify(gitBin)}, ['-C', ${JSON.stringify(origin)},
   'rev-parse', 'refs/heads/' + pr.head.ref], { encoding: 'utf8' }).trim();
 const args = process.argv.slice(2);
+if (args.slice(0, 2).join(' ') === 'pr view') {
+  const pr = prs.find(row => row.number === Number(args[2]));
+  if (!pr) process.exit(1);
+  console.log(JSON.stringify({ number: pr.number, state: 'OPEN', headRefName: pr.head.ref,
+    headRefOid: pr.head.sha, baseRefName: pr.base.ref, baseRefOid: pr.base.sha, isCrossRepository: false }));
+  process.exit(0);
+}
 const endpoint = args.find(arg => arg.startsWith('repos/'));
 if (endpoint === 'repos/${slug}/pulls') console.log(JSON.stringify(args.includes('--slurp') ? [prs] : prs));
 else {
@@ -641,10 +648,35 @@ test('epic repair authorizes the current active member in its exact ticket workt
   const env = { SHIPYARD_EPIC_BINDING: JSON.stringify(f.protectedOwner) };
   assert.notEqual(f.run(f.id, f.a, f.refs.a, ['--duty', selector], env).status, 0);
   assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
-  const repaired = f.run(f.idB, f.b, f.refs.b, ['--duty', selector], env);
+  const graphFile = path.join(f.graph, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(graphFile));
+  graph.tickets[f.idB].pr_base = f.refs.b;
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  fs.writeFileSync(path.join(f.bin, 'git'), `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.slice(-3).join(' ') === 'remote get-url origin') {
+  console.log('https://github.com/${f.slug}.git');
+} else {
+  const result = require('node:child_process').spawnSync(${JSON.stringify(f.gitBin)}, args, { stdio: 'inherit' });
+  process.exitCode = result.status ?? 1;
+}
+`, { mode: 0o755 });
+  const repaired = f.run(f.idB, f.b, f.refs.b, ['--duty', selector, '--expect-pr', '15',
+    '--expect-head', f.seed, '--expect-base-oid', f.advancedB], env);
   assert.equal(repaired.status, 0, repaired.stderr);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.b), f.advancedB);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.a), f.seed);
+  const result = JSON.parse(repaired.stdout).head;
+  assert.notEqual(result, f.seed);
+  const graft = path.join(f.protectedOwner.repository, 'info', 'grafts');
+  fs.writeFileSync(graft, result + '\n');
+  assert.throws(() => f.git(f.b, 'merge-base', '--is-ancestor', f.seed, result));
+  const reconcile = f.run(f.idB, f.b, f.refs.b, ['--duty', selector], env, 'reconcile');
+  assert.equal(reconcile.status, 0, reconcile.stderr);
+  assert.equal(JSON.parse(reconcile.stdout).head, result);
+  const publish = f.run(f.idB, f.b, f.refs.b, ['--duty', selector], env, 'publish');
+  assert.equal(publish.status, 0, publish.stderr);
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB), result);
 });
 
 test('protected repair reconciles an unacknowledged push without submitting it again', t => {

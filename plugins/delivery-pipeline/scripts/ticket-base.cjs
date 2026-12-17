@@ -274,7 +274,9 @@ function resolveTicketBase({ ticket, requestedBase, graph, state, graphDir, auth
 function ciLandingMatches({ ticket, requestedBase: base, graph: { tickets }, state, graphDir, authority, git }) {
   const row = tickets[ticket];
   requireAuthority(ticket, graphDir, row, state[ticket], authority);
-  if (!row.epic || !git?.readLanding || tickets[row.primary_parent]?.branch !== row.pr_base) return false;
+  if (!git?.readLanding || tickets[row.primary_parent]?.branch !== row.pr_base) return false;
+  const retiring = retiredEpicBase(row, state[ticket], state[row.primary_parent]) === base;
+  const direct = state[row.primary_parent]?.merged_into === base;
   const members = Object.entries(tickets).filter(([id, member]) => id !== ticket
     && member.epic === row.epic && String(member.phase) === String(row.phase) && repoOf(member) === repoOf(row));
   const ownerOf = branch => {
@@ -282,7 +284,7 @@ function ciLandingMatches({ ticket, requestedBase: base, graph: { tickets }, sta
     return owners.length === 1 ? owners[0][0] : null;
   };
   const { oid } = pinnedRef(ticket, base, git);
-  if (base !== row.epic) {
+  if (!direct && !retiring && base !== row.epic) {
     const carrierId = ownerOf(base);
     const carrier = state[carrierId];
     if (carrier?.branch !== base || !['pr-open', 'branched'].includes(carrier.status)) return false;
@@ -304,7 +306,15 @@ function ciLandingMatches({ ticket, requestedBase: base, graph: { tickets }, sta
     if (live?.branch !== binding.branch || live.into !== current.merged_into || live.merge !== current.merge_sha
         || !validOid(live.head) || (previous && !git.isAncestor(previous, live.head))) return false;
     if (authority.confirmLanding && !authority.confirmLanding(id, live)) return false;
-    if (live.into === base || live.into === row.epic) return git.isAncestor(live.merge, oid) === true;
+    if (live.into === base) return git.isAncestor(live.merge, oid) === true;
+    if (live.into === row.epic) {
+      if (!retiring) return git.isAncestor(live.merge, oid) === true;
+      const retirement = state[ticket].epic_retired;
+      const retired = git.readLanding(retirement.number);
+      return retired?.branch === row.epic && retired.into === base && retired.merge === retirement.merge_sha
+        && validOid(retired.head) && git.isAncestor(live.merge, retired.head) === true
+        && git.isAncestor(retired.merge, oid) === true;
+    }
     previous = live.merge;
     id = ownerOf(live.into);
   }
@@ -322,16 +332,18 @@ function ciRefreshMatchesGraph(ticket, base, tickets, state, carrierProof) {
   if (!parent || repoOf(parent) !== repoOf(row) || String(parent.phase) !== String(row.phase)) return false;
   const compatible = board.base ? rows : { ...rows, [ticket]: { ...board, base } };
   const input = { ticket, requestedBase: base, graph: { tickets }, state: compatible };
-  try { return resolveTicketBase(input) === base; }
+  const merged = rows[row.primary_parent]?.status === 'merged';
+  try { if (resolveTicketBase(input) !== base) return false; }
   catch (error) {
     if (!['BASE_PROOF_REQUIRED', 'BOARD_MISMATCH'].includes(error.code) || !carrierProof) return false;
-    try {
-      const { graphDir, authority, git } = carrierProof();
-      const observed = { ...input, graphDir, authority, git };
-      if (git?.readLanding && rows[row.primary_parent]?.status === 'merged') return ciLandingMatches(observed);
-      return resolveTicketBase(observed) === base;
-    } catch { return false; }
+    if (!merged) {
+      try { return resolveTicketBase({ ...input, ...carrierProof() }) === base; }
+      catch { return false; }
+    }
   }
+  if (!merged || !carrierProof) return true;
+  try { return ciLandingMatches({ ...input, ...carrierProof() }); }
+  catch { return false; }
 }
 
 function readJson(file, label) {

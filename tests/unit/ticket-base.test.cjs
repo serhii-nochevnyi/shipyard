@@ -311,6 +311,13 @@ test('CI refresh requires authority, exact base, and ancestry for an open landin
   state[PARENT].merged_into = 'epic/43';
   landings.get(31).into = 'epic/43';
   assert.equal(matches(() => verified), true);
+  state[CHILD].base = state[CHILD].pr_base = 'epic/43';
+  const direct = { ...verified,
+    git: { ...verified.git, resolveRef: ref => ref === 'refs/remotes/origin/epic/43' ? CARRIER_HEAD : null } };
+  assert.equal(ciRefreshMatchesGraph(CHILD, 'epic/43', graph.tickets, state, () => direct), true);
+  assert.equal(ciRefreshMatchesGraph(CHILD, 'epic/43', graph.tickets, state,
+    () => ({ ...direct, git: { ...direct.git, isAncestor: () => false } })), false);
+  state[CHILD].base = state[CHILD].pr_base = destination;
   state[PARENT].merged_into = destination;
   landings.get(31).into = destination;
   const nextId = 'T-43-10';

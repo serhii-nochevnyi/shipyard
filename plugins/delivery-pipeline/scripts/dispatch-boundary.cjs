@@ -317,7 +317,7 @@ function consumeEpicAdmission(subject, options = {}) {
           ...(group ? { host_group: group } : {}) };
       });
     },
-    beforeSpawn() {
+    beforeSpawn(gatedCodex) {
       if (kind === 'successor') liveSuccessor();
       else if (kind === 'guard') admission.verifyGuard(inputs, { ...settings, native: true });
       else authority.liveRepair();
@@ -341,11 +341,26 @@ function consumeEpicAdmission(subject, options = {}) {
           }
         }
         current.native_dispatch.spawn_started = true;
+        if (gatedCodex && runtime === 'codex' && role === 'ci-fix') {
+          current.native_dispatch.spawn_authorized = false;
+        }
       });
     },
     child(pid) {
       if (!Number.isSafeInteger(pid) || pid <= 0) return;
       fence(['native'], current => { current.native_dispatch.child_pid = pid; });
+    },
+    authorizeCodexSpawn(pid) {
+      if (runtime !== 'codex' || role !== 'ci-fix') return;
+      authority.liveRepair();
+      fence(['native'], current => {
+        const native = current.native_dispatch;
+        if (native.host_pid !== process.pid || native.child_pid !== pid || !native.spawn_started
+            || native.spawn_authorized !== false) {
+          refuse('RECONCILE_REQUIRED', 'the Codex launcher lacks its original gated reservation');
+        }
+        native.spawn_authorized = true;
+      });
     },
     codexSpawnRefused() {
       if (runtime !== 'codex' || role !== 'ci-fix') return;
@@ -727,7 +742,8 @@ function nativeQuiescent(entry) {
   const mutations = Object.values(native?.mutations || {});
   const starting = mutations.some(step => step.state === 'starting');
   const group = native?.recovery ? native.recovery.group : native?.host_group;
-  return entry.dispatched !== 'starting' && !(native?.spawn_started && !native.child_pid) && !(starting && !group)
+  const unidentifiedAuthorizedLaunch = native?.spawn_started && !native.child_pid && native.spawn_authorized !== false;
+  return entry.dispatched !== 'starting' && !unidentifiedAuthorizedLaunch && !(starting && !group)
     && ![native?.host_pid, entry.detached_pid, -entry.detached_pid, native?.child_pid, -native?.child_pid,
       native?.recovery?.pid, ...mutations.map(step => -step.group),
       ...(starting ? [-native.host_group, -native.recovery?.group] : [])].some(live);
@@ -743,6 +759,11 @@ function observeNativeDisposition(entry, graphDir, options = {}) {
   }
   const recorder = createDurableRecorder(native.receipt_store);
   const record = recorder.getVerifiedRecord(native.dispatch_id);
+  if (native.spawn_authorized === false) {
+    if (record || recorder.getReservation(native.dispatch_id)?.recorded || native.receipt_digest
+        || native.result_digest || Object.keys(native.mutations || {}).length) return null;
+    return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
+  }
   if (!record || record.epic?.attempt !== attempt || record.epic.epoch !== entry.epoch
       || record.epic.graph_dir !== graphDir || record.epic.capacity_id !== attempt
       || record.epic.ticket !== entry.ticket || record.epic.dispatch_id !== native.dispatch_id
@@ -798,7 +819,12 @@ function recordCodexSpawnRefusal() {
   if (isEpicAdmission(epic)) epic.codexSpawnRefused();
 }
 
-function epicNativeSpawn(runtime, run = spawn) {
+function authorizeGatedCodexSpawn(pid) {
+  const epic = epicLaunch.getStore();
+  if (isEpicAdmission(epic)) epic.authorizeCodexSpawn(pid);
+}
+
+function epicNativeSpawn(runtime, run = spawn, { gatedCodex = false } = {}) {
   return (executable, args, options) => {
     const epic = epicLaunch.getStore();
     if (!epic) return run(executable, args, options);
@@ -868,7 +894,7 @@ function epicNativeSpawn(runtime, run = spawn) {
         refuse('RUNTIME_CAPABILITY_MISSING', 'Codex cannot enforce the protected native sandbox');
       }
     }
-    epic.beforeSpawn();
+    epic.beforeSpawn(gatedCodex);
     const child = run(executable, restricted, { ...options, detached: true, env: childEnv });
     try { epic.child(child?.pid); }
     catch (error) {
@@ -3575,6 +3601,7 @@ module.exports = Object.freeze({
   nativeTarget,
   epicNativeSpawn,
   recordCodexSpawnRefusal,
+  authorizeGatedCodexSpawn,
   epicProtectedPaths,
   applyGuardRequests,
   reconcileEpicNative,

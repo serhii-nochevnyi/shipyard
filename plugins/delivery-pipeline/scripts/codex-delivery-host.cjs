@@ -10,7 +10,7 @@ const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodex
   require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
 const { repoRootOf, resolveBaseRef, resolveOriginRef } = require('./graph-dir.cjs');
-const { resolveTicketBase, mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
+const { resolveTicketBase, mergedParentBase, retiredEpicBase, rootTicketBase } = require('./ticket-base.cjs');
 const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
 const codeReviewContext = require('./codex-code-review-context.cjs');
@@ -282,8 +282,10 @@ function effectiveBaseRef(worktree, file, ticket, snapshot, ci, board = delivery
       fail('BASE_MISMATCH', `ticket ${ticket} primary parent does not match the canonical delivery board`);
     }
     if (parentState.status === 'merged') {
-      if (typeof parentState.merged_into !== 'string' || !parentState.merged_into.trim()
-          || live.base !== mergedParentBase(row, live, parentState)) {
+      if (live.base === mergedParentBase(row, live, parentState)) {
+        if (!proveCiDirectLanding(ci, row, live, parentState))
+          fail('BASE_MISMATCH', `ticket ${ticket} base does not contain its live squash landing`);
+      } else {
         carrierLanding = proveCiCarrier(ci, snapshot, board, live.base);
         if (!carrierLanding) fail('BASE_MISMATCH', `ticket ${ticket} live base does not match its merged primary parent`);
       }
@@ -2985,6 +2987,20 @@ function ciEpicMember(snapshot, ticket, branch) {
   return id !== ticket && (member.repo || null) === (row.repo || null)
     && String(member.phase) === String(row.phase)
     && (member.epic === row.epic || (!member.epic && member.pr_base === row.epic)) ? id : null;
+}
+
+function proveCiDirectLanding({ options, subject }, row, board, parent) {
+  const { worktree, repo, base, base_head } = subject;
+  if (board.base !== base) return false;
+  const landing = repairMergedPullRequest(options, worktree, repo, row.pr_base, parent);
+  if (!landing) return false;
+  if (landing.into === base) return connectsToRawCiHead(worktree, landing.merge_commit, base_head);
+  if (retiredEpicBase(row, board, parent) !== base || landing.into !== row.epic) return false;
+  const retirement = repairMergedPullRequest(options, worktree, repo, row.epic, {
+    status: 'merged', pr: board.epic_retired.number, merged_into: base, merge_sha: board.epic_retired.merge_sha,
+  });
+  return !!retirement && connectsToRawCiHead(worktree, landing.merge_commit, retirement.head)
+    && connectsToRawCiHead(worktree, retirement.merge_commit, base_head);
 }
 
 // @security: the merged PR, exact carrier ref and current child PR must agree with the delivery board.

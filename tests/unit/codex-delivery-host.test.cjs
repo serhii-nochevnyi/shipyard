@@ -2512,7 +2512,8 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const publishesAfterRefresh = mutation === 'ci-carrier-refresh-publishes';
   const carrier = lineageRace || mutation?.startsWith('ci-carrier-');
   const carrierChain = mutation?.startsWith('ci-carrier-chain-');
-  const ciRetarget = carrier || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
+  const missingDirectLanding = mutation === 'ci-direct-missing-landing';
+  const ciRetarget = carrier || missingDirectLanding || ['ci-branch-retarget', 'ci-unrelated-target'].includes(mutation);
   const ciSpawnFailure = ['ci-sync-spawn-failure', 'ci-ambiguous-spawn'].includes(mutation);
   const ciSavedCandidate = ['ci-previous-deployment-candidate', 'ci-saved-candidate', 'ci-stale-candidate', 'ci-stale-signed-object',
     'ci-stale-base-advanced', 'ci-stale-base-diverged', 'ci-stale-base-incorporated', 'ci-stale-base-only',
@@ -2576,6 +2577,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     }
     board['T-38-03'] = { branch: parentBranch, status: 'pr-open', pr: 502 };
     board[f.scope.ticket].base = parentBranch;
+    if (missingDirectLanding) {
+      Object.assign(board['T-38-03'], { status: 'merged', merged_into: 'main', merge_sha: ciBaseHead });
+      board[f.scope.ticket].base = 'main';
+      ciBaseHead = f.base;
+    }
     fs.writeFileSync(boardFile, JSON.stringify(board));
   }
   if (evolution === 'diamond-retarget') {
@@ -3449,6 +3455,12 @@ exec gpg "$@"
           }
           await running.catch(() => {});
         }
+        return;
+      }
+      if (missingDirectLanding) {
+        await assert.rejects(run, { code: 'BASE_MISMATCH', message: /does not contain its live squash landing/ });
+        assert.equal(launches, 0);
+        assert.equal(pushes, 0);
         return;
       }
       if (ciSavedCandidate) {
@@ -6544,7 +6556,7 @@ test('bound CI native launch: ci-signing-process-table', () => {
 
 for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
   'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
-  'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-carrier-direct', 'ci-carrier-from-epic',
+  'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-direct-missing-landing', 'ci-carrier-direct', 'ci-carrier-from-epic',
   'ci-carrier-diverged', 'ci-carrier-grafted', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',
   'ci-carrier-chain-to-epic', 'ci-carrier-chain-to-live', 'ci-carrier-chain-diverged', 'ci-carrier-refresh-publishes',
   'ci-lineage-reservation', 'ci-lineage-launch',

@@ -165,16 +165,17 @@ function git(root, args, env) {
 }
 
 function scopeBase({ root, base, row, tickets, env, cascade = [] }) {
-  const { resolveOriginRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+  const { findOriginCommit } = require(path.join(__dirname, 'graph-dir.cjs'));
   const plain = { kind: 'ref', ref: base };
   if (!row || !row.epic) return plain;
   const id = Object.keys(tickets || {}).find((k) => tickets[k] === row);
   if (!id || !nonPrimaryParents(id, tickets).length) return plain;
   const merged = [];
   for (const [name, pin] of new Map([[row.epic, null], ...cascade])) {
-    const ref = pin ? `origin/${name}` : resolveOriginRef(root, name, env);
-    if (!ref) continue;
-    const sha = git(root, ['rev-parse', '--verify', `${pin || ref}^{commit}`], env).stdout.trim();
+    const origin = pin ? null : findOriginCommit(root, name, env);
+    if (!pin && !origin) continue;
+    const ref = origin?.ref || `origin/${name}`;
+    const sha = pin ? git(root, ['rev-parse', '--verify', `${pin}^{commit}`], env).stdout.trim() : origin.oid;
     if (!sha || pin && sha !== pin || git(root, ['merge-base', '--is-ancestor', sha, 'HEAD'], env).status !== 0) {
       if (pin) throw new Error(`diamond scope base: the worktree does not contain the committed carrier head for ${ref}`);
       continue;

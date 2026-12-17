@@ -3924,6 +3924,26 @@ nativeFixtureTest('epic reservation survives an interrupted native receipt and r
   }
 });
 
+test('epic recovery releases only a quiescent Codex launcher known to lack permission', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-ci-launch-'));
+  try {
+    const recorder = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+    const native = { dispatch_id: 'gated-ci', receipt_store: recorder.storeDir,
+      spawn_started: true, spawn_authorized: false };
+    const observe = overrides => boundaryModule.observeNativeDisposition({
+      attempt: 'gated-ci', native_dispatch: { ...native, ...overrides },
+    }, tmp);
+    assert.equal(observe({}).disposition, 'not_applied');
+    assert.equal(observe({ host_pid: process.pid }), null);
+    assert.equal(observe({ child_pid: process.pid }), null);
+    assert.equal(observe({ spawn_authorized: undefined }), null);
+    assert.equal(observe({ spawn_authorized: true }), null);
+    assert.equal(observe({ result_digest: 'unexpected-result' }), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 nativeFixtureTest('epic reservation reconciles a detached native receipt after the host exits', async () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-recovery-')));
   const family = { userInfo: os.userInfo, homedir: os.homedir };

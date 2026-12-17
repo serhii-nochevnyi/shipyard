@@ -49,6 +49,7 @@ const { bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, dig
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const EXACT_OPTIONS = ['expect-pr', 'expect-head', 'expect-base-oid'];
+const RAW_GIT = Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
 const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
 const REPAIR_DUTIES = new Set(['ci-fix', 'review-fix', 'finalize', 'merge']);
 const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
@@ -341,17 +342,19 @@ async function main(argv) {
     return;
   }
   const opts = cliOptions(argv);
-  const { ticket, exact } = opts;
+  const { ticket } = opts;
+  let exact = opts.exact;
   const asJson = opts.json;
   const noFetch = opts['no-fetch'];
   const worktree = fs.realpathSync(opts.worktree);
   const base = opts.base;
-  if (exact) {
+  function enableRawGit() {
     requireFact(!require('./architecture-target.cjs').GIT_SCOPE_KEYS.some(key => Object.hasOwn(process.env, key)),
       'exact base refresh refuses inherited Git checkout overrides');
     // @invariant: All Git probes and mutations use the recorded objects and ancestry.
-    Object.assign(process.env, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
+    Object.assign(process.env, RAW_GIT);
   }
+  if (exact) enableRawGit();
   const env = gitEnvironment();
   process.env.GIT_CONFIG_PARAMETERS = [process.env.GIT_CONFIG_PARAMETERS,
     ...['maintenance.auto=false', 'gc.auto=0'].map(admission.shellQuote)].filter(Boolean).join(' ');
@@ -641,7 +644,7 @@ async function main(argv) {
     return JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   }
   function saveReceipt(update) {
-    const next = { ...receipt, fingerprint, ...update };
+    const next = { ...receipt, fingerprint, ...update, ...(exact && { exact }) };
     if (owner) {
       if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
         controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
@@ -783,6 +786,14 @@ async function main(argv) {
   async function protectedRepair(run) {
     receipt = readReceipt();
     requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
+    if (receipt?.exact) {
+      const bound = receipt.exact;
+      requireFact(subject && bound.pr === subject.pr && bound.head === initial && bound.baseOid === expectedBase
+        && (!exact || digest(exact) === digest(bound)), 'the recorded exact refresh differs from its repair reservation');
+      exact = bound;
+      enableRawGit();
+      Object.assign(env, RAW_GIT);
+    }
     if (!guarded) {
       authority();
       initial = exact?.head || head();
