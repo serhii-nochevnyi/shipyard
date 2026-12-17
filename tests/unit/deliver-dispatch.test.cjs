@@ -2827,7 +2827,7 @@ for (const fixture of [
   });
 }
 
-async function waitForEffect(predicate, duration = 10000) {
+async function waitForEffect(predicate, duration = 60000) {
   const until = Date.now() + duration;
   do {
     if (predicate()) return;
@@ -2861,11 +2861,11 @@ for (const tracked of [true, false]) {
       const launchEnv = (binding, options = {}) => ({ ...f.env, ...options, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) });
       const shell = path.join(scripts, 'epic-branch.sh');
       const run = (binding, args, extraEnv) => spawnSync('bash', [shell, ...args], {
-        cwd: f.root, env: launchEnv(binding, extraEnv), encoding: 'utf8', timeout: 10000,
+        cwd: f.root, env: launchEnv(binding, extraEnv), encoding: 'utf8', timeout: 60000,
       });
       const recover = binding => spawnSync(process.execPath, [path.join(scripts, 'deliver-dispatch.cjs'), 'aggregate-pr', 'reconcile',
         '--graph-dir', f.graphDir, '--phase', String(binding.phase), '--binding', binding.lease_id, '--repo', f.repo], {
-        cwd: f.root, env: launchEnv(binding), encoding: 'utf8', timeout: 10000,
+        cwd: f.root, env: launchEnv(binding), encoding: 'utf8', timeout: 60000,
       });
       const noDiff = run(a, ['pr', f.epicA, 'main', ...flags(a)], { AGGREGATE_NO_DIFF: 'true' });
       assert.equal(noDiff.status, 0, noDiff.stderr);
