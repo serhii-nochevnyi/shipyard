@@ -2510,8 +2510,7 @@ async function act(id, action) {
   const guard = valueFlag('guard');
   if (guard) {
     if (!owner) throw new Error('a detached guard requires the current epic owner');
-    const round = admission.verifyGuard({ graphDir: GRAPH_DIR, ticket: id, guard }, { env: remoteContext.env });
-    if (!round.members.some(member => member.ticket === id)) throw new Error('the selected ticket does not belong to this guard');
+    admission.verifyGuardMember({ graphDir: GRAPH_DIR, ticket: id, guard }, { env: remoteContext.env });
   }
   if (action === 'merge' || action === 'retarget') {
     if (action === 'merge') return mergeOne(id);

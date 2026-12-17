@@ -38,7 +38,7 @@ const flag = (name) => {
 // `--graph` excluded like the other value-carrying flags: left out, a flag-first
 // invocation makes the graph PATH the "ticket". Not generalized — --json is
 // boolean, and a skip-after-any-flag rule would eat the ticket after it.
-const VALUE_FLAGS = ['--worktree', '--base', '--graph'];
+const VALUE_FLAGS = ['--worktree', '--base', '--graph', '--claim'];
 const ticket = argv.find((a, i) => !a.startsWith('--') && !VALUE_FLAGS.includes(argv[i - 1]));
 
 function fail(msg, code = 2) {
@@ -47,7 +47,7 @@ function fail(msg, code = 2) {
 }
 
 if (!ticket || !flag('worktree') || !flag('base')) {
-  fail('usage: scope-gate.cjs <ticket> --worktree <path> --base <ref> [--json]');
+  fail('usage: scope-gate.cjs <ticket> --worktree <path> --base <ref> [--graph <dir>] [--claim <successor>] [--json]');
 }
 
 const worktree = path.resolve(flag('worktree'));
@@ -97,10 +97,15 @@ if (unanswerable.length) {
 
 const covered = (p) => declared.some((d) => owns(d, p));
 
-const { scopeBase, cascadeRefs } = require(path.join(__dirname, 'diamond-parents.cjs'));
+const { scopeBase, cascadeInputs } = require(path.join(__dirname, 'diamond-parents.cjs'));
 let measured;
 try {
-  measured = scopeBase({ root: worktree, base, row: t, tickets, cascade: cascadeRefs(ticket, tickets, graphDir) });
+  const claim = flag('claim');
+  if (argv.includes('--claim') && (!/^successor-[a-f0-9-]{36}$/.test(claim || '')
+      || argv.indexOf('--claim') !== argv.lastIndexOf('--claim'))) fail('scope claim must identify exactly one successor');
+  const cascade = claim ? Object.entries(require('./deliver-dispatch.cjs').publicationScopePins({ graphDir, ticket, worktree, claim }))
+    : cascadeInputs(ticket, tickets, graphDir, { worktree });
+  measured = scopeBase({ root: worktree, base, row: t, tickets, cascade });
 } catch (e) {
   fail(e.message);
 }

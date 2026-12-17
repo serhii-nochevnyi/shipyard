@@ -21,7 +21,7 @@ const { verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { bindEffectTarget, createRunController } = require('./run-controller.cjs');
 const { createCapacityCoordinator } = require('./capacity-lease.cjs');
 const { resolveTicketBase, MAX_BYTES } = require('./ticket-base.cjs');
-const { nonPrimaryParents, cascadeRefs } = require('./diamond-parents.cjs');
+const { nonPrimaryParents, cascadeInputs } = require('./diamond-parents.cjs');
 const { ensureDependencies } = require('./worktree-deps.cjs');
 const { proveReachability } = require('./run-reachability.cjs');
 const { activeDrift } = require('./drift-record.cjs');
@@ -441,6 +441,7 @@ function reserve(ctx, snapshot, entry, resources, action, observed, nativeSlot) 
     }
     if (admission) {
       const slot = admission.reserveAttempt({ attempt: entry.attempt, fingerprint: effect.fingerprint, role: entry.kind });
+      if (slot.reason === 'capacity-full' && slot.coverage === 'shared') return null;
       if (!slot.admitted || !slot.created) hold('CAPACITY_HELD', 'shared capacity is unavailable or needs reconciliation');
     }
     shared.intents[key] = { ...effect, status: 'linked' };
@@ -449,11 +450,11 @@ function reserve(ctx, snapshot, entry, resources, action, observed, nativeSlot) 
   });
 }
 
-function checkReservation(ctx, snapshot, entry) {
+function checkReservation(ctx, snapshot, entry, members = entry.members || (entry.member ? [entry.member] : [])) {
   const key = intentKey(ctx.binding, entry.attempt);
   const shared = ctx.effects.read();
   assertProtection(ctx, snapshot, shared, entry.kind);
-  checkGuardTargets(ctx, snapshot, shared, entry.members || (entry.member ? [entry.member] : []));
+  checkGuardTargets(ctx, snapshot, shared, members);
   const claim = shared.intents[key];
   const local = snapshot.record.checkpoint.intents[key];
   if (!claim || claim.status !== 'linked' || local?.status !== 'linked' || digest(claim) !== digest(local)
@@ -560,10 +561,11 @@ function pickBase(ctx, facts, snapshot, repo) {
   if (remoteOid(ctx, repo, base.base) !== base.oid) hold('BASE_MOVED', 'origin moved the selected base; recompute before preparation');
   const inherited = {};
   if (nonPrimaryParents(facts.id, snapshot.tickets).length) {
-    const branches = new Set([facts.row.epic, ...cascadeRefs(facts.id, snapshot.tickets, ctx.graphDir)]);
-    for (const branch of branches) {
+    const cascade = cascadeInputs(facts.id, snapshot.tickets, ctx.graphDir, { state: snapshot.published.state, repository: repo.slug });
+    const branches = new Map([[facts.row.epic, null], ...cascade]);
+    for (const [branch, head] of branches) {
       const oid = branch === base.base ? base.oid : remoteOid(ctx, repo, branch);
-      if (git(repo.root, ['rev-parse', '--verify', 'refs/remotes/origin/' + branch + '^{commit}'], ctx.env) !== oid) {
+      if (head && head !== oid || git(repo.root, ['rev-parse', '--verify', 'refs/remotes/origin/' + branch + '^{commit}'], ctx.env) !== oid) {
         hold('BASE_MOVED', 'a same-phase dependency lacks its current tracking commit');
       }
       inherited[branch] = oid;
@@ -627,26 +629,30 @@ function commitSuccessor(ctx, observed, input, repo, base) {
     entry.reserving = true;
     entry.runtime = input.runtime;
   }, { proof: preliminary });
-  return withView(ctx, snapshot => {
+  const prepared = withView(ctx, snapshot => {
     const { entry, facts } = recheck(snapshot);
     if (!entry.reserving) hold('RECONCILE_REQUIRED', 'the successor reservation changed');
     const branch = facts.member.branch;
     const resources = [resource(entry.repository, 'ticket', entry.ticket), resource(entry.repository, 'ref', branch),
       resource(entry.repository, 'worktree', worktree)];
     if (facts.board.pr_binding?.number) resources.push(resource(entry.repository, 'pr', facts.board.pr_binding.number));
+    const fingerprint = reserve(ctx, snapshot, entry, resources, 'create', {
+      head: null, base: base.oid, branch,
+      details: { ref: base.ref, worktree, plan: facts.plan, handoff: base.handoff_digest, runtime: entry.runtime },
+    }, true);
+    delete entry.reserving;
+    if (fingerprint === null) return null;
     entry.worktree = worktree;
     entry.checkout = repo;
     entry.base = base;
     entry.branch = branch;
-    entry.fingerprint = reserve(ctx, snapshot, entry, resources, 'create', {
-      head: null, base: base.oid, branch,
-      details: { ref: base.ref, worktree, plan: facts.plan, handoff: base.handoff_digest, runtime: entry.runtime },
-    }, true);
+    entry.fingerprint = fingerprint;
     entry.tracker.state = 'consumed';
-    delete entry.reserving;
     entry.status = 'claimed';
     return structuredClone(entry);
   }, { proof: preliminary });
+  if (prepared === null) hold('CAPACITY_HELD', 'shared capacity is full');
+  return prepared;
 }
 
 function checkWorktree(ctx, entry) {
@@ -904,12 +910,13 @@ function observeMember(ctx, { facts, checkoutInfo, slug, duty }) {
 }
 
 function checkMemberSet(ctx, rows, members) {
-  if (rows.length !== members.length || rows.some(({ facts, checkoutInfo, duty }, index) => {
+  if (rows.length !== members.length || rows.some(({ facts, checkoutInfo, slug, duty }, index) => {
     const member = members[index];
     return facts.id !== member.ticket || facts.board.pr !== member.pr || facts.board.pr_binding.branch !== member.head
       || facts.board.head_sha !== member.head_oid || facts.board.pr_base !== member.base || duty !== member.duty
       || checkoutInfo.repository !== member.repository || checkoutInfo.root !== member.checkout
-      || checkoutInfo.common !== member.common || facts.row.branch !== member.canonical_branch;
+      || checkoutInfo.common !== member.common || facts.row.branch !== member.canonical_branch
+      || slug !== member.slug || Boolean(facts.row.repo) !== member.foreign;
   })) hold('GUARD_CHANGED', 'the committed guard set or PR subject changed; reconcile the round');
 }
 
@@ -931,20 +938,27 @@ function guardAttempt(input, options = {}) {
       dispatch_id: input.dispatchId || null, members, member_digest: digest(members), status: 'pending',
     };
   });
-  return withView(ctx, snapshot => {
+  const prepared = withView(ctx, snapshot => {
     const entry = attemptFor(snapshot, selector, 'guard');
     if (entry.status !== 'pending' || entry.epoch !== ctx.binding.epoch) {
       hold('RECONCILE_REQUIRED', 'the pending guard reservation changed');
     }
     checkMemberSet(ctx, guardMembers(ctx, snapshot, input), members);
     const keys = members.map(({ repository, pr }) => resource(repository, 'ref', 'refs/shipyard/guards/pr/' + pr));
-    entry.fingerprint = reserve(ctx, snapshot, entry, keys, 'guard', {
+    const fingerprint = reserve(ctx, snapshot, entry, keys, 'guard', {
       head: null, base: null, branch: null,
       details: { runtime: entry.runtime, dispatch_id: entry.dispatch_id, member_digest: entry.member_digest },
     }, true);
+    if (fingerprint === null) {
+      entry.status = 'invalid';
+      return null;
+    }
+    entry.fingerprint = fingerprint;
     entry.status = 'registered';
     return { guard: selector, graph_dir: ctx.graphDir, members };
   });
+  if (prepared === null) hold('CAPACITY_HELD', 'shared capacity is full');
+  return prepared;
 }
 
 function consumeGuard(input, options = {}) {
@@ -984,16 +998,29 @@ function baseProtectedByOther(shared, repository, branch, authorizedKey = null) 
 }
 
 function verifyGuard(input, options = {}) {
+  return verifyGuardScope(input, options);
+}
+
+function verifyGuardMember(input, options = {}) {
+  return verifyGuardScope(input, options, normalizeTicketId(input.ticket)).members[0];
+}
+
+function verifyGuardScope(input, options, selected) {
   const ctx = context(input, options, true);
-  const entry = withView(ctx, snapshot => {
+  const check = snapshot => {
     const guard = attemptFor(snapshot, input.guard, 'guard');
     if (!['registered', 'dispatching', 'detached', 'native'].includes(guard.status) || digest(guard.members) !== guard.member_digest
         || input.runtime && guard.runtime !== input.runtime) hold('GUARD_CHANGED', 'the guard attempt is stale');
-    checkReservation(ctx, snapshot, guard);
-    checkMemberSet(ctx, guardMembers(ctx, snapshot, guard), guard.members);
-    return structuredClone(guard);
-  });
-  for (const member of entry.members) {
+    const members = selected === undefined ? guard.members : guard.members.filter(member => member.ticket === selected);
+    if (!members.length) hold('EPIC_MEMBERSHIP_MISMATCH', 'the selected ticket does not belong to this guard');
+    const reservation = checkReservation(ctx, snapshot, guard, members);
+    if (reservation.operation?.details?.member_digest !== guard.member_digest)
+      hold('GUARD_CHANGED', 'the guard membership differs from its durable reservation');
+    checkMemberSet(ctx, guardMembers(ctx, snapshot, selected === undefined ? guard : { ticket: selected }), members);
+    return { guard, members };
+  };
+  const { guard: original, members } = withView(ctx, snapshot => structuredClone(check(snapshot)));
+  for (const member of members) {
     const live = exactPr(ctx, member.slug, member.pr, member.checkout);
     if (live.state !== 'OPEN' || live.headRefName !== member.head || live.headRefOid !== member.head_oid
         || live.baseRefName !== member.base || live.baseRefOid !== member.base_oid) {
@@ -1001,12 +1028,10 @@ function verifyGuard(input, options = {}) {
     }
   }
   return withView(ctx, snapshot => {
-    const guard = attemptFor(snapshot, input.guard, 'guard');
-    checkReservation(ctx, snapshot, guard);
-    checkMemberSet(ctx, guardMembers(ctx, snapshot, guard), guard.members);
-    if (digest(guard) !== digest(entry)) hold('GUARD_CHANGED', 'the guard changed during live verification');
-    return { graphDir: ctx.graphDir, ticket: entry.ticket, guard: entry.attempt, runtime: entry.runtime,
-      members: entry.members, dispatchId: entry.dispatch_id, binding: ctx.binding, env: ctx.env };
+    const { guard } = check(snapshot);
+    if (digest(guard) !== digest(original)) hold('GUARD_CHANGED', 'the guard changed during live verification');
+    return { graphDir: ctx.graphDir, ticket: original.ticket, guard: original.attempt, runtime: original.runtime,
+      members, dispatchId: original.dispatch_id, binding: ctx.binding, env: ctx.env };
   });
 }
 
@@ -1096,11 +1121,11 @@ function assertGuardDuty(action, member) {
 
 function guardAdmit(input, options = {}) {
   const ctx = context(input, options, true);
-  const parent = input.guard ? verifyGuard(input, options) : null;
+  const parent = input.guard ? verifyGuardMember(input, options) : null;
   const rows = withView(ctx, snapshot => guardMembers(ctx, snapshot, { ticket: input.ticket }));
   const member = observeMember(ctx, rows[0]);
   assertGuardDuty(input.action, member);
-  if (parent && !parent.members.some(expected => digest(expected) === digest(member))) {
+  if (parent && digest(parent) !== digest(member)) {
     hold('GUARD_DUTY_REFUSED', 'the requested action is outside the current scoped duty');
   }
   const attempt = 'duty-' + crypto.randomUUID();
@@ -1113,7 +1138,7 @@ function guardAdmit(input, options = {}) {
   }
   return withView(ctx, snapshot => {
     checkMemberSet(ctx, guardMembers(ctx, snapshot, { ticket: input.ticket }), [member]);
-    if (parent) checkReservation(ctx, snapshot, attemptFor(snapshot, input.guard, 'guard'));
+    if (parent) checkReservation(ctx, snapshot, attemptFor(snapshot, input.guard, 'guard'), [member]);
     if (input.action === 'retarget' && !Object.values(snapshot.record.checkpoint.handoff).some(handoff =>
       handoff.status !== 'verified' && handoff.children?.[member.ticket]?.number === member.pr
         && handoff.children[member.ticket].headOid === member.head_oid)) {
@@ -1146,7 +1171,7 @@ function verifyDuty(input, options = {}) {
     if (entry.ticket !== normalizeTicketId(input.ticket) || entry.action !== input.action || entry.status !== 'registered') {
       hold('GUARD_DUTY_REFUSED', 'the durable duty does not match the ticket and role');
     }
-    if (entry.parent) checkReservation(ctx, snapshot, attemptFor(snapshot, entry.parent, 'guard'));
+    if (entry.parent) checkReservation(ctx, snapshot, attemptFor(snapshot, entry.parent, 'guard'), [entry.member]);
     return structuredClone(entry);
   });
   const current = observeMember(ctx, withView(ctx, snapshot => guardMembers(ctx, snapshot, { ticket: row.ticket }))[0]);
@@ -1292,5 +1317,5 @@ module.exports = Object.freeze({
   assertGuardDuty,
   checkGuardTargets, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
   recordTracker, repositoryAndRoot, reserveGuardRef, resolveClaimBase, scopedFront, settleGuardRef, shellQuote, targetMode,
-  trackerChallenge, verifyDuty, verifyGuard,
+  trackerChallenge, verifyDuty, verifyGuard, verifyGuardMember,
 });

@@ -401,17 +401,25 @@ async function launch(argv, options = {}) {
     if (guard) options.epicDispatch = { graphDir, guard: guard.guard, dispatchId };
     const preflightFn = options.preflightRound || sentinelPreflight.preflightRound;
     try {
-      preflightFn({
+      await preflightFn({
         projectWorktree: worktreePath, graphDir,
         ...(guard ? { guard: guard.guard, env: launchEnv, observePr: options.observePr }
           : { prs: sentinelRoundPrs(graph.tickets, state, front), env: launchEnv }),
         ...(options.preflightRun ? { run: options.preflightRun } : {}),
       });
+      if (guard) epicAdmission.verifyGuard({ graphDir, guard: guard.guard }, options);
     } catch (error) {
+      if (guard) {
+        try {
+          epicAdmission.reconcileAttempt({ graphDir, guard: guard.guard }, { ...options, observeReceipt: undefined });
+        } catch (recovery) {
+          throw Object.assign(new Error(`${error.message || error}\nGuard ${guard.guard}: ${recovery.message}`, { cause: error }),
+            { code: error.code || recovery.code });
+        }
+      }
       releaseCapacity?.();
       throw error;
     }
-    if (guard) epicAdmission.verifyGuard({ graphDir, guard: guard.guard }, options);
     return launchPrSentinel({ args, row, projectRoot, graphDir, dispatchId, dir, options });
   }
 
@@ -826,6 +834,26 @@ function publicationRecord(graphDir, reference, claim) {
   return attempt;
 }
 
+function publicationAttempt(ctx, selector, ticket, row) {
+  const attempt = publicationRecord(ctx.graphDir, ctx.reference, selector);
+  if (attempt.ticket !== ticket || attempt.repository !== ctx.repo.repository || attempt.worktree !== ctx.worktree
+      || attempt.checkout?.common !== ctx.repo.common || attempt.branch !== canonicalRef(row.branch, 'ticket branch')
+      || !attempt.base || row.repo && row.repo.toLowerCase() !== ctx.repo.slug.toLowerCase()) {
+    fail('ATTEMPT_UNKNOWN', 'the prepared claim does not bind this ticket, repository, branch and worktree');
+  }
+  return attempt;
+}
+
+function publicationScopePins({ graphDir, ticket, worktree, claim }) {
+  const { row } = loadTicket(graphDir, ticket);
+  const ctx = stagedContext({ graphDir, phase: phaseNumber(row.phase), input: {}, worktree: fs.realpathSync(worktree), options: {} });
+  const attempt = publicationAttempt(ctx, claim, ticket, row);
+  if (ctx.step('git', ['symbolic-ref', '--quiet', 'HEAD']) !== attempt.branch) {
+    fail('ATTEMPT_UNKNOWN', 'the worktree no longer holds the prepared branch');
+  }
+  return attempt.base.inherited || {};
+}
+
 function reconcilePublication(argv, options) {
   const [ticket, ...flags] = argv;
   const input = exactFlags(flags, ['claim', 'graph-dir']);
@@ -1122,16 +1150,13 @@ function ticketPublication({ ticket, graphDir, worktree, input, options, reconci
   const phase = phaseNumber(row.phase);
   const ctx = stagedContext({ graphDir, phase, input, worktree: fs.realpathSync(worktree), options });
   const { step, repo, controller, owner } = ctx;
-  const attempt = publicationRecord(graphDir, ctx.reference, input.claim);
+  const attempt = publicationAttempt(ctx, input.claim, ticket, row);
   const action = 'ticket-publish';
   const id = 'publish-' + input.claim;
   const previous = controller.readEffect(owner, id);
   const pinned = previous.local?.operation.details;
   const board = state[ticket] || {};
-  if (attempt.ticket !== ticket || attempt.repository !== repo.repository || attempt.worktree !== ctx.worktree
-      || attempt.checkout?.common !== repo.common || attempt.branch !== canonicalRef(row.branch, 'ticket branch')
-      || !attempt.base || row.repo && row.repo.toLowerCase() !== repo.slug.toLowerCase()
-      || board.repo && board.repo.toLowerCase() !== repo.slug.toLowerCase()) {
+  if (board.repo && board.repo.toLowerCase() !== repo.slug.toLowerCase()) {
     fail('ATTEMPT_UNKNOWN', 'the prepared claim does not bind this ticket, repository, branch and worktree');
   }
   const branch = row.branch;
@@ -1166,7 +1191,7 @@ function ticketPublication({ ticket, graphDir, worktree, input, options, reconci
   const gate = ['--worktree', ctx.worktree, '--base', base];
   const runLocalGates = (oid = selected.oid) => {
     if (!step('git', ['log', '--oneline', `${oid}..HEAD`])) fail('PUBLISH_REFUSED', 'the ticket has no commits beyond its base');
-    script('scope-gate', [ticket, '--worktree', ctx.worktree, '--base', oid, '--graph', graphDir]);
+    script('scope-gate', [ticket, '--worktree', ctx.worktree, '--base', oid, '--graph', graphDir, '--claim', input.claim]);
     script('comment-policy', ['check', ticket, '--worktree', ctx.worktree, '--base', oid,
       '--head', currentHead(), '--project-root', projectRoot, '--json']);
   };
@@ -2864,6 +2889,7 @@ module.exports = Object.freeze({
   parseBuildArgs,
   build,
   loadTicket,
+  publicationScopePins,
   phaseNumber,
   sentinelRoundPrs,
   launch,

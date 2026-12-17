@@ -416,7 +416,7 @@ process.exit(result.status ?? 1);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.b), f.seed);
 });
 
-function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
+function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond = false } = {}) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-real-publication-')));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project'), worktree = path.join(temp, 'ticket'), origin = path.join(temp, 'origin.git');
@@ -434,6 +434,7 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   };
   const json = (file, value) => write(file, JSON.stringify(value));
   const child = 'T-55-14', parent = 'T-55-13', branch = 'ticket/T-55-14-publish', parentBranch = 'ticket/T-55-13-parent';
+  const carrier = 'T-55-12', carrierBranch = 'ticket/T-55-12-carrier', alias = 'ticket/T-55-12-renamed';
   const base = 'epic/55-test', repo = 'acme/demo';
   const plan = '.planning/phases/55-test/55-14-PLAN.md';
   fs.mkdirSync(root);
@@ -449,7 +450,22 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   git(root, 'commit', '-qm', 'seed');
   const seed = git(root, 'rev-parse', 'HEAD');
   git(root, 'remote', 'add', 'origin', 'git@github.com:acme/demo.git');
-  git(root, 'worktree', 'add', '-qb', branch, worktree);
+  let carrierHead, parentHead = seed;
+  if (diamond) {
+    git(root, 'switch', '-qc', parentBranch);
+    write(path.join(root, 'parent.js'), 'module.exports = 3;\n');
+    git(root, 'add', 'parent.js');
+    git(root, 'commit', '-qm', 'open primary parent');
+    parentHead = git(root, 'rev-parse', 'HEAD');
+    git(root, 'switch', '-qc', alias, seed);
+    write(path.join(root, 'carrier.js'), 'module.exports = 4;\n');
+    git(root, 'add', 'carrier.js');
+    git(root, 'commit', '-qm', 'open renamed non-primary parent');
+    carrierHead = git(root, 'rev-parse', 'HEAD');
+    git(root, 'switch', '-q', 'main');
+  }
+  git(root, 'worktree', 'add', '-qb', branch, worktree, parentHead);
+  if (diamond) git(worktree, 'merge', '-q', '--no-ff', '--no-edit', carrierHead);
   write(path.join(worktree, 'owned.js'), 'module.exports = 2;\n');
   git(worktree, 'add', 'owned.js');
   git(worktree, 'commit', '-qm', 'ticket change');
@@ -459,12 +475,17 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   git(root, 'add', 'parent.js');
   git(root, 'commit', '-qm', 'parent squash');
   const baseOid = git(root, 'rev-parse', 'HEAD');
-  git(root, 'push', origin, base);
+  git(root, 'push', origin, base, ...(diamond ? [parentBranch, alias] : []));
   git(root, 'update-ref', 'refs/remotes/origin/' + base, baseOid);
+  if (diamond) git(root, 'update-ref', 'refs/remotes/origin/' + parentBranch, parentHead);
+  const admittedBase = diamond ? { base: parentBranch, ref: 'refs/remotes/origin/' + parentBranch, oid: parentHead,
+    handoff_digest: null, inherited: { [base]: seed, [alias]: carrierHead },
+    proof: { kind: 'open-parent', ticket: parent, number: 30, branch: parentBranch } } : null;
   const row = { phase: 55, plan, type: 'implementation', risk: 'low', epic: base, files: ['owned.js'], repo: null };
   const tickets = { [child]: { ...row, branch, title: 'Publish child',
-    ...(!rootTicket && { primary_parent: parent, pr_base: parentBranch, depends_on: [parent] }) },
-    [parent]: { ...row, branch: parentBranch, title: 'Parent', pr_base: base } };
+    ...(!rootTicket && { primary_parent: parent, pr_base: parentBranch, depends_on: [parent, ...(diamond ? [carrier] : [])] }) },
+    [parent]: { ...row, branch: parentBranch, title: 'Parent', pr_base: base },
+    ...(diamond && { [carrier]: { ...row, branch: carrierBranch, title: 'Carrier', pr_base: base, files: ['carrier.js'] } }) };
   json(path.join(graph, 'tickets.json'), { tickets });
   const original = os.userInfo, originalHome = os.homedir;
   const scoped = fn => {
@@ -479,13 +500,13 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   const claim = 'successor-' + randomUUID(), dispatch = 'dd-' + randomUUID();
   const intent = legacy ? 'legacy-publish-' + digest(child) : 'publish-' + claim;
   const parentPr = { number: 30, title: 'Parent', state: 'closed', draft: false, merged: true, merge_commit_sha: baseOid,
-    html_url: 'https://github.com/acme/demo/pull/30', head: { ref: parentBranch, sha: seed, repo: { full_name: repo } },
+    html_url: 'https://github.com/acme/demo/pull/30', head: { ref: parentBranch, sha: parentHead, repo: { full_name: repo } },
     base: { ref: base, sha: baseOid, repo: { full_name: repo } }, body: 'Ticket: ' + parent };
   const model = path.join(temp, 'github.json');
   json(model, { pulls: [parentPr], labels: [], creates: [], comments: [], requested: [], reviews: [] });
 
   const handoff = { status: 'verified', outcome: 'external', repository: repo, epic: base, intentId: 'original-merge',
-    parent: { ticket: parent, number: 30, branch: parentBranch, headOid: seed }, landingOid: baseOid, target: base,
+    parent: { ticket: parent, number: 30, branch: parentBranch, headOid: parentHead }, landingOid: baseOid, target: base,
     targetOid: baseOid, targetRef: 'refs/remotes/origin/' + base, children: { [child]: { status: 'absent' } },
     childBases: { [child]: base } };
   const { createDispatchBoundary, createDurableRecorder } = require(path.join(scripts, 'dispatch-boundary.cjs'));
@@ -505,7 +526,7 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   const { receipt } = boundary.dispatch({ runtime: 'claude', role: 'executor', signals: {} }, { ticket: child });
   write(path.join(worktree, artifactApi.PR_BODY_NAME), `Ticket: ${child}\n\nPublish the real repaired head.\n`);
   write(path.join(worktree, artifactApi.EVIDENCE_NAME), 'Verification evidence\n');
-  const artifact = scoped(() => artifactApi.seal({ ticket: child, role: 'executor', worktreePath: worktree, base,
+  const artifact = scoped(() => artifactApi.seal({ ticket: child, role: 'executor', worktreePath: worktree, base: admittedBase?.base ?? base,
     recorder, dispatchId: receipt.dispatch_id, result: { status: 'committed', id: child, summary: 'Complete', blocking_count: 0 } }));
   const output = path.join(stateDir, dispatch, 'result.jsonl');
   const deadPid = 2147483647;
@@ -516,7 +537,7 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
 
   if (!legacy) scoped(() => {
     const predecessor = controller.reserveEffect(owner, { intentId: claim, action: 'create',
-      target: bindEffectTarget({ worktree, branch, ticket: child, managedWorktree: worktree }), base: baseOid });
+      target: bindEffectTarget({ worktree, branch, ticket: child, managedWorktree: worktree }), base: admittedBase?.oid ?? baseOid });
     assert.equal(controller.linkEffect(owner, claim).granted, true);
     controller.updateEpic(owner, checkpoint => {
       checkpoint.handoff[parent] = handoff;
@@ -525,7 +546,8 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
         checkout: { root, common: owner.repository, slug: repo }, ticket: child, branch: 'refs/heads/' + branch,
         head: seed, dispatch_id: dispatch, detached_pid: deadPid, dispatched: 'linked', fingerprint: predecessor.claim.fingerprint,
         plan: createHash('sha256').update(fs.readFileSync(path.join(root, plan))).digest('hex'),
-        base: { base, ref: 'refs/remotes/origin/' + base, oid: baseOid, handoff_digest: digest(handoff), inherited: {}, proof: null },
+        base: admittedBase ?? { base, ref: 'refs/remotes/origin/' + base, oid: baseOid,
+          handoff_digest: digest(handoff), inherited: {}, proof: null },
       } } };
     });
   });
@@ -533,8 +555,11 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false } = {}) {
   const state = {
     [parent]: { status: 'merged', branch: parentBranch, matched_by: 'head', ready: true, base, base_oid: baseOid,
       pr: 30, pr_branch: parentBranch, pr_binding: { number: 30, branch: parentBranch, ticket: parent, repo },
-      head_sha: seed, merged_into: base, merge_sha: baseOid },
-    [child]: { status: 'pending', branch, matched_by: null, ready: true, base, base_oid: baseOid },
+      head_sha: parentHead, merged_into: base, merge_sha: baseOid },
+    [child]: { status: 'pending', branch, matched_by: null, ready: true, base, base_oid: baseOid,
+      ...(diamond && { cascade_merge: [alias] }) },
+    ...(diamond && { [carrier]: { status: 'pr-open', branch: carrierBranch, pr_branch: alias, pr: 31, matched_by: 'recorded',
+      base, pr_base: base, head_sha: carrierHead, pr_binding: { number: 31, branch: alias, ticket: carrier, repo } } }),
   };
   const wait = require(path.join(scripts, 'wait-events.cjs'));
   const admission = require(path.join(scripts, 'epic-admission.cjs'));
@@ -704,8 +729,24 @@ else if (args[0] === 'label') {
   const recovery = () => scoped(() => Object.values(require(path.join(scripts, 'run-store.cjs')).createRepositoryEffectStore()
     .read().intents).find(entry => entry.operation.action === 'legacy-publish-review'));
   return { git, worktree, origin, branch, initial, baseOid, effects, barrier, release, model, takeover, reconcile, effectProcessPresent,
-    settlePreUpgrade, recovery, publish: extra => launch(args, extra), claim: () => scoped(() => controller.readEffect(scope, intent).claim) };
+    carrierHead, settlePreUpgrade, recovery, publish: extra => launch(args, extra),
+    claim: () => scoped(() => controller.readEffect(scope, intent).claim) };
 }
+
+test('protected pre-PR fallback publishes a child retaining its renamed carrier', t => {
+  const f = prePrDispatchFixture(t, { diamond: true });
+  const { spawnSync } = require('node:child_process');
+  const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
+  const publication = call(f.publish());
+  assert.equal(publication.status, 0, publication.stderr);
+  const actual = f.git(f.worktree, 'rev-parse', 'HEAD');
+  assert.equal(f.git(f.worktree, 'show', '-s', '--format=%P', actual), `${f.initial} ${f.baseOid}`);
+  f.git(f.worktree, 'merge-base', '--is-ancestor', f.carrierHead, actual);
+  assert.deepEqual(f.git(f.worktree, 'diff', '--name-only', f.baseOid, actual).split('\n'), ['carrier.js', 'owned.js']);
+  assert.equal(f.claim().progress.repair.result.head, actual);
+  assert.equal(call(f.reconcile()).status, 0);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['merge', 'push', 'create']);
+});
 
 for (const interruption of ['none', 'before', 'after']) test(`protected repair publishes one draft through the real dispatcher after ${interruption}`, async t => {
   const f = prePrDispatchFixture(t);

@@ -1280,7 +1280,16 @@ function architectureRemote() {
   return answer([]);
 }
 
-test('the status CLI publishes the exact completed Codex and Claude architecture reviews', async () => {
+let statusFixture = Promise.resolve();
+function statusTest(name, exercise) {
+  test(name, () => {
+    const result = statusFixture.then(exercise);
+    statusFixture = result.catch(() => {});
+    return result;
+  });
+}
+
+statusTest('the status CLI publishes the exact completed Codex and Claude architecture reviews', async () => {
   const codex = require('./helpers/codex-arch-review-fixtures.cjs');
   const claude = require('./helpers/claude-role-fixtures.cjs');
   const load = name => require(path.join(path.dirname(TRAILER), name + '.cjs'));
@@ -1388,5 +1397,102 @@ os.userInfo = () => ({ homedir: os.homedir() });\n`);
     }
   }
 });
+
+for (const interruption of ['lost acknowledgement', 'pre-submission interruption']) {
+  statusTest(`the legacy status CLI reconciles a ${interruption}`, async () => {
+    const codex = require('./helpers/codex-arch-review-fixtures.cjs');
+    const load = name => require(path.join(path.dirname(TRAILER), name + '.cjs'));
+    const { createRepositoryEffectStore } = load('run-store');
+    const { effectProcessPresent } = load('run-controller');
+    const f = codex.fixture();
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(W, 'legacy-status-')));
+    const { homedir, userInfo } = os;
+    os.homedir = () => temp;
+    os.userInfo = () => ({ homedir: temp });
+    try {
+      const repo = 'acme/demo';
+      codex.git(f.root, ['remote', 'add', 'origin', 'https://github.com/acme/demo.git']);
+      const completed = (await codex.unitJudgment(f)).result;
+      assert.equal(completed.artifact.outcome, 'conform');
+      const { pr: view, head, base } = f;
+      const graphDir = path.join(f.root, '.planning', 'graph');
+      const rest = { number: view.number, state: 'open', draft: false, title: view.title, body: view.body,
+        html_url: `https://github.com/${repo}/pull/${view.number}`,
+        head: { ref: view.headRefName, sha: head, repo: { full_name: repo } },
+        base: { ref: 'main', sha: base, repo: { full_name: repo } } };
+      const remotePath = path.join(temp, 'remote.json');
+      const readRemote = () => JSON.parse(fs.readFileSync(remotePath, 'utf8'));
+      const setRemote = state => fs.writeFileSync(remotePath, JSON.stringify(state));
+      const lost = interruption === 'lost acknowledgement';
+      setRemote({ view, rest, statuses: [{ id: 21, context: 'merge-gate', state: 'pending', description: 'baseline' }],
+        lostAcknowledgement: lost });
+      const preload = path.join(temp, 'legacy.cjs');
+      fs.writeFileSync(preload, `const os = require('node:os'); os.homedir = () => ${JSON.stringify(temp)};
+os.userInfo = () => ({ homedir: os.homedir() });
+if (process.env.ARCHITECTURE_STOP_BEFORE_SUBMISSION === '1' && process.argv[1] === ${JSON.stringify(TRAILER)}) {
+  const cp = require('node:child_process');
+  const spawn = cp.spawn;
+  cp.spawn = (...args) => {
+    const child = spawn(...args);
+    if (args[1]?.[0] === '-e' && args[2]?.detached && child.connected) child.send = () => {
+      child.once('close', () => process.kill(process.pid, 'SIGKILL'));
+      child.kill('SIGKILL');
+    };
+    return child;
+  };
+}
+`);
+      fs.writeFileSync(path.join(temp, 'gh'), `#!${process.execPath}\n(${architectureRemote.toString()})();\n`, { mode: 0o755 });
+      const invoke = (stop = false) => spawnSync(process.execPath, [TRAILER, 'write', String(view.number), '--repo', repo,
+        '--graph', graphDir, '--arch-review', 'conform', '--drift-check', 'fresh', '--degenerate-green', 'clean',
+        '--base-tree', completed.result.base_tree], { cwd: f.root, encoding: 'utf8', env: { ...process.env,
+          PATH: temp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+          ARCHITECTURE_REMOTE: remotePath, SHIPYARD_EPIC_BINDING: '',
+          ARCHITECTURE_STOP_BEFORE_SUBMISSION: stop ? '1' : '' } });
+      const claim = () => {
+        const claims = Object.values(createRepositoryEffectStore().read().intents);
+        assert.equal(claims.length, 1);
+        return claims[0];
+      };
+      const first = invoke(!lost);
+      if (lost) assert.equal(first.status, 1, first.stderr);
+      else assert.equal(first.signal, 'SIGKILL', first.stderr);
+      const pending = claim();
+      assert.equal(pending.status, 'linked');
+      assert.equal(pending.runner.submitted, lost ? true : undefined);
+      assert.equal(effectProcessPresent(pending.runner.pid), false);
+      assert.equal(effectProcessPresent(-pending.runner.group), false);
+      assert.equal(readRemote().statuses.length, lost ? 2 : 1);
+      if (lost) {
+        const applied = readRemote();
+        setRemote({ ...applied, statuses: applied.statuses.slice(1) });
+        assert.match(invoke().stderr, /the live status does not confirm the requested verdict/);
+        assert.equal(readRemote().statuses.length, 1);
+        assert.equal(claim().status, 'linked');
+        setRemote(applied);
+      }
+      const retry = invoke();
+      assert.equal(retry.status, 0, retry.stderr);
+      const settled = claim();
+      const after = readRemote();
+      assert.equal(settled.status, 'settled');
+      assert.equal(settled.settlement.evidence.status_id, 22);
+      assert.equal(settled.settlement.evidence.status_id, after.statuses[0].id);
+      const url = new URL(settled.settlement.evidence.target_url);
+      assert.match(url.searchParams.get('shipyard_status'), new RegExp(`^${settled.intent_id}-[0-9a-f]{32}$`));
+      assert.equal(url.searchParams.get('base'), base);
+      assert.equal(after.statuses.length, 2);
+      assert.equal(invoke().status, 0);
+      assert.equal(readRemote().statuses.length, 2);
+      setRemote({ ...after, statuses: [{ ...after.statuses[0], id: 23 }, ...after.statuses] });
+      assert.match(invoke().stderr, /confirmed architecture status changed/);
+      assert.equal(readRemote().statuses.length, 3);
+    } finally {
+      codex.cleanupJudgment(f);
+      os.homedir = homedir;
+      os.userInfo = userInfo;
+    }
+  });
+}
 
 done();

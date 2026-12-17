@@ -639,6 +639,20 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
   process.stdout.write('main');
 } else if (args[0] === 'api' && match) {
   answer(data.pulls.find(row => row.number === Number(match[1])));
+} else if (data.architectureStatus && args[0] === 'api' && endpoint.endsWith('/commits/' + data.architectureStatus.head + '/statuses')) {
+  answer(data.architectureStatus.rows);
+} else if (data.architectureStatus && args[0] === 'api' && endpoint.startsWith('repos/')) {
+  const match = /\\/statuses\\/([a-f0-9]{40})$/.exec(endpoint);
+  if (!match || match[1] !== data.architectureStatus.head) process.exit(44);
+  const fields = Object.fromEntries(args.filter((arg, index) => args[index - 1] === '-f').map(arg => {
+    const split = arg.indexOf('=');
+    return [arg.slice(0, split), arg.slice(split + 1)];
+  }));
+  data.architectureStatus.rows.unshift({ id: 22, ...fields });
+  data.architectureStatus.writes++;
+  fs.writeFileSync(file, JSON.stringify(data));
+  if (data.architectureStatus.lostAcknowledgement !== false) process.exit(1);
+  answer(data.architectureStatus.rows[0]);
 } else if (data.review && args[0] === 'api' && endpoint.endsWith('/files')) {
   answer([[{ filename: 'src/thing.js' }]]);
 } else if (data.review && args[0] === 'api' && endpoint.endsWith('/comments')) {
@@ -729,6 +743,177 @@ if (args[0] === 'repo' && args[1] === 'view' && args.includes('.defaultBranchRef
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
       NODE_OPTIONS: '--require=' + preload, SHIPYARD_GRAPH_DIR: f.graph },
   };
+}
+
+for (const unsubmitted of [false, true]) {
+  test(`controlled restart resolves an exact legacy architecture status (${unsubmitted ? 'unsubmitted' : 'lost acknowledgement'})`,
+    { timeout: 30000 }, async t => {
+      const f = fixture(t);
+      const ticket = 'T-55-02';
+      const { branch, epic: base } = f.rows[ticket];
+      const repo = 'fixture/disposable';
+      const number = 42;
+      const head = 'a'.repeat(40);
+      const baseOid = 'b'.repeat(40);
+      const description = 'arch-review=conform, drift-check=fresh';
+      const baseline = { id: 21, context: 'merge-gate', state: 'pending', description: 'baseline' };
+      f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+      f.git('config', 'protocol.allow', 'never');
+      fs.writeFileSync(path.join(f.root, '.planning', 'config.json'), JSON.stringify({ git: { base_branch: 'main' } }));
+      const pr = { number, state: 'open', draft: false, title: ticket + ': Architecture', body: 'Ticket: ' + ticket,
+        html_url: `https://github.com/${repo}/pull/${number}`,
+        head: { ref: branch, sha: head, repo: { full_name: repo } },
+        base: { ref: base, sha: baseOid, repo: { full_name: repo } } };
+      const statuses = { [ticket]: { status: 'pr-open', matched_by: 'head', branch, pr: number,
+        pr_binding: { ticket, repo, branch, number }, head_sha: head, pr_base: base, pr_base_sha: baseOid, epic: base, repo } };
+      const remote = startRetargetFixture(f, [pr]);
+      const change = callback => {
+        const data = remote.snapshot();
+        callback(data);
+        fs.writeFileSync(remote.file, JSON.stringify(data));
+      };
+      change(data => { data.architectureStatus = { head, rows: [baseline], writes: 0 }; });
+      const controllerPath = path.resolve(__dirname, scripts, 'run-controller.cjs');
+      const id = 'trailer-' + digest([repo, number, head, base, baseOid, description]);
+      const targetUrl = `https://github.com/${repo}/pull/${number}/commits/${head}?`
+        + new URLSearchParams({ shipyard_status: id + '-' + 'c'.repeat(32), base: baseOid });
+      const source = `
+        const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand } = require(${JSON.stringify(controllerPath)});
+        const { graphDir, ticket, repo, number, branch, base, head, baseOid, description, id, targetUrl, unsubmitted } = JSON.parse(process.argv[1]);
+        const scope = bindEpic({ graphDir, phase: 55 });
+        const controller = createRunController();
+        const target = bindRemotePrTarget({ repo, number, branch, ticket, relatedBranches: [base] });
+        const { claim } = controller.reserveEffect(scope, { intentId: id, target, action: 'architecture-status',
+          head, base: baseOid, details: { description, pr: number, repo, submitter_pid: process.pid,
+            baseline: 21, status_protocol: 1, target_url: targetUrl } });
+        if (unsubmitted) {
+          const { spawn } = require('node:child_process');
+          const worker = spawn(process.execPath, ['-e', ''], { detached: true, stdio: 'ignore' });
+          controller.registerLegacyStatusRunner(scope, id, digest(claim), worker.pid);
+          worker.once('exit', () => { process.exitCode = 1; });
+        } else {
+          const grant = { graphDir, phase: 55, id, action: 'architecture-status' };
+          runEffectCommand('gh', ['api', 'repos/' + repo + '/statuses/' + head, '-f', 'state=success',
+            '-f', 'context=merge-gate', '-f', 'description=' + description, '-f', 'target_url=' + targetUrl],
+            { cwd: process.cwd(), env: process.env, grant, authorize(group) {
+              controller.registerLegacyStatusRunner(scope, id, digest(claim), group);
+              grant.runner = group;
+            } }).then(() => process.exit(2), error => {
+              console.error(error.message);
+              process.exitCode = error.quiescent ? 1 : 3;
+            });
+        }
+      `;
+      const first = spawnSync(process.execPath, ['-e', source, JSON.stringify({ graphDir: f.graph, ticket, repo,
+        number, branch, base, head, baseOid, description, id, targetUrl, unsubmitted })],
+      { cwd: f.root, env: remote.env, encoding: 'utf8', timeout: 15000 });
+      assert.equal(first.status, 1, first.stderr);
+      const controller = createRunController();
+      const scope = bindEpic({ graphDir: f.graph, phase: 55 });
+      const retained = () => controller.readEffect(scope, id);
+      const before = retained();
+      assert.equal(before.local, null);
+      assert.equal(before.claim.status, 'linked');
+      assert.equal(before.claim.runner.submitted, unsubmitted ? undefined : true);
+      assert.equal(remote.snapshot().architectureStatus.writes, unsubmitted ? 0 : 1);
+      const appliedRows = remote.snapshot().architectureStatus.rows;
+      let statusReads = 0;
+      const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: { step(script, args) {
+        if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+        if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+        if (script === 'git') {
+          assert.deepEqual(args, ['ls-remote', '--exit-code', '--refs', 'origin', 'refs/heads/' + base]);
+          return true;
+        }
+        assert.equal(script, 'gh');
+        assert.equal(args[0], 'api');
+        assert.ok(!args.includes('POST') && !args.includes('-f'));
+        if (args.some(arg => arg.includes('/pulls?'))) return [[remote.snapshot().pulls[0]]];
+        if (args[1]?.includes('/statuses?')) {
+          assert.deepEqual(args, ['api', `repos/${repo}/commits/${head}/statuses?per_page=100`, '--paginate', '--slurp']);
+          statusReads++;
+          return [remote.snapshot().architectureStatus.rows];
+        }
+        assert.deepEqual(args, ['api', `repos/${repo}/pulls/${number}`]);
+        return remote.snapshot().pulls[0];
+      } } });
+      publishFixture(f, statuses);
+      const proof = approval(restart.status().identity, Date.now());
+      const drained = restart.request(unsubmitted ? 'bind-legacy' : 'activate', proof);
+      const evidence = () => inventory(f, drained, proof);
+      assert.throws(() => controller.registerLegacyStatusRunner(scope, id, digest(before.claim), process.pid),
+        /no longer admitted/);
+      if (!unsubmitted) {
+        change(data => { data.architectureStatus.rows = [baseline]; });
+        assert.match((await restart.reconcile(evidence())).restart.holds[0].message, /does not confirm the reserved/);
+        change(data => { data.architectureStatus.rows = [{ ...appliedRows[0], id: 23 }, ...appliedRows]; });
+        assert.match((await restart.reconcile(evidence())).restart.holds[0].message, /does not confirm the reserved/);
+      }
+      change(data => {
+        data.architectureStatus.rows = appliedRows;
+        data.pulls[0].base.sha = 'e'.repeat(40);
+      });
+      assert.match((await restart.reconcile(evidence())).restart.holds[0].message, /differs from the intended repository, head or base/);
+      assert.deepEqual(retained(), before);
+      change(data => { data.pulls[0].base.sha = baseOid; });
+      const publishing = await restart.reconcile(evidence());
+      assert.equal(publishing.restart.stage, 'publishing', JSON.stringify(publishing.restart.holds));
+      assert.equal(restart.complete(evidence()).mode, unsubmitted ? 'legacy' : 'active');
+      assert.ok(statusReads > 0);
+      assert.equal(remote.snapshot().architectureStatus.writes, unsubmitted ? 0 : 1);
+      const { claim, local } = retained();
+      const { settlement, ...settled } = claim;
+      assert.equal(local, null);
+      assert.deepEqual(settled, { ...before.claim, status: 'settled' });
+      assert.equal(settlement.disposition, unsubmitted ? 'not_applied' : 'applied');
+      assert.equal(settlement.evidence.restart, drained.restart.id);
+      assert.equal(settlement.evidence.status_id, unsubmitted ? null : 22);
+      assert.equal(settlement.evidence.target_url, targetUrl);
+      if (unsubmitted) {
+        change(data => { data.architectureStatus.lostAcknowledgement = false; });
+        const trailerPath = path.resolve(__dirname, scripts, 'gate-trailer.cjs');
+        const retrySource = String.raw`
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const Module = require('node:module');
+          const { execFileSync } = require('node:child_process');
+          const input = JSON.parse(process.argv[1]);
+          const trial = new Module(input.trailerPath);
+          trial.filename = input.trailerPath;
+          trial.paths = Module._nodeModulePaths(path.dirname(input.trailerPath));
+          trial._compile(fs.readFileSync(input.trailerPath, 'utf8') +
+            '\nObject.assign(module.exports, { legacyGateAuthority, postLegacyGate });', input.trailerPath);
+          const { legacyGateAuthority, postLegacyGate } = trial.exports;
+          const { graphDir, repo, number, head, description } = input;
+          const authority = legacyGateAuthority({ cwd: process.cwd(), graphDir, repo, pr: number, description });
+          const observe = () => JSON.parse(execFileSync('gh',
+            ['api', 'repos/' + repo + '/commits/' + head + '/statuses'], { encoding: 'utf8' }))[0];
+          const args = ['api', 'repos/' + repo + '/statuses/' + head, '-f', 'state=success',
+            '-f', 'context=merge-gate', '-f', 'description=' + description];
+          postLegacyGate({ authority, before: observe(), observe, description,
+            cwd: process.cwd(), args, verifyReview() {} }).catch(error => {
+            console.error(error.message);
+            process.exitCode = 1;
+          });
+        `;
+        const retry = () => spawnSync(process.execPath, ['-e', retrySource, JSON.stringify({
+          trailerPath, graphDir: f.graph, repo, number, head, description,
+        })], { cwd: f.root, env: remote.env, encoding: 'utf8', timeout: 15000 });
+        const retried = retry();
+        assert.equal(retried.status, 0, retried.stderr);
+        assert.equal(remote.snapshot().architectureStatus.writes, 1);
+        assert.deepEqual(retained(), { claim, local });
+        const statusClaims = Object.values(createRepositoryEffectStore().read().intents)
+          .filter(effect => effect.operation.action === 'architecture-status');
+        const successor = statusClaims.find(effect => effect.operation.details.retry_of === id);
+        assert.equal(statusClaims.length, 2);
+        assert.equal(successor.settlement.disposition, 'applied');
+        assert.equal(successor.settlement.evidence.status_id, 22);
+        assert.equal(retry().status, 0);
+        assert.equal(remote.snapshot().architectureStatus.writes, 1);
+      }
+
+    });
 }
 
 for (const [tracked, loss] of [[true, 'accepted'], [false, 'accepted'], [true, 'absent'], [true, 'refused']]) {

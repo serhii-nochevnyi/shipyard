@@ -207,61 +207,125 @@ function recordArchitectureCompletion(epic, result, dispatchId) {
   });
 }
 
-async function postGate({ authority, description, cwd, duty, graphDir, review, verifyReview }) {
+function legacyGateAuthority({ cwd, graphDir, repo, pr, description }) {
+  const { bindEpic, bindRemotePrTarget, createRunController, legacyStatusIntent } = require('./run-controller.cjs');
+  const { livePull, requireFact } = require('./base-merge.cjs');
+  const controller = createRunController();
+  const live = livePull(cwd, repo, pr);
+  const subject = { repo, pr, branch: live.head.ref, base: live.base.ref, baseOid: live.base.sha };
+  const directory = require('./graph-dir.cjs').resolveGraphDir(graphDir ? ['--graph', graphDir] : [], cwd).dir;
+  const graph = JSON.parse(fs.readFileSync(path.join(directory, 'tickets.json'), 'utf8'));
+  const members = Object.entries(graph.tickets || {}).filter(([, row]) => row.branch === subject.branch
+    && (!row.repo || row.repo.toLowerCase() === repo));
+  const phases = [...new Set(members.length ? members.map(([, row]) => Number(row.phase))
+    : Object.values(graph.tickets || {}).filter(row => row.epic === subject.branch).map(row => Number(row.phase)))];
+  requireFact(members.length <= 1 && phases.length === 1 && Number.isSafeInteger(phases[0]),
+    'legacy architecture status requires a uniquely identified graph target');
+  const phase = phases[0];
+  const scope = bindEpic({ graphDir: directory, phase });
+  const target = bindRemotePrTarget({ repo, number: pr, branch: subject.branch, relatedBranches: [subject.base],
+    ...(members.length ? { ticket: members[0][0] } : {}) });
+  const revision = { repo, number: pr, head: live.head.sha, base: subject.base, baseOid: subject.baseOid };
+  let retryOf;
+  let intent = legacyStatusIntent(revision, description);
+  for (;;) {
+    const claim = controller.readEffect(scope, intent).claim;
+    if (claim?.status !== 'settled' || claim.settlement?.disposition !== 'not_applied'
+        || claim.operation.details.status_protocol !== 1 || !claim.settlement.evidence.restart) break;
+    retryOf = intent;
+    intent = legacyStatusIntent(revision, description, retryOf);
+  }
+  function check() {
+    const row = livePull(cwd, repo, pr);
+    requireFact(row.head.ref === subject.branch && row.head.sha === live.head.sha
+      && row.base.ref === subject.base && row.base.sha === subject.baseOid, 'live duty PR head or base changed');
+    const selected = controller.lookupReviewerTarget({ repo, number: pr, branch: subject.branch, head: live.head.sha,
+      base: subject.base, baseOid: subject.baseOid, title: row.title, body: row.body },
+    { owner: scope, id: intent, action: 'architecture-status' });
+    requireFact(selected.status === 'legacy', 'protected PR mutation requires its current member duty and graph');
+  }
+  check();
+  return { live, subject, controller, check, scope, target, intent, retryOf, directory, phase };
+}
+
+async function postLegacyGate({ authority, before, observe, description, cwd, args, verifyReview }) {
+  const { digest, runEffectCommand } = require('./run-controller.cjs');
+  const { requireFact } = require('./base-merge.cjs');
+  const { controller, scope, target, intent, retryOf, live, subject, directory, phase } = authority;
+  const head = live.head.sha;
+  const readClaim = () => controller.readEffect(scope, intent).claim;
+  const matches = row => row?.state === 'success' && row.description === description;
+  const hasId = row => Number.isSafeInteger(row?.id) && row.id > 0;
+  const recheck = () => { authority.check(); verifyReview(); };
+  let claim = readClaim();
+  if (!claim && matches(before)) return;
+  if (!claim) {
+    requireFact(!before || hasId(before), 'the prior merge-gate status has no exact identity');
+    const marker = `${intent}-${require('node:crypto').randomBytes(16).toString('hex')}`;
+    const targetUrl = `https://github.com/${subject.repo}/pull/${subject.pr}/commits/${head}?`
+      + new URLSearchParams({ shipyard_status: marker, base: subject.baseOid });
+    claim = controller.reserveEffect(scope, { intentId: intent, target, action: 'architecture-status',
+      head, base: subject.baseOid, details: { description, pr: subject.pr, repo: subject.repo, submitter_pid: process.pid,
+        baseline: before?.id ?? null, status_protocol: 1, target_url: targetUrl, ...(retryOf && { retry_of: retryOf }) } }).claim;
+  }
+  const details = claim.operation.details;
+  const targetUrl = details.target_url;
+  const matchesPinned = row => matches(row) && hasId(row) && row.target_url === targetUrl;
+  if (claim.status === 'settled') {
+    requireFact(claim.settlement?.disposition === 'applied' && (details.status_protocol === 1
+      ? matchesPinned(before) && before.id === claim.settlement.evidence.status_id
+      : matches(before)), 'the confirmed architecture status changed');
+    return;
+  }
+  requireFact(claim.status === 'linked' && details.status_protocol === 1 && typeof targetUrl === 'string',
+    'the prior legacy status attempt lacks exact runner custody');
+  const baseline = details.baseline;
+  if (!claim.runner?.submitted) {
+    requireFact((before?.id ?? null) === baseline, 'the current status differs from the reserved verdict baseline');
+    const grant = { graphDir: directory, phase, id: intent, action: 'architecture-status' };
+    await runEffectCommand('gh', [...args, '-f', `target_url=${targetUrl}`], {
+      cwd, env: githubEnvironment(), grant, authorize(group) {
+        recheck();
+        const latest = observe();
+        requireFact((latest?.id ?? null) === baseline, 'the status changed before submission');
+        controller.registerLegacyStatusRunner(scope, intent, digest(claim), group);
+        grant.runner = group;
+      },
+    });
+    claim = readClaim();
+  }
+  recheck();
+  const after = observe();
+  requireFact(matchesPinned(after) && after.id !== baseline, 'the live status does not confirm the requested verdict');
+  controller.settleLegacyStatus(scope, intent, digest(claim), after);
+}
+
+async function postGate({ authority, description, cwd, duty, review, verifyReview }) {
   if (description.length > STATUS_MAX) {
     throw new Error(`the status description is ${description.length} characters, over GitHub's ${STATUS_MAX}`);
   }
   const { live, subject, owner, controller } = authority;
   const { repo } = subject;
   const head = live.head.sha;
-  const { bindEpic, bindRemotePrTarget, createRunController, digest, effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
+  const { effectProcessPresent, runEffectCommand } = require('./run-controller.cjs');
   const { ghProbe, requireFact } = require('./base-merge.cjs');
   const args = ['api', `repos/${repo}/statuses/${head}`, '-f', 'state=success',
     '-f', `context=${STATUS_CONTEXT}`, '-f', `description=${description}`];
-  const targetUrl = owner ? `https://github.com/${repo}/pull/${subject.pr}/commits/${head}?`
-    + new URLSearchParams({ shipyard_review: review.dispatch_id, base: subject.baseOid }) : null;
-  if (targetUrl) args.push('-f', `target_url=${targetUrl}`);
+  const targetUrl = `https://github.com/${repo}/pull/${subject.pr}/commits/${head}?`
+    + new URLSearchParams({ shipyard_review: review.dispatch_id, base: subject.baseOid });
   const observe = () => {
     const rows = JSON.parse(ghProbe(cwd, ['api', `repos/${repo}/commits/${head}/statuses`]));
     requireFact(Array.isArray(rows) && rows.every(row => typeof row?.context === 'string'), 'current status evidence is unreadable');
     return rows.find(row => row.context === STATUS_CONTEXT);
   };
-  const matches = row => row?.state === 'success' && row.description === description && (!targetUrl || row.target_url === targetUrl);
+  const matches = row => row?.state === 'success' && row.description === description && row.target_url === targetUrl;
   const before = observe();
   authority.check();
   verifyReview();
   if (!owner) {
-    if (matches(before)) return;
-    const directory = require('./graph-dir.cjs').resolveGraphDir(graphDir ? ['--graph', graphDir] : [], cwd).dir;
-    const graph = JSON.parse(fs.readFileSync(path.join(directory, 'tickets.json'), 'utf8'));
-    const members = Object.entries(graph.tickets || {}).filter(([, row]) => row.branch === subject.branch
-      && (!row.repo || row.repo.toLowerCase() === repo));
-    const phases = [...new Set(members.length ? members.map(([, row]) => Number(row.phase))
-      : Object.values(graph.tickets || {}).filter(row => row.epic === subject.branch).map(row => Number(row.phase)))];
-    requireFact(members.length <= 1 && phases.length === 1 && Number.isSafeInteger(phases[0]),
-      'legacy architecture status requires a uniquely identified graph target');
-    const scope = bindEpic({ graphDir: directory, phase: phases[0] });
-    const target = bindRemotePrTarget({ repo, number: subject.pr, branch: subject.branch, relatedBranches: [subject.base],
-      ...(members.length ? { ticket: members[0][0] } : {}) });
-    const intent = 'trailer-' + digest([repo, subject.pr, head, subject.base, subject.baseOid, description]);
-    const settlementController = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'applied',
-      evidence: { pr: subject.pr, head, base: subject.base, base_oid: subject.baseOid, description } }) });
-    const granted = settlementController.reserveEffect(scope, { intentId: intent, target, action: 'architecture-status',
-      head, base: subject.baseOid, details: { description, pr: subject.pr, repo, submitter_pid: process.pid,
-        baseline: before?.id ?? null } });
-    requireFact(granted.created, 'the prior legacy status attempt requires reconciliation');
-    await runEffectCommand('gh', args, { cwd, env: githubEnvironment(), authorize() {
-      authority.reload();
-      settlementController.assertLegacyEffect(scope, intent);
-      verifyReview();
-      const latest = observe();
-      requireFact(!matches(latest) && (latest?.id ?? null) === (before?.id ?? null), 'the status changed before submission');
-    } });
-    authority.reload();
-    requireFact(matches(observe()), 'the live status does not confirm the requested verdict');
-    settlementController.settleEffect(scope, intent);
-    return;
+    return postLegacyGate({ authority, before, observe, description, cwd, args, verifyReview });
   }
+  args.push('-f', `target_url=${targetUrl}`);
 
   const attempt = { pr: subject.pr, repo, head, base: subject.base, base_oid: subject.baseOid, description,
     dispatch_id: review.dispatch_id, target_url: targetUrl };
@@ -614,13 +678,17 @@ if (require.main === module) {
       requireFact(gitProbe(process.cwd(), ['rev-parse', `${mergeBase}^{tree}`]).trim() === normSha(baseTree),
         'the supplied base tree differs from the authenticated architecture review');
     }
-    authority = dutyContext({ cwd: process.cwd(), graphDir: flag('graph'), repo, pr, ticket: flag('ticket'),
-      duty: flag('duty'), kinds: new Set(['arch-review']), head,
-      architecture: { dispatch_id: review.dispatch_id, base_tree: baseTree && normSha(baseTree) } });
+    const cwd = process.cwd();
+    const graphDir = flag('graph');
+    const duty = flag('duty');
+    authority = !duty && !process.env.SHIPYARD_EPIC_BINDING
+      ? legacyGateAuthority({ cwd, graphDir, repo, pr, description })
+      : dutyContext({ cwd, graphDir, repo, pr, ticket: flag('ticket'), duty, kinds: new Set(['arch-review']), head,
+        architecture: { dispatch_id: review.dispatch_id, base_tree: baseTree && normSha(baseTree) } });
   } catch (error) { die(error.message); }
   if (authority.live.head.sha !== head || authority.live.base.ref !== live.baseRefName
       || authority.live.base.sha !== live.baseRefOid) die('the verified verdict target changed');
-  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), graphDir: flag('graph'), review, verifyReview }).then(() => {
+  postGate({ authority, description, cwd: process.cwd(), duty: flag('duty'), review, verifyReview }).then(() => {
     console.log(JSON.stringify({ pr, head, context: STATUS_CONTEXT, description, unresolved }, null, 2));
   }).catch(error => die(error.message));
 

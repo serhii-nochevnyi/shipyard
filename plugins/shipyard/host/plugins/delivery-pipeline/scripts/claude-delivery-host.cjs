@@ -652,6 +652,7 @@ function executorCommitInput(options, entry) {
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
     expectedSigner: signingFingerprint(worktree),
     files_modified: row.files,
+    ...(epic?.kind === 'successor' && { inherited: epic.entry.base.inherited }),
     caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, row.files),
     repo: row.repo || null,
     ...verification,

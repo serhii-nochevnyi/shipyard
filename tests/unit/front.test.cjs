@@ -725,6 +725,21 @@ test('once the non-primary parent is in the epic the child is a merge again', ()
   assert.deepStrictEqual(f.actionable.merge, ['C']);
 });
 
+test('a renamed carrier releases the diamond only after its verified PR lands in the epic', () => {
+  const tickets = { ...dmTickets(), R: { phase: '01', branch: 'ticket/R', epic: 'epic/01-x' } };
+  const moved = 'ticket/R-renamed';
+  const repo = 'acme/work';
+  const state = dmState({ status: 'merged', merged_into: moved });
+  Object.assign(state.C, { matched_by: 'head', pr_binding: { ticket: 'C', repo, number: 3, branch: 'ticket/C' } });
+  state.R = { status: 'pr-open', matched_by: 'recorded', branch: 'ticket/R', pr_branch: moved, pr: 4,
+    head_sha: 'a'.repeat(40), pr_binding: { ticket: 'R', repo, number: 4, branch: moved }, checks: checks() };
+  assert.equal(computeFront(tickets, state, { autoMerge: true }).parent_of.C, 'R');
+  Object.assign(state.R, { status: 'merged', merged_into: 'epic/01-x' });
+  assert.deepStrictEqual(computeFront(tickets, state, { autoMerge: true }).actionable.merge, ['C']);
+  state.R.pr_binding.repo = 'foreign/work';
+  assert.deepStrictEqual(computeFront(tickets, state, { autoMerge: true }).actionable.merge, []);
+});
+
 suite('front — a parent that is still moving is a bucket, not work');
 
 // D4. The guard's `wait-parent` had no counterpart on the board, so a held child

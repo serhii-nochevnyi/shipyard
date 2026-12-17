@@ -640,7 +640,7 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
     items.set(request.ticket, request);
   }
   epic.receipt();
-  const { assertGuardDuty, guardAdmit, verifyGuard } = require('./epic-admission.cjs');
+  const { assertGuardDuty, guardAdmit, verifyGuardMember } = require('./epic-admission.cjs');
   for (const member of members) {
     const ticket = member.ticket;
     const { duty, evidence } = items.get(ticket) || {};
@@ -653,8 +653,10 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
       const input = { graphDir: epic.graphDir, guard, ticket, runtime: epic.link.runtime };
       const settings = { ...options, env: epic.env };
       const observe = () => {
-        verifyGuard(input, settings);
-        return member;
+        const current = verifyGuardMember(input, settings);
+        if (canonicalStableStringify(current) !== canonicalStableStringify(member))
+          refuse('GUARD_CHANGED', 'the selected guard member differs from the original native admission');
+        return current;
       };
       if (NATIVE_GUARD_DUTIES.has(duty)) {
         // @invariant: refusing an incompatible authenticated duty must not reserve a child.

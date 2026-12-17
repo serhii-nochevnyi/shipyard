@@ -37,6 +37,11 @@ const upgradedLegacy = record => record.mode === 'legacy' && record.restart?.sta
 const LEGACY_PUBLICATION = 'legacy-publish';
 const LEGACY_PUBLICATION_REVIEW = 'legacy-publish-review';
 const LEGACY_PUBLICATION_ACTIONS = new Set([LEGACY_PUBLICATION, LEGACY_PUBLICATION_REVIEW]);
+const LEGACY_STATUS = 'architecture-status';
+function legacyStatusIntent({ repo, number, head, base, baseOid }, description, retryOf) {
+  return 'trailer-' + digest([repo, number, head, base, baseOid, description, ...(retryOf ? [retryOf] : [])]);
+}
+
 const legacyLifecycleAction = action => ['ensure', 'refresh', 'cleanup'].includes(action);
 const legacyPrActions = new Set(['merge', 'retarget', 'base-repair', 'review-rerequest', 'sentinel-undraft', 'sentinel-rerun']);
 
@@ -1071,6 +1076,106 @@ function createRunController(options = {}) {
     });
   }
 
+  function legacyStatusRevision(claim) {
+    const { operation, intent_id: id } = claim;
+    const { repo, pr: number, description, baseline, target_url: targetUrl, retry_of: retryOf } = operation.details;
+    const { branch: headRef, canonical_branch: graphRef, head, base: baseOid } = operation;
+    const baseRefs = claim.resources.filter(item => item.kind === 'ref' && item.value !== headRef);
+    const baseRef = baseRefs[0]?.value;
+    const tickets = claim.resources.filter(item => item.kind === 'ticket');
+    const marker = typeof targetUrl === 'string' && /[?&]shipyard_status=([^&]+)/.exec(targetUrl)?.[1];
+    if (!REPO_SLUG.test(repo || '') || repo !== repo.toLowerCase() || !Number.isSafeInteger(number) || number < 1
+        || headRef !== graphRef || !headRef?.startsWith('refs/heads/') || baseRefs.length !== 1
+        || !baseRef?.startsWith('refs/heads/') || tickets.length > 1 || !validOid(head) || !validOid(baseOid)
+        || typeof description !== 'string' || !description || !marker || !marker.startsWith(id + '-')
+        || !/^[a-f0-9]{32}$/.test(marker.slice(id.length + 1))
+        || retryOf !== undefined && !/^trailer-[0-9a-f]{64}$/.test(retryOf)
+        || baseline !== null && (!Number.isSafeInteger(baseline) || baseline < 1)) {
+      refuse('EFFECT_HELD', 'the architecture status lacks an exact PR revision and marker');
+    }
+    const branch = headRef.slice('refs/heads/'.length), base = baseRef.slice('refs/heads/'.length);
+    const subject = { repo, number, branch, head, base, baseOid };
+    const target = verifiedTarget(bindRemotePrTarget({ repo, number, branch, ticket: tickets[0]?.value, relatedBranches: [base] }));
+    if (id !== legacyStatusIntent(subject, description, retryOf)
+        || targetUrl !== `https://github.com/${repo}/pull/${number}/commits/${head}?`
+          + new URLSearchParams({ shipyard_status: marker, base: baseOid })
+        || stable(claim.resources) !== stable(target.resources)
+        || claim.fingerprint !== digest({ operation, resources: claim.resources })) {
+      refuse('EFFECT_HELD', 'the architecture status lacks an exact PR revision and marker');
+    }
+    return { subject, target };
+  }
+
+  function checkLegacyStatusPredecessor(record, scope, shared, claim, subject) {
+    const details = claim.operation.details;
+    if (details.retry_of === undefined) return;
+    const previous = shared.intents[intentKey(scope.identity, details.retry_of)];
+    const proof = previous?.settlement?.evidence;
+    const transition = [record?.restart, ...(record?.restart_history || [])]
+      .find(row => row?.id === proof?.restart);
+    if (previous?.status !== 'settled' || previous.epoch !== null || previous.lease_id !== null
+        || previous.operation.action !== LEGACY_STATUS || previous.operation.details.status_protocol !== 1
+        || previous.runner?.submitted !== undefined || previous.settlement.disposition !== 'not_applied'
+        || transition?.stage !== 'complete' || transition.quiescence?.transition !== transition.id
+        || stable(proof) !== stable({ ...legacyStatusEvidence(previous, null), base_ref: subject.base, restart: transition.id })
+        || stable(claim.resources) !== stable(previous.resources)
+        || stable(subject) !== stable(legacyStatusRevision(previous).subject)
+        || details.description !== previous.operation.details.description) {
+      refuse('EFFECT_HELD', 'the renewed architecture status requires its exact unsubmitted restart receipt');
+    }
+  }
+
+  function withRestartLegacyStatus(binding, transition, id, expected, callback) {
+    return withEpicOwner(binding, (record, scope) => effects().transact(shared => {
+      const protection = checkProtection(shared, scope, record);
+      const key = intentKey(scope.identity, id);
+      const local = record.checkpoint.intents[key] ?? null;
+      const claim = shared.intents[key] ?? null;
+      const operation = claim?.operation;
+      const details = operation?.details;
+      const runner = claim?.runner;
+      const stopped = pid => Number.isSafeInteger(pid) && pid > 1 && !effectProcessPresent(pid);
+      if (record.restart?.id !== transition || record.restart.stage !== 'reconciling'
+          || record.restart.quiescence?.transition !== transition || protection.legacy_targets
+          || local || claim?.status !== 'linked' || claim.epoch !== null || claim.lease_id !== null
+          || operation.action !== LEGACY_STATUS || details.status_protocol !== 1
+          || digest({ local, claim }) !== expected
+          || claim.fingerprint !== digest({ operation, resources: claim.resources })
+          || !stopped(details.submitter_pid) || runner && (!stopped(runner.pid)
+            || !Number.isSafeInteger(runner.group) || runner.group <= 1 || effectProcessPresent(-runner.group)
+            || runner.submitted !== undefined && runner.submitted !== true)) {
+        refuse('RESTART_EFFECT', 'the architecture status lacks its exact stopped legacy reservation');
+      }
+      const { subject, target } = legacyStatusRevision(claim);
+      const actual = targetProtection(shared, target);
+      if (!memberAllowsTarget(record.members, target)
+          || actual.status !== 'protected' || epicKey(actual.protection.identity) !== scope.key) {
+        refuse('RESTART_EFFECT', 'the architecture status lacks an exact protected PR revision and marker');
+      }
+      checkLegacyStatusPredecessor(record, scope, shared, claim, subject);
+      return callback(claim, subject);
+    }));
+  }
+
+  function restartLegacyStatusObservation(binding, transition, id, expected) {
+    return withRestartLegacyStatus(binding, transition, id, expected, (claim, subject) => ({
+      subject, submitted: claim.runner?.submitted === true, targetUrl: claim.operation.details.target_url,
+      baseline: claim.operation.details.baseline, description: claim.operation.details.description,
+    }));
+  }
+
+  function settleRestartLegacyStatus(binding, transition, id, expected, status) {
+    return withRestartLegacyStatus(binding, transition, id, expected, (claim, subject) => {
+      const submitted = claim.runner?.submitted === true;
+      if (submitted ? !matchesLegacyStatus(claim, status) : status !== null) {
+        refuse('RESTART_EFFECT', 'the architecture status readback differs from its guarded submission');
+      }
+      claim.status = 'settled';
+      claim.settlement = { disposition: submitted ? 'applied' : 'not_applied',
+        evidence: { ...legacyStatusEvidence(claim, status), base_ref: subject.base, restart: transition } };
+    });
+  }
+
   function protectRestartTargets(binding, id, reference, targets) {
     return changeRestart(binding, id, ({ record, scope, restart, now }) => {
       currentEpic({ epics: { [scope.key]: record } }, ownerBinding(reference), now);
@@ -1340,7 +1445,15 @@ function createRunController(options = {}) {
         && current.progress?.reinit === 'running' && current.progress.pr === number && current.progress.head === head
         && current.operation.details.repository === target.repository && current.operation.branch === target.branch
         && current.operation.details.base === base && current.operation.details.base_oid === baseOid;
-      if (outstandingEffects(shared, target.resources).some(claim => !ignoresOwnReservation || claim !== current)) {
+      const observesOwnStatus = publication?.action === LEGACY_STATUS && current?.status === 'linked' && current.epoch === null
+        && current.operation.action === LEGACY_STATUS && current.operation.branch === target.branch
+        && current.operation.head === head && current.operation.base === baseOid
+        && current.operation.details.repo === repo && current.operation.details.pr === number
+        && current.resources.some(item => item.repository === target.repository && item.kind === 'pr' && item.value === number)
+        && current.resources.some(item => item.repository === target.repository && item.kind === 'ref'
+          && item.value === canonicalRef(base, 'status base'));
+      if (outstandingEffects(shared, target.resources).some(claim =>
+        claim !== current || !(ignoresOwnReservation || observesOwnStatus))) {
         return { status: 'hold' };
       }
     }
@@ -1493,6 +1606,62 @@ function createRunController(options = {}) {
     }));
   }
 
+  function withLegacyStatusClaim(binding, id, callback) {
+    return withEffectOwner(binding, (scope, record, current) => effects().transact(shared => {
+      const claim = shared.intents[intentKey(scope.identity, id)];
+      if (record || restartPending(current) || current && (current.mode !== 'legacy' || current.requested_mode)
+          || claim?.status !== 'linked' || claim.epoch !== null || claim.operation.action !== LEGACY_STATUS
+          || claim.operation.details.status_protocol !== 1
+          || Object.values(shared.protections).some(marker => !marker.legacy_targets && intersects(marker.targets, claim.resources))) {
+        refuse('EFFECT_HELD', 'the original legacy architecture status is no longer admitted');
+      }
+      if (claim.operation.details.retry_of !== undefined) {
+        checkLegacyStatusPredecessor(current, scope, shared, claim, legacyStatusRevision(claim).subject);
+      }
+      return callback(claim);
+    }));
+  }
+
+  function legacyStatusRunnerStopped(claim) {
+    const pid = claim.runner?.pid ?? claim.operation.details.submitter_pid;
+    return Number.isSafeInteger(pid) && pid > 1 && (pid === process.pid || !effectProcessPresent(pid))
+      && (!claim.runner || !effectProcessPresent(-claim.runner.group));
+  }
+
+  function registerLegacyStatusRunner(binding, id, previous, group) {
+    integer(group, 'effect process group');
+    return withLegacyStatusClaim(binding, id, claim => {
+      if (group <= 1 || digest(claim) !== previous || claim.runner?.submitted || !legacyStatusRunnerStopped(claim)) {
+        refuse('EFFECT_HELD', 'the original legacy status runner may have submitted or may still be active');
+      }
+      claim.runner = { pid: process.pid, group };
+    });
+  }
+
+  function matchesLegacyStatus(claim, status) {
+    const details = claim.operation.details;
+    return Number.isSafeInteger(status?.id) && status.id > 0 && status.id !== details.baseline
+      && status.context === 'merge-gate' && status.state === 'success'
+      && status.description === details.description && status.target_url === details.target_url;
+  }
+
+  function legacyStatusEvidence(claim, status) {
+    const details = claim.operation.details;
+    return { pr: details.pr, head: claim.operation.head, base_oid: claim.operation.base, description: details.description,
+      status_id: status?.id ?? null, target_url: details.target_url };
+  }
+
+  function settleLegacyStatus(binding, id, previous, status) {
+    return withLegacyStatusClaim(binding, id, claim => {
+      if (digest(claim) !== previous || claim.runner?.submitted !== true || !legacyStatusRunnerStopped(claim)
+          || !matchesLegacyStatus(claim, status)) {
+        refuse('EFFECT_HELD', 'the legacy status has no exact confirmed submission');
+      }
+      claim.status = 'settled';
+      claim.settlement = { disposition: 'applied', evidence: legacyStatusEvidence(claim, status) };
+    });
+  }
+
   function pendingStagedEffects(binding, targetBinding, actions) {
     const target = verifiedTarget(targetBinding);
     return withEpicOwner(binding, (record, scope) => {
@@ -1592,6 +1761,9 @@ function createRunController(options = {}) {
         if (!current) assertNoOrphanEpic(shared, scope);
         if (!record && shared.protections[scope.key] && !shared.protections[scope.key].legacy_targets) {
           refuse('EFFECT_HELD', 'repository protection has already closed legacy intake for this epic');
+        }
+        if (kind === LEGACY_STATUS && !record && operation.details.status_protocol === 1) {
+          checkLegacyStatusPredecessor(current, scope, shared, entry, legacyStatusRevision(entry).subject);
         }
         const existing = shared.intents[key];
         if (existing) {
@@ -1982,6 +2154,15 @@ function createRunController(options = {}) {
   }
 
   function authorizeEffectCommand(binding, id, action, runner, { observe = false, continuedReadiness = false } = {}) {
+    if (action === LEGACY_STATUS) {
+      return withLegacyStatusClaim(binding, id, claim => {
+        if (observe || runner !== process.pid || claim.runner?.group !== runner || claim.runner.submitted
+            || !effectProcessPresent(claim.runner.pid)) {
+          refuse('SESSION_FENCED', 'the legacy architecture status subprocess has no current runner grant');
+        }
+        claim.runner.submitted = true;
+      });
+    }
     return stagedEffect(binding, id, action, (claim, context) => {
       if (claim.status !== 'linked' || (!observe && context.mode !== 'active')
           || claim.runner?.id !== runner || claim.runner.epoch !== context.epoch || claim.runner.group !== process.pid) {
@@ -2584,6 +2765,8 @@ function createRunController(options = {}) {
     takeRestart,
     restartInventory,
     restartReviewObservation,
+    restartLegacyStatusObservation,
+    settleRestartLegacyStatus,
     protectRestartTargets,
     recordRestartAttempt,
     recordRestartHandoff,
@@ -2603,6 +2786,8 @@ function createRunController(options = {}) {
     assertPrEffectOwner,
     assertLegacyEffect,
     registerLegacySentinelRunner,
+    registerLegacyStatusRunner,
+    settleLegacyStatus,
     stagedEffect,
     reviewerReservation,
     registerSentinelReviewRunner,
@@ -2673,8 +2858,9 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
         if (grant) {
           try {
             const controller = require(${JSON.stringify(__filename)}).createRunController();
-            const binding = ${JSON.stringify([...LEGACY_PUBLICATION_ACTIONS])}.includes(grant.action)
-              ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase, membership: [grant.ticket] })
+            const binding = ${JSON.stringify([...LEGACY_PUBLICATION_ACTIONS, LEGACY_STATUS])}.includes(grant.action)
+              ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase,
+                ...(grant.ticket && { membership: [grant.ticket] }) })
               : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
             if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
             if (deadline !== null && Date.now() >= deadline) process.exit(1);
@@ -2794,7 +2980,7 @@ module.exports = Object.freeze({
   effectProcessPresent,
   runEffectCommand,
   aggregateReadinessContinuation, aggregateReadinessReceipt, guardedPrCanContinue, guardedPrUnsubmitted,
-  reviewRequestCanContinue, reviewRequestIntent,
+  reviewRequestCanContinue, reviewRequestIntent, legacyStatusIntent,
   statusFor,
   resumeEvidence,
   digest,
