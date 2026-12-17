@@ -1653,7 +1653,7 @@ if (require.main === module) {
     assert.ok(fs.existsSync(path.join(f.dir, 'fetched-' + advanced)));
 
     f.approve({ other: f.grant(58) });
-    const withdrawn = await observe(row => row.mode === 'legacy');
+    const withdrawn = await observe(row => row.mode === 'legacy' && coordinatorOf(row).outcome?.kind === 'withdrawn');
     assert.deepEqual([coordinatorOf(withdrawn).outcome.kind, coordinatorOf(withdrawn).outcome.reason],
       ['withdrawn', 'approval_withdrawn']);
   });
