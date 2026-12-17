@@ -341,10 +341,11 @@ function attachment(view, grant, identify) {
 }
 
 function rollbackGrant(info, view, request, dependencies, deadline) {
-  const row = view.owner && coordinatorRecovery(view);
+  const nativeRollback = view.restart?.direction === 'rollback' && view.restart.stage !== 'complete';
+  const row = nativeRollback ? view.restart.prior_checkpoint?.recovery?.coordinator : view.owner && coordinatorRecovery(view);
   const rollback = view.checkpoint?.recovery?.rollback_authority;
   const unverified = () => refusal('cutover', 'rollback_authority_unverified', 'verify_original_scoped_rollback_authority');
-  if (view.mode !== 'rollback' || !row || row.intake !== false
+  if ((view.mode !== 'rollback' && !(view.mode === 'active' && rollback?.native_restart === true)) || !row || row.intake !== false
       || row.enrollment_id !== request.enrollmentId || digest(row.scope ?? null) !== digest(info.scope)
       || rollback?.grant_digest !== row.grant_digest || rollback?.integration_oid !== row.integration_oid
       || !SHA.test(rollback?.grant_digest || '') || !OID.test(rollback?.integration_oid || '')
@@ -359,10 +360,26 @@ function rollbackGrant(info, view, request, dependencies, deadline) {
   const config = configAt(info.root, rollback.integration_oid, until);
   const grant = enrollmentGrant(info, request.enrollmentId, dependencies, until,
     { branch: rollback.branch, integrationOid: rollback.integration_oid, config }, true);
-  if (grant.digest !== rollback.grant_digest || rollback.deadline !== rollback.stopped_at + grant.approval.grace_ms) {
+  if (grant.digest !== rollback.grant_digest || rollback.deadline !== rollback.stopped_at + grant.approval.grace_ms
+      || (rollback.native_restart && !path.isAbsolute(grant.approval.cutover_evidence_path || ''))) {
     throw unverified();
   }
   return { ...grant, rollback };
+}
+
+function completedNativeRollback(view, info, enrollmentId) {
+  const restart = view.restart;
+  if (view.mode !== 'legacy' || restart?.direction !== 'rollback' || restart.stage !== 'complete') return null;
+  const enrollment = restart.approval?.approval?.enrollment;
+  const recovery = restart.prior_checkpoint?.recovery;
+  const authority = recovery?.rollback_authority;
+  const owner = recovery?.coordinator;
+  if (enrollment?.id !== enrollmentId || owner?.enrollment_id !== enrollmentId || owner.intake !== false
+      || digest(owner.scope ?? null) !== digest(info.scope) || authority?.native_restart !== true
+      || authority.grant_digest !== enrollment.digest || authority.integration_oid !== enrollment.integration_oid
+      || owner.grant_digest !== enrollment.digest || owner.integration_oid !== enrollment.integration_oid
+      || !safeId(authority.reason)) return null;
+  return { kind: 'withdrawn', reason: authority.reason };
 }
 
 function safeOutcome(result) {
@@ -382,16 +399,84 @@ function safeOutcome(result) {
     attempt: safeId(attempt) ? attempt : undefined, landing_oid: OID.test(landing_oid || '') ? landing_oid : undefined });
 }
 
+function readNativeEvidence(authority, direction, deadline, grace, initial = false) {
+  let evidence;
+  try { evidence = authority.readEvidence(direction); }
+  catch {
+    if (!initial) return null;
+    throw refusal('cutover', 'native_restart_evidence_unavailable', 'verify_host_restart_inventory');
+  }
+  if (!boundedInt(evidence.deadline_at, 1, deadline) || !boundedInt(evidence.grace_ms, 1, 30_000)
+      || evidence.grace_ms > grace || evidence.deadline_at <= Date.now()
+      || (initial && evidence.deadline_at - evidence.grace_ms <= Date.now())) {
+    if (!initial) return null;
+    throw refusal('cutover', 'native_restart_deadline_unverified', 'verify_original_restart_deadline');
+  }
+  return evidence;
+}
+
+async function completeNativeRestart({ native, controller, info, ownerId, identify, direction, deadline, upperBound, grace, pollMs, reauthorize }) {
+  const before = native.restart.status();
+  const verifyClaim = () => {
+    reauthorize();
+    if (processOwnerId(identify(process.pid), process.pid) !== ownerId) {
+      throw refusal('epic_owner', 'worker_process_identity_unverified', 'verify_detached_process_group');
+    }
+  };
+  verifyClaim();
+  const pending = before.restart?.stage && before.restart.stage !== 'complete' ? before
+    : native.restart.request(direction, readNativeEvidence(native, direction, upperBound, grace, true));
+  if (pending.restart.direction !== direction) {
+    throw refusal('cutover', 'native_restart_direction_changed', 'verify_original_restart_transition');
+  }
+  const id = pending.restart.id;
+  const originalDeadline = pending.restart.approval.deadline_at;
+  let resync = false;
+  while (Date.now() < Math.min(deadline, originalDeadline)) {
+    verifyClaim();
+    const evidence = readNativeEvidence(native, direction, Math.min(upperBound, originalDeadline), grace);
+    if (evidence?.transition === id && evidence.deadline_at === originalDeadline) {
+      const current = native.restart.status();
+      if (current.restart?.id === id && current.restart.stage === 'complete' && current.owner?.pid !== process.pid) {
+        throw refusal('epic_owner', 'lease_held', 'attach_to_current_owner');
+      }
+      const ownsPublication = current.owner?.pid === process.pid && current.owner.owner_id === ownerId
+        && current.restart?.stage === 'publishing' && current.restart.publication && current.restart.holds.length === 0;
+      const rebuilt = !resync && ownsPublication ? current : await native.restart.reconcile(evidence);
+      if (rebuilt.restart.publication && rebuilt.restart.holds.length === 0) {
+        verifyClaim();
+        const fresh = readNativeEvidence(native, direction, Math.min(upperBound, originalDeadline), grace);
+        if (fresh?.transition === id && fresh.deadline_at === originalDeadline) {
+          try {
+            const completed = requireView(native.restart.complete(fresh), info);
+            const binding = controller.attachRestart(completed.binding, { transition: id, enrollment: native.enrollment });
+            return { ...completed, binding };
+          } catch (error) {
+            if (!['RESTART_QUIESCENCE', 'RESTART_EVIDENCE', 'RESYNC_REQUIRED', 'GIT_CONTROL_BUSY'].includes(error.code)) throw error;
+            resync = error.code === 'RESYNC_REQUIRED';
+          }
+        }
+      }
+      if (rebuilt.restart.holds.some(item => !['RESTART_QUIESCENCE', 'RESTART_EVIDENCE', 'RESTART_BUSY', 'GIT_CONTROL_BUSY'].includes(item.code))) {
+        throw refusal('cutover', 'native_restart_reconciliation_held', 'inspect_native_restart_status');
+      }
+    }
+    await delay(Math.max(0, Math.min(pollMs, deadline - Date.now(), originalDeadline - Date.now())));
+  }
+  throw refusal('cutover', 'native_restart_inventory_pending', 'publish_fresh_host_restart_inventory');
+}
+
 async function worker(request, info, grant, dependencies) {
   const { scope } = info;
   const limits = grant.approval;
   const identity = dependencies.identifyProcess(process.pid);
   const ownerId = processOwnerId(identity, process.pid);
   if (!ownerId) throw refusal('epic_owner', 'worker_process_identity_unverified', 'verify_detached_process_group');
+  const leaseTtlMs = Math.min(MAX_LEASE_MS, 2 * limits.retry_timeout_ms + 2 * limits.poll_ms + 2 * AUTHORITY_TIMEOUT_MS);
   let proof;
   const controller = makeController(info, dependencies, {
     ownerId,
-    leaseTtlMs: Math.min(MAX_LEASE_MS, 2 * limits.retry_timeout_ms + 2 * limits.poll_ms + 2 * AUTHORITY_TIMEOUT_MS),
+    leaseTtlMs,
     reconcileEpic(view) {
       if (!proof || Date.now() >= proof.deadline || view.owner.epoch !== proof.epoch
           || view.owner.lease_id !== proof.lease_id || view.reason !== proof.reason || view.mode !== proof.mode
@@ -403,13 +488,18 @@ async function worker(request, info, grant, dependencies) {
   });
   const initial = readView(controller, info);
   const actual = dependencies.runtime(info, controller, grant);
+  const native = actual.nativeRestart?.(grant, ownerId, leaseTtlMs);
+  const interruptedRestart = native && request.lifecycle === 'resume' && initial.restart?.stage !== 'complete' && initial.restart?.id;
+  const afterRollback = native && initial.mode === 'legacy' && initial.restart?.stage === 'complete';
   const prior = ownerDisposition(initial, dependencies.identifyProcess);
   if (initial.owner) {
     if (prior === 'live') return hold('epic_owner', 'lease_held', 'attach_to_current_owner');
-    if (request.lifecycle !== 'resume' || prior !== 'dead') {
+    if ((!afterRollback && request.lifecycle !== 'resume') || prior !== 'dead') {
       return hold('epic_owner', prior === 'dead' ? 'resume_required' : 'predecessor_not_quiescent', 'prove_previous_group_quiescent');
     }
-    if (initial.owner.expires_at > Date.now()) return hold('epic_owner', 'predecessor_lease_unexpired', 'wait_for_lease_expiry');
+    if (!grant.rollback && !interruptedRestart && initial.owner.expires_at > Date.now()) {
+      return hold('epic_owner', 'predecessor_lease_unexpired', 'wait_for_lease_expiry');
+    }
   } else if (request.lifecycle === 'resume') {
     return hold('epic_owner', 'no_retained_owner', 'start_enrolled_epic');
   }
@@ -443,17 +533,32 @@ async function worker(request, info, grant, dependencies) {
     }
     return current;
   }
-  const reason = initial.owner ? 'takeover' : 'start';
-  const cutover = await actual.inventory({ view: initial, grant, reason, deadline: startup });
-  let approval = grant.rollback ? rollbackGrant(info, readView(controller, info), request, dependencies, startup) : confirmCutoverApproval(grant);
-  confirmInventory(initial, cutover, reason, startup);
-  if (initial.owner) {
-    if (ownerDisposition(initial, dependencies.identifyProcess) !== 'dead') {
-      throw refusal('epic_owner', 'predecessor_not_quiescent', 'verify_previous_process_group');
+  let approval = grant;
+  let acquired;
+  if (native) {
+    const retained = initial.restart?.stage !== 'complete' && initial.restart?.direction;
+    const direction = grant.rollback ? 'rollback' : retained || (initial.mode === 'active' ? 'resume' : 'activate');
+    acquired = await completeNativeRestart({ native, controller, info, ownerId, identify: dependencies.identifyProcess,
+      direction, deadline: startup, upperBound: grant.rollback?.deadline ?? limits.expires_at, grace: limits.grace_ms,
+      pollMs: limits.poll_ms, reauthorize() {
+        if (!grant.rollback) approval = confirmCutoverApproval(approval);
+        else if (Date.now() >= grant.rollback.deadline)
+          throw refusal('cutover', 'rollback_deadline_expired', 'verify_existing_rollback_and_settlement_authority');
+      },
+    });
+  } else {
+    const reason = initial.owner ? 'takeover' : 'start';
+    const cutover = await actual.inventory({ view: initial, grant, reason, deadline: startup });
+    approval = grant.rollback ? rollbackGrant(info, readView(controller, info), request, dependencies, startup) : confirmCutoverApproval(grant);
+    confirmInventory(initial, cutover, reason, startup);
+    if (initial.owner) {
+      if (ownerDisposition(initial, dependencies.identifyProcess) !== 'dead') {
+        throw refusal('epic_owner', 'predecessor_not_quiescent', 'verify_previous_process_group');
+      }
+      proof = proofFor(initial, cutover, startup);
     }
-    proof = proofFor(initial, cutover, startup);
+    acquired = requireView(controller.begin({ mode: 'draining', targets: cutover.targets }), info);
   }
-  const acquired = requireView(controller.begin({ mode: 'draining', targets: cutover.targets }), info);
   const binding = acquired.binding;
   const owner = acquired.owner;
   if (!object(binding) || binding.graph_dir !== scope.graph_dir || binding.repository !== info.common || binding.phase !== scope.phase
@@ -465,14 +570,14 @@ async function worker(request, info, grant, dependencies) {
   let readiness = false;
   let intake = false;
   let rollbackAuthority = grant.rollback ?? null;
-  const renewal = (outcome, rollbackComplete = false) => controller.update(binding, checkpoint => {
+  const renewal = (outcome, rollbackComplete = false, closeNativeIntake = false) => controller.update(binding, checkpoint => {
     checkpoint.recovery.coordinator = {
       enrollment_id: request.enrollmentId, grant_digest: grant.digest, integration_oid: approval.integrationOid,
       scope, process: identity, ready: readiness, intake, outcome: safeOutcome(outcome),
     };
     if (rollbackComplete) delete checkpoint.recovery.rollback_authority;
     else if (rollbackAuthority) checkpoint.recovery.rollback_authority = rollbackAuthority;
-  });
+  }, { closeNativeIntake });
   const readCurrentApproval = deadline => {
     try {
       approval = currentApproval(deadline);
@@ -515,25 +620,32 @@ async function worker(request, info, grant, dependencies) {
 
   try {
     if (rollbackAuthority) {
+      if (native) {
+        const outcome = { kind: 'withdrawn', reason: rollbackAuthority.reason };
+        renewal(outcome, true);
+        return outcome;
+      }
       renewal({ kind: 'waiting', reason: 'rollback_completion_pending' });
       return await completeRollback();
     }
-    renewal({ kind: 'waiting', reason: 'cutover_pending' });
-    let draining = readView(controller, info);
-    if (draining.mode === 'legacy') {
-      approval = currentApproval(startup);
-      controller.setMode(binding, 'draining');
-      draining = readView(controller, info);
-    }
-    if (!['active', 'draining'].includes(draining.mode)) {
-      throw refusal('cutover', 'cutover_mode_unavailable', 'finish_existing_rollback');
-    }
-    const activation = await actual.inventory({ view: draining, binding, grant: approval, reason: 'activate', deadline: startup });
-    approval = confirmCutoverApproval(approval);
-    confirmInventory(draining, activation, 'activate', startup);
-    if (draining.mode !== 'active') {
-      proof = proofFor(draining, activation, startup);
-      controller.setMode(binding, 'active');
+    if (!native) {
+      renewal({ kind: 'waiting', reason: 'cutover_pending' });
+      let draining = readView(controller, info);
+      if (draining.mode === 'legacy') {
+        approval = currentApproval(startup);
+        controller.setMode(binding, 'draining');
+        draining = readView(controller, info);
+      }
+      if (!['active', 'draining'].includes(draining.mode)) {
+        throw refusal('cutover', 'cutover_mode_unavailable', 'finish_existing_rollback');
+      }
+      const activation = await actual.inventory({ view: draining, binding, grant: approval, reason: 'activate', deadline: startup });
+      approval = confirmCutoverApproval(approval);
+      confirmInventory(draining, activation, 'activate', startup);
+      if (draining.mode !== 'active') {
+        proof = proofFor(draining, activation, startup);
+        controller.setMode(binding, 'active');
+      }
     }
     readiness = true;
     renewal({ kind: 'waiting', reason: 'scoped_refresh_pending' });
@@ -544,8 +656,9 @@ async function worker(request, info, grant, dependencies) {
       stoppedAt = Date.now();
       approvalHold = denied;
       rollbackAuthority = { grant_digest: approval.digest, integration_oid: approval.integrationOid, branch: approval.branch,
-        stopped_at: stoppedAt, deadline: stoppedAt + limits.grace_ms, reason: denied.reason };
-      renewal(denied);
+        stopped_at: stoppedAt, deadline: stoppedAt + limits.grace_ms, reason: denied.reason,
+        ...(native && { native_restart: true }) };
+      renewal(denied, false, Boolean(native));
     };
     let wakeCursor = null;
     while (true) {
@@ -559,6 +672,11 @@ async function worker(request, info, grant, dependencies) {
       if (deadline <= Date.now()) {
         if (stoppedAt === null) continue;
         return approvalHold;
+      }
+      if (stoppedAt !== null && native) {
+        const rollback = actual.nativeRestart(approval, ownerId, leaseTtlMs);
+        rollback.restart.request('rollback', readNativeEvidence(rollback, 'rollback', rollbackAuthority.deadline, limits.grace_ms, true));
+        return hold('cutover', 'native_rollback_requested', 'resume_after_predecessor_exits');
       }
       const loop = actual.iteration({
         binding, deadline, intake: stoppedAt === null,
@@ -575,6 +693,7 @@ async function worker(request, info, grant, dependencies) {
       const outcome = snapshotHold || loop.outcome(await runIteration({ kind: 'epic', scope, epoch,
         deadline, poll_ms: limits.poll_ms, wakes: loop.wakes }, loop.ports));
       if (stoppedAt !== null) {
+        if (native) continue;
         const settlement = await loop.drain(outcome, approval);
         if (settlement?.ready) {
           const active = readView(controller, info);
@@ -609,10 +728,13 @@ async function client(request, info, grant, dependencies, controller) {
   if (attached) return request.verb === 'resume'
     ? hold('epic_owner', 'predecessor_not_quiescent', 'verify_previous_process_group', { owner: attached.owner })
     : { ...attached, kind: 'attached' };
-  if (prior.owner && state === 'dead' && request.verb === 'start') {
+  const native = path.isAbsolute(grant.approval.cutover_evidence_path || '');
+  const interruptedRestart = native && request.verb === 'resume' && prior.restart?.stage !== 'complete' && prior.restart?.id;
+  const afterRollback = native && prior.mode === 'legacy' && prior.restart?.stage === 'complete';
+  if (prior.owner && state === 'dead' && request.verb === 'start' && !afterRollback) {
     return hold('epic_owner', 'resume_required', 'explicitly_resume_after_quiescence');
   }
-  if (prior.owner && state === 'dead' && prior.owner.expires_at > Date.now()) {
+  if (prior.owner && state === 'dead' && prior.owner.expires_at > Date.now() && !grant.rollback && !interruptedRestart) {
     return hold('epic_owner', 'predecessor_lease_unexpired', 'wait_for_lease_expiry');
   }
   if (prior.owner && (state === 'expired_live' || (state === 'unknown'
@@ -691,7 +813,13 @@ async function main(argv, options = {}) {
     const controller = makeController(info, dependencies, {});
     if (request.verb === 'status') return { scope: info.scope, ...outcomeFor(readView(controller, info), dependencies.identifyProcess) };
     const prior = request.verb === 'resume' || request.lifecycle === 'resume' ? readView(controller, info) : null;
-    const grant = prior?.mode === 'rollback' ? rollbackGrant(info, prior, request, dependencies, deadline)
+    if (request.verb === 'resume') {
+      const completed = completedNativeRollback(prior, info, request.enrollmentId);
+      if (completed) return { scope: info.scope, ...completed };
+    }
+    const pendingRollback = prior?.mode === 'rollback' || (prior?.mode === 'active'
+      && prior.checkpoint?.recovery?.rollback_authority?.native_restart === true);
+    const grant = pendingRollback ? rollbackGrant(info, prior, request, dependencies, deadline)
       : authenticate(info, request.enrollmentId, dependencies, deadline);
     if (request.verb === '_worker') {
       if (grant.digest !== request.expectedGrant || Date.now() >= deadline) {
@@ -725,5 +853,5 @@ async function cli(argv, options) {
   process.exitCode = value.kind === 'hold' ? 2 : 0;
 }
 
-module.exports = Object.freeze({ cli, resolveScope });
+module.exports = Object.freeze({ cli, resolveScope, completeNativeRestart, completedNativeRollback });
 if (require.main === module) void cli(process.argv.slice(2));

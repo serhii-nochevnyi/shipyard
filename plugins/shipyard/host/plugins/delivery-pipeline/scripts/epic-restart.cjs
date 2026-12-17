@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { aggregateReadinessReceipt, bindEpic, bindEffectTarget, bindRemotePrTarget, createRunController, digest, effectProcessPresent, guardedPrUnsubmitted } = require('./run-controller.cjs');
@@ -36,7 +37,7 @@ function hold(code, message, subjects = []) {
 function readJson(file, fallback, { hostRecord = false } = {}) {
   let fd;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024) hold('RESTART_EVIDENCE', 'an input file is ambiguous');
     if (hostRecord && (stat.uid !== process.getuid() || stat.mode & 0o022)) {
@@ -47,6 +48,19 @@ function readJson(file, fallback, { hostRecord = false } = {}) {
     if (error.code === 'ENOENT' && fallback !== undefined) return fallback;
     throw error;
   } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function readEnrolledEvidence(file) {
+  const root = path.join(fs.realpathSync(os.userInfo().homedir), '.local', 'state', 'shipyard', 'epic-restart');
+  if (typeof file !== 'string' || path.dirname(file) !== root
+      || !/^[a-zA-Z0-9._-]+\.json$/.test(path.basename(file))) {
+    hold('RESTART_EVIDENCE', 'the enrolled restart evidence must reside in the private host inventory directory');
+  }
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077) || fs.realpathSync(root) !== root) {
+    hold('RESTART_EVIDENCE', 'the host inventory directory is unverified');
+  }
+  return readJson(file, undefined, { hostRecord: true });
 }
 
 function git(cwd, args) {
@@ -70,7 +84,7 @@ function inArea(area, file) {
   return typeof file === 'string' && file.startsWith(area + path.sep);
 }
 
-function rolloutProof(input, identity, direction, now) {
+function rolloutProof(input, identity, direction, now, enrollment) {
   const approval = input?.approval;
   if (!isObject(approval) || !['live', 'fixture'].includes(approval.kind)
       || digest(approval.identity ?? null) !== digest(identity) || !Number.isSafeInteger(approval.approved_at)
@@ -81,6 +95,10 @@ function rolloutProof(input, identity, direction, now) {
   }
   if (approval.kind === 'fixture' && !fixtureArea(identity.graph_dir)) {
     hold('ROLLOUT_DISABLED', 'fixture approval is restricted to disposable worktrees');
+  }
+  if (enrollment && (!text(enrollment.id) || !/^[a-f0-9]{64}$/.test(enrollment.digest || '')
+      || !validOid(enrollment.integration_oid) || digest(approval.enrollment ?? null) !== digest(enrollment))) {
+    hold('ROLLOUT_DISABLED', 'native restart approval does not bind the enrolled epic');
   }
   if (independentRestart(direction) && (input.pilot?.tracked !== 'pass' || input.pilot?.ignored !== 'pass'
       || input.platforms?.macos !== 'quiescent' || input.platforms?.ci !== 'quiescent'
@@ -294,10 +312,10 @@ async function checkBundle(step, evidence) {
   }
 }
 
-function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } = {}) {
+function createRestart({ graphDir, phase, ownerPid = process.ppid, ownerId, leaseTtlMs, enrollment, fixtureIO } = {}) {
   const scope = bindEpic({ graphDir, phase });
   const observedSettlements = new Map();
-  const controller = createRunController({ observeEffect({ local, claim }) {
+  const controller = createRunController({ ownerId, leaseTtlMs, observeEffect({ local, claim }) {
     return observedSettlements.get(digest({ local, claim }));
   } });
   const status = () => {
@@ -316,9 +334,10 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
   }
   const board = () => readJson(path.join(graphDir, 'tickets.json')).tickets;
   const membersFor = view => store.read().epics?.[epicKey(view.identity)]?.members;
+  const ownerPresent = pid => effectProcessPresent(pid) || (enrollment && effectProcessPresent(-pid));
   function request(direction, evidence) {
     if (!['activate', 'resume', 'rollback', 'bind-legacy'].includes(direction)) hold('USAGE', 'select activate, resume, rollback or bind-legacy');
-    const proof = rolloutProof(evidence, identity, direction, Date.now());
+    const proof = rolloutProof(evidence, identity, direction, Date.now(), enrollment);
     if (fixtureIO && proof.approval.kind !== 'fixture') hold('ROLLOUT_DISABLED', 'offline transport requires fixture approval');
     const previous = readJson(path.join(graphDir, 'delivery-front.json'), {});
     const declared = board();
@@ -329,7 +348,7 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
   function checkEvidence(view, evidence, upgrade) {
     const now = Date.now();
     const restart = view.restart;
-    const proof = rolloutProof(evidence, identity, restart.direction, now);
+    const proof = rolloutProof(evidence, identity, restart.direction, now, enrollment);
     const recorded = restart.approval;
     if (evidence.transition !== restart.id || digest({ ...proof, legacy_parks: recorded.legacy_parks }) !== digest(recorded)) {
       hold('RESTART_EVIDENCE', 'reconciliation evidence does not bind the recorded approval and transition');
@@ -337,7 +356,7 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
     inventoryProof(evidence.epic, restart.requested_at, now, String(identity.phase));
     const prior = restart.prior_owner;
     if (prior && (evidence.epic.prior_lease !== prior.lease_id || evidence.epic.prior_epoch !== prior.epoch
-        || effectProcessPresent(prior.pid))) {
+        || ownerPresent(prior.pid))) {
       hold('RESTART_QUIESCENCE', 'the previous epic coordinator or its lease evidence is unresolved');
     }
     if (restart.prior_writer && [restart.prior_writer.pid, restart.prior_writer.coordinator_pid].some(effectProcessPresent)) {
@@ -382,18 +401,22 @@ function createRestart({ graphDir, phase, ownerPid = process.ppid, fixtureIO } =
     if (!view.restart) hold('USAGE', 'request a transition before reconciling');
     const { id } = view.restart;
     if (view.restart.stage === 'complete') return view;
+    const busy = () => ({ ...view, restart: { ...view.restart,
+      holds: [{ code: 'RESTART_BUSY', message: 'another restart supervisor is active' }] } });
     const lock = acquire(lockDirFor(root), 'epic-restart-' + identity.phase, { waitMs: 0 });
-    if (!lock) return controller.restartHold(scope, id, [{ code: 'RESTART_BUSY', message: 'another restart supervisor is active' }]);
+    if (!lock) return busy();
     try {
       view = status();
       if (view.restart.stage === 'complete') return view;
       if (view.restart.stage === 'closing') view = controller.requestRestart(scope, view.restart.direction, view.restart.approval);
+      const foreignRestartOwner = ['reconciling', 'publishing'].includes(view.restart.stage) && view.owner.pid !== ownerPid;
+      if (foreignRestartOwner && ownerPresent(view.owner.pid)) return busy();
       const repositories = checkEvidence(view, evidence, true);
       const quiescence = { transition: id, evidence_digest: digest(evidence),
         guards: repositories.map(repo => ({ common: repo.common, generation: repo.guard.generation, verification: repo.guard.verification })) };
-      if (['reconciling', 'publishing'].includes(view.restart.stage) && view.owner.pid !== ownerPid) {
+      if (foreignRestartOwner) {
         if (evidence.epic.restart_epoch !== view.owner.epoch || evidence.epic.restart_lease !== view.owner.lease_id
-            || effectProcessPresent(view.owner.pid)) {
+            || ownerPresent(view.owner.pid)) {
           hold('RESTART_QUIESCENCE', 'the interrupted restart owner or its lease evidence is unresolved');
         }
         quiescence.interrupted_epoch = view.owner.epoch;
@@ -466,6 +489,7 @@ function stoppedProcesses(inventory) {
   for (const attempt of Object.values(inventory.checkpoint.recovery.admission?.attempts || {})) {
     if (DONE_ATTEMPTS.has(attempt.status)) continue;
     if (attempt.detached_pid) processes.push(attempt.detached_pid, -attempt.detached_pid);
+    if (attempt.ci_preflight_pid !== undefined) processes.push(attempt.ci_preflight_pid);
     const native = attempt.native_dispatch;
     if (native?.recovery) {
       processes.push(native.recovery.pid);
@@ -779,19 +803,36 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
     }
   }
 
-  for (const [key, effect] of Object.entries({ ...before.checkpoint.intents, ...before.claims })) {
+  const admitted = before.checkpoint.recovery.admission?.attempts || {};
+  const outstanding = Object.entries({ ...before.checkpoint.intents, ...before.claims });
+  const retainedGuard = effect => {
+    const attempt = admitted[effect.intent_id];
+    return attempt?.kind === 'guard' && Object.values(attempt.native_dispatch?.mutations || {})
+      .some(step => step.state === 'starting');
+  };
+  outstanding.sort(([, left], [, right]) => Number(retainedGuard(left)) - Number(retainedGuard(right)));
+  for (const [key, effect] of outstanding) {
     const localStatus = before.checkpoint.intents[key]?.status;
     const splitCleanup = effect.operation.action === 'cleanup' && (localStatus === 'linked'
       || localStatus === 'prepared' && effect.settlement?.evidence.worktree_unchanged === true);
+    const attempt = admitted[effect.intent_id];
+    const ciPreflight = attempt?.kind === 'duty' && attempt.action === 'ci-fix'
+      && attempt.ci_preflight_pid !== undefined && effect.operation.action === 'ci-fix'
+      && effect.operation.details.parent === attempt.parent;
+    const guardRecovery = retainedGuard(effect);
+    const splitSettlement = ['prepared', 'linked'].includes(before.checkpoint.intents[key]?.status)
+      && (ciPreflight || guardRecovery || ['review-rerequest', 'aggregate-create', 'aggregate-ready'].includes(effect.operation.action));
     if (continuations[effect.intent_id] || effect.status === 'settled'
-        && !splitCleanup && !(['review-rerequest', 'aggregate-create', 'aggregate-ready'].includes(effect.operation.action)
-          && ['prepared', 'linked'].includes(localStatus))) continue;
+        && !splitCleanup && !splitSettlement) continue;
     if (epicKey(effect.identity) !== epicKey(reference)) {
       hold('RESTART_EFFECT', 'a different graph has an unresolved effect on a protected target', [effect.intent_id]);
     }
     const pair = controller.readEffect(reference, effect.intent_id);
     if (pair.claim?.status === 'settled') {
       if (pair.local && pair.local.status !== 'settled') {
+        if ((ciPreflight || guardRecovery) && (pair.claim.fingerprint !== attempt.fingerprint || pair.claim.epoch !== attempt.epoch)) {
+          hold('RESTART_DISPATCH', 'the split native settlement differs from its original attempt', [attempt.ticket]);
+        }
         if (effect.operation.action === 'cleanup') {
           controller.reconcileRestartCleanupSettlement(reference, id, effect.intent_id, digest(pair));
         } else controller.settleEffect(reference, effect.intent_id);
@@ -801,7 +842,6 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
     if (pair.claim?.status === 'linked' && pair.claim.epoch !== null
         && effect.operation.action === 'base-repair' && effect.operation.details.parent) continue;
     const claim = pair.claim || pair.local;
-    const attempt = before.checkpoint.recovery.admission?.attempts[effect.intent_id];
     const unsubmitted = !pair.claim && pair.local?.status === 'prepared'
       || attempt?.kind === 'guard' && attempt.status === 'registered' && !attempt.dispatched
         && pair.claim?.status === 'linked' && digest(pair.local) === digest(pair.claim)
@@ -880,14 +920,18 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
         receipt = { owner_quiescent: true, disposition: 'applied', evidence: { action: 'cleanup', branch, before: head,
           worktree: cleanup.worktree, worktree_absent: true, branch_absent: true, restart: id } };
       }
-    } else if (attempt?.native_dispatch) {
-      const observed = require('./dispatch-boundary.cjs').observeNativeDisposition(attempt, graphDir);
+    } else if (attempt?.native_dispatch || ciPreflight) {
+      stoppedProcesses(snapshot());
+      const boundary = require('./dispatch-boundary.cjs');
+      const observed = boundary.observeNativeDisposition(attempt, graphDir)
+        || (guardRecovery && boundary.observeStoppedGuardCi(attempt, graphDir, reference));
       if (!observed || pair.claim?.status !== 'linked' || pair.claim.fingerprint !== attempt.fingerprint
           || digest(pair.local) !== digest(pair.claim) || observed.attempt !== effect.intent_id) {
         hold('RESTART_DISPATCH', 'the original native dispatch still lacks an authenticated terminal receipt', [attempt.ticket]);
       }
-      receipt = { owner_quiescent: observed.quiescent, disposition: observed.disposition,
-        evidence: { receipt_digest: observed.receipt_digest } };
+      const evidence = { receipt_digest: observed.receipt_digest };
+      if (observed.recovered_guard) evidence.recovery_digest = observed.recovered_guard.result_digest;
+      receipt = { owner_quiescent: observed.quiescent, disposition: observed.disposition, evidence };
     }
     receipt ||= (verifiedHandoff ? { owner_quiescent: true, disposition: 'applied', evidence: handoff.evidence }
       : observedReceipt(evidence.effects, effect.intent_id, pair)) || (unsubmitted ? {
@@ -1290,7 +1334,7 @@ async function main(argv = process.argv.slice(2)) {
   return restart[command](evidence);
 }
 
-module.exports = Object.freeze({ createRestart, rolloutProof, decodeTrackerIssue, coordinatorView, main });
+module.exports = Object.freeze({ createRestart, rolloutProof, readEnrolledEvidence, decodeTrackerIssue, coordinatorView, main });
 
 if (require.main === module) main().then(result => {
   const output = { ...result };

@@ -1295,7 +1295,10 @@ function reconcileAttempt(input, options = {}) {
     }
     const runtime = entry?.runtime || reservation?.operation.details.runtime
       || (kind === 'successor' && unlinked && { anthropic: 'claude', openai: 'codex' }[ctx.env.SHIPYARD_CAPACITY_PROVIDER]);
-    if (entry) entry.status = 'settled';
+    if (entry) {
+      if (kind === 'guard' && evidence?.recovered_guard) entry.native_dispatch = evidence.recovered_guard;
+      entry.status = 'settled';
+    }
     return { runtime, config: snapshot.config };
   }));
   if (release.runtime) {

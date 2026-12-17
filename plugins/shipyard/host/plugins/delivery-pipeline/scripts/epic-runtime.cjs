@@ -184,9 +184,12 @@ function controllerFor(info, options) {
     api: controller, module,
     read: () => controller.readEpic(scope),
     begin: input => controller.beginEpic(scope, input),
-    update: (binding, fn) => controller.updateEpic(binding, fn),
+    update: (binding, fn, options) => controller.updateEpic(binding, fn, options),
     setMode: (binding, mode) => controller.setEpicMode(binding, mode),
     attach: binding => controller.attachEpic(info.scope.graph_dir, binding),
+    ...(typeof controller.attachRestartOwner === 'function' && {
+      attachRestart: (binding, authority) => controller.attachRestartOwner(info.scope.graph_dir, binding, authority),
+    }),
     readEffect: intent => controller.readEffect(scope, intent),
   };
 }
@@ -637,6 +640,25 @@ function guardFacts(view, action) {
 function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const graphDir = info.scope.graph_dir;
   const capabilities = probeCapabilities(seams);
+  const nativeCutover = path.isAbsolute(grant.approval?.cutover_evidence_path || '')
+    && exact(seams.restart, ['createRestart', 'readEnrolledEvidence']) && exact(controller, ['attachRestart']);
+  if (nativeCutover) capabilities.cutover = capability('cutover', 'unproven',
+    'cutover_requires_native_restart_evidence', 'verify_host_restart_inventory');
+  const nativeRestart = nativeCutover ? (approval, ownerId, leaseTtlMs) => {
+    const enrollment = { id: approval.enrollmentId, digest: approval.digest, integration_oid: approval.integrationOid };
+    const restart = seams.restart.createRestart({ graphDir, phase: info.scope.phase, ownerPid: process.pid,
+      ownerId, leaseTtlMs, enrollment });
+    const readEvidence = direction => {
+      const file = direction === 'rollback' && approval.approval.rollback_evidence_path
+        ? approval.approval.rollback_evidence_path : approval.approval.cutover_evidence_path;
+      const evidence = seams.restart.readEnrolledEvidence(file);
+      if (evidence?.direction !== direction || digest(evidence.approval?.enrollment ?? null) !== digest(enrollment)) {
+        throw refusal('cutover', 'cutover_inventory_unverified', 'verify_host_restart_inventory');
+      }
+      return evidence;
+    };
+    return { restart, enrollment, readEvidence };
+  } : null;
   const inventory = context => protectedInventory(seams.restart?.protectedCutover, info, controller, capabilities.cutover,
     { ...context, grant: context.grant?.digest === grant.digest ? context.grant : null });
   const owner = controller.read;
@@ -1550,7 +1572,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       integration: { kind: 'pending' } };
   }
 
-  return driveRuntime(info, {
+  const driver = driveRuntime(info, {
     probe: () => capabilities, inventory, owner,
     wait: ({ deadline }) => waitForScopedWake(graphDir, deadline),
     refresh: context => refreshScoped(seams.sync, graphDir, context.binding, context.deadline),
@@ -1689,6 +1711,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
       throw refusal(runnerCapability[action.kind], 'protected_request_disposition_unverified', 'inspect_retained_intent', { action });
     },
   });
+  return { ...driver, nativeRestart };
 }
 
 async function dispatchCommand(seams, argv, options) {

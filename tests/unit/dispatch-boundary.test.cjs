@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn, spawnSync } = require('child_process');
+const { execFileSync, spawn, spawnSync } = require('child_process');
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
 const test = (name, body) => {
   if (!process.argv.includes('--epic-native-only') || name.startsWith('epic ')) runTest(name, body);
@@ -3315,7 +3315,7 @@ test('epic claim rejects upgraded legacy ingress before a native effect', () => 
   }
 });
 
-function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibility, autoMerge = false) {
+function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibility, autoMerge = false, generation = 1) {
   const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
   const { candidateDigests, policyFingerprint } = script('epic-admission');
   const { createGraphRunStore } = script('run-store');
@@ -3323,10 +3323,10 @@ function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibil
   const { config } = script('pipeline-config').loadConfig(path.resolve(graphDir, '../..'));
   const ids = Object.keys(tickets);
   const active = new Set([{ identity: { phase: 55 }, membership: ids, owner: { epoch } }]);
-  tickets = script('phase-dependencies').projectPhaseDependencies(tickets, active).tickets;
+  if (epoch !== null) tickets = script('phase-dependencies').projectPhaseDependencies(tickets, active).tickets;
   for (const id of ids) {
     const row = tickets[id];
-    Object.assign(state[id], { dependency_epoch: epoch, dependency_mode: 'independent',
+    Object.assign(state[id], { dependency_epoch: epoch, dependency_mode: epoch === null ? 'legacy' : 'independent',
       dependency_digest: script('run-store').digest([row.branch, row.epic, row.repo ?? null, row.depends_on, row.primary_parent]) });
   }
   const schedule = { admission_policy: policyFingerprint(config), maxConcurrentAgents: config.max_concurrent_agents,
@@ -3342,10 +3342,10 @@ function publishNativeFixture(graphDir, tickets, state, epoch, admissionEligibil
   fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), board);
   fs.writeFileSync(path.join(graphDir, 'delivery-front.json'), front);
   fs.writeFileSync(path.join(graphDir, 'delivery-state-meta.json'), JSON.stringify({
-    schema_version: SCHEMA_VERSION, generation: 1, observed_at: at, generated_at: at,
-    observation_generation: 1, observation_projection: observation,
+    schema_version: SCHEMA_VERSION, generation, observed_at: at, generated_at: at,
+    observation_generation: generation, observation_projection: observation,
     binding: { schema_version: SCHEMA_VERSION, state_digest: digest(board), front_digest: digest(front),
-      observation_digest: digest(observation), observation_generation: 1 },
+      observation_digest: digest(observation), observation_generation: generation },
   }));
   createGraphRunStore(graphDir).transact(facts => { facts.publication_head = publicationHead(graphDir); });
 }
@@ -3692,9 +3692,165 @@ nativeFixtureTest('epic ineligible guard duty settles without submitting and a l
   }
 });
 
-nativeFixtureTest('epic guard admits existing PRs and hands native duties back with one shared slot', async () => {
-  for (const runtime of ['codex', 'claude']) {
-    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-guard-proof-')));
+function crashAfterSharedSettlement(f, guard, duty, target, key) {
+  const home = os.userInfo().homedir;
+  const effects = path.join(home, '.local', 'state', 'shipyard', 'delivery-effects');
+  const result = spawnSync(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const [scripts, home, effects, reference, guard, duty, target, key] = process.argv.slice(1);
+    os.userInfo = () => ({ homedir: home });
+    const { createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    const boundary = require(path.join(scripts, 'dispatch-boundary.cjs'));
+    const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
+    const binding = JSON.parse(reference);
+    const store = createGraphRunStore(binding.graph_dir);
+    const attempt = id => store.read().epics[epicKey(binding)].checkpoint.recovery.admission.attempts[id];
+    const controller = createRunController({ observeEffect({ claim }) {
+      const observed = claim.intent_id === guard ? boundary.observeStoppedGuardCi(attempt(guard), binding.graph_dir, binding)
+        : boundary.observeNativeDisposition(attempt(duty), binding.graph_dir);
+      if (!observed?.quiescent || observed.attempt !== claim.intent_id) throw new Error('fixture lacks a verified disposition');
+      const evidence = { receipt_digest: observed.receipt_digest };
+      if (observed.recovered_guard) evidence.recovery_digest = observed.recovered_guard.result_digest;
+      return { owner_quiescent: true, disposition: observed.disposition, evidence };
+    } });
+    const owner = controller.attachEpic(binding.graph_dir, reference);
+    if (target === guard) controller.settleEffect(owner, duty);
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      rename(source, destination);
+      if (destination === path.join(effects, 'effects.json')
+          && JSON.parse(fs.readFileSync(destination, 'utf8')).intents[key]?.status === 'settled') {
+        process.kill(process.pid, 'SIGKILL');
+      }
+    };
+    controller.settleEffect(owner, target);
+  `, path.dirname(require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs')),
+  home, effects, JSON.stringify(f.binding), guard, duty, target, key], { cwd: f.root, encoding: 'utf8', timeout: 10000 });
+  assert.equal(result.signal, 'SIGKILL', result.stderr);
+  assert.throws(() => process.kill(result.pid, 0), { code: 'ESRCH' });
+  const locks = [path.join(effects, 'repository-effects.lock'), path.join(f.graphDir, 'runs', '.locks', 'runs.lock')];
+  for (const lock of locks) {
+    const file = path.join(lock, 'owner.json');
+    const owner = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(owner.pid, result.pid);
+    fs.writeFileSync(file, JSON.stringify({ ...owner, at: '2000-01-01T00:00:00.000Z' }));
+  }
+}
+
+async function assertProtectedGuardRollback(f, { pending, childPid, guardReceipt, split }) {
+  const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey, digest } = f.script('run-store');
+  const graph = createGraphRunStore(f.graphDir);
+  const shared = createRepositoryEffectStore();
+  const record = () => graph.read().epics[epicKey(f.binding)];
+  const guardKey = intentKey(f.binding, f.guard);
+  const dutyKey = intentKey(f.binding, pending.duty);
+  const configuredStore = f.settings.env.SHIPYARD_CAPACITY_STORE;
+  const capacity = f.script('capacity-lease').createCapacityCoordinator({ storeDir: configuredStore,
+    projectId: f.graphDir, provider: 'openai', accountScope: 'test', max: 2 });
+  const unrelated = { attempt: 'unrelated-capacity', fingerprint: 'unrelated-fingerprint', role: 'executor' };
+  const child = record().checkpoint.recovery.admission.attempts[pending.duty];
+  assert.equal(child.status, 'native');
+  assert.equal(child.native_dispatch.spawn_started, undefined);
+  assert.equal(child.native_dispatch.host_pid, childPid);
+  assert.equal(capacity.hasAttempt(pending.duty, child.fingerprint).reserved, true);
+  assert.equal(capacity.reserveAttempt(unrelated).created, true);
+  for (const journal of [record().checkpoint.intents, shared.read().intents]) {
+    assert.ok(Object.keys(journal).indexOf(guardKey) < Object.keys(journal).indexOf(dutyKey));
+    assert.equal(journal[guardKey].status, 'linked');
+    assert.equal(journal[dutyKey].status, 'linked');
+  }
+  if (split) {
+    const id = split === 'guard' ? f.guard : pending.duty;
+    const key = intentKey(f.binding, id);
+    crashAfterSharedSettlement(f, f.guard, pending.duty, id, key);
+    assert.equal(shared.read().intents[key].status, 'settled');
+    assert.equal(record().checkpoint.intents[key].status, 'linked');
+    assert.equal(capacity.hasAttempt(pending.duty, child.fingerprint).reserved, true);
+  }
+
+  execFileSync('git', ['-C', f.root, 'config', 'protocol.allow', 'never']);
+  const read = name => JSON.parse(fs.readFileSync(path.join(f.graphDir, name)));
+  const tickets = read('tickets.json').tickets;
+  const live = f.live(31);
+  const repo = { full_name: 'acme/native-fixture' };
+  const pr = { number: live.number, state: 'open',
+    head: { ref: live.headRefName, sha: live.headRefOid, repo },
+    base: { ref: live.baseRefName, sha: live.baseRefOid, repo } };
+  let generation = 1;
+  const restart = f.script('epic-restart').createRestart({ graphDir: f.graphDir, phase: 55, ownerPid: process.pid,
+    fixtureIO: { async step(script, args) {
+      if (script === 'base-merge.cjs') {
+        assert.deepEqual(args, ['--publish-capabilities']);
+        return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      }
+      if (script === 'gh') {
+        const head = new URLSearchParams(args.at(-1).split('?')[1]).get('head');
+        assert.equal(args.at(-1).split('?')[0], 'repos/acme/native-fixture/pulls');
+        assert.ok(['acme:' + live.headRefName, 'acme:' + tickets[pending.ticket].branch].includes(head));
+        return [head === 'acme:' + live.headRefName ? [pr] : []];
+      }
+      if (script === 'git') {
+        assert.deepEqual(args, ['ls-remote', '--exit-code', '--refs', 'origin', 'refs/heads/' + live.baseRefName]);
+        return true;
+      }
+      assert.equal(script, 'state-sync.cjs');
+      assert.deepEqual(args, ['--graph', f.graphDir]);
+      publishNativeFixture(f.graphDir, tickets, read('delivery-state.json'), null, undefined, false, ++generation);
+    } } });
+  const now = Date.now();
+  const proof = {
+    approval: { kind: 'fixture', identity: restart.status().identity, approved_at: now,
+      approved_by: 'fixture operator', abort_by: 'fixture operator', reference: 'interrupted native CI duty' },
+    deadline_at: now + 60_000, grace_ms: 1000,
+  };
+  const drained = restart.request('rollback', proof);
+  const guard = f.script('lock').gitGuardStatus(f.root);
+  const inventory = () => ({ ...proof, transition: drained.restart.id,
+    epic: { intake_closed: true, complete: true, observed_at: Date.now(),
+      processes: [{ pid: childPid, pgid: childPid }], prior_epoch: drained.restart.prior_owner.epoch,
+      prior_lease: drained.restart.prior_owner.lease_id },
+    repositories: [{ checkout: f.root, common: guard.common, generation: guard.generation,
+      legacy_lock: guard.lock?.identity ?? null, worktrees: [f.root, f.prWorktree],
+      intake_closed: true, complete: true, observed_at: Date.now(), processes: [] }] });
+
+  const held = await restart.reconcile(inventory());
+  assert.equal(held.restart.holds[0]?.code, 'RESTART_CAPACITY', JSON.stringify(held.restart.holds));
+  assert.equal(record().checkpoint.recovery.admission.attempts[pending.duty].status, 'native');
+  const childSettlement = { disposition: 'not_applied', evidence: { receipt_digest: digest(child) } };
+  const guardReceiptDigest = digest(guardReceipt);
+  const guardSettlement = { disposition: 'applied', evidence: { receipt_digest: guardReceiptDigest,
+    recovery_digest: digest({ receipt_digest: guardReceiptDigest, released: { [pending.duty]: digest(childSettlement) } }) } };
+  const assertSettlements = () => {
+    for (const journal of [record().checkpoint.intents, shared.read().intents]) {
+      assert.deepEqual(journal[dutyKey].settlement, childSettlement);
+      assert.deepEqual(journal[guardKey].settlement, guardSettlement);
+    }
+  };
+  assertSettlements();
+  assert.equal(capacity.hasAttempt(pending.duty, child.fingerprint).reserved, true);
+  const evidence = { ...inventory(), capacity: { openai: { account: 'test', store: configuredStore } } };
+  const reconciled = await restart.reconcile(evidence);
+  assert.deepEqual(reconciled.restart.holds, []);
+  assert.equal(reconciled.restart.stage, 'publishing');
+  const complete = restart.complete(evidence);
+  assert.equal(complete.restart.stage, 'complete');
+  assert.equal(complete.mode, 'legacy');
+  assert.equal((await restart.reconcile(evidence)).restart.id, complete.restart.id);
+  assertSettlements();
+  const attempts = record().checkpoint.recovery.admission.attempts;
+  assert.equal(attempts[pending.duty].status, 'settled');
+  assert.equal(attempts[f.guard].status, 'settled');
+  assert.equal(capacity.hasAttempt(pending.duty, child.fingerprint).reserved, false);
+  assert.equal(capacity.hasAttempt(unrelated.attempt, unrelated.fingerprint).reserved, true);
+}
+
+async function exerciseGuardFixture(cases) {
+  for (const [runtime, preflight, split] of cases) {
+    const tmp = preflight === 'protected-rollback'
+      ? fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'shipyard-epic-restart-'))
+      : fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-guard-proof-')));
     const family = { userInfo: os.userInfo, homedir: os.homedir };
     os.userInfo = () => ({ homedir: tmp });
     os.homedir = () => tmp;
@@ -3768,6 +3924,116 @@ nativeFixtureTest('epic guard admits existing PRs and hands native duties back w
       const env = { ...f.settings.env, SHIPYARD_EPIC_ATTEMPT: undefined, SHIPYARD_EPIC_BINDING: JSON.stringify(f.binding) };
       const fixer = boundaryModule.consumeEpicAdmission({ graphDir: f.graphDir, ticket: f.ticket,
         worktree: f.prWorktree, runtime, role: 'ci-fix', duty: pending.duty }, { ...f.settings, env });
+      if (preflight) {
+        const live = f.live(31);
+        const result = { status: 'base_refresh', ci_outcome: { outcome: 'base_refresh',
+          base: live.baseRefName, base_head: live.baseRefOid, head: live.headRefOid,
+          pr: live.number, repo: 'acme/native-fixture' } };
+        const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = f.script('run-store');
+        const graph = createGraphRunStore(f.graphDir);
+        if (preflight === 'success') {
+          fixer.beginCiPreflight();
+          assert.throws(() => fixer.completeCiPreflight({ ...result,
+            ci_outcome: { ...result.ci_outcome, head: 'f'.repeat(40) } }), { code: 'RECONCILE_REQUIRED' });
+          fixer.completeCiPreflight(result);
+        } else {
+          const authorityModule = require.resolve('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
+          const request = { graphDir: f.graphDir, ticket: f.ticket, worktree: f.prWorktree,
+            runtime, role: 'ci-fix', duty: pending.duty };
+          const runner = spawnSync(process.execPath, ['-e', `
+            const boundary = require(process.argv[1]);
+            const request = JSON.parse(process.argv[2]);
+            const authority = boundary.consumeEpicAdmission(request);
+            authority.beginCiPreflight();
+            if (process.argv[3]) {
+              authority.start(boundary.createDurableRecorder(process.argv[3]),
+                { runtime: request.runtime, role: request.role, dispatch_id: authority.dispatchId },
+                { worktreePath: request.worktree, ticket: request.ticket });
+            }
+            process.kill(process.pid, 'SIGKILL');
+          `, authorityModule, JSON.stringify(request), preflight === 'protected-rollback' ? path.join(storageRoot, 'ci-receipts') : ''],
+          { cwd: f.prWorktree, env, detached: preflight === 'protected-rollback', timeout: 10000, encoding: 'utf8' });
+          assert.equal(runner.signal, 'SIGKILL', runner.stderr);
+          graph.transact(state => {
+            const epic = state.epics[epicKey(f.binding)];
+            if (preflight === 'protected-rollback') epic.owner.pid = runner.pid;
+            const attempted = epic.checkpoint.recovery.admission.attempts;
+            assert.equal(attempted[pending.duty].ci_preflight_pid, runner.pid);
+            const guard = attempted[f.guard];
+            guard.native_dispatch.host_pid = runner.pid;
+            if (preflight === 'protected-rollback') guard.native_dispatch.host_group = runner.pid;
+            guard.detached_pid = runner.pid;
+            if (['interrupted-parent', 'rollback-proof', 'protected-rollback'].includes(preflight)) {
+              guard.status = 'native';
+              guard.native_dispatch.spawn_started = true;
+              guard.native_dispatch.child_pid = runner.pid;
+              guard.native_dispatch.host_group = runner.pid;
+              delete guard.native_dispatch.receipt_digest;
+              delete guard.native_dispatch.result_digest;
+              delete guard.native_dispatch.quiescent;
+              delete guard.native_dispatch.pending_duties;
+              guard.native_dispatch.mutations = { ...guard.native_dispatch.mutations, ['native-' + pending.duty]: {
+                state: 'starting', group: runner.pid,
+                subject: { ticket: f.ticket, pr: live.number, head: live.headRefOid, base: live.baseRefOid },
+              } };
+            }
+          });
+          if (preflight === 'protected-rollback') {
+            await assertProtectedGuardRollback(f, { pending, childPid: runner.pid, guardReceipt: recorder.getVerifiedRecord(dispatchId), split });
+            continue;
+          }
+          const recoveryOptions = { ...f.settings, env };
+          const attempts = () => graph.read().epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts;
+          if (preflight === 'rollback-proof') {
+            assert.equal(boundaryModule.observeStoppedGuardCi(attempts()[f.guard], f.graphDir, f.binding, recoveryOptions), null);
+            const admitted = structuredClone(attempts()[pending.duty]);
+            boundaryModule.reconcileEpicNative({ graphDir: f.graphDir, attempt: pending.duty }, recoveryOptions);
+            const settled = structuredClone(attempts()[pending.duty]);
+            graph.transact(state => {
+              state.epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts[pending.duty] = admitted;
+            });
+            assert.notEqual(attempts()[pending.duty].status, 'settled');
+            const before = graph.read();
+            const observed = boundaryModule.observeStoppedGuardCi(attempts()[f.guard], f.graphDir, f.binding, recoveryOptions);
+            assert.equal(observed?.disposition, 'applied');
+            assert.equal(observed.recovered_guard.mutations['native-' + pending.duty].evidence.disposition, 'not_applied');
+            assert.deepEqual(graph.read(), before);
+            graph.transact(state => {
+              state.epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts[pending.duty] = settled;
+            });
+          } else if (preflight === 'interrupted-capacity') {
+            boundaryModule.reconcileEpicNative({ graphDir: f.graphDir, attempt: pending.duty }, recoveryOptions);
+            const duty = attempts()[pending.duty];
+            assert.equal(duty.status, 'settled');
+            graph.transact(state => {
+              state.epics[epicKey(f.binding)].checkpoint.recovery.admission.attempts[pending.duty].runtime = 'codex';
+            });
+            assert.equal(capacity.reserveAttempt({ attempt: pending.duty, fingerprint: duty.fingerprint, role: 'ci-fix' }).admitted, true);
+            assert.equal(capacity.snapshot().in_flight, 1);
+          }
+          const recovered = boundaryModule.reconcileEpicNative({ graphDir: f.graphDir, attempt: f.guard }, recoveryOptions);
+          assert.equal(recovered.status, 'settled');
+        }
+        const record = graph.read().epics[epicKey(f.binding)];
+        const duty = record.checkpoint.recovery.admission.attempts[pending.duty];
+        assert.equal(duty.status, 'settled');
+        assert.equal(duty.native_dispatch, undefined);
+        const key = intentKey(f.binding, pending.duty);
+        const effect = record.checkpoint.intents[key];
+        assert.equal(effect.settlement.disposition, 'not_applied');
+        assert.deepEqual(createRepositoryEffectStore().read().intents[key], effect);
+        const guard = record.checkpoint.recovery.admission.attempts[f.guard];
+        assert.equal(guard.status, 'settled');
+        if (['interrupted-parent', 'rollback-proof'].includes(preflight)) {
+          assert.equal(guard.native_dispatch.quiescent, true);
+          const stage = guard.native_dispatch.mutations['native-' + pending.duty];
+          assert.equal(stage.state, 'observed');
+          assert.equal(stage.evidence.disposition, 'not_applied');
+          assert.equal(stage.evidence.duty, pending.duty);
+        }
+        assert.equal(capacity.snapshot().in_flight, 0);
+        continue;
+      }
       let nestedEffects = 0;
       const roleBoundary = boundaryModule.createDispatchBoundary({ recorder,
         adapters: { [runtime]: fakeAdapter({ onLaunch() { nestedEffects++; } }) } });
@@ -3785,7 +4051,17 @@ nativeFixtureTest('epic guard admits existing PRs and hands native duties back w
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }
-});
+}
+
+nativeFixtureTest('epic guard admits existing PRs and hands native duties back with one shared slot', () => exerciseGuardFixture([
+  ['codex', false], ['claude', false], ['codex', 'success'], ['codex', 'interrupted'], ['codex', 'interrupted-parent'],
+  ['codex', 'rollback-proof'], ['codex', 'protected-rollback'], ['codex', 'interrupted-capacity'],
+]));
+
+for (const split of ['child', 'guard']) {
+  nativeFixtureTest(`epic guard rollback repairs a split ${split} settlement after a crash`, () =>
+    exerciseGuardFixture([['codex', 'protected-rollback', split]]));
+}
 
 for (const mode of ['recurring', 'terminal first member', 'published terminal first member', 'changed selected member']) {
   nativeFixtureTest(`epic offline Claude guard preserves ${mode}`, async () => {

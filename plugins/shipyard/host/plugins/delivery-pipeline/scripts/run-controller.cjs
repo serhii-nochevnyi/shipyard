@@ -763,6 +763,19 @@ function createRunController(options = {}) {
     return graphStore(session.scope).transact((state, now) => fn(currentEpic(state, session, now), session.scope, now));
   }
 
+  function attachRestartOwner(graphDir, reference, { transition, enrollment } = {}) {
+    if (!object(enrollment) || !transition) refuse('EPIC_OWNER_REQUIRED', 'a bound enrollment and restart are required');
+    const binding = attachEpic(graphDir, reference, { publication: true });
+    return withEpicOwner(binding, (record) => {
+      if (record.owner.owner_id !== ownerId || record.owner.pid !== process.pid
+          || record.restart?.id !== transition || record.restart.stage !== 'complete'
+          || digest(record.restart.approval?.approval?.enrollment ?? null) !== digest(enrollment)) {
+        refuse('EPIC_OWNER_REQUIRED', 'the completed native restart is not bound to this worker and enrollment');
+      }
+      return binding;
+    });
+  }
+
   function checkReconciliation(scope, record, reason) {
     const proof = typeof options.reconcileEpic === 'function'
       ? options.reconcileEpic({ ...viewEpic(scope, record), reason }) : null;
@@ -829,7 +842,7 @@ function createRunController(options = {}) {
     });
   }
 
-  function updateEpic(binding, update) {
+  function updateEpic(binding, update, { closeNativeIntake = false } = {}) {
     if (typeof update !== 'function' || update.constructor.name === 'AsyncFunction') {
       refuse('INVALID_INPUT', 'epic update must be a synchronous callback');
     }
@@ -842,6 +855,18 @@ function createRunController(options = {}) {
         refuse('INVALID_INPUT', 'effect intents can only change through the fenced effect operations');
       }
       record.checkpoint = checkpointData(checkpoint);
+      if (closeNativeIntake) {
+        const enrollment = record.restart?.approval?.approval?.enrollment;
+        const withdrawal = record.checkpoint.recovery?.rollback_authority;
+        const coordinator = record.checkpoint.recovery?.coordinator;
+        if (record.mode !== 'active' || record.restart?.stage !== 'complete' || !enrollment
+            || coordinator?.intake !== false || coordinator.enrollment_id !== enrollment.id
+            || !withdrawal?.native_restart || withdrawal.grant_digest !== enrollment.digest
+            || withdrawal.integration_oid !== coordinator.integration_oid) {
+          refuse('EFFECT_HELD', 'the native intake fence requires the current enrolled owner and withdrawal');
+        }
+        record.mode = 'rollback';
+      }
       record.owner.heartbeat_at = Math.max(record.owner.heartbeat_at, now);
       record.owner.expires_at = Math.max(record.owner.expires_at, now + leaseTtlMs);
       return viewEpic(scope, record);
@@ -965,7 +990,13 @@ function createRunController(options = {}) {
       if (record?.restart?.direction === direction && record.mode === (independentRestart(direction) ? 'active' : 'legacy')
           && (direction !== 'resume' || effectProcessPresent(record.owner.pid))
           && (direction !== 'bind-legacy' || record.owner.expires_at > now)) return;
-      if ((record?.mode || 'legacy') !== from || record?.requested_mode) {
+      const withdrawal = record?.checkpoint?.recovery?.rollback_authority;
+      const completedEnrollment = record?.restart?.approval?.approval?.enrollment;
+      const proposedEnrollment = approval?.approval?.enrollment;
+      const fencedWithdrawal = direction === 'rollback' && record?.mode === 'rollback'
+        && withdrawal?.native_restart === true && completedEnrollment?.id === proposedEnrollment?.id
+        && withdrawal.grant_digest === proposedEnrollment?.digest && withdrawal.integration_oid === proposedEnrollment?.integration_oid;
+      if (((record?.mode || 'legacy') !== from && !fencedWithdrawal) || record?.requested_mode) {
         refuse('EFFECT_HELD', 'the epic is in a different mode or has an unresolved activation');
       }
       if (record && stable(record.members) !== stable(scope.members)) {
@@ -2799,6 +2830,7 @@ function createRunController(options = {}) {
     readEpic,
     beginEpic,
     attachEpic,
+    attachRestartOwner,
     requestRestart,
     restartHold,
     takeRestart,
