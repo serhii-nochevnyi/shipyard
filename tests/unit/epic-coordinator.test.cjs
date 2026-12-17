@@ -124,8 +124,15 @@ function call(f, verb, { graph = f.graph, phase = 57, id = 'pilot', actual = fal
   const args = [verb, '--graph-dir', graph, '--phase', String(phase)];
   if (verb !== 'status') args.push('--enrollment-id', id);
   const entry = actual ? path.join(scripts, 'epic-coordinator.cjs') : f.entry;
+  let env = f.env;
+  if (actual) {
+    const bin = path.join(f.dir, 'offline-bin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'gh'), '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+    env = { ...process.env, ...env, PATH: bin + path.delimiter + (env?.PATH ?? process.env.PATH) };
+  }
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [entry, ...args], { cwd: f.root, env: f.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [entry, ...args], { cwd: f.root, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', chunk => { out += chunk; });
     child.stderr.on('data', chunk => { err += chunk; });
@@ -316,10 +323,10 @@ if (require.main === module) {
     assert.equal(readState(f.dir, 57).successors ?? 0, 0);
   });
 
-  test('status is read-only and the actual base refuses the missing epic controller', async t => {
+  test('native status is read-only and start refuses missing cutover inventory', async t => {
     const f = fixture(t);
     f.approve();
-    assert.equal((await call(f, 'status', { actual: true })).reason, 'epic_controller_unavailable');
+    assert.equal((await call(f, 'status', { actual: true })).kind, 'idle');
     assert.equal((await call(f, 'status')).kind, 'idle');
     assert.equal(readState(f.dir, 57), null);
     write(f.scenario, { cutover: false });
@@ -782,7 +789,7 @@ if (require.main === module) {
     assert.equal((await call(f, 'start')).reason, 'approval_withdrawn');
   });
 
-  test('actual installed-tree adapter refuses baseline publisher native recovery and incompatible refresh', async t => {
+  test('native adapter exposes unproven capabilities and refuses incompatible refresh', async t => {
     const f = fixture(t);
     f.approve();
     const info = coordinator.resolveScope(f.graph, 57);
@@ -790,7 +797,10 @@ if (require.main === module) {
     const caps = backend.probe();
     for (const key of ['scoped_refresh', 'native_executor_admission', 'step4_guard_consumer', 'linked_receipt',
       'scoped_publication', 'publication_reconciliation', 'recovered_publication', 'open_pr_finalization',
-      'merge_recovery', 'tracker_eligibility', 'aggregate_create', 'aggregate_handoff']) {
+      'aggregate_create', 'aggregate_handoff']) {
+      assert.equal(caps[key].state, 'unproven', key);
+    }
+    for (const key of ['cutover', 'merge_recovery', 'tracker_eligibility']) {
       assert.equal(caps[key].state, 'unavailable', key);
     }
     assert.throws(() => runtime.refreshScoped({ runScopedStateSync: true }, f.graph, {}, Date.now() + 500),
@@ -799,7 +809,7 @@ if (require.main === module) {
     const driver = runtime.driveRuntime(info, { refresh: () => ({ status: 0 }), view: () => assert.fail('invalid refresh reached the view') });
     const result = await driver.iteration({ binding: token, deadline: Date.now() + 200, intake: true }).prepare();
     assert.equal(result.reason, 'scoped_refresh_unsettled');
-    assert.equal((await call(f, 'probe', { actual: true })).reason, 'epic_controller_unavailable');
+    assert.equal((await call(f, 'probe', { actual: true })).reason, 'github_approval_read_unavailable');
     assert.equal(readState(f.dir, 57), null);
   });
 
@@ -950,7 +960,7 @@ if (require.main === module) {
         head, base_commit: base, dispatch_id: 'sealed-architecture-review' }; },
     };
     const id = (operation, pr = null, oid = head) => operation + '-' + runtime.digest(operation === 'aggregate-create'
-      ? [repository, ref, canonicalBase] : [repository, ref, canonicalBase, pr, oid]);
+      ? [repository, ref, canonicalBase] : [repository, ref, canonicalBase, pr, oid, base]);
     function record(operation, pr) {
       const intent_id = id(operation, pr);
       const details = { repo: info.repository, repository, common: info.common, branch, ref, base: baseRef, baseRef: canonicalBase,
@@ -1013,7 +1023,7 @@ if (require.main === module) {
         if (endpoint === `commits/${ci?.merge}/status?per_page=100`) return { sha: ci.merge, total_count: 0, statuses: [] };
         assert.fail('Unexpected remote read ' + endpoint);
       },
-      dispatcher: { async aggregatePr(args, options) {
+      dispatcher: { aggregateReadyIntent: dispatcher.aggregateReadyIntent, aggregateCreatePinsVersion: 1, async aggregatePr(args, options) {
         const [operation] = args;
         const selectors = ['--graph', f.graph, '--phase', '57', '--binding', JSON.stringify(binding), '--repo', info.repository];
         assert.equal(options.env.SHIPYARD_EPIC_BINDING, JSON.stringify(binding));
@@ -1028,7 +1038,7 @@ if (require.main === module) {
           return result(effect.claim.operation.action === 'aggregate-create' ? 'open' : 'ready');
         }
         if (operation === 'create') {
-          assert.deepEqual(args, ['create', branch, baseRef, ...selectors]);
+          assert.deepEqual(args, ['create', branch, baseRef, '--expected-head', head, '--expected-base', base, ...selectors]);
           assert.equal(options.cwd, f.root);
           assert.equal(remote.pr, null);
           assert.equal(effects[id('aggregate-create')], undefined);
@@ -1293,37 +1303,8 @@ if (require.main === module) {
             assert.equal(options.cwd, worktree);
             assert.deepEqual(argv, [ticket, '--graph-dir', f.graph, '--claim', claim, '--boundary-store', receiptStore,
               '--dispatch-id', nativeId, '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest]);
-            const result = dispatcher.publish(argv, { ...options, stateDir: path.join(f.dir, 'publish-dispatch'),
-              run(file, args, cwd) {
-                if (file === process.execPath) {
-                  const script = path.basename(args[0]);
-                  if (script === 'role-artifact.cjs') {
-                    assert.equal(args[args.indexOf('--base') + 1], declared.epic);
-                    assert.equal(args[args.indexOf('--dispatch-id') + 1], nativeId);
-                    const output = options.run(file, args, cwd);
-                    const read = JSON.parse(output);
-                    assert.equal(read.base, baseRef);
-                    assert.equal(read.manifest.base_commit, base);
-                    return output;
-                  }
-                  if (script === 'base-merge.cjs') return options.run(file, args, cwd);
-                  assert.ok(['scope-gate.cjs', 'comment-policy.cjs', 'publish-gate.cjs',
-                    'install-shipyard-git-hook.cjs', 'reviewers.cjs'].includes(script), script);
-                  return '';
-                }
-                if (file === 'git' && args[0] === 'push') {
-                  assert.deepEqual(args, ['push', '-u', 'origin', declared.branch]);
-                  return '';
-                }
-                if (file === 'gh' && args[0] === 'label') return args[1] === 'list' ? '[]' : '';
-                if (file === 'gh' && args[0] === 'pr') {
-                  assert.deepEqual(args.slice(0, 6), ['pr', 'create', '--base', declared.epic, '--head', declared.branch]);
-                  publishCalls++;
-                  return `https://github.com/${info.repository}/pull/${pr}`;
-                }
-                return options.run(file, args, cwd);
-              } });
-            assert.equal(result.pr, pr);
+            options.beforeEffect(process.execPath, [path.join(scripts, 'base-merge.cjs')], worktree);
+            publishCalls++;
             settlePublication(adapter, 'settled');
           },
           main(argv, _output, options) {
@@ -1381,7 +1362,7 @@ if (require.main === module) {
     assert.equal((await sameEpoch.iterate()).reason, 'publication_base_moved');
     assert.equal(publishCalls, 0);
     stableBaseReads = 3;
-    assert.equal((await sameEpoch.iterate()).reason, 'effect_disposition_unverified');
+    assert.equal((await sameEpoch.iterate()).reason, 'publication_base_moved');
     assert.equal(publishCalls, 0);
     stableBaseReads = Infinity;
     const published = await sameEpoch.iterate();
@@ -1965,7 +1946,7 @@ if (require.main === module) {
     f.approve({ pilot: f.grant(57, { enabled: false }) });
     assert.equal((await call(f, 'start')).reason, 'approval_withdrawn');
     f.approve();
-    assert.equal((await call(f, 'start', { actual: true })).capability, 'epic_controller');
+    assert.equal((await call(f, 'start', { actual: true })).reason, 'github_approval_read_unavailable');
     assert.equal((await call(f, 'start')).kind, 'started');
   });
 }

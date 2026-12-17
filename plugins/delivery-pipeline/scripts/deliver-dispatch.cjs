@@ -689,7 +689,7 @@ function effectEnvironment(options = {}) {
 
 function effectStep(worktree, options, env) {
   return (file, args) => {
-    try { return (options.run || execStep)(file, args, worktree, env).trim(); }
+    try { return (options.run || options.read || execStep)(file, args, worktree, env).trim(); }
     catch (error) {
       const detail = `${error.stderr || ''}${error.stdout || ''}`.trim() || error.message;
       return fail('PUBLISH_REFUSED', `${file === process.execPath ? path.basename(args[0]) : file} refused: ${detail}`);
@@ -800,16 +800,23 @@ async function withStagedRunner(ctx, id, action, callback) {
     entry.progress ??= {};
     return callback(entry.progress, context);
   }, mutate);
-  const call = (file, args, { observe = false, readyPin, deadline } = {}) => {
+  const call = (file, args, { observe = false, readyPin, publicationPin, deadline } = {}) => {
+    ctx.options.beforeEffect?.(file, args, ctx.worktree);
     if (ctx.options.run) {
       if (readyPin) verifyAggregateSubmission(readyPin, ctx.step, ctx.env);
+      if (publicationPin) verifyPriorPublicationSubmission(ctx, publicationPin);
       view((entry, context) => {
         if (readyPin?.continuedReadiness) entry.progress.readiness_attempt_epoch = context.epoch;
       }, !observe);
       return ctx.step(file, args);
     }
+    const operationDeadline = Number(ctx.env.SHIPYARD_ADMISSION_DEADLINE_MS);
+    if (Number.isSafeInteger(operationDeadline) && operationDeadline > 0) {
+      deadline = Math.min(deadline ?? Infinity, operationDeadline);
+    }
     return runEffectCommand(file, args, { cwd: ctx.worktree, env: ctx.env, deadline,
-      grant: { graphDir: ctx.graphDir, reference: ctx.reference, phase: ctx.phase, ticket: ctx.ticket, id, action, runner, observe, readyPin },
+      grant: { graphDir: ctx.graphDir, reference: ctx.reference, phase: ctx.phase, ticket: ctx.ticket, id, action, runner,
+        observe, readyPin, publicationPin },
       authorize(group) {
         view(entry => { entry.runner.group = group; }, !observe);
       },
@@ -952,11 +959,80 @@ function completedPublishDispatch(attempt, worktree, input, options) {
       || path.resolve(worktree, artifact?.artifact_ref || '') !== path.resolve(worktree, input.artifact)) {
     fail('ATTEMPT_UNKNOWN', 'the completed executor dispatch does not bind this artifact and receipt');
   }
+  return { launch, artifact, result: value };
+}
+
+function priorEpochPublication(ctx, attempt, input, completed) {
+  const { graphDir, controller, owner } = ctx;
+  const { local, claim } = controller.readEffect(owner, attempt.attempt);
+  const native = attempt.native_dispatch;
+  if (!Number.isSafeInteger(attempt.epoch) || attempt.epoch < 0 || attempt.epoch >= owner.epoch
+      || attempt.status !== 'settled' || native?.quiescent !== true || native.spawn_started !== true
+      || !/^[a-f0-9]{64}$/.test(native.receipt_digest || '') || native.result_digest !== digest(completed.artifact)
+      || completed.launch.runtime !== 'codex' || completed.result.status !== 'committed'
+      || native.dispatch_id !== input['dispatch-id']
+      || native.receipt_store !== input['boundary-store']
+      || claim?.status !== 'settled' || claim.intent_id !== attempt.attempt || claim.epoch !== attempt.epoch
+      || claim.fingerprint !== attempt.fingerprint || digest(claim) !== digest(local)
+      || claim.settlement?.disposition !== 'applied' || claim.settlement.evidence?.receipt_digest !== native.receipt_digest) {
+    fail('ATTEMPT_UNKNOWN', 'prior-epoch publication requires a positively settled executor receipt');
+  }
+  const { observeNativeDisposition, createDurableRecorder } = require('./dispatch-boundary.cjs');
+  const proven = observeNativeDisposition(attempt, graphDir);
+  const record = createDurableRecorder(native.receipt_store).getVerifiedRecord(native.dispatch_id);
+  if (proven?.disposition !== 'applied' || proven.receipt_digest !== native.receipt_digest
+      || record?.epic?.controller_dispatch_id !== attempt.dispatch_id
+      || record.epic.runtime !== 'codex' || record.epic.role !== 'executor'
+      || record.dispatch_id !== native.dispatch_id || record.receipt?.dispatch_id !== native.dispatch_id
+      || record.receipt.runtime !== 'codex' || record.receipt.role !== 'executor' || record.receipt.compliance !== 'verified') {
+    fail('ATTEMPT_UNKNOWN', 'the original executor receipt or process group could not be verified');
+  }
+  return { epoch: attempt.epoch, receipt_digest: native.receipt_digest, plan_digest: attempt.plan };
+}
+
+function verifyPriorPublicationSubmission(ctx, { id, stage, source, stateDir }) {
+  const { graphDir, worktree, controller, owner, repo, step, env } = ctx;
+  const { claim } = controller.readEffect(owner, id);
+  const details = claim?.operation.details;
+  if (claim?.status !== 'linked' || claim.operation.action !== 'ticket-publish' || !details?.predecessor_receipt
+      || details.worktree !== worktree || details.common !== repo.common || details.repository !== repo.repository
+      || claim.progress?.head !== details.initial_head
+      || (stage === 'push' ? claim.progress?.push?.previous !== source : claim.progress?.create?.state !== 'running')) {
+    fail('EFFECT_HELD', 'the recovered artifact has no matching publication stage');
+  }
+  const { row } = loadTicket(graphDir, details.ticket);
+  const attempt = publicationAttempt(ctx, details.attempt, details.ticket, row);
+  const input = { 'dispatch-id': details.dispatch_id, 'boundary-store': details.boundary_store,
+    artifact: details.artifact, 'artifact-digest': details.artifact_digest };
+  const completed = completedPublishDispatch(attempt, worktree, input, { graphDir, stateDir });
+  const proof = priorEpochPublication({ graphDir, controller, owner }, attempt, input, completed);
+  const base = verifiedTicketBase(ctx, details.ticket, row, attempt);
+  const { currentHead, requireClean } = publicationCheckout(worktree, repo, details.initial_ref, step);
+  requireClean(details.initial_head);
+  const recorder = require('./dispatch-boundary.cjs').createDurableRecorder(details.boundary_store);
+  const artifact = require('./role-artifact.cjs').validate({ role: 'executor', ticket: details.ticket, worktreePath: worktree,
+    base: details.artifact_base, expectedBaseCommit: details.artifact_base_oid, planPath: details.plan_path,
+    recorder, dispatchId: details.dispatch_id, artifactPath: details.artifact, artifactDigest: details.artifact_digest, env });
+  if (digest(proof) !== digest(details.predecessor_receipt) || base.oid !== details.base_oid || base.base !== details.base
+      || base.handoffDigest !== details.handoff_digest || artifact.head !== details.initial_head
+      || artifact.envelope?.blocking_count !== 0 || artifact.artifact_digest !== details.artifact_digest
+      || crypto.createHash('sha256').update(fs.readFileSync(details.plan_path)).digest('hex') !== proof.plan_digest
+      || matchingTicketPull(ctx, details, details.initial_head) || exactRemoteRef(step, details.branch) !== source
+      || exactRemoteRef(step, details.base) !== details.base_oid || currentHead() !== details.initial_head) {
+    fail('EFFECT_HELD', 'the original publication artifact or target changed before submission');
+  }
+}
+
+function verifyPublicationSubmission(grant, cwd) {
+  const ctx = stagedContext({ graphDir: grant.graphDir, phase: grant.phase, input: { binding: JSON.stringify(grant.reference) },
+    worktree: fs.realpathSync(cwd), options: {} });
+  verifyPriorPublicationSubmission(ctx, grant.publicationPin);
 }
 
 function readBoundPublishArtifact(details, current, step, script, bodyFile, evidenceFile) {
   const { ticket, artifact_base, artifact_base_oid, worktree, artifact, boundary_store, dispatch_id, artifact_digest, plan_path } = details;
   const flags = ['--role', 'executor', '--ticket', ticket, '--worktree', worktree, '--base', artifact_base,
+    '--expected-base-commit', artifact_base_oid,
     '--boundary-store', boundary_store, '--dispatch-id', dispatch_id, '--artifact', artifact, '--artifact-digest', artifact_digest,
     ...(plan_path ? ['--plan-path', plan_path] : [])];
   if (current === details.initial_head && artifact_base === details.base) {
@@ -1155,6 +1231,7 @@ function ticketPublication({ ticket, graphDir, worktree, input, options, reconci
   const id = 'publish-' + input.claim;
   const previous = controller.readEffect(owner, id);
   const pinned = previous.local?.operation.details;
+  if (previous.claim && !pinned) fail('EFFECT_HELD', 'the publication journal is missing its matching local intent');
   const board = state[ticket] || {};
   if (board.repo && board.repo.toLowerCase() !== repo.slug.toLowerCase()) {
     fail('ATTEMPT_UNKNOWN', 'the prepared claim does not bind this ticket, repository, branch and worktree');
@@ -1200,15 +1277,19 @@ function ticketPublication({ ticket, graphDir, worktree, input, options, reconci
   const bodyFile = path.join(outDir, 'pr-body.md'), evidenceFile = path.join(outDir, 'evidence.md');
   let details = pinned;
   if (!details) {
-    if (scope.mode !== 'active' || attempt.epoch !== owner.epoch || !['native', 'settled'].includes(attempt.status)) {
-      fail('ATTEMPT_UNKNOWN', 'a new publication requires a completed dispatch in the current active epoch');
+    if (scope.mode !== 'active' || !['native', 'settled'].includes(attempt.status)) {
+      fail('ATTEMPT_UNKNOWN', 'a new publication requires an active owner and a completed dispatch');
     }
     checkBase();
     const head = currentHead();
     requireClean(head);
     if (!validOid(attempt.head)) fail('ATTEMPT_UNKNOWN', 'the prepared dispatch has no original head');
     step('git', ['merge-base', '--is-ancestor', attempt.head, head]);
-    completedPublishDispatch(attempt, ctx.worktree, input, { ...options, graphDir });
+    const completed = completedPublishDispatch(attempt, ctx.worktree, input, { ...options, graphDir });
+    const recovered = attempt.epoch === owner.epoch ? null : priorEpochPublication(ctx, attempt, input, completed);
+    if (recovered && (selected.base !== attempt.base.base || selected.oid !== attempt.base.oid)) {
+      fail('BASE_MOVED', 'the original recovered artifact requires its exact prepared base');
+    }
     details = {
       ticket, graph_dir: graphDir, phase, repository: repo.repository, common: repo.common, repo: repo.slug,
       worktree: ctx.worktree, branch, base, base_oid: selected.oid, base_ref: selected.ref, handoff_digest: selected.handoffDigest,
@@ -1218,12 +1299,20 @@ function ticketPublication({ ticket, graphDir, worktree, input, options, reconci
       boundary_store: input['boundary-store'], dispatch_id: input['dispatch-id'],
       artifact: path.resolve(ctx.worktree, input.artifact), artifact_digest: input['artifact-digest'],
       plan_path: planPath,
+      ...(recovered && { predecessor_receipt: recovered }),
     };
     runLocalGates(attempt.base.oid);
     readBoundPublishArtifact(details, head, step, script, bodyFile, evidenceFile);
+    if (recovered && knownPr) fail('PR_UNVERIFIED', 'an existing ticket PR prevents first publication of the recovered artifact');
+    if (recovered) {
+      if (matchingTicketPull(ctx, details, head)) fail('PR_UNVERIFIED', 'a pull request already exists for the recovered artifact');
+      requireClean(head);
+      checkBase();
+    }
     // @contract: the locked reservation picks the winner if two completed callers propose the same attempt concurrently.
     const existing = controller.readEffect(owner, id);
     if (existing.local) return ticketPublication({ ticket, graphDir, worktree, input, options, reconcileOnly });
+    if (existing.claim) fail('EFFECT_HELD', 'the publication journal is missing its matching local intent');
   } else if (details.ticket !== ticket || details.attempt !== input.claim || details.worktree !== ctx.worktree
       || details.common !== repo.common || details.initial_ref !== attempt.branch || details.base !== base || details.fallback !== fallback
       || details.plan_path !== planPath
@@ -1345,6 +1434,9 @@ async function advanceTicketPublication({
         fail('REPAIR_UNVERIFIED', 'the required base repair has no exact result');
       }
       candidate = repair.result.head;
+      if (details.predecessor_receipt && candidate !== initial) {
+        fail('WORKTREE_CHANGED', 'recovered publication must preserve the authenticated original head');
+      }
       step('git', ['merge-base', '--is-ancestor', initial, candidate]);
       step('git', ['merge-base', '--is-ancestor', baseOid, candidate]);
     }
@@ -1392,6 +1484,8 @@ async function advanceTicketPublication({
   const requireAbsent = () => {
     if (matchingTicketPull(ctx, details, head)) fail('PR_UNVERIFIED', 'a pull request appeared before submission');
   };
+  const pin = (stage, source) => details.predecessor_receipt
+    ? { publicationPin: { id, stage, source, stateDir: dispatchStateDir(ctx.options) } } : {};
   if (!pr && canSubmit) {
     if (!before.pushed && before.hook !== 'installed') {
       beforeMutation();
@@ -1421,18 +1515,20 @@ async function advanceTicketPublication({
       write(facts => { facts.label = 'present'; });
     }
     if (remote !== head) {
+      if (details.predecessor_receipt && before.push) return status('push');
       beforeMutation();
       requireAbsent();
       if (liveSource() !== remote) fail('REF_UNVERIFIED', 'the source changed before push');
       if (remote) step('git', ['merge-base', '--is-ancestor', remote, head]);
       write(facts => { facts.push = { previous: remote }; }, true);
-      const exactPush = ctx.ticket
+      const exactPush = ctx.ticket || details.predecessor_receipt
         ? ['--no-follow-tags', '--recurse-submodules=no', `--force-with-lease=${details.initial_ref}:${remote || ''}`] : [];
-      await call('git', ['push', '-u', ...exactPush, 'origin', `${head}:${details.initial_ref}`]);
+      await call('git', ['push', '-u', ...exactPush, 'origin', `${head}:${details.initial_ref}`], pin('push', remote));
       remote = liveSource();
       if (remote !== head) fail('REF_UNVERIFIED', 'origin does not show the exact pushed head');
       write(facts => { facts.pushed = true; });
     }
+    if (details.predecessor_receipt && before.create) return status('create');
     const upstream = () => step('git', ['for-each-ref', '--format=%(upstream)', details.initial_ref]);
     if (upstream() !== `refs/remotes/origin/${branch}`) {
       beforeMutation();
@@ -1446,7 +1542,7 @@ async function advanceTicketPublication({
     if (liveSource() !== head) fail('REF_UNVERIFIED', 'the source moved before draft creation');
     write(facts => { facts.create = { state: 'running' }; }, true);
     await call('gh', ['pr', 'create', '--base', base, '--head', branch, '--draft', '--title', title, '--body-file', bodyFile,
-      ...labels.flatMap(label => ['--label', label]), ...repoArgs]);
+      ...labels.flatMap(label => ['--label', label]), ...repoArgs], pin('create', head));
     pr = matchingTicketPull(ctx, details, head);
     if (!pr) fail('PR_UNVERIFIED', 'the create outcome has no verified live pull request');
   }
@@ -1491,8 +1587,13 @@ function aggregateArgs(argv, options) {
   if (!['create', 'ready', 'reconcile'].includes(action)) fail('USAGE', 'aggregate-pr requires create, ready or reconcile');
   const epic = action === 'reconcile' ? undefined : args.shift();
   const base = action === 'create' && args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
-  const input = exactFlags(args, ['graph-dir', 'phase', 'binding', 'repo', ...(action === 'ready' ? ['pr', 'head', 'base-oid', 'continuation'] : [])],
+  const subjectFlags = { create: ['expected-head', 'expected-base'], ready: ['pr', 'head', 'base-oid', 'continuation'], reconcile: [] };
+  const input = exactFlags(args, ['graph-dir', 'phase', 'binding', 'repo', ...subjectFlags[action]],
     { '--graph': 'graph-dir' });
+  if ((input['expected-head'] !== undefined || input['expected-base'] !== undefined)
+      && (!validOid(input['expected-head']) || !validOid(input['expected-base']))) {
+    fail('USAGE', 'aggregate create requires both expected commits when either is provided');
+  }
   if (!input.binding || !input['graph-dir'] || !/^\d+$/.test(input.phase || '') || action !== 'reconcile' && !epic
       || action === 'ready' && (!/^[1-9]\d*$/.test(input.pr || '') || !Number.isSafeInteger(Number(input.pr)) || !validOid(input.head)
         || Boolean(input.continuation) !== Boolean(input['base-oid']) || input['base-oid'] && !validOid(input['base-oid']))) {
@@ -1573,9 +1674,10 @@ function aggregateRevision(ctx, details, number) {
   return pr;
 }
 
-function verifyAggregateSubmission({ worktree, repo, details, pr, draft }, step, env = effectEnvironment()) {
+function verifyAggregateSubmission({ worktree, repo, details, pr, draft, create = false }, step, env = effectEnvironment()) {
   step ??= effectStep(worktree, {}, env);
-  if (aggregateRevision({ step, repo, worktree, env }, details, pr).draft !== draft) {
+  const observed = aggregateRevision({ step, repo, worktree, env }, details, pr);
+  if (create ? observed !== null : observed?.draft !== draft) {
     fail('REF_UNVERIFIED', 'the exact aggregate revision or draft state changed before submission');
   }
 }
@@ -1638,6 +1740,13 @@ function aggregateReview(ctx, input, pr) {
   }
 }
 
+function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, readEffect) {
+  const subject = [repository, ref, baseRef, pr, head];
+  const legacy = 'aggregate-ready-' + digest(subject);
+  return readEffect(legacy)?.local?.operation?.details?.baseOid === baseOid ? legacy
+    : 'aggregate-ready-' + digest([...subject, baseOid]);
+}
+
 async function aggregatePr(argv, options = {}) {
   const input = aggregateArgs(argv, options);
   const { ctx, action, branch, ref, base, recheckGraph } = input;
@@ -1647,6 +1756,10 @@ async function aggregatePr(argv, options = {}) {
   const create = controller.readEffect(owner, createId);
   const head = exactRemoteRef(step, branch), baseOid = exactRemoteRef(step, base);
   if (!head || !baseOid) fail('REF_UNVERIFIED', 'origin has no verified aggregate head and integration base');
+  if (input.input['expected-head'] !== undefined
+      && (input.input['expected-head'] !== head || input.input['expected-base'] !== baseOid)) {
+    fail('REF_UNVERIFIED', 'the aggregate source or integration base differs from the expected commits');
+  }
   const createDetails = create.local?.operation.details;
   const knownAggregate = create.claim?.progress?.pr;
   const identity = { repo: repo.slug, repository: repo.repository, common: repo.common, branch, ref, base, baseRef, head, baseOid,
@@ -1830,6 +1943,9 @@ async function aggregatePr(argv, options = {}) {
           verifyTarget();
           return print(null, 'no-diff');
         }
+        if (input.input['expected-head'] && live(details, null)) {
+          fail('PR_UNVERIFIED', 'an aggregate appeared before the create reservation');
+        }
       }
       details.known_pr = pr?.number || null;
     }
@@ -1847,7 +1963,7 @@ async function aggregatePr(argv, options = {}) {
           if (live(details, null)) fail('PR_UNVERIFIED', 'an aggregate appeared before draft creation');
           write(facts => { facts.create = 'running'; }, true);
           await call('gh', ['pr', 'create', ...repoArgs, '--base', base, '--head', branch, '--draft',
-            '--title', body.title, '--body-file', body.file]);
+            '--title', body.title, '--body-file', body.file], { readyPin: { worktree, repo, details, create: true } });
           pr = live(details, null);
           if (!pr) fail('PR_UNVERIFIED', 'aggregate creation has no verified live result');
         } finally { fs.rmSync(body.directory, { recursive: true, force: true }); }
@@ -1879,10 +1995,7 @@ async function aggregatePr(argv, options = {}) {
     if (action === 'reconcile') return print(null, 'absent');
     fail('PR_UNVERIFIED', 'aggregate ready requires one verified aggregate pull request');
   }
-  const legacyReadyId = 'aggregate-ready-' + digest([repo.repository, ref, baseRef, pr.number, head]);
-  const previousReady = controller.readEffect(owner, legacyReadyId);
-  const readyId = previousReady.local?.operation.details.baseOid === baseOid ? legacyReadyId
-    : 'aggregate-ready-' + digest([repo.repository, ref, baseRef, pr.number, head, baseOid]);
+  const readyId = aggregateReadyIntent({ ...identity, pr: pr.number }, id => controller.readEffect(owner, id));
   const ready = controller.readEffect(owner, readyId);
   const kind = 'aggregate-ready';
   if (!ready.local && action === 'reconcile') return print(pr, 'open');
@@ -2896,11 +3009,15 @@ module.exports = Object.freeze({
   statusOnce,
   waitOnce,
   publish,
+  priorEpochPublicationVersion: 1,
   aggregatePr,
+  aggregateCreatePinsVersion: 1,
+  aggregateReadyIntent,
   bindingReference,
   livePullRequest,
   checkPullRequest,
   verifyAggregateSubmission,
+  verifyPublicationSubmission,
   PDF_REVIEW_SKIP,
   pidLive,
   dispatchStateDir,

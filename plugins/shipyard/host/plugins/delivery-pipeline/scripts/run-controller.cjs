@@ -563,6 +563,27 @@ function sameIntent(left, right) {
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
+function assertRecoveredPublication(record, scope, shared, details, epoch) {
+  const proof = details.predecessor_receipt;
+  if (!proof) return;
+  const attempt = record.checkpoint.recovery.admission?.attempts[details.attempt];
+  const key = intentKey(scope.identity, details.attempt);
+  const claim = shared.intents[key];
+  const native = attempt?.native_dispatch;
+  if (proof.epoch >= epoch || details.owner_epoch !== epoch || attempt?.epoch !== proof.epoch
+      || attempt?.status !== 'settled' || attempt.plan !== proof.plan_digest
+      || attempt.worktree !== details.worktree || attempt.ticket !== details.ticket
+      || attempt.repository !== details.repository || attempt.branch !== details.initial_ref
+      || attempt.base?.oid !== details.base_oid || attempt.base?.base !== details.base
+      || native?.dispatch_id !== details.dispatch_id || native?.receipt_store !== details.boundary_store
+      || native?.receipt_digest !== proof.receipt_digest || native?.quiescent !== true
+      || claim?.status !== 'settled' || claim.epoch !== proof.epoch || claim.fingerprint !== attempt.fingerprint
+      || claim.settlement?.disposition !== 'applied' || claim.settlement.evidence?.receipt_digest !== proof.receipt_digest
+      || digest(record.checkpoint.intents[key]) !== digest(claim)) {
+    refuse('EFFECT_HELD', 'the original recovered publication authority changed');
+  }
+}
+
 function aggregateReadinessReceipt(claim, { legacy = false, keepEmptyProgress = false } = {}) {
   const { runner: _runner, ...stableClaim } = claim;
   if (stableClaim.progress) {
@@ -1742,6 +1763,15 @@ function createRunController(options = {}) {
     if (session) {
       withEffectOwner(binding, (_scope, record, current) => {
         checkAdmission(record, current);
+        if (kind === 'ticket-publish' && operation.details.predecessor_receipt) {
+          const shared = effects().read();
+          assertRecoveredPublication(record, scope, shared, operation.details, entry.epoch);
+          if (id !== 'publish-' + successor || successor !== operation.details.attempt
+              || record.owner.reconciliation?.epoch !== entry.epoch - 1
+              || shared.intents[key] && !record.checkpoint.intents[key]) {
+            refuse('EFFECT_HELD', 'first recovered publication has no exact journal identity');
+          }
+        }
         if (kind === 'review-rerequest' && operation.details.retry_of !== undefined) reviewPredecessor(record, effects().read());
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
@@ -1777,6 +1807,14 @@ function createRunController(options = {}) {
         }
         const protection = targetProtection(shared, target, { includeLegacy: Boolean(marker) });
         const predecessor = predecessorKey && shared.intents[predecessorKey];
+        if (kind === 'ticket-publish' && operation.details.predecessor_receipt) {
+          assertRecoveredPublication(record, scope, shared, operation.details, entry.epoch);
+          const attempt = record.checkpoint.recovery.admission.attempts[successor];
+          const evidence = require('./dispatch-boundary.cjs').observeNativeDisposition(attempt, scope.graphDir);
+          if (evidence?.disposition !== 'applied' || evidence.receipt_digest !== operation.details.predecessor_receipt.receipt_digest) {
+            refuse('EFFECT_HELD', 'the original recovered receipt is no longer verified under reservation');
+          }
+        }
         const priorRequest = reviewPredecessor(record, shared);
         const priorReview = priorRequest?.progress?.review;
         let review;
@@ -1940,6 +1978,7 @@ function createRunController(options = {}) {
             || !['linked', 'settled'].includes(local.status)) {
           refuse('EFFECT_HELD', 'the typed effect lacks a matching linked reservation');
         }
+        if (action === 'ticket-publish') assertRecoveredPublication(record, scope, shared, claim.operation.details, claim.epoch);
         const memberReview = ['review-fix', 'finalize'].includes(action);
         const duty = record.checkpoint.recovery.admission?.attempts[id];
         if (memberReview && claim.status === 'linked' && duty?.native_dispatch?.quiescent === true) {
@@ -2862,7 +2901,11 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
               ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase,
                 ...(grant.ticket && { membership: [grant.ticket] }) })
               : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
-            if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
+            if (grant.readyPin || grant.publicationPin) {
+              const dispatcher = require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))});
+              if (grant.readyPin) dispatcher.verifyAggregateSubmission(grant.readyPin);
+              if (grant.publicationPin) dispatcher.verifyPublicationSubmission(grant, process.cwd());
+            }
             if (deadline !== null && Date.now() >= deadline) process.exit(1);
             controller.authorizeEffectCommand(binding, grant.id, grant.action, grant.runner,
               { observe: grant.observe, continuedReadiness: grant.readyPin?.continuedReadiness });
