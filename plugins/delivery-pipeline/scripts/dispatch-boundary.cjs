@@ -764,6 +764,11 @@ function observeNativeDisposition(entry, graphDir, options = {}) {
         || native.result_digest || Object.keys(native.mutations || {}).length) return null;
     return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
   }
+  if (!record && entry.kind === 'duty' && entry.action === 'ci-fix' && native.runtime === 'codex'
+      && !native.receipt_digest && !native.result_digest && !Object.keys(native.mutations || {}).length
+      && require('./codex-delivery-host.cjs').observeAbandonedCiDuty(entry, graphDir, options)) {
+    return { attempt, disposition: 'not_applied', quiescent: true, receipt_digest: digest(entry) };
+  }
   if (!record || record.epic?.attempt !== attempt || record.epic.epoch !== entry.epoch
       || record.epic.graph_dir !== graphDir || record.epic.capacity_id !== attempt
       || record.epic.ticket !== entry.ticket || record.epic.dispatch_id !== native.dispatch_id

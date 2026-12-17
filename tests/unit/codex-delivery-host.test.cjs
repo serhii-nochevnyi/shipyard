@@ -4103,6 +4103,22 @@ exec gpg "$@"
         }
         if (['ci-pending-publication', 'ci-push-before-update'].includes(mutation)) {
           if (mutation === 'ci-push-before-update') {
+            const publicationPath = path.join(stateRoot(f), 'ci-publications', refused.candidate_id + '.json');
+            const pending = JSON.parse(fs.readFileSync(publicationPath)).payload;
+            const interruptedPush = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+              { detached: true, stdio: 'ignore' });
+            await once(interruptedPush, 'spawn');
+            const stopped = once(interruptedPush, 'exit');
+            sealRecord(f, publicationPath, { ...pending, process_group: { id: interruptedPush.pid, host: os.hostname() } });
+            try {
+              await assert.rejects(recover, { code: 'REPAIR_PUBLICATION_PENDING',
+                message: /original CI push process group is not proven stopped/ });
+              assert.equal(pushes, 1);
+            } finally {
+              interruptedPush.kill();
+              await stopped;
+            }
+
             const { acquire } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
             const lock = acquire(path.join(stateRoot(f), 'ci-publication-locks'), refused.candidate_id,
               { waitMs: 0, requireDeadOwner: true });
@@ -4141,7 +4157,16 @@ exec gpg "$@"
           assert.equal(pushes, mutation === 'ci-foreign-publication' ? 1 : 2);
         }
         assert.equal(launches, 1);
-      } else if (['ci-source', 'ci-push-response-loss', 'ci-verification-failed'].includes(mutation)) {
+      } else if (['ci-source', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed'].includes(mutation)) {
+        if (mutation === 'ci-source-replaced-head') {
+          const head = git(f.root, 'rev-parse', 'HEAD');
+          const emptyTree = git(f.root, 'mktree');
+          const replacement = git(f.root, '-c', 'commit.gpgsign=false', 'commit-tree',
+            emptyTree, '-m', 'Local replacement');
+          git(f.root, 'replace', head, replacement);
+          assert.equal(git(f.root, 'show', '-s', '--format=%s', head), 'Local replacement');
+          assert.notEqual(git(f.root, '--no-replace-objects', 'show', '-s', '--format=%s', head), 'Local replacement');
+        }
         const repaired = await run();
         assert.equal(repaired.receipt.role, 'ci-fix');
         assert.equal(repaired.receipt.compliance, 'verified');
@@ -6559,7 +6584,7 @@ test('bound CI native launch: ci-signing-process-table', () => {
   assert.equal(signingGroupMembers('', 940), null);
 });
 
-for (const mutation of ['ci-source', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
+for (const mutation of ['ci-source', 'ci-source-replaced-head', 'ci-repeat', 'ci-pilot-chain', 'ci-pilot-capability', 'ci-pilot-native-mismatch',
   'ci-change', 'ci-plan-defect-threshold', 'ci-forged-rerun', 'ci-legacy-intervening', 'ci-competing', 'ci-receipt-missing', 'ci-seal-tampered', 'ci-green-reset', 'ci-consumed', 'ci-predecessor-consumed',
   'ci-base-moved', 'ci-plan-edited', 'ci-branch-retarget', 'ci-unrelated-target', 'ci-direct-missing-landing', 'ci-carrier-direct', 'ci-carrier-from-epic',
   'ci-carrier-diverged', 'ci-carrier-grafted', 'ci-carrier-foreign-ref', 'ci-carrier-wrong-landing', 'ci-carrier-ambiguous',

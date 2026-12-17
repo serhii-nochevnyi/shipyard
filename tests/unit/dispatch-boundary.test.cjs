@@ -3944,6 +3944,67 @@ test('epic recovery releases only a quiescent Codex launcher known to lack permi
   }
 });
 
+test('epic CI recovery requires sealed abandonment before releasing an authorized launcher', () => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-ci-abandon-')));
+  try {
+    const worktree = path.join(tmp, 'project');
+    const graphDir = path.join(worktree, '.planning', 'graph');
+    fs.mkdirSync(graphDir, { recursive: true });
+    const sha = value => crypto.createHash('sha256').update(value).digest('hex');
+    const policyHash = policy.POLICY_HASH;
+    const canonical = require('../../plugins/delivery-pipeline/scripts/model-policy-internal.cjs').stableStringify;
+    const recorder = boundaryModule.createDurableRecorder(path.join(tmp, 'receipts'));
+    const epic = { attempt: 'duty-test', epoch: 1, graph_dir: graphDir, ticket: 'T-56-08', runtime: 'codex',
+      role: 'ci-fix', fingerprint: sha('duty'), dispatch_id: 'dispatch-test' };
+    const envelope = (format, payload, key) => ({ format, payload,
+      integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key).update(canonical(payload)).digest('hex') } });
+    const reservationKey = fs.readFileSync(path.join(tmp, '.shipyard-dispatch-authority-' + sha(recorder.storeDir) + '.key'));
+    fs.writeFileSync(path.join(recorder.storeDir, 'reservation-' + sha(epic.dispatch_id) + '.json'),
+      JSON.stringify(envelope('adr-014.durable-boundary.v1', { dispatch_id: epic.dispatch_id, epic }, reservationKey)), { mode: 0o600 });
+    const child = spawnSync(process.execPath, ['-e', ''], { detached: true });
+    assert.equal(child.status, 0);
+    const head = sha('head').slice(0, 40);
+    const base = sha('base').slice(0, 40);
+    const common = path.join(worktree, '.git');
+    const entry = { kind: 'duty', action: 'ci-fix', attempt: epic.attempt, epoch: epic.epoch,
+      fingerprint: epic.fingerprint, worktree, ticket: epic.ticket,
+      native_dispatch: { ...epic, receipt_store: recorder.storeDir, host_pid: child.pid, child_pid: child.pid,
+        spawn_started: true, spawn_authorized: true },
+      member: { common, slug: 'acme/repo', head: 'ticket/example', pr: 12, head_oid: head, base: 'main', base_oid: base } };
+    const storageRoot = path.join(tmp, 'host');
+    const root = path.join(storageRoot, 'finalization', sha(worktree));
+    const key = crypto.randomBytes(32);
+    fs.mkdirSync(path.join(root, 'finalization-authority'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'ci-lineage'));
+    fs.writeFileSync(path.join(root, 'finalization-authority', 'hmac.key'), key, { mode: 0o600 });
+    const scope = { graph_dir: graphDir, repo: 'acme/repo', repository: common, ticket: epic.ticket, policy_hash: policyHash,
+      worktree, branch: entry.member.head, pr: 12, base: 'main', base_head: base };
+    const file = path.join(root, 'ci-lineage', sha(canonical({ ticket: epic.ticket, policy_hash: policyHash })) + '.json');
+    const attempt = { scope, status: 'pending', stage: 'launching', head, dispatch_id: epic.dispatch_id,
+      owner: { host: os.hostname(), pid: child.pid, run_id: 'original' }, native_group: child.pid,
+      receipt_store: recorder.storeDir };
+    const write = () => fs.writeFileSync(file, JSON.stringify(envelope('shipyard.host-authenticated.v1',
+      { scope, attempts: [attempt] }, key)), { mode: 0o600 });
+    const observe = () => boundaryModule.observeNativeDisposition(entry, graphDir, { storageRoot });
+    assert.equal(observe(), null);
+    write();
+    assert.equal(observe().disposition, 'not_applied');
+    attempt.stage = 'rejected';
+    write();
+    assert.equal(observe().disposition, 'not_applied');
+    attempt.owner.pid = process.pid;
+    write();
+    assert.equal(observe(), null);
+    attempt.owner.pid = child.pid;
+    write();
+    fs.writeFileSync(path.join(root, 'candidates', sha('candidate') + '.json'),
+      JSON.stringify(envelope('shipyard.host-authenticated.v1', { dispatch_id: epic.dispatch_id }, key)), { mode: 0o600 });
+    assert.equal(observe(), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 nativeFixtureTest('epic reservation reconciles a detached native receipt after the host exits', async () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-epic-recovery-')));
   const family = { userInfo: os.userInfo, homedir: os.homedir };

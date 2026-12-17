@@ -167,8 +167,9 @@ function canonicalRepository(git, gh, options, refuse) {
   return repo.toLowerCase();
 }
 
-function gitReader(worktree) {
+function gitReader(worktree, raw) {
   const gitEnv = { ...process.env };
+  if (raw) Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
   for (const key of GIT_SCOPE_KEYS) delete gitEnv[key];
   return args => execFileSync('git', ['-C', worktree, ...args],
     { encoding: 'utf8', env: gitEnv, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -188,7 +189,7 @@ function codexPullRequest(gh, options, { worktree, pr, repo, branch }, refuse) {
 function prepareSubject({ graphDir, ticket, worktree, pr, expected_head, plan_sha256, evidence_path, evidence_sha256, role = 'ci-fix' },
   options, codex, scopeOnly = false) {
   const refuse = message => refuseFor(message, role);
-  const git = gitReader(worktree);
+  const git = gitReader(worktree, codex);
   if (fs.realpathSync(worktree) !== worktree || git(['rev-parse', '--show-toplevel']) !== worktree) refuse('worktree differs');
   const graphFile = path.join(graphDir, 'tickets.json');
   const graphBytes = fs.readFileSync(graphFile);
@@ -271,7 +272,7 @@ function recheckCodexScope(selector, { evidence, failure, ...prepared }, options
 }
 function observeCodexPublication(original, commit, options = {}) {
   const refuse = message => refuseFor(message);
-  const git = gitReader(original.worktree);
+  const git = gitReader(original.worktree, true);
   const gh = provider(original.worktree, options, refuse);
   if (repositoryIdentity(original.worktree) !== original.repository
       || canonicalRepository(git, gh, options, refuse) !== original.repo

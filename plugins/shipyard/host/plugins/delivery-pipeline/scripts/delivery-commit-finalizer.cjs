@@ -38,8 +38,8 @@ function graphRow(root, ticket) {
 }
 
 // @security: hygiene comes from the committed base and the title from the canonical graph, never agent text.
-function finalizedSubject(ticket, root, base) {
-  if (!prHygiene.applies({ root, ref: base })) {
+function finalizedSubject(ticket, root, base, gitEnv) {
+  if (!prHygiene.applies({ root, ref: base, gitEnv })) {
     return `(${ticket}): finalize scoped changes`;
   }
   const row = graphRow(root, ticket);
@@ -238,9 +238,7 @@ function finalizeDeliveryCommit(options, beforeIndexUpdate) {
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_COMMON_DIR;
-  if (options.requireRawAncestry) Object.assign(env, {
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1',
-  });
+  applyRawObjectPolicy(env, options);
 
   if (path.resolve(git(root, ['rev-parse', '--show-toplevel'], env).trim()) !== root) fail('worktree is not the repository root');
   const branchRef = git(root, ['symbolic-ref', '--quiet', 'HEAD'], env).trim();
@@ -256,7 +254,7 @@ function finalizeDeliveryCommit(options, beforeIndexUpdate) {
     fail('expectedBase is not an ancestor of HEAD');
   }
   if (ancestor !== base) fail('expectedBase is not an ancestor of HEAD');
-  const subject = finalizedSubject(ticket, root, base);
+  const subject = finalizedSubject(ticket, root, base, options.requireRawAncestry ? env : undefined);
 
   const matcher = scopeMatcher(declared, ignoresCase(root, env));
   const covered = matcher.covered;
@@ -467,6 +465,12 @@ function verificationEvidenceDigestFromMessage(message) {
   return match ? match[1] : null;
 }
 
+function applyRawObjectPolicy(env, options) {
+  if (options.requireRawAncestry) Object.assign(env, {
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1',
+  });
+}
+
 function scopedTree(options) {
   if (!options || typeof options !== 'object') fail('trusted host options are required');
   const declared = options.files_modified;
@@ -476,6 +480,7 @@ function scopedTree(options) {
   const root = fs.realpathSync(options.worktree);
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
   for (const key of ['GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR']) delete env[key];
+  applyRawObjectPolicy(env, options);
   const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}'], env).trim();
   if (options.expectedHead !== undefined && head !== requireOid(options.expectedHead, 'expectedHead')) {
     fail('HEAD differs from expectedHead');
