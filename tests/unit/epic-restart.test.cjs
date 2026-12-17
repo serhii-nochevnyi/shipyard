@@ -1931,7 +1931,11 @@ process.exit(child.status ?? 1);
   });
 }
 
-test('upgraded legacy cleanup uses its current Git reservation and preserves the active worktree', t => {
+for (const [interrupted, scenario] of [[false, 'on success'], [true, 'after partial removal'],
+  ['owner-loss', 'after coordinator loss'], ['settlement-split', 'after split settlement'],
+  ['linked-refusal', 'after a refusal before Git'], ['linked-owner-loss', 'after a crash before Git'],
+  ['linked-split', 'after a split link before Git']]) test(
+  `upgraded legacy cleanup preserves the active worktree ${scenario}`, async t => {
   const f = fixture(t);
   const repo = 'fixture/disposable';
   f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
@@ -1954,13 +1958,24 @@ test('upgraded legacy cleanup uses its current Git reservation and preserves the
   }));
   assert.equal(guard.mode, 'active');
   const id = requested.restart.id;
-  const owner = ctl.takeRestart(scope, id, { quiescence: { transition: id, generation: guard.generation }, ownerPid: process.pid });
-  const inventory = ctl.restartInventory(scope, id);
-  ctl.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {}, inventory });
-  publishFixture(f, {
+  const splitSettlement = interrupted === 'settlement-split';
+  const splitLink = interrupted === 'linked-split';
+  const diedBeforeGit = interrupted === 'linked-owner-loss' || splitLink;
+  const predecessor = interrupted === 'owner-loss' || splitSettlement || diedBeforeGit
+    ? spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }) : null;
+  const exited = predecessor && once(predecessor, 'exit');
+  if (predecessor) t.after(() => {
+    if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill('SIGKILL');
+  });
+  const owner = ctl.takeRestart(scope, id, { quiescence: { transition: id, generation: guard.generation },
+    ownerPid: predecessor?.pid ?? process.pid });
+  const initialInventory = ctl.restartInventory(scope, id);
+  ctl.prepareRestartPublication(scope, id, owner, { parks: {}, continuations: {}, observation: {}, inventory: initialInventory });
+  const statuses = {
     [a]: { status: 'merged', reapable: true, pr: 1, head_sha: head, pr_binding: { number: 1, branch: 'ticket/a', repo } },
     [b]: { status: 'merged', reapable: true, pr: 2, head_sha: head, pr_binding: { number: 2, branch: 'ticket/b', repo } },
-  });
+  };
+  publishFixture(f, statuses);
   ctl.recordRestartPublication(scope, id, createGraphRunStore(f.graph).readPublicationHead());
   const { binding } = ctl.finishRestart(scope, id, () => {});
 
@@ -1968,27 +1983,339 @@ test('upgraded legacy cleanup uses its current Git reservation and preserves the
   const preload = path.join(f.area, 'fixture-authority.cjs');
   const trace = path.join(f.area, 'gh-trace.jsonl');
   fs.mkdirSync(bin);
-  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });`);
+  const storeFile = path.join(f.area, '.local', 'state', 'shipyard', 'delivery-effects', 'effects.json');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(f.area)} });
+if (['kill', 'refuse'].includes(process.env.FIXTURE_CLEANUP_LINK_CUT)) {
+  const file = ${JSON.stringify(require.resolve(scripts + 'run-controller.cjs'))};
+  const original = require(file);
+  require.cache[file].exports = { ...original, createRunController(...args) {
+    const controller = original.createRunController(...args);
+    return { ...controller, linkEffect(...parameters) {
+      const grant = controller.linkEffect(...parameters);
+      if (grant.granted && grant.claim.operation.action === 'cleanup') {
+        if (process.env.FIXTURE_CLEANUP_LINK_CUT === 'kill') process.kill(process.pid, 'SIGKILL');
+        throw new Error('test refused cleanup before Git');
+      }
+      return grant;
+    } };
+  } };
+}
+const splitStatus = process.env.FIXTURE_CLEANUP_SPLIT === '1' ? 'settled'
+  : process.env.FIXTURE_CLEANUP_LINK_CUT === 'split' ? 'linked' : null;
+if (splitStatus) {
+  const fs = require('node:fs');
+  const file = ${JSON.stringify(storeFile)};
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    if (to === file && Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).intents).some(entry =>
+      entry.operation.action === 'cleanup' && entry.status === splitStatus)) process.kill(process.pid, 'SIGKILL');
+  };
+}`);
   fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + '\\n');
 const endpoint = args.find(arg => arg.startsWith('repos/'));
 if (endpoint === 'repos/${repo}/pulls/2') {
-  console.log(JSON.stringify({ number: 2, merged: true, head: { ref: 'ticket/b', sha: '${head}', repo: { full_name: '${repo}' } } }));
+  console.log(JSON.stringify({ number: 2, state: 'closed', merged: true,
+    base: { repo: { full_name: '${repo}' } }, head: { ref: 'ticket/b', sha: '${head}', repo: { full_name: '${repo}' } } }));
 } else if (endpoint === 'repos/${repo}/pulls?state=open&per_page=100') {
   console.log('[[]]');
 } else process.exit(1);
 `, { mode: 0o700 });
-  const invoke = ticket => execFileSync(process.execPath, [path.resolve(__dirname, scripts, 'epic-restart.cjs'),
-    'git-effect', '--graph', f.graph, '--phase', '56', '--binding', JSON.stringify(binding), '--action',
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const deletion = args.includes('update-ref') && args.includes('-d') && args.includes('refs/heads/ticket/b');
+if (process.env.FIXTURE_CLEANUP_DELETE_REFUSAL === '1' && deletion) process.exit(77);
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+if (process.env.FIXTURE_CLEANUP_DELETE_REFUSAL === '2' && deletion && result.status === 0)
+  process.kill(process.ppid, 'SIGKILL');
+process.exit(result.status ?? 1);
+`, { mode: 0o700 });
+  const invoke = (ticket, refuseDelete = false, { split = false, linkCut = '', reference = binding } = {}) =>
+    execFileSync(process.execPath, [path.resolve(__dirname, scripts, 'epic-restart.cjs'),
+    'git-effect', '--graph', f.graph, '--phase', '56', '--binding', JSON.stringify(reference), '--action',
     'cleanup', '--ticket', ticket, '--worktree', f.root], { cwd: f.root, encoding: 'utf8',
     env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
-      SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_WORKTREE_ROOT: wtRoot }, stdio: ['ignore', 'pipe', 'pipe'] });
+      SHIPYARD_GRAPH_DIR: f.graph, SHIPYARD_WORKTREE_ROOT: wtRoot, FIXTURE_CLEANUP_DELETE_REFUSAL: refuseDelete ? '1' : '0',
+      FIXTURE_CLEANUP_SPLIT: split ? '1' : '0', FIXTURE_CLEANUP_LINK_CUT: linkCut },
+      stdio: ['ignore', 'pipe', 'pipe'] });
   const before = createGraphRunStore(f.graph).read().epics[epicKey(active.binding)];
   assert.throws(() => invoke(a), error => error.status === 75 && error.stderr.includes('TARGET_UNVERIFIED'));
   assert.equal(fs.existsSync(trace), false);
-  assert.equal(JSON.parse(invoke(b)).action, 'cleanup');
+  let interruptedIntent;
+  if (splitSettlement) {
+    assert.throws(() => invoke(b, false, { split: true }), error => error.signal === 'SIGKILL');
+    assert.equal(fs.existsSync(wtB), false);
+    assert.equal(f.git('branch', '--list', 'ticket/b'), '');
+    const graph = createGraphRunStore(f.graph);
+    const record = graph.read().epics[epicKey(binding)];
+    const effects = createRepositoryEffectStore();
+    const [settled] = Object.values(effects.read().intents).filter(entry => entry.operation.action === 'cleanup');
+    const key = intentKey(binding, settled.intent_id);
+    const linked = record.checkpoint.intents[key];
+    assert.equal(linked.status, 'linked');
+    assert.equal(settled.status, 'settled');
+    assert.equal(settled.epoch, binding.epoch);
+    assert.equal(record.coordinator_writer.coordinator_pid, predecessor.pid);
+    const traceBeforeRestart = fs.readFileSync(trace, 'utf8');
+    for (const dir of [path.join(path.dirname(storeFile), 'repository-effects.lock'), path.join(f.graph, 'runs', '.locks', 'runs.lock')]) {
+      const file = path.join(dir, 'owner.json');
+      const owner = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(owner.pid, record.coordinator_writer.pid);
+      fs.writeFileSync(file, JSON.stringify({ ...owner, at: '2000-01-01T00:00:00.000Z' }));
+    }
+    predecessor.kill('SIGKILL');
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+    graph.transact(state => {
+      const expired = state.epics[epicKey(binding)].owner;
+      expired.expires_at = Date.now() - 1;
+      expired.acquired_at = expired.heartbeat_at = expired.expires_at - 1;
+    });
+    const restart = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, fixtureIO: { step(script) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      if (script === 'git') return true;
+      assert.equal(script, 'state-sync.cjs');
+      return publishFixture(f, statuses);
+    } } });
+    const resume = approval(restart.status().identity, Date.now());
+    const drained = restart.request('bind-legacy', resume);
+    const evidence = () => {
+      const input = inventory(f, drained, resume);
+      input.repositories[0].worktrees = [f.root, wtA];
+      return input;
+    };
+    const checkpoint = state => state.epics[epicKey(binding)].checkpoint.intents;
+    assert.ok(settled.epoch > 0);
+    effects.transact(state => { state.intents[key].epoch--; });
+    graph.transact(state => { checkpoint(state)[key].epoch--; });
+    const foreign = await restart.reconcile(evidence());
+    assert.equal(foreign.restart.holds[0]?.code, 'EFFECT_HELD');
+    assert.equal(graph.read().epics[epicKey(binding)].checkpoint.intents[key].status, 'linked');
+    effects.transact(state => { state.intents[key] = settled; });
+    graph.transact(state => {
+      const { operation, resources } = checkpoint(state)[key];
+      operation.head = 'f'.repeat(40);
+      checkpoint(state)[key].fingerprint = digest({ operation, resources });
+    });
+    const moved = await restart.reconcile(evidence());
+    assert.equal(moved.restart.holds[0]?.code, 'EFFECT_HELD');
+    graph.transact(state => { checkpoint(state)[key] = linked; });
+    const reconciled = await restart.reconcile(evidence());
+    assert.equal(reconciled.restart.stage, 'publishing', JSON.stringify(reconciled.restart.holds));
+    const completed = restart.complete(evidence());
+    assert.equal(completed.mode, 'legacy');
+    assert.equal(completed.owner.epoch, binding.epoch + 1);
+    const front = require(scripts + 'epic-restart.cjs').coordinatorView({ graphDir: f.graph, phase: 56, reference: completed.binding });
+    assert.deepEqual(front.outstanding, []);
+    assert.equal(front.front.fixpoint, true);
+    assert.deepEqual(graph.read().epics[epicKey(binding)].checkpoint.intents[key], settled);
+    assert.deepEqual(graph.read().epics[epicKey(active.binding)], before);
+    assert.equal(f.git('rev-parse', 'ticket/a'), head);
+    assert.equal(fs.existsSync(wtA), true);
+    assert.equal(fs.readFileSync(trace, 'utf8'), traceBeforeRestart);
+    return;
+  }
+  if (diedBeforeGit || interrupted === 'linked-refusal') {
+    const linkCut = splitLink ? 'split' : diedBeforeGit ? 'kill' : 'refuse';
+    assert.throws(() => invoke(b, false, { linkCut }), error => diedBeforeGit
+      ? error.signal === 'SIGKILL' : error.status === 75 && error.stderr.includes('test refused cleanup before Git'));
+    const graph = createGraphRunStore(f.graph);
+    const store = createRepositoryEffectStore();
+    const [linked] = Object.values(store.read().intents).filter(entry => entry.operation.action === 'cleanup');
+    const key = intentKey(binding, linked.intent_id);
+    const local = () => graph.read().epics[epicKey(binding)].checkpoint.intents[key];
+    const originalLocal = { ...linked, status: splitLink ? 'prepared' : 'linked' };
+    assert.equal(linked.status, 'linked');
+    assert.deepEqual(local(), originalLocal);
+    assert.equal(f.git('rev-parse', 'ticket/b'), head);
+    assert.equal(fs.existsSync(wtB), true);
+    assert.equal(gitGuardStatus(f.root).lock, null);
+    assert.equal(fs.existsSync(trace), false);
+
+    if (diedBeforeGit) {
+      if (splitLink) {
+        const writer = graph.read().epics[epicKey(binding)].coordinator_writer;
+        for (const dir of [path.join(path.dirname(storeFile), 'repository-effects.lock'), path.join(f.graph, 'runs', '.locks', 'runs.lock')]) {
+          const file = path.join(dir, 'owner.json');
+          const owner = JSON.parse(fs.readFileSync(file, 'utf8'));
+          assert.equal(owner.pid, writer.pid);
+          fs.writeFileSync(file, JSON.stringify({ ...owner, at: '2000-01-01T00:00:00.000Z' }));
+        }
+      }
+      predecessor.kill('SIGKILL');
+      assert.deepEqual(await exited, [null, 'SIGKILL']);
+      graph.transact(state => {
+        const expired = state.epics[epicKey(binding)].owner;
+        expired.expires_at = Date.now() - 1;
+        expired.acquired_at = expired.heartbeat_at = expired.expires_at - 1;
+      });
+      const restart = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, fixtureIO: { step(script) {
+        if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+        if (script === 'git') return true;
+        assert.equal(script, 'state-sync.cjs');
+        return publishFixture(f, statuses);
+      } } });
+      const resume = approval(restart.status().identity, Date.now());
+      const drained = restart.request('bind-legacy', resume);
+      const evidence = () => {
+        const input = inventory(f, drained, resume);
+        input.repositories[0].worktrees = [f.root, wtA, wtB];
+        return input;
+      };
+      const change = path.join(wtB, 'uncommitted');
+      fs.writeFileSync(change, 'preserve this work');
+      const dirty = await restart.reconcile(evidence());
+      assert.equal(dirty.restart.holds[0]?.code, 'RESTART_EFFECT');
+      assert.equal(fs.readFileSync(change, 'utf8'), 'preserve this work');
+      assert.deepEqual(local(), originalLocal);
+      fs.unlinkSync(change);
+      const movedHead = f.git('commit-tree', f.git('rev-parse', 'HEAD^{tree}'), '-p', head, '-m', 'moved branch before cleanup');
+      f.git('update-ref', 'refs/heads/ticket/b', movedHead, head);
+      const moved = await restart.reconcile(evidence());
+      assert.equal(moved.restart.holds[0]?.code, 'RESTART_EFFECT');
+      assert.equal(f.git('rev-parse', 'ticket/b'), movedHead);
+      assert.deepEqual(local(), originalLocal);
+      f.git('update-ref', 'refs/heads/ticket/b', head, movedHead);
+      if (splitLink) {
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          rename(from, to);
+          if (to === storeFile && JSON.parse(fs.readFileSync(to, 'utf8')).intents[key]?.status === 'settled') {
+            throw new Error('test interrupted the graph settlement write');
+          }
+        };
+        try {
+          const stillSplit = await restart.reconcile(evidence());
+          assert.match(stillSplit.restart.holds[0]?.message, /test interrupted the graph settlement write/);
+        } finally { fs.renameSync = rename; }
+        assert.deepEqual(local(), originalLocal);
+        assert.equal(store.read().intents[key].settlement.disposition, 'not_applied');
+      }
+      const rebuilt = await restart.reconcile(evidence());
+      assert.equal(rebuilt.restart.stage, 'publishing', JSON.stringify(rebuilt.restart.holds));
+      const completed = restart.complete(evidence());
+      assert.equal(completed.mode, 'legacy');
+      assert.equal(local().settlement.disposition, 'not_applied');
+      assert.deepEqual(store.read().intents[key], local());
+      assert.equal(f.git('rev-parse', 'ticket/b'), head);
+      assert.equal(fs.existsSync(wtB), true);
+      assert.equal(fs.existsSync(trace), false);
+      const front = require(scripts + 'epic-restart.cjs').coordinatorView({ graphDir: f.graph, phase: 56, reference: completed.binding });
+      assert.deepEqual(front.outstanding, []);
+      assert.notEqual(JSON.parse(invoke(b, false, { reference: completed.binding })).intent, linked.intent_id);
+    } else {
+      publishFixture(f, statuses);
+      assert.equal(JSON.parse(invoke(b)).intent, linked.intent_id);
+      assert.equal(local().settlement.disposition, 'applied');
+      assert.deepEqual(store.read().intents[key], local());
+    }
+    assert.equal(fs.existsSync(wtB), false);
+    assert.equal(f.git('branch', '--list', 'ticket/b'), '');
+    assert.equal(f.git('rev-parse', 'ticket/a'), head);
+    assert.equal(fs.existsSync(wtA), true);
+    assert.deepEqual(graph.read().epics[epicKey(active.binding)], before);
+    return;
+  }
+  if (interrupted) {
+    assert.throws(() => invoke(b, true), error => error.status === 75 && error.stderr.includes('requires reconciliation'));
+    assert.equal(fs.existsSync(wtB), false);
+    assert.equal(f.git('rev-parse', 'ticket/b'), head);
+    const store = createRepositoryEffectStore();
+    const [retained] = Object.values(store.read().intents).filter(entry => entry.operation.action === 'cleanup');
+    assert.equal(retained?.status, 'linked');
+    interruptedIntent = retained.intent_id;
+    const key = intentKey(binding, interruptedIntent);
+    const graph = createGraphRunStore(f.graph);
+    assert.deepEqual(retained, graph.read().epics[epicKey(binding)].checkpoint.intents[key]);
+    if (predecessor) {
+      predecessor.kill('SIGKILL');
+      assert.deepEqual(await exited, [null, 'SIGKILL']);
+      const restart = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, fixtureIO: { step(script, args) {
+        if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+        if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+        if (script === 'git') return true;
+        assert.equal(script, 'gh');
+        return JSON.parse(execFileSync('gh', args, { cwd: f.root, encoding: 'utf8',
+          env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH } }));
+      } } });
+      graph.transact(state => {
+        const expired = state.epics[epicKey(binding)].owner;
+        expired.expires_at = Date.now() - 1;
+        expired.acquired_at = expired.heartbeat_at = expired.expires_at - 1;
+      });
+      const resume = approval(restart.status().identity, Date.now());
+      const drained = restart.request('bind-legacy', resume);
+      assert.equal(drained.restart.prior_owner.pid, predecessor.pid);
+      const evidence = () => {
+        const input = inventory(f, drained, resume);
+        input.repositories[0].worktrees = [f.root, wtA];
+        return input;
+      };
+      const previousEnv = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS,
+        FIXTURE_CLEANUP_DELETE_REFUSAL: process.env.FIXTURE_CLEANUP_DELETE_REFUSAL };
+      try {
+        process.env.PATH = bin + path.delimiter + previousEnv.PATH;
+        process.env.NODE_OPTIONS = '--require=' + preload;
+        const moved = f.git('commit-tree', f.git('rev-parse', 'HEAD^{tree}'), '-p', head, '-m', 'moved branch at takeover');
+        f.git('update-ref', 'refs/heads/ticket/b', moved, head);
+        const changed = await restart.reconcile(evidence());
+        assert.equal(changed.restart.holds[0]?.code, 'RESTART_EFFECT', JSON.stringify(changed.restart.holds));
+        assert.equal(f.git('rev-parse', 'ticket/b'), moved);
+        assert.deepEqual(store.read().intents[key], retained);
+        f.git('update-ref', 'refs/heads/ticket/b', head, moved);
+        process.env.FIXTURE_CLEANUP_DELETE_REFUSAL = '2';
+        const stopped = await restart.reconcile(evidence());
+        assert.equal(stopped.restart.stage, 'reconciling');
+        assert.equal(stopped.restart.holds[0]?.code, 'RESTART_EFFECT', JSON.stringify(stopped.restart.holds));
+        assert.equal(stopped.owner.epoch, binding.epoch + 1);
+        assert.equal(f.git('branch', '--list', 'ticket/b'), '');
+        assert.deepEqual(store.read().intents[key], retained);
+        delete process.env.FIXTURE_CLEANUP_DELETE_REFUSAL;
+        const reconciled = await restart.reconcile(evidence());
+        assert.equal(reconciled.restart.stage, 'publishing', JSON.stringify(reconciled.restart.holds));
+        const settled = store.read().intents[key];
+        assert.equal(settled.epoch, binding.epoch);
+        assert.equal(settled.status, 'settled');
+        assert.deepEqual(settled.settlement.evidence, { action: 'cleanup', branch: 'ticket/b', before: head,
+          worktree: wtB, worktree_absent: true, branch_absent: true, restart: drained.restart.id });
+        assert.deepEqual(graph.read().epics[epicKey(binding)].checkpoint.intents[key], settled);
+        assert.equal(restart.complete(evidence()).mode, 'legacy');
+      } finally {
+        for (const [name, value] of Object.entries(previousEnv)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+      assert.equal(f.git('rev-parse', 'ticket/a'), head);
+      assert.equal(fs.existsSync(wtA), true);
+      assert.deepEqual(graph.read().epics[epicKey(active.binding)], before);
+      assert.equal(f.git('branch', '--list', 'ticket/b'), '');
+      return;
+    }
+
+    store.transact(shared => { delete shared.intents[key]; });
+    assert.throws(() => invoke(b), error => error.status === 75 && error.stderr.includes('exact linked reservation'));
+    assert.equal(f.git('rev-parse', 'ticket/b'), head);
+    store.transact(shared => { shared.intents[key] = retained; });
+
+    const moved = f.git('commit-tree', f.git('rev-parse', 'HEAD^{tree}'), '-p', head, '-m', 'moved branch');
+    f.git('update-ref', 'refs/heads/ticket/b', moved, head);
+    assert.throws(() => invoke(b), error => error.status === 75 && error.stderr.includes('reserved cleanup head'));
+    assert.equal(f.git('rev-parse', 'ticket/b'), moved);
+    f.git('update-ref', 'refs/heads/ticket/b', head, moved);
+
+    const generation = publishFixture(f, statuses).metadata.generation;
+    assert.equal(generation, 2);
+    assert.equal(JSON.parse(invoke(b)).intent, interruptedIntent);
+    const settled = store.read().intents[key];
+    assert.equal(settled.status, 'settled');
+    assert.equal(settled.settlement.evidence.branch_absent, true);
+    assert.deepEqual(settled, graph.read().epics[epicKey(binding)].checkpoint.intents[key]);
+  } else assert.equal(JSON.parse(invoke(b)).action, 'cleanup');
   assert.equal(fs.existsSync(wtB), false);
   assert.equal(f.git('branch', '--list', 'ticket/b'), '');
   assert.equal(f.git('-C', wtA, 'rev-parse', 'HEAD'), head);
@@ -1996,7 +2323,7 @@ if (endpoint === 'repos/${repo}/pulls/2') {
   assert.deepEqual(createGraphRunStore(f.graph).read().epics[epicKey(active.binding)], before);
   assert.equal(ctl.readEpic(scope).mode, 'legacy');
   const remoteReads = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.equal(remoteReads.length, 2);
+  assert.ok(remoteReads.length >= 2);
   assert.ok(remoteReads.every(args => args[0] === 'api' && !args.includes('repos/' + repo + '/pulls/1')));
 });
 

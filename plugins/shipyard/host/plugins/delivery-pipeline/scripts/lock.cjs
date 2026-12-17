@@ -46,7 +46,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { fork, spawn, spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
-const { constants: { signals } } = require('node:os');
+const { constants: { signals }, hostname } = require('node:os');
 
 const DEFAULT_TTL_MS = 120_000;   // a holder older than this is presumed dead
 const DEFAULT_WAIT_MS = 60_000;   // how long we queue before giving up
@@ -453,6 +453,9 @@ const PREFLIGHT_LOCK_HOLD = 'legacy preflight Git lock has only a UUID and no pr
 const nonce = () => crypto.randomBytes(24).toString('hex');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const gitHold = (message, code) => Object.assign(new Error(message), { status: GIT_HOLD, code });
+const CONTROL_HOST = hash(hostname()).slice(0, 24);
+const CONTROL_OWNER = new RegExp(`^${CONTROL_HOST}-([1-9][0-9]*)-[0-9a-f]{48}$`);
+const REPAIR_OWNER_PROTOCOL = 'shipyard.git-repair-supervision.v1';
 const statusForSignal = signal => 128 + (signals[signal] || 0);
 
 function gitResult(repo, args, { env = process.env, fetch = false } = {}) {
@@ -480,6 +483,7 @@ function gitPaths(repo) {
     common,
     lock: path.join(common, 'shipyard-git.lock'),
     latch: path.join(common, 'shipyard-git.control'),
+    latchOwner: path.join(common, 'shipyard-git.control.owner-v1'),
     generation: path.join(common, 'shipyard-git.generation.json'),
   };
 }
@@ -489,16 +493,88 @@ function waitMs() {
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, DEFAULT_WAIT_MS) : DEFAULT_WAIT_MS;
 }
 
-function withGitLatch(paths, callback) {
-  try { fs.mkdirSync(paths.latch, { mode: 0o700 }); }
-  catch (error) {
-    if (error.code === 'EEXIST') throw gitHold('Git guard control is busy or its last transaction is unproven', 'GIT_CONTROL_BUSY');
+function controlBusy() {
+  return gitHold('Git guard control is busy or its last transaction is unproven', 'GIT_CONTROL_BUSY');
+}
+
+function readControlOwner(directory) {
+  try {
+    if (!fs.lstatSync(directory).isDirectory()) throw controlBusy();
+    const [token, ...extra] = fs.readdirSync(directory);
+    const pid = Number(CONTROL_OWNER.exec(token ?? '')?.[1]);
+    if (extra.length || !Number.isSafeInteger(pid) || pid <= 1
+        || !fs.lstatSync(path.join(directory, token)).isFile()) throw controlBusy();
+    return { token, pid };
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+function retiredControlOwner(paths, token) {
+  return `${paths.latchOwner}.retired-${token}`;
+}
+
+function claimGitControl(paths, staged) {
+  const previous = readControlOwner(paths.latchOwner);
+  if (previous) {
+    if (!processAbsent(previous.pid) || readControlOwner(paths.latchOwner)?.token !== previous.token) throw controlBusy();
+    try {
+      // @invariant: the nonempty tombstone prevents a delayed reclaimer from moving a successor.
+      fs.renameSync(paths.latchOwner, retiredControlOwner(paths, previous.token));
+    } catch (error) {
+      if (['EEXIST', 'ENOTEMPTY', 'ENOENT'].includes(error.code)) throw controlBusy();
+      throw error;
+    }
+  }
+  try { fs.renameSync(staged, paths.latchOwner); }
+  catch (error) {
+    if (['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw controlBusy();
+    throw error;
+  }
+}
+
+function claimLegacyControl(paths, token) {
+  const prefix = path.basename(paths.latchOwner) + '/';
+  let target;
+  try { target = fs.readlinkSync(paths.latch); }
+  catch (error) {
+    if (error.code === 'EINVAL') throw controlBusy();
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (target !== undefined) {
+    const priorToken = target.slice(prefix.length);
+    if (!target.startsWith(prefix) || !CONTROL_OWNER.test(priorToken)) throw controlBusy();
+    const retired = readControlOwner(retiredControlOwner(paths, priorToken));
+    if (retired?.token !== priorToken || !processAbsent(retired.pid)) throw controlBusy();
+    fs.unlinkSync(paths.latch);
+  }
+  try { fs.symlinkSync(prefix + token, paths.latch); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw controlBusy();
+    throw error;
+  }
+  return prefix + token;
+}
+
+function withGitLatch(paths, callback) {
+  const token = `${CONTROL_HOST}-${process.pid}-${nonce()}`;
+  const staged = fs.mkdtempSync(`${paths.latchOwner}.prepare-`);
+  let acquired = false;
+  let legacy;
   try {
+    fs.writeFileSync(path.join(staged, token), '', { flag: 'wx', mode: 0o600 });
+    claimGitControl(paths, staged);
+    acquired = true;
+    legacy = claimLegacyControl(paths, token);
     return callback();
   } finally {
-    fs.rmdirSync(paths.latch);
+    if (acquired) {
+      try {
+        if (legacy && fs.readlinkSync(paths.latch) === legacy) fs.unlinkSync(paths.latch);
+      } finally { fs.renameSync(paths.latchOwner, staged); }
+    }
+    fs.rmSync(staged, { recursive: true, force: true });
   }
 }
 
@@ -554,18 +630,40 @@ function ownerMatchesGeneration(owner, generation) {
     && owner.generation === (active ? generation.generation : null);
 }
 
+function legacyRepairGitOwner(owner) {
+  return owner.repair_protocol === undefined && owner.repair_supervisor === true
+    && /^[0-9a-f]{48}$/.test(owner.token || '')
+    && Object.keys(owner).every(key => ['protocol', 'generation', 'operation', 'token', 'pid',
+      'repair_supervisor', 'quiescent', 'group'].includes(key))
+    && typeof owner.operation === 'string'
+    && (/^(?:base-repair-|legacy-publish-|reachability-merge-)[0-9a-f]{64}$|^legacy-repair-T-\d{2}-\d{2}$/.test(owner.operation)
+      || (owner.operation.startsWith('duty-') && UUID.test(owner.operation.slice(5)))
+      || (owner.operation.startsWith('publish-successor-') && UUID.test(owner.operation.slice(18))));
+}
+
+function gitGroupAbsent(group, ownerPid) {
+  return Number.isSafeInteger(group) && group > 1 && group !== ownerPid
+    && processAbsent(group) && processAbsent(-group);
+}
+
 function abandonedGitOwner(lock, generation) {
   const owner = lock?.owner;
   if (!ownerMatchesGeneration(owner, generation) || owner.quiescent !== false
-      || !/^[0-9a-f]{64}$/.test(owner.token || '') || !Number.isSafeInteger(owner.pid) || owner.pid <= 1) return false;
-  if (!processAbsent(owner.pid) && !(owner.operation === 'preflight' && owner.abandoned === true)) return false;
+      || !Number.isSafeInteger(owner.pid) || owner.pid <= 1) return false;
+  const repair = owner.repair_supervisor === true;
+  if (!processAbsent(owner.pid) && !(!repair && owner.operation === 'preflight' && owner.abandoned === true)) return false;
+  if (repair) {
+    if (owner.repair_protocol === REPAIR_OWNER_PROTOCOL && /^[0-9a-f]{64}$/.test(owner.token || ''))
+      return owner.group === null || gitGroupAbsent(owner.group, owner.pid);
+    return legacyRepairGitOwner(owner) && (owner.group === undefined || gitGroupAbsent(owner.group, owner.pid));
+  }
+  if (!/^[0-9a-f]{64}$/.test(owner.token || '')) return false;
   if (owner.operation === 'preflight') {
     // @invariant: the worker cannot start Git before this exact owner records group custody.
     if (owner.group === null && owner.deadline === null) return true;
     if (!Number.isSafeInteger(owner.deadline) || owner.deadline <= 0) return false;
   }
-  return Number.isSafeInteger(owner.group) && owner.group > 1 && owner.group !== owner.pid
-    && processAbsent(owner.group) && processAbsent(-owner.group);
+  return gitGroupAbsent(owner.group, owner.pid);
 }
 
 // @invariant: the control latch serializes the final lock identity check with acquisition and release.
@@ -701,12 +799,23 @@ function tryAcquireGitOwner(paths, owner) {
     if (legacyPreflightOwner(current.owner)) throw gitHold(PREFLIGHT_LOCK_HOLD, 'GIT_GUARD_HELD');
     const receipted = generation.mode === 'active' && current.owner?.protocol === GIT_PROTOCOL
       && current.owner.quiescent === true && current.owner.generation === generation.generation;
-    if ((!receipted && !abandonedGitOwner(current, generation)) || !retireGitLock(paths, current)) return false;
+    const repair = current.owner?.repair_supervisor === true;
+    const exactRepair = owner.repair_supervisor === true && current.owner?.operation === owner.operation;
+    if ((!receipted && ((!exactRepair && repair) || !abandonedGitOwner(current, generation)))
+        || !retireGitLock(paths, current)) return false;
   }
   owner.protocol = generation.mode === 'active' ? GIT_PROTOCOL : LEGACY_COMPATIBILITY;
   owner.generation = generation.generation;
-  fs.mkdirSync(paths.lock, { mode: 0o700 });
-  writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
+  if (generation.mode === 'active') {
+    const staged = fs.mkdtempSync(`${paths.lock}.prepare-`);
+    try {
+      fs.writeFileSync(ownerFile(staged), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(staged, paths.lock);
+    } finally { fs.rmSync(staged, { recursive: true, force: true }); }
+  } else {
+    fs.mkdirSync(paths.lock, { mode: 0o700 });
+    writeAtomic(ownerFile(paths.lock), JSON.stringify(owner));
+  }
   return true;
 }
 
@@ -742,6 +851,42 @@ async function updateGitOwner(paths, owner, release = false) {
       if (error.code !== 'GIT_CONTROL_BUSY' || Date.now() >= end) throw error;
       await delay(35);
     }
+  }
+}
+
+async function withRepairGitLock(repo, common, operation, action) {
+  const paths = gitPaths(repo);
+  if (paths.common !== common || typeof operation !== 'string' || !operation
+      || operation.length > 256 || /[\s\x00-\x1f]/.test(operation)) {
+    throw gitHold('Git repair ownership scope is invalid', 'GIT_GUARD_HELD');
+  }
+  const owner = { token: hash(nonce()), pid: process.pid, operation, group: null,
+    repair_supervisor: true, repair_protocol: REPAIR_OWNER_PROTOCOL, quiescent: false };
+  if (!withGitLatch(paths, () => tryAcquireGitOwner(paths, owner)))
+    throw gitHold('Git lifetime guard is held or prior descendants are live', 'GIT_GUARD_HELD');
+  const assertCurrent = () => {
+    const current = gitLockSnapshot(paths)?.owner;
+    if (JSON.stringify(current) !== JSON.stringify(owner))
+      throw gitHold('Git lifetime ownership changed', 'GIT_GUARD_HELD');
+  };
+  try {
+    return await action(group => withGitLatch(paths, () => {
+      assertCurrent();
+      const generation = readGitGeneration(paths);
+      if (generation.mode === 'migrating' || !ownerMatchesGeneration(owner, generation)
+          || !Number.isSafeInteger(group) || group <= 1 || group === owner.pid
+          || owner.group !== null && !gitGroupAbsent(owner.group, owner.pid)) {
+        throw gitHold('Git repair group cannot be registered', 'GIT_GUARD_HELD');
+      }
+      const next = { ...owner, group };
+      writeAtomic(ownerFile(paths.lock), JSON.stringify(next));
+      Object.assign(owner, next);
+    }));
+  } finally {
+    withGitLatch(paths, () => {
+      assertCurrent();
+      if (owner.group === null || gitGroupAbsent(owner.group, owner.pid)) removeGitOwner(paths);
+    });
   }
 }
 
@@ -859,22 +1004,41 @@ function assertGitControls(repo, env) {
   }
 }
 
-// @contract: Only a fresh process-local controller grant can authorize a protected shell operation.
-async function runReservedGit(repo, script, args, { controller, owner, intentId, env = process.env, stdout = process.stdout }) {
+// @contract: Require a fresh grant or the exact linked cleanup receipt under the current writer and lifetime guard.
+async function runReservedGit(repo, script, args, {
+  controller, owner, intentId, restartCleanup, resumeCleanup, env = process.env, stdout = process.stdout,
+}) {
   validateGitCommand(script, args);
   if (args[0] === 'create' && ((!args.includes('--graph') && !args.includes('--graph-dir'))
       || !args.includes('--base-ref') || !args.includes('--base-oid'))) {
     throw gitHold('host-authorized create requires the graph, base ref and base OID');
   }
-  const grant = controller.linkEffect(owner, intentId);
-  if (!grant.granted) throw gitHold('the Git effect needs a fresh authenticated reservation');
+  let reservation;
+  const cleanup = script === 'ticket-worktree' && args[0] === 'cleanup';
+  const resumeRef = cleanup && args.length === 5 && args[4] === '--resume-ref';
+  if (resumeCleanup && (!cleanup || args.length !== 4 || restartCleanup)) {
+    throw gitHold('only the current cleanup writer can resume a registered worktree');
+  }
+  if (resumeRef || resumeCleanup) {
+    const { claim, local } = controller.readEffect(owner, intentId);
+    const { createRepositoryEffectStore, digest } = require('./run-store.cjs');
+    if (claim?.status !== 'linked' || local?.status !== 'linked' || digest(claim) !== digest(local)) {
+      throw gitHold('cleanup recovery needs its matching retained reservation');
+    }
+    reservation = currentGitClaim(createRepositoryEffectStore().read(), claim, 'cleanup', process.pid, repo, restartCleanup);
+  } else {
+    if (restartCleanup) throw gitHold('restart cleanup can only finish the missing ref step');
+    const grant = controller.linkEffect(owner, intentId);
+    if (!grant.granted) throw gitHold('the Git effect needs a fresh authenticated reservation');
+    reservation = grant.claim;
+  }
   const state = {};
   const onInt = () => { state.signal ||= 'SIGINT'; };
   const onTerm = () => { state.signal ||= 'SIGTERM'; };
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
   try {
-    return await superviseGit({ repo, script, args, reservation: grant.claim, env, stdout }, state);
+    return await superviseGit({ repo, script, args, reservation, restartCleanup, env, stdout }, state);
   } finally {
     process.off('SIGINT', onInt);
     process.off('SIGTERM', onTerm);
@@ -907,13 +1071,15 @@ function validateGitCommand(script, args) {
   }
 }
 
-async function superviseGit({ repo, script, args, reservation, env: parentEnv = process.env, stdout = process.stdout }, state) {
+async function superviseGit({
+  repo, script, args, reservation, restartCleanup, env: parentEnv = process.env, stdout = process.stdout,
+}, state) {
   validateGitCommand(script, args);
   const env = environmentForGit(parentEnv);
   const paths = gitPaths(repo);
   const secret = nonce();
   const owner = { token: hash(secret), pid: process.pid,
-    requester: process.ppid, group: null, operation: args[0], reservation, quiescent: false };
+    requester: process.ppid, group: null, operation: args[0], reservation, restartCleanup, quiescent: false };
   const acquired = await acquireGitOwner(paths, owner, () => state.signal);
   if (!acquired) return statusForSignal(state.signal);
   let worker;
@@ -1060,7 +1226,7 @@ function origin(repo) {
   return { repository, pushUrl };
 }
 
-function currentGitClaim(shared, reservation, operation, supervisorPid, repo) {
+function currentGitClaim(shared, reservation, operation, supervisorPid, repo, restartCleanup) {
   const { createGraphRunStore, digest, epicKey, intentKey } = require('./run-store.cjs');
   const key = intentKey(reservation.identity, reservation.intent_id);
   const epic = epicKey(reservation.identity);
@@ -1068,6 +1234,26 @@ function currentGitClaim(shared, reservation, operation, supervisorPid, repo) {
   const marker = shared.protections[epic];
   const record = createGraphRunStore(reservation.identity.graph_dir).read().epics[epic];
   const local = record?.checkpoint.intents[key];
+  if (restartCleanup) {
+    const writer = record?.coordinator_writer;
+    const restart = record?.restart;
+    const previous = restart?.prior_owner;
+    if (operation !== 'cleanup' || claim?.operation.action !== 'cleanup' || !claim.operation.details.cleanup
+        || claim.status !== 'linked' || local?.status !== 'linked' || digest(claim) !== digest(local)
+        || digest(claim) !== digest(reservation) || claim.epoch !== previous?.epoch
+        || claim.lease_id !== previous?.lease_id || claim.owner_id !== previous?.owner_id
+        || claim.epoch >= record.owner.epoch || restart.stage !== 'reconciling'
+        || restart.id !== restartCleanup.transition || restart.quiescence?.transition !== restart.id
+        || writer?.id !== restartCleanup.stamp || writer.action !== 'restart-cleanup' || writer.transition !== restart.id
+        || writer.intent_id !== claim.intent_id || writer.receipt !== digest(claim) || writer.pid !== supervisorPid
+        || record.owner.pid !== writer.coordinator_pid || record.owner.expires_at <= Date.now()
+        || marker?.epoch !== record.owner.epoch || marker.lease_id !== record.owner.lease_id
+        || marker.mode !== record.mode || !['draining', 'rollback'].includes(marker.mode)
+        || claim.operation.details.checkout !== fs.realpathSync(repo) || readGitGeneration(gitPaths(repo)).mode !== 'active') {
+      throw gitHold('restart cleanup is missing its exact original reservation or current restart writer');
+    }
+    return claim;
+  }
   const legacy = record?.mode === 'legacy' && record.restart?.stage === 'complete' && marker?.legacy_targets
     && (['ensure', 'refresh'].includes(operation) || operation === 'cleanup' && claim?.operation.details.cleanup)
     && record.coordinator_writer?.action === operation;
@@ -1101,7 +1287,7 @@ function authorizeGitTarget(repo, owner, branch, ticket = null, worktree = null)
   const pending = Object.values(shared.intents).filter(entry => entry.status !== 'settled' && entry.resources.some(matches));
   if (!protections.length && !pending.length) return;
   if (!owner.reservation || protections.length !== 1) throw gitHold('Git target requires an authenticated reservation');
-  const claim = currentGitClaim(shared, owner.reservation, owner.operation, owner.pid, repo);
+  const claim = currentGitClaim(shared, owner.reservation, owner.operation, owner.pid, repo, owner.restartCleanup);
   const covers = (kind, value) => claim.resources.some(resource =>
     resource.repository === repository && resource.kind === kind && resource.value === value);
   if (epicKey(claim.identity) !== epicKey(protections[0].identity)
@@ -1229,7 +1415,7 @@ function pushGitBranch(repo, owner, branch, oid, previous) {
   return 0;
 }
 
-function verifyCleanup(repo, owner, observed, ticket, head) {
+function verifyCleanup(repo, owner, observed, ticket, head, { removed = false } = {}) {
   const { operation } = owner.reservation;
   const { repository } = origin(repo);
   const { cleanup } = operation.details;
@@ -1246,7 +1432,8 @@ function verifyCleanup(repo, owner, observed, ticket, head) {
   const published = readPublished({ graphDir: graph });
   const row = published.state?.[ticket];
   if (!published.ok || !matchesPublicationHead(graph, anchor) || row?.status !== 'merged' || row.reapable !== true
-      || row.branch !== observed.branch || row.pr !== cleanup.pr || row.pr_binding?.branch !== cleanup.branch
+      || row.branch !== observed.branch || row.pr !== cleanup.pr || row.pr_binding?.number !== cleanup.pr
+      || row.pr_binding?.branch !== cleanup.branch
       || row.pr_binding?.repo?.toLowerCase() !== slug || row.head_sha !== head) {
     throw gitHold('the anchored publication does not establish reapability for the reserved branch');
   }
@@ -1263,22 +1450,31 @@ function verifyCleanup(repo, owner, observed, ticket, head) {
   const open = gh(['--paginate', '--slurp', `repos/${slug}/pulls?state=open&per_page=100`]);
   const branches = new Set([observed.branch, cleanup.branch]);
   if (live.merged !== true || live.number !== cleanup.pr || live.head?.sha !== head || live.head.ref !== cleanup.branch
-      || live.head.repo?.full_name?.toLowerCase() !== slug || !Array.isArray(open) || !open.length
+      || live.head.repo?.full_name?.toLowerCase() !== slug
+      || removed && (live.state !== 'closed' || live.base?.repo?.full_name?.toLowerCase() !== slug)
+      || !Array.isArray(open) || !open.length
       || open.some(page => !Array.isArray(page) || page.some(pr =>
         !pr.head?.ref || !pr.base?.ref || branches.has(pr.head.ref) || branches.has(pr.base.ref)))) {
     throw gitHold('cleanup needs the exact merged head and no open child');
   }
-  if (worktreeRows(repo).filter(row => row.includes(`branch refs/heads/${observed.branch}`)).length !== 1) {
-    throw gitHold('multiple worktrees register the branch selected for cleanup');
+  const rows = worktreeRows(repo);
+  const registrations = rows.filter(row => row.includes(`branch refs/heads/${observed.branch}`));
+  if (removed ? registrations.length !== 0 || rows.some(row => row[0] === `worktree ${observed.path}`)
+      || fs.lstatSync(observed.path, { throwIfNoEntry: false }) : registrations.length !== 1) {
+    throw gitHold('the worktree registration state does not match the reserved cleanup');
   }
 }
 
 function guardedGitStep(command, repo, pid, args) {
   const owner = readGitOwner(repo, pid);
+  if (owner.restartCleanup && !['git-enter', 'git-cleanup-ref'].includes(command)) {
+    throw gitHold('restart cleanup can only verify and finish the remaining ref');
+  }
   const [branch, ticket, target] = args;
   switch (command) {
     case 'git-enter': {
-      if (owner.reservation) currentGitClaim(require('./run-store.cjs').createRepositoryEffectStore().read(), owner.reservation, owner.operation, owner.pid, repo);
+      if (owner.reservation) currentGitClaim(require('./run-store.cjs').createRepositoryEffectStore().read(),
+        owner.reservation, owner.operation, owner.pid, repo, owner.restartCleanup);
       if (owner.operation === 'cleanup' && !owner.reservation) throw gitHold('explicit cleanup requires an authenticated reservation');
       return 0;
     }
@@ -1305,6 +1501,28 @@ function guardedGitStep(command, repo, pid, args) {
       }
       authorizeGitTarget(repo, owner, observed.branch, ticket || null, observed.path);
       process.stdout.write(observed.branch + '\n');
+      return 0;
+    }
+    case 'git-cleanup-ref': {
+      if (owner.operation !== 'cleanup' || !owner.reservation) throw gitHold('cleanup recovery requires a retained reservation');
+      gitBranch(repo, branch);
+      const observed = { branch, path: canonicalWorktreePath(target) };
+      authorizeGitTarget(repo, owner, branch, ticket, observed.path);
+      verifyCleanup(repo, owner, observed, ticket, args[3], { removed: true });
+      const ref = `refs/heads/${branch}`;
+      const absent = () => {
+        const symbolic = gitResult(repo, ['symbolic-ref', '--quiet', ref]);
+        if (symbolic.status !== 1 || symbolic.stderr) throw gitHold('cleanup cannot follow a symbolic branch ref');
+        const result = gitResult(repo, ['show-ref', '--verify', '--quiet', ref]);
+        if (![0, 1].includes(result.status) || result.stderr) throw gitHold('the remaining branch is unreadable');
+        return result.status === 1;
+      };
+      if (absent()) return 0;
+      if (gitValue(repo, ['rev-parse', '--verify', ref]) !== args[3]) {
+        throw gitHold('the remaining branch no longer matches the reserved cleanup head');
+      }
+      const result = gitResult(repo, ['update-ref', '--no-deref', '-d', ref, args[3]]);
+      if (result.status !== 0 || !absent()) throw gitHold('the remaining branch could not be deleted with its reserved head');
       return 0;
     }
     case 'git-graph': {
@@ -1344,7 +1562,7 @@ function gitFailure(error) {
 
 module.exports = {
   withLock, acquire, writeAtomic, lockDirFor, sleepSync, DEFAULT_TTL_MS, OWNERLESS_GRACE_MS,
-  gitGuardStatus, transitionGitGuard, runReservedGit, epicProcessLockDir, withPreflightGitLock,
+  gitGuardStatus, transitionGitGuard, runReservedGit, epicProcessLockDir, withPreflightGitLock, withRepairGitLock,
 };
 
 if (require.main === module) {

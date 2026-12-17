@@ -577,6 +577,126 @@ for (const recovery of ['acquire', 'active transition', 'legacy cutover']) {
   });
 }
 
+test('a killed control participant does not wedge migration or let a stale contender move its successor',
+  { timeout: 20000 }, async t => {
+    const f = project(t);
+    const start = (role) => {
+      const ready = path.join(f.extra, 'ready-' + role);
+      const release = path.join(f.extra, 'release-' + role);
+      const child = spawn(process.execPath, ['-e', `
+        const fs = require('node:fs');
+        const [library, root, role, ready, release] = process.argv.slice(1);
+        const pause = () => {
+          fs.writeFileSync(ready, 'held');
+          const wait = new Int32Array(new SharedArrayBuffer(4));
+          while (!fs.existsSync(release)) Atomics.wait(wait, 0, 0, 10);
+        };
+        if (role === 'contender') {
+          const rename = fs.renameSync;
+          fs.renameSync = (from, to) => {
+            if (from.endsWith('shipyard-git.control.owner-v1') && to.includes('.retired-')) pause();
+            rename(from, to);
+          };
+        }
+        try {
+          require(library).transitionGitGuard(root, challenge => {
+            pause();
+            return { ...challenge, intakeClosed: true, inventoryComplete: true, processes: [] };
+          });
+        } catch (error) {
+          if (error.code !== 'GIT_CONTROL_BUSY') throw error;
+          process.exitCode = 75;
+        }
+      `, path.join(scripts, 'lock.cjs'), f.root, role, ready, release], { stdio: 'ignore' });
+      const done = new Promise(resolve => child.once('exit', (status, signal) => resolve({ status, signal })));
+      t.after(() => child.kill('SIGKILL'));
+      return { child, ready, release: () => fs.writeFileSync(release, ''), done };
+    };
+    const killed = start('initial');
+    await until(() => fs.existsSync(killed.ready));
+    assert.throws(() => lock.gitGuardStatus(f.root), { code: 'GIT_CONTROL_BUSY' });
+    killed.child.kill('SIGKILL');
+    assert.deepEqual(await killed.done, { status: null, signal: 'SIGKILL' });
+    const contender = start('contender');
+    await until(() => fs.existsSync(contender.ready));
+    const successor = start('successor');
+    await until(() => fs.existsSync(successor.ready));
+    const latch = path.join(f.root, '.git', 'shipyard-git.control');
+    const current = fs.readlinkSync(latch);
+    contender.release();
+    assert.deepEqual(await contender.done, { status: 75, signal: null });
+    assert.equal(fs.readlinkSync(latch), current);
+    assert.throws(() => lock.gitGuardStatus(f.root), { code: 'GIT_CONTROL_BUSY' });
+    successor.release();
+    assert.deepEqual(await successor.done, { status: 0, signal: null });
+    assert.equal(lock.gitGuardStatus(f.root).mode, 'active');
+    const result = await f.run('epic-branch', ['ensure', 'epic/after-control', 'main']).done;
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+test('Git control recovery preserves an ownerless legacy latch', t => {
+  const f = project(t);
+  const legacy = path.join(f.root, '.git', 'shipyard-git.control');
+  fs.mkdirSync(legacy);
+  fs.utimesSync(legacy, new Date(0), new Date(0));
+  const before = fs.statSync(legacy);
+  assert.throws(() => lock.gitGuardStatus(f.root), { code: 'GIT_CONTROL_BUSY' });
+  assert.equal(fs.statSync(legacy).ino, before.ino);
+});
+
+for (const legacy of [false, true]) {
+  test(`repair guard recovers an exact ${legacy ? 'legacy' : 'current'} owner only after its Git group stops`,
+    { timeout: 25000 }, async t => {
+      const f = project(t);
+      assert.equal(lock.transitionGitGuard(f.root, closedIntake).mode, 'active');
+      const operation = 'base-repair-' + 'a'.repeat(64);
+      const common = fs.realpathSync(path.join(f.root, '.git'));
+      const child = spawn(process.execPath, ['-e', `
+        const [library, root, common, operation] = process.argv.slice(1);
+        require(library).gitLifetime({ root, common }, operation, run =>
+          run(['fetch', 'origin', 'main'], { env: process.env, authorize() {} })
+        ).catch(error => { console.error(error.message); process.exitCode = 1; });
+      `, path.join(scripts, 'base-merge.cjs'), f.root, common, operation],
+      { env: { ...f.env, TEST_PAUSE: 'yes' }, stdio: 'ignore' });
+      const done = new Promise(resolve => child.once('exit', resolve));
+      const file = path.join(f.gitLock, 'owner.json');
+      let observed;
+      try {
+        await until(() => fs.existsSync(f.entered));
+        const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+        assert.equal(persisted.operation, operation);
+        assert.equal(persisted.pid, child.pid);
+        child.kill('SIGKILL');
+        await done;
+        if (legacy) {
+          const { protocol, generation, quiescent, group, pid } = persisted;
+          fs.writeFileSync(file, JSON.stringify({ protocol, generation, operation, group, pid,
+            quiescent, repair_supervisor: true, token: 'a'.repeat(48) }));
+        }
+        observed = lock.gitGuardStatus(f.root).lock;
+        assert.equal(lock.gitGuardStatus(f.root, { recoverAbandoned: true, expectedLock: observed.identity }).lock.identity, observed.identity);
+        process.kill(-persisted.group, 0);
+        fs.writeFileSync(f.proceed, '');
+        await until(() => [persisted.group, -persisted.group].every(id => {
+          try { process.kill(id, 0); return false; }
+          catch (error) { return error.code === 'ESRCH'; }
+        }));
+        const repair = require(path.join(scripts, 'base-merge.cjs'));
+        await assert.rejects(() => repair.gitLifetime({ root: f.root, common }, 'base-repair-' + 'b'.repeat(64),
+          () => assert.fail('an unrelated repair must not acquire the abandoned owner')),
+        { code: 'GIT_GUARD_HELD' });
+        assert.equal(lock.gitGuardStatus(f.root, { recoverAbandoned: true, expectedLock: 'another-owner' }).lock.identity, observed.identity);
+        assert.equal(lock.gitGuardStatus(f.root, { recoverAbandoned: true, expectedLock: observed.identity }).lock, null);
+      } finally {
+        fs.writeFileSync(f.proceed, '');
+        child.kill('SIGKILL');
+        await done;
+      }
+      const result = await f.run('epic-branch', ['ensure', 'epic/after-repair', 'main']).done;
+      assert.equal(result.status, 0, result.stderr);
+    });
+}
+
 test('an absent epic is distinguished from a stale tracking tip and a transport error', async (t) => {
   const f = project(t);
   const old = f.git('rev-parse', 'main');
