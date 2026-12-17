@@ -370,7 +370,7 @@ test('cross-language rename scans the pre-image with the old language and still 
   const report = commentPolicy.analyze(repo, 'main');
   assert.strictEqual(report.files.length, 1);
   assert.strictEqual(report.files[0].path, 'src/new.js');
-  assert.strictEqual(report.files[0].language, 'c-like');
+  assert.strictEqual(report.files[0].language, 'js');
   assert.strictEqual(report.files[0].comment_lines, 1);
   assert.strictEqual(report.files[0].added_lines, 1);
   assert.deepStrictEqual(report.files[0].findings.map((finding) => finding.kind), [
@@ -660,6 +660,19 @@ test('clean --apply refuses an invalid project config and names it without chang
   assert.strictEqual(result.status, 2, result.stdout + result.stderr);
   assert.ok(result.stderr.includes(configFile), result.stderr);
   assert.strictEqual(read(repo, 'src/app.js'), before);
+});
+
+test('slashes inside a regex literal are not comments, and a real comment after one still is', () => {
+  const lines = (text) => commentPolicy.scanText(text, 'js').filter((row) => row.comment).map((comment) => comment.line);
+  for (const code of ['const up = /^\\.\\.\\//;', 's.replace(/run\\//, "");', 'const c = /[/]/;', 'return /a\\/\\/b/.test(s);',
+    'const ratio = a / b / c;', 'const url = "https://x";']) assert.deepStrictEqual(lines(code), [], code);
+  for (const code of ['const up = /^\\.\\.\\//; // note', 'const r = a / b; // note', 'const x = // note', 'f(/* note */ 1);'])
+    assert.deepStrictEqual(lines(code), [1], code);
+  for (const code of ['total\n  / count // why', '<Foo\n/> // why', '<Foo\n/>{/* why */}', 'const a =\n  obj.of / 2 // why', 'const h = count! / 2 // why', 'const h = count!\n  / 2 // why',
+    '<p>Price: / month {/* why */}</p>', '[ // why\n  /a\\//,'])
+    assert.strictEqual(lines(code).length, 1, code);
+  assert.deepStrictEqual(lines('const all = [\n  /a\\/\\/b/,\n  /c\\//,\n];'), []);
+  assert.strictEqual(commentPolicy.scanText('x = /a/ // why', 'c-like')[0].comment, true, 'a language without regex literals');
 });
 
 done();

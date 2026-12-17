@@ -33,7 +33,7 @@ const { parseFrontmatter } = require(path.join(__dirname, 'frontmatter.cjs'));
 // base-merge all ask it, so a declaration that passes here is one all three can
 // answer exactly — see path-owner.cjs for what the old prefix stump got wrong.
 const { parse: parseDecl, mayIntersect, literalPrefix, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
-const { applies, conventionalType, CONVENTIONAL_TYPES } = require(path.join(__dirname, 'pr-hygiene.cjs'));
+const { applies, conventionalType, CONVENTIONAL_TYPES, subjectViolations } = require(path.join(__dirname, 'pr-hygiene.cjs'));
 const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
 const { deliverPlan } = require('./plan-delivery.cjs');
 const { loadConfig, repoValue, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
@@ -202,6 +202,13 @@ for (const file of planFiles.sort()) {
     repo: delivery.repo != null && String(delivery.repo).trim() ? String(delivery.repo).trim() : null,
     declaredWave: Number.isInteger(fm.wave) ? fm.wave : null,
   };
+  // @contract: publication refuses these titles; only the row that has one is affected, so the graph stays valid.
+  if (hygiene && !['pr-open', 'merged'].includes(deliveryStateRows[id]?.status)) {
+    const violations = subjectViolations(title);
+    if (violations.length) {
+      warnings.push(`${id}: title will be refused at publication — remove ${violations.map(({ rule, excerpt }) => `"${excerpt}" (${rule})`).join(', ')}`);
+    }
+  }
   if (tickets[id].repo && !REPO_RE.test(tickets[id].repo)) {
     errors.push(`${id}: delivery.repo "${tickets[id].repo}" is not an owner/name slug (e.g. pdffiller/jsfiller)`);
   }

@@ -110,6 +110,8 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    `requirements` is a BLOCKER — both GSD's plan-checker and Gate 2
    (`validate-graph`) reject it; reference ROADMAP requirement ids, or the
    external tracker id when the plan was imported.
+   `title` becomes the PR title and the branch name: describe the change, with no
+   requirement, decision, phase, or tracker id (publication refuses those under PR hygiene; Gate 2 warns).
    `wave` is documentation for the human reader: the graph is authoritative and
    the validator recomputes the real dependency depth, warning when your value
    disagrees. Keep it truthful rather than decorative.
@@ -151,7 +153,9 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
 4. **files_modified is a contract, not a guess** — list every path the plan
    touches. An EMPTY `files_modified` fails Gate 2 (it is what makes
    "dependency-unordered tickets never collide" checkable, and it is the
-   executor's scope). Dependency-unordered plans in the same phase and
+   executor's scope). A rename or move lists both the old and the new path. Before
+   closing the list, `git grep` each changed file's path and exported names under the
+   test directories, and add every test that pins them. Dependency-unordered plans in the same phase and
    repository fail Gate 2 when their scopes intersect. Resolve the overlap with
    a valid dependency or a re-slice and keep globs specific. Across legacy
    phases the default is to block unordered overlap. With

@@ -9,7 +9,7 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const { computeFront } = require('./front.cjs');
 const { resolveGraphDir, resolveBaseRef } = require('./graph-dir.cjs');
-const { mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
+const { liveTicketBase, mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
 const { ensureDependencies } = require('./worktree-deps.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
 const claudeHost = require('./claude-delivery-host.cjs');
@@ -404,7 +404,7 @@ async function launch(argv, options = {}) {
       await preflightFn({
         projectWorktree: worktreePath, graphDir,
         ...(guard ? { guard: guard.guard, env: launchEnv, observePr: options.observePr }
-          : { prs: sentinelRoundPrs(graph.tickets, state, front), env: launchEnv }),
+          : { prs: sentinelRoundPrs(graph.tickets, state, front), env: launchEnv, keepLocal: args.runtime === 'claude' }),
         ...(options.preflightRun ? { run: options.preflightRun } : {}),
       });
       if (guard) epicAdmission.verifyGuard({ graphDir, guard: guard.guard }, options);
@@ -715,7 +715,7 @@ function exactRemoteRef(step, branch) {
 function fullPullRequests(step, repo) {
   const output = step('gh', ['api', '--method', 'GET', `repos/${repo}/pulls`, '--raw-field', 'state=all',
     '--raw-field', 'per_page=100', '--raw-field', 'sort=created', '--raw-field', 'direction=asc', '--paginate', '--jq',
-    'map({number,state,title,head:{ref:.head.ref,repo:{full_name:.head.repo.full_name}},base:{ref:.base.ref,repo:{full_name:.base.repo.full_name}},'
+    'map({number,state,title,merged_at,merge_commit_sha,head:{ref:.head.ref,repo:{full_name:.head.repo.full_name}},base:{ref:.base.ref,repo:{full_name:.base.repo.full_name}},'
       + String.raw`body:(.body | if . == null then "" else . end | split("\n") | map(select(startswith("Ticket: ") or startswith("<!-- publication:") or startswith("<!-- integration-publication:"))) | join("\n"))}) | @json`]);
   let pages;
   try { pages = output.split(/\r?\n/).map(line => JSON.parse(line)); }
@@ -1633,7 +1633,11 @@ function aggregateArgs(argv, options) {
     if (digest({ rows: members.map(({ ticket }) => current.tickets[ticket] || null), meta: epic || null }) !== graphDigest
         || getBase() !== integration) fail('EFFECT_HELD', 'the aggregate graph or integration base changed during the operation');
   };
-  return { ctx, input, action, branch, ref, base: integration, foreign, projectRoot, rows, meta, recheckGraph };
+  return { ctx, input, action, branch, ref, base: integration, foreign, projectRoot, rows, members, meta, recheckGraph };
+}
+
+function containsCommit(step, oid, tip) {
+  try { step('git', ['merge-base', '--is-ancestor', oid, tip]); return true; } catch { return false; }
 }
 
 function aggregatePull(ctx, details, number) {
@@ -1645,7 +1649,10 @@ function aggregatePull(ctx, details, number) {
     if (typeof source !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(source)) {
       fail('PR_UNVERIFIED', 'a matching aggregate branch has no verified source repository');
     }
-    return source.toLowerCase() === repo.slug.toLowerCase();
+    if (source.toLowerCase() !== repo.slug.toLowerCase()) return false;
+    // @contract: a landing this head already contains belongs to an earlier cut of the branch.
+    if (pr.state !== 'closed' || !pr.merged_at || !pr.merge_commit_sha) return true;
+    return !containsCommit(step, pr.merge_commit_sha, details.head);
   });
   if (rows.length > 1 || number && (rows.length !== 1 || rows[0].number !== number)) {
     fail('PR_UNVERIFIED', 'the aggregate PR identity is missing or ambiguous');
@@ -1682,7 +1689,7 @@ function verifyAggregateSubmission({ worktree, repo, details, pr, draft, create 
   }
 }
 
-function aggregateTitleBody({ ctx, branch, base, projectRoot, rows, meta }, details) {
+function aggregateTitleBody({ ctx, branch, base, projectRoot, rows, members, meta }, details) {
   const { worktree, step, repo } = ctx;
   const script = (name, args) => step(process.execPath, [path.join(__dirname, `${name}.cjs`), ...args]);
   const jira = meta?.jira ? ['--jira', meta.jira] : [];
@@ -1697,7 +1704,20 @@ function aggregateTitleBody({ ctx, branch, base, projectRoot, rows, meta }, deta
       .replace(/^\d+-?/, '').replace(/-/g, ' ').toLowerCase();
     if (!subject.trim()) fail('PUBLISH_REFUSED', 'the aggregate subject is unavailable in the bound graph');
     title = script('pr-hygiene', ['format', '--project-root', projectRoot, ...repoArgs, '--type', 'feat', ...jira, '--subject', subject]);
-    body = rows.map(row => `- ${row.title}`).join('\n');
+    // @contract: describe what this branch adds to its base; work an earlier landing of the epic carried is left out.
+    const recorded = readJsonBounded(path.join(ctx.graphDir, 'delivery-state.json')) || {};
+    const board = object(recorded.tickets) ? recorded.tickets : recorded;
+    const carried = rows.filter((_row, index) => {
+      let state = board[members[index].ticket];
+      for (let hops = members.length; hops && state?.merged_into && state.merged_into !== branch; hops--) {
+        const carrier = Object.values(board).find(item => (item?.pr_branch || item?.branch) === state.merged_into && item.status === 'merged');
+        if (!carrier) break;
+        state = carrier;
+      }
+      const oid = state?.merge_sha;
+      return oid && containsCommit(step, oid, details.head) && !containsCommit(step, oid, details.baseOid);
+    });
+    body = (carried.length ? carried : rows).map(row => `- ${row.title}`).join('\n');
   }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-aggregate-'));
   const file = path.join(directory, 'body.md');
@@ -2630,13 +2650,26 @@ function driftBase(input, ticket) {
   const { row, state } = input;
   const board = object(state) ? state[ticket] : null;
   const parent = row.primary_parent && object(state) ? state[row.primary_parent] : null;
+  if (row.primary_parent && object(parent) && parent.branch === row.pr_base && parent.status === 'pr-open'
+      && parent.pr_branch && parent.pr_branch !== parent.branch) {
+    try {
+      return liveTicketBase({ ticket, requestedBase: row.pr_base, graph: input.graph, state,
+        graphDir: input.graphDir, worktree: input.worktree });
+    } catch (error) { buildFail('base', error.message); }
+  }
   if (row.primary_parent && object(parent) && parent.branch === row.pr_base && parent.status === 'merged') {
     if (typeof parent.merged_into !== 'string' || !parent.merged_into.trim()) {
       buildFail('base', `primary parent ${row.primary_parent} is merged without a destination`);
     }
     const base = mergedParentBase(row, board, parent);
-    if (!base) buildFail('base', `primary parent ${row.primary_parent} merged into ${parent.merged_into} outside a proven retired epic`);
-    return base;
+    if (base) return base;
+    if (!object(input.graph?.tickets?.[row.primary_parent])) {
+      buildFail('base', `primary parent ${row.primary_parent} merged into ${parent.merged_into} outside a proven retired epic`);
+    }
+    try {
+      return liveTicketBase({ ticket, requestedBase: row.pr_base, graph: input.graph, state,
+        graphDir: input.graphDir, worktree: input.worktree });
+    } catch (error) { buildFail('base', error.message); }
   }
   if (typeof row.pr_base !== 'string' || !row.pr_base.trim()) buildFail('base', 'drift-check needs a canonical graph pr_base');
   return row.primary_parent ? row.pr_base : rootTicketBase(row, board);

@@ -840,6 +840,18 @@ function hasOpenTicketPr(ticketId, prs, epicBranch) {
     && (String(pr.headRefName || '').startsWith(`ticket/${ticketId}-`) || marker.test(pr.title || '')));
 }
 
+// @contract: with no known PR, a pushed branch with nothing beyond its base holds no work to protect.
+function emptyBranch(repo, ticket, branches, integrationBranch) {
+  const base = [ticket.pr_base, ticket.epic].find((branch) => branches.has(branch)) || integrationBranch;
+  const compared = ghTry(['api', `${apiBase(repo)}/compare/${base}...${ticket.branch}`, '--jq', '.ahead_by']);
+  return compared.status === 0 && compared.stdout.trim() === '0';
+}
+
+function epicRecut(repo, mergeSha, branch) {
+  const compared = ghTry(['api', `${apiBase(repo)}/compare/${mergeSha}...${branch}`, '--jq', '.status']);
+  return compared.status === 0 ? ['ahead', 'identical'].includes(compared.stdout.trim()) : null;
+}
+
 function previousEpicProof(phase, repo, branch) {
   const candidates = Object.entries(tickets)
     .filter(([, ticket]) => String(ticket.phase) === String(phase) && repoOf(ticket) === repo && ticket.epic === branch)
@@ -1086,7 +1098,9 @@ for (const [id, t] of Object.entries(tickets)) {
       entry.status = remoteBranches.has(t.branch) ? 'branched' : 'pending';
       entry.note = `PR #${pr.number} closed without merge`;
     }
-  } else if (remoteBranches.has(t.branch)) {
+  } else if (remoteBranches.has(t.branch) && (recorded || before?.pr || !rd.available
+      || branchLookupAttempted && !branchLookupComplete
+      || !emptyBranch(repo, t, remoteBranches, integrationBranch))) {
     entry.status = 'branched';
   }
   state[id] = entry;
@@ -1104,6 +1118,7 @@ const stackTickets = Object.fromEntries(Object.entries(tickets).map(([id, ticket
 // integration PR) in every repository the phase touches. `epicKey` comes from
 const epicInfo = {};
 const retiredEpics = new Map();
+const unprovenEpics = new Set();
 const UNDELIVERED = new Set(['pending', 'branched']);
 if (mode === 'epic-stacked') {
   for (const [phase, e] of Object.entries(epics)) {
@@ -1182,7 +1197,15 @@ if (mode === 'epic-stacked') {
         const refreshed = prForNumber(repo, proof.number);
         previousPr = refreshed.find((candidate) => candidate.headRefName === e.branch && candidate.state !== 'CLOSED') || null;
       }
-      const pr = observedPr || previousPr;
+      // @contract: a live epic that contains its own merged result was cut again; that PR cannot retire it.
+      const knownPr = observedPr || previousPr;
+      let recut = exists && knownPr?.state === 'MERGED' && mergeShaOf(knownPr) && epicRecut(repo, mergeShaOf(knownPr), e.branch);
+      if (recut === null) {
+        if (Object.values(prev).some((row) => row?.epic_retired?.number === knownPr.number
+            && row.epic_retired.branch === e.branch && row.epic_retired.merge_sha === mergeShaOf(knownPr))) recut = false;
+        else unprovenEpics.add(epicKey(phase, repo));
+      }
+      const pr = recut ? null : knownPr;
       // "landed" = nothing from this phase is still waiting outside the default
       // branch (either the epic never started, or its whole diff is already in);
       let admitted = null;
@@ -1195,7 +1218,7 @@ if (mode === 'epic-stacked') {
       epicInfo[epicKey(phase, repo)] = { phase: String(phase), repo, branch: e.branch, base, exists, ahead, pr, landed, landed_reason: landedReason,
         architecture: architectureTarget({ base: pr?.baseRefName || base, integrationBranch: base }),
         authenticated_architecture: admitted?.architecture.verdict || null };
-      const retirement = pr && pr.headRefName === e.branch && pr.baseRefName === base
+      const retirement = recut !== null && pr && pr.headRefName === e.branch && pr.baseRefName === base
         && !rd.prs.some((candidate) => candidate.state === 'OPEN' && candidate.headRefName === e.branch)
         ? { number: pr.number, branch: e.branch, state: pr.state, base, merge_sha: mergeShaOf(pr) }
         : null;
@@ -1467,6 +1490,10 @@ for (const [id, t] of Object.entries(tickets)) {
       : `direct-to-main: no unmerged dependency in this repo — the base is ${integ}`;
   }
 
+  if (unprovenEpics.has(epicKey(t.phase, repoOf(t))) && s.base === t.epic) {
+    blockers.push(t.epic);
+    reasons[t.epic] = 'integration state unknown (gh compare failed) — retried next sync';
+  }
   if (UNDELIVERED.has(s.status)) {
     s.ready = blockers.length === 0;
     if (blockers.length) {

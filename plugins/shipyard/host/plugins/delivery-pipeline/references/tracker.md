@@ -41,10 +41,10 @@ complete status-plus-assignee observation from the same generation. A missing
 tracker answer is retained as `unknown`, never fabricated into a To Do/unassigned
 pair.
 
-Each emitted item carries `{ticket, key, from, to, target_status, target_statuses, later_statuses, ts}`:
+Each emitted item carries `{ticket, key, from, to, target_status, target_statuses, later_statuses, step_statuses, ts}`:
 `to` is OUR status (`pending`, `branched`, `pr-open`, `merged`), `target_statuses` are
 THEIR status NAMES off the map in order of preference (`target_status` is the
-first), and `ts` is the driving `status_change`'s own timestamp. For EACH item:
+first), `step_statuses` are the status names of our earlier steps, in order, and `ts` is the driving `status_change`'s own timestamp. For EACH item:
 
 1. Read the issue's current status (`getJiraIssue`, `fields.status.name` and
    `fields.status.statusCategory.key`).
@@ -65,7 +65,12 @@ first), and `ts` is the driving `status_change`'s own timestamp. For EACH item:
    NAME, never on the transition's own name and never on a status category**: take
    the first of `target_statuses` that an offered transition lands on, ignoring
    case. Then transition **by that ID** (the only argument every MCP variant
-   takes).
+   takes). **No offered transition lands on the target → walk there.** Take the LAST
+   entry of `step_statuses` after the current status that an offered transition lands
+   on (a current status outside the list is before its first entry), transition by its
+   id, then read the issue and its transitions again. Repeat until the target is
+   reached; every step moves forward, so there are at most as many steps as entries.
+   Record only the final transition.
 3. **Record it, with the id as the evidence** (use the `to` of the item actually
    performed; this alone advances the watermark and journals `jira_transition`; a
    report with no id is refused and an unrecorded transition is projected again):
@@ -74,7 +79,7 @@ first), and `ts` is the driving `status_change`'s own timestamp. For EACH item:
    node ${CLAUDE_PLUGIN_ROOT}/scripts/jira-project.cjs record <T> <KEY> \
      --to <the performed item's "to"> --transition-id <id> --status "<the target status name>"
    ```
-4. **Target not reachable → report it, do not retry** (an ordinary outcome; `--to` is
+4. **Neither the target nor a later step is offered → report it, do not retry** (an ordinary outcome; `--to` is
    OUR status; the item is withheld until a NEWER `status_change` arrives):
 
    ```bash

@@ -489,8 +489,11 @@ function buildContextPacket(options = {}) {
     : options.tokenCeiling;
   if (!Number.isSafeInteger(requestedCeiling) || requestedCeiling < 1) fail('INVALID_CONTEXT_PACKET', 'tokenCeiling must be a positive integer');
   let estimate = estimateTokens(packetWithoutAccounting(packet));
-  if (estimate > requestedCeiling && optionalRefs.length) {
-    for (const ref of optionalRefs) {
+  // @contract: code review gets plan criteria in role_context, so an oversized packet pins plan bodies by digest.
+  const omittable = role === 'code-review' ? [...uniqueRequiredRefs.filter((ref) =>
+    ref.content && require('./frontmatter.cjs').planAcceptanceCriteria(ref.content).length), ...optionalRefs] : optionalRefs;
+  if (estimate > requestedCeiling && omittable.length) {
+    for (const ref of omittable) {
       delete ref.content;
       ref.content_omitted = true;
       ref.content_ref = { path: ref.path, sha256: ref.sha256, bytes: ref.bytes };
@@ -588,7 +591,7 @@ function validateContextPacket(packet, expected = {}) {
   for (const ref of packet.required_refs) {
     if (refs.has(ref && ref.path)) fail('INVALID_CONTEXT_PACKET', 'packet references must be unique');
     refs.add(ref && ref.path);
-    assertDigestRef(root, ref, 'required reference', false);
+    assertDigestRef(root, ref, 'required reference', packet.role === 'code-review');
   }
   const overflow = packet.accounting && packet.accounting.overflow === true;
   const omittedOptionalRefs = packet.accounting && packet.accounting.omitted_optional_refs;

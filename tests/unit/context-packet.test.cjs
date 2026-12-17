@@ -149,6 +149,32 @@ test('marks a packet that exceeds the soft ceiling instead of dropping constrain
   }
 });
 
+test('an oversized code-review packet pins plan bodies by digest; every other role keeps them', () => {
+  const f = fixture();
+  try {
+    const api = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
+    const plan = path.join(f.root, 'BIG-PLAN.md');
+    const vague = path.join(f.root, 'VAGUE-PLAN.md');
+    fs.writeFileSync(plan, '## Acceptance criteria\n- works\n\n## Notes\n' + 'Plan detail. '.repeat(8000));
+    fs.writeFileSync(vague, 'Works as described.\n');
+    const roleContext = Object.fromEntries(api.ROLE_REQUIRED_INPUTS['code-review'].map((key) => [key, {}]));
+    const extra = { role: 'code-review', requiredRefs: [plan, vague], roleContext };
+    assert.equal(typeof buildContextPacket(options(f, { ...extra, tokenCeiling: 999999 })).required_refs.at(-1).content, 'string');
+    const packet = buildContextPacket(options(f, { ...extra, tokenCeiling: 20000 }));
+    assert.equal(packet.accounting.overflow, false);
+    const pinned = packet.required_refs.find((ref) => ref.path === 'BIG-PLAN.md');
+    assert.equal(pinned.content, undefined);
+    assert.equal(packet.required_refs.find((ref) => ref.path === 'VAGUE-PLAN.md').content, 'Works as described.\n', 'no criteria to fall back on');
+    assert.equal(pinned.sha256, sha256(fs.readFileSync(plan)));
+    validateContextPacket(api.encodeUniqueContent(packet), { root: f.root, role: 'code-review' });
+    const executor = buildContextPacket(options(f, { requiredRefs: [plan], tokenCeiling: 20000 }));
+    assert.equal(executor.accounting.overflow, true);
+    assert.equal(typeof executor.required_refs.at(-1).content, 'string');
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test('omits optional source content to fit the ceiling while retaining its verified digest reference', () => {
   const f = fixture();
   try {

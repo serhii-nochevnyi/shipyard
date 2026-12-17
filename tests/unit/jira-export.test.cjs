@@ -622,4 +622,27 @@ test('the Jira key pattern matches the one pipeline-config validates epic_jira w
   assert.equal(mod.JIRA_KEY_RE.source, require(path.join(path.dirname(SCRIPT), 'pipeline-config.cjs')).EPIC_JIRA_KEY_RE.source);
 });
 
+suite('plan — phase scope and summary length');
+
+test('--phase plans only that phase and keeps links to earlier phases', () => {
+  const p = project({
+    'T-01-01': { phase: 1, title: 'Root', depends_on: [] },
+    'T-02-01': { phase: 2, title: 'Next', depends_on: ['T-01-01'] },
+    'T-03-01': { phase: '02.1-inserted', title: 'Inserted', depends_on: [] },
+  });
+  const r = run(p.graph, ['plan', '--repo', 'acme/demo', '--project', 'MYD', '--phase', '2', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.json.steps.filter((s) => s.step === 'issue').map((s) => s.ticket), ['T-02-01']);
+  assert.equal(r.json.steps.filter((s) => s.step === 'epic').length, 1);
+  assert.equal(r.json.steps.filter((s) => s.step === 'link').length, 1);
+  assert.notEqual(run(p.graph, ['plan', '--repo', 'acme/demo', '--project', 'MYD', '--phase', '9', '--json']).status, 0);
+  assert.notEqual(run(p.graph, ['plan', '--repo', 'acme/demo', '--project', 'MYD', '--phase', '', '--json']).status, 0);
+});
+
+test('a summary never exceeds the 255 characters Jira accepts', () => {
+  const p = project({ 'T-01-01': { phase: 1, title: 'x'.repeat(300), depends_on: [] } });
+  const issue = mod.planExport(p.graph, { repo: 'acme/demo', project: 'MYD' }).steps.find((s) => s.step === 'issue');
+  assert.equal(JSON.stringify(issue).match(/"summary":"([^"]*)"/)[1].length, 255);
+});
+
 done();

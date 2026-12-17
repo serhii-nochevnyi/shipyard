@@ -451,7 +451,9 @@ function executorCandidate(options) {
   const status = scopedStatus(root, env);
   if (head !== options.expectedHead && status.length) fail('executor HEAD moved and the worktree is not clean for resume');
   const { covered } = scopeMatcher(options.files_modified, ignoresCase(root, env));
-  if ([...changed, ...status].some(file => !covered(file))) fail('executor candidate has out-of-scope paths');
+  const outside = [...new Set([...changed, ...status])].filter(file => !covered(file));
+  if (outside.length) fail(`executor candidate has ${outside.length} out-of-scope paths against base ${options.expectedBase.slice(0, 12)}: `
+    + outside.slice(0, 8).join(', '));
   if (!status.length && !changed.length) fail('no committed changes or worktree changes to finalize');
   return Object.freeze({ ...options, expectedHead: head, resumeCommitted: status.length === 0, resumeDiffBase: from, committedPaths: changed });
 }

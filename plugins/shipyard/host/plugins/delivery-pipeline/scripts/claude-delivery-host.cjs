@@ -20,7 +20,7 @@ const { createRunController } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { resolveBaseRef, resolveGraphDir } = require('./graph-dir.cjs');
-const { resolveTicketBase, mergedParentBase, rootTicketBase } = require('./ticket-base.cjs');
+const { liveTicketBase, rootTicketBase } = require('./ticket-base.cjs');
 const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const { preflight, emitPreflight } = require('./runtime-context.cjs');
@@ -319,13 +319,10 @@ function canonicalTicketBase(options, ticket, row, worktree) {
   }
   const state = readGraphFile(options, 'delivery-state.json', worktree);
   const parent = state && state[row.primary_parent];
-  if (!object(parent) || parent.branch !== row.pr_base || parent.status !== 'merged') return row.pr_base;
-  if (typeof parent.merged_into !== 'string' || !parent.merged_into.trim()) {
-    reject(`primary parent ${row.primary_parent} is merged without a destination`);
-  }
-  const base = mergedParentBase(row, state[ticket], parent);
-  if (!base) reject(`primary parent ${row.primary_parent} merged into ${parent.merged_into} outside a proven retired epic`);
-  return base;
+  const renamed = object(parent) && parent.status === 'pr-open' && parent.pr_branch && parent.pr_branch !== parent.branch;
+  if (!object(parent) || parent.branch !== row.pr_base || parent.status !== 'merged' && !renamed) return row.pr_base;
+  return liveTicketBase({ ticket, requestedBase: row.pr_base, graph: readGraphFile(options, 'tickets.json', worktree),
+    state, graphDir: graphDirectory(options, worktree), worktree });
 }
 
 function boardTicket(options, entry, row, worktree) {
@@ -624,8 +621,8 @@ function executorBaseRef(options, entry, row, worktree) {
       || (live?.epic && row.epic && live.epic !== row.epic)) {
     reject('the live base or epic differs from the canonical ticket graph');
   }
-  return resolveBaseRef(worktree, resolveTicketBase({ ticket: entry.id, requestedBase: row.pr_base,
-    graph, state: deliveryState, graphDir: graphDirectory(options, worktree) }));
+  return resolveBaseRef(worktree, liveTicketBase({ ticket: entry.id, requestedBase: row.pr_base,
+    graph, state: deliveryState, graphDir: graphDirectory(options, worktree), worktree }));
 }
 
 function executorCommitInput(options, entry) {
@@ -640,6 +637,11 @@ function executorCommitInput(options, entry) {
   if (epic && (epic.entry.plan !== entry.planSha256
       || git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]) !== epic.entry.base.oid)) {
     reject('executor PLAN and tracking ref must match the prepared successor');
+  }
+  try { git(worktree, ['merge-base', '--is-ancestor', baseRef, 'HEAD']); }
+  catch {
+    reject(`worktree ${worktree} does not contain its live base ${baseRef}; merge it before launch: `
+      + `node ${path.join(__dirname, 'base-merge.cjs')} ${entry.id} --worktree ${worktree} --base ${baseRef.replace(/^(?:refs\/remotes\/)?origin\//, '')} (without an open PR: git -C ${worktree} merge ${baseRef})`);
   }
   const verification = verificationInput(options, worktree, row);
   return Object.freeze({

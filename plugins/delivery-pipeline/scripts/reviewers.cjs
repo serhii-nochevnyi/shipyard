@@ -214,7 +214,11 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
       review_fresh: true, review_freshness_required: false, review_freshness_reason: null };
   }
   if (!view || view.reviewDecision !== 'APPROVED') {
-    return { fresh: true, reason: null, stale_authors: [], remedy: null,
+    const standing = readable && view?.reviewDecision === 'CHANGES_REQUESTED'
+      ? currentVerdicts(normalizedReviews(reviews)).filter((row) => row.state === 'CHANGES_REQUESTED') : [];
+    const target = standing.length ? repo || (configured === undefined ? targetRepository() : null) : null;
+    const bots = standing.length ? effectiveBotPolicy(target, configured) : null;
+    return { bot_changes_only: standing.length > 0 && standing.every((row) => botIdentity(row.author, bots)), head_sha: view?.headRefOid || null, fresh: true, reason: null, stale_authors: [], remedy: null,
       review_fresh: true, review_freshness_required: false, review_freshness_reason: null };
   }
   const headSha = view.headRefOid || null;

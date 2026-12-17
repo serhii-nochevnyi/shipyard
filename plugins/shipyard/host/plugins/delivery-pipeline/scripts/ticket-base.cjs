@@ -363,6 +363,53 @@ function readJson(file, label) {
   catch (error) { throw refusal('GRAPH_UNAVAILABLE', `cannot parse ${label}: ${error.message}`); }
 }
 
+// @contract: a base that rests on an open carrier is proven from the committed board and this worktree's origin.
+function liveBaseProof({ ticket, graph, state, graphDir: selected, strict = false, worktree = process.cwd() }) {
+  const row = graph.tickets?.[ticket];
+  const stateMap = state.tickets || state;
+  const parent = graph.tickets?.[row?.primary_parent];
+  const parentState = stateMap[row?.primary_parent];
+  const needsStackProof = object(parent) && repoOf(parent) === repoOf(row)
+    && (parentState?.status === 'merged' && stackLanding(row.primary_parent, row, graph.tickets, stateMap)?.branch
+      || parentState?.status === 'pr-open' && parentState.pr_branch !== undefined && parentState.pr_branch !== parentState.branch);
+  if (!strict && !needsStackProof) return null;
+  const graphDir = fs.realpathSync(selected);
+  const { readPublished } = require('./wait-events.cjs');
+  const published = readPublished({ graphDir });
+  if (!published.ok) throw refusal('BOARD_UNAVAILABLE', `ticket ${ticket} needs a committed delivery-board snapshot`);
+  const { runBounded } = require('./command-runner.cjs');
+  const { normalizeOrigin } = require('./repo-resolve.cjs');
+  const { sameRepo } = require('./ticket-pr-match.cjs');
+  const runGit = (args, cwd = worktree) => runBounded('git', ['-C', cwd, ...args], { timeoutMs: 10000 });
+  const originOf = (cwd) => {
+    const origin = runGit(['remote', 'get-url', 'origin'], cwd);
+    return origin.status === 0 ? normalizeOrigin(origin.stdout) : null;
+  };
+  const repo = originOf(worktree);
+  const expectedRepo = row && (repoOf(row) || originOf(path.resolve(graphDir, '..', '..')));
+  if (!repo || !sameRepo(repo, expectedRepo)) {
+    throw refusal('BASE_PROOF_REQUIRED', `ticket ${ticket} worktree repository differs from the selected graph`);
+  }
+  return {
+    graphDir, state: published.state,
+    authority: { graphDir, ticket, repo, legacyPublication: !strict },
+    git: {
+      resolveRef(ref) {
+        const result = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+        return result.status === 0 ? result.stdout.trim() : null;
+      },
+      isAncestor(ancestor, descendant) {
+        return runGit(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
+      },
+    },
+  };
+}
+
+// @contract: every host reads a delivery base here, so worktree, launch and drift checks cannot disagree.
+function liveTicketBase(input) {
+  return resolveTicketBase({ ...input, ...liveBaseProof(input) });
+}
+
 function parseArgs(argv) {
   const values = {};
   for (let index = 0; index < argv.length; index++) {
@@ -411,46 +458,9 @@ function cli() {
       return;
     }
     let state = readJson(path.join(graphDir, 'delivery-state.json'), 'delivery board');
-    const stateMap = state.tickets || state;
-    const parent = graph.tickets?.[row?.primary_parent];
-    const parentState = stateMap[row?.primary_parent];
-    let authority;
-    let git;
-    const needsStackProof = object(parent) && repoOf(parent) === repoOf(row)
-      && (parentState?.status === 'merged' && stackLanding(row.primary_parent, row, graph.tickets, stateMap)?.branch
-        || parentState?.status === 'pr-open' && parentState.pr_branch !== undefined && parentState.pr_branch !== parentState.branch);
-    if (values.strict || needsStackProof) {
-      graphDir = fs.realpathSync(graphDir);
-      const { readPublished } = require('./wait-events.cjs');
-      const published = readPublished({ graphDir });
-      if (!published.ok) {
-        throw refusal('BOARD_UNAVAILABLE', `ticket ${values.ticket} needs a committed delivery-board snapshot`);
-      }
-      state = published.state;
-      const { runBounded } = require('./command-runner.cjs');
-      const { normalizeOrigin } = require('./repo-resolve.cjs');
-      const runGit = (args) => runBounded('git', args, { timeoutMs: 10000 });
-      const origin = runGit(['remote', 'get-url', 'origin']);
-      const projectOrigin = row && !repoOf(row)
-        ? runGit(['-C', path.resolve(graphDir, '..', '..'), 'remote', 'get-url', 'origin']) : null;
-      const repo = origin.status === 0 ? normalizeOrigin(origin.stdout) : null;
-      const { sameRepo } = require('./ticket-pr-match.cjs');
-      const expectedRepo = row && repoOf(row)
-        || (projectOrigin?.status === 0 ? normalizeOrigin(projectOrigin.stdout) : null);
-      if (!repo || !sameRepo(repo, expectedRepo)) {
-        throw refusal('BASE_PROOF_REQUIRED', `ticket ${values.ticket} worktree repository differs from the selected graph`);
-      }
-      authority = { graphDir, ticket: values.ticket, repo, legacyPublication: !values.strict };
-      git = {
-        resolveRef(ref) {
-          const result = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-          return result.status === 0 ? result.stdout.trim() : null;
-        },
-        isAncestor(ancestor, descendant) {
-          return runGit(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
-        },
-      };
-    }
+    const proof = liveBaseProof({ ticket: values.ticket, graph, state, graphDir, strict: values.strict });
+    if (proof) ({ graphDir, state } = proof);
+    const { authority, git } = proof || {};
     const resolved = resolveTicketBase({
       ticket: values.ticket, requestedBase: values.requested_base, graph, state, graphDir, authority, git, strict: values.strict,
       forCreate: values.for_create,
@@ -462,6 +472,6 @@ function cli() {
   }
 }
 
-module.exports = { resolveTicketBase, ciRefreshMatchesGraph, retiredEpicProof, retiredEpicBase, mergedParentBase, rootTicketBase, MAX_BYTES };
+module.exports = { resolveTicketBase, liveTicketBase, ciRefreshMatchesGraph, retiredEpicProof, retiredEpicBase, mergedParentBase, rootTicketBase, MAX_BYTES };
 
 if (require.main === module) cli();

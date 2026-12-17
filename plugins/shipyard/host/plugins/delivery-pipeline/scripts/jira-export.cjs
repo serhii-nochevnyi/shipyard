@@ -66,6 +66,8 @@ function topoOrder(tickets) {
   return order;
 }
 
+const phaseKey = (phase) => /^0*(\d+(?:\.\d+)*)/.exec(String(phase))?.[1] ?? String(phase);
+
 function bodyAfterFrontmatter(text) {
   const m = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   return m ? text.slice(m[0].length) : text;
@@ -237,6 +239,11 @@ function truncateUtf8(text, budget) {
   return result.trimEnd();
 }
 
+// @contract: Jira refuses a summary longer than 255 characters.
+function summaryOf(text) {
+  return text.length <= 255 ? text : `${text.slice(0, 254).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
+}
+
 function compactDescription(sections, pointer) {
   const goal = sections.Goal || '';
   const scope = sections.Scope || '';
@@ -287,6 +294,13 @@ function planExport(graphDir, opts = {}) {
     order = order.filter(id => selected.has(id));
   }
 
+  // @contract: a phase export keeps links to earlier phases but plans no step for their issues.
+  if (opts.phase !== undefined) {
+    if (!String(opts.phase).trim()) throw new Error('--phase needs a value');
+    order = order.filter(id => String(tickets[id].phase) === String(opts.phase) || phaseKey(tickets[id].phase) === phaseKey(opts.phase));
+    if (!order.length) throw new Error(`no ticket belongs to phase ${opts.phase}`);
+  }
+
   const steps = [];
 
   if (!skipEpics) {
@@ -318,7 +332,7 @@ function planExport(graphDir, opts = {}) {
         step: 'epic',
         phase,
         issue_type: epicIssueType,
-        summary: `[${phase}] ${title}`,
+        summary: summaryOf(`[${phase}] ${title}`),
         description: `Epic for phase ${phase}: ${title}.\nBranch: ${info.branch}\n${pointer}`,
         labels: [labels.primary],
         lookup: epicKey ? [{ kind: 'key', key: epicKey }] : buildLookup(
@@ -351,7 +365,7 @@ function planExport(graphDir, opts = {}) {
       step: 'issue',
       ticket: id,
       issue_type: issueType,
-      summary: `${id}: ${t.title}`,
+      summary: summaryOf(`${id}: ${t.title}`),
       description,
       labels: [labels.primary],
       epic: skipEpics ? null : t.phase,
@@ -481,7 +495,7 @@ function stripFlag(argv, name) {
 }
 
 function parsePlanArgs(argv) {
-  const VALUED = ['--repo', '--project', '--issue-type', '--epic-issue-type', '--ticket'];
+  const VALUED = ['--repo', '--project', '--issue-type', '--epic-issue-type', '--ticket', '--phase'];
   const BOOLEAN = ['--json'];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
@@ -512,6 +526,7 @@ function cli() {
       const out = planExport(graphDir, {
         repo: flags['--repo'],
         ticket: flags['--ticket'],
+        phase: flags['--phase'],
         project: flags['--project'],
         issueType: flags['--issue-type'],
         epicIssueType: flags['--epic-issue-type'],
@@ -534,7 +549,7 @@ function cli() {
       console.log('Re-run validate-graph.cjs so tickets.json picks up the change.');
     } catch (e) { fail(e.message); }
   } else {
-    fail('usage: jira-export.cjs plan --repo <owner/repo> --project <KEY> [--ticket <T-NN-MM>] [--issue-type <t>] [--epic-issue-type <t|none>] [--graph <dir>] [--json]\n' +
+    fail('usage: jira-export.cjs plan --repo <owner/repo> --project <KEY> [--ticket <T-NN-MM>] [--phase <N>] [--issue-type <t>] [--epic-issue-type <t|none>] [--graph <dir>] [--json]\n' +
       '  jira-export.cjs record <T-NN-MM> <KEY> [--graph <dir>]');
   }
 }

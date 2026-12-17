@@ -149,6 +149,9 @@ test('an EMPTY MAP applies the default map to tickets bound to a Jira key', () =
   assert.deepEqual(out.items[0].later_statuses, ['On Review', 'In Review', 'Code Review', 'Review', 'Done'],
     'an issue a person already moved further must be reported as ahead, never moved back');
   assert.deepEqual(out.items[2].later_statuses, []);
+  assert.deepEqual(out.items.map((i) => i.step_statuses), [
+    [], [['In Progress']], [['In Progress'], ['On Review', 'In Review', 'Code Review', 'Review']],
+  ], 'a workflow that offers no direct transition is walked through our earlier steps');
   const cli = run(graphOf(p), ['plan', '--json']);
   assert.equal(cli.status, 0);
   assert.equal(cli.stderr, '');
@@ -259,7 +262,7 @@ test('the emitted item carries exactly what the acting half needs', () => {
     journal: [sc('T-24-05', 'pr-open', 'merged', '2026-09-07T19:35:52.586Z', 44)],
   });
   const [item] = plan(p).items;
-  assert.deepEqual(Object.keys(item).sort(), ['from', 'key', 'later_statuses', 'target_status', 'target_statuses', 'ticket', 'to', 'ts']);
+  assert.deepEqual(Object.keys(item).sort(), ['from', 'key', 'later_statuses', 'step_statuses', 'target_status', 'target_statuses', 'ticket', 'to', 'ts']);
   assert.deepEqual(
     { ticket: item.ticket, key: item.key, from: item.from, to: item.to, target_status: item.target_status },
     { ticket: 'T-24-05', key: 'SHIP-5', from: 'pr-open', to: 'merged', target_status: 'Done' }

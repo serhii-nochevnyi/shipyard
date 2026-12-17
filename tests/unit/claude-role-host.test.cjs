@@ -880,6 +880,27 @@ test('pr-sentinel derives and records one authenticated round for all live phase
   }
 });
 
+test('pr-sentinel runs beside local edits it did not make and refuses any change to them', async () => {
+  for (const [name, change] of [['notes.txt', null], ['notes.txt', 'edited\n'], ['notes.txt', 'drop'],
+    ['src/role.txt', null], ['src/role.txt', 'edited\n'], ['src/role.txt', 'drop']]) {
+    const fixture = setupSentinelRepository();
+    try {
+      write(fixture.root, name, 'a person is working here\n');
+      const run = createClaudeRoleHost(hostOptions(fixture, {
+        onLaunch() {
+          if (change === 'drop' && name === 'notes.txt') fs.rmSync(path.join(fixture.root, name));
+          else if (change === 'drop') git(fixture.root, ['checkout', '--', name]);
+          else if (change) write(fixture.root, name, change);
+        },
+      })).run(request(fixture));
+      if (change) await assert.rejects(run, (error) => error.code === 'WORKTREE_MUTATED' && error.message.includes(name));
+      else assert.equal((await run).artifact.outcome, 'clear');
+    } finally {
+      cleanupFixture(fixture);
+    }
+  }
+});
+
 test('pr-sentinel launch schema declares its identity fields', async () => {
   const fixture = setupSentinelRepository();
   let launched;
@@ -1077,7 +1098,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['complete', 'handed-back'] },
             duty_id: { type: 'string' },
           },
@@ -1087,7 +1108,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['refused'] },
             reason: { type: 'string' },
             duty_id: { type: 'string' },
@@ -1325,6 +1346,29 @@ test('integrator refuses a merged ticket PR absent from the combined worktree', 
     const original = options.getPullRequest;
     options.getPullRequest = () => ({ ...original(), mergeCommit: { oid: 'f'.repeat(40) } });
     await assert.rejects(createClaudeRoleHost(options).run(request(fixture)), /not included in the integrator worktree/);
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+for (const landed of [true, false]) test(`integrator ${landed ? 'accepts' : 'refuses'} a member carried by a squashed epic whose landing is ${landed ? '' : 'not '}here`, async () => {
+  const fixture = setupRepository('integrator');
+  try {
+    const options = hostOptions(fixture);
+    const original = options.getPullRequest;
+    const commit = (parent) => git(fixture.root, ['commit-tree', 'HEAD^{tree}', '-p', parent, '-m', 'chore: epic side']);
+    const member = commit('HEAD');
+    const epicHead = commit(member);
+    const live = original({});
+    options.getPullRequest = (input) => ({ ...original(input), mergeCommit: { oid: member } });
+    const list = options.listPullRequests;
+    const landing = { oid: landed ? git(fixture.root, ['rev-parse', 'HEAD']) : 'f'.repeat(40) };
+    options.listPullRequests = (input) => input.branch === live.baseRefName
+      ? [{ number: 900, state: 'MERGED', headRefName: live.baseRefName, headRefOid: epicHead, mergedAt: '2026-01-01T00:00:00Z', mergeCommit: landing }]
+      : list(input);
+    const run = createClaudeRoleHost(options).run(request(fixture));
+    if (landed) await run;
+    else await assert.rejects(run, /not included in the integrator worktree/);
   } finally {
     cleanupFixture(fixture);
   }

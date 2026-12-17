@@ -77,7 +77,10 @@ to clean.
    `phases/*/`*-PLAN.md for mentions of ADRs. If ambiguous — ask.
 3. No ADR at all → say to run `/shipyard:investigate` first, and stop.
 4. Multiple candidates → AskUserQuestion: which ADR (or several into one phase).
-5. Bootstrap a missing GSD project from the accepted ADR: when
+5. **A new wave is a new phase.** One phase is one epic and one landing. When the
+   phase's epic has already landed on the integration branch, create the next phase
+   for the further tickets; never add plans to the landed one.
+6. Bootstrap a missing GSD project from the accepted ADR: when
    `.planning/config.json`, `.planning/ROADMAP.md` or
    `.planning/REQUIREMENTS.md` is missing, run `node
    ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/adr-bootstrap.cjs --adr <accepted ADR>
@@ -766,8 +769,9 @@ direction are computed once by a script instead of being worked out ad hoc
 per run:
 
 1. Run `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/jira-export.cjs plan --repo
-   <owner>/<repo> --project <KEY> [--issue-type <t>] [--epic-issue-type
-   <t|none>] --json` (it reads `tickets.json` for the validated graph and
+   <owner>/<repo> --project <KEY> --phase <N> [--issue-type <t>] [--epic-issue-type
+   <t|none>] --json` (`--phase` limits the plan to the decomposed phase; omit it
+   only to re-export the whole graph; it reads `tickets.json` for the validated graph and
    returns the ordered steps — parents before their links — with content,
    labels and link direction already resolved).
 2. Execute each step of that plan verbatim through the connected Jira MCP

@@ -491,7 +491,7 @@ test('every duty action the docs name is one sentinel.cjs can emit', () => {
     // with nothing to catch it; `human-merge` precedes `human` so the longer name
     // wins. `clear` is deliberately absent: it is `dispatch-record.cjs clear`,
     // not a duty answer.
-    for (const m of text.matchAll(/`(wait-[a-z]+|base-merge|arch-review|ci-fix|review-fix|undraft|human-merge|human|merge|parked)`/g)) {
+    for (const m of text.matchAll(/`(wait-[a-z]+|base-merge|arch-review|ci-fix|review-fix|undraft|rerequest|human-merge|human|merge|parked)`/g)) {
       assert.ok(emitted.has(m[1]), `${rel} names duty action "${m[1]}", which sentinel.cjs cannot emit`);
     }
   }

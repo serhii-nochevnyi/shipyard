@@ -251,6 +251,11 @@ function jiraViolations(field, text, jiraKeys, jiraSpan) {
   return violations;
 }
 
+// @contract: the subject half of a title, judged before publication knows its tracker key or format.
+function subjectViolations(text) {
+  return [...internalLeakViolations('title', text), ...jiraViolations('title', text, [])];
+}
+
 function pathViolation(entry) {
   const status = String((entry && entry.status) || '').trim().toUpperCase();
   if (status.startsWith('D')) return null;
@@ -390,6 +395,7 @@ function runFormatCli(argv) {
 module.exports = {
   applies,
   internalLeakViolations,
+  subjectViolations,
   conventionalType,
   CONVENTIONAL_TYPES,
   DEFAULT_TITLE_FORMAT,

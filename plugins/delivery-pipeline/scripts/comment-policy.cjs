@@ -20,8 +20,8 @@ const EXTENSIONS = new Map([
   ['.cs', 'c-like'], ['.dart', 'c-like'], ['.java', 'c-like'], ['.kt', 'c-like'],
   ['.kts', 'c-like'], ['.m', 'c-like'], ['.mm', 'c-like'], ['.php', 'c-like'],
   ['.rs', 'c-like'], ['.scala', 'c-like'], ['.swift', 'c-like'],
-  ['.js', 'c-like'], ['.jsx', 'c-like'], ['.mjs', 'c-like'], ['.cjs', 'c-like'],
-  ['.ts', 'c-like'], ['.tsx', 'c-like'], ['.vue', 'c-like'], ['.svelte', 'c-like'],
+  ['.js', 'js'], ['.jsx', 'js'], ['.mjs', 'js'], ['.cjs', 'js'],
+  ['.ts', 'js'], ['.tsx', 'js'], ['.vue', 'js'], ['.svelte', 'js'],
   ['.css', 'css'], ['.scss', 'css'], ['.less', 'css'],
   ['.py', 'hash'], ['.pyi', 'hash'], ['.rb', 'hash'], ['.rake', 'hash'],
   ['.pl', 'hash'], ['.pm', 'hash'], ['.ps1', 'hash'],
@@ -36,6 +36,7 @@ const SPECIAL_FILES = new Map([
 ]);
 const SPECS = {
   'c-like': { line: ['//'], block: ['/*', '*/'], quotes: ['\'', '"', '`'] },
+  js: { line: ['//'], block: ['/*', '*/'], quotes: ['\'', '"', '`'] },
   css: { line: [], block: ['/*', '*/'], quotes: ['\'', '"'] },
   hash: { line: ['#'], block: [], quotes: ['\'', '"', '`'], triple: ['\'\'\'', '"""'] },
   sql: { line: ['--'], block: ['/*', '*/'], quotes: ['\'', '"', '`'] },
@@ -153,6 +154,28 @@ function protectDocblocks(scanned, rule) {
   return scanned;
 }
 
+function previousCode(scanned) {
+  const row = scanned.findLast((entry) => entry.code);
+  return row ? row.fragments.reduce((text, fragment) => text.replace(fragment.text, ''), row.text) : '';
+}
+
+const REGEX_BEFORE = /(?:^|[(,=:[&|?{;]|(?<![\w$)\]])!|=>|(?<![.$\w])(?:return|typeof|case|in|of|do|else|void|yield|await))\s*$/;
+
+// @contract: a slash where an expression may start opens a regex literal; it must close on the same line.
+function regexLiteralEnd(line, start, scanned) {
+  if (line[start] !== '/' || '/*>'.includes(line[start + 1] || '/')) return -1;
+  const before = line.slice(0, start).trim() ? line.slice(0, start) : previousCode(scanned);
+  if (!REGEX_BEFORE.test(before)) return -1;
+  let inClass = false;
+  for (let i = start + 1; i < line.length; i++) {
+    if (line[i] === '\\') i++;
+    else if (line[i] === '[') inClass = true;
+    else if (line[i] === ']') inClass = false;
+    else if (line[i] === '/' && !inClass) return '/*'.includes(line[i + 1] || ' ') ? -1 : i + 1;
+  }
+  return -1;
+}
+
 function scanText(text, language, extraMarkers = [], docblocks = null) {
   const spec = SPECS[language];
   if (!spec) throw new Error(`unsupported language: ${language}`);
@@ -242,6 +265,13 @@ function scanText(text, language, extraMarkers = [], docblocks = null) {
         continue;
       }
 
+      const regexEnd = language === 'js' ? regexLiteralEnd(line, i, scanned) : -1;
+      if (regexEnd !== -1) {
+        code = true;
+        i = regexEnd;
+        continue;
+      }
+
       const tripleQuote = (spec.triple || []).find((token) => line.startsWith(token, i));
       if (tripleQuote) {
         code = true;
@@ -285,7 +315,7 @@ function scanText(text, language, extraMarkers = [], docblocks = null) {
       fragments,
     });
   }
-  return protectDocblocks(scanned, language === 'c-like' ? docblocks : null);
+  return protectDocblocks(scanned, ['c-like', 'js'].includes(language) ? docblocks : null);
 }
 
 function parseQuotedPath(value) {
