@@ -2718,7 +2718,7 @@ test('coordinator runs three fresh Jira stages and a setup revocation never reac
   assert.equal(transitionGitGuard(f.root, challenge => ({ ...challenge, intakeClosed: true, inventoryComplete: true, processes: [] })).mode, 'active');
   f.admission = { now, oid: f.git('rev-parse', 'HEAD') };
   const env = { ...process.env, NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: JSON.stringify(epic.binding),
-    GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5509_TEST_ORIGIN: path.join(f.area, 'origin.git'),
+    GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', T5509_TEST_ORIGIN: path.join(f.area, 'origin.git'),
     SHIPYARD_WORKTREE_ROOT: path.join(f.area, 'worktrees'), SHIPYARD_CAPACITY_STORE: path.join(f.area, 'capacity'),
     SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test' };
   const dispatch = require(scripts + 'deliver-dispatch.cjs');

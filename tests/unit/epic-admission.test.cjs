@@ -159,7 +159,7 @@ test('the production publisher preserves one A claim across B publishes and fenc
   const env = {
     ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
     NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: JSON.stringify(a.binding),
-    GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin,
+    GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin,
     BASE_OID: pinned, SHIPYARD_WORKTREE_ROOT: worktrees, SHIPYARD_CAPACITY_STORE: path.join(root, 'capacity'),
     SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',
   };
@@ -352,7 +352,7 @@ for (const crash of [null, 'worktree moved', 'branch archived']) {
     const env = {
       ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
       NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: JSON.stringify(binding),
-      GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin, MAIN_OID: pinned, EPIC_OID: pinned,
+      GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin, MAIN_OID: pinned, EPIC_OID: pinned,
       SHIPYARD_WORKTREE_ROOT: worktrees, SHIPYARD_CAPACITY_STORE: path.join(root, 'capacity'),
       SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',
     };

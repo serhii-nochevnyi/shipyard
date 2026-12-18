@@ -2528,3 +2528,79 @@ if (require.main === module) {
     assert.equal((await call(f, 'start')).kind, 'started');
   });
 }
+
+if (require.main === module) {
+  test('runtime and admission agree on a committed unpublished successor over every reachable state', () => {
+    const admission = require(path.join(scripts, 'epic-admission.cjs'));
+    const ticket = 'T-57-01';
+    const committed = { kind: 'successor', attempt: 'successor-1', ticket, status: 'settled', dispatched: 'linked', epoch: 1,
+      native_dispatch: { spawn_started: true, quiescent: true, result_digest: sha('d') } };
+    const retiredRecord = { ticket, branch: 'refs/heads/ticket/' + ticket, worktree: '/tmp/' + ticket, head: oid('e'),
+      archive: 'archive/' + ticket + '-stale-' + oid('e').slice(0, 12), epoch: 1 };
+    const attemptSets = {
+      committed: { [committed.attempt]: committed },
+      unsettled: { [committed.attempt]: { ...committed, status: 'linked' } },
+      unlinked: { [committed.attempt]: { ...committed, dispatched: 'outer' } },
+      unspawned: { [committed.attempt]: { ...committed, native_dispatch: { ...committed.native_dispatch, spawn_started: false } } },
+      busy: { [committed.attempt]: { ...committed, native_dispatch: { ...committed.native_dispatch, quiescent: false } } },
+      undigested: { [committed.attempt]: { ...committed, native_dispatch: { ...committed.native_dispatch, result_digest: oid('d') } } },
+      foreign: { [committed.attempt]: { ...committed, ticket: 'T-57-02' } },
+      guard: { [committed.attempt]: { ...committed, kind: 'guard' } },
+      none: {},
+    };
+    const boards = {
+      pending: { status: 'pending' }, branched: { status: 'branched', branch: 'ticket/' + ticket },
+      published: { status: 'pending', pr: 7 }, bound: { status: 'branched', pr_binding: { branch: 'ticket/' + ticket } },
+    };
+    const records = {
+      none: { checkpoint: { recovery: {} } },
+      retired: { checkpoint: { recovery: { retired_attempts: { [committed.attempt]: retiredRecord } } } },
+      other: { checkpoint: { recovery: { retired_attempts: { 'successor-2': retiredRecord } } } },
+    };
+    let positives = 0;
+    for (const [attemptName, attempts] of Object.entries(attemptSets)) {
+      for (const [boardName, board] of Object.entries(boards)) {
+        for (const [recordName, record] of Object.entries(records)) {
+          const expected = admission.unpublishedCommit(attempts, ticket, board, record);
+          assert.equal(runtime.unpublishedSuccessor(attempts, ticket, board, record), expected,
+            [attemptName, boardName, recordName].join('/'));
+          if (expected) positives += 1;
+        }
+      }
+    }
+    assert.equal(positives, 4);
+
+    const divergent = (board, record) => [runtime.unpublishedSuccessor(attemptSets.committed, ticket, board, record),
+      admission.unpublishedCommit(attemptSets.committed, ticket, board, record)];
+    const retiring = fields => ({ checkpoint: { recovery: { retired_attempts: { [committed.attempt]: { ...retiredRecord, ...fields } } } } });
+    assert.deepEqual(divergent({ status: 'merged' }, records.none), [false, true]);
+    assert.deepEqual(divergent(boards.pending, retiring({ ticket: 'T-57-02' })), [false, true]);
+    assert.deepEqual(divergent(boards.pending, retiring({ archive: undefined })), [true, false]);
+    assert.deepEqual(divergent(boards.pending, retiring({ head: sha('e') })), [true, false]);
+  });
+
+  test('runtime merge recovery refuses a SHA-256 landing and an unconfirmed or mismatched settlement', async () => {
+    const repository = 'example/project';
+    const original = { kind: 'merge', ticket: 'T-57-01', pr: 7, head: oid('a'), base: oid('b'), base_ref: 'epic/57',
+      attempt: { intent_id: 'merge-intent' } };
+    const subject = { repository, pr: original.pr, head: original.head, base: original.base, base_ref: original.base_ref };
+    const settlement = { ...subject, landing_oid: oid('c'), intent_id: 'merge-intent', merge_settled: true,
+      guard_settled: true, children_settled: true };
+    const reconcile = (landing, settled) => runtime.reconcileMerge(original, {
+      repository, readLanding: () => ({ ...subject, reachable: true, ...landing }), readSettlement: () => settled,
+    });
+    const refused = reason => err => err.epicHold?.capability === 'merge_recovery' && err.epicHold.reason === reason;
+
+    assert.deepEqual(await reconcile({ landing_oid: oid('c') }, settlement),
+      { landing_oid: oid('c'), evidence: 'landing:' + oid('c') });
+    await assert.rejects(reconcile({ landing_oid: sha('c') }, { ...settlement, landing_oid: sha('c') }),
+      refused('original_merge_landing_unverified'));
+    await assert.rejects(reconcile({ landing_oid: oid('c'), reachable: false }, settlement),
+      refused('original_merge_landing_unverified'));
+    await assert.rejects(reconcile({ landing_oid: oid('c') }, null), refused('protected_merge_recovery_unavailable'));
+    await assert.rejects(reconcile({ landing_oid: oid('c') }, { ...settlement, landing_oid: oid('f') }),
+      refused('protected_merge_recovery_unavailable'));
+    await assert.rejects(reconcile({ landing_oid: oid('c') }, { ...settlement, merge_settled: false }),
+      refused('protected_merge_recovery_unavailable'));
+  });
+}

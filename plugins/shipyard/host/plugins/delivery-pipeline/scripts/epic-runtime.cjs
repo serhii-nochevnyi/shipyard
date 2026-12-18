@@ -597,6 +597,12 @@ function readLanding(info, original, deadline, read = liveRemote, branchName) {
 const committedSuccessor = (entry, ticket) => entry?.kind === 'successor' && entry.ticket === ticket
   && entry.status === 'settled' && entry.dispatched === 'linked' && entry.native_dispatch?.spawn_started === true
   && entry.native_dispatch.quiescent === true && SHA.test(entry.native_dispatch.result_digest || '');
+const retiredRecords = checkpoint => Object.fromEntries(Object.entries(checkpoint?.recovery?.retired_attempts || {})
+  .filter(([, record]) => ['ticket', 'branch', 'worktree', 'archive'].every(key => typeof record?.[key] === 'string')
+    && OID.test(record.head || '')));
+const unpublishedSuccessor = (attempts, ticket, board, record) => ['pending', 'branched'].includes(board?.status)
+  && !board.pr && !board.pr_binding && Object.values(attempts).some(entry => committedSuccessor(entry, ticket)
+    && !Object.hasOwn(retiredRecords(record?.checkpoint), entry.attempt));
 const emptyLineage = (id, dispatch_id = null) => ({
   intent_id: id, attempt_id: id, dispatch_id, run_id: null, native_dispatch_id: null, receipt_id: null, process_group: null,
 });
@@ -667,9 +673,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     { ...context, grant: context.grant?.digest === grant.digest ? context.grant : null });
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
-  const retired = () => Object.fromEntries(Object.entries(owner().checkpoint?.recovery?.retired_attempts || {})
-    .filter(([, record]) => ['ticket', 'branch', 'worktree', 'archive'].every(key => typeof record?.[key] === 'string')
-      && OID.test(record.head || '')));
+  const retired = () => retiredRecords(owner().checkpoint);
   const remote = seams.readRemote || liveRemote;
   const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
@@ -1645,9 +1649,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const pending = pendingWork(view, context);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     if (context.intake === false) return base;
-    const unpublished = id => ['pending', 'branched'].includes(view.state[id]?.status) && !view.state[id].pr
-      && !view.state[id].pr_binding && Object.values(attempts()).some(entry => committedSuccessor(entry, id)
-        && !Object.hasOwn(retired(), entry.attempt));
+    const unpublished = id => unpublishedSuccessor(attempts(), id, view.state[id], owner());
     let skippedPublication;
     if (seams.publish && seams.admission?.retiredAttemptVersion === 1) {
       for (const id of info.members.filter(unpublished)) {
@@ -1899,5 +1901,5 @@ async function dispatchCommand(seams, argv, options) {
 module.exports = Object.freeze({
   object, digest, readRegular, hold, refusal, policyIdentity, digestInstalledBundle, installedIdentity,
   workerEnvironment, controllerFor, probeCapabilities, requireInventory, refreshScoped, reconcileMerge, reconcileLinked,
-  driveRuntime, productionRuntime, inspectCapabilities, launchSuccessor,
+  driveRuntime, productionRuntime, inspectCapabilities, launchSuccessor, unpublishedSuccessor,
 });
