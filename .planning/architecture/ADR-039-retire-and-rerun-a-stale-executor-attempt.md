@@ -8,7 +8,7 @@ status: proposed
 - **Decision owner:** repository operator
 - **Scope:** what the epic owner does with a settled, committed executor result whose claim-time base is no longer the live base and whose branch was never pushed
 - **Supersedes:** none
-- **Related:** ADR-025, ADR-030; PR #765 (member-scoped skip of an unverifiable publication)
+- **Related:** ADR-038 (chat-independent epic delivery: the exact-base fence and the no-rebinding rule this ADR relies on; it lives on `planning/inv-024-epic-continuation` and is not yet on a pushed branch), ADR-035, ADR-025, ADR-030; PR #765 (member-scoped skip of an unverifiable publication)
 - **UI design:** none
 
 ## Context
@@ -61,5 +61,7 @@ PR #765 stops one such member from stalling the iteration, but nothing recovers 
 
 - **Pushed branches are not retired.** A stale branch that exists on origin with no PR would need a force-push to re-cut, which is forbidden. It keeps the PR #765 behaviour: the member is skipped and held, and a human resolves it.
 - **The staleness test trusts one base read.** When the base name is unchanged, a board `base_oid` that lags the sealed base while the branches API returns the same lagging tip can retire a result that was still publishable. Nothing is lost (the work is archived and the ticket re-runs), but it costs one execution; an ancestry check of the sealed base against the live tip is a possible hardening.
+- **Unmovable checkouts are held, not retired.** A stale worktree with initialized submodules or a lock cannot be moved by git, and a registered worktree whose directory vanished cannot be re-added until a human runs `git worktree prune`. The runtime holds only that member for these states, as it does when an archive branch already exists at the retired head.
+- **A retired record stops mattering once its ticket was re-cut and an attempt at the live base exists**, so a human deleting the archive later does not hold the member.
 - **A create-time refusal still escalates, but only for a race.** The runtime hold before the relaunch mirrors the create's own refusals (branch checked out and clean at the retired head, archive name and folder free), so stable states such as an amended, reset, detached or dirty retired checkout hold only that member. What remains is a change between that check and the guarded create. Example: the archived checkout is dirtied in that window. The create then fails after its reservation is linked, which is the existing failure class for any refused create and needs reconciliation.
 - **CR-19 is untouched.** The native rollback deadline still cannot be renewed. This ADR neither addresses nor changes that.

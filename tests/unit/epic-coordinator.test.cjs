@@ -1816,6 +1816,61 @@ if (require.main === module) {
     assert.deepEqual(renamed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
   });
 
+  const holdsOnly = async (fx) => {
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+    fx.candidates.ids = [fx.ticket];
+    const alone = await fx.observe();
+    assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['stale_attempt_retirement_refused', fx.ticket]);
+  };
+
+  test('a stale result whose checkout is locked is not retired and holds only that member', async t => {
+    const fx = staleRetirement(t);
+    git(fx.f.root, 'worktree', 'lock', fx.worktree);
+    await holdsOnly(fx);
+    assert.deepEqual(fx.retirements(), {});
+  });
+
+  test('a retired checkout that became locked holds only that member', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    git(fx.f.root, 'worktree', 'lock', fx.worktree);
+    await holdsOnly(fx);
+  });
+
+  test('a retired record whose archive branch already exists at the retired head still holds only that member', async t => {
+    const fx = staleRetirement(t);
+    const record = (await fx.observe(), fx.retirements()[fx.claim]);
+    git(fx.f.root, 'branch', record.archive, record.head);
+    await holdsOnly(fx);
+  });
+
+  test('a retired checkout whose directory vanished while still registered holds only that member', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    fs.rmSync(fx.worktree, { recursive: true, force: true });
+    await holdsOnly(fx);
+    git(fx.f.root, 'worktree', 'prune');
+    const resumed = await fx.observe();
+    assert.deepEqual(resumed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
+  test('a retired record is released once its ticket was re-cut and launched, even if the archive is later removed', async t => {
+    const fx = staleRetirement(t);
+    const record = (await fx.observe(), fx.retirements()[fx.claim]);
+    git(fx.f.root, 'worktree', 'move', fx.worktree, path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    git(fx.f.root, 'branch', '-m', fx.declared.branch, record.archive);
+    git(fx.f.root, 'worktree', 'add', '-b', fx.declared.branch, fx.worktree, fx.base);
+    fx.attempts['successor-' + randomUUID()] = { kind: 'successor', ticket: fx.ticket, epoch: 0, status: 'invalid',
+      base: { base: 'main', oid: fx.live } };
+    git(fx.f.root, 'worktree', 'remove', '--force', path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    git(fx.f.root, 'branch', '-D', record.archive);
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
   test('approval monitor pauses on unreadable approval, fetches a missing integration commit and withdraws on denial', () => {
     let clock = 0, response = null;
     const fetched = [];

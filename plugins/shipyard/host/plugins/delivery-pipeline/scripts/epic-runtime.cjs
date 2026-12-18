@@ -668,7 +668,8 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
   const retired = () => Object.fromEntries(Object.entries(owner().checkpoint?.recovery?.retired_attempts || {})
-    .filter(([, record]) => typeof record?.ticket === 'string' && OID.test(record.head || '')));
+    .filter(([, record]) => ['ticket', 'branch', 'worktree', 'archive'].every(key => typeof record?.[key] === 'string')
+      && OID.test(record.head || '')));
   const remote = seams.readRemote || liveRemote;
   const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
@@ -1416,7 +1417,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const refused = hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout',
       { ticket, attempt: entry.attempt });
     const head = cleanHead(entry.worktree, entry.branch, context);
-    if (!head) return refused;
+    if (!head || !movable(entry.worktree, context)) return refused;
     const archive = 'archive/' + ticket + '-stale-' + head.slice(0, 12);
     let archived;
     try { archived = publisherStep('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/' + archive + '^{commit}'], entry.worktree, context).trimEnd(); }
@@ -1436,20 +1437,37 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     return null;
   }
 
+  function movable(worktree, context) {
+    const git = args => publisherStep('git', args, worktree, context);
+    try {
+      if (git(['submodule', 'status', '--recursive']).split('\n').some(row => row && !row.startsWith('-'))) return false;
+      const listed = publisherStep('git', ['worktree', 'list', '--porcelain'], info.root, context).split('\n\n');
+      return !listed.some(block => block.split('\n')[0] === 'worktree ' + worktree && /^locked/m.test(block));
+    } catch { return false; }
+  }
+
   function retiredCheckoutHeld(ticket, context) {
     const held = () => hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout', { ticket });
-    for (const record of Object.values(retired())) {
-      if (record?.ticket !== ticket || !OID.test(record.head || '')) continue;
-      const git = args => publisherStep('git', args, info.root, context).trimEnd();
-      const ref = name => { try { return git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + name + '^{commit}']); } catch (error) { if (error.status === 1) return null; throw error; } };
+    const git = args => publisherStep('git', args, info.root, context).trimEnd();
+    const ref = name => { try { return git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + name + '^{commit}']); } catch (error) { if (error.status === 1) return null; throw error; } };
+    const followed = record => Object.values(attempts()).some(entry => entry.ticket === ticket && entry.status !== 'pending'
+      && entry.base?.oid === record.live_base?.oid && entry.epoch >= record.epoch && !Object.hasOwn(retired(), entry.attempt));
+    for (const [key, record] of Object.entries(retired())) {
+      if (record.ticket !== ticket || followed(record) || (attempts()[key]?.ticket ?? ticket) !== ticket) continue;
       // @invariant: Hold what the guarded create would refuse; a refusal after the reservation wedges the epic.
-      if (ref(record.archive) !== null) continue;
       const branch = record.branch.replace(/^refs\/heads\//, '');
-      const tip = ref(branch);
+      const tip = ref(branch), archived = ref(record.archive);
+      const present = fs.existsSync(record.worktree);
+      if (archived !== null) {
+        if (tip === record.head || (tip === null && present)) return held();
+        continue;
+      }
       const archiveDir = path.join(path.dirname(record.worktree), ticket + '.stale-' + record.head.slice(0, 12));
-      if (fs.existsSync(record.worktree)) {
-        if (fs.existsSync(archiveDir) || cleanHead(record.worktree, record.branch, context) !== record.head) return held();
-      } else if (tip !== null && tip !== record.head) return held();
+      if (present) {
+        if (fs.existsSync(archiveDir) || cleanHead(record.worktree, record.branch, context) !== record.head
+            || !movable(record.worktree, context)) return held();
+      } else if ((tip !== null && tip !== record.head)
+          || git(['worktree', 'list', '--porcelain']).split('\n').includes('worktree ' + record.worktree)) return held();
     }
     return null;
   }
