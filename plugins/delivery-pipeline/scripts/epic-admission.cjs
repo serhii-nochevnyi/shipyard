@@ -26,6 +26,7 @@ const { ensureDependencies } = require('./worktree-deps.cjs');
 const { proveReachability } = require('./run-reachability.cjs');
 const { activeDrift } = require('./drift-record.cjs');
 const { activeDispatches } = require('./dispatch-record.cjs');
+const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
 
 const PROOF_TTL_MS = 30_000;
 const STAGES = { claim: 'pending', setup: 'setup', native: 'prepared' };
@@ -269,7 +270,7 @@ function trackerChallenge(input, options = {}) {
     if (input.claim) entry = attemptFor(snapshot, input.claim);
     else {
       if (!snapshot.view.front.actionable.execute.includes(id)) hold('NOT_ACTIONABLE', 'the scoped front cannot dispatch this ticket');
-      if (unpublishedCommit(snapshot.attempts, id, snapshot.view.state[id])) hold('PUBLICATION_REQUIRED', 'the ticket has a committed executor result to publish');
+      if (unpublishedCommit(snapshot.attempts, id, snapshot.view.state[id], snapshot.record)) hold('PUBLICATION_REQUIRED', 'the ticket has a committed executor result to publish');
       const prior = Object.values(snapshot.attempts).find(other => other.kind === 'successor' && other.ticket === id
         && !['settled', 'invalid'].includes(other.status) && other.epoch === snapshot.record.owner.epoch);
       if (prior && (prior.status !== 'pending' || prior.reserving)) {
@@ -338,19 +339,25 @@ function checkStage(entry, stage, facts, snapshot) {
       || entry.status !== STAGES[stage]) hold('TRACKER_REQUIRED', 'the attempt needs a fresh confirmed tracker stage');
 }
 
-function unpublishedCommit(attempts, ticket, board) {
+function retiredAttempt(record, entry) {
+  const retired = record?.checkpoint?.recovery?.retired_attempts?.[entry.attempt];
+  return retired?.ticket === entry.ticket && OID.test(retired.head || '') ? retired : null;
+}
+
+function unpublishedCommit(attempts, ticket, board, record) {
   return !board?.pr && !board?.pr_binding && Object.values(attempts).some(entry => entry.kind === 'successor' && entry.ticket === ticket
     && entry.status === 'settled' && entry.dispatched === 'linked' && entry.native_dispatch?.spawn_started === true
-    && entry.native_dispatch.quiescent === true && /^[a-f0-9]{64}$/.test(entry.native_dispatch.result_digest || ''));
+    && entry.native_dispatch.quiescent === true && /^[a-f0-9]{64}$/.test(entry.native_dispatch.result_digest || '')
+    && !retiredAttempt(record, entry));
 }
 
 function scopedFront(input, options = {}) {
   const ctx = context(input, options);
-  return withView(ctx, ({ attempts, config, view }) => {
+  return withView(ctx, ({ attempts, config, view, record }) => {
     const claimed = new Set(Object.values(attempts).filter(entry => entry.kind === 'successor' &&
       (entry.reserving || !['pending', 'invalid', 'settled'].includes(entry.status))).map(entry => entry.ticket));
     const pending = view.front.actionable.execute.filter(ticket => !claimed.has(ticket)
-      && !unpublishedCommit(attempts, ticket, view.state[ticket]));
+      && !unpublishedCommit(attempts, ticket, view.state[ticket], record));
     const trackerRequired = trackerPolicyEnabled(config.jira_todo_statuses);
     return {
       kind: pending.length ? (trackerRequired ? 'tracker' : 'candidate') : view.front.fixpoint && !claimed.size ? 'complete' : 'wait',
@@ -617,7 +624,7 @@ function trackingMatches(ctx, repo, base) {
   });
 }
 
-function commitSuccessor(ctx, observed, input, repo, base) {
+function commitSuccessor(ctx, observed, input, repo, base, retire) {
   const preliminary = observed.entry;
   const worktree = expectedWorktree(repo.root, preliminary.ticket, ctx.env);
   const recheck = snapshot => {
@@ -646,7 +653,8 @@ function commitSuccessor(ctx, observed, input, repo, base) {
     if (facts.board.pr_binding?.number) resources.push(resource(entry.repository, 'pr', facts.board.pr_binding.number));
     const fingerprint = reserve(ctx, snapshot, entry, resources, 'create', {
       head: null, base: base.oid, branch,
-      details: { ref: base.ref, worktree, plan: facts.plan, handoff: base.handoff_digest, runtime: entry.runtime },
+      details: { ref: base.ref, worktree, plan: facts.plan, handoff: base.handoff_digest, runtime: entry.runtime,
+        ...(retire && { retire }) },
     }, true);
     delete entry.reserving;
     if (fingerprint === null) return null;
@@ -661,6 +669,23 @@ function commitSuccessor(ctx, observed, input, repo, base) {
   }, { proof: preliminary });
   if (prepared === null) hold('CAPACITY_HELD', 'shared capacity is full');
   return prepared;
+}
+
+function retiredBranch(ctx, record, facts, repo) {
+  const branch = facts.member.branch;
+  let head;
+  try { head = git(repo.root, ['rev-parse', '--verify', '--quiet', branch + '^{commit}'], ctx.env); }
+  catch (error) { if (error.status === 1) return null; throw error; }
+  const attempts = record.checkpoint.recovery.admission?.attempts || {};
+  const retired = Object.entries(record.checkpoint.recovery.retired_attempts || {}).some(([attempt, item]) =>
+    item?.ticket === facts.id && item.branch === branch && item.head === head && attempts[attempt]?.ticket === facts.id);
+  if (!retired) return null;
+  const worktree = expectedWorktree(repo.root, facts.id, ctx.env);
+  if (fs.existsSync(worktree)) {
+    const status = statusIgnoringScratch(worktree, { forJudge: false });
+    if (!status.ok || status.entries.length) hold('WORKTREE_PROOF_REQUIRED', 'the retired worktree holds uncommitted work');
+  }
+  return head;
 }
 
 function checkWorktree(ctx, entry) {
@@ -731,7 +756,8 @@ async function prepare(input, options = {}) {
   if (observed.snapshot.record.owner.pid !== process.pid) {
     hold('PREPARE_OWNER_REQUIRED', 'the coordinator process holding the Git preparation authority must run prepare');
   }
-  const entry = commitSuccessor(ctx, observed, input, repo, base);
+  const retire = retiredBranch(ctx, observed.snapshot.record, observed.facts, repo);
+  const entry = commitSuccessor(ctx, observed, input, repo, base, retire);
   let reportDirectory;
   try {
     checkedSelectedBase(ctx, entry, observed.snapshot, observed.facts);
@@ -751,7 +777,8 @@ async function prepare(input, options = {}) {
     reportDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-prepare-'));
     const report = path.join(reportDirectory, 'result.json');
     const args = ['create', entry.ticket, observed.facts.row.branch, observed.facts.row.pr_base,
-      '--graph', ctx.graphDir, '--base-ref', base.ref, '--base-oid', base.oid, '--claim', entry.attempt];
+      '--graph', ctx.graphDir, '--base-ref', base.ref, '--base-oid', base.oid, '--claim', entry.attempt,
+      ...(retire ? ['--retire-head', retire] : [])];
     const status = await runReservedGit(repo.root, 'ticket-worktree', args,
       { controller, owner: ctx.binding, intentId: entry.attempt, env: { ...ctx.env, SHIPYARD_PREPARE_REPORT: report } });
     if (status !== 0) hold('WORKTREE_PROOF_REQUIRED', 'the guarded worktree helper refused the pinned create');
@@ -1328,5 +1355,5 @@ module.exports = Object.freeze({
   assertGuardDuty,
   checkGuardTargets, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
   recordTracker, repositoryAndRoot, reserveGuardRef, resolveClaimBase, scopedFront, settleGuardRef, shellQuote, targetMode,
-  trackerChallenge, verifyDuty, verifyGuard, verifyGuardMember,
+  trackerChallenge, unpublishedCommit, verifyDuty, verifyGuard, verifyGuardMember, retiredAttemptVersion: 1,
 });

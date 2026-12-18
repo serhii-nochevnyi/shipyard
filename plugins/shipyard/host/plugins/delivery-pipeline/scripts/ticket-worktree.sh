@@ -167,10 +167,10 @@ case "$cmd" in
     branch="${3:-}"
     base="${4:-}"
     [[ "$ticket" =~ ^T-[0-9]+-[0-9]+$ && -n "$branch" && -n "$base" ]] || {
-      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref> [--graph <dir> [--base-ref <ref> --base-oid <oid> [--claim <attempt>]]]" >&2
+      echo "usage: ticket-worktree.sh create <ticket-id> <branch> <base-ref> [--graph <dir> [--base-ref <ref> --base-oid <oid> [--claim <attempt> [--retire-head <oid>]]]]" >&2
       exit 2
     }
-    graph_dir=""; pinned_ref=""; pinned_oid=""; claim=""
+    graph_dir=""; pinned_ref=""; pinned_oid=""; claim=""; retire_head=""
     shift 4
     while (( $# )); do
       [[ -n "${2:-}" ]] || exit 2
@@ -179,6 +179,7 @@ case "$cmd" in
         --base-ref) [[ -z "$pinned_ref" ]] || exit 2; pinned_ref="$2" ;;
         --base-oid) [[ -z "$pinned_oid" ]] || exit 2; pinned_oid="$2" ;;
         --claim) [[ -z "$claim" ]] || exit 2; claim="$2" ;;
+        --retire-head) [[ -z "$retire_head" ]] || exit 2; retire_head="$2" ;;
         *) echo "unknown create option: $1" >&2; exit 2 ;;
       esac
       shift 2
@@ -194,6 +195,10 @@ case "$cmd" in
     fi
     if [[ -n "$claim" ]] && ! $pinned; then
       echo "claimed create requires a pinned base" >&2
+      exit 2
+    fi
+    if [[ -n "$retire_head" && ( -z "$claim" || ! "$retire_head" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ) ]]; then
+      echo "retiring a stale branch requires a claimed create and the exact retired head" >&2
       exit 2
     fi
     if [[ -n "$graph_dir" ]]; then
@@ -249,6 +254,34 @@ case "$cmd" in
     if [[ -n "$landing_oid" ]] && ! git -C "$repo_root" merge-base --is-ancestor "$landing_oid" "$checked_oid"; then
       echo "the verified carrier does not contain the primary parent's landing commit" >&2
       exit 10
+    fi
+    # @invariant: A retired branch and its worktree are moved aside, never deleted.
+    if [[ -n "$retire_head" ]]; then
+      archive_branch="archive/$ticket-stale-${retire_head:0:12}"
+      archive_dir="$wt_base/$ticket.stale-${retire_head:0:12}"
+      git_guard git-target "$archive_branch"
+      current_head="$(git -C "$repo_root" rev-parse --verify -q "refs/heads/$branch^{commit}" || true)"
+      archived_head="$(git -C "$repo_root" rev-parse --verify -q "refs/heads/$archive_branch^{commit}" || true)"
+      if [[ -n "$current_head" && ( "$current_head" != "$retire_head" || -n "$archived_head" ) ]] ||
+          [[ -z "$current_head" && -n "$archived_head" && "$archived_head" != "$retire_head" ]]; then
+        echo "the stale branch $branch no longer matches the retired head ${retire_head:0:12} — nothing was archived" >&2
+        exit 10
+      fi
+      if [[ -e "$wt_dir" ]]; then
+        if [[ -e "$archive_dir" || "$(git -C "$wt_dir" rev-parse --verify -q HEAD || true)" != "$retire_head" ]] ||
+            ! node -e '
+              const status = require(process.argv[1]).statusIgnoringScratch(process.argv[2], { forJudge: false });
+              process.exit(status.ok && status.entries.length === 0 ? 0 : 1);
+            ' "$scratch_script" "$wt_dir"; then
+          echo "the stale worktree $wt_dir is not the clean retired head — nothing was archived" >&2
+          exit 10
+        fi
+        git -C "$repo_root" worktree move "$wt_dir" "$archive_dir" 1>&2
+      fi
+      if [[ -n "$current_head" ]]; then
+        git -C "$repo_root" branch -m -- "$branch" "$archive_branch" 1>&2
+        echo "archived the stale $branch (${retire_head:0:7}) as $archive_branch" >&2
+      fi
     fi
     proof_args=(prove --repo "$repo_root" --base "$base" --branch "$branch" --worktree "$wt_dir" --json)
     diamond_epic=""

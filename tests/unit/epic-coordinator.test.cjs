@@ -1656,6 +1656,221 @@ if (require.main === module) {
       [['publish', ticket, fx.head()]]);
   });
 
+  function staleRetirement(t, { baseName = 'main', boardBase = baseName, pushed = false } = {}) {
+    const fx = executorPublication(t);
+    const { ticket, declared, attempts, state, actionable, adapter } = fx;
+    const claim = 'successor-' + randomUUID();
+    attempts[claim] = fx.settle(fx.prepare(fx.claimFor(claim)), 'committed');
+    attempts[claim].base = { base: baseName, oid: fx.base, ref: 'refs/remotes/origin/' + baseName };
+    const live = oid('c');
+    const other = fx.info.members.find(id => id !== ticket);
+    state[ticket] = { status: 'pending', branch: declared.branch, base: boardBase, base_oid: live };
+    state[other] = { status: 'pending', branch: 'ticket/' + other, base: 'main', base_oid: live };
+    actionable.publish = [];
+    const remote = { [boardBase]: live };
+    if (pushed) remote[declared.branch] = fx.head();
+    const reads = [];
+    adapter.seams.readRemote = (_scope, endpoint) => {
+      reads.push(endpoint);
+      const name = decodeURIComponent(endpoint.slice('branches/'.length));
+      assert.ok(endpoint.startsWith('branches/'), endpoint);
+      if (!remote[name]) throw new Error('gh: Branch not found (HTTP 404)');
+      return { name, commit: { sha: remote[name] } };
+    };
+    adapter.controller.update = (_binding, change) => change(adapter.checkpoint);
+    const admission = require(path.join(scripts, 'epic-admission.cjs'));
+    const candidates = { ids: [ticket, other] };
+    Object.assign(adapter.seams, { executor: true, admission: { retiredAttemptVersion: 1,
+      scopedFront: () => ({ candidates: candidates.ids.filter(id => !admission.unpublishedCommit(attempts, id, state[id],
+        { checkpoint: adapter.checkpoint })) }) } });
+    async function observe() {
+      const iteration = runtime.productionRuntime(fx.info, adapter.controller, { config: {} }, adapter.seams)
+        .iteration({ binding: adapter.binding, deadline: Date.now() + 3000, intake: true, authorizeNew: () => true });
+      const held = await iteration.prepare();
+      return { held, snapshot: held ? null : iteration.ports.observe({ now: Date.now() }) };
+    }
+    const retirements = () => adapter.checkpoint.recovery.retired_attempts || {};
+    return { ...fx, claim, live, other, observe, retirements, candidates, reads };
+  }
+
+  for (const [variant, options] of [['root epic', {}], ['stacked pushed parent', { baseName: 'ticket/parent' }],
+    ['stacked merged parent', { baseName: 'ticket/parent', boardBase: 'main' }]]) {
+    test('a never-pushed result on a moved ' + variant + ' base is retired and the ticket is relaunched on the live base', async t => {
+      const fx = staleRetirement(t, options);
+      const { held, snapshot } = await fx.observe();
+      assert.equal(held, null, JSON.stringify(held));
+      const record = fx.retirements()[fx.claim];
+      assert.deepEqual(record, { ticket: fx.ticket, branch: 'refs/heads/' + fx.declared.branch, worktree: fx.worktree,
+        head: fx.head(), archive: 'archive/' + fx.ticket + '-stale-' + fx.head().slice(0, 12), epoch: 0,
+        sealed_base: { base: options.baseName || 'main', oid: fx.base },
+        live_base: { base: options.boardBase || options.baseName || 'main', oid: fx.live } });
+      assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket, action.base, action.base_ref]),
+        [['launch_successor', fx.ticket, fx.live, options.boardBase || options.baseName || 'main']]);
+      assert.equal(fx.counts.publications, 0);
+
+      const again = await fx.observe();
+      assert.equal(again.held, null, JSON.stringify(again.held));
+      assert.equal(fx.retirements()[fx.claim], record);
+      assert.deepEqual(Object.keys(fx.retirements()), [fx.claim]);
+      assert.deepEqual(again.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+    });
+  }
+
+  test('a stale result whose branch is on the remote is not retired and keeps the member-scoped hold', async t => {
+    const fx = staleRetirement(t, { pushed: true });
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(fx.retirements(), {});
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+    fx.candidates.ids = [];
+    const alone = await fx.observe();
+    assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['publication_artifact_unverified', fx.ticket]);
+  });
+
+  for (const dirt of ['tracked change', 'untracked file']) {
+    test('a stale result with a ' + dirt + ' in its worktree is not retired and holds only that member', async t => {
+      const fx = staleRetirement(t);
+      if (dirt === 'tracked change') fs.appendFileSync(path.join(fx.worktree, '.planning/fixture-plan.md'), 'edited\n');
+      else fs.writeFileSync(path.join(fx.worktree, 'notes.txt'), 'unsaved\n');
+      const { held, snapshot } = await fx.observe();
+      assert.equal(held, null, JSON.stringify(held));
+      assert.deepEqual(fx.retirements(), {});
+      assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+      fx.candidates.ids = [];
+      const alone = await fx.observe();
+      assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['stale_attempt_retirement_refused', fx.ticket]);
+    });
+  }
+
+  test('a refused stale member does not block the retirement of another stale member', async t => {
+    const fx = staleRetirement(t);
+    fs.writeFileSync(path.join(fx.worktree, 'notes.txt'), 'unsaved\n');
+    const secondDeclared = fx.info.tickets[fx.other];
+    const secondTree = path.join(fx.f.dir, 'executor-second');
+    git(fx.f.root, 'worktree', 'add', '-b', secondDeclared.branch, secondTree, fx.base);
+    git(secondTree, 'commit', '--allow-empty', '-m', 'second executor fixture');
+    fx.state[fx.other] = { ...fx.state[fx.other], branch: secondDeclared.branch };
+    const claim = 'successor-' + randomUUID();
+    fx.attempts[claim] = { ...fx.attempts[fx.claim], attempt: claim, ticket: fx.other, worktree: secondTree,
+      branch: 'refs/heads/' + secondDeclared.branch, head: git(secondTree, 'rev-parse', 'HEAD') };
+    const { held } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(Object.keys(fx.retirements()), [claim]);
+    assert.equal(fx.retirements()[claim].ticket, fx.other);
+  });
+
+  test('a stale result is not retired while its publication intent exists or its archive name is taken', async t => {
+    const fx = staleRetirement(t);
+    fx.adapter.effects['publish-' + fx.claim] = { local: { intent_id: 'publish-' + fx.claim, status: 'linked' } };
+    fx.candidates.ids = [];
+    assert.deepEqual(fx.retirements(), {});
+    assert.equal((await fx.observe()).held?.reason, 'publication_artifact_unverified');
+    assert.deepEqual(fx.retirements(), {});
+    delete fx.adapter.effects['publish-' + fx.claim];
+    git(fx.worktree, 'branch', 'archive/' + fx.ticket + '-stale-' + fx.head().slice(0, 12), fx.base);
+    assert.equal((await fx.observe()).held?.reason, 'stale_attempt_retirement_refused');
+    assert.deepEqual(fx.retirements(), {});
+  });
+
+  test('a retired checkout dirtied before its relaunch holds only that member', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    assert.ok(fx.retirements()[fx.claim]);
+    fs.writeFileSync(path.join(fx.worktree, 'notes.txt'), 'unsaved\n');
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+    fs.rmSync(path.join(fx.worktree, 'notes.txt'));
+    const resumed = await fx.observe();
+    assert.deepEqual(resumed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
+  for (const [change, mutate] of [
+    ['amended', fx => git(fx.worktree, 'commit', '--amend', '--allow-empty', '-m', 'amended after retirement')],
+    ['reset to its parent', fx => git(fx.worktree, 'reset', '--hard', 'HEAD~1')],
+    ['detached', fx => git(fx.worktree, 'checkout', '--detach')],
+  ]) {
+    test('a retired checkout ' + change + ' before its relaunch holds only that member instead of wedging the epic', async t => {
+      const fx = staleRetirement(t);
+      await fx.observe();
+      assert.ok(fx.retirements()[fx.claim]);
+      mutate(fx);
+      const { held, snapshot } = await fx.observe();
+      assert.equal(held, null, JSON.stringify(held));
+      assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+      fx.candidates.ids = [fx.ticket];
+      const alone = await fx.observe();
+      assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['stale_attempt_retirement_refused', fx.ticket]);
+    });
+  }
+
+  test('a retired checkout whose worktree is already archived and branch renamed is released for the relaunch', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    const record = fx.retirements()[fx.claim];
+    git(fx.f.root, 'worktree', 'move', fx.worktree, path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    const moved = await fx.observe();
+    assert.deepEqual(moved.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+    git(fx.f.root, 'branch', '-m', fx.declared.branch, record.archive);
+    const renamed = await fx.observe();
+    assert.deepEqual(renamed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
+  const holdsOnly = async (fx) => {
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+    fx.candidates.ids = [fx.ticket];
+    const alone = await fx.observe();
+    assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['stale_attempt_retirement_refused', fx.ticket]);
+  };
+
+  test('a stale result whose checkout is locked is not retired and holds only that member', async t => {
+    const fx = staleRetirement(t);
+    git(fx.f.root, 'worktree', 'lock', fx.worktree);
+    await holdsOnly(fx);
+    assert.deepEqual(fx.retirements(), {});
+  });
+
+  test('a retired checkout that became locked holds only that member', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    git(fx.f.root, 'worktree', 'lock', fx.worktree);
+    await holdsOnly(fx);
+  });
+
+  test('a retired record whose archive branch already exists at the retired head still holds only that member', async t => {
+    const fx = staleRetirement(t);
+    const record = (await fx.observe(), fx.retirements()[fx.claim]);
+    git(fx.f.root, 'branch', record.archive, record.head);
+    await holdsOnly(fx);
+  });
+
+  test('a retired checkout whose directory vanished while still registered holds only that member', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    fs.rmSync(fx.worktree, { recursive: true, force: true });
+    await holdsOnly(fx);
+    git(fx.f.root, 'worktree', 'prune');
+    const resumed = await fx.observe();
+    assert.deepEqual(resumed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
+  test('a retired record is released once its ticket was re-cut and launched, even if the archive is later removed', async t => {
+    const fx = staleRetirement(t);
+    const record = (await fx.observe(), fx.retirements()[fx.claim]);
+    git(fx.f.root, 'worktree', 'move', fx.worktree, path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    git(fx.f.root, 'branch', '-m', fx.declared.branch, record.archive);
+    git(fx.f.root, 'worktree', 'add', '-b', fx.declared.branch, fx.worktree, fx.base);
+    fx.attempts['successor-' + randomUUID()] = { kind: 'successor', ticket: fx.ticket, epoch: 0, status: 'invalid',
+      base: { base: 'main', oid: fx.live } };
+    git(fx.f.root, 'worktree', 'remove', '--force', path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    git(fx.f.root, 'branch', '-D', record.archive);
+    const { held, snapshot } = await fx.observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
   test('approval monitor pauses on unreadable approval, fetches a missing integration commit and withdraws on denial', () => {
     let clock = 0, response = null;
     const fetched = [];
