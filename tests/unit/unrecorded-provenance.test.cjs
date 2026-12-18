@@ -189,6 +189,27 @@ test('provenance findings of one worktree never touch another worktree catalogue
   assert.deepEqual(roleArtifact.provenanceFindings(first), { findings: [], unreadable: null });
 });
 
+test('a member a writer has published but not yet pinned is not unknown once the writer finishes', async () => {
+  const { spawn } = require('node:child_process');
+  const root = project();
+  pinned(root);
+  const member = PROVENANCE + 'dispatch-racing.json';
+  const writer = `
+    const fs = require('node:fs'), path = require('node:path');
+    const [scripts, root, member] = process.argv.slice(1);
+    require(path.join(scripts, 'role-artifact.cjs')).trustedBookkeepingMutation(root, () => {
+      fs.writeFileSync(path.join(root, member), '{"d":2}');
+      fs.writeSync(1, 'written\\n');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900);
+    }, [member]);`;
+  const child = spawn(process.execPath, ['-e', writer, SCRIPTS, root, member], { stdio: ['ignore', 'pipe', 'inherit'], env: process.env });
+  const exited = new Promise(resolve => child.on('exit', resolve));
+  await new Promise(resolve => child.stdout.once('data', resolve));
+  assert.deepEqual(roleArtifact.provenanceFindings(root).findings, []);
+  assert.equal(await exited, 0);
+  assert.deepEqual(roleArtifact.provenanceFindings(root).findings, []);
+});
+
 test('a forged catalogue is an authority finding, not unreadable', () => {
   const root = project();
   pinned(root);
