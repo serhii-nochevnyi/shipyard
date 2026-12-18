@@ -96,3 +96,14 @@ for (const bytes of [65536, 65537, 97410, 98960]) test('Gate 2 checks executor d
     assert.equal(fs.existsSync(path.join(f.root, '.planning/graph/tickets.json')), false);
   }
 });
+
+test('Gate 2 warns about a title that publication would refuse, until the ticket has a pull request', (t) => {
+  const f = setup(t);
+  const file = path.join(f.root, '.planning/phases/01-widgets/01-01-PLAN.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"Add widget T-01-01"', '"Cover REQ-283 per ADR-054"'));
+  const warned = validate(f);
+  assert.equal(warned.result.status, 0, warned.output);
+  assert.match(warned.output, /T-01-01: title will be refused at publication.*REQ-283.*ADR-054|T-01-01: title will be refused at publication.*ADR-054.*REQ-283/);
+  f.write('.planning/graph/delivery-state.json', JSON.stringify({ 'T-01-01': { status: 'merged' } }));
+  assert.doesNotMatch(validate(f).output, /T-01-01: title will be refused/);
+});

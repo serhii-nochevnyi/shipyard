@@ -144,14 +144,18 @@ test('a dirty tracked tickets.json is the operator\'s own edit: the hint never u
   );
 });
 
-test('a dirty tracked source file refuses, naming status', () => {
-  const f = fixture();
+test('a dirty tracked source file does not stop a round that pins it; dirty planning does, naming status', () => {
+  const f = fixture({ trackGraph: true });
   fs.writeFileSync(path.join(f.wt, 'src.txt'), 'dirty\n');
-  assert.throws(
-    () => pre.preflight({ worktree: f.wt, base: 'main', graphDir: f.graphDir, run: noopRun }),
-    (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes(`git -C ${f.wt} status`)
-      && error.message.includes('src.txt'),
-  );
+  const run = () => pre.preflight({ worktree: f.wt, base: 'main', graphDir: f.graphDir, run: noopRun, ...pin });
+  let pin = {};
+  assert.throws(run, (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes('src.txt'));
+  pin = { keepLocal: true };
+  run();
+  assert.strictEqual(fs.readFileSync(path.join(f.wt, 'src.txt'), 'utf8'), 'dirty\n');
+  fs.writeFileSync(path.join(f.graphDir, 'tickets.json'), '{"edited":1}');
+  assert.throws(run, (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes(`git -C ${f.wt} status`)
+    && !error.message.includes('src.txt'));
 });
 
 test('a state-sync failure refuses, naming the command to run', () => {

@@ -114,7 +114,8 @@ waiting         ci       — checks still running (NOT a fixpoint, NOT a reason 
                 merge (human)/checkpoint — a human's move (fixpoint-compatible): an
                            unanswered `human_checkpoint`, a certified draft where no
                            check ran, or `CHANGES_REQUESTED` with ZERO unresolved
-                           threads (`wait-human`)
+                           threads (`wait-human`; a bot's own verdict is first
+                           asked for again with `rerequest`)
 parked          blocked  — deps unsatisfied, or parked by this run
 ```
 
@@ -193,7 +194,7 @@ CodeRabbit, Copilot — tens of minutes of waiting). They are split:
 
 ```text
 main loop   execute / publish  — worktrees, executors, new PRs, the cascade
-SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / merge
+SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / rerequest / merge
             / wait-ci / wait-parent / wait-human — everything about an OPEN PR,
             until it is merged into the epic, parked, or handed to a human
 ```
@@ -1110,7 +1111,7 @@ point reads the WHOLE round from the front, one repository at a time. Before
 launching it runs the sentinel preflight (`sentinel-preflight.cjs`'s
 `preflightRound`, never invoked by hand) over every guarded PR: fetch and
 fast-forward each PR's base in the checkout that owns it, then re-run
-`state-sync.cjs`. A failed fetch, a diverged base or a worktree with tracked changes
+`state-sync.cjs`. A failed fetch, a diverged base or a worktree with tracked `.planning` changes
 (`state-sync.cjs` output is untracked runtime state and commits nothing) is a REFUSAL from `launch` itself, reported VERBATIM
 with the exact command it names; nothing is launched over it. On success `launch`
 returns `{dispatch_id, ticket, role, runtime, log, result}` and the guard runs

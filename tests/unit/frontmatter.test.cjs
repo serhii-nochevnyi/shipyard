@@ -192,6 +192,11 @@ test('a GSD <success_criteria> block yields its list items without any heading',
   assert.deepStrictEqual(planAcceptanceCriteria(plan), ['- [ ] signs the envelope', '* keeps the audit', '3. returns 201']);
 });
 
+test('a wrapped criterion keeps its continuation lines', () => {
+  assert.deepStrictEqual(planAcceptanceCriteria('## Acceptance criteria\n- refuses a login\n  after three failures\n- logs it\n'),
+    ['- refuses a login after three failures', '- logs it']);
+});
+
 test('a prose-only or missing criteria block yields no criteria', () => {
   assert.deepStrictEqual(planAcceptanceCriteria('<success_criteria>\nAll measurable.\n</success_criteria>\n'), []);
   assert.deepStrictEqual(planAcceptanceCriteria('## Goal\n- ship\n'), []);

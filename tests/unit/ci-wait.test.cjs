@@ -1647,7 +1647,7 @@ else if (operation === 'pr checks') checks();
 else if (operation === 'repo view') write('{"owner":{"login":"acme"},"name":"widgets"}');
 else if (args[1]?.endsWith('/pulls/101')) write(JSON.stringify({ state: 'open', head: { sha: 'e'.repeat(40) } }));
 else if (args[1]?.endsWith('/branches')) write('main\\nticket/a\\n' + (fs.existsSync(${JSON.stringify(foreign)}) ? 'ticket/b\\n' : ''));
-else if (args[1]?.includes('/compare/')) write('0');
+else if (args[1]?.includes('/compare/')) write(args[1].includes('...ticket/b') ? '1' : '0');
 else if (args[1]?.endsWith('/reviews')) write('[]');
 else process.exit(1);
 `, { mode: 0o755 });

@@ -651,7 +651,7 @@ test('drift preflight accepts a parent merged into main only once the board prov
     fs.rmSync(path.join(fixture.worktree, '.shipyard-drift-evidence.md'), { force: true });
     assert.throws(() => host.run('drift-gate', driftArgs(fixture, parentBranch)), /base differs from the canonical graph/);
     retireEpicForChild(fixture, { epic_retired: null });
-    assert.throws(() => host.run('drift-gate', driftArgs(fixture, 'main')), /outside a proven retired epic/);
+    assert.throws(() => host.run('drift-gate', driftArgs(fixture, 'main')), /does not match its merged primary parent/);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }

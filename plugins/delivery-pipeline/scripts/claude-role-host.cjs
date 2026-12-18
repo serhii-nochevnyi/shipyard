@@ -161,7 +161,7 @@ function git(options, root, args, maxBuffer, preserveWhitespace = false) {
   return command(options, 'git', ['-C', root, ...args], root, maxBuffer, preserveWhitespace);
 }
 
-function canonicalWorktree(options, value, aggregate = false, sealedArchives = false, repo = null) {
+function canonicalWorktree(options, value, aggregate = false, sealedArchives = false, repo = null, keepLocal = false) {
   let worktree;
   try { worktree = fs.realpathSync(value); } catch { reject('worktree does not exist'); }
   if (git(options, worktree, ['rev-parse', '--show-toplevel']) !== worktree) {
@@ -178,7 +178,13 @@ function canonicalWorktree(options, value, aggregate = false, sealedArchives = f
   if (!status.ok) reject('worktree status exceeded the 64 MiB limit', status.code);
   const entries = sealedArchives ? status.entries.filter(entry => entry.status !== '??'
     || !archivePins.some(pin => pin.path === entry.path)) : status.entries;
-  if (entries.length) reject('worktree has local changes before role dispatch');
+  // @contract: a sentinel round runs beside a person's local edits; they are pinned here and must not change.
+  const inherited = new Map(keepLocal ? entries.filter(entry => entry.status === '??' || !entry.path.startsWith('.planning/'))
+    .map(({ path: file }) => [file, fingerprint(path.join(worktree, file))]) : []);
+  const blocking = entries.filter(entry => !inherited.has(entry.path));
+  if (blocking.length) {
+    reject(`worktree has local changes before role dispatch in ${worktree}: ${blocking.slice(0, 8).map(entry => entry.path).join(', ')}`);
+  }
   const scratchDigests = new Map();
   for (const name of SCRATCH_FILES) {
     const file = path.join(worktree, name);
@@ -196,7 +202,7 @@ function canonicalWorktree(options, value, aggregate = false, sealedArchives = f
   const head = git(options, worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
   const headTree = git(options, worktree, ['rev-parse', '--verify', 'HEAD^{tree}']);
   const branch = git(options, worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  return Object.freeze({ worktree, projectRoot, commonPath, head, headTree, branch, scratchDigests, archivePins, planningReference });
+  return Object.freeze({ worktree, projectRoot, commonPath, head, headTree, branch, scratchDigests, inherited, archivePins, planningReference });
 }
 
 function graphDirectory(options, projectRoot) {
@@ -724,15 +730,31 @@ function integrationBase(options, request, canonical, graph) {
     sources: sourceReferences(canonical.projectRoot, graph, selection.rows) };
 }
 
-function assertMergesIncluded(options, worktree, head, ticketSet, livePullRequests) {
+function assertMergesIncluded(options, worktree, head, ticketSet, livePullRequests, repo) {
   const included = (oid, tip) => {
     try { git(options, worktree, ['merge-base', '--is-ancestor', oid, tip]); return true; } catch { return false; }
   };
+  const landedEpics = new Map();
+  // @contract: a squashed epic carries a member when its head holds that merge and its landing is in this head.
+  const landedThroughEpic = (base, merge) => {
+    if (!landedEpics.has(base)) {
+      const prs = listPullRequests(options, worktree, base, repo, 'closed');
+      landedEpics.set(base, (Array.isArray(prs) ? prs : []).filter(pr => object(pr) && pr.headRefName === base
+        && pr.mergedAt && pr.mergeCommit?.oid && included(pr.mergeCommit.oid, head)));
+    }
+    return landedEpics.get(base).some(pr => {
+      if (!included(pr.headRefOid, pr.headRefOid)) {
+        git(options, worktree, ['fetch', '--no-tags', '--no-write-fetch-head', 'origin', `refs/pull/${pr.number}/head`]);
+      }
+      return included(merge, pr.headRefOid);
+    });
+  };
   const covered = (member, seen = new Set()) => {
     const merge = livePullRequests.find(live => live.number === member.pr).mergeCommit.oid;
+    if (included(merge, head)) return true;
     const parent = ticketSet.find(item => item.branch === member.base);
-    return included(merge, head) || (!!parent && !seen.has(member.id) && included(merge, parent.head)
-      && covered(parent, new Set([...seen, member.id])));
+    if (!parent) return landedThroughEpic(member.base, merge);
+    return !seen.has(member.id) && included(merge, parent.head) && covered(parent, new Set([...seen, member.id]));
   };
   for (const member of ticketSet)
     if (!covered(member)) reject(`merged PR ${member.pr} is not included in the integrator worktree`);
@@ -743,7 +765,8 @@ function prepareIntegrator(options, request, canonical, graph) {
   const { selection, defaultBase, defaultOid, defaultBaseTree, sources } = integrationBase(options, request, canonical, graph);
   const { phase, phaseNumber } = selection;
   const { ticketSet, livePullRequests } = collectIntegrationMembers(options, canonical, graph, selection);
-  assertMergesIncluded(options, canonical.worktree, canonical.head, ticketSet, livePullRequests);
+  assertMergesIncluded(options, canonical.worktree, canonical.head, ticketSet, livePullRequests,
+    selection.rows[0].row.repo || null);
   const ticketSetDigest = sha(JSON.stringify(ticketSet));
   const subject = buildSubject('integrator', { phase, repository: canonical.commonPath, tickets: ticketSetDigest });
   const mergeBase = git(options, canonical.worktree, ['merge-base', defaultBase, canonical.head]);
@@ -808,7 +831,8 @@ function sentinelPreflightRound(options, canonical, graph, selection) {
   }
   if (!prs.length) return Object.freeze({});
   const run = typeof options.preflightRound === 'function' ? options.preflightRound : preflightRound;
-  const round = run({ projectWorktree: canonical.worktree, graphDir: graph.directory, prs, run: options.stateSyncRun });
+  const round = run({ projectWorktree: canonical.worktree, graphDir: graph.directory, prs, keepLocal: true,
+    run: options.stateSyncRun });
   if (!object(round) || !Array.isArray(round.repos)) reject('sentinel preflight returned an invalid round result');
   const roots = {};
   for (const entry of round.repos) {
@@ -981,8 +1005,12 @@ function buildPacket(canonical, role, subject, sources, plan, roleContext) {
   validateContextPacket(packet, { root: canonical.projectRoot, role, subject,
     sourceRevision: canonical.head, policyHash: policy.POLICY_HASH });
   if (packet.accounting.overflow === true) {
+    const size = value => Math.ceil(Buffer.byteLength(JSON.stringify(value) || '') / 4);
+    const largest = [...Object.entries(packet.role_context || {}).map(([name, value]) => [`role_context.${name}`, size(value)]),
+      ...packet.required_refs.map(ref => [ref.path, size(ref)])].sort((a, b) => b[1] - a[1]).slice(0, 5);
     reject(`${role} context packet is ${packet.accounting.estimated_tokens} tokens, over its bound of `
-      + `${packet.accounting.soft_ceiling}; remedy: ${packetRemedy(role)}`, 'CONTEXT_PACKET_OVER_BOUND');
+      + `${packet.accounting.soft_ceiling}; largest parts: ${largest.map(([name, tokens]) => `${name} ${tokens}`).join(', ')}; `
+      + `remedy: ${packetRemedy(role)}`, 'CONTEXT_PACKET_OVER_BOUND');
   }
   return (role === 'arch-review' || role === 'code-review') && packet.role_context?.focused
     ? decodeUniqueContent(encodeUniqueContent(packet)) : packet;
@@ -1061,7 +1089,8 @@ function estimatePromptTokens(role, packet, plan, pr, reference, readOnlySmoke =
 
 function prepareInvocation(options, request) {
   const canonical = canonicalWorktree(options, request.worktree, request.role === 'arch-review' && !!request.phase,
-    request.role === 'code-review' || request.role === 'integrator' || options.epicAdmission?.kind === 'guard', request.repo);
+    request.role === 'code-review' || request.role === 'integrator' || options.epicAdmission?.kind === 'guard', request.repo,
+    request.role === 'pr-sentinel' && options.epicAdmission?.kind !== 'guard');
   const graph = graphData(options, canonical.projectRoot);
   const rows = request.role === 'arch-review' && options.epicAdmission
     ? [{ id: options.epicAdmission.ticket, row: rowFor(graph, options.epicAdmission.ticket) }]
@@ -1097,7 +1126,7 @@ function resultFrom(output) {
 const FINDING_TICKET_SCHEMA = Object.freeze({ type: ['string', 'null'] });
 
 const SENTINEL_DUTIES = Object.freeze(['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-  'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke']);
+  'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke']);
 
 function SENTINEL_DUTY_SCHEMA(kind) {
   return {
@@ -1438,8 +1467,14 @@ function assertEvidenceOnlyChanges(options, prepared, graphBaseline) {
       } catch { return true; }
     }
     const absolute = path.resolve(prepared.canonical.worktree, file);
-    return !graphBaseline.has(absolute) && !absolute.startsWith(path.resolve(prepared.graph.directory) + path.sep);
+    if (graphBaseline.has(absolute) || absolute.startsWith(path.resolve(prepared.graph.directory) + path.sep)) return false;
+    return !prepared.canonical.inherited?.has(file) || fingerprint(absolute) !== prepared.canonical.inherited.get(file);
   });
+  for (const [file, digest] of prepared.canonical.inherited || []) {
+    const absolute = path.join(prepared.canonical.worktree, file);
+    if (!graphBaseline.has(absolute) && !absolute.startsWith(path.resolve(prepared.graph.directory) + path.sep)
+        && !unexpected.includes(file) && fingerprint(absolute) !== digest) unexpected.push(file);
+  }
   unexpected.push(...graphStateChanges(prepared, graphBaseline));
   let identity = null;
   try { identity = repositoryIdentity(prepared.canonical.worktree); } catch {}

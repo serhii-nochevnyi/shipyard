@@ -10,7 +10,7 @@ const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodex
   require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
 const { repoRootOf, resolveBaseRef, resolveOriginRef } = require('./graph-dir.cjs');
-const { resolveTicketBase, mergedParentBase, retiredEpicBase, rootTicketBase } = require('./ticket-base.cjs');
+const { liveTicketBase, mergedParentBase, retiredEpicBase, rootTicketBase } = require('./ticket-base.cjs');
 const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
 const codeReviewContext = require('./codex-code-review-context.cjs');
@@ -248,7 +248,7 @@ function ordinaryBaseRef(worktree, file, ticket, snapshot, board) {
   }
   let base;
   try {
-    base = resolveTicketBase({ ticket, requestedBase: snapshot.row.pr_base,
+    base = liveTicketBase({ ticket, worktree, requestedBase: snapshot.row.pr_base,
       graph: { tickets: snapshot.tickets }, state: board, graphDir: path.dirname(file) });
   } catch (error) {
     if (error.code === 'BOARD_MISMATCH'
@@ -4794,6 +4794,13 @@ function createCodexDeliveryHost(options = {}) {
       const committing = ['executor', 'ci-fix'].includes(request.role);
       const preparedBase = repairPrepared || (committing ? executorPreflight(options, scope, context.plan_sha256,
         ciPrepared && { options, selector: ciSelector, subject: ciPrepared }) : null);
+      if (request.role === 'executor') {
+        const { worktree, ticket } = preparedBase.commit;
+        try { git(worktree, ['merge-base', '--is-ancestor', preparedBase.baseRef, 'HEAD']); } catch {
+          fail('BASE_MISMATCH', `worktree ${worktree} does not contain its live base ${preparedBase.baseRef}; merge it before launch: `
+            + `node ${path.join(__dirname, 'base-merge.cjs')} ${ticket} --worktree ${worktree} --base ${preparedBase.baseRef.replace(/^(?:refs\/remotes\/)?origin\//, '')} (without an open PR: git -C ${worktree} merge ${preparedBase.baseRef})`);
+        }
+      }
       if (request.role === 'executor') roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: preparedBase.commit.worktree, newAttempt: true });
       const prepared = ciPrepared ? Object.freeze({ ...preparedBase, expectedRole: 'ci-fix', ciSubject: { selector: ciSelector, prepared: ciPrepared } }) : preparedBase;
       if (committing) {

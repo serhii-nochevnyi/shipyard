@@ -204,7 +204,8 @@ test('product diff excludes development artifacts while complete plans stay in t
     f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
     const v = f.prepare(), packet = v.prepared.packet.role_context;
     assert.deepEqual(packet.change_metadata.changes.flatMap(change => change.paths), ['src/reviewed.txt']);
-    assert.ok(packet.plan_acceptance[0].content.includes('Acceptance criteria'));
+    assert.ok(packet.plan_acceptance[0].acceptance.length);
+    assert.equal(packet.plan_acceptance[0].content, undefined);
   } finally { f.cleanup(); }
 });
 
@@ -702,7 +703,7 @@ test('aggregate Codex review stays within the launch bound with a large unrelate
     assert.deepEqual(packet.logical_source_obligations, [{ path: f.row.plan, source_revision: head,
       sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' }]);
     assert.equal(packet.required_refs[0].content, plan);
-    assert.equal(packet.role_context.plan_acceptance[0].content, plan);
+    assert.equal(packet.role_context.plan_acceptance[0].path, f.row.plan);
     assert.deepEqual(packet.role_context.ticket_set.map(({ id }) => id), Object.keys(f.graph.tickets));
     assert.equal(packet.role_context.focused.ticket_set_digest, value.prepared.binding.membership);
     assert.equal(packet.role_context.focused.head, head);

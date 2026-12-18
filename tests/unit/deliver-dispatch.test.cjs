@@ -2847,6 +2847,10 @@ for (const tracked of [true, false]) {
       model.pulls.push({ number: 8, state: 'open', draft: true, title: 'Fork contribution', body: '',
         head: { ref: f.epicA, sha: f.head, repo: { full_name: 'fork/demo' } },
         base: { ref: 'main', sha: model.refs.main, repo: { full_name: f.repo } } });
+      model.pulls.push({ number: 9, state: 'closed', draft: false, title: 'An earlier landing', body: '',
+        merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: model.refs.main,
+        head: { ref: f.epicA, sha: 'e'.repeat(40), repo: { full_name: f.repo } },
+        base: { ref: 'main', sha: model.refs.main, repo: { full_name: f.repo } } });
       writeJson(f.env.AGGREGATE_MODEL, model);
       const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
       const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));

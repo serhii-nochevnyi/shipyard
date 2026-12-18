@@ -602,6 +602,11 @@ impossible merge every tick never finishes its watch.
 **`wait-ci`** — nothing to do on this PR. It is not a fixpoint, and it is not
 yours to sit on either: hand it back per step 4 above.
 
+**`rerequest`** — `CHANGES_REQUESTED` stands with ZERO unresolved threads and only
+bots hold it. Run `sentinel.cjs act <T> --action rerequest` once; the script allows one
+request per head. `duty` then answers `wait-human`; park it as usual. The park lifts by
+itself when the bot changes its verdict, and the rest of the stack goes on meanwhile.
+
 **`wait-human`** — `CHANGES_REQUESTED` stands with ZERO unresolved threads. A
 fixer has nothing to service — every thread is closed, and the verdict is lifted
 neither by resolving them nor by pushing — so a reviewer must re-review or

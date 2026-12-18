@@ -63,6 +63,7 @@ if (args[0] === 'pr' && args[1] === 'list') {
   if (endpoint.endsWith('/branches')) emit((fixture.branches || []).join('\\n') + '\\n');
   else if (endpoint.includes('/compare/')) {
     const key = endpoint.split('/compare/')[1];
+    if (key === fixture.failComparison) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
     emit(String((fixture.comparisons || {})[key] ?? 0) + '\\n');
   } else if (/\\/pulls\\/\\d+\\/reviews$/.test(endpoint)) {
     const number = Number(endpoint.match(/\\/pulls\\/(\\d+)\\/reviews$/)[1]);
@@ -479,7 +480,8 @@ test('a renamed live PR supplies its observed head for a non-primary cascade', (
       [child]: ticket({ branch: 'ticket/T-43-03-child', pr_base: primaryBranch,
         primary_parent: primary, depends_on: [primary, TICKET] }),
     },
-    responses: { open: [pr(301, 'OPEN')], branches: ['main', EPIC, BRANCH, primaryBranch] },
+    responses: { open: [pr(301, 'OPEN')], branches: ['main', EPIC, BRANCH, primaryBranch],
+      comparisons: { [`main...${EPIC}`]: 0, [`${EPIC}...${primaryBranch}`]: 1 } },
   });
   try {
     const result = run(f);
@@ -1052,6 +1054,51 @@ test('a merged parent inside a still-open epic keeps its child on the epic', () 
     assert.equal(boardBase(f), EPIC);
     assert.equal(reviewBase(f, EPIC).base, `origin/${EPIC}`);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('an epic branch re-cut after its landing is live again and keeps its tickets on the epic', () => {
+  for (const [status, base] of [['ahead', EPIC], ['identical', EPIC], ['diverged', 'main']]) {
+    const f = retiredEpicFixture();
+    const responses = JSON.parse(fs.readFileSync(f.responseFile, 'utf8'));
+    responses.comparisons[`${EPIC_MERGE_SHA}...${EPIC}`] = status;
+    fs.writeFileSync(f.responseFile, JSON.stringify(responses));
+    try {
+      const result = run(f);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(state(f)[CHILD].base, base, status);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('an unreadable re-cut check keeps a proven retirement and otherwise holds the epic tickets', () => {
+  const edit = (f, change) => {
+    const responses = JSON.parse(fs.readFileSync(f.responseFile, 'utf8'));
+    change(responses);
+    fs.writeFileSync(f.responseFile, JSON.stringify(responses));
+  };
+  for (const proven of [true, false]) {
+    const f = retiredEpicFixture();
+    try {
+      edit(f, (r) => { r.open = []; r.review = []; r.branches = ['main', EPIC, BRANCH]; r.comparisons[`${EPIC_MERGE_SHA}...${EPIC}`] = 'diverged'; });
+      if (proven) assert.equal(run(f).status, 0);
+      edit(f, (r) => { r.failComparison = `${EPIC_MERGE_SHA}...${EPIC}`; });
+      const result = run(f);
+      assert.equal(result.status, 0, result.stderr);
+      const row = state(f)[CHILD];
+      assert.deepEqual([row.base, row.ready], proven ? ['main', true] : [EPIC, false], JSON.stringify(row));
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('a pushed branch without commits of its own leaves the ticket pending', () => {
+  for (const [ahead, status] of [[0, 'pending'], [2, 'branched']]) {
+    const f = fixture({ ticket: { pr_base: EPIC }, responses: { comparisons: { [`main...${EPIC}`]: 0, [`${EPIC}...${BRANCH}`]: ahead } } });
+    try {
+      const result = run(f);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(state(f)[TICKET].status, status);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
 });
 
 test('a verified merged epic moves the retargeted child to main for every consumer, and repeated syncs keep it', () => {

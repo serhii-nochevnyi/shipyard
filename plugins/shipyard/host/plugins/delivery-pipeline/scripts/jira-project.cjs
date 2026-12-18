@@ -110,6 +110,12 @@ function laterStatuses(map, to) {
   return [...new Set(later.flatMap((status) => (Object.prototype.hasOwnProperty.call(map, status) ? targetsOf(map[status]) : [])))];
 }
 
+// @contract: names a card may pass through on its way; the tracker workflow decides which are offered.
+function stepStatuses(map, to) {
+  return TICKET_STATUSES.slice(0, TICKET_STATUSES.indexOf(to))
+    .map((status) => targetsOf(map[status] ?? DEFAULT_TRANSITIONS[status] ?? '')).filter((names) => names.length);
+}
+
 function matchTarget(item, status) {
   const wanted = String(status === undefined || status === null ? '' : status).trim().toLowerCase();
   if (!wanted) return null;
@@ -600,6 +606,7 @@ function planItems(dir = GRAPH_DIR) {
       target_status: targets[0],
       target_statuses: targets,
       later_statuses: laterStatuses(map, e.to),
+      step_statuses: stepStatuses(map, e.to),
       ts: e.ts || null,
     };
     if (unreachableSuppressed(item, store)) continue;
