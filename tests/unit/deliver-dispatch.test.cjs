@@ -1654,7 +1654,7 @@ for (const landed of [false, true]) {
       fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });\n`);
       fs.writeFileSync(ssh, '#!/bin/sh\nexec git upload-pack "$T5507_TEST_ORIGIN"\n', { mode: 0o755 });
       const env = {
-        NODE_OPTIONS: '--require=' + preload, GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin,
+        NODE_OPTIONS: '--require=' + preload, GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin,
         SHIPYARD_EPIC_BINDING: JSON.stringify(owner.binding), SHIPYARD_WORKTREE_ROOT: worktrees,
         SHIPYARD_CAPACITY_STORE: path.join(area, 'capacity'), SHIPYARD_CAPACITY_PROVIDER: 'openai',
         SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',

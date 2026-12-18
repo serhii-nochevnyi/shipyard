@@ -3450,7 +3450,7 @@ async function prepareNativeFixture(tmp, runtime, landing, {
   ].join('\n'), { mode: 0o700 });
   const env = {
     ...process.env, PATH: tmp + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
-    GIT_SSH: offlineSsh, GIT_SSH_VARIANT: 'ssh', T5511_ORIGIN: remote, SHIPYARD_WORKTREE_ROOT: worktrees,
+    GIT_SSH_COMMAND: offlineSsh, GIT_SSH_VARIANT: 'ssh', T5511_ORIGIN: remote, SHIPYARD_WORKTREE_ROOT: worktrees,
     SHIPYARD_GRAPH_DIR: graphDir, SHIPYARD_EPIC_BINDING: JSON.stringify(binding),
     SHIPYARD_RUNTIME: runtime,
     SHIPYARD_CAPACITY_STORE: path.join(tmp, 'capacity'), SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',

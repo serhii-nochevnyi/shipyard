@@ -285,7 +285,7 @@ function fixture(t, tracked, {
     PATH: [bin, path.dirname(process.execPath), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
     LANG: 'C', HOME: area, TMPDIR: area,
     GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'file:ssh',
-    GIT_TERMINAL_PROMPT: '0', GIT_SSH_VARIANT: 'ssh', GIT_SSH: path.join(bin, 'offline-ssh'),
+    GIT_TERMINAL_PROMPT: '0', GIT_SSH_VARIANT: 'ssh', GIT_SSH_COMMAND: path.join(bin, 'offline-ssh'),
     [AREA]: area, NODE_OPTIONS: '--require=' + preload,
     SHIPYARD_RUNTIME: runtime, SHIPYARD_GRAPH_DIR: foreignGraph,
     SHIPYARD_WORKTREE_ROOT: path.join(area, 'worktrees'),
@@ -325,7 +325,7 @@ function fixture(t, tracked, {
     '',
   ].join('\n'));
   write(path.join(bin, 'gh'), '#!' + process.execPath + '\n(' + fakeGh.toString() + ')();\n', 0o755);
-  write(env.GIT_SSH, [
+  write(env.GIT_SSH_COMMAND, [
     '#!/bin/sh', 'for last do :; done',
     'case "$last" in',
     'git-upload-pack*) exec git upload-pack "$SHIPYARD_PILOT_DIR/remote.git" ;;',
