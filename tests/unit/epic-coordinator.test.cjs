@@ -1785,6 +1785,37 @@ if (require.main === module) {
     assert.deepEqual(resumed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
   });
 
+  for (const [change, mutate] of [
+    ['amended', fx => git(fx.worktree, 'commit', '--amend', '--allow-empty', '-m', 'amended after retirement')],
+    ['reset to its parent', fx => git(fx.worktree, 'reset', '--hard', 'HEAD~1')],
+    ['detached', fx => git(fx.worktree, 'checkout', '--detach')],
+  ]) {
+    test('a retired checkout ' + change + ' before its relaunch holds only that member instead of wedging the epic', async t => {
+      const fx = staleRetirement(t);
+      await fx.observe();
+      assert.ok(fx.retirements()[fx.claim]);
+      mutate(fx);
+      const { held, snapshot } = await fx.observe();
+      assert.equal(held, null, JSON.stringify(held));
+      assert.deepEqual(snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.other]]);
+      fx.candidates.ids = [fx.ticket];
+      const alone = await fx.observe();
+      assert.deepEqual([alone.held?.reason, alone.held?.ticket], ['stale_attempt_retirement_refused', fx.ticket]);
+    });
+  }
+
+  test('a retired checkout whose worktree is already archived and branch renamed is released for the relaunch', async t => {
+    const fx = staleRetirement(t);
+    await fx.observe();
+    const record = fx.retirements()[fx.claim];
+    git(fx.f.root, 'worktree', 'move', fx.worktree, path.join(path.dirname(fx.worktree), fx.ticket + '.stale-' + record.head.slice(0, 12)));
+    const moved = await fx.observe();
+    assert.deepEqual(moved.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+    git(fx.f.root, 'branch', '-m', fx.declared.branch, record.archive);
+    const renamed = await fx.observe();
+    assert.deepEqual(renamed.snapshot.eligible.map(({ action }) => [action.kind, action.ticket]), [['launch_successor', fx.ticket]]);
+  });
+
   test('approval monitor pauses on unreadable approval, fetches a missing integration commit and withdraws on denial', () => {
     let clock = 0, response = null;
     const fetched = [];

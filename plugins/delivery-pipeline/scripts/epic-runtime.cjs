@@ -667,7 +667,8 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     { ...context, grant: context.grant?.digest === grant.digest ? context.grant : null });
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
-  const retired = () => owner().checkpoint?.recovery?.retired_attempts || {};
+  const retired = () => Object.fromEntries(Object.entries(owner().checkpoint?.recovery?.retired_attempts || {})
+    .filter(([, record]) => typeof record?.ticket === 'string' && OID.test(record.head || '')));
   const remote = seams.readRemote || liveRemote;
   const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
@@ -1436,15 +1437,19 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
   }
 
   function retiredCheckoutHeld(ticket, context) {
+    const held = () => hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout', { ticket });
     for (const record of Object.values(retired())) {
-      if (record?.ticket !== ticket || !fs.existsSync(record.worktree || '')) continue;
-      const git = args => publisherStep('git', args, record.worktree, context).trimEnd();
-      let lineage;
-      try { lineage = git(['symbolic-ref', 'HEAD']) === record.branch && git(['merge-base', '--is-ancestor', record.head, 'HEAD']) === ''; }
-      catch { lineage = false; }
-      if (lineage && cleanHead(record.worktree, record.branch, context) !== record.head) {
-        return hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout', { ticket });
-      }
+      if (record?.ticket !== ticket || !OID.test(record.head || '')) continue;
+      const git = args => publisherStep('git', args, info.root, context).trimEnd();
+      const ref = name => { try { return git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + name + '^{commit}']); } catch (error) { if (error.status === 1) return null; throw error; } };
+      // @invariant: Hold what the guarded create would refuse; a refusal after the reservation wedges the epic.
+      if (ref(record.archive) !== null) continue;
+      const branch = record.branch.replace(/^refs\/heads\//, '');
+      const tip = ref(branch);
+      const archiveDir = path.join(path.dirname(record.worktree), ticket + '.stale-' + record.head.slice(0, 12));
+      if (fs.existsSync(record.worktree)) {
+        if (fs.existsSync(archiveDir) || cleanHead(record.worktree, record.branch, context) !== record.head) return held();
+      } else if (tip !== null && tip !== record.head) return held();
     }
     return null;
   }
