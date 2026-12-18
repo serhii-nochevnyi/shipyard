@@ -10,6 +10,7 @@ const { isGreen } = require('./check-state.cjs');
 const { baseMoved } = require('./front.cjs');
 const { parseSubject, phaseBinding } = require('./architecture-target.cjs');
 const { EVENTS_FILE } = require('./run-waker.cjs');
+const { isScratch } = require('./conveyor-scratch.cjs');
 
 const SHA = /^[a-f0-9]{64}$/;
 const OID = /^[a-f0-9]{40}$/;
@@ -666,6 +667,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     { ...context, grant: context.grant?.digest === grant.digest ? context.grant : null });
   const owner = controller.read;
   const attempts = () => owner().checkpoint?.recovery?.admission?.attempts || {};
+  const retired = () => owner().checkpoint?.recovery?.retired_attempts || {};
   const remote = seams.readRemote || liveRemote;
   const readPr = (action, context) => readLivePr(info, action, context.deadline, remote);
   let selectedView, selectedAnchor;
@@ -1306,8 +1308,10 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
 
   function publicationCandidate(ticket, context) {
     const sources = [];
+    const retiredIds = retired();
     for (const candidate of Object.values(attempts())) {
-      if (candidate.kind !== 'successor' || candidate.ticket !== ticket || candidate.dispatched !== 'linked') continue;
+      if (candidate.kind !== 'successor' || candidate.ticket !== ticket || candidate.dispatched !== 'linked'
+          || Object.hasOwn(retiredIds, candidate.attempt)) continue;
       let committed;
       try { committed = publishDispatch(candidate, 'publish-' + candidate.attempt, context); }
       catch { committed = null; }
@@ -1367,6 +1371,82 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     }
     if (declared.primary_parent && entry.base.base === declared.epic) requireUnchangedHandoff(entry, action, context);
     return { entry, action, artifact: validated };
+  }
+
+  function remoteTip(name, context) {
+    try {
+      const branch = remote(info, 'branches/' + encodeURIComponent(name), context.deadline);
+      return branch?.name === name && OID.test(branch.commit?.sha || '') ? branch.commit.sha : undefined;
+    } catch (error) {
+      return /\bHTTP 404\b/.test(String(error.stderr || '') + ' ' + error.message) ? null : undefined;
+    }
+  }
+
+  function cleanHead(worktree, branch, context) {
+    const git = args => publisherStep('git', args, worktree, context).trimEnd();
+    try {
+      if (fs.realpathSync(worktree) !== worktree) return null;
+      const [top, common, head] = git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', 'HEAD^{commit}']).split('\n');
+      if (top !== worktree || fs.realpathSync(common) !== info.common || git(['symbolic-ref', 'HEAD']) !== branch
+          || !OID.test(head || '')) return null;
+      const status = git(['status', '--porcelain=v1', '-z', '--untracked-files=all']).split('\0').filter(Boolean);
+      return status.every(row => row.startsWith('?? ') && isScratch(row.slice(3))) ? head : null;
+    } catch { return null; }
+  }
+
+  function retireStale(ticket, context) {
+    const row = selectedView.state[ticket];
+    const declared = info.tickets[ticket];
+    const committed = Object.values(attempts()).filter(item => committedSuccessor(item, ticket) && !Object.hasOwn(retired(), item.attempt));
+    const epoch = Math.max(-1, ...committed.map(item => item.epoch));
+    const latest = committed.filter(item => item.epoch === epoch);
+    const [entry] = latest;
+    if (latest.length !== 1 || !Number.isSafeInteger(epoch) || epoch < 0 || epoch > context.binding.epoch
+        || row?.status !== 'pending' || row.pr || row.pr_binding || row.branch !== declared.branch
+        || !row.base || !OID.test(row.base_oid || '') || entry.branch !== 'refs/heads/' + declared.branch
+        || entry.repository !== 'github:' + info.repository || entry.checkout?.common !== info.common
+        || !path.isAbsolute(entry.worktree || '') || !OID.test(entry.base?.oid || '') || !entry.base.base) return null;
+    const publication = controller.readEffect('publish-' + entry.attempt);
+    if (publication?.local || publication?.claim || row.base === entry.base.base && row.base_oid === entry.base.oid) return null;
+    const live = remoteTip(row.base, context);
+    const moved = row.base !== entry.base.base || (row.base_oid !== entry.base.oid && live !== entry.base.oid);
+    // @invariant: Only a branch absent from origin is re-cut; a pushed stale branch would need a force-push.
+    if (!live || !moved || remoteTip(declared.branch, context) !== null) return null;
+    const refused = hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout',
+      { ticket, attempt: entry.attempt });
+    const head = cleanHead(entry.worktree, entry.branch, context);
+    if (!head) return refused;
+    const archive = 'archive/' + ticket + '-stale-' + head.slice(0, 12);
+    let archived;
+    try { archived = publisherStep('git', ['rev-parse', '--verify', '--quiet', 'refs/heads/' + archive + '^{commit}'], entry.worktree, context).trimEnd(); }
+    catch (error) { archived = error.status === 1 ? null : undefined; }
+    if (archived !== null || fs.existsSync(path.join(path.dirname(entry.worktree), ticket + '.stale-' + head.slice(0, 12)))) {
+      return refused;
+    }
+    const record = { ticket, branch: entry.branch, worktree: entry.worktree, head, archive, epoch: context.binding.epoch,
+      sealed_base: { base: entry.base.base, oid: entry.base.oid }, live_base: { base: row.base, oid: row.base_oid } };
+    controller.update(context.binding, checkpoint => {
+      if (digest(checkpoint.recovery?.admission?.attempts?.[entry.attempt] ?? null) !== digest(entry)) {
+        throw refusal('scoped_publication', 'stale_attempt_changed', 'refresh_stale_member', { ticket, attempt: entry.attempt });
+      }
+      checkpoint.recovery.retired_attempts ??= {};
+      checkpoint.recovery.retired_attempts[entry.attempt] ??= record;
+    });
+    return null;
+  }
+
+  function retiredCheckoutHeld(ticket, context) {
+    for (const record of Object.values(retired())) {
+      if (record?.ticket !== ticket || !fs.existsSync(record.worktree || '')) continue;
+      const git = args => publisherStep('git', args, record.worktree, context).trimEnd();
+      let lineage;
+      try { lineage = git(['symbolic-ref', 'HEAD']) === record.branch && git(['merge-base', '--is-ancestor', record.head, 'HEAD']) === ''; }
+      catch { lineage = false; }
+      if (lineage && cleanHead(record.worktree, record.branch, context) !== record.head) {
+        return hold('scoped_publication', 'stale_attempt_retirement_refused', 'inspect_stale_member_checkout', { ticket });
+      }
+    }
+    return null;
   }
 
   function publisherStep(file, args, cwd, context) {
@@ -1542,16 +1622,28 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const pending = pendingWork(view, context);
     if (pending) return pending.hold ? { ...base, hold: pending.hold } : { ...base, unresolved: [pending] };
     if (context.intake === false) return base;
+    const unpublished = id => ['pending', 'branched'].includes(view.state[id]?.status) && !view.state[id].pr
+      && !view.state[id].pr_binding && Object.values(attempts()).some(entry => committedSuccessor(entry, id)
+        && !Object.hasOwn(retired(), entry.attempt));
+    let skippedPublication;
+    if (seams.publish && seams.admission?.retiredAttemptVersion === 1) {
+      for (const id of info.members.filter(unpublished)) {
+        let outcome;
+        try { outcome = retireStale(id, context); }
+        catch (error) {
+          if (!error.epicHold) throw error;
+          outcome = error.epicHold;
+        }
+        skippedPublication ??= outcome;
+      }
+    }
     const trackerStatuses = grant.config.delivery_pipeline?.jira_todo_statuses ?? grant.config.pipeline?.jira_todo_statuses;
     const scoped = exact(seams.admission, ['scopedFront'])
       ? await seams.admission.scopedFront({ graphDir }, admissionOptions(info, context)) : null;
     const eligible = [], waits = [];
     const first = (bucket) => (view.front.actionable[bucket] || []).find(id => info.members.includes(id));
-    const unpublished = id => ['pending', 'branched'].includes(view.state[id]?.status) && !view.state[id].pr
-      && !view.state[id].pr_binding && Object.values(attempts()).some(entry => committedSuccessor(entry, id));
     const publishable = [...new Set([...(view.front.actionable.publish || []).filter(id => info.members.includes(id)),
       ...info.members.filter(unpublished)])];
-    let skippedPublication;
     if (publishable.length && !seams.publish) {
       return { ...base, hold: hold('scoped_publication', 'scoped_publication_unavailable', 'qualify_bound_publish_and_journal') };
     }
@@ -1579,7 +1671,12 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     if (scoped?.tracker_candidates?.length || (seams.front?.trackerPolicyEnabled?.(trackerStatuses) && !seams.tracker && first('execute'))) {
       return { ...base, hold: hold('tracker_eligibility', 'tracker_provider_unavailable', 'verify_authenticated_noninteractive_issue_read') };
     }
-    const ticket = scoped?.candidates?.find(id => info.members.includes(id));
+    const ticket = scoped?.candidates?.find(id => {
+      if (!info.members.includes(id)) return false;
+      const held = retiredCheckoutHeld(id, context);
+      skippedPublication ??= held;
+      return !held;
+    });
     if (ticket) {
       if (!seams.executor) return { ...base, hold: hold('native_executor_admission', 'native_executor_admission_unavailable', 'qualify_protected_native_executor_consumer') };
       const state = view.state[ticket], branch = state?.base;
