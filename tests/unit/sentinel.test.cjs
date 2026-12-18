@@ -2037,6 +2037,22 @@ test('zero unresolved threads → wait-human, with the remedy a person can act o
   assert.strictEqual(d.human_count, 1, 'and it is counted as a PR waiting on a human');
 });
 
+test('a bot verdict with no open thread is asked for again once; a human one is never overridden', () => {
+  const head = 'b'.repeat(40);
+  const review = (login, type) => ({ user: { login, type }, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: '2026-10-01T00:00:00Z' });
+  const duty = (root, ...reviews) => JSON.parse(run(root, ['duty', '--json'], { env: crEnv({
+    STUB_HEAD_OID: head, STUB_REVIEW_DECISION: '"CHANGES_REQUESTED"', STUB_REVIEWS: JSON.stringify(reviews) }) }).stdout);
+  const bot = review('coderabbitai[bot]', 'Bot');
+  const root = crRoot();
+  const first = duty(root, bot);
+  assert.strictEqual(first.items[0].action, 'rerequest', first.items[0].why);
+  assert.strictEqual(first.actionable_count, 1);
+  assert.strictEqual(duty(root, bot, review('alice', 'User')).items[0].action, 'wait-human');
+  const journal = path.join(root, '.planning', 'graph', 'delivery-log.jsonl');
+  fs.writeFileSync(journal, JSON.stringify({ ts: '2026-10-02T00:00:00Z', event: 'review_rerequest', ticket: 'T-CR', pr: 9, head }) + '\n');
+  assert.strictEqual(duty(root, bot).items[0].action, 'wait-human');
+});
+
 test('threads that cannot be read are NOT zero threads — review-fix stands', () => {
   // Fail towards the work: an API hiccup must not park a PR on a human.
   const d = JSON.parse(run(crRoot(), ['duty', '--json'], { env: onPath(denyGh()) }).stdout);

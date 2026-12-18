@@ -310,20 +310,28 @@ function parseFrontmatter(text) {
 
 const PLAN_LIST_ITEM = /^(?:[-*]|\d+\.)\s+/;
 
-function planSection(plan, name) {
+function listItems(lines, wrapped) {
+  const items = [];
+  for (const line of lines) {
+    if (PLAN_LIST_ITEM.test(line.trim())) items.push(line.trim());
+    else if (wrapped && items.length && /^\s+\S/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
+  }
+  return items;
+}
+
+function planSection(plan, name, wrapped = false) {
   const lines = String(plan).split(/\r?\n/);
   const start = lines.findIndex((line) => new RegExp(`^#{2,3}\\s+${name}\\s*$`, 'i').test(line.trim()));
   if (start < 0) return [];
   const end = lines.findIndex((line, index) => index > start && /^#{2,3}\s+/.test(line));
-  return lines.slice(start + 1, end < 0 ? lines.length : end).map((line) => line.trim()).filter((line) => PLAN_LIST_ITEM.test(line));
+  return listItems(lines.slice(start + 1, end < 0 ? lines.length : end), wrapped);
 }
 
 // @contract: criteria are list items under "## Acceptance criteria" and in every GSD <success_criteria> block.
 function planAcceptanceCriteria(plan) {
-  const criteria = planSection(plan, 'Acceptance criteria');
+  const criteria = planSection(plan, 'Acceptance criteria', true);
   for (const match of String(plan).matchAll(/^[ \t]*<success_criteria>([\s\S]*?)<\/success_criteria>/gim))
-    for (const line of match[1].split(/\r?\n/).map((text) => text.trim()))
-      if (PLAN_LIST_ITEM.test(line) && !criteria.includes(line)) criteria.push(line);
+    for (const line of listItems(match[1].split(/\r?\n/), true)) if (!criteria.includes(line)) criteria.push(line);
   return criteria;
 }
 

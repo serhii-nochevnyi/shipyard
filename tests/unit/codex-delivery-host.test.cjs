@@ -1157,6 +1157,19 @@ test('executor and recovery use the live board base after the recorded primary p
   } finally { clean(f); }
 });
 
+test('executor refuses a worktree that lacks its live base and names the merge command', async () => {
+  const f = fixture();
+  try {
+    configureMergedParentBase(f);
+    const ahead = git(f.root, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'chore: advance the base');
+    git(f.root, 'update-ref', 'refs/heads/main', ahead);
+    await assert.rejects(() => delivery(f).run({ role: 'executor', dispatch_id: 'behind-live-base',
+      context: { prompt: 'Implement the scoped ticket.' } }),
+    (error) => error.code === 'BASE_MISMATCH' && /does not contain its live base .*base-merge\.cjs/.test(error.message));
+    assert.equal(f.calls.length, 0);
+  } finally { clean(f); }
+});
+
 test('executor refuses a changed live base that is not justified by a merged parent', async () => {
   const f = fixture();
   try {

@@ -563,6 +563,27 @@ function sameIntent(left, right) {
     && left.lease_id === right.lease_id && left.owner_id === right.owner_id;
 }
 
+function assertRecoveredPublication(record, scope, shared, details, epoch) {
+  const proof = details.predecessor_receipt;
+  if (!proof) return;
+  const attempt = record.checkpoint.recovery.admission?.attempts[details.attempt];
+  const key = intentKey(scope.identity, details.attempt);
+  const claim = shared.intents[key];
+  const native = attempt?.native_dispatch;
+  if (proof.epoch >= epoch || details.owner_epoch !== epoch || attempt?.epoch !== proof.epoch
+      || attempt?.status !== 'settled' || attempt.plan !== proof.plan_digest
+      || attempt.worktree !== details.worktree || attempt.ticket !== details.ticket
+      || attempt.repository !== details.repository || attempt.branch !== details.initial_ref
+      || attempt.base?.oid !== details.base_oid || attempt.base?.base !== details.base
+      || native?.dispatch_id !== details.dispatch_id || native?.receipt_store !== details.boundary_store
+      || native?.receipt_digest !== proof.receipt_digest || native?.quiescent !== true
+      || claim?.status !== 'settled' || claim.epoch !== proof.epoch || claim.fingerprint !== attempt.fingerprint
+      || claim.settlement?.disposition !== 'applied' || claim.settlement.evidence?.receipt_digest !== proof.receipt_digest
+      || digest(record.checkpoint.intents[key]) !== digest(claim)) {
+    refuse('EFFECT_HELD', 'the original recovered publication authority changed');
+  }
+}
+
 function aggregateReadinessReceipt(claim, { legacy = false, keepEmptyProgress = false } = {}) {
   const { runner: _runner, ...stableClaim } = claim;
   if (stableClaim.progress) {
@@ -742,6 +763,19 @@ function createRunController(options = {}) {
     return graphStore(session.scope).transact((state, now) => fn(currentEpic(state, session, now), session.scope, now));
   }
 
+  function attachRestartOwner(graphDir, reference, { transition, enrollment } = {}) {
+    if (!object(enrollment) || !transition) refuse('EPIC_OWNER_REQUIRED', 'a bound enrollment and restart are required');
+    const binding = attachEpic(graphDir, reference, { publication: true });
+    return withEpicOwner(binding, (record) => {
+      if (record.owner.owner_id !== ownerId || record.owner.pid !== process.pid
+          || record.restart?.id !== transition || record.restart.stage !== 'complete'
+          || digest(record.restart.approval?.approval?.enrollment ?? null) !== digest(enrollment)) {
+        refuse('EPIC_OWNER_REQUIRED', 'the completed native restart is not bound to this worker and enrollment');
+      }
+      return binding;
+    });
+  }
+
   function checkReconciliation(scope, record, reason) {
     const proof = typeof options.reconcileEpic === 'function'
       ? options.reconcileEpic({ ...viewEpic(scope, record), reason }) : null;
@@ -808,7 +842,7 @@ function createRunController(options = {}) {
     });
   }
 
-  function updateEpic(binding, update) {
+  function updateEpic(binding, update, { closeNativeIntake = false } = {}) {
     if (typeof update !== 'function' || update.constructor.name === 'AsyncFunction') {
       refuse('INVALID_INPUT', 'epic update must be a synchronous callback');
     }
@@ -821,6 +855,18 @@ function createRunController(options = {}) {
         refuse('INVALID_INPUT', 'effect intents can only change through the fenced effect operations');
       }
       record.checkpoint = checkpointData(checkpoint);
+      if (closeNativeIntake) {
+        const enrollment = record.restart?.approval?.approval?.enrollment;
+        const withdrawal = record.checkpoint.recovery?.rollback_authority;
+        const coordinator = record.checkpoint.recovery?.coordinator;
+        if (record.mode !== 'active' || record.restart?.stage !== 'complete' || !enrollment
+            || coordinator?.intake !== false || coordinator.enrollment_id !== enrollment.id
+            || !withdrawal?.native_restart || withdrawal.grant_digest !== enrollment.digest
+            || withdrawal.integration_oid !== coordinator.integration_oid) {
+          refuse('EFFECT_HELD', 'the native intake fence requires the current enrolled owner and withdrawal');
+        }
+        record.mode = 'rollback';
+      }
       record.owner.heartbeat_at = Math.max(record.owner.heartbeat_at, now);
       record.owner.expires_at = Math.max(record.owner.expires_at, now + leaseTtlMs);
       return viewEpic(scope, record);
@@ -944,7 +990,13 @@ function createRunController(options = {}) {
       if (record?.restart?.direction === direction && record.mode === (independentRestart(direction) ? 'active' : 'legacy')
           && (direction !== 'resume' || effectProcessPresent(record.owner.pid))
           && (direction !== 'bind-legacy' || record.owner.expires_at > now)) return;
-      if ((record?.mode || 'legacy') !== from || record?.requested_mode) {
+      const withdrawal = record?.checkpoint?.recovery?.rollback_authority;
+      const completedEnrollment = record?.restart?.approval?.approval?.enrollment;
+      const proposedEnrollment = approval?.approval?.enrollment;
+      const fencedWithdrawal = direction === 'rollback' && record?.mode === 'rollback'
+        && withdrawal?.native_restart === true && completedEnrollment?.id === proposedEnrollment?.id
+        && withdrawal.grant_digest === proposedEnrollment?.digest && withdrawal.integration_oid === proposedEnrollment?.integration_oid;
+      if (((record?.mode || 'legacy') !== from && !fencedWithdrawal) || record?.requested_mode) {
         refuse('EFFECT_HELD', 'the epic is in a different mode or has an unresolved activation');
       }
       if (record && stable(record.members) !== stable(scope.members)) {
@@ -1742,6 +1794,15 @@ function createRunController(options = {}) {
     if (session) {
       withEffectOwner(binding, (_scope, record, current) => {
         checkAdmission(record, current);
+        if (kind === 'ticket-publish' && operation.details.predecessor_receipt) {
+          const shared = effects().read();
+          assertRecoveredPublication(record, scope, shared, operation.details, entry.epoch);
+          if (id !== 'publish-' + successor || successor !== operation.details.attempt
+              || record.owner.reconciliation?.epoch !== entry.epoch - 1
+              || shared.intents[key] && !record.checkpoint.intents[key]) {
+            refuse('EFFECT_HELD', 'first recovered publication has no exact journal identity');
+          }
+        }
         if (kind === 'review-rerequest' && operation.details.retry_of !== undefined) reviewPredecessor(record, effects().read());
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
@@ -1777,6 +1838,14 @@ function createRunController(options = {}) {
         }
         const protection = targetProtection(shared, target, { includeLegacy: Boolean(marker) });
         const predecessor = predecessorKey && shared.intents[predecessorKey];
+        if (kind === 'ticket-publish' && operation.details.predecessor_receipt) {
+          assertRecoveredPublication(record, scope, shared, operation.details, entry.epoch);
+          const attempt = record.checkpoint.recovery.admission.attempts[successor];
+          const evidence = require('./dispatch-boundary.cjs').observeNativeDisposition(attempt, scope.graphDir);
+          if (evidence?.disposition !== 'applied' || evidence.receipt_digest !== operation.details.predecessor_receipt.receipt_digest) {
+            refuse('EFFECT_HELD', 'the original recovered receipt is no longer verified under reservation');
+          }
+        }
         const priorRequest = reviewPredecessor(record, shared);
         const priorReview = priorRequest?.progress?.review;
         let review;
@@ -1940,6 +2009,7 @@ function createRunController(options = {}) {
             || !['linked', 'settled'].includes(local.status)) {
           refuse('EFFECT_HELD', 'the typed effect lacks a matching linked reservation');
         }
+        if (action === 'ticket-publish') assertRecoveredPublication(record, scope, shared, claim.operation.details, claim.epoch);
         const memberReview = ['review-fix', 'finalize'].includes(action);
         const duty = record.checkpoint.recovery.admission?.attempts[id];
         if (memberReview && claim.status === 'linked' && duty?.native_dispatch?.quiescent === true) {
@@ -2760,6 +2830,7 @@ function createRunController(options = {}) {
     readEpic,
     beginEpic,
     attachEpic,
+    attachRestartOwner,
     requestRestart,
     restartHold,
     takeRestart,
@@ -2862,7 +2933,11 @@ function runEffectCommand(file, args, { cwd, env, authorize, grant,
               ? require(${JSON.stringify(__filename)}).bindEpic({ graphDir: grant.graphDir, phase: grant.phase,
                 ...(grant.ticket && { membership: [grant.ticket] }) })
               : controller.attachEpic(grant.graphDir, grant.reference, { publication: true });
-            if (grant.readyPin) require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))}).verifyAggregateSubmission(grant.readyPin);
+            if (grant.readyPin || grant.publicationPin) {
+              const dispatcher = require(${JSON.stringify(require.resolve('./deliver-dispatch.cjs'))});
+              if (grant.readyPin) dispatcher.verifyAggregateSubmission(grant.readyPin);
+              if (grant.publicationPin) dispatcher.verifyPublicationSubmission(grant, process.cwd());
+            }
             if (deadline !== null && Date.now() >= deadline) process.exit(1);
             controller.authorizeEffectCommand(binding, grant.id, grant.action, grant.runner,
               { observe: grant.observe, continuedReadiness: grant.readyPin?.continuedReadiness });

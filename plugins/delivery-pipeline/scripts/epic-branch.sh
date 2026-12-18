@@ -168,6 +168,12 @@ case "$cmd" in
       exit 75
     fi
     base_sha="$(git_guard git-fetch "$base")"
+    if local_sha="$(git -C "$repo_root" rev-parse --verify --quiet "refs/heads/$epic^{commit}")" &&
+        ! git -C "$repo_root" merge-base --is-ancestor "$base_sha" "$local_sha" &&
+        gh pr list --state merged --head "$epic" --json headRefOid --jq '.[].headRefOid' 2>/dev/null | grep -qxF "$local_sha"; then
+      git -C "$repo_root" branch -m -- "$epic" "archive/$epic-${local_sha:0:7}" 1>&2
+      echo "archived the landed local branch $epic as archive/$epic-${local_sha:0:7}" >&2
+    fi
     # create the ref without disturbing the current checkout, then publish it.
     # A pre-existing LOCAL branch of the same name is reused, but only after we
     # confirm it descends from the base — silently pushing an unrelated local

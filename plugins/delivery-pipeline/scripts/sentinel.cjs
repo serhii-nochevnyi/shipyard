@@ -773,6 +773,17 @@ function currentReviewRequest(live, pr = live.number, head = live.headRefOid) {
   }
 }
 
+function reviewRequested(ticket, pr, head) {
+  let rows = [];
+  try { rows = fs.readFileSync(JOURNAL, 'utf8').split('\n').filter(line => line.includes('review_rerequest')); } catch {}
+  return rows.some(line => {
+    let row;
+    try { row = JSON.parse(line); } catch { return false; }
+    return ['review_rerequest', 'review_rerequest_attempt'].includes(row.event) && row.ticket === ticket
+      && row.pr === pr && row.head === head;
+  });
+}
+
 async function rerequestReviewOnce(ticket, pr, head, repo, live) {
   let intentId;
   let predecessor;
@@ -1010,6 +1021,8 @@ function settlement(pr, repo) {
         review_progress: reviewProgress,
         review_fresh: j.review_fresh,
         stale_bot_only: j.stale_bot_only,
+        bot_changes_only: j.bot_changes_only === true,
+        head_sha: j.head_sha || null,
       };
       if (!epicBinding && !requiresEpicBinding(GRAPH_DIR, { includeWorktrees: true })
           && priorHistory !== null && cmd !== 'act') saveReviewObservation(pr, repo, currentSnapshot);
@@ -1744,8 +1757,14 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       // repeated signature escalated the ticket after the attempt budget — paid
       // work re-deciding a state only a reviewer can move. NOT in ACTIONABLE:
       // the board answers `waiting.human` for the same PR.
-      item.action = 'wait-human';
-      item.why = REVIEW_STANDS_WHY;
+      const asked = reviewState.bot_changes_only && reviewRequested(id, s.pr, reviewState.head_sha || s.head_sha);
+      if (reviewState.bot_changes_only && !asked) {
+        item.action = 'rerequest';
+        item.why = 'CHANGES_REQUESTED is only a bot\'s and no thread is open — ask it to review this head again, once';
+      } else {
+        item.action = 'wait-human';
+        item.why = asked ? 'the bot was asked to review this head again; the park lifts by itself when its verdict moves' : REVIEW_STANDS_WHY;
+      }
     } else if (s.review_decision === 'CHANGES_REQUESTED') {
       // Reached only with an UNKNOWN thread count (a real 0 is the branch above,
       // and >0 was handled at the top of this block). Fail towards the work: the
@@ -1851,7 +1870,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
 // the writer and the script never was. Corrected 2026-09-09 —
 // `.planning/backlog/` carries the gap on the guard's path, whose reference file
 // still names no caller.
-const ACTIONABLE = new Set(['ci-fix', 'review-fix', 'arch-review', 'undraft', 'merge', 'base-merge']);
+const ACTIONABLE = new Set(['ci-fix', 'review-fix', 'arch-review', 'undraft', 'merge', 'base-merge', 'rerequest']);
 
 // The one line an invalid configuration is allowed to produce, and the reason it
 // is a line and not a board: every action `duty` hands out is a dispatch decision
@@ -2626,7 +2645,8 @@ async function act(id, action) {
       return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
     }
     const review = settlement(pr.number, repo);
-    if (review.review_fresh !== false || review.stale_bot_only !== true || review.unresolved !== 0) {
+    const staleApproval = review.review_fresh === false && review.stale_bot_only === true;
+    if ((!staleApproval && review.bot_changes_only !== true) || review.unresolved !== 0) {
       throw new Error('the live feedback does not authorize a stale-bot rerequest');
     }
     return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);

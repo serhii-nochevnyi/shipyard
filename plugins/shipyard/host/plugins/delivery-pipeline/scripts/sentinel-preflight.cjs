@@ -178,9 +178,10 @@ function statusEntries(worktree, env) {
   return raw.split('\n').filter(Boolean).map((line) => ({ status: line.slice(0, 2), path: line.slice(3) }));
 }
 
-// @invariant: untracked files anywhere are exempt; any tracked drift refuses.
-function assertNotDirty(worktree, env) {
-  const dirty = statusEntries(worktree, env).filter((entry) => entry.status !== '??');
+// @invariant: untracked files are exempt; tracked drift refuses unless the caller pins local edits (keepLocal).
+function assertNotDirty(worktree, env, keepLocal) {
+  const dirty = statusEntries(worktree, env).filter((entry) => entry.status !== '??'
+    && (!keepLocal || entry.path.startsWith('.planning/')));
   if (dirty.length) {
     const graph = dirty.filter((entry) => entry.path.startsWith('.planning/graph/'));
     const state = graph.filter((entry) => !/^\.planning\/graph\/tickets\.(json|yaml)$/.test(entry.path));
@@ -304,11 +305,11 @@ function preflightSingle(params) {
     }
     legacy.foreign = true;
   }
-  if (guard) assertNotDirty(worktree, env);
+  if (guard) assertNotDirty(worktree, env, false);
   const baseOid = authorizedBase(params, worktree, base, graphDir, env, member || legacy, guard, !(member || legacy)?.foreign);
   runSync(projectRoot, graphDir, params.run, guard ? { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(guard.binding) } : env);
   if (guard) verifyGuard({ graphDir, guard: guard.guard }, { ...params, env });
-  assertNotDirty(worktree, env);
+  assertNotDirty(worktree, env, !guard && params.keepLocal === true);
   return { base_oid: baseOid, synced: true };
 }
 
@@ -363,7 +364,7 @@ function preflightGroup(params) {
     targets.push({ pr, repo, base, root });
   }
 
-  if (guard) assertNotDirty(projectWt, env);
+  if (guard) assertNotDirty(projectWt, env, false);
   for (const { pr, repo, base, root } of targets) {
     const key = `${commonDirectory(root, env)}\u0000${base}`;
     if (fetched.has(key)) continue;
@@ -376,7 +377,7 @@ function preflightGroup(params) {
   runSync(projectRoot, resolvedGraphDir, params.run,
     guard ? { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(guard.binding) } : env);
   if (guard) verifyGuard({ graphDir: resolvedGraphDir, guard: guard.guard }, { ...params, env });
-  assertNotDirty(projectWt, env);
+  assertNotDirty(projectWt, env, !guard && params.keepLocal === true);
   return { repos, synced: true };
 }
 

@@ -776,8 +776,6 @@ function validateExecutor(value, options) {
   const fsApi = ioFor(input).fs;
   const worktree = safeRealpath(fsApi, input.worktreePath, 'worktree');
   const trusted = trustedRecord(input);
-  const identity = gitIdentity(input, worktree);
-  const hygiene = prHygiene.applies({ root: identity.repository.root, ref: identity.base_commit });
   const manifestPath = input.artifactPath || input.artifact_path || input.artifact_ref
     || fixedPath(worktree, MANIFEST_NAME, 'artifact manifest');
   const manifestResolved = path.resolve(worktree, manifestPath);
@@ -789,6 +787,18 @@ function validateExecutor(value, options) {
   } catch (error) {
     fail('INVALID_ARTIFACT', `artifact manifest is not valid JSON: ${error.message}`);
   }
+  const requested = input.base || input.baseRef;
+  const remoteRef = 'refs/remotes/origin/' + requested;
+  // @contract: A publisher's bare target may select the sealed spelling of the same origin tracking ref.
+  const sealedRemote = typeof requested === 'string' && !requested.startsWith('refs/') && !requested.startsWith('origin/')
+    && [remoteRef, 'origin/' + requested].includes(manifest?.base)
+    && liveBaseRef(input, worktree) === 'origin/' + requested;
+  const identity = gitIdentity(sealedRemote ? { ...input, base: manifest.base } : input, worktree);
+  if ((sealedRemote && gitCommitIfPresent(input, worktree, remoteRef) !== identity.base_commit)
+      || (input.expectedBaseCommit !== undefined && input.expectedBaseCommit !== identity.base_commit)) {
+    fail('STALE_ARTIFACT', 'artifact base commit differs from the publication base');
+  }
+  const hygiene = prHygiene.applies({ root: identity.repository.root, ref: identity.base_commit });
   const metadata = expectedManifest({ ...input, manifest }, trusted, identity);
   requireCommittedRevision(metadata);
   if (input.artifactDigest !== undefined && input.artifact_digest !== undefined
@@ -1320,13 +1330,13 @@ function archiveInventory(worktree) {
   return paths.sort();
 }
 
-function authenticatedArchivePins(worktreePath) {
+function authenticatedArchivePins(worktreePath, { role } = {}) {
   const worktree = fs.realpathSync(worktreePath), inventory = archiveInventory(worktree);
   if (!inventory.length && !fs.existsSync(path.join(archiveAuthorityDirectory(worktree), 'catalogue.json'))) return [];
   let state;
   try { state = authorityState(worktree); }
   catch (error) { fail('ARCHIVE_AUTHORITY_REQUIRED', 'historical archives lack valid host authority: ' + error.message); }
-  const pins = [];
+  const pins = [], selected = [];
   for (const [dispatchId, record] of Object.entries(state.payload.records)) {
     if (!object(record) || record.dispatch_id !== dispatchId || record.receipt?.dispatch_id !== dispatchId
         || !['codex', 'claude'].includes(record.receipt.runtime) || record.receipt.compliance !== 'verified'
@@ -1342,13 +1352,17 @@ function authenticatedArchivePins(worktreePath) {
       if (digest(content) !== pin.sha256 || content.length !== pin.bytes)
         fail('ARCHIVE_AUTHORITY_INVALID', 'authenticated historical archive changed');
       pins.push(pin);
+      if (record.receipt.role === role) {
+        selected.push(pin.path === archiveRelative(dispatchId, MANIFEST_NAME)
+          ? { ...pin, dispatch_id: dispatchId, sealed_at: record.sealed_at } : pin);
+      }
     }
   }
   if (stable(inventory) !== stable(pins.map(pin => pin.path).sort()))
     fail('ARCHIVE_AUTHORITY_INVALID', 'archive membership differs from authenticated complete inventory');
   if (stable(archiveInventory(worktree)) !== stable(inventory))
     fail('ARCHIVE_AUTHORITY_INVALID', 'archive membership changed while authenticating');
-  return pins.sort((a, b) => a.path.localeCompare(b.path));
+  return (role ? selected : pins).sort((a, b) => a.path.localeCompare(b.path));
 }
 
 function reconciledRecordTicket(trusted) {
@@ -2121,8 +2135,23 @@ function provenanceInert(directory, name) {
   if (!PROVENANCE_NOISE_NAMES.has(name) && !PROVENANCE_STAGING_NAME.test(name) && !PROVENANCE_WRITER_NAME.test(name)) return false;
   try { return fs.lstatSync(path.join(directory, name)).isFile(); } catch { return false; }
 }
-// @invariant: a provenance file no authenticated pin names is unknown; this check reads and creates nothing.
+// @invariant: a member seen while the catalogue lock is held may be mid-publication, so it is judged after the lock is released.
 function provenanceFindings(worktreePath) {
+  let result = scanProvenance(worktreePath);
+  if (!result.findings.some(item => item.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER')) return result;
+  let lockPath;
+  try { lockPath = path.join(archiveAuthorityDirectory(fs.realpathSync(worktreePath)), 'catalogue.lock'); } catch { return result; }
+  const deadline = Date.now() + ARCHIVE_LOCK_WAIT_MS;
+  for (;;) {
+    const held = fs.existsSync(lockPath);
+    result = scanProvenance(worktreePath);
+    if (!held || Date.now() >= deadline || !result.findings.some(item => item.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER')) return result;
+    sleepSync(25);
+  }
+}
+
+// @invariant: a provenance file no authenticated pin names is unknown; this check reads and creates nothing.
+function scanProvenance(worktreePath) {
   const worktree = fs.realpathSync(worktreePath);
   try {
     const directory = archiveAuthorityDirectory(worktree);
@@ -2373,9 +2402,11 @@ function retainArchiveAuthority(worktree, trusted, manifestPath, manifestDigest)
       || require('./architecture-target.cjs').parseSubject('integrator', manifest.boundary_subject || ''))
       ? { ticket: reconciledRecordTicket(trusted), receipt_store: trusted.recorder.storeDir } : {}) };
   const previous = state.payload.records[trusted.dispatchId];
-  if (trusted.receipt.role === 'code-review') {
+  if (trusted.receipt.role === 'code-review' || (trusted.receipt.role === 'integrator' && !previous)) {
     const last = Math.max(0, ...Object.values(state.payload.records).map(item => Date.parse(item.sealed_at) || 0));
     record.sealed_at = previous?.sealed_at || new Date(Math.max(Date.now(), last + 1)).toISOString();
+  } else if (trusted.receipt.role === 'integrator' && previous?.sealed_at !== undefined) {
+    record.sealed_at = previous.sealed_at;
   }
   if (manifest.current_review) {
     const retention = previous?.review_current || currentReviewRetention(worktree, trusted);
@@ -5105,6 +5136,7 @@ function cli(argv) {
   } else if (command === 'validate') {
     value = validate({
       ...common,
+      ...(values.expectedBaseCommit ? { expectedBaseCommit: values.expectedBaseCommit } : {}),
       ...(values.artifact ? { artifactPath: values.artifact } : {}),
       ...(values.artifactDigest ? { artifactDigest: values.artifactDigest } : {}),
     });
@@ -5114,6 +5146,7 @@ function cli(argv) {
     }
     value = read({
       ...common,
+      ...(values.expectedBaseCommit ? { expectedBaseCommit: values.expectedBaseCommit } : {}),
       ...(values.artifact ? { artifactPath: values.artifact } : {}),
       ...(values.artifactDigest ? { artifactDigest: values.artifactDigest } : {}),
       ...(values.evidenceStart !== undefined || values.evidenceEnd !== undefined

@@ -10,7 +10,7 @@ const { spawnSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '../..');
 const MEMBER = 'scripts/ticket-worktree.sh';
 const PLUGIN = path.join(ROOT, 'plugins/delivery-pipeline');
-const EXPECTED_SOURCE_DIGEST = '68a5597d8d09db3bdf9e7ab6d5e574ca895f2da2c492d243b2263e6355a06899';
+const EXPECTED_SOURCE_DIGEST = '45292a1f2360aade6566a409fda8a793dce28a1abd250a59fca02041c2ae4b91';
 const mode = file => fs.statSync(file).mode & 0o777;
 const digest = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 function write(file, bytes) {

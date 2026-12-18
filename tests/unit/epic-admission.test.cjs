@@ -12,6 +12,7 @@ const { candidateRevisions } = require('../../plugins/delivery-pipeline/scripts/
 const { bindEpic, createRunController } = require('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
 const { advanceDispatch, confirmSetup, prepare, reconcileAttempt, recordTracker, scopedFront, trackerChallenge } = require('../../plugins/delivery-pipeline/scripts/epic-admission.cjs');
 const { transitionGitGuard } = require('../../plugins/delivery-pipeline/scripts/lock.cjs');
+const { createGraphRunStore } = require('../../plugins/delivery-pipeline/scripts/run-store.cjs');
 
 test('unrelated publications preserve a candidate revision while a change and revert advances it', () => {
   const initial = candidateRevisions(null, { A: 'a'.repeat(64), B: 'b'.repeat(64) });
@@ -294,3 +295,140 @@ test('the production publisher preserves one A claim across B publishes and fenc
   assert.throws(() => recordTracker({ ...response, claim: pending.claim, challenge: pending.challenge }, { env }),
     { code: 'TRACKER_STALE' });
 });
+
+for (const crash of [null, 'worktree moved', 'branch archived']) {
+  test('a retired stale attempt is archived and re-cut on the moved epic' + (crash ? ' after a crash with the ' + crash : ''), async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'epic-retire-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+    const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    for (const [key, value] of [['user.name', 'Shipyard Unit Tests'], ['user.email', 'unit-tests@shipyard.invalid'],
+      ['commit.gpgsign', 'false']]) git('config', key, value);
+    const graphDir = path.join(root, '.planning', 'graph');
+    fs.mkdirSync(graphDir, { recursive: true });
+    fs.mkdirSync(path.join(root, 'bin'));
+    fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
+      git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
+      pipeline: { integration_mode: 'epic-stacked', max_concurrent_agents: 1 },
+    }));
+    const ticket = 'T-01-01';
+    fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({
+      tickets: { [ticket]: { phase: '1', title: 'a', branch: 'ticket/a', epic: 'epic/a', pr_base: 'epic/a',
+        depends_on: [], files: ['a.txt'], plan: '.planning/a.md' } },
+      epics: { 1: { branch: 'epic/a', base: 'main', repos: [null] } },
+    }));
+    fs.writeFileSync(path.join(root, '.planning', 'a.md'), 'A plan\n');
+    git('add', '.planning');
+    git('commit', '-qm', 'seed planning sources');
+    const pinned = git('rev-parse', 'HEAD');
+    const origin = path.join(root, 'origin.git');
+    const worktrees = path.join(root, 'worktrees');
+    git('init', '--bare', '-q', origin);
+    git('remote', 'add', 'origin', origin);
+    git('branch', 'epic/a', pinned);
+    git('push', '-q', 'origin', 'main', 'epic/a');
+    git('remote', 'set-url', 'origin', 'git@github.com:acme/demo.git');
+    const preload = path.join(root, 'authority-home.cjs');
+    const ssh = path.join(root, 'offline-ssh');
+    fs.writeFileSync(ssh, '#!/bin/sh\nexec git upload-pack "$T5507_TEST_ORIGIN"\n', { mode: 0o755 });
+    fs.writeFileSync(preload, "require('node:os').userInfo = () => ({ homedir: " + JSON.stringify(root) + " });\n");
+    fs.writeFileSync(path.join(root, 'bin', 'gh'), [
+      '#!/bin/sh',
+      'case "$1 $2" in',
+      '  "pr list"|"pr view") printf "[]";;',
+      '  "repo view") case "$*" in *--jq*) printf "main\\n";; *) printf \'{"owner":{"login":"acme"},"name":"demo"}\';; esac;;',
+      '  api*branches) printf "main\\t%s\\nepic/a\\t%s\\n" "$MAIN_OID" "$EPIC_OID";;',
+      '  api*compare*) printf "1\\n";;',
+      '  *) printf "[]";;',
+      'esac',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const controller = createRunController({ leaseTtlMs: 120_000 });
+    const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 1 }));
+    assert.equal(transitionGitGuard(root, facts => ({
+      ...facts, intakeClosed: true, inventoryComplete: true, processes: [],
+    })).mode, 'active');
+    const env = {
+      ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
+      NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: JSON.stringify(binding),
+      GIT_SSH: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin, MAIN_OID: pinned, EPIC_OID: pinned,
+      SHIPYARD_WORKTREE_ROOT: worktrees, SHIPYARD_CAPACITY_STORE: path.join(root, 'capacity'),
+      SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',
+    };
+    const script = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/state-sync.cjs');
+    const publish = () => {
+      const result = spawnSync(process.execPath, [script, '--graph', graphDir], { cwd: root, env, encoding: 'utf8', timeout: 15_000 });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const options = { env, ensureDependencies() {} };
+    const launch = async () => {
+      const { claim } = trackerChallenge({ ticket, stage: 'claim', graphDir }, { env });
+      return { claim, prepared: await prepare({ graphDir, ticket, claim, runtime: 'codex' }, options) };
+    };
+    publish();
+    const stale = await launch();
+    assert.equal(stale.prepared.base.oid, pinned);
+    const worktree = stale.prepared.worktree;
+    const request = { graphDir, ticket, claim: stale.claim, runtime: 'codex' };
+    trackerChallenge({ ...request, stage: 'setup' }, { env });
+    confirmSetup(request, { env });
+    trackerChallenge({ ...request, stage: 'native' }, { env });
+    advanceDispatch({ ...request, dispatchId: 'dd-' + stale.claim.slice('successor-'.length) }, { env });
+    advanceDispatch({ ...request, dispatchId: 'dd-' + stale.claim.slice('successor-'.length), pid: process.pid }, { env });
+    assert.equal(reconcileAttempt(request, { env, observeReceipt: () => ({
+      attempt: stale.claim, quiescent: true, disposition: 'applied', receipt_digest: 'f'.repeat(64),
+    }) }).status, 'settled');
+    createGraphRunStore(graphDir).transact(facts => {
+      const record = Object.values(facts.epics).find(epic => epic.checkpoint.recovery.admission?.attempts[stale.claim]);
+      record.checkpoint.recovery.admission.attempts[stale.claim].native_dispatch = {
+        spawn_started: true, quiescent: true, receipt_digest: 'f'.repeat(64), result_digest: 'a'.repeat(64),
+      };
+    });
+    fs.writeFileSync(path.join(worktree, 'a.txt'), 'executor work\n');
+    execFileSync('git', ['-C', worktree, 'add', 'a.txt']);
+    execFileSync('git', ['-C', worktree, 'commit', '-qm', 'executor result']);
+    const head = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    fs.mkdirSync(path.join(worktree, '.shipyard-role-artifacts', 'dd-x'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, '.shipyard-role-artifacts', 'dd-x', 'manifest.json'), '{}\n');
+    fs.writeFileSync(path.join(worktree, '.shipyard-pr-body.md'), 'Ticket: T-01-01\n');
+
+    const moved = git('commit-tree', pinned + '^{tree}', '-p', pinned, '-m', 'sibling ticket landed');
+    git('push', '-q', origin, moved + ':refs/heads/epic/a');
+    git('update-ref', 'refs/remotes/origin/epic/a', moved);
+    env.EPIC_OID = moved;
+    publish();
+    assert.ok(!scopedFront({ graphDir }, { env }).candidates.includes(ticket));
+    assert.throws(() => trackerChallenge({ ticket, stage: 'claim', graphDir }, { env }), { code: 'PUBLICATION_REQUIRED' });
+
+    const archive = 'archive/' + ticket + '-stale-' + head.slice(0, 12);
+    const archived = path.join(worktrees, ticket + '.stale-' + head.slice(0, 12));
+    controller.updateEpic(binding, checkpoint => {
+      checkpoint.recovery.retired_attempts = { [stale.claim]: { ticket, branch: 'refs/heads/ticket/a', worktree, head, archive,
+        epoch: binding.epoch, sealed_base: { base: 'epic/a', oid: pinned }, live_base: { base: 'epic/a', oid: moved } } };
+    });
+    assert.ok(scopedFront({ graphDir }, { env }).candidates.includes(ticket));
+
+    fs.writeFileSync(path.join(worktree, 'notes.txt'), 'unsaved\n');
+    const refused = trackerChallenge({ ticket, stage: 'claim', graphDir }, { env }).claim;
+    await assert.rejects(() => prepare({ graphDir, ticket, claim: refused, runtime: 'codex' }, options),
+      { code: 'WORKTREE_PROOF_REQUIRED' });
+    assert.equal(reconcileAttempt({ graphDir, ticket, claim: refused }, { env }).status, 'settled');
+    assert.equal(execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), head);
+    assert.throws(() => git('rev-parse', '--verify', '-q', 'refs/heads/' + archive));
+    fs.rmSync(path.join(worktree, 'notes.txt'));
+    if (crash) git('worktree', 'move', worktree, archived);
+    if (crash === 'branch archived') git('branch', '-m', 'ticket/a', archive);
+
+    const fresh = await launch();
+    assert.notEqual(fresh.claim, stale.claim);
+    assert.equal(fresh.prepared.worktree, worktree);
+    assert.equal(fresh.prepared.base.oid, moved);
+    assert.equal(execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), moved);
+    assert.equal(git('rev-parse', 'refs/heads/ticket/a'), moved);
+    assert.equal(git('rev-parse', 'refs/heads/' + archive), head);
+    assert.equal(execFileSync('git', ['-C', archived, 'symbolic-ref', 'HEAD'], { encoding: 'utf8' }).trim(), 'refs/heads/' + archive);
+    assert.equal(fs.readFileSync(path.join(archived, '.shipyard-pr-body.md'), 'utf8'), 'Ticket: T-01-01\n');
+    assert.equal(fs.readFileSync(path.join(archived, 'a.txt'), 'utf8'), 'executor work\n');
+  });
+}

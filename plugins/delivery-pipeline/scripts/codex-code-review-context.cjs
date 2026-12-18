@@ -173,13 +173,19 @@ function collect(scope, options) {
     } });
   const priorFindings = core.carryPriorFindings({ priorFindings: latest || [], deltaDiff: mappingDiff, readSource, disagreements });
   const plans = binding.rows.map(item => file(project, item.row.plan));
+  const { planSection, planAcceptanceCriteria } = require('./frontmatter.cjs');
+  const planAcceptance = plans.map((plan, index) => {
+    const acceptance = planAcceptanceCriteria(plan.content);
+    return { id: binding.rows[index].id, path: plan.path, acceptance,
+      verification: planSection(plan.content, 'Verification commands'), ...(!acceptance.length && { content: plan.content }) };
+  });
   const reference = file(path.resolve(__dirname, '..'), 'references/code-review.md');
   const identity = { repository, id: binding.subject, pr: number, head, base_commit: live.baseRefOid,
     merge_base: mergeBase, base_tree: mergeBaseTree, ticket_set_digest: binding.membership };
   const roleContext = core.assemblePacket({ subject: binding.subject, identity,
     exactDiff: { base: deltaBase, delta_base: round.deltaBase || null, base_tree: revision(options, worktree, ['rev-parse', deltaBase + '^{tree}']), head },
     integrationBase: { ref: base, commit: live.baseRefOid, merge_base: mergeBase, tree: mergeBaseTree },
-    ticketSet: binding.ticketSet, planAcceptance: plans, priorFindings, round, changeMetadata,
+    ticketSet: binding.ticketSet, planAcceptance, priorFindings, round, changeMetadata,
     referenceDigest: reference.sha256, part, parts: options.parts, groups });
   roleContext.dispositions_digest = disagreements.dispositions_digest;
   roleContext.reference = reference;

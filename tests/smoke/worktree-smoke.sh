@@ -56,6 +56,19 @@ else
   bad "ensure succeeds on an already-published epic" "$out"
 fi
 
+mkdir -p "$W/landed-gh"
+git -C "$W/fresh" branch epic/77-again origin/main
+landed_sha="$(git -C "$W/fresh" commit-tree 'origin/main^{tree}' -m 'landed epic head')"
+git -C "$W/fresh" update-ref refs/heads/epic/77-again "$landed_sha"
+printf '#!/usr/bin/env bash\necho "%s"\n' "$landed_sha" > "$W/landed-gh/gh"; chmod +x "$W/landed-gh/gh"
+if out="$(PATH="$W/landed-gh:$PATH" run_epic ensure epic/77-again main 2>&1)" \
+    && [[ "$(git -C "$W/fresh" rev-parse "archive/epic/77-again-${landed_sha:0:7}")" == "$landed_sha" ]] \
+    && [[ "$(git -C "$W/fresh" rev-parse epic/77-again)" == "$(git -C "$W/fresh" rev-parse origin/main)" ]]; then
+  ok "ensure archives a landed local epic and cuts a new one from the base"
+else
+  bad "ensure archives a landed local epic and cuts a new one from the base" "$out"
+fi
+
 # ── worktree create off a base that only existed on the remote ──────────────
 # `git rev-parse <bare-name>` does NOT resolve a remote-only branch, so this used
 # to fail with "base ref not found" on every root ticket of a resumed run.

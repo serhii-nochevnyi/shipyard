@@ -12,7 +12,7 @@ const scripts = '../../plugins/delivery-pipeline/scripts/';
 const { bindEpic, bindEffectTarget, createRunController, digest, effectProcessPresent, reviewRequestIntent } =
   require(scripts + 'run-controller.cjs');
 const { createGraphRunStore, createRepositoryEffectStore, epicKey, intentKey } = require(scripts + 'run-store.cjs');
-const { createRestart, rolloutProof, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
+const { createRestart, rolloutProof, readEnrolledEvidence, decodeTrackerIssue, coordinatorView } = require(scripts + 'epic-restart.cjs');
 const { gitGuardStatus, transitionGitGuard } = require(scripts + 'lock.cjs');
 const { authenticateEpicBinding, authenticateEpicObserver, dependencyDigest, readEpicView } = require(scripts + 'front.cjs');
 const { projectPhaseDependencies } = require(scripts + 'phase-dependencies.cjs');
@@ -81,6 +81,24 @@ function approval(identity, now) {
     deadline_at: now + 60_000, grace_ms: 1000,
   };
 }
+
+test('enrolled restart evidence is read only from its private host inventory', t => {
+  const f = fixture(t);
+  const inventory = path.join(f.area, '.local', 'state', 'shipyard', 'epic-restart');
+  fs.mkdirSync(inventory, { recursive: true, mode: 0o700 });
+  const file = path.join(inventory, 'phase-55.json');
+  const data = approval(createRunController().readEpic(f.bound).identity, Date.now());
+  fs.writeFileSync(file, JSON.stringify(data), { mode: 0o600 });
+  assert.deepEqual(readEnrolledEvidence(file), data);
+  assert.throws(() => readEnrolledEvidence(path.join(f.root, 'phase-55.json')), { code: 'RESTART_EVIDENCE' });
+  fs.chmodSync(file, 0o666);
+  assert.throws(() => readEnrolledEvidence(file), { code: 'RESTART_EVIDENCE' });
+  fs.chmodSync(file, 0o600);
+  fs.symlinkSync(file, path.join(inventory, 'alias.json'));
+  assert.throws(() => readEnrolledEvidence(path.join(inventory, 'alias.json')), { code: 'ELOOP' });
+  fs.chmodSync(inventory, 0o755);
+  assert.throws(() => readEnrolledEvidence(file), { code: 'RESTART_EVIDENCE' });
+});
 
 test('activation holds without written approval and when measured bounds are exceeded', t => {
   const f = fixture(t);
@@ -224,6 +242,7 @@ function inventory(f, drained, proof, extra = {}) {
     ...extra };
 }
 
+
 for (const mode of ['exact', 'foreign slot', 'ambiguous receipt']) {
   test(`restart releases only a protected settled admission capacity slot (${mode})`, { timeout: 30000 }, async t => {
     const f = fixture(t);
@@ -325,6 +344,116 @@ for (const mode of ['exact', 'foreign slot', 'ambiguous receipt']) {
     assert.equal(restart.complete(evidence()).mode, 'active');
   });
 }
+
+test('enrolled coordinator activates through a native restart and attaches the single completed lease', async t => {
+  const f = fixture(t);
+  const { completeNativeRestart } = require(scripts + 'epic-coordinator.cjs');
+  const runtime = require(scripts + 'epic-runtime.cjs');
+  const identity = { pid: process.pid, group: process.pid, started: 'fixture worker process' };
+  const ownerId = 'epic-coordinator-v1-' + process.pid + '-' + runtime.digest(identity.started);
+  const info = { common: f.common, scope: { graph_dir: f.graph, phase: 55 },
+    members: ['T-55-01', 'T-55-02', 'T-55-03'] };
+  const controller = runtime.controllerFor(info, { ownerId });
+  const enrollment = { id: 'phase-55', digest: 'c'.repeat(64), integration_oid: f.git('rev-parse', 'HEAD') };
+  const statuses = {};
+  publishFixture(f, statuses);
+  const fixtureIO = { async step(script) {
+    if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+    assert.equal(script, 'state-sync.cjs');
+    return publishFixture(f, statuses);
+  } };
+  const restart = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, ownerId, enrollment, fixtureIO });
+  const proof = { ...approval(restart.status().identity, Date.now()), direction: 'activate' };
+  proof.approval.enrollment = enrollment;
+  const directory = path.join(f.area, '.local', 'state', 'shipyard', 'epic-restart');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, 'phase-55.json');
+  fs.writeFileSync(file, JSON.stringify(proof), { mode: 0o600 });
+  let observed;
+  const completed = await completeNativeRestart({ native: { restart, enrollment, readEvidence: () => readEnrolledEvidence(file) },
+    controller, info, ownerId, identify: () => identity, direction: 'activate', deadline: Date.now() + 10_000,
+    upperBound: proof.deadline_at, grace: proof.grace_ms, pollMs: 1,
+    reauthorize() {
+      const current = restart.status();
+      if (!['draining', 'publishing'].includes(current.restart?.stage)) return;
+      observed ??= current.restart.id;
+      fs.writeFileSync(file, JSON.stringify(inventory(f, current, proof)), { mode: 0o600 });
+    },
+  });
+  assert.equal(completed.restart.id, observed);
+  assert.equal(completed.restart.stage, 'complete');
+  assert.equal(completed.mode, 'active');
+  assert.equal(completed.owner.owner_id, ownerId);
+  assert.deepEqual(completed.restart.approval.approval.enrollment, enrollment);
+  assert.equal(controller.read().owner.lease_id, completed.binding.lease_id);
+  assert.throws(() => controller.begin({ mode: 'draining' }), { code: 'EFFECT_HELD' });
+  const staleController = createRunController();
+  const staleOwner = staleController.attachEpic(f.graph, completed.binding);
+  controller.update(completed.binding, checkpoint => {
+    checkpoint.recovery.coordinator = { enrollment_id: enrollment.id, intake: false, integration_oid: enrollment.integration_oid };
+    checkpoint.recovery.rollback_authority = { native_restart: true, grant_digest: enrollment.digest, integration_oid: enrollment.integration_oid };
+  }, { closeNativeIntake: true });
+  assert.equal(controller.read().mode, 'rollback');
+  const protection = () => createRepositoryEffectStore().read().protections[epicKey(completed.binding)];
+  assert.equal(protection().mode, 'active', 'graph hold is durable before shared protection is updated');
+  assert.throws(() => staleController.attachEpic(f.graph, completed.binding), { code: 'EPIC_OWNER_REQUIRED' });
+  const target = bindEffectTarget({ worktree: f.root, branch: 'epic/a' });
+  assert.throws(() => staleController.reserveEffect(staleOwner, { target, action: 'aggregate-create', intentId: 'stale-after-withdrawal' }),
+    { code: 'EFFECT_HELD' });
+  const rollback = { ...approval(restart.status().identity, Date.now()), direction: 'rollback' };
+  rollback.approval.enrollment = enrollment;
+  assert.equal(restart.request('rollback', rollback).restart.direction, 'rollback');
+  assert.equal(protection().mode, 'rollback');
+});
+
+test('enrolled coordinator takes over published restart from a dead process before its lease expires', async t => {
+  const f = fixture(t);
+  const { completeNativeRestart } = require(scripts + 'epic-coordinator.cjs');
+  const runtime = require(scripts + 'epic-runtime.cjs');
+  const predecessor = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e4)'], { detached: true, stdio: 'ignore' });
+  const exited = once(predecessor, 'exit');
+  t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) process.kill(-predecessor.pid, 'SIGKILL'); });
+  const enrollment = { id: 'phase-55', digest: 'c'.repeat(64), integration_oid: f.git('rev-parse', 'HEAD') };
+  const fixtureIO = { async step(script) {
+    if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+    assert.equal(script, 'state-sync.cjs');
+    return publishFixture(f, {});
+  } };
+  publishFixture(f, {});
+  const first = createRestart({ graphDir: f.graph, phase: 55, ownerPid: predecessor.pid, enrollment, fixtureIO });
+  const proof = { ...approval(first.status().identity, Date.now()), direction: 'activate' };
+  proof.approval.enrollment = enrollment;
+  const drained = first.request('activate', proof);
+  const publishing = await first.reconcile(inventory(f, drained, proof));
+  assert.ok(publishing.restart.publication);
+  assert.equal(publishing.restart.stage, 'publishing');
+  process.kill(-predecessor.pid, 'SIGKILL');
+  await exited;
+  assert.ok(publishing.owner.expires_at > Date.now());
+
+  const identity = { pid: process.pid, group: process.pid, started: 'fixture successor process' };
+  const ownerId = 'epic-coordinator-v1-' + process.pid + '-' + runtime.digest(identity.started);
+  const info = { common: f.common, scope: { graph_dir: f.graph, phase: 55 },
+    members: ['T-55-01', 'T-55-02', 'T-55-03'] };
+  const controller = runtime.controllerFor(info, { ownerId });
+  const restart = createRestart({ graphDir: f.graph, phase: 55, ownerId, ownerPid: process.pid, enrollment, fixtureIO });
+  let reads = 0;
+  const readEvidence = () => {
+    if (++reads <= 2) throw Object.assign(new Error('inventory refresh pending'), { code: 'ENOENT' });
+    const evidence = inventory(f, restart.status(), proof);
+    evidence.epic.restart_epoch = publishing.owner.epoch;
+    evidence.epic.restart_lease = publishing.owner.lease_id;
+    return evidence;
+  };
+  const result = await completeNativeRestart({ native: { restart, enrollment, readEvidence }, controller, info, ownerId,
+    identify: () => identity, direction: 'activate', deadline: Date.now() + 10_000,
+    upperBound: proof.deadline_at, grace: proof.grace_ms, pollMs: 1, reauthorize() {} });
+  assert.equal(result.restart.id, publishing.restart.id);
+  assert.equal(result.owner.epoch, publishing.owner.epoch + 1);
+  assert.equal(result.owner.pid, process.pid);
+  assert.equal(result.restart.stage, 'complete');
+});
+
 
 function bindLegacyFixture(f, controller, statuses) {
   const scope = bindEpic({ graphDir: f.graph, phase: 56 });
@@ -1721,8 +1850,12 @@ for (const tracked of [true, false]) {
       }
       return publishFixture(f, statuses);
     } };
-    const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: old.pid, fixtureIO: io });
+    const ownerId = 'installed-epic-worker';
+    const enrollment = { id: 'phase-55', digest: 'c'.repeat(64), integration_oid: aggregate.heads.main };
+    const start = createRestart({ graphDir: f.graph, phase: 55, ownerPid: old.pid, ownerId, enrollment, fixtureIO: io });
     const proof = approval(start.status().identity, Date.now());
+    assert.throws(() => start.request('activate', proof), { code: 'ROLLOUT_DISABLED' });
+    proof.approval.enrollment = enrollment;
     publishFixture(f, statuses, ['T-55-01', 'T-55-02', 'T-56-01']);
     const escalations = { tickets: { 'T-55-03': { reason: 'needs a human decision' } } };
     fs.writeFileSync(path.join(f.graph, 'escalations.json'), JSON.stringify(escalations));
@@ -1752,19 +1885,33 @@ for (const tracked of [true, false]) {
     assert.deepEqual(republished.restart.holds, []);
     const active = start.complete(evidence);
     assert.equal(active.mode, 'active');
+    assert.equal(active.owner.owner_id, ownerId);
+    assert.equal(active.owner.pid, old.pid);
+    assert.deepEqual(active.restart.approval.approval.enrollment, enrollment);
+    const parentObserver = createRunController({ ownerId });
+    assert.throws(() => parentObserver.attachRestartOwner(f.graph, active.binding,
+      { transition: active.restart.id, enrollment }), { code: 'EPIC_OWNER_REQUIRED' });
     assert.equal(active.owner.epoch, republished.owner.epoch);
     assert.equal(active.checkpoint.parks['T-55-01'].reference, 'owned fixture park');
     assert.equal(active.checkpoint.parks['T-55-03'].kind, 'escalation');
     assert.equal(active.restart.prior_checkpoint.parks['T-55-01'], undefined);
 
-    const neighbor = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, fixtureIO: io });
+    const neighborEnrollment = { ...enrollment, id: 'phase-56' };
+    const neighbor = createRestart({ graphDir: f.graph, phase: 56, ownerPid: process.pid, ownerId,
+      enrollment: neighborEnrollment, fixtureIO: io });
     const neighborProof = approval(neighbor.status().identity, Date.now());
+    neighborProof.approval.enrollment = neighborEnrollment;
     const neighborDrain = neighbor.request('bind-legacy', neighborProof);
     const neighborEvidence = inventory(f, neighborDrain, neighborProof);
     const neighborPrepared = await neighbor.reconcile(neighborEvidence);
     assert.deepEqual(neighborPrepared.restart.holds, []);
     const legacy = neighbor.complete(neighborEvidence);
     assert.equal(legacy.mode, 'legacy');
+    const attached = parentObserver.attachRestartOwner(f.graph, legacy.binding,
+      { transition: legacy.restart.id, enrollment: neighborEnrollment });
+    assert.deepEqual(attached, legacy.binding);
+    assert.throws(() => parentObserver.attachRestartOwner(f.graph, legacy.binding,
+      { transition: legacy.restart.id, enrollment }), { code: 'EPIC_OWNER_REQUIRED' });
     const legacyView = coordinatorView({ graphDir: f.graph, phase: 56, reference: legacy.binding });
     assert.deepEqual(legacyView.authorizedIds, ['T-56-01']);
     assert.throws(() => authenticateEpicBinding(f.graph, legacy.binding), { code: 'EPIC_OWNER_REQUIRED' });
@@ -1819,10 +1966,25 @@ for (const tracked of [true, false]) {
     assert.equal(pending.status, 'linked');
     aggregate.restoreReadyReadback();
 
+    const { completeNativeRestart, completedNativeRollback } = require(scripts + 'epic-coordinator.cjs');
+    const runtime = require(scripts + 'epic-runtime.cjs');
+    const identity = { pid: process.pid, group: process.pid, started: 'fixture rollback worker process' };
+    const rollbackOwner = 'epic-coordinator-v1-' + process.pid + '-' + runtime.digest(identity.started);
+    const info = { common: f.common, scope: { graph_dir: f.graph, phase: 55 },
+      members: ['T-55-01', 'T-55-02', 'T-55-03'] };
+    const withdrawingOwner = ctl.attachEpic(f.graph, active.binding);
+    ctl.updateEpic(withdrawingOwner, checkpoint => {
+      checkpoint.recovery.coordinator = { enrollment_id: enrollment.id, scope: info.scope, intake: false,
+        grant_digest: enrollment.digest, integration_oid: enrollment.integration_oid };
+      checkpoint.recovery.rollback_authority = { native_restart: true, reason: 'approval_withdrawn',
+        grant_digest: enrollment.digest, integration_oid: enrollment.integration_oid };
+    }, { closeNativeIntake: true });
     process.kill(-old.pid, 'SIGTERM');
     await exited;
-    const back = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, fixtureIO: io });
-    const rollbackProof = approval(back.status().identity, Date.now());
+    const back = createRestart({ graphDir: f.graph, phase: 55, ownerPid: process.pid, ownerId: rollbackOwner,
+      enrollment, fixtureIO: io });
+    const rollbackProof = { ...approval(back.status().identity, Date.now()), direction: 'rollback' };
+    rollbackProof.approval.enrollment = enrollment;
     const closed = back.request('rollback', rollbackProof);
     assert.throws(() => ctl.attachEpic(f.graph, active.binding, { publication: true }), { code: 'EFFECT_HELD' });
     const rollbackEvidence = inventory(f, closed, rollbackProof);
@@ -1832,9 +1994,18 @@ for (const tracked of [true, false]) {
     assert.equal(heldRollback.restart.stage, 'reconciling');
     assert.match(heldRollback.restart.holds[0].message, /after aggregate reconciliation/);
     assert.throws(() => coordinatorView({ graphDir: f.graph, phase: 55 }), { code: 'EFFECT_HELD' });
-    const rebuilt = await back.reconcile(rollbackEvidence);
-    assert.deepEqual(rebuilt.restart.holds, []);
-    const rolledBack = back.complete(rollbackEvidence);
+    const controller = runtime.controllerFor(info, { ownerId: rollbackOwner });
+    const rolledBack = await completeNativeRestart({
+      native: { restart: back, enrollment, readEvidence: () => inventory(f, back.status(), rollbackProof) },
+      controller, info, ownerId: rollbackOwner, identify: () => identity, direction: 'rollback',
+      deadline: Date.now() + 10_000, upperBound: rollbackProof.deadline_at, grace: rollbackProof.grace_ms,
+      pollMs: 1, reauthorize() {},
+    });
+    assert.equal(rolledBack.restart.id, closed.restart.id);
+    assert.equal(rolledBack.restart.stage, 'complete');
+    assert.deepEqual(completedNativeRollback(back.status(), info, enrollment.id), { kind: 'withdrawn', reason: 'approval_withdrawn' });
+    assert.equal(completedNativeRollback(back.status(), info, 'unrelated-enrollment'), null);
+    assert.equal(controller.read().owner.lease_id, rolledBack.binding.lease_id);
     assert.equal(rolledBack.mode, 'legacy');
     assert.equal(rolledBack.owner.epoch, active.owner.epoch + 1);
     assert.equal(reconciled.length, 2);

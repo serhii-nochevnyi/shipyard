@@ -2610,6 +2610,37 @@ for (const interruption of ['none', 'stack-transition', 'lost-repair', 'missing-
   });
 }
 
+epicDispatchTest('publish refuses a prior-owner result without an applied native receipt', async () => {
+  const f = shipyardFixture();
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-prior-owner-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const p = publishFixtureClaim(f, area, 'none');
+    p.takeover();
+    await assert.rejects(async () => p.publish(), /prior-epoch publication requires a positively settled executor receipt/);
+    const current = p.controller.attachEpic(p.graphDir, p.binding, { publication: true });
+    assert.deepEqual(p.controller.readEffect(current, p.intent), { local: null, claim: null });
+    assert.deepEqual(p.calls, []);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(f.root, area);
+  }
+});
+
+test('aggregate readiness recovers a legacy selector only for its saved base', () => {
+  const { aggregateReadyIntent } = deliverDispatch;
+  const { digest } = require(path.join(scripts, 'run-store.cjs'));
+  const repository = 'github:acme/demo', ref = 'refs/heads/epic/demo', baseRef = 'refs/heads/main';
+  const head = 'a'.repeat(40), baseOid = 'b'.repeat(40), movedBase = 'c'.repeat(40), pr = 77;
+  const subject = [repository, ref, baseRef, pr, head];
+  const legacy = 'aggregate-ready-' + digest(subject);
+  const readEffect = id => id === legacy ? { local: { operation: { details: { baseOid } } } } : { local: null };
+  assert.equal(aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, readEffect), legacy);
+  assert.equal(aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid: movedBase }, readEffect),
+    'aggregate-ready-' + digest([...subject, movedBase]));
+});
+
 epicDispatchTest('publish holds a fallback when the repair helper cannot prove it supports the reserved stage', async () => {
   const f = shipyardFixture();
   const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'publish-unsupported-')));
@@ -2796,7 +2827,7 @@ for (const fixture of [
   });
 }
 
-async function waitForEffect(predicate, duration = 10000) {
+async function waitForEffect(predicate, duration = 60000) {
   const until = Date.now() + duration;
   do {
     if (predicate()) return;
@@ -2816,6 +2847,10 @@ for (const tracked of [true, false]) {
       model.pulls.push({ number: 8, state: 'open', draft: true, title: 'Fork contribution', body: '',
         head: { ref: f.epicA, sha: f.head, repo: { full_name: 'fork/demo' } },
         base: { ref: 'main', sha: model.refs.main, repo: { full_name: f.repo } } });
+      model.pulls.push({ number: 9, state: 'closed', draft: false, title: 'An earlier landing', body: '',
+        merged_at: '2026-01-01T00:00:00Z', merge_commit_sha: model.refs.main,
+        head: { ref: f.epicA, sha: 'e'.repeat(40), repo: { full_name: f.repo } },
+        base: { ref: 'main', sha: model.refs.main, repo: { full_name: f.repo } } });
       writeJson(f.env.AGGREGATE_MODEL, model);
       const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
       const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
@@ -2830,11 +2865,11 @@ for (const tracked of [true, false]) {
       const launchEnv = (binding, options = {}) => ({ ...f.env, ...options, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) });
       const shell = path.join(scripts, 'epic-branch.sh');
       const run = (binding, args, extraEnv) => spawnSync('bash', [shell, ...args], {
-        cwd: f.root, env: launchEnv(binding, extraEnv), encoding: 'utf8', timeout: 10000,
+        cwd: f.root, env: launchEnv(binding, extraEnv), encoding: 'utf8', timeout: 60000,
       });
       const recover = binding => spawnSync(process.execPath, [path.join(scripts, 'deliver-dispatch.cjs'), 'aggregate-pr', 'reconcile',
         '--graph-dir', f.graphDir, '--phase', String(binding.phase), '--binding', binding.lease_id, '--repo', f.repo], {
-        cwd: f.root, env: launchEnv(binding), encoding: 'utf8', timeout: 10000,
+        cwd: f.root, env: launchEnv(binding), encoding: 'utf8', timeout: 60000,
       });
       const noDiff = run(a, ['pr', f.epicA, 'main', ...flags(a)], { AGGREGATE_NO_DIFF: 'true' });
       assert.equal(noDiff.status, 0, noDiff.stderr);

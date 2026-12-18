@@ -1,7 +1,7 @@
 ---
 name: deliver
 description: "Delivery (loop 3): cold start → ticket board → scope selection → worktree/PR per ticket → babysit to green (CI + CodeRabbit/Copilot re-init). At the end of the phase — integrator. Use when tickets already exist and the user explicitly wants them shipped as PRs — it opens PRs and drives merges, so invoke it deliberately, not from idle discussion."
-argument-hint: "[comma-separated tickets — optional, otherwise choose from the board]"
+argument-hint: "[comma-separated tickets] [--epic-enrollment ID (Codex whole phase)]"
 allowed-tools:
   - Read
   - Write
@@ -114,7 +114,8 @@ waiting         ci       — checks still running (NOT a fixpoint, NOT a reason 
                 merge (human)/checkpoint — a human's move (fixpoint-compatible): an
                            unanswered `human_checkpoint`, a certified draft where no
                            check ran, or `CHANGES_REQUESTED` with ZERO unresolved
-                           threads (`wait-human`)
+                           threads (`wait-human`; a bot's own verdict is first
+                           asked for again with `rerequest`)
 parked          blocked  — deps unsatisfied, or parked by this run
 ```
 
@@ -193,7 +194,7 @@ CodeRabbit, Copilot — tens of minutes of waiting). They are split:
 
 ```text
 main loop   execute / publish  — worktrees, executors, new PRs, the cascade
-SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / merge
+SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / rerequest / merge
             / wait-ci / wait-parent / wait-human — everything about an OPEN PR,
             until it is merged into the epic, parked, or handed to a human
 ```
@@ -554,6 +555,14 @@ phase before arming Stop, syncing, or running any lifecycle effect. Use the same
 absolute graph in every nested command and verify each foreign repository from its
 own execution checkout. Set `SCRIPTS` to the resolved delivery scripts directory.
 
+For a Codex call with `--epic-enrollment ID`, resolve the runtime, validate
+the graph and identify the canonical project and phase as usual. Use the normal
+repository preflight to refresh the authenticated integration ref when its
+current commit needs to be fetched. Use the existing board for scope selection.
+Leave foreground state publication, epic refresh, worktree reaping and
+other writer steps to the applicable owner or cutover workflow. For Codex
+without the selector and for Claude, use the ordinary cold start below.
+
 ```sh
 node "$SCRIPTS/epic-restart.cjs" status --graph "$GRAPH" --phase "$PHASE"
 ```
@@ -710,6 +719,79 @@ each result. A refusal still holds the intent and completion.
   executes, publishes and is reviewed now; only its MERGE waits until those parents
   land in the epic (`waiting.parent`, or `waiting.human` behind a person). A parent
   with no branch, or one whose branch cannot be traced, still blocks.
+
+### Explicit Codex epic enrollment
+
+After canonical graph, member and phase selection, check the original user
+arguments. An ordinary Codex call without `--epic-enrollment` continues to the
+tracker read and Step 2. A Codex call with `--epic-enrollment ID` requires one
+complete canonical phase in the selected repository. Pass the original ID, the
+absolute canonical graph and numeric phase to the coordinator. Keep shell
+variables quoted and use the same installed script root as the delivery host.
+Claude uses its ordinary route. If given the Codex selector in Claude, report
+that the selector requires Codex.
+
+```sh
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/epic-coordinator.cjs" probe --graph-dir "$GRAPH" --phase "$PHASE" --enrollment-id "$ENROLLMENT"
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/epic-coordinator.cjs" start --graph-dir "$GRAPH" --phase "$PHASE" --enrollment-id "$ENROLLMENT"
+```
+
+In the enrolled route, report a probe or start hold with its scope, capability,
+reason and next observation. Keep the invocation in this route when held.
+On `started` or `attached`, report the owner PID and epoch, the integration
+OID and the current outcome. The client can leave after durable owner
+acknowledgement. Pending CI, an unresolved effect and an aggregate human
+merge decision are distinct outcomes. A quiet front continues to wait for
+verified integration landing.
+
+```sh
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/epic-coordinator.cjs" status --graph-dir "$GRAPH" --phase "$PHASE"
+node "${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/epic-coordinator.cjs" resume --graph-dir "$GRAPH" --phase "$PHASE" --enrollment-id "$ENROLLMENT"
+```
+
+Use `status` for a read-only observation. Use `resume` only on an explicit
+operator request after an interrupted owner, when the predecessor lease has
+expired and its process group and retained effects can be accounted for.
+Inspect any outstanding intent or attempt named by the hold.
+
+The operator records `ship.epic_enrollments[ID]` through the repository's
+protected change process. The trust root is the authenticated default branch.
+Any integration override comes from its protected committed
+`.planning/config.json`. The current authenticated integration OID must
+contain a readable regular config blob with the selected approval. The
+config entry binds `runtime: "codex"`, `repository`, `repository_id`,
+`graph_dir`, `phase`, sorted `members`, and `members_sha256` for the
+canonical member rows. It includes `policy_version`, `policy_hash`, the
+qualified `source_oid`, `package_sha256` and `installed_bundle_sha256`, the
+named `operator` and `abort_authority`, `expires_at` as Unix milliseconds, and
+`startup_timeout_ms`, `poll_ms`, `retry_timeout_ms` and `grace_ms` as
+durations. Use the digests from strict installed qualification. A worktree
+edit, tracker override, role file or ticket preauthorization cannot supply
+this enrollment. To withdraw it, remove or disable the entry through the
+same protected process. Intake closes at withdrawal or expiry. Existing
+controller fences stay in place while already-authorized attempts settle or
+an exact hold is visible.
+
+For native restart, the protected entry names an absolute
+`cutover_evidence_path` in the host operator's private
+`~/.local/state/shipyard/epic-restart/` directory. The directory is mode `0700`
+and the evidence is a regular JSON file belonging to that operator with mode
+`0600`. The evidence binds the direction, enrollment ID and digest, integration
+OID, and original approval deadline. After the worker requests a transition,
+refresh the inventory for that transition and the current Git guard generation.
+A separate `rollback_evidence_path` may be recorded for withdrawal. Resume a
+recorded rollback with the original approval after its previous worker exits
+and while its original grace window remains open.
+
+Report the proof state for the epic owner and cutover, native executor, Step 4
+guard consumer, linked receipts, scoped publication and reconciliation, open
+PR repair and rerun, head-pinned merge and child retarget, aggregate review
+and handoff, signer, provider, tracker and remote access. The read-only probe
+reports unavailable prerequisites and unproven mutation behavior. Activation
+needs verified cutover inventory and target protection. Existing native role,
+GitHub, CI, branch, tracker and human approval policies apply at their current
+entry points. The phase integration PR follows the existing human merge
+workflow.
 
 ### Tracker eligibility read (only when `jira_todo_statuses` is non-empty)
 
@@ -1029,7 +1111,7 @@ point reads the WHOLE round from the front, one repository at a time. Before
 launching it runs the sentinel preflight (`sentinel-preflight.cjs`'s
 `preflightRound`, never invoked by hand) over every guarded PR: fetch and
 fast-forward each PR's base in the checkout that owns it, then re-run
-`state-sync.cjs`. A failed fetch, a diverged base or a worktree with tracked changes
+`state-sync.cjs`. A failed fetch, a diverged base or a worktree with tracked `.planning` changes
 (`state-sync.cjs` output is untracked runtime state and commits nothing) is a REFUSAL from `launch` itself, reported VERBATIM
 with the exact command it names; nothing is launched over it. On success `launch`
 returns `{dispatch_id, ticket, role, runtime, log, result}` and the guard runs
