@@ -2135,8 +2135,23 @@ function provenanceInert(directory, name) {
   if (!PROVENANCE_NOISE_NAMES.has(name) && !PROVENANCE_STAGING_NAME.test(name) && !PROVENANCE_WRITER_NAME.test(name)) return false;
   try { return fs.lstatSync(path.join(directory, name)).isFile(); } catch { return false; }
 }
-// @invariant: a provenance file no authenticated pin names is unknown; this check reads and creates nothing.
+// @invariant: a member seen while the catalogue lock is held may be mid-publication, so it is judged after the lock is released.
 function provenanceFindings(worktreePath) {
+  let result = scanProvenance(worktreePath);
+  if (!result.findings.some(item => item.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER')) return result;
+  let lockPath;
+  try { lockPath = path.join(archiveAuthorityDirectory(fs.realpathSync(worktreePath)), 'catalogue.lock'); } catch { return result; }
+  const deadline = Date.now() + ARCHIVE_LOCK_WAIT_MS;
+  for (;;) {
+    const held = fs.existsSync(lockPath);
+    result = scanProvenance(worktreePath);
+    if (!held || Date.now() >= deadline || !result.findings.some(item => item.code === 'LEGACY_HISTORY_UNKNOWN_MEMBER')) return result;
+    sleepSync(25);
+  }
+}
+
+// @invariant: a provenance file no authenticated pin names is unknown; this check reads and creates nothing.
+function scanProvenance(worktreePath) {
   const worktree = fs.realpathSync(worktreePath);
   try {
     const directory = archiveAuthorityDirectory(worktree);
