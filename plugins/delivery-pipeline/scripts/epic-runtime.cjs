@@ -1549,12 +1549,21 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     const first = (bucket) => (view.front.actionable[bucket] || []).find(id => info.members.includes(id));
     const unpublished = id => ['pending', 'branched'].includes(view.state[id]?.status) && !view.state[id].pr
       && !view.state[id].pr_binding && Object.values(attempts()).some(entry => committedSuccessor(entry, id));
-    const publishTicket = first('publish') || info.members.find(unpublished);
-    if (publishTicket) {
-      if (!seams.publish) return { ...base, hold: hold('scoped_publication', 'scoped_publication_unavailable', 'qualify_bound_publish_and_journal') };
-      const { action } = publicationCandidate(publishTicket, context);
-      eligible.push({ kind: 'action', action });
-      return { ...base, eligible };
+    const publishable = [...new Set([...(view.front.actionable.publish || []).filter(id => info.members.includes(id)),
+      ...info.members.filter(unpublished)])];
+    let skippedPublication;
+    if (publishable.length && !seams.publish) {
+      return { ...base, hold: hold('scoped_publication', 'scoped_publication_unavailable', 'qualify_bound_publish_and_journal') };
+    }
+    for (const ticket of publishable) {
+      // @invariant: One member's unverifiable publication (e.g. a moved claim base) must not stall the other members.
+      try {
+        const { action } = publicationCandidate(ticket, context);
+        return { ...base, eligible: [{ kind: 'action', action }] };
+      } catch (error) {
+        if (!error.epicHold) throw error;
+        skippedPublication ??= error.epicHold;
+      }
     }
     for (const bucket of ['fix', 'finalize', 'merge']) {
       const ticket = first(bucket);
@@ -1608,6 +1617,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         { ...subject, attempt: emptyLineage(id) });
       return { ...base, settled: anchor, eligible: [{ kind: 'action', action }] };
     }
+    if (skippedPublication && !eligible.length && !waits.length) return { ...base, hold: skippedPublication };
     const observe = waits[0];
     if (observe && !eligible.length) eligible.push({ kind: 'action', action: observe.action });
     return { ...base, eligible, waits, tracker: { kind: 'disabled' },
