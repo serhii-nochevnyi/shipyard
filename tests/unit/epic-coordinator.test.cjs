@@ -1594,6 +1594,68 @@ if (require.main === module) {
     });
   }
 
+  function publicationSnapshot(fx, candidates) {
+    const other = fx.info.members.find(id => id !== fx.ticket);
+    fx.state[other] = { status: 'pending', branch: 'ticket/' + other, base: 'main', base_oid: oid('b') };
+    Object.assign(fx.adapter.seams, { executor: true, admission: { scopedFront: () => ({ candidates }) } });
+    return async () => {
+      const iteration = runtime.productionRuntime(fx.info, fx.adapter.controller, { config: {} }, fx.adapter.seams)
+        .iteration({ binding: fx.adapter.binding, deadline: Date.now() + 3000, intake: true, authorizeNew: () => true });
+      const held = await iteration.prepare();
+      return { held, snapshot: held ? null : iteration.ports.observe({ now: Date.now() }), other };
+    };
+  }
+
+  for (const variant of ['epic', 'stacked parent', 'pushed branch']) {
+    test('a committed result on a moved ' + variant + ' base is skipped without stalling other members', async t => {
+      const fx = executorPublication(t);
+      const { ticket, declared, attempts, state, actionable } = fx;
+      const claim = 'successor-' + randomUUID();
+      attempts[claim] = fx.settle(fx.prepare(fx.claimFor(claim)), 'committed');
+      const stacked = variant === 'stacked parent', pushed = variant === 'pushed branch';
+      const baseName = stacked ? 'ticket/parent' : 'main';
+      if (stacked) attempts[claim].base = { base: baseName, oid: fx.base, ref: 'refs/remotes/origin/' + baseName };
+      state[ticket] = { status: pushed ? 'branched' : 'pending', branch: declared.branch, base: baseName, base_oid: oid('c') };
+      actionable.publish = pushed ? [ticket] : [];
+      const observe = publicationSnapshot(fx, [fx.info.members.find(id => id !== ticket)]);
+      const { held, snapshot, other } = await observe();
+      assert.equal(held, null, JSON.stringify(held));
+      assert.deepEqual(snapshot.eligible.map(item => [item.action.kind, item.action.ticket]), [['launch_successor', other]]);
+
+      fx.adapter.seams.admission.scopedFront = () => ({ candidates: [] });
+      const alone = await observe();
+      assert.deepEqual([alone.held?.kind, alone.held?.reason, alone.held?.ticket], ['hold', 'publication_artifact_unverified', ticket]);
+    });
+  }
+
+  test('a stale publication candidate does not hide a later current one', async t => {
+    const fx = executorPublication(t);
+    const { ticket, declared, attempts, state, actionable } = fx;
+    const claim = 'successor-' + randomUUID();
+    attempts[claim] = fx.settle(fx.prepare(fx.claimFor(claim)), 'committed');
+    state[ticket] = { status: 'pending', branch: declared.branch, base: 'main', base_oid: fx.base };
+    const observe = publicationSnapshot(fx, []);
+    const stale = fx.info.members.find(id => id !== ticket);
+    state[stale] = { status: 'branched', branch: 'ticket/' + stale, base: 'main', base_oid: fx.base };
+    actionable.publish = [stale];
+    const { held, snapshot } = await observe();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(item => [item.action.kind, item.action.ticket]), [['publish', ticket]]);
+  });
+
+  test('a committed result on the current base is still published before other members launch', async t => {
+    const fx = executorPublication(t);
+    const { ticket, declared, attempts, state, actionable } = fx;
+    const claim = 'successor-' + randomUUID();
+    attempts[claim] = fx.settle(fx.prepare(fx.claimFor(claim)), 'committed');
+    state[ticket] = { status: 'pending', branch: declared.branch, base: 'main', base_oid: fx.base };
+    actionable.publish = [];
+    const { held, snapshot } = await publicationSnapshot(fx, [fx.info.members.find(id => id !== ticket)])();
+    assert.equal(held, null, JSON.stringify(held));
+    assert.deepEqual(snapshot.eligible.map(item => [item.action.kind, item.action.ticket, item.action.head]),
+      [['publish', ticket, fx.head()]]);
+  });
+
   test('approval monitor pauses on unreadable approval, fetches a missing integration commit and withdraws on denial', () => {
     let clock = 0, response = null;
     const fetched = [];
