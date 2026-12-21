@@ -29,6 +29,41 @@ const MIN_BODY_CHARS = 200; // below this an artifact is still a template stub
 
 const errors = [];
 
+function sectionContent(text, heading) {
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => heading.test(l));
+  if (start < 0) return null;
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((l) => /^#{1,2}\s/.test(l));
+  return body((end < 0 ? rest : rest.slice(0, end)).join('\n')).trim();
+}
+
+// @contract: the level ladder is checked by headings and bold labels only; its content is the human gate.
+function levelErrors(file, text) {
+  const found = [];
+  if (file === 'OPTIONS.md') {
+    if (!/^##\s+Option\b[^\n]*\bminimal\b/im.test(text)) {
+      found.push('OPTIONS.md: no Minimal option (expected "## Option A — Minimal: <the smallest change that meets every Must criterion>")');
+    }
+    const sufficiency = sectionContent(text, /^##\s+Sufficiency check\b/i);
+    if (!sufficiency) {
+      found.push('OPTIONS.md: no filled "## Sufficiency check" (state whether Minimal meets every Must criterion)');
+    }
+  }
+  if (file === 'DECISIONS.md') {
+    const level = /\*\*Architecture level:\*\*\s*(minimal|balanced|full)\b/i.exec(text);
+    if (!level) {
+      found.push('DECISIONS.md: no "**Architecture level:** minimal | balanced | full" decision');
+    } else if (level[1].toLowerCase() !== 'minimal') {
+      const why = /\*\*Why not smaller:\*\*[ \t]*([^\n]*)/i.exec(text);
+      if (!why || !why[1].trim() || /^n\/?a\b/i.test(why[1].trim())) {
+        found.push(`DECISIONS.md: level ${level[1].toLowerCase()} needs "**Why not smaller:** <the Must criterion the smaller level fails>"`);
+      }
+    }
+  }
+  return found;
+}
+
 function body(text) {
   // Measure REAL content: drop the frontmatter block (PROBLEM.md ships a status
   // stub, which would otherwise count towards the threshold), then headings,
@@ -57,6 +92,7 @@ for (const f of REQUIRED) {
       for (const q of open) errors.push(`    ${q.trim()}`);
     }
   }
+  errors.push(...levelErrors(f, text));
   if (f === 'DECISIONS.md' && !/^##\s+/m.test(text)) {
     errors.push('DECISIONS.md: no decision entries (expected "## <decision title>" sections)');
   }

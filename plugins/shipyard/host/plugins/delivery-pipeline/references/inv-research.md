@@ -72,10 +72,25 @@ or an undeployed build; each burned a full hypothesis-and-disprove cycle on a
 behaviour completely — no defect analysis survives skipping this check.
 
 ## Line 2 — alternatives & prior art (→ OPTIONS.md draft)
-Enumerate 2–4 genuinely different approaches (including "do nothing" /
-"buy not build" where sane). For each: sketch, cost/complexity, risks,
-what it forecloses. Comparative table mandatory. No recommendation yet —
-options belong to the human.
+Enumerate 2–4 genuinely different approaches as a ladder of architecture
+levels: Minimal, then Balanced and/or Full. "Do nothing" / "buy not build"
+may be listed separately where sane; they do not replace the Minimal level.
+- **Minimal is mandatory.** It is the smallest change that meets every
+  "Must" criterion in PROBLEM.md, reusing existing modules, state and
+  commands. Design it seriously: it is the baseline every larger level is
+  measured against, not a strawman.
+- **Size in numbers.** For each level estimate production files touched,
+  production lines added/removed, new state/contracts/schemas/commands/config
+  keys, and tickets. Ranges are fine; calibrate on comparable past changes
+  and label guesses as assumptions. Low/Medium/High alone is not an estimate.
+- **Marginal value.** For each larger level, name the Must criterion it adds
+  over the previous level; if it adds only Nice-to-have, say so. State whether
+  the next level can be reached later without rework.
+- **Sufficiency check.** State as a fact whether Minimal meets every Must
+  criterion; if not, name the failing criterion and the evidence.
+Do not add a mechanism that no Must criterion needs. Comparative table
+mandatory. No recommendation — options belong to the human; the sufficiency
+check is evidence, not a choice.
 
 ## Line 3 — constraints (→ RESEARCH.md "Constraints" + seeds for CONSTRAINTS)
 Hard technical constraints (compat promises, schema/migration limits, perf

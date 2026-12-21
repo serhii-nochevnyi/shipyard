@@ -90,7 +90,9 @@ Read `.planning/investigations/` (may not exist):
 4. **Intake interview**: a raw statement is not accepted silently. Ask via
    AskUserQuestion the questions that are missing for PROBLEM.md: for whom / current
    pain / what success will be / what is definitely out of scope. Ask only what you
-   cannot derive from the statement. Fill in PROBLEM.md.
+   cannot derive from the statement. Split success into **Must** (the minimum
+   acceptable outcome) and **Nice to have**; when the user gives one list, ask
+   which items are truly required. Fill in PROBLEM.md.
 5. **Research fan-out**: build the initial four-line request once from the
    canonical graph and investigation files with
    `deliver-dispatch.cjs build research <INV-id>`. The builder reads
@@ -179,8 +181,11 @@ Read `.planning/investigations/` (may not exist):
    `OPEN-QUESTIONS.md`. Missing or duplicated canonical lines remain hard
    errors. The Codex command path uses the same validator and boundary receipt;
    it has no inline or direct researcher fallback.
-6. Show the user a summary: how many options, key risks, the list of
-   open questions. Next — Step 2.
+6. Show the user a summary: the options as a ladder with their size
+   estimates, the sufficiency check (whether Minimal meets every Must
+   criterion, and if not, which one fails), key risks, and the list of open
+   questions. If Minimal is sufficient, say so plainly — it is a fact for the
+   user, not your recommendation. Next — Step 2.
 
 ### Recovering one failed research line
 
@@ -239,6 +244,22 @@ accepted INV-014 research lines instead of launching them again.
 
 The goal of each session: close OPEN-QUESTIONS and lock down positions.
 
+- **Choose the architecture level first.** Before any other design question,
+  ask the user via AskUserQuestion which level to build: Minimal, Balanced or
+  Full, each option previewing its size estimate, the Must criteria it meets,
+  and what it adds over the smaller level. Put Minimal first. Invite the user
+  to challenge the ladder (a smaller variant, a merge of two levels). Record
+  the choice as the first decision with `**Architecture level:**` and
+  `**Why not smaller:**` (the Must criterion the smaller level fails; `n/a`
+  for minimal).
+- **Every later mechanism earns its place.** When a decision adds a mechanism
+  (state, command, contract, config key, abstraction), name the Must criterion
+  it serves. A mechanism that serves only Nice-to-have goes to the user as
+  "defer or include?", with the cost from OPTIONS.md.
+- **Questions follow the level.** A question that matters only for a level
+  that was not chosen closes as `- [x] <question> → not applicable at the
+  chosen level`; do not turn it into a decision.
+
 - Questions that research can answer — close them with agents yourself.
 - Decision questions — bring them to the user (AskUserQuestion, with options from
   OPTIONS.md and trade-offs in the previews, where appropriate).
@@ -254,12 +275,16 @@ The goal of each session: close OPEN-QUESTIONS and lock down positions.
 When no `- [ ]` remains in OPEN-QUESTIONS.md — propose closing yourself:
 
 1. `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/validate-inv.cjs <INV-dir>` — must be OK.
+   It also requires a Minimal option and a sufficiency check in OPTIONS.md and
+   the architecture-level decision in DECISIONS.md.
 2. Generate the ADR package in `.planning/architecture/`:
    - `ADR-NNN-<slug>.md` — from DECISIONS.md, using
      `${CLAUDE_PLUGIN_ROOT}/templates/adr/ADR.md` as the template, in a format that
      `/gsd-plan-phase --ingest` parses (Nygard: Status/Context/Decision/Consequences;
      each locked decision is one bullet under `## Decision`, and scope fences use
-     `## Out of scope`; do not use nested `###` headings for machine-read sections);
+     `## Out of scope`; do not use nested `###` headings for machine-read sections;
+     fill `Architecture level` with the chosen level and its size estimate, so
+     decomposition can see the budget the human agreed to);
    - if there is material: INTERFACES.md, DATA-MODEL.md, ROLLOUT.md.
 3. Check the ADR before closing:
    `node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/adr-ingest.cjs --check --input <ADR path>`

@@ -18,4 +18,10 @@ adr:                  # path to .planning/architecture/ADR-NNN-*.md, filled in a
 
 ## What success will be
 
+<!-- Split success in two. The smallest option is judged against "Must" only. -->
+
+### Must (minimum acceptable outcome)
+
+### Nice to have (would justify a larger option only if the human asks for it)
+
 ## What is definitely out of scope
