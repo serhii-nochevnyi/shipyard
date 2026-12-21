@@ -7,6 +7,7 @@
 - **Supersedes:** none
 - **Related:** none
 - **UI design:** none | <design source>
+- **Architecture level:** minimal | balanced | full — <estimate: production files, lines, tickets>
 
 ## Context
 

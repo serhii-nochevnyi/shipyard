@@ -642,7 +642,11 @@ freshly written. Do not report decomposition success without this.
      the investigation's `PROBLEM.md` or intake material. Show this mapping beside
      the ticket set and ask the user to approve the mapping with that set;
    - who is high-risk and will wait for a human;
-   - how many waves and what will run in parallel; any diamond warnings of the graph.
+   - how many waves and what will run in parallel; any diamond warnings of the graph;
+   - the ADR's `Architecture level` and its estimate beside the actual ticket
+     count and files. When the set clearly exceeds the estimate (for example
+     more than 1.5× the tickets), say so and name the tickets that do not trace
+     to a locked decision, so the user can cut them before approving.
 
    **Then ask which risk classes are pre-authorized.** Every "approve this merge?"
    that arrives at 3am is a decision that could have been made right here, with
