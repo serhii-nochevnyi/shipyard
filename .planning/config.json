@@ -98,7 +98,7 @@
   "delivery_pipeline": {
     "max_concurrent_agents": 4,
     "model_ladder": "adaptive",
-    "gsd_sync": true,
+    "gsd_sync": false,
     "verification_commands": {
       "default": [
         {
