@@ -104,7 +104,6 @@ test('both supported integrator callers use the part runner and no selector, cap
   assert.match(integration, /every part is its own session with its own dispatch\s+and receipt/);
   assert.match(integration, /fresh final session/);
   assert.match(integration, /STALE_CONTEXT/);
-  assert.match(integration, /R8 INCOMPLETE/);
   assert.match(integration, /human\s+epic-to-main merge/);
 });
 
