@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
-const { normalizeAdr, validateAdr, decisionEntries, checkInput } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'adr-ingest.cjs'));
+const { normalizeAdr, validateAdr, decisionEntries, checkInput, decisionLabels, namedAdrs } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'adr-ingest.cjs'));
 
 const ADR_INGEST_CLI = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'adr-ingest.cjs');
 const ADR_TEMPLATE = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'templates', 'adr', 'ADR.md');
@@ -205,6 +205,76 @@ test('decisionEntries returns the flat fixture bullets in order', () => {
 test('decisionEntries length matches the decision count normalizeAdr reports', () => {
   assert.strictEqual(decisionEntries(NESTED).length, normalizeAdr(NESTED).decisions);
   assert.strictEqual(decisionEntries(FLAT).length, normalizeAdr(FLAT).decisions);
+});
+
+const flatAdr = (...bullets) => `# ADR-997 — x\n\n## Decision\n\n${bullets.map((b) => `- ${b}`).join('\n')}\n`;
+
+test('decisionLabels reads flat and nested labels in order', () => {
+  assert.deepStrictEqual(decisionLabels(flatAdr('R-1 Models: use two models', 'R-2 Prompts: re-read the step')), ['R-1', 'R-2']);
+  const nested = '# ADR-996 — x\n\n## Decision\n\n### R-1 Models\n\nText one.\n\n### R-2 Prompts\n\nText two.\n';
+  assert.deepStrictEqual(decisionLabels(nested), ['R-1', 'R-2']);
+});
+
+test('decisionLabels de-duplicates and rejects non-labels', () => {
+  assert.deepStrictEqual(decisionLabels(flatAdr('R-1 a', 'R-1 b')), ['R-1']);
+  assert.deepStrictEqual(decisionLabels(flatAdr('ADR-040 supersedes the older rule')), []);
+  assert.deepStrictEqual(decisionLabels(flatAdr('R-1a text')), []);
+  assert.deepStrictEqual(decisionLabels(flatAdr('R-10 text')), ['R-10']);
+  assert.deepStrictEqual(decisionLabels(flatAdr('**R-12 Decision check**: text')), ['R-12']);
+  assert.deepStrictEqual(decisionLabels(NESTED), []);
+  assert.deepStrictEqual(decisionLabels(FLAT), []);
+});
+
+test('the shipped template is labelled R-1 with one decision', () => {
+  const source = fs.readFileSync(ADR_TEMPLATE, 'utf8');
+  assert.deepStrictEqual(decisionLabels(source), ['R-1']);
+  assert.strictEqual(normalizeAdr(source).decisions, 1);
+});
+
+const NAMES = ['ADR-040-x.md', 'ADR-040-DATA-MODEL.md', 'ADR-041-y.md', 'README.md'];
+
+test('namedAdrs resolves one decision record per id', () => {
+  const text = 'See ADR-040 and ADR-099 and .planning/architecture/ADR-041-y.md';
+  assert.deepStrictEqual(namedAdrs([text], NAMES), {
+    candidates: [{ name: 'ADR-040-x.md', id: 'ADR-040' }, { name: 'ADR-041-y.md', id: 'ADR-041' }],
+    unresolved: ['ADR-099'],
+  });
+});
+
+test('namedAdrs adds companions by path, all names, and dedupes ids', () => {
+  const comp = namedAdrs(['.planning/architecture/ADR-040-DATA-MODEL.md'], NAMES);
+  assert.deepStrictEqual(comp.candidates, [{ name: 'ADR-040-DATA-MODEL.md', id: 'ADR-040' }]);
+  const all = namedAdrs(['nothing'], NAMES, { all: true });
+  assert.ok(all.candidates.some((c) => c.name === 'README.md' && c.id === null));
+  assert.deepStrictEqual(namedAdrs(['nothing'], NAMES), { candidates: [], unresolved: [] });
+  assert.strictEqual(namedAdrs(['ADR-040', 'ADR-040'], NAMES).candidates.length, 1);
+});
+
+test('namedAdrs reports an absent explicitly named path as unresolved', () => {
+  assert.deepStrictEqual(
+    namedAdrs(['.planning/architecture/ADR-099-missing.md'], ['ADR-040-x.md']),
+    { candidates: [], unresolved: ['ADR-099'] },
+  );
+  assert.deepStrictEqual(
+    namedAdrs(['.planning/architecture/ADR-040-GONE.md'], ['ADR-040-x.md']),
+    { candidates: [], unresolved: [] },
+  );
+});
+
+test('namedAdrs accepts a bare ADR-NNN.md filename', () => {
+  assert.deepStrictEqual(namedAdrs(['ADR-040'], ['ADR-040.md']), {
+    candidates: [{ name: 'ADR-040.md', id: 'ADR-040' }],
+    unresolved: [],
+  });
+  assert.deepStrictEqual(namedAdrs(['.planning/architecture/ADR-040.md'], ['ADR-040.md']), {
+    candidates: [{ name: 'ADR-040.md', id: 'ADR-040' }],
+    unresolved: [],
+  });
+});
+
+test('namedAdrs rejects bad input', () => {
+  assert.throws(() => namedAdrs('x', NAMES), TypeError);
+  assert.throws(() => namedAdrs([1], NAMES), TypeError);
 });
 
 done();
