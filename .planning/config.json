@@ -105,6 +105,15 @@
           "argv": [
             "node",
             "--test",
+            "tests/unit/claude-role-host.test.cjs"
+          ],
+          "profile": "sandbox",
+          "timeout_s": 1800
+        },
+        {
+          "argv": [
+            "node",
+            "--test",
             "tests/unit/model-policy.test.cjs",
             "tests/unit/model-capability.test.cjs",
             "tests/unit/codex-agent.test.cjs",
