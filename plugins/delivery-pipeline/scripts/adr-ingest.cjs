@@ -147,6 +147,43 @@ function decisionEntries(markdown) {
     .flatMap((section) => [...directEntries(section.body, section.children), ...section.children.map(childEntry)]);
 }
 
+function decisionLabels(markdown) {
+  const labels = [];
+  for (const entry of decisionEntries(markdown)) {
+    const match = /^([A-Z][A-Z0-9]*-[0-9]+)(?![A-Za-z0-9-])/.exec(entry.replace(/^\*+/, ''));
+    if (!match || match[1].startsWith('ADR-') || labels.includes(match[1])) continue;
+    labels.push(match[1]);
+  }
+  return labels;
+}
+
+function namedAdrs(planTexts, names, options = {}) {
+  if (!Array.isArray(planTexts) || planTexts.some((text) => typeof text !== 'string')) {
+    throw new TypeError('namedAdrs: planTexts must be an array of strings');
+  }
+  const sorted = [...names].sort();
+  const joined = planTexts.join('\n');
+  const ids = [...new Set(joined.match(/\bADR-\d{3}(?![A-Za-z0-9]|-[A-Za-z0-9])/g) || [])].sort();
+  const primary = (id) => sorted.find((name) => {
+    const match = new RegExp(`^${id}-(.+\\.md)$`).exec(name);
+    return match && !/^[A-Z][A-Z0-9-]*\.md$/.test(match[1]);
+  });
+  const candidates = [];
+  const unresolved = [];
+  for (const id of ids) {
+    const name = primary(id);
+    if (name) candidates.push({ name, id });
+    else unresolved.push(id);
+  }
+  for (const name of sorted) {
+    if (candidates.some((c) => c.name === name)) continue;
+    if (!options.all && !joined.includes(`.planning/architecture/${name}`)) continue;
+    const lead = /^(ADR-\d{3})-/.exec(name);
+    candidates.push({ name, id: lead ? lead[1] : null });
+  }
+  return { candidates, unresolved: unresolved.sort() };
+}
+
 function validateAdr(result, input) {
   if (result.decisions > 0) return;
   throw new Error(`${input}: no decisions were found under an ADR Decision section`);
@@ -229,6 +266,8 @@ module.exports = {
   canonical,
   checkInput,
   decisionEntries,
+  decisionLabels,
+  namedAdrs,
   normalizeAdr,
   sectionNodes,
   validateAdr,
