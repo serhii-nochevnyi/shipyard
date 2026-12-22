@@ -1006,3 +1006,15 @@ Plans:
 Plans:
 
 - [ ] TBD — decomposed from ADR-035 decisions R-1…R-15 under the `fine` granularity and `--tdd`; first ticket is the S1/S4 spikes, last ticket is the `1.0.0-rc.5` version bump (rc.3 was released without this phase; rc.4 carries the arch-review base fix HS-48).
+
+### Phase 58: Cover every epic with review and repair it unattended
+
+**Status**: operator-approved scope from accepted ADR-040 (INV-025 Gate 1, 2026-12-22); decomposition in progress
+**Goal**: the Claude grid runs on the 5.6 models and runtime prompts hold no history or contradictions; no epic becomes ready without a complete code review of its head; the final reviews run as one bounded batch; and repairs inside the phase's files and ADR decisions, shared CI causes and narrow scope gaps no longer stop an unattended run.
+**Requirements**: REQ-235, REQ-236, REQ-237, REQ-238, REQ-239, REQ-240, REQ-241, REQ-242, REQ-243, REQ-244, REQ-245, REQ-246, REQ-247, REQ-248, REQ-249, REQ-250, REQ-251, REQ-252, REQ-253, REQ-254, REQ-255, REQ-256
+**Depends on**: none declared; establish exact ticket dependencies during decomposition against `main` at `f6adb8543` (v1.3.0)
+**Plans**: 0; plan against the then-current source before execution
+
+Plans:
+
+- [ ] TBD — decomposed from ADR-040 decisions R-1…R-22 under the `fine` granularity and `--tdd`; order: models and prompts, then reviews, then repairs and stops.
