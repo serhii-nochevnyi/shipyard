@@ -389,10 +389,27 @@ function extensionEligibility({ ticket, paths, tickets, status, existing, declar
   return refused.length ? { ok: false, files: [], refused } : { ok: true, files, refused };
 }
 
-function addScopeExtension(graphDir, ticket, paths) {
+function addScopeExtension(graphDir, ticket, paths, guard) {
   const { withLock, writeAtomic } = require('./lock.cjs');
   return withLock(path.join(graphDir, '.locks'), 'scope-extension', () => {
     const all = readScopeExtensions(graphDir);
+    if (guard) {
+      const verdict = extensionEligibility({
+        ticket, paths, tickets: guard.tickets, status: guard.status, existing: all[ticket] || [],
+        declaredOf: (id) => {
+          const row = guard.tickets[id];
+          const base = row && Array.isArray(row.files) ? row.files.slice() : [];
+          for (const f of all[id] || []) if (!base.includes(f)) base.push(f);
+          return base;
+        },
+      });
+      if (!verdict.ok) {
+        const err = new Error(`${ticket} cannot be extended: ${verdict.refused.map((r) =>
+          `${r.path}: ${r.reason}${r.detail ? ` (${r.detail})` : ''}`).join('; ')}`);
+        err.refused = verdict.refused;
+        throw err;
+      }
+    }
     const merged = [...new Set([...(all[ticket] || []), ...paths])].sort();
     if (merged.length > SCOPE_EXTENSION_MAX) {
       throw new Error(`${ticket} would hold ${merged.length} extension files; the limit is ${SCOPE_EXTENSION_MAX}`);

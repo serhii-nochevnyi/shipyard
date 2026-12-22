@@ -102,7 +102,9 @@ if (unanswerable.length) {
   );
 }
 
-const covered = (p) => declared.some((d) => owns(d, p));
+const planned = Array.isArray(t.files) ? t.files : [];
+const recorded = declared.filter((d) => !planned.includes(d));
+const covered = (p) => planned.some((d) => owns(d, p)) || recorded.includes(p);
 
 const { scopeBase, cascadeInputs } = require(path.join(__dirname, 'diamond-parents.cjs'));
 let measured;
@@ -173,9 +175,9 @@ if (extending) {
   }
   let list;
   try {
-    list = addScopeExtension(graphDir, ticket, outside);
+    list = addScopeExtension(graphDir, ticket, outside, { tickets, status: statusOf });
   } catch (e) {
-    fail(e.message);
+    fail(e.message, e.refused ? 1 : 2);
   }
   if (asJson) console.log(JSON.stringify({ ticket, extended: outside, extension: list, declared: declaredFiles(t, ticket, graphDir) }, null, 2));
   else console.log(`scope-gate: ${ticket} — files_modified extended by ${outside.length} exact file(s): ${outside.join(', ')}; the next attempt sees them`);

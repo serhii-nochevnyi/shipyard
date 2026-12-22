@@ -334,3 +334,18 @@ test('addScopeExtension writes, merges, and refuses a fourth file leaving the fi
 });
 
 done();
+
+test('addScopeExtension rechecks ownership under the lock against the latest record', () => {
+  const dir = extDir();
+  const tickets = { 'T-1': { files: ['src/a.js'] }, 'T-2': { files: ['src/b.js'] } };
+  const guard = { tickets, status: () => 'pending' };
+  assert.deepStrictEqual(gd.addScopeExtension(dir, 'T-1', ['tests/h.js'], guard), ['tests/h.js']);
+  const before = fs.readFileSync(path.join(dir, 'scope-extensions.json'), 'utf8');
+  assert.throws(() => gd.addScopeExtension(dir, 'T-2', ['tests/h.js'], guard), (e) => {
+    assert.strictEqual(e.refused[0].reason, 'owned_by_unfinished_ticket');
+    assert.strictEqual(e.refused[0].detail, 'T-1');
+    return true;
+  });
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'scope-extensions.json'), 'utf8'), before);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
