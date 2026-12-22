@@ -103,6 +103,15 @@
       "default": [
         {
           "argv": [
+            "bash",
+            "-c",
+            "for f in auto-route claude-decompose-host claude-delivery-host claude-dispatch-adapter claude-integrator-parts claude-runtime-host claude-workflow-host codex-arch-review-context context-packet dispatch-record investigation-research model-capability pipeline-config pipeline-stats planning-artifacts repair-artifacts run-controller run-scope sentinel session-handoff usage-attribution workflows-args; do node --test tests/unit/$f.test.cjs || exit 1; done"
+          ],
+          "profile": "host",
+          "timeout_s": 1800
+        },
+        {
+          "argv": [
             "node",
             "--test",
             "tests/unit/claude-role-host.test.cjs"
