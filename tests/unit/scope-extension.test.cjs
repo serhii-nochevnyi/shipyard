@@ -115,3 +115,16 @@ test('a corrupt record fails extend and the plain gate closed, naming the file',
     assert.match(r.stderr, /scope-extensions\.json/);
   }
 });
+
+test('a recorded exact file does not grant a subtree', () => {
+  const f = fixture(['tests/helper.js']);
+  assert.equal(gate(f, 'T-01-01', true).status, 0);
+  git(f.repo, ['rm', '-q', 'tests/helper.js']);
+  fs.mkdirSync(path.join(f.repo, 'tests/helper.js'), { recursive: true });
+  fs.writeFileSync(path.join(f.repo, 'tests/helper.js/a.js'), 'c\n');
+  git(f.repo, ['add', '.']);
+  git(f.repo, ['commit', '-qm', 'subtree']);
+  const r = gate(f, 'T-01-01', false);
+  assert.equal(r.status, 1);
+  assert.deepEqual(JSON.parse(r.stdout).outside, ['tests/helper.js/a.js']);
+});
