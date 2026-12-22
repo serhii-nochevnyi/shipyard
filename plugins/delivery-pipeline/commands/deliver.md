@@ -16,19 +16,9 @@ allowed-tools:
 
 # /shipyard:deliver
 
-## Architecture review follows the live PR target
+After a context compaction or a resumed session, re-read the section of this file for your current step before acting; do not continue from a summary of it.
 
-Architecture review is mandatory only when the live PR base is the repository's
-integration branch: the project's `git.base_branch`, otherwise its repository
-default. A foreign repository uses its own default. Ticket-to-epic and stacked
-ticket-to-ticket PRs report `skipped-by-target`; do not launch architecture
-review, wait for its status/receipt/trailer, or write a synthetic conform verdict.
-Retain genuine reviews and original receipts as history. CI, unresolved feedback,
-conflicts, plan/source scope, current-head checks and human checkpoints still apply.
-
-A direct ticket PR to the integration branch requires its own fresh authenticated
-review. For the phase epic PR, explicitly select the canonical phase directory and
-actual integration PR from the epic worktree:
+Architecture review follows the live PR target; references/arch-review.md holds the rule and the verifier. For the phase epic PR, explicitly select the canonical phase directory and actual integration PR from the epic worktree:
 
 ```sh
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review <phase-directory> --phase <N> --pr <integration-pr> --runtime <codex|claude> --graph <project-root>/.planning/graph [--repo owner/name]
@@ -48,22 +38,7 @@ For a foreign repository phase, pass `--repo owner/name` to both commands to
 select that repository’s phase tickets and integration PR. For a local repository
 phase, omit `--repo` and invoke from its epic worktree as above.
 
-Both hosts derive the aggregate subject from actual phase graph membership,
-repository, PR, exact live head and base. The context includes the entire aggregate
-PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Judge the complete ticket set; the host
-binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
-or dispatch a provider/model replacement. The native boundary and durable receipt
-validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
-
-Run the live verifier before the integration human merge. A moved head or base
-re-owes review; verdict carry is refused even for an identical tree. Retargeting
-into the integration branch adds this gate; retargeting into the epic removes it.
-Resumed delivery derives the policy again from the current live target. Ticket
-completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
+## Delegated executors
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
@@ -275,7 +250,7 @@ sharing an account set `SHIPYARD_CAPACITY_STORE`, `SHIPYARD_CAPACITY_PROVIDER` a
 
 The grids are independent and authoritative in `model-policy.cjs` (see also
 CLAUDE.md): Codex Sol is `gpt-6.2-sol` and Luna `gpt-6-luna`; Claude Sonnet is
-`claude-sonnet-5-5` and Opus `claude-opus-5-5`. Never translate one grid into the
+`claude-sonnet-5-6` and Opus `claude-opus-5-6`. Never translate one grid into the
 other or restate it in a launch. The host (not the caller) runs the selector:
 
 ```text
@@ -971,8 +946,8 @@ prints `0 agents` the project config does not parse: fix the file.
    worktree is on its own named branch, not a ticket or epic branch. It derives the signals (`risk`, `checkpoint`,
    `critical`; never the ticket's `type`) and the fenced context packet from the
    canonical graph itself and submits one scoped request to the selected host. The
-   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, commit
-   atomically with the prefix `(T): ...`, run the plan's Verification commands to
+   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, leave changes
+   uncommitted (the host validates scope and creates the signed commit), run the plan's Verification commands to
    green locally — exactly those, never widened to the full suite or e2e, which CI
    owns — and do NOT push or open a PR; the ticket's `reuse_candidates` ride along.
    A packet authorizes no mutation or merge: the sentinel, scope, review,
@@ -1879,8 +1854,7 @@ driving PRs hands the user a half-truth.
 
      Genuine Codex and Claude acceptance are separate obligations: fixtures,
      another provider and ticket delivery cannot substitute for a live run on
-     each runtime, and until both exist phase acceptance stays R8 INCOMPLETE.
-     Then obtain fresh architecture on the final current subject, preserving
+     each runtime. Then obtain fresh architecture on the final current subject, preserving
      code-review → integration → architecture order, report mode and the human
      epic-to-main merge.
 
