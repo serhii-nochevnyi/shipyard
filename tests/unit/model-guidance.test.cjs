@@ -34,8 +34,9 @@ test('CLAUDE.md names the active policy version and retires older ones only in a
   const retired = [];
   for (let n = 1; n < number; n += 1) retired.push(`adr-014.v${n}`);
   for (const old of retired) {
+    const token = new RegExp(`${old.replace(/\./g, '\\.')}(?![0-9A-Za-z])`);
     for (const line of text.split('\n')) {
-      if (!line.includes(old)) continue;
+      if (!token.test(line)) continue;
       assert.match(line, /not recognized/, `${old} may appear only in a sentence saying it is not recognized`);
     }
   }
