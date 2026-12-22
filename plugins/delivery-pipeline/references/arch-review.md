@@ -37,9 +37,6 @@ re-owes review; verdict carry is refused even for an identical tree. Retargeting
 into the integration branch adds this gate; retargeting into the epic removes it.
 Resumed delivery derives the policy again from the current live target. Ticket
 completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
