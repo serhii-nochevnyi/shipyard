@@ -21,7 +21,9 @@ test('enrolled epic: the aggregate exists only after every member merged, and th
   assert.ok(verify > 0 && refusal > verify && verifyGuard === refusal);
   assert.ok(planGuard > 0 && planGuard !== verifyGuard);
   assert.match(lines[refusal - 1], /!info\.members\.every\(id => selectedView\.state\[id\]\?\.status === 'merged'\)\) throw aggregateRefusal\('aggregate_membership_unsettled'/);
-  assert.ok(planGuard > lineOf(/launch_successor/), 'the aggregate branch is planned after successor launches');
+  const successorPlan = lineOf(/eligible\.push\(\{ kind: 'action', action: actionFor\(info, 'launch_successor'/);
+  assert.ok(successorPlan > 0, 'the successor-planning statement exists');
+  assert.ok(planGuard > successorPlan, 'the aggregate branch is planned after successor launches');
 });
 
 test('enrolled epic: the runtime exports no aggregate verifier, so the refusal is asserted from source', () => {
