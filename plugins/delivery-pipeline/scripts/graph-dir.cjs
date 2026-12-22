@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const pathOwner = require('./path-owner.cjs');
 
 const hasGraph = (dir) => !!dir && fs.existsSync(path.join(dir, 'tickets.json'));
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
@@ -302,7 +303,119 @@ function resolveBaseRef(worktreePath, base) {
   return resolveOriginRef(worktreePath, base) || base;
 }
 
+const SCOPE_EXTENSION_FILE = 'scope-extensions.json';
+const SCOPE_EXTENSION_SCHEMA = 'shipyard.scope-extensions.v1';
+const SCOPE_EXTENSION_MAX = 3;
+const CI_ROOT_FILES = new Set(['.gitlab-ci.yml', '.gitlab-ci.yaml', '.travis.yml', '.travis.yaml',
+  'azure-pipelines.yml', 'azure-pipelines.yaml', 'Jenkinsfile']);
+const LOCK_NAMES = new Set(['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
+  'bun.lock', 'bun.lockb', 'Cargo.lock', 'Gemfile.lock', 'poetry.lock', 'Pipfile.lock', 'uv.lock',
+  'composer.lock', 'go.sum', 'mix.lock', 'pubspec.lock', 'Podfile.lock', 'flake.lock']);
+
+function ciOrLockPath(p) {
+  const s = String(p);
+  if (s.startsWith('.github/') || s.startsWith('.circleci/') || s.startsWith('.buildkite/')) return true;
+  if (CI_ROOT_FILES.has(s)) return true;
+  return LOCK_NAMES.has(s.split('/').pop());
+}
+
+function protectedPath(p) {
+  const s = String(p);
+  return ciOrLockPath(s) || s.startsWith('.planning/') || s.startsWith('.shipyard/');
+}
+
+function exactFilePath(p) {
+  if (typeof p !== 'string' || !p || p.startsWith('/') || /[\\\u0000-\u001f\u007f]/.test(p)) return false;
+  const parsed = pathOwner.parse(p);
+  if (parsed.error || parsed.kind !== 'file') return false;
+  return parsed.segs.every((seg) => seg && seg !== '.' && seg !== '..');
+}
+
+function readScopeExtensions(graphDir) {
+  const file = path.join(graphDir, SCOPE_EXTENSION_FILE);
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return {};
+    throw new Error(`${SCOPE_EXTENSION_FILE} cannot be read (${file}): ${e.message}`);
+  }
+  const bad = (why) => new Error(`${SCOPE_EXTENSION_FILE} is invalid (${file}): ${why}`);
+  let doc;
+  try { doc = JSON.parse(raw); } catch (e) { throw bad(`not JSON: ${e.message}`); }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc) || doc.schema !== SCOPE_EXTENSION_SCHEMA) {
+    throw bad(`schema must be ${SCOPE_EXTENSION_SCHEMA}`);
+  }
+  if (!doc.tickets || typeof doc.tickets !== 'object' || Array.isArray(doc.tickets)) throw bad('tickets must be an object');
+  const out = {};
+  for (const [id, entry] of Object.entries(doc.tickets)) {
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.files)) throw bad(`${id}.files must be an array`);
+    if (entry.files.length > SCOPE_EXTENSION_MAX) throw bad(`${id} lists more than ${SCOPE_EXTENSION_MAX} files`);
+    for (const f of entry.files) if (!exactFilePath(f)) throw bad(`${id} lists a non-exact path ${JSON.stringify(f)}`);
+    out[id] = entry.files.slice();
+  }
+  return out;
+}
+
+function declaredFiles(row, ticket, graphDir) {
+  const base = row && Array.isArray(row.files) ? row.files.slice() : [];
+  if (!graphDir) return base;
+  const extra = readScopeExtensions(graphDir)[ticket] || [];
+  for (const f of extra) if (!base.includes(f)) base.push(f);
+  return base;
+}
+
+function extensionEligibility({ ticket, paths, tickets, status, existing, declaredOf }) {
+  const refused = [];
+  const prior = Array.isArray(existing) ? existing : [];
+  const own = tickets && tickets[ticket];
+  const repoOf = (row) => (row && row.repo) ?? null;
+  const sorted = [...new Set(paths || [])].sort();
+  for (const p of sorted) {
+    if (!exactFilePath(p)) { refused.push({ path: p, reason: 'not_exact' }); continue; }
+    if (protectedPath(p)) { refused.push({ path: p, reason: 'protected' }); continue; }
+    let owner = null;
+    for (const [id, row] of Object.entries(tickets || {})) {
+      if (id === ticket || repoOf(row) !== repoOf(own) || status(id) === 'merged') continue;
+      const declared = declaredOf(id) || [];
+      if (declared.some((d) => pathOwner.mayIntersect(d, p))) { owner = id; break; }
+    }
+    if (owner) refused.push({ path: p, reason: 'owned_by_unfinished_ticket', detail: owner });
+  }
+  const files = [...new Set([...prior, ...sorted])].sort();
+  if (files.length > SCOPE_EXTENSION_MAX) {
+    refused.push({ path: sorted.join(', '), reason: 'extension_limit', detail: `${files.length} > ${SCOPE_EXTENSION_MAX}` });
+  }
+  return refused.length ? { ok: false, files: [], refused } : { ok: true, files, refused };
+}
+
+function addScopeExtension(graphDir, ticket, paths) {
+  const { withLock, writeAtomic } = require('./lock.cjs');
+  return withLock(path.join(graphDir, '.locks'), 'scope-extension', () => {
+    const all = readScopeExtensions(graphDir);
+    const merged = [...new Set([...(all[ticket] || []), ...paths])].sort();
+    if (merged.length > SCOPE_EXTENSION_MAX) {
+      throw new Error(`${ticket} would hold ${merged.length} extension files; the limit is ${SCOPE_EXTENSION_MAX}`);
+    }
+    for (const f of merged) if (!exactFilePath(f)) throw new Error(`${JSON.stringify(f)} is not an exact file path`);
+    all[ticket] = merged;
+    const tickets = {};
+    for (const id of Object.keys(all).sort()) tickets[id] = { files: all[id] };
+    writeAtomic(path.join(graphDir, SCOPE_EXTENSION_FILE),
+      `${JSON.stringify({ schema: SCOPE_EXTENSION_SCHEMA, tickets }, null, 2)}\n`);
+    return merged;
+  }, { label: 'scope-extension' });
+}
+
 module.exports = {
+  SCOPE_EXTENSION_FILE,
+  SCOPE_EXTENSION_MAX,
+  readScopeExtensions,
+  declaredFiles,
+  protectedPath,
+  ciOrLockPath,
+  extensionEligibility,
+  addScopeExtension,
   resolveGraphDir,
   loadTickets,
   repoRootOf,

@@ -29,7 +29,9 @@ const { isDevelopmentArtifact } = require('./development-artifacts.cjs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const argv = process.argv.slice(2);
+const rawArgv = process.argv.slice(2);
+const extending = rawArgv[0] === 'extend';
+const argv = extending ? rawArgv.slice(1) : rawArgv;
 const asJson = argv.includes('--json');
 const flag = (name) => {
   const i = argv.indexOf(`--${name}`);
@@ -57,7 +59,7 @@ const requestedBase = flag('base');
 // worktree this gate is pointed at may be a checkout with no `.planning/` of its
 // own. Today the main loop calls this from the project, so it worked by luck of
 // the caller rather than by construction.
-const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+const { loadTickets, resolveBaseRef, declaredFiles, extensionEligibility, readScopeExtensions, addScopeExtension } = require(path.join(__dirname, 'graph-dir.cjs'));
 const { tickets, graphDir } = loadTickets(argv, worktree, 'scope-gate');
 
 // origin/<base> when it exists, for the same reason as base-merge — measured
@@ -71,7 +73,12 @@ const base = resolveBaseRef(worktree, requestedBase);
 const t = tickets[ticket];
 if (!t) fail(`ticket ${ticket} is not in the graph`);
 
-const declared = Array.isArray(t.files) ? t.files : [];
+let declared;
+try {
+  declared = declaredFiles(t, ticket, graphDir);
+} catch (e) {
+  fail(e.message);
+}
 if (!declared.length) fail(`ticket ${ticket} declares no files — Gate 2 should have rejected that graph`);
 
 // The ONE ownership matcher, shared with Gate 2's overlap check and base-merge,
@@ -132,6 +139,49 @@ if (measured.kind === 'tree') {
   if (measured.cascade && measured.cascade.length) result.cascade = measured.cascade;
 }
 
+if (extending) {
+  const fs = require('fs');
+  let stateRows = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json'), 'utf8'));
+    stateRows = (parsed && parsed.tickets) || parsed || {};
+  } catch { stateRows = {}; }
+  const statusOf = (id) => (stateRows[id] && stateRows[id].status) || 'unknown';
+  if (!outside.length) {
+    if (asJson) console.log(JSON.stringify({ ticket, extended: [], extension: readScopeExtensions(graphDir)[ticket] || [], declared }, null, 2));
+    else console.log(`scope-gate: ${ticket} — nothing is outside files_modified; no extension is needed`);
+    process.exit(0);
+  }
+  let verdict;
+  try {
+    verdict = extensionEligibility({
+      ticket, paths: outside, tickets, status: statusOf,
+      existing: readScopeExtensions(graphDir)[ticket] || [],
+      declaredOf: (id) => declaredFiles(tickets[id], id, graphDir),
+    });
+  } catch (e) {
+    fail(e.message);
+  }
+  if (!verdict.ok) {
+    if (asJson) console.log(JSON.stringify({ ticket, extended: [], refused: verdict.refused, declared }, null, 2));
+    else {
+      console.error(`scope-gate: ${ticket} — files_modified cannot be extended; nothing was recorded:`);
+      for (const r of verdict.refused) console.error(`  - ${r.path}: ${r.reason}${r.detail ? ` (${r.detail})` : ''}`);
+      console.error('This is a decision, not a retry: revert the edit and escalate, or re-plan with the path in it.');
+    }
+    process.exit(1);
+  }
+  let list;
+  try {
+    list = addScopeExtension(graphDir, ticket, outside);
+  } catch (e) {
+    fail(e.message);
+  }
+  if (asJson) console.log(JSON.stringify({ ticket, extended: outside, extension: list, declared: declaredFiles(t, ticket, graphDir) }, null, 2));
+  else console.log(`scope-gate: ${ticket} — files_modified extended by ${outside.length} exact file(s): ${outside.join(', ')}; the next attempt sees them`);
+  process.exit(0);
+}
+
 if (asJson) {
   console.log(JSON.stringify(result, null, 2));
   process.exit(outside.length ? 1 : 0);
@@ -157,4 +207,5 @@ console.error('(revert it here and escalate: `files_modified` is what makes para
 console.error('non-colliding, and an undeclared edit voids that for everyone running beside');
 console.error('it), or the plan was wrong and the ticket needs re-planning with the path in');
 console.error('it. Do NOT push and open the PR over this.');
+console.error('If every outside path is an exact file that no unfinished ticket owns and none is protected, `scope-gate.cjs extend <ticket> --worktree <path> --base <ref> --graph <dir>` records up to three of them for the next attempt.');
 process.exit(1);
