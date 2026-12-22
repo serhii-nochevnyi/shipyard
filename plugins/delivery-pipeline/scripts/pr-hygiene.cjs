@@ -205,7 +205,7 @@ function formatTitle(fields, format) {
 const NEUTRAL_PR_BODY_GUIDE =
   'PR body: Summary (what changed and why), Changes (bullet list), Tests (how it was verified) — no internal identifiers or tool names.';
 const NEUTRAL_DELIVERY_RULES_HINT =
-  'Work only within files_modified; commit with a Conventional Commits subject and no internal identifiers.';
+  'Work only within files_modified; do not commit, the host commits your verified diff.';
 
 const INTERNAL_LEAK_RULES = Object.freeze([
   ['ticket-id', /T-\d{2}-\d{2}/i],

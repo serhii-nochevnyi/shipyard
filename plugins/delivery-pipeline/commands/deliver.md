@@ -946,8 +946,8 @@ prints `0 agents` the project config does not parse: fix the file.
    worktree is on its own named branch, not a ticket or epic branch. It derives the signals (`risk`, `checkpoint`,
    `critical`; never the ticket's `type`) and the fenced context packet from the
    canonical graph itself and submits one scoped request to the selected host. The
-   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, commit
-   atomically with the prefix `(T): ...`, run the plan's Verification commands to
+   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, leave changes
+   uncommitted (the host validates scope and creates the signed commit), run the plan's Verification commands to
    green locally — exactly those, never widened to the full suite or e2e, which CI
    owns — and do NOT push or open a PR; the ticket's `reuse_candidates` ride along.
    A packet authorizes no mutation or merge: the sentinel, scope, review,
