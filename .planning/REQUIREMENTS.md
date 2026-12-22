@@ -211,6 +211,28 @@
 - [ ] **REQ-210**: `references/code-review.md` states rounds 1-5 with a fourth round only on a human record, and the one-time reset of verdicts sealed before the edit is accepted and stated in the release notes (ADR-035 R-8).
 - [ ] **REQ-211**: Fixes pushed between two reviews cost one round, a record voided by a head move costs nothing, the ceiling of 5 is final, and each delivery PR reports net lines including tests and names an offsetting deletion (ADR-035 R-11, R-12, R-15).
 - [ ] **REQ-212**: The change ships as `1.0.0-rc.5` on `epic/harness-simplification` with the version bumped by the six-file pattern of commit `749604b9` as the last PR of the epic after the Codex package is regenerated, and no tag or release without the operator (ADR-035 R-9).
+- [ ] **REQ-235**: Models: the Claude grid uses `claude-sonnet-5-6` and `claude-opus-5-6` with the same efforts per role. The policy becomes `adr-014.v10`, and `adr-014.v9` is retired. Work recorded under v9 is rerun, as ADR-014's amendment of 2026-10-29 says; the older rollout rule of ADR-024 does not apply. (ADR-040 R-1).
+- [ ] **REQ-236**: Prompts: `commands/deliver.md` tells the orchestrator near its top to re-read the section of its current step after compaction. The file is not split. (ADR-040 R-2).
+- [ ] **REQ-237**: Cleanup: runtime prompts carry no Shipyard project history. The one commit rule is that the executor leaves changes uncommitted and the host commits. The unused `row.critical` reads and the duplicated architecture-review preamble are removed. (ADR-040 R-3).
+- [ ] **REQ-238**: Portions: a script reports a portion review as owed when the unreviewed epic diff nears one review session. It runs in the background as a delta of the epic with the existing `code-review` role, and never blocks a ticket merge. (ADR-040 R-4).
+- [ ] **REQ-239**: Rounds: only a `needs-fix` verdict of a final code review spends the limit of three. Spend is counted apart from the delta lineage. Automatic repair follows the first and second such verdict; the third goes to the human. One `extend` record still grants one more round, up to five. (ADR-040 R-5).
+- [ ] **REQ-240**: Ceiling: at most eight complete final code reviews run per epic, passes and extended rounds included. After two `incomplete` reviews of one head, or at the ceiling, the work goes to the human. (ADR-040 R-6).
+- [ ] **REQ-241**: Readiness: an epic becomes ready only with a complete code review of its head, in `report` mode too. Without one it stays draft and the human may merge it in GitHub. (ADR-040 R-7).
+- [ ] **REQ-242**: Bots: Shipyard has no CodeRabbit or Copilot integration. It requests no reviewer bot on any PR and keeps no bot-specific rule, command or text. An unresolved thread is handled the same way whoever wrote it, and a bot account never counts as a human approval. Requests recorded before the upgrade stay readable and settle without a new request. (ADR-040 R-8).
+- [ ] **REQ-243**: One batch: code review, integrator and architecture review judge the same head, and their findings are repaired together. The epic is not refreshed while they run. (ADR-040 R-9).
+- [ ] **REQ-244**: Complexity: a new module, state file, command, config key or contract that no requirement or ADR decision names is a blocker. Other complexity remarks are warnings. (ADR-040 R-10).
+- [ ] **REQ-245**: Repairs: a fix inside the phase's files that changes no ADR decision becomes a ticket in the same run after the mechanical part of Gate 2, without a human approval. One module collects these fixes from every source. (ADR-040 R-11).
+- [ ] **REQ-246**: Decision check: the reviewer names the ADR decisions a fix touches and whether it changes them, and a script checks that they exist. The ADR template gives every decision a label such as `R-1`, and `adr-ingest.cjs` returns the labels. A changed decision, an unsure reviewer or an ADR without labels goes to the human. The field is added to the sealed finding under the existing contract id, as `review_extension` was in phase 54. (ADR-040 R-12).
+- [ ] **REQ-247**: File scope: a script may add up to three exact files to a ticket when no unfinished ticket owns them and none is protected. The record stays outside the plan and graph digests and is read through the one ownership matcher. (ADR-040 R-13).
+- [ ] **REQ-248**: Shared CI cause: the same known failure on the base, or on two tickets whose changes do not touch the failing file, gets one repair. The other tickets wait; their own windows and receipts do not change. (ADR-040 R-14).
+- [ ] **REQ-249**: Epic CI: the checks of the epic PR are recorded and must be green for readiness. A red epic PR and a shared cause are repaired by an automatic ticket within `max_attempts`, which alone may touch a lock file or CI configuration outside the phase. (ADR-040 R-15).
+- [ ] **REQ-250**: Gate 2 inputs: decomposition asks once for the access, inputs and approvals the tickets need. It records a name and a presence check, never a value. (ADR-040 R-16).
+- [ ] **REQ-251**: Run scope: a ticket outside the run is filtered and listed in the summary, never parked or escalated. (ADR-040 R-17).
+- [ ] **REQ-252**: Template: a new investigation gets `RESEARCH-CONTRACT.md` from a template. (ADR-040 R-18).
+- [ ] **REQ-253**: Order: models and prompts first, then reviews, then repairs and stops. All reviewer reference edits ship in one release. (ADR-040 R-19).
+- [ ] **REQ-254**: Lineage bound: seal validation, normalization and replay share one absolute bound of 32 complete code reviews per epic, in place of five. Portions stop at 24, so the eight final reviews always fit. A spike proves the bound before the change. (ADR-040 R-20).
+- [ ] **REQ-255**: Release evidence: before the release each changed Claude pair has a dispatch receipt whose requested, applied and observed model and effort agree: Sonnet at low, medium, high and xhigh, and Opus at high. (ADR-040 R-21).
+- [ ] **REQ-256**: pdf-review: in a repository connected through `.revmux/pdf-review.json`, the conveyor runs the installed `pdf-review:run` skill once per epic PR, without asking, after the internal reviews pass on its head. The findings enter the one repair path of R-11 and R-12. A script reports the review as owed until its result is on the PR, and the epic stays draft while it is owed. When the skill cannot run or its result is degraded, the work goes to the human. The label `pdf-review:skip` on the epic PR opts out. A red pdf-review check is an owed review, never a CI failure to repair. Ticket PRs keep `pdf-review:skip`. (ADR-040 R-22).
 
 ## Out of Scope
 
@@ -426,10 +448,32 @@
 | REQ-210 | Phase 54 | Pending |
 | REQ-211 | Phase 54 | Pending |
 | REQ-212 | Phase 54 | Pending |
+| REQ-235 | Phase 58 | Pending |
+| REQ-236 | Phase 58 | Pending |
+| REQ-237 | Phase 58 | Pending |
+| REQ-238 | Phase 58 | Pending |
+| REQ-239 | Phase 58 | Pending |
+| REQ-240 | Phase 58 | Pending |
+| REQ-241 | Phase 58 | Pending |
+| REQ-242 | Phase 58 | Pending |
+| REQ-243 | Phase 58 | Pending |
+| REQ-244 | Phase 58 | Pending |
+| REQ-245 | Phase 58 | Pending |
+| REQ-246 | Phase 58 | Pending |
+| REQ-247 | Phase 58 | Pending |
+| REQ-248 | Phase 58 | Pending |
+| REQ-249 | Phase 58 | Pending |
+| REQ-250 | Phase 58 | Pending |
+| REQ-251 | Phase 58 | Pending |
+| REQ-252 | Phase 58 | Pending |
+| REQ-253 | Phase 58 | Pending |
+| REQ-254 | Phase 58 | Pending |
+| REQ-255 | Phase 58 | Pending |
+| REQ-256 | Phase 58 | Pending |
 
 **Coverage:**
-- v1 requirements: 203 total
-- Mapped to phases: 201
+- v1 requirements: 225 total
+- Mapped to phases: 223
 - Unmapped: 2 ⚠️
 
 ---
