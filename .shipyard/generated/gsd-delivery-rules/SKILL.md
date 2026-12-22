@@ -220,9 +220,7 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    evidence — that is a legitimate outcome, silently ignoring it is not. Reuse
    never licenses leaving `files_modified`: if building on it would take you
    outside scope, that is an out-of-scope escalation (§1), not a wider diff.
-3. **Atomic commits.** In a target project use a plain Conventional Commits
-   subject with no ticket id (for example `feat: add search filters`); in
-   the Shipyard repository keep the `feat(T-01-02): …` prefix.
+3. **Commits.** Leave changes uncommitted; the host validates scope and creates the signed commit, and derives its subject from the ticket's title.
 4. **Run the plan's Verification commands locally to green** before
    declaring done; never claim verification without command output. Run those
    commands — do not "be thorough" by widening them to the whole suite (§6): CI
