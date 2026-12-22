@@ -1764,6 +1764,7 @@ function aggregateFixture(t) {
 }
 
 function testScopedMirrors(t) {
+  if (String(process.env.GITHUB_BASE_REF).startsWith('epic/')) return t.diagnostic('package mirror is checked on the integration pull request');
   const fixture = withPackage(t);
   const tracked = path.join(ROOT, PACKAGE);
   for (const mirror of MIRRORS) compareFile(path.join(fixture.packageDir, mirror), path.join(tracked, mirror));
