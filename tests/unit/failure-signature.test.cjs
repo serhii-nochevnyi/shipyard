@@ -976,4 +976,201 @@ test('six concurrent re-run marks all reach the journal', () => {
   assert.equal(new Set(lines.map((l) => l.signature)).size, 6, 'and none overwrote another');
 });
 
+suite('failure signature — shared cause');
+
+{
+const M = require(SCRIPT);
+const SIG = '0123456789abcdef';
+const SIG2 = 'fedcba9876543210';
+const HEAD = 'a'.repeat(40);
+const HEAD2 = 'b'.repeat(40);
+const causeFile = (graph) => path.join(graph, 'ci-causes.json');
+const writeCauses = (graph, causes) => fs.writeFileSync(causeFile(graph),
+  JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes }));
+const goodCause = (over = {}) => ({
+  file: 'src/a.js', error_class: 'assertion', base: null,
+  tickets: { 'T-1-1': { head: HEAD, at: '2026-01-01T00:00:00.000Z' } },
+  repair: { attempts: 0, tickets: [] }, ...over,
+});
+function projectWith(rows) {
+  const s = scratch();
+  fs.writeFileSync(path.join(s.graph, 'tickets.json'), JSON.stringify({ tickets: rows }));
+  return s;
+}
+
+test('sharedCause: an unknown signature is never shared, even on the base', () => {
+  for (const sig of ['unknown-0123456789abcdef', 'unknown', '']) {
+    assert.deepEqual(M.sharedCause({ signature: sig, file: 'a', declared: [], others: [], base: true }),
+      { shared: false, reason: 'unknown_signature', with: [] });
+  }
+});
+
+test('sharedCause: a base failure is shared whatever the file or declarations', () => {
+  assert.deepEqual(M.sharedCause({ signature: SIG, file: '', declared: ['src/a.js'], others: [], base: true }),
+    { shared: true, reason: 'base', with: [] });
+});
+
+test('sharedCause: no file, a declared file, a glob and a broken declaration are never shared', () => {
+  const others = [{ ticket: 'T-1-2', declared: ['docs/a.md'] }];
+  const call = (file, declared) => M.sharedCause({ signature: SIG, file, declared, others, base: false });
+  assert.equal(call('', ['docs/b.md']).reason, 'no_file');
+  assert.equal(call('src/a.js', ['src/a.js']).reason, 'touches_file');
+  assert.equal(call('src/x/y.js', ['src/**']).reason, 'touches_file');
+  assert.equal(call('src/a.js', ['src/[a']).reason, 'touches_file');
+  assert.equal(call('src/a.js', ['src/a.js']).shared, false);
+});
+
+test('sharedCause: siblings that touch the file are not counted; none left is single', () => {
+  const r = M.sharedCause({ signature: SIG, file: 'src/a.js', declared: ['docs/b.md'], base: false,
+    others: [{ ticket: 'T-1-2', declared: ['docs/a.md'] }, { ticket: 'T-1-3', declared: ['src/a.js'] }] });
+  assert.deepEqual(r, { shared: true, reason: 'siblings', with: ['T-1-2'] });
+  const two = M.sharedCause({ signature: SIG, file: 'src/a.js', declared: [], base: false,
+    others: [{ ticket: 'T-1-9', declared: [] }, { ticket: 'T-1-2', declared: [] }] });
+  assert.deepEqual(two.with, ['T-1-2', 'T-1-9']);
+  const single = M.sharedCause({ signature: SIG, file: 'src/a.js', declared: [], base: false,
+    others: [{ ticket: 'T-1-3', declared: ['src/a.js'] }] });
+  assert.deepEqual(single, { shared: false, reason: 'single', with: [] });
+});
+
+test('readCauses: absent is empty and every defect is refused by name', () => {
+  const { graph } = scratch();
+  assert.deepEqual(M.readCauses(graph), {});
+  const bad = (doc) => {
+    fs.writeFileSync(causeFile(graph), typeof doc === 'string' ? doc : JSON.stringify(doc));
+    assert.throws(() => M.readCauses(graph), /ci-causes\.json/);
+  };
+  const wrap = (causes) => ({ schema: 'shipyard.ci-causes.v1', causes });
+  bad('not json');
+  bad({ schema: 'x', causes: {} });
+  bad(wrap({ 'unknown-0123456789abcdef': goodCause() }));
+  bad(wrap({ 'ABCDEF0123456789': goodCause() }));
+  bad(wrap({ [SIG]: goodCause({ tickets: { 'T-1-1': { head: 'zz', at: '2026-01-01T00:00:00.000Z' } } }) }));
+  bad(wrap({ [SIG]: goodCause({ tickets: { 'T 1': { head: HEAD, at: '2026-01-01T00:00:00.000Z' } } }) }));
+  const many = {};
+  for (let i = 0; i <= M.CAUSE_TICKETS_MAX; i++) many[`T-1-${i}`] = { head: HEAD, at: '2026-01-01T00:00:00.000Z' };
+  bad(wrap({ [SIG]: goodCause({ tickets: many }) }));
+  const causes = {};
+  for (let i = 0; i <= M.CAUSE_MAX; i++) causes[i.toString(16).padStart(16, '0')] = goodCause();
+  bad(wrap(causes));
+  bad(wrap({ [SIG]: goodCause({ base: { pr: 0, head: HEAD } }) }));
+  const noRepair = goodCause(); delete noRepair.repair;
+  bad(wrap({ [SIG]: noRepair }));
+});
+
+test('recordCause: writes, merges, is idempotent and refuses without writing', () => {
+  const { graph } = scratch();
+  M.recordCause(graph, { signature: SIG, ticket: 'T-1-1', head: HEAD, file: 'src/a.js', error_class: 'assertion' });
+  const first = JSON.parse(fs.readFileSync(causeFile(graph), 'utf8'));
+  assert.equal(first.schema, 'shipyard.ci-causes.v1');
+  const c = first.causes[SIG];
+  assert.equal(c.file, 'src/a.js');
+  assert.equal(c.error_class, 'assertion');
+  assert.equal(c.base, null);
+  assert.deepEqual(c.repair, { attempts: 0, tickets: [] });
+  assert.deepEqual(Object.keys(c.tickets), ['T-1-1']);
+  M.recordCause(graph, { signature: SIG, ticket: 'T-1-2', head: HEAD, file: 'src/a.js', error_class: 'assertion' });
+  assert.deepEqual(Object.keys(M.readCauses(graph)[SIG].tickets).sort(), ['T-1-1', 'T-1-2']);
+  M.recordCause(graph, { signature: SIG, ticket: null, base: { pr: 7, head: HEAD } });
+  assert.deepEqual(M.readCauses(graph)[SIG].base, { pr: 7, head: HEAD });
+  const bytes = fs.readFileSync(causeFile(graph), 'utf8');
+  M.recordCause(graph, { signature: SIG, ticket: 'T-1-1', head: HEAD, file: 'src/a.js', error_class: 'assertion' });
+  assert.equal(fs.readFileSync(causeFile(graph), 'utf8'), bytes, 'a repeat rewrites nothing');
+  M.recordCause(graph, { signature: SIG, ticket: 'T-1-1', head: HEAD2 });
+  assert.equal(M.readCauses(graph)[SIG].tickets['T-1-1'].head, HEAD2);
+  const after = fs.readFileSync(causeFile(graph), 'utf8');
+  assert.throws(() => M.recordCause(graph, { signature: 'unknown-0123456789abcdef', ticket: 'T-1-1', head: HEAD }));
+  assert.equal(fs.readFileSync(causeFile(graph), 'utf8'), after);
+  const fresh = scratch().graph;
+  assert.throws(() => M.recordCause(fresh, { signature: 'unknown', ticket: 'T-1-1', head: HEAD }));
+  assert.ok(!fs.existsSync(causeFile(fresh)));
+});
+
+test('recordCause: the cap refuses the next distinct signature and keeps repair', () => {
+  const { graph } = scratch();
+  const causes = {};
+  for (let i = 0; i < M.CAUSE_MAX; i++) causes[i.toString(16).padStart(16, '0')] = goodCause();
+  causes[SIG] = goodCause({ repair: { attempts: 2, tickets: ['T-1-9'] } });
+  delete causes['0000000000000000'];
+  writeCauses(graph, causes);
+  M.recordCause(graph, { signature: SIG, ticket: 'T-1-5', head: HEAD });
+  assert.deepEqual(M.readCauses(graph)[SIG].repair, { attempts: 2, tickets: ['T-1-9'] });
+  causes['0000000000000000'] = goodCause();
+  writeCauses(graph, causes);
+  const bytes = fs.readFileSync(causeFile(graph), 'utf8');
+  assert.throws(() => M.recordCause(graph, { signature: SIG2, ticket: 'T-1-1', head: HEAD }));
+  assert.equal(fs.readFileSync(causeFile(graph), 'utf8'), bytes);
+});
+
+const sharedRows = () => ({
+  'T-1-1': { files: ['docs/b.md'] }, 'T-1-2': { files: ['docs/a.md'] }, 'T-1-3': { files: ['src/a.js'] },
+});
+const at = (d) => `2026-01-0${d}T00:00:00.000Z`;
+
+test('causeHolds: holds the siblings that do not touch the file, names the repair', () => {
+  const { graph } = projectWith(sharedRows());
+  writeCauses(graph, { [SIG]: goodCause({
+    tickets: { 'T-1-1': { head: HEAD, at: at(1) }, 'T-1-2': { head: HEAD, at: at(1) }, 'T-1-3': { head: HEAD, at: at(1) } },
+    repair: { attempts: 1, tickets: ['T-1-9'] } }) });
+  const holds = M.causeHolds(graph, sharedRows());
+  assert.deepEqual(Object.keys(holds).sort(), ['T-1-1', 'T-1-2']);
+  assert.deepEqual(holds['T-1-1'], { signature: SIG, reason: 'siblings', head: HEAD, repair: 'T-1-9' });
+});
+
+test('causeHolds: base holds everyone recorded, empty repair is null, latest wins, unknown ids skipped', () => {
+  const { graph } = projectWith(sharedRows());
+  writeCauses(graph, {
+    [SIG]: goodCause({ base: { pr: 7, head: HEAD }, tickets: {
+      'T-1-1': { head: HEAD, at: at(1) }, 'T-1-3': { head: HEAD, at: at(1) }, 'T-9-9': { head: HEAD, at: at(1) } } }),
+    [SIG2]: goodCause({ base: { pr: 8, head: HEAD2 }, tickets: { 'T-1-1': { head: HEAD2, at: at(2) } } }),
+  });
+  const holds = M.causeHolds(graph, sharedRows());
+  assert.deepEqual(Object.keys(holds).sort(), ['T-1-1', 'T-1-3']);
+  assert.equal(holds['T-1-3'].reason, 'base');
+  assert.equal(holds['T-1-3'].repair, null);
+  assert.equal(holds['T-1-1'].signature, SIG2);
+  assert.equal(holds['T-1-1'].head, HEAD2);
+});
+
+test('decideCause: sibling, scope extension, base, missing cause, corrupt record', () => {
+  const rows = { 'T-1-1': { files: ['docs/b.md'] }, 'T-1-2': { files: ['docs/a.md'] } };
+  const { graph } = projectWith(rows);
+  writeCauses(graph, { [SIG]: goodCause({ tickets: {
+    'T-1-1': { head: HEAD, at: at(1) }, 'T-1-2': { head: HEAD, at: at(1) } } }) });
+  const d = M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' });
+  assert.equal(d.reason, 'siblings');
+  assert.deepEqual(d.with, ['T-1-2']);
+  require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'graph-dir.cjs'))
+    .addScopeExtension(graph, 'T-1-2', ['src/a.js']);
+  assert.equal(M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }).reason, 'single');
+  writeCauses(graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD } }) });
+  assert.equal(M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }).reason, 'base');
+  assert.equal(M.decideCause({ graphDir: graph, signature: SIG2, ticket: 'T-1-1' }).reason, 'single');
+  fs.writeFileSync(causeFile(graph), 'garbage');
+  assert.throws(() => M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }), /ci-causes\.json/);
+});
+
+test('cause CLI: records and decides, never touches the journal or the verdict', () => {
+  const { project, graph } = scratch();
+  const verdictOf = () => verdict(project, ['--signature', SIG, '--head', HEAD, '--graph', graph]);
+  const before = verdictOf();
+  const r = run(['cause', 'T-20-01', '--signature', SIG, '--head', HEAD, '--file', 'src/a.js',
+    '--error-class', 'assertion', '--graph', graph, '--json'], { cwd: project });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(out).sort(), ['file', 'reason', 'repair', 'shared', 'signature', 'ticket', 'with']);
+  assert.equal(out.shared, false);
+  assert.ok(fs.existsSync(causeFile(graph)));
+  assert.ok(!fs.existsSync(path.join(graph, 'delivery-log.jsonl')), 'the journal is not created');
+  assert.deepEqual(verdictOf(), before);
+  const u = run(['cause', 'T-20-01', '--signature', 'unknown-0123456789abcdef', '--head', HEAD,
+    '--graph', scratch().graph, '--json'], { cwd: project });
+  assert.equal(u.status, 0, u.stderr);
+  const uo = JSON.parse(u.stdout);
+  assert.equal(uo.shared, false);
+  assert.equal(uo.reason, 'unknown_signature');
+  assert.equal(run(['cause', 'T-20-01', '--head', HEAD, '--graph', graph]).status, 2);
+  assert.equal(run(['cause', 'T-20-01', '--signature', SIG, '--graph', graph]).status, 2);
+});
+}
+
 done();
