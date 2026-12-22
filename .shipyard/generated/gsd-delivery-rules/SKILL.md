@@ -5,7 +5,7 @@ description: Delivery-conveyor rules for GSD planner/executor agents — plan fr
 
 # Delivery conveyor rules
 
-Architecture review follows the live PR target; references/arch-review.md holds the rule, the build command and the verifier.
+Architecture review follows the live PR target; the delivery orchestrator applies it, and `references/arch-review.md` in the Shipyard plugin (`$SHIPYARD_ROOT/references/arch-review.md`, not copied into this project-relative projection) holds the rule, the build command and the verifier.
 
 ## Delegated executors
 
