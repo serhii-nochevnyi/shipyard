@@ -30,10 +30,10 @@ function transcriptEvidence(value) {
 }
 
 const lines = [
-  { id: 'system-state', label: 'system state', model: 'claude-sonnet-5-5', effort: 'xhigh', signals: { type: 'facts' } },
-  { id: 'alternatives', label: 'alternatives', model: 'claude-sonnet-5-5', effort: 'xhigh', signals: { type: 'alternatives' } },
-  { id: 'constraints', label: 'constraints', model: 'claude-sonnet-5-5', effort: 'xhigh', signals: { type: 'facts' } },
-  { id: 'risks', label: 'risks and unknowns', model: 'claude-sonnet-5-5', effort: 'xhigh', signals: { type: 'facts' } },
+  { id: 'system-state', label: 'system state', model: 'claude-sonnet-5-6', effort: 'xhigh', signals: { type: 'facts' } },
+  { id: 'alternatives', label: 'alternatives', model: 'claude-sonnet-5-6', effort: 'xhigh', signals: { type: 'alternatives' } },
+  { id: 'constraints', label: 'constraints', model: 'claude-sonnet-5-6', effort: 'xhigh', signals: { type: 'facts' } },
+  { id: 'risks', label: 'risks and unknowns', model: 'claude-sonnet-5-6', effort: 'xhigh', signals: { type: 'facts' } },
 ];
 
 function gitInitWorktree(worktree) {
@@ -135,7 +135,7 @@ test('dispatches all four lines through the typed boundary and returns verified 
       assert.ok(result, `missing result for ${line.id}`);
       assert.equal(result.status, 'completed');
       assert.equal(result.receipt.compliance, 'verified');
-      assert.equal(result.receipt.applied_model, 'claude-sonnet-5-5');
+      assert.equal(result.receipt.applied_model, 'claude-sonnet-5-6');
       assert.equal(result.receipt.applied_effort, 'xhigh');
       assert.ok(recorder.getVerifiedRecord(result.receipt.dispatch_id));
       const call = calls.find((item) => item.options.label.endsWith(`:${line.id}`));

@@ -92,7 +92,7 @@ async function main() {
     }
     const receipt = outcome.receipt;
     if (receipt.compliance !== 'verified' || receipt.gsd_role !== 'gsd-planner'
-        || receipt.applied_model !== 'claude-opus-5-5' || receipt.observed_model !== 'claude-opus-5-5'
+        || receipt.applied_model !== 'claude-opus-5-6' || receipt.observed_model !== 'claude-opus-5-6'
         || receipt.applied_effort !== 'medium' || receipt.observed_effort !== 'medium') {
       throw Object.assign(new Error('native role/model/effort receipt mismatch'), { code: 'LIVE_EVIDENCE_MISMATCH' });
     }
@@ -120,7 +120,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  emit('passed', { role: 'gsd-planner', model: 'claude-opus-5-5', effort: 'medium',
+  emit('passed', { role: 'gsd-planner', model: 'claude-opus-5-6', effort: 'medium',
     edit: true, bash: true, runtime_version: probe.runtime_version });
 }
 

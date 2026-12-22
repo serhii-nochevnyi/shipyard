@@ -1713,7 +1713,7 @@ test('matching Codex remaps are accepted while contradictory entries fail closed
 test('Codex remaps remain inert for Claude routed dispatches and compatibility loads', () => {
   const raw = { model_profile_overrides: { codex: { sonnet: 'remapped-agent' } } };
   const { config: claude } = routedConfig(raw, 'claude');
-  assert.equal(resolveDispatch({ config: claude, role: 'executor' }).model, 'claude-sonnet-5-5');
+  assert.equal(resolveDispatch({ config: claude, role: 'executor' }).model, 'claude-sonnet-5-6');
   const { config: compatibility } = withRawOptions(raw, { runtime: 'codex', env: {} });
   assert.deepStrictEqual(compatibility.dispatch_context.configuration.model_profile_overrides,
     raw.model_profile_overrides);
@@ -1934,7 +1934,7 @@ test('custom or malformed palettes cannot be sanitized or mutated into routed se
       refusesSource(() => resolveDispatch({ config, role: 'executor' }), `${namespace}.codex_models`);
       assert.doesNotThrow(() => withRaw(raw));
       const claude = routedConfig(raw, 'claude').config;
-      assert.equal(resolveDispatch({ config: claude, role: 'executor' }).model, 'claude-sonnet-5-5');
+      assert.equal(resolveDispatch({ config: claude, role: 'executor' }).model, 'claude-sonnet-5-6');
     }
   }
   const { config } = routedConfig();

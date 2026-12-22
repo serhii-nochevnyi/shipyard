@@ -168,7 +168,7 @@ return await parallel([async () => {
     agent,
     prompt: 'host-bound prompt',
     role: 'executor',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     effort: 'medium',
     context: { ticket: 'T-36-host-test' },
   })
@@ -199,7 +199,7 @@ return await parallel([async () => {
     });
     assert.equal(calls, 1);
     assert.equal(value[0].receipt.compliance, 'verified');
-    assert.equal(value[0].receipt.applied_model, 'claude-sonnet-5-5');
+    assert.equal(value[0].receipt.applied_model, 'claude-sonnet-5-6');
     assert.equal(value[0].receipt.applied_effort, 'medium');
     assert.ok(recorder.getVerifiedRecord(value[0].receipt.dispatch_id));
   } finally {
@@ -218,7 +218,7 @@ const dispatched = await __createClaudeWorkflowDispatch({
   agent,
   prompt: 'host-bound prompt',
   role: 'executor',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   effort: 'medium',
   context: { ticket: 'T-39-12' },
 })
@@ -277,7 +277,7 @@ test('production investigation entry point pins the research workflow and runs a
       constraints: 'constraints',
       risks: 'risks and unknowns',
     }[id],
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     effort: 'xhigh',
     signals: id === 'alternatives' ? { type: 'alternatives' } : { type: 'facts' },
   }));
@@ -341,7 +341,7 @@ test('production investigation entry point pins the research workflow and runs a
     assert.equal(typedCalls, 0);
     for (const item of value) {
       assert.equal(item.receipt.compliance, 'verified');
-      assert.equal(item.receipt.applied_model, 'claude-sonnet-5-5');
+      assert.equal(item.receipt.applied_model, 'claude-sonnet-5-6');
       assert.equal(item.receipt.applied_effort, 'xhigh');
       assert.ok(recorder.getVerifiedRecord(item.receipt.dispatch_id));
     }
@@ -403,7 +403,7 @@ return await __createClaudeWorkflowDispatch({
   agent,
   prompt: 'typed GSD prompt',
   role: 'decomposition',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   effort: 'xhigh',
   gsdRole: 'gsd-planner',
   context: { ticket: 'T-36-typed-host-test' },
@@ -442,7 +442,7 @@ return await __createClaudeWorkflowDispatch({
     assert.equal(genericCalls, 0);
     assert.equal(value.receipt.gsd_role, 'gsd-planner');
     assert.equal(value.receipt.gsd_launch_mechanism, 'typed-gsd-callback');
-    assert.equal(value.receipt.applied_model, 'claude-sonnet-5-5');
+    assert.equal(value.receipt.applied_model, 'claude-sonnet-5-6');
     assert.equal(value.receipt.applied_effort, 'xhigh');
     assert.ok(recorder.getVerifiedRecord(value.receipt.dispatch_id));
     lease.release(handle);
@@ -457,7 +457,7 @@ test('typed workflow refuses missing and script-supplied writer authority withou
   const recorder = createDurableRecorder(recorderDir);
   const scriptPath = path.join(root, 'workflow.mjs');
   const dispatch = (context) => `return await __createClaudeWorkflowDispatch({ agent, prompt: 'plan',
-    role: 'decomposition', model: 'claude-sonnet-5-5', effort: 'xhigh',
+    role: 'decomposition', model: 'claude-sonnet-5-6', effort: 'xhigh',
     gsdRole: 'gsd-planner', context: ${context} })\n`;
   const options = { scriptPath, agent: async () => { throw new Error('generic callback'); },
     parallel: async (thunks) => Promise.all(thunks.map((thunk) => thunk())),
@@ -494,7 +494,7 @@ test('typed workflow checks host lease takeover and foreign edits before recordi
       const recorderDir = path.join(root, 'receipts');
       const scriptPath = path.join(root, 'workflow.mjs');
       fs.writeFileSync(scriptPath, `return await __createClaudeWorkflowDispatch({ agent,
-        prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-5', effort: 'xhigh',
+        prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-6', effort: 'xhigh',
         gsdRole: 'gsd-planner', context: { ticket: 'T-45-16' } })\n`);
       await assert.rejects(runClaudeWorkflow({ scriptPath,
         agent: async () => { throw new Error('generic callback'); },
@@ -531,7 +531,7 @@ test('typed workflow refuses a phase symlink escaping the scoped worktree', asyn
     const recorderDir = path.join(root, 'receipts');
     const scriptPath = path.join(root, 'workflow.mjs');
     fs.writeFileSync(scriptPath, `return await __createClaudeWorkflowDispatch({ agent,
-      prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-5', effort: 'xhigh',
+      prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-6', effort: 'xhigh',
       gsdRole: 'gsd-planner', context: { ticket: 'T-45-16' } })\n`);
     await assert.rejects(runClaudeWorkflow({ scriptPath,
       agent: async () => { throw new Error('generic callback'); },
@@ -570,7 +570,7 @@ test('typed workflow refuses another in-tree phase, lease or snapshot', async ()
       const recorderDir = path.join(root, 'receipts');
       const scriptPath = path.join(root, 'workflow.mjs');
       fs.writeFileSync(scriptPath, `return await __createClaudeWorkflowDispatch({ agent,
-        prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-5', effort: 'xhigh',
+        prompt: 'plan', role: 'decomposition', model: 'claude-sonnet-5-6', effort: 'xhigh',
         gsdRole: 'gsd-planner', context: { ticket: 'T-45-16' } })\n`);
       await assert.rejects(runClaudeWorkflow({ scriptPath,
         agent: async () => { throw new Error('generic callback'); },
@@ -599,7 +599,7 @@ return await __createClaudeWorkflowDispatch({
   agent,
   prompt: 'typed GSD prompt',
   role: 'decomposition',
-  model: 'claude-sonnet-5-5',
+  model: 'claude-sonnet-5-6',
   effort: 'xhigh',
   gsdRole: 'gsd-planner',
   context: { ticket: 'T-36-typed-evidence-test' },
@@ -679,7 +679,7 @@ test(`typed completion rejects foreign phase entries and bytes: ${change}`, asyn
   const writerSession = { lease, handle, base_revision: 'fixture-base', phaseDir,
     snapshot: lease.snapshotTree(), declaredPaths: ['45-01-PLAN.md'] };
   const scriptPath = path.join(root, 'workflow.mjs');
-  fs.writeFileSync(scriptPath, "export const meta={name:'same-path-probe'}\nreturn await __createClaudeWorkflowDispatch({agent,prompt:'fixture-only',role:'decomposition',model:'claude-sonnet-5-5',effort:'xhigh',gsdRole:'gsd-planner',context:{ticket:'T-45-18'}})\n");
+  fs.writeFileSync(scriptPath, "export const meta={name:'same-path-probe'}\nreturn await __createClaudeWorkflowDispatch({agent,prompt:'fixture-only',role:'decomposition',model:'claude-sonnet-5-6',effort:'xhigh',gsdRole:'gsd-planner',context:{ticket:'T-45-18'}})\n");
   const recorder = createDurableRecorder(path.join(root, 'receipts'));
   let injected = false;
   try {

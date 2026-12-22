@@ -207,7 +207,7 @@ function fakeRuntimeFactory(fixture, options = {}) {
       controller,
       recorder,
       capabilities: {
-        supportedModels: ['claude-opus-5-5', 'claude-fable-5', 'claude-sonnet-5-5'],
+        supportedModels: ['claude-opus-5-6', 'claude-fable-5', 'claude-sonnet-5-6'],
         supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
         observedModel: true,
         observedEffort: true,

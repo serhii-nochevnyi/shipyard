@@ -931,7 +931,7 @@ test('both native profiles deny the entire trusted archive namespace across work
       ['codex', require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').createCodexCliLauncher,
         { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'read-only' }],
       ['claude', require('../../plugins/delivery-pipeline/scripts/claude-runtime-host.cjs').createClaudeCliLauncher,
-        { model: 'claude-opus-5-5', effort: 'low' }],
+        { model: 'claude-opus-5-6', effort: 'low' }],
     ];
     for (const [runtime, factory, selection] of cases) {
       let args;

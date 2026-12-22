@@ -63,14 +63,14 @@ test('exposes exactly the ten routed roles and the concrete Codex palette', () =
     sol: 'gpt-6.2-sol',
   });
   assert.deepStrictEqual(policy.CLAUDE_MODEL_ALIASES, {
-    sonnet: 'claude-sonnet-5-5',
-    opus: 'claude-opus-5-5',
+    sonnet: 'claude-sonnet-5-6',
+    opus: 'claude-opus-5-6',
     fable: 'fable',
   });
   assert.equal(policy.POLICY.version, policy.POLICY_VERSION);
   assert.equal(policy.POLICY_HASH, policy.fingerprintPolicy(policy.POLICY));
   assert.match(policy.POLICY_HASH, /^[0-9a-f]{64}$/);
-  assert.equal(policy.POLICY_VERSION, 'adr-014.v9');
+  assert.equal(policy.POLICY_VERSION, 'adr-014.v10');
   assert.ok(policy.ROLE_CLASSES.judgement.includes('code-review'));
   assert.equal([...policy.ROLES].indexOf('code-review'), [...policy.ROLES].indexOf('arch-review') + 1);
 });
@@ -98,14 +98,14 @@ test('fingerprint covers escalation rules and repair prerequisites', () => {
 test('ordinary executor requests resolve through the canonical resolver with fresh native identities', () => {
   for (const [runtime, resolve, model, effort] of [
     ['codex', codex, 'gpt-6.2-sol', 'low'],
-    ['claude', claude, 'claude-sonnet-5-5', 'medium'],
+    ['claude', claude, 'claude-sonnet-5-6', 'medium'],
   ]) {
     const result = resolve('executor');
     assert.deepStrictEqual(
       [result.runtime, result.logical_rung, result.model, result.requested_model, result.effort, result.requested_effort],
       [runtime, 'base', model, model, effort, effort],
     );
-    assert.equal(result.policy_version, 'adr-014.v9');
+    assert.equal(result.policy_version, 'adr-014.v10');
     assert.equal(result.policy_hash, policy.fingerprintPolicy(policy.POLICY));
     assert.notEqual(result.policy_hash, '30e71fb4066fee5b67df14120532c0b4f8aedde169907bc16f70dd2569744968');
   }
@@ -137,25 +137,25 @@ test('resolves every base role to the ADR-014 logical and concrete tuple on Code
 
 test('resolves Claude through its pinned native grid while preserving Fable window routing', () => {
   const cases = [
-    ['research', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['research', { type: 'alternatives' }, 'base', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['research', { complexity: 'very-complex' }, 'very-complex', 'opus', 'claude-opus-5-5', 'high'],
-    ['decomposition', { checkpoint: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
-    ['decomposition', { critical: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
-    ['executor', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'medium'],
-    ['executor', { critical: true }, 'critical', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['pr-sentinel', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'low'],
-    ['integrator', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['integrator', { contested: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
-    ['drift-check', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'medium'],
-    ['arch-review', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['arch-review', { contested: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
+    ['research', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['research', { type: 'alternatives' }, 'base', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['research', { complexity: 'very-complex' }, 'very-complex', 'opus', 'claude-opus-5-6', 'high'],
+    ['decomposition', { checkpoint: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
+    ['decomposition', { critical: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
+    ['executor', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'medium'],
+    ['executor', { critical: true }, 'critical', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['pr-sentinel', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'low'],
+    ['integrator', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['integrator', { contested: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
+    ['drift-check', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'medium'],
+    ['arch-review', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['arch-review', { contested: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
     ['arch-review', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'ceiling', 'fable', 'fable', 'medium'],
-    ['code-review', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-    ['code-review', { critical: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
-    ['code-review', { checkpoint: true }, 'critical', 'opus', 'claude-opus-5-5', 'high'],
-    ['ci-fix', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'high'],
-    ['review-fix', {}, 'base', 'sonnet', 'claude-sonnet-5-5', 'high'],
+    ['code-review', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+    ['code-review', { critical: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
+    ['code-review', { checkpoint: true }, 'critical', 'opus', 'claude-opus-5-6', 'high'],
+    ['ci-fix', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'high'],
+    ['review-fix', {}, 'base', 'sonnet', 'claude-sonnet-5-6', 'high'],
   ];
   for (const [role, signals, rung, modelKey, model, effort] of cases) {
     const result = claude(role, signals);
@@ -169,18 +169,18 @@ test('resolves Claude through its pinned native grid while preserving Fable wind
     assert.deepStrictEqual(result.launch_arguments, { model, effort });
   }
   assert.deepStrictEqual(policy.CLAUDE_MODEL_ALIASES, {
-    sonnet: 'claude-sonnet-5-5',
-    opus: 'claude-opus-5-5',
+    sonnet: 'claude-sonnet-5-6',
+    opus: 'claude-opus-5-6',
     fable: 'fable',
   });
   assert.equal(runtimeAdapters.modelFor('codex', 'sonnet'), undefined);
-  assert.equal(runtimeAdapters.modelFor('claude', 'sonnet'), 'claude-sonnet-5-5');
+  assert.equal(runtimeAdapters.modelFor('claude', 'sonnet'), 'claude-sonnet-5-6');
   assert.equal(runtimeAdapters.modelFor('claude', 'terra'), undefined);
   assert.equal(runtimeAdapters.modelFor('claude', 'sol'), undefined);
   assert.equal(runtimeAdapters.modelFor('claude', 'luna'), undefined);
   assert.equal(runtimeAdapters.modelFor('claude', 'astra'), undefined);
-  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'claude-sonnet-5-5', 'claude-sonnet-5-5'), true);
-  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'claude-sonnet-5-4', 'claude-sonnet-5-5'), false);
+  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'claude-sonnet-5-6', 'claude-sonnet-5-6'), true);
+  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'claude-sonnet-5-4', 'claude-sonnet-5-6'), false);
   assert.deepStrictEqual(policy.RUNTIME_ROLE_RUNG_DEFINITIONS.codex.executor[0], {
     name: 'base', model_key: 'sol', logical_model: 'sol', effort: 'low',
   });
@@ -207,9 +207,9 @@ test('repair prerequisites bind every repair rung to its immediately preceding n
     }],
     ['claude', {
       rungs: [
-        ['base', 'sonnet', 'claude-sonnet-5-5', 'high'],
-        ['repeat', 'sonnet', 'claude-sonnet-5-5', 'xhigh'],
-        ['repeat_exhausted', 'opus', 'claude-opus-5-5', 'high'],
+        ['base', 'sonnet', 'claude-sonnet-5-6', 'high'],
+        ['repeat', 'sonnet', 'claude-sonnet-5-6', 'xhigh'],
+        ['repeat_exhausted', 'opus', 'claude-opus-5-6', 'high'],
       ],
     }],
   ]) {
@@ -634,16 +634,16 @@ test('exhaustive runtime matrix covers every native base tuple and scoped escala
       'review-fix': ['gpt-6.2-sol', 'low'],
     },
     claude: {
-      research: ['claude-sonnet-5-5', 'xhigh'],
-      decomposition: ['claude-sonnet-5-5', 'xhigh'],
-      executor: ['claude-sonnet-5-5', 'medium'],
-      'pr-sentinel': ['claude-sonnet-5-5', 'low'],
-      integrator: ['claude-sonnet-5-5', 'xhigh'],
-      'drift-check': ['claude-sonnet-5-5', 'medium'],
-      'arch-review': ['claude-sonnet-5-5', 'xhigh'],
-      'code-review': ['claude-sonnet-5-5', 'xhigh'],
-      'ci-fix': ['claude-sonnet-5-5', 'high'],
-      'review-fix': ['claude-sonnet-5-5', 'high'],
+      research: ['claude-sonnet-5-6', 'xhigh'],
+      decomposition: ['claude-sonnet-5-6', 'xhigh'],
+      executor: ['claude-sonnet-5-6', 'medium'],
+      'pr-sentinel': ['claude-sonnet-5-6', 'low'],
+      integrator: ['claude-sonnet-5-6', 'xhigh'],
+      'drift-check': ['claude-sonnet-5-6', 'medium'],
+      'arch-review': ['claude-sonnet-5-6', 'xhigh'],
+      'code-review': ['claude-sonnet-5-6', 'xhigh'],
+      'ci-fix': ['claude-sonnet-5-6', 'high'],
+      'review-fix': ['claude-sonnet-5-6', 'high'],
     },
   };
   const escalations = [
@@ -663,22 +663,22 @@ test('exhaustive runtime matrix covers every native base tuple and scoped escala
     ['codex', 'arch-review', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'critical', 'gpt-6.2-sol', 'xhigh'],
     ['codex', 'code-review', { critical: true }, 'critical', 'gpt-6.2-sol', 'xhigh'],
     ['codex', 'code-review', { checkpoint: true }, 'critical', 'gpt-6.2-sol', 'xhigh'],
-    ['claude', 'research', { type: 'alternatives' }, 'base', 'claude-sonnet-5-5', 'xhigh'],
-    ['claude', 'research', { complexity: 'very-complex' }, 'very-complex', 'claude-opus-5-5', 'high'],
-    ['claude', 'decomposition', { critical: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'decomposition', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'executor', { critical: true }, 'critical', 'claude-sonnet-5-5', 'xhigh'],
-    ['claude', 'executor', { checkpoint: true }, 'critical', 'claude-sonnet-5-5', 'xhigh'],
-    ['claude', 'integrator', { critical: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'integrator', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'integrator', { contested: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'integrator', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'arch-review', { critical: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'arch-review', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'arch-review', { contested: true }, 'critical', 'claude-opus-5-5', 'high'],
+    ['claude', 'research', { type: 'alternatives' }, 'base', 'claude-sonnet-5-6', 'xhigh'],
+    ['claude', 'research', { complexity: 'very-complex' }, 'very-complex', 'claude-opus-5-6', 'high'],
+    ['claude', 'decomposition', { critical: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'decomposition', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'executor', { critical: true }, 'critical', 'claude-sonnet-5-6', 'xhigh'],
+    ['claude', 'executor', { checkpoint: true }, 'critical', 'claude-sonnet-5-6', 'xhigh'],
+    ['claude', 'integrator', { critical: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'integrator', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'integrator', { contested: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'integrator', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'arch-review', { critical: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'arch-review', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'arch-review', { contested: true }, 'critical', 'claude-opus-5-6', 'high'],
     ['claude', 'arch-review', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'ceiling', 'fable', 'medium'],
-    ['claude', 'code-review', { critical: true }, 'critical', 'claude-opus-5-5', 'high'],
-    ['claude', 'code-review', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
+    ['claude', 'code-review', { critical: true }, 'critical', 'claude-opus-5-6', 'high'],
+    ['claude', 'code-review', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
   ];
 
   for (const runtime of policy.SUPPORTED_RUNTIMES) {
@@ -794,7 +794,7 @@ test('global promotion cannot move fixed native roles off their base tuple', () 
   };
   for (const [runtime, expected] of [
     ['codex', { 'pr-sentinel': ['gpt-6-luna', 'medium'], 'drift-check': ['gpt-6.2-sol', 'low'] }],
-    ['claude', { 'pr-sentinel': ['claude-sonnet-5-5', 'low'], 'drift-check': ['claude-sonnet-5-5', 'medium'] }],
+    ['claude', { 'pr-sentinel': ['claude-sonnet-5-6', 'low'], 'drift-check': ['claude-sonnet-5-6', 'medium'] }],
   ]) {
     for (const [role, [model, effort]] of Object.entries(expected)) {
       const result = policy.resolveDispatch({ runtime, role, signals });
@@ -809,7 +809,7 @@ test('global promotion cannot move fixed native roles off their base tuple', () 
 test('all override sources reject conflicting, unsupported, inline, and inherited selections', () => {
   for (const [runtime, expected] of [
     ['codex', { model: 'gpt-6.2-sol', otherModel: 'gpt-6-astra', effort: 'low', otherEffort: 'high' }],
-    ['claude', { model: 'claude-sonnet-5-5', otherModel: 'claude-opus-5-5', effort: 'medium', otherEffort: 'xhigh' }],
+    ['claude', { model: 'claude-sonnet-5-6', otherModel: 'claude-opus-5-6', effort: 'medium', otherEffort: 'xhigh' }],
   ]) {
     const base = { runtime, role: 'executor', signals: {} };
     for (const [source, value] of [
@@ -881,13 +881,13 @@ test('code-review resolves Sol/high and Sonnet/xhigh at base and promotes only o
   assert.equal(codexBase.agent_file, 'shipyard-code-review.toml');
   assert.equal(codexBase.backend, 'codex-agent');
   const claudeBase = claude('code-review');
-  assert.deepStrictEqual([claudeBase.logical_rung, claudeBase.model, claudeBase.effort], ['base', 'claude-sonnet-5-5', 'xhigh']);
+  assert.deepStrictEqual([claudeBase.logical_rung, claudeBase.model, claudeBase.effort], ['base', 'claude-sonnet-5-6', 'xhigh']);
   for (const signals of [{ critical: true }, { checkpoint: true }, { critical: true, checkpoint: true }]) {
     const high = codex('code-review', signals);
     assert.deepStrictEqual([high.logical_rung, high.model, high.effort], ['critical', 'gpt-6.2-sol', 'xhigh'], JSON.stringify(signals));
     assert.equal(high.agent_file, 'shipyard-code-review-critical.toml');
     const opus = claude('code-review', signals);
-    assert.deepStrictEqual([opus.logical_rung, opus.model, opus.effort], ['critical', 'claude-opus-5-5', 'high'], JSON.stringify(signals));
+    assert.deepStrictEqual([opus.logical_rung, opus.model, opus.effort], ['critical', 'claude-opus-5-6', 'high'], JSON.stringify(signals));
   }
   for (const signals of [
     { contested: true },
@@ -917,16 +917,16 @@ test('code-review resolves Sol/high and Sonnet/xhigh at base and promotes only o
   );
 });
 
-test('the recorded policy registry names only the active v9 identity', () => {
-  const v9 = runtimeAdapters.recordedPolicyFor('adr-014.v9', { policy_version: policy.POLICY_VERSION, policy_hash: policy.POLICY_HASH });
-  assert.equal(v9.policy_hash, policy.POLICY_HASH);
-  assert.equal(runtimeAdapters.recordedPolicyFor('adr-014.v9'), undefined);
-  for (const retired of ['adr-014.v8', 'adr-014.v7', 'adr-014.v6']) {
+test('the recorded policy registry names only the active v10 identity', () => {
+  const v10 = runtimeAdapters.recordedPolicyFor('adr-014.v10', { policy_version: policy.POLICY_VERSION, policy_hash: policy.POLICY_HASH });
+  assert.equal(v10.policy_hash, policy.POLICY_HASH);
+  assert.equal(runtimeAdapters.recordedPolicyFor('adr-014.v10'), undefined);
+  for (const retired of ['adr-014.v9', 'adr-014.v8', 'adr-014.v7', 'adr-014.v6']) {
     assert.equal(runtimeAdapters.recordedPolicyFor(retired, { policy_version: policy.POLICY_VERSION, policy_hash: policy.POLICY_HASH }), undefined);
     assert.equal(runtimeAdapters.recordedPalette(retired, 'codex'), undefined);
   }
-  assert.deepStrictEqual(runtimeAdapters.recordedPalette('adr-014.v9', 'codex'), policy.CODEX_MODEL_IDS);
-  assert.deepStrictEqual(runtimeAdapters.recordedPalette('adr-014.v9', 'claude'), policy.CLAUDE_MODEL_ALIASES);
+  assert.deepStrictEqual(runtimeAdapters.recordedPalette('adr-014.v10', 'codex'), policy.CODEX_MODEL_IDS);
+  assert.deepStrictEqual(runtimeAdapters.recordedPalette('adr-014.v10', 'claude'), policy.CLAUDE_MODEL_ALIASES);
 });
 
 done();
