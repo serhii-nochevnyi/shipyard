@@ -165,23 +165,26 @@ function namedAdrs(planTexts, names, options = {}) {
   const joined = planTexts.join('\n');
   const ids = [...new Set(joined.match(/\bADR-\d{3}(?![A-Za-z0-9]|-[A-Za-z0-9])/g) || [])].sort();
   const primary = (id) => sorted.find((name) => {
+    if (name === `${id}.md`) return true;
     const match = new RegExp(`^${id}-(.+\\.md)$`).exec(name);
     return match && !/^[A-Z][A-Z0-9-]*\.md$/.test(match[1]);
   });
+  const pathIds = [...joined.matchAll(/\.planning\/architecture\/(ADR-\d{3})(?:-[A-Za-z0-9_-]+)?\.md/g)].map((m) => m[1]);
+  const unresolvedIds = new Set();
   const candidates = [];
-  const unresolved = [];
   for (const id of ids) {
     const name = primary(id);
     if (name) candidates.push({ name, id });
-    else unresolved.push(id);
+    else unresolvedIds.add(id);
   }
+  for (const id of pathIds) if (!primary(id)) unresolvedIds.add(id);
   for (const name of sorted) {
     if (candidates.some((c) => c.name === name)) continue;
     if (!options.all && !joined.includes(`.planning/architecture/${name}`)) continue;
-    const lead = /^(ADR-\d{3})-/.exec(name);
+    const lead = /^(ADR-\d{3})(?:-|\.md$)/.exec(name);
     candidates.push({ name, id: lead ? lead[1] : null });
   }
-  return { candidates, unresolved: unresolved.sort() };
+  return { candidates, unresolved: [...unresolvedIds].sort() };
 }
 
 function validateAdr(result, input) {

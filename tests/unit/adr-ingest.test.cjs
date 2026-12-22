@@ -250,6 +250,28 @@ test('namedAdrs adds companions by path, all names, and dedupes ids', () => {
   assert.strictEqual(namedAdrs(['ADR-040', 'ADR-040'], NAMES).candidates.length, 1);
 });
 
+test('namedAdrs reports an absent explicitly named path as unresolved', () => {
+  assert.deepStrictEqual(
+    namedAdrs(['.planning/architecture/ADR-099-missing.md'], ['ADR-040-x.md']),
+    { candidates: [], unresolved: ['ADR-099'] },
+  );
+  assert.deepStrictEqual(
+    namedAdrs(['.planning/architecture/ADR-040-GONE.md'], ['ADR-040-x.md']),
+    { candidates: [], unresolved: [] },
+  );
+});
+
+test('namedAdrs accepts a bare ADR-NNN.md filename', () => {
+  assert.deepStrictEqual(namedAdrs(['ADR-040'], ['ADR-040.md']), {
+    candidates: [{ name: 'ADR-040.md', id: 'ADR-040' }],
+    unresolved: [],
+  });
+  assert.deepStrictEqual(namedAdrs(['.planning/architecture/ADR-040.md'], ['ADR-040.md']), {
+    candidates: [{ name: 'ADR-040.md', id: 'ADR-040' }],
+    unresolved: [],
+  });
+});
+
 test('namedAdrs rejects bad input', () => {
   assert.throws(() => namedAdrs('x', NAMES), TypeError);
   assert.throws(() => namedAdrs([1], NAMES), TypeError);
