@@ -388,7 +388,7 @@ The active policy is ADR-014. Claude Code uses Anthropic models only; Codex
 uses OpenAI models only. The two provider grids are independent and a dispatch
 never substitutes a model from the other runtime.
 
-Claude keeps Sonnet and Fable aliases, and pins Opus launches to claude-opus-5-5:
+Claude pins Sonnet launches to claude-sonnet-5-6 and Opus launches to claude-opus-5-6, and keeps the Fable alias:
 
 - executor work starts on Sonnet and moves to Opus only when critical evidence
   or an explicit checkpoint requires it;

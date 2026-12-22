@@ -820,8 +820,8 @@ and never translates Luna or Sol into a Claude model.
 |---|---|---|
 | Luna | `gpt-6-luna` | — |
 | Sol | `gpt-6.2-sol` | — |
-| Sonnet | — | `claude-sonnet-5-5` |
-| Opus | — | `claude-opus-5-5` |
+| Sonnet | — | `claude-sonnet-5-6` |
+| Opus | — | `claude-opus-5-6` |
 | Fable | — | `fable` |
 
 The canonical role/rung/signal ladder is:
@@ -954,8 +954,8 @@ are:
 | `review-fix` | `shipyard-review-fix.toml`, `shipyard-review-fix-repeat.toml`, `shipyard-review-fix-deep.toml` |
 
 Claude is Workflow-native. The logical policy keys `sonnet`, `opus`, and
-`fable` resolve to the concrete launch IDs `claude-sonnet-5-5`,
-`claude-opus-5-5`, and `fable`, respectively. Its adapter passes the concrete
+`fable` resolve to the concrete launch IDs `claude-sonnet-5-6`,
+`claude-opus-5-6`, and `fable`, respectively. Its adapter passes the concrete
 launch ID and explicit effort to the host and requires application evidence
 for that exact pair. Claude has no generated Codex agent file and never
 translates a Codex logical model name into an alias.
@@ -1007,7 +1007,7 @@ still apply.
 
 Claude's palette/provider configuration is unchanged. ADR-014 references the
 logical `sonnet`, `opus`, and `fable` policy keys, with concrete launch IDs
-`claude-sonnet-5-5`, `claude-opus-5-5`, and `fable` as listed above. This mapping
+`claude-sonnet-5-6`, `claude-opus-5-6`, and `fable` as listed above. This mapping
 does not change provider, credentials, environment pins, or palette files. Historical
 dispatches are not relabeled as having used ADR-014. The task-level experiment
 in ADR-012 may remain historical context or telemetry, but it is not a second
