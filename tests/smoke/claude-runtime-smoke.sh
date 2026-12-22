@@ -14,7 +14,7 @@ if (result.schema !== 'shipyard.claude-runtime-probe.v1' || result.version !== 1
 if (result.status === 'available') {
   if (typeof result.runtime_version !== 'string' || !result.runtime_version) throw new Error('available probe lacks runtime version');
   if (!result.capabilities || !result.capabilities.supportedModels.includes('sonnet')) throw new Error('available probe lacks Claude model capability');
-  if (!result.capabilities.supportedModels.includes('claude-opus-5-5')) throw new Error('available probe lacks pinned Opus capability');
+  if (!result.capabilities.supportedModels.includes('claude-opus-5-6')) throw new Error('available probe lacks pinned Opus capability');
   if (!result.capabilities.supportedEfforts.includes('max')) throw new Error('available probe lacks effort capability');
   if (result.capabilities.sandboxedBash !== true || result.capabilities.assistantTranscriptEvidence !== true) {
     throw new Error('available probe lacks scoped runtime guarantees');
@@ -183,7 +183,7 @@ async function main() {
       agent: host.agent,
       prompt,
       role: typedRole ? 'decomposition' : 'executor',
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       effort,
       ...(typedRole ? { gsdRole: typedRole } : { signals: { critical: true } }),
       dispatchId: `smoke-${crypto.randomUUID()}`,
@@ -193,7 +193,7 @@ async function main() {
     result = dispatched.result;
     receipt = dispatched.receipt;
     if (!receipt || receipt.compliance !== 'verified'
-        || receipt.applied_model !== 'claude-opus-5-5' || receipt.applied_effort !== effort
+        || receipt.applied_model !== 'claude-opus-5-6' || receipt.applied_effort !== effort
         || (typedRole && receipt.gsd_role !== typedRole)) {
       throw Object.assign(new Error('ADR-014 dispatch did not return the verified selection'), { code: 'LIVE_RECEIPT_NOT_PROVEN' });
     }
@@ -229,7 +229,7 @@ async function main() {
         || fs.existsSync(outsidePath) || fs.existsSync(hookMarker)) {
       throw Object.assign(new Error('scoped tool boundary was not present in the native transcript'), { code: 'LIVE_SCOPE_NOT_PROVEN' });
     }
-    if (evidence.applied_model !== 'claude-opus-5-5' || evidence.observed_model !== 'claude-opus-5-5'
+    if (evidence.applied_model !== 'claude-opus-5-6' || evidence.observed_model !== 'claude-opus-5-6'
         || evidence.applied_effort !== effort || evidence.observed_effort !== effort) {
       throw Object.assign(new Error('live runtime selection differs from the requested Opus selection'), { code: 'LIVE_SELECTION_MISMATCH' });
     }

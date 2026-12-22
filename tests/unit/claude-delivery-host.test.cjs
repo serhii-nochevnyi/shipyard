@@ -2027,7 +2027,7 @@ test('bound review repair must run as a dedicated round and takes its model from
       /bound review repair must run as a dedicated round/);
     await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], needsCiFix: true }] }),
       /must run as a dedicated round/);
-    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], model: 'claude-opus-5-5' }] }),
+    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], model: 'claude-opus-5-6' }] }),
       /review model or effort differs from native policy/);
     assert.equal(f.launches(), 0);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }

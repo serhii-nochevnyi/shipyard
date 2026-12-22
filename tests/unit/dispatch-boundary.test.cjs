@@ -363,7 +363,7 @@ test('model-axis capability evidence falls back within the same runtime policy',
           schema_version: 'shipyard.model-capability.v1',
           runtime: 'claude',
           launch_id: `host-${resolution.dispatch_id}`,
-          supported_models: ['claude-opus-5-5'],
+          supported_models: ['claude-opus-5-6'],
           supported_efforts: ['medium', 'high'],
         }),
       }),
@@ -739,22 +739,22 @@ test('Claude launches use the independent native grid with an explicit effort', 
     role: 'integrator',
     signals: { contested: true },
   });
-  assert.deepStrictEqual(launched.launch_arguments, { model: 'claude-opus-5-5', effort: 'high' });
-  assert.equal(result.applied_model, 'claude-opus-5-5');
+  assert.deepStrictEqual(launched.launch_arguments, { model: 'claude-opus-5-6', effort: 'high' });
+  assert.equal(result.applied_model, 'claude-opus-5-6');
   assert.equal(result.receipt.policy_hash, policy.POLICY_HASH);
 });
 
 test('Claude applies the amended research, decomposition, and executor ladder at the boundary', () => {
   const cases = [
-    ['research', {}, 'claude-sonnet-5-5', 'xhigh'],
-    ['research', { type: 'alternatives' }, 'claude-sonnet-5-5', 'xhigh'],
-    ['research', { complexity: 'very-complex' }, 'claude-opus-5-5', 'high'],
-    ['decomposition', {}, 'claude-sonnet-5-5', 'xhigh'],
-    ['decomposition', { critical: true }, 'claude-opus-5-5', 'high'],
-    ['decomposition', { checkpoint: true }, 'claude-opus-5-5', 'high'],
-    ['executor', {}, 'claude-sonnet-5-5', 'medium'],
-    ['executor', { critical: true }, 'claude-sonnet-5-5', 'xhigh'],
-    ['executor', { checkpoint: true }, 'claude-sonnet-5-5', 'xhigh'],
+    ['research', {}, 'claude-sonnet-5-6', 'xhigh'],
+    ['research', { type: 'alternatives' }, 'claude-sonnet-5-6', 'xhigh'],
+    ['research', { complexity: 'very-complex' }, 'claude-opus-5-6', 'high'],
+    ['decomposition', {}, 'claude-sonnet-5-6', 'xhigh'],
+    ['decomposition', { critical: true }, 'claude-opus-5-6', 'high'],
+    ['decomposition', { checkpoint: true }, 'claude-opus-5-6', 'high'],
+    ['executor', {}, 'claude-sonnet-5-6', 'medium'],
+    ['executor', { critical: true }, 'claude-sonnet-5-6', 'xhigh'],
+    ['executor', { checkpoint: true }, 'claude-sonnet-5-6', 'xhigh'],
   ];
   for (const [role, signals, model, effort] of cases) {
     let launched;
@@ -783,7 +783,7 @@ test('Claude repair receipts authorize only the Claude-native predecessor rung',
     role: 'ci-fix',
     signals: { signatureState: 'first' },
   }, { ticket });
-  assert.equal(base.applied_model, 'claude-sonnet-5-5');
+  assert.equal(base.applied_model, 'claude-sonnet-5-6');
   assert.equal(base.applied_effort, 'high');
   const repeat = boundary.dispatch({
     runtime: 'claude',
@@ -791,7 +791,7 @@ test('Claude repair receipts authorize only the Claude-native predecessor rung',
     signals: { signatureState: 'repeat', priorApplied: base.receipt },
     previous_dispatch_id: base.dispatch_id,
   }, { ticket });
-  assert.equal(repeat.applied_model, 'claude-sonnet-5-5');
+  assert.equal(repeat.applied_model, 'claude-sonnet-5-6');
   assert.equal(repeat.applied_effort, 'xhigh');
   const exhausted = boundary.dispatch({
     runtime: 'claude',
@@ -799,7 +799,7 @@ test('Claude repair receipts authorize only the Claude-native predecessor rung',
     signals: { signatureState: 'repeat_exhausted', priorApplied: repeat.receipt },
     previous_dispatch_id: repeat.dispatch_id,
   }, { ticket });
-  assert.equal(exhausted.applied_model, 'claude-opus-5-5');
+  assert.equal(exhausted.applied_model, 'claude-opus-5-6');
   assert.equal(exhausted.applied_effort, 'high');
 });
 
@@ -817,8 +817,8 @@ test('unsupported Claude Opus repair refuses fallback without manufacturing a ba
             schema_version: 'shipyard.model-capability.v1', runtime: 'claude',
             launch_id: `host-${resolution.dispatch_id}`,
             completed_attempt: true, completed_attempt_id: resolution.signals.priorApplied.launch_id,
-            supported_models: ['claude-sonnet-5-5'], supported_efforts: ['high', 'xhigh'],
-            supported_selections: [{ model: 'claude-sonnet-5-5', effort: 'xhigh' }],
+            supported_models: ['claude-sonnet-5-6'], supported_efforts: ['high', 'xhigh'],
+            supported_selections: [{ model: 'claude-sonnet-5-6', effort: 'xhigh' }],
           }),
         }) },
       });
@@ -2250,16 +2250,16 @@ test('the boundary launches every native base and escalation tuple for both runt
         'review-fix': ['gpt-6.2-sol', 'low'],
       },
       claude: {
-        research: ['claude-sonnet-5-5', 'xhigh'],
-        decomposition: ['claude-sonnet-5-5', 'xhigh'],
-        executor: ['claude-sonnet-5-5', 'medium'],
-        'pr-sentinel': ['claude-sonnet-5-5', 'low'],
-        integrator: ['claude-sonnet-5-5', 'xhigh'],
-        'drift-check': ['claude-sonnet-5-5', 'medium'],
-        'arch-review': ['claude-sonnet-5-5', 'xhigh'],
-        'code-review': ['claude-sonnet-5-5', 'xhigh'],
-        'ci-fix': ['claude-sonnet-5-5', 'high'],
-        'review-fix': ['claude-sonnet-5-5', 'high'],
+        research: ['claude-sonnet-5-6', 'xhigh'],
+        decomposition: ['claude-sonnet-5-6', 'xhigh'],
+        executor: ['claude-sonnet-5-6', 'medium'],
+        'pr-sentinel': ['claude-sonnet-5-6', 'low'],
+        integrator: ['claude-sonnet-5-6', 'xhigh'],
+        'drift-check': ['claude-sonnet-5-6', 'medium'],
+        'arch-review': ['claude-sonnet-5-6', 'xhigh'],
+        'code-review': ['claude-sonnet-5-6', 'xhigh'],
+        'ci-fix': ['claude-sonnet-5-6', 'high'],
+        'review-fix': ['claude-sonnet-5-6', 'high'],
       },
     };
     const escalations = [
@@ -2272,14 +2272,14 @@ test('the boundary launches every native base and escalation tuple for both runt
       ['codex', 'arch-review', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'critical', 'gpt-6.2-sol', 'xhigh'],
       ['codex', 'code-review', { critical: true }, 'critical', 'gpt-6.2-sol', 'xhigh'],
       ['codex', 'code-review', { checkpoint: true }, 'critical', 'gpt-6.2-sol', 'xhigh'],
-      ['claude', 'research', { type: 'alternatives' }, 'base', 'claude-sonnet-5-5', 'xhigh'],
-      ['claude', 'research', { complexity: 'very-complex' }, 'very-complex', 'claude-opus-5-5', 'high'],
-      ['claude', 'decomposition', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
-      ['claude', 'executor', { critical: true }, 'critical', 'claude-sonnet-5-5', 'xhigh'],
-      ['claude', 'integrator', { contested: true }, 'critical', 'claude-opus-5-5', 'high'],
+      ['claude', 'research', { type: 'alternatives' }, 'base', 'claude-sonnet-5-6', 'xhigh'],
+      ['claude', 'research', { complexity: 'very-complex' }, 'very-complex', 'claude-opus-5-6', 'high'],
+      ['claude', 'decomposition', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
+      ['claude', 'executor', { critical: true }, 'critical', 'claude-sonnet-5-6', 'xhigh'],
+      ['claude', 'integrator', { contested: true }, 'critical', 'claude-opus-5-6', 'high'],
       ['claude', 'arch-review', { inputTokens: policy.WINDOW_THRESHOLD_TOKENS + 1 }, 'ceiling', 'fable', 'medium'],
-      ['claude', 'code-review', { critical: true }, 'critical', 'claude-opus-5-5', 'high'],
-      ['claude', 'code-review', { checkpoint: true }, 'critical', 'claude-opus-5-5', 'high'],
+      ['claude', 'code-review', { critical: true }, 'critical', 'claude-opus-5-6', 'high'],
+      ['claude', 'code-review', { checkpoint: true }, 'critical', 'claude-opus-5-6', 'high'],
     ];
     const recorder = boundaryModule.createDurableRecorder(storeDir);
     const launched = [];
@@ -2352,7 +2352,7 @@ test('the boundary launches every native base and escalation tuple for both runt
           runtime,
           role,
           { signatureState: 'repeat', priorApplied: baseResult.receipt },
-          ['repeat', runtime === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet-5-5', runtime === 'codex' ? 'high' : 'xhigh'],
+          ['repeat', runtime === 'codex' ? 'gpt-6.2-sol' : 'claude-sonnet-5-6', runtime === 'codex' ? 'high' : 'xhigh'],
           `matrix-${runtime}-${role}-repeat`,
           { previous_dispatch_id: baseResult.dispatch_id },
         );
@@ -2360,7 +2360,7 @@ test('the boundary launches every native base and escalation tuple for both runt
           runtime,
           role,
           { signatureState: 'repeat_exhausted', priorApplied: repeat.receipt },
-          ['repeat_exhausted', runtime === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-5', runtime === 'codex' ? 'xhigh' : 'high'],
+          ['repeat_exhausted', runtime === 'codex' ? 'gpt-6.2-sol' : 'claude-opus-5-6', runtime === 'codex' ? 'xhigh' : 'high'],
           `matrix-${runtime}-${role}-repeat-exhausted`,
           { previous_dispatch_id: repeat.dispatch_id },
         );
@@ -2670,8 +2670,8 @@ test('repair promotion requires the immediately preceding boundary receipt on th
       previous_dispatch_id: claudeRepeat.dispatch_id,
       dispatch_id: 'prior-claude-valid-exhausted',
     }, { ticket: claudeTicket });
-    assert.deepStrictEqual([claudeRepeat.applied_model, claudeRepeat.applied_effort], ['claude-sonnet-5-5', 'xhigh']);
-    assert.deepStrictEqual([claudeExhausted.applied_model, claudeExhausted.applied_effort], ['claude-opus-5-5', 'high']);
+    assert.deepStrictEqual([claudeRepeat.applied_model, claudeRepeat.applied_effort], ['claude-sonnet-5-6', 'xhigh']);
+    assert.deepStrictEqual([claudeExhausted.applied_model, claudeExhausted.applied_effort], ['claude-opus-5-6', 'high']);
   } finally {
     fs.rmSync(storeDir, { recursive: true, force: true });
   }

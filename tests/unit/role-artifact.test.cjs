@@ -169,7 +169,7 @@ function fixture(options = {}) {
       branch: `ticket/${ticket}`,
       worktreePath: root,
       prBase: 'main',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'medium',
     }],
   };

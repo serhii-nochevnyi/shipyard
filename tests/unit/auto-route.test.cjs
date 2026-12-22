@@ -23,8 +23,8 @@ test('claudePolicy names both the router and the investigate route', () => {
   const text = claudePolicy();
   assert.match(text, /\/shipyard:route/);
   assert.match(text, /\/shipyard:investigate/);
-  assert.match(text, /claude-sonnet-5-5/);
-  assert.match(text, /claude-opus-5-5/);
+  assert.match(text, /claude-sonnet-5-6/);
+  assert.match(text, /claude-opus-5-6/);
 });
 
 test('codexBlock is marker-delimited and names the investigate route for phase 1 and 2', () => {
