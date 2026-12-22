@@ -20,12 +20,12 @@ const CODEX_MODEL_IDS = Object.freeze({
 });
 
 const CLAUDE_MODEL_ALIASES = Object.freeze({
-  sonnet: 'claude-sonnet-5-5',
-  opus: 'claude-opus-5-5',
+  sonnet: 'claude-sonnet-5-6',
+  opus: 'claude-opus-5-6',
   fable: 'fable',
 });
 
-const ACTIVE_POLICY_VERSION = 'adr-014.v9';
+const ACTIVE_POLICY_VERSION = 'adr-014.v10';
 const ACTIVE_PALETTES = Object.freeze({ codex: CODEX_MODEL_IDS, claude: CLAUDE_MODEL_ALIASES });
 
 function recordedPolicyFor(version, activePolicyIdentity) {

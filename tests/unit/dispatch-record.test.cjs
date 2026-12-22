@@ -287,7 +287,7 @@ test('boundary receipts reconcile into the existing store and journal without re
     assert.notEqual(missingId.status, 0);
     assert.match(missingId.stderr, /requires both --boundary-store and --dispatch-id/);
     const manualRoute = run([
-      'mark', 'T-01-01', 'executor', '--model', 'claude-sonnet-5-5', '--effort', 'medium',
+      'mark', 'T-01-01', 'executor', '--model', 'claude-sonnet-5-6', '--effort', 'medium',
       '--effort-applied', 'medium', '--route', 'role=executor rung=base model=sonnet signals=base',
     ], project);
     assert.equal(manualRoute.status, 1, 'a routed record cannot bypass the boundary');
@@ -1311,7 +1311,7 @@ test('mark-many rejects manual decision fields before one mutation', () => {
   for (let i = 1; i <= 3; i++) state[`T-01-0${i}`] = { ...READY };
   const { project, graph } = scratch(state);
   const payload = [1, 2, 3].map((i) => ({
-    ticket: `T-01-0${i}`, role: 'executor', model: 'claude-sonnet-5-5', effort: 'medium',
+    ticket: `T-01-0${i}`, role: 'executor', model: 'claude-sonnet-5-6', effort: 'medium',
     task_level: 'routine', runtime: 'claude', backend: 'workflow', effort_applied: 'medium', agent_id: `workflow-${i}`,
   }));
   const r = spawnSync('node', [DISPATCH, 'mark-many', '--stdin'], {

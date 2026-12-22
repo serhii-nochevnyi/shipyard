@@ -629,14 +629,14 @@ process.on('exit', () => {
 });
 const workflowArgs = {
   executors: {
-    tickets: [{ id: 'T-30-01', planPath: '/p/30-01-PLAN.md', branch: 'ticket/T-30-01', prBase: 'epic/30', worktreePath: '/w/T-30-01', model: 'claude-sonnet-5-5', effort: 'medium' }],
+    tickets: [{ id: 'T-30-01', planPath: '/p/30-01-PLAN.md', branch: 'ticket/T-30-01', prBase: 'epic/30', worktreePath: '/w/T-30-01', model: 'claude-sonnet-5-6', effort: 'medium' }],
   },
   'drift-gate': {
-    tickets: [{ id: 'T-30-01', planPath: '/p/30-01-PLAN.md', baseRef: 'origin/epic/30', worktreePath: '/w/T-30-01', model: 'claude-sonnet-5-5', effort: 'medium' }],
+    tickets: [{ id: 'T-30-01', planPath: '/p/30-01-PLAN.md', baseRef: 'origin/epic/30', worktreePath: '/w/T-30-01', model: 'claude-sonnet-5-6', effort: 'medium' }],
     driftRefPath: '/p/drift-check.md',
   },
   'fix-round': {
-    prs: [{ id: 'T-30-01', pr: 109, branch: 'ticket/T-30-01', base: 'epic/30', worktreePath: '/w/T-30-01', planPath: '/p/30-01-PLAN.md', needsCiFix: true, needsReviewFix: false, model: 'claude-sonnet-5-5', effort: 'high' }],
+    prs: [{ id: 'T-30-01', pr: 109, branch: 'ticket/T-30-01', base: 'epic/30', worktreePath: '/w/T-30-01', planPath: '/p/30-01-PLAN.md', needsCiFix: true, needsReviewFix: false, model: 'claude-sonnet-5-6', effort: 'high' }],
     ciFixRefPath: '/p/ci-fix.md',
     reviewFixRefPath: '/p/review-fix.md',
     reinitScript: '/p/reviewers.cjs',
@@ -669,9 +669,9 @@ async function renderedPrompt(name) {
   )(agent, parallel, () => {}, () => {}, workflowArgs[name], sourceDispatchFactory);
   assert.strictEqual(calls.length, 1, `${name} must dispatch one prompt in the rendered-contract fixture`);
   const expectedSelection = {
-    executors: { model: 'claude-sonnet-5-5', effort: 'medium' },
-    'drift-gate': { model: 'claude-sonnet-5-5', effort: 'medium' },
-    'fix-round': { model: 'claude-sonnet-5-5', effort: 'high' },
+    executors: { model: 'claude-sonnet-5-6', effort: 'medium' },
+    'drift-gate': { model: 'claude-sonnet-5-6', effort: 'medium' },
+    'fix-round': { model: 'claude-sonnet-5-6', effort: 'high' },
   }[name];
   assert.deepStrictEqual(
     { model: calls[0].opts.model, effort: calls[0].opts.effort },
@@ -1217,7 +1217,7 @@ test('Claude workflow coordinator selects the typed callback and refuses its abs
     recorder: sourceDispatchRecorder,
     prompt: 'typed GSD coordinator prompt',
     role: 'decomposition',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     effort: 'xhigh',
     gsdRole: 'gsd-planner',
     dispatchId: 'claude-gsd-workflow-coordinator',
@@ -1235,7 +1235,7 @@ test('Claude workflow coordinator selects the typed callback and refuses its abs
       recorder: sourceDispatchRecorder,
       prompt: 'missing typed callback',
       role: 'decomposition',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'xhigh',
       gsdRole: 'gsd-planner',
       dispatchId: 'claude-gsd-workflow-missing-typed',
@@ -1275,7 +1275,7 @@ test('Claude workflow coordinator accepts an explicit typed-only host and prefli
       host,
       prompt: 'typed-only host prompt',
       role: 'decomposition',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'xhigh',
       gsdRole: 'gsd-planner',
       dispatchId: 'claude-host-typed-only',
@@ -1290,7 +1290,7 @@ test('Claude workflow coordinator accepts an explicit typed-only host and prefli
         host,
         prompt: 'typed-only host without role',
         role: 'decomposition',
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         effort: 'xhigh',
         dispatchId: 'claude-host-typed-only-missing-role',
       }),
@@ -1791,7 +1791,7 @@ test('Claude palette and provider adapter sources match their checked-in baselin
       + '`node scripts/refresh-runtime-digests.cjs` and add the printed Runtime-Digest-Refresh trailer');
   }
   assert.deepStrictEqual(CLAUDE_MODEL_ALIASES, {
-    sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', fable: 'fable',
+    sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', fable: 'fable',
   });
   assert.equal(readRepo('plugins/delivery-pipeline/scripts/claude-dispatch-adapter.cjs').includes('runtime: \'claude\''), true);
   assert.equal(readRepo('plugins/delivery-pipeline/scripts/claude-dispatch-adapter.cjs').includes('gpt-5.6-luna'), false);

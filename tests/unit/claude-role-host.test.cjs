@@ -651,7 +651,7 @@ test('request contract accepts only host-owned role selectors and capability pro
   const fixture = setupRepository('arch-review');
   try {
     assert.equal(parseRequest(request(fixture)).role, 'arch-review');
-    assert.throws(() => parseRequest({ ...request(fixture), model: 'claude-opus-5-5' }), /field model is not permitted/);
+    assert.throws(() => parseRequest({ ...request(fixture), model: 'claude-opus-5-6' }), /field model is not permitted/);
     assert.throws(() => parseRequest({ ...request(fixture), promptPath: '/tmp/prompt.md' }), /field promptPath is not permitted/);
     assert.throws(() => parseRequest({ ...request(fixture), signals: { inputTokens: 1 } }), /host-derived or unsupported/);
     await assert.rejects(createClaudeRoleHost(hostOptions(fixture)).run({ ...request(fixture), signals: { checkpoint: false } }), /differs from authenticated/);
@@ -744,7 +744,7 @@ test('arch-review launches through ADR-014 and seals only the matching PR judgme
     assert.match(launched.prompt, /Boundaries of this read-only role are not limitations: say in summary that the review was static/);
     assert.ok(launched.prompt.includes('Return the whole JSON object within 131072 UTF-8 bytes (128 KiB); evidence_markdown is at most 98304 UTF-8 bytes (96 KiB) of it.'));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-opus-5-5');
+    assert.equal(launched.selection.model, 'claude-opus-5-6');
     assert.equal(launched.selection.effort, 'high');
     assert.equal(launched.selection.readOnly, undefined);
     assert.equal(launched.selection.schema.type, 'object');
@@ -859,7 +859,7 @@ test('pr-sentinel derives and records one authenticated round for all live phase
       },
     })).run(request(fixture));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-sonnet-5-5');
+    assert.equal(launched.selection.model, 'claude-sonnet-5-6');
     assert.equal(launched.selection.effort, 'low');
     assert.equal(packet.role_context.ticket_set.length, 2);
     assert.equal(result.subject, `round:${packet.role_context.ticket_set_digest}`);
@@ -996,7 +996,7 @@ test('integrator authenticates the merged ticket set and seals phase evidence', 
       onLaunch(prompt, selection) { launched = { prompt, selection }; },
     })).run(request(fixture));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-opus-5-5');
+    assert.equal(launched.selection.model, 'claude-opus-5-6');
     assert.equal(launched.selection.effort, 'high');
     assert.equal(packet.role_context.phase, PHASE);
     assert.deepEqual(packet.role_context.ticket_set.map((item) => item.id), [TICKET]);
@@ -1836,9 +1836,9 @@ test('streamed partial-then-final records of the same message id are max-merged 
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } },
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 40 },
           stop_reason: 'end_turn' } },
       ],
@@ -1862,7 +1862,7 @@ test('a first response with no stop_reason on any of its records is reported unk
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 3 } } },
       ],
       onLaunch() {},
@@ -1884,7 +1884,7 @@ test('a synthetic first record is skipped and the following real response is mea
         { type: 'assistant', message: { role: 'assistant', id: 'msg-synthetic', model: '<synthetic>',
           usage: { input_tokens: 999, cache_read_input_tokens: 999, cache_creation_input_tokens: 999, output_tokens: 999 },
           stop_reason: 'end_turn' } },
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-real', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-real', model: 'claude-opus-5-6',
           usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
           stop_reason: 'end_turn' } },
       ],
@@ -1928,7 +1928,7 @@ test('a record without a stable message id or uuid is skipped and reported as no
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-6',
           usage: { input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 2 },
           stop_reason: 'end_turn' } },
       ],
@@ -1948,7 +1948,7 @@ test('two records sharing one message id but declaring different models report u
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } },
         { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-sonnet-5',
           usage: { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 2 },
@@ -1969,7 +1969,7 @@ test('a transcript whose content no longer matches its recorded digest is refuse
   const usage = { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 };
   let transcriptPath;
   try {
-    const evidence = fakeEvidence('claude-opus-5-5', 'high', usage);
+    const evidence = fakeEvidence('claude-opus-5-6', 'high', usage);
     transcriptPath = evidence.transcript.path;
     evidence.transcript.sha256 = 'b'.repeat(64);
     assert.deepEqual(require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs').firstResponseUsage(evidence),
@@ -2317,7 +2317,7 @@ test(`code-review authenticates one phase launch and seals its exact identity ${
     const result = await createClaudeRoleHost(options).run(codeReviewRequest(fixture));
     const promoted = signals.critical || signals.human_checkpoint;
     assert.equal(launches, 1);
-    assert.equal(result.context.model, promoted ? 'claude-opus-5-5' : 'claude-sonnet-5-5');
+    assert.equal(result.context.model, promoted ? 'claude-opus-5-6' : 'claude-sonnet-5-6');
     assert.equal(result.context.effort, promoted ? 'high' : 'xhigh');
     assert.equal(launched.selection.readOnly, undefined);
     assert.equal(launched.selection.schema.properties.review_contract.const, reviewCollector.CODE_REVIEW_CONTRACT);

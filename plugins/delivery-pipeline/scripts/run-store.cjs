@@ -269,7 +269,7 @@ function normalizeRecord(input) {
   };
 }
 
-const RETIRED_POLICY_VERSIONS = new Set(['adr-014.v6', 'adr-014.v7', 'adr-014.v8']);
+const RETIRED_POLICY_VERSIONS = new Set(['adr-014.v6', 'adr-014.v7', 'adr-014.v8', 'adr-014.v9']);
 
 function absolute(value, field) {
   const result = contract.normalizeWorktreeIdentity(value).path;

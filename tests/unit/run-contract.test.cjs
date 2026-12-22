@@ -191,12 +191,12 @@ test('checkpoint transitions survive canonical revalidation with an absent diges
 });
 
 const retiredHash = '30e71fb4066fee5b67df14120532c0b4f8aedde169907bc16f70dd2569744968';
-const v9Hash = 'b9367910886421dd43584516ce09f345afc87ba4d5c4c0830ae294ecdc62205a';
+const v10Hash = 'eea84ef773fd055915d415d2775c5043c8605111f964ea0ff8ad5ef4a55973b6';
 test('the current Sol identity independently checks its concrete model and retired policy versions are refused', () => {
   const input = { ...makeScope().dispatch, model_key: 'sol', model: 'gpt-6.2-sol' };
   assert.deepEqual(contract.normalizeDispatchIdentity(input), input);
   assert.throws(() => contract.normalizeDispatchIdentity({ ...input, model: 'gpt-6-luna' }), { code: 'RUNTIME_MODEL_MISMATCH' });
-  for (const policy_version of ['adr-014.v6', 'adr-014.v7', 'adr-014.v8']) {
+  for (const policy_version of ['adr-014.v6', 'adr-014.v7', 'adr-014.v8', 'adr-014.v9']) {
     assert.throws(() => contract.normalizeDispatchIdentity({ ...input, policy_version, policy_hash: retiredHash }), { code: 'UNSUPPORTED_POLICY_VERSION' });
   }
 });
@@ -204,9 +204,9 @@ test('the current Sol identity independently checks its concrete model and retir
 const currentPolicy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const runtimeAdapters = require('../../plugins/delivery-pipeline/scripts/runtime-adapters.cjs');
 const fixturePalettes = {
-  'adr-014.v9': { codex: { sol: 'gpt-6.2-sol', luna: 'gpt-6-luna', astra: 'gpt-6-astra' }, claude: { sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', fable: 'fable' } },
+  'adr-014.v10': { codex: { sol: 'gpt-6.2-sol', luna: 'gpt-6-luna', astra: 'gpt-6-astra' }, claude: { sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', fable: 'fable' } },
 };
-const hashOfVersion = { 'adr-014.v9': currentPolicy.POLICY_HASH };
+const hashOfVersion = { 'adr-014.v10': currentPolicy.POLICY_HASH };
 test('synthetic recorded palette matrix preserves current dispatches and receipts', () => {
   for (const [version, runtimes] of Object.entries(fixturePalettes)) {
     for (const [runtime, palette] of Object.entries(runtimes)) {
@@ -225,9 +225,9 @@ test('synthetic recorded palette matrix preserves current dispatches and receipt
       }
     }
   }
-  assert.equal(currentPolicy.POLICY_VERSION, 'adr-014.v9');
-  assert.equal(hashOfVersion['adr-014.v9'], v9Hash);
-  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'sonnet', 'claude-sonnet-5-5'), false);
+  assert.equal(currentPolicy.POLICY_VERSION, 'adr-014.v10');
+  assert.equal(hashOfVersion['adr-014.v10'], v10Hash);
+  assert.equal(runtimeAdapters.matchesModelObservation('claude', 'sonnet', 'claude-sonnet-5-6'), false);
   assert.equal(runtimeAdapters.matchesModelObservation('claude', 'claude-fable-1', 'fable'), true);
   assert.equal(contract.normalizeDispatchIdentity({ dispatch_id: 'fresh', runtime: 'codex', role: 'executor', model: 'sol' }).model, 'gpt-6.2-sol');
 });
@@ -279,7 +279,7 @@ test('serialized concrete-only dispatch cannot silently turn a symbolic alias in
     assert.throws(() => contract.normalizeDispatchIdentity({ ...base, policy_hash: invalid }), { code: 'POLICY_IDENTITY_CONFLICT' });
     assert.throws(() => contract.normalizeReceiptIdentity({ ...base, receipt_id: 'r', run_id: 'r', requested_model: 'gpt-6.2-sol', policy_hash: invalid }), { code: 'POLICY_IDENTITY_CONFLICT' });
   }
-  assert.equal(currentPolicy.POLICY_HASH, v9Hash);
+  assert.equal(currentPolicy.POLICY_HASH, v10Hash);
 });
 test('serialized requested models require recorded native values while fresh Sonnet aliases remain supported', () => {
   const serialized = {
@@ -287,12 +287,12 @@ test('serialized requested models require recorded native values while fresh Son
     receipt_id: 'serialized-sonnet', run_id: 'r', dispatch_id: 'd',
     runtime: 'claude', provider: 'anthropic',
     policy_version: currentPolicy.POLICY_VERSION, policy_hash: currentPolicy.POLICY_HASH,
-    requested_model: 'sonnet', applied_model: 'claude-sonnet-5-5', observed_model: 'claude-sonnet-5-5',
+    requested_model: 'sonnet', applied_model: 'claude-sonnet-5-6', observed_model: 'claude-sonnet-5-6',
     status: 'verified', usage_status: 'joined',
   };
   assert.throws(() => contract.normalizeReceiptIdentity(serialized), { code: 'UNSUPPORTED_MODEL' });
   const fresh = { ...serialized }; delete fresh.schema;
-  assert.equal(scope.createReceiptIdentity(fresh).requested_model, 'claude-sonnet-5-5');
+  assert.equal(scope.createReceiptIdentity(fresh).requested_model, 'claude-sonnet-5-6');
   const retired = { ...serialized, policy_version: 'adr-014.v6', policy_hash: retiredHash, applied_model: 'sonnet', observed_model: 'sonnet' };
   assert.throws(() => contract.normalizeReceiptIdentity(retired), { code: 'UNSUPPORTED_POLICY_VERSION' });
 });

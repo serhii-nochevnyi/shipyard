@@ -410,7 +410,7 @@ test('refuses missing, wrong, or cross-session typed role evidence', async () =>
         probe: () => ({ status: 'available' }),
         runtimeHostFactory: ({ recorder }) => ({
           recorder,
-          capabilities: { supportedModels: ['claude-sonnet-5-5'], supportedEfforts: ['xhigh'], observedModel: true, observedEffort: true },
+          capabilities: { supportedModels: ['claude-sonnet-5-6'], supportedEfforts: ['xhigh'], observedModel: true, observedEffort: true },
           typedGsdCallback: async (prompt, options, role) => {
             const evidence = transcriptEvidence({ launch_id: `launch-${crypto.randomUUID()}`,
               applied_model: options.model, applied_effort: options.effort,
