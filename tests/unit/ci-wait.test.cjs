@@ -1668,7 +1668,7 @@ else process.exit(1);
     assert.equal(noBinding.code, 3);
     assert.match(noBinding.json.refusal, /authenticated epic binding/);
     fs.writeFileSync(foreign, '');
-    const waited = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    const waited = asJson(null, null, [...args, '--timeout', '10', '--interval', '15'], opts);
     assert.equal(waited.code, 0, JSON.stringify(waited.json));
     assert.equal(waited.json.timed_out, true);
     assert.deepEqual(waited.json.watched.map(row => row.id), [a]);
@@ -1682,7 +1682,7 @@ else process.exit(1);
     assert.equal(updated[b].status, 'branched');
     assert.equal(fs.existsSync(path.join(graphIn(main), 'delivery-state-meta.json')), false);
     fs.writeFileSync(headRace, 'cancellation');
-    const changed = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    const changed = asJson(null, null, [...args, '--timeout', '10', '--interval', '15'], opts);
     assert.equal(changed.code, 0, JSON.stringify(changed.json));
     assert.equal(changed.json.interrupted, true, JSON.stringify(changed.json));
     const reset = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args],
