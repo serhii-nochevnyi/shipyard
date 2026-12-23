@@ -53,7 +53,7 @@ const { classify, runIdOf, stateBucket, unavailableNote, CHECK_FIELDS } = requir
 const {
   needsHuman, checkpointParentOf: checkpointParentIn, noCiHold, NO_CI_WHY,
   reviewStandsAlone, REVIEW_STANDS_WHY, baseMoved, baseMergeWhy, dependencyDigest,
-  authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding,
+  authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding, sharedCausesOf,
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
 const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent,
@@ -73,6 +73,8 @@ const {
   limbRemedy: limbRemedyIn,
   diamondHoldOf: diamondHoldIn,
   diamondHoldWhy,
+  causeHoldOf: causeHoldIn,
+  causeHoldWhy: causeHoldWhyIn,
 } = require(path.join(__dirname, 'parent-moving.cjs'));
 
 function currentReviewAdmission(input) {
@@ -1496,6 +1498,7 @@ function codexCiBase(ticket, s, base, repo, handoffs) {
 
 function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
   const items = [];
+  const causes = sharedCausesOf(GRAPH_DIR, tickets);
   for (const [id, s] of Object.entries(state)) {
       if (!selected(id)) continue;
     if (!epicView && s.pr && tickets[id]?.branch && legacyGraphProtected) {
@@ -1512,6 +1515,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
     const t = tickets[id] || {};
     const c = s.checks || {};
     const base = s.pr_base || s.base || null;
+    let hold = null;
     const item = {
       ticket: id,
       pr: s.pr,
@@ -1545,6 +1549,9 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       // it is the difference between paying for CI once and paying twice.
       item.action = 'wait-parent';
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
+    } else if ((c.failing || 0) > 0 && (hold = causeHoldIn(id, { tickets, state, parked: PARKED, causes }))) {
+      item.action = 'wait-parent';
+      item.why = causeHoldWhyIn(hold, state, id);
     } else if ((c.failing || 0) > 0) {
       // @invariant: a Codex CI repair requires the current base to be incorporated.
       const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null, handoffs) : null;
