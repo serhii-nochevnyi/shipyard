@@ -1514,10 +1514,10 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
         || !SHA.test(local.fingerprint || '') || ![claim.fingerprint, claim.original_fingerprint].includes(local.fingerprint)
         || digest(claim.settlement ?? null) !== digest(local.settlement ?? null) || claim.settlement?.disposition !== 'applied'
         || [claim, local].some(effect => !matchesPublicationIntent(effect, action, entry, artifact))) return null;
-    const { pr, head, ledger, reinit } = claim.progress || {};
+    const { pr, head, ledger } = claim.progress || {};
     const evidence = claim.settlement.evidence;
-    if (!Number.isSafeInteger(pr) || pr <= 0 || head !== action.head || ledger !== true || reinit !== 'complete'
-        || evidence?.pr !== pr || evidence.head !== head || evidence.ledger !== true || evidence.reviewers !== true) return null;
+    if (!Number.isSafeInteger(pr) || pr <= 0 || head !== action.head || ledger !== true
+        || evidence?.pr !== pr || evidence.head !== head || evidence.ledger !== true) return null;
     const live = readPr({ ...action, pr }, context);
     if (live.state !== 'open' || live.head.ref !== info.tickets[action.ticket].branch) return null;
     return { claim, result: { pr, head, base: action.base, base_ref: action.base_ref } };
