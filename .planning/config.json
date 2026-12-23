@@ -1669,6 +1669,15 @@
           ],
           "profile": "host",
           "timeout_s": 1800
+        },
+        {
+          "argv": [
+            "node",
+            "--test",
+            "tests/unit/codex-runtime-host.test.cjs"
+          ],
+          "profile": "host",
+          "timeout_s": 1800
         }
       ]
     },
