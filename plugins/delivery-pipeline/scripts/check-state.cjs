@@ -184,4 +184,12 @@ function unavailableNote(r) {
     || `gh pr checks exited ${r.status}`;
 }
 
-module.exports = { classify, stateBucket, isGreen, runIdOf, unavailableNote, CHECK_FIELDS, BUCKETS };
+function isPdfReviewCheck(row) {
+  return String(row && row.name).trim().toLowerCase() === 'pdf-review';
+}
+
+function withoutPdfReview(rows) {
+  return Array.isArray(rows) ? rows.filter((row) => !isPdfReviewCheck(row)) : rows;
+}
+
+module.exports = { isPdfReviewCheck, withoutPdfReview, classify, stateBucket, isGreen, runIdOf, unavailableNote, CHECK_FIELDS, BUCKETS };

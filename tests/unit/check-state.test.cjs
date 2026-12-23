@@ -9,7 +9,7 @@
 const path = require('path');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
 
-const { classify, stateBucket, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(
+const { classify, stateBucket, isGreen, unavailableNote, isPdfReviewCheck, withoutPdfReview, CHECK_FIELDS } = require(path.join(
   __dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'check-state.cjs'
 ));
 
@@ -280,6 +280,26 @@ test('pending code-review counts as running and cannot be green even in report m
   assert.strictEqual(tally.pending, 1);
   assert.strictEqual(tally.failing, 0);
   assert.strictEqual(isGreen(tally), false);
+});
+
+suite('check-state — the pdf-review row is not CI');
+
+test('isPdfReviewCheck matches the row by trimmed, case-insensitive name only', () => {
+  assert.equal(isPdfReviewCheck({ name: 'pdf-review' }), true);
+  assert.equal(isPdfReviewCheck({ name: ' PDF-Review ' }), true);
+  assert.equal(isPdfReviewCheck({ name: 'pdf-review-lint' }), false);
+  assert.equal(isPdfReviewCheck({ name: 'build' }), false);
+  assert.equal(isPdfReviewCheck({}), false);
+});
+
+test('withoutPdfReview drops matching rows, keeps order, and passes a non-array through', () => {
+  const rows = [{ name: 'a' }, { name: 'pdf-review' }, { name: 'b' }];
+  assert.deepEqual(withoutPdfReview(rows), [{ name: 'a' }, { name: 'b' }]);
+  assert.equal(rows.length, 3);
+  assert.equal(withoutPdfReview(null), null);
+  const c = classify(withoutPdfReview([{ name: 'pdf-review', state: 'FAILURE', bucket: 'fail' }]));
+  assert.equal(c.failing, 0);
+  assert.equal(c.none_reported, true);
 });
 
 done();

@@ -820,12 +820,12 @@ if (require.main === module) {
     if (!treeEqual) {
       // @invariant: candidate paths are owned and their blobs equal the judged head.
       const { parse: parseDecl, owns } = require(path.join(__dirname, 'path-owner.cjs'));
-      const { resolveGraphDir } = require(path.join(__dirname, 'graph-dir.cjs'));
+      const { resolveGraphDir, declaredFiles } = require(path.join(__dirname, 'graph-dir.cjs'));
       const graph = given.get('graph') || resolveGraphDir([], worktree).dir;
       let declared;
       try {
         const rows = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
-        declared = rows && rows[ticket] && rows[ticket].files;
+        declared = declaredFiles(rows && rows[ticket], ticket, graph);
       } catch {}
       if (!Array.isArray(declared) || !declared.length || declared.some((d) => parseDecl(d).error)) {
         refuse(`the head tree MOVED — ${shortSha(from)} is tree ${fromTree}, ${shortSha(to)} is tree ${toTree}; `
