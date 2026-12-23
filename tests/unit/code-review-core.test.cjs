@@ -180,12 +180,19 @@ test('rounds count only complete full-scope lineage, independently of ticket set
   assert.deepEqual([1,2,3,4,5].map(core.repairAllowed),[true,true,false,false,false]);
 });
 
-test('normalization accepts rounds up to the absolute ceiling and refuses the next', () => {
+test('the lineage bound is its own constant and leaves the spend limits where they were', () => {
+  assert.equal(core.LINEAGE_BOUND, 32);
+  assert.equal(core.ROUND_CAP, 3);
+  assert.equal(core.ROUND_CEILING, 5);
+  assert.notEqual(core.LINEAGE_BOUND, core.ROUND_CEILING);
+});
+
+test('normalization accepts rounds up to the lineage bound and refuses the next', () => {
   const extension = { operator: 'operator', reason: 'one more round', at: '2026-11-02T10:00:00.000Z' };
   for (const round of [1, 2, 3]) assert.equal(review(raw(), { round }).findings.length, 2);
-  for (const round of [4, 5]) assert.equal(review(raw(), { round, extension }).findings.length, 2);
-  assert.throws(() => review(raw(), { round: 6, extension }), code('INVALID_RESULT'));
-  assert.throws(() => review(raw(), { round: 6 }), code('INVALID_RESULT'));
+  for (const round of [4, 5, 6, 31, 32]) assert.equal(review(raw(), { round, extension }).findings.length, 2);
+  assert.throws(() => review(raw(), { round: 33, extension }), error => error.code === 'INVALID_RESULT' && error.message === 'invalid review round or scope');
+  assert.throws(() => review(raw(), { round: 33 }), code('INVALID_RESULT'));
 });
 
 test('packet hides host digests, binds subject identity and refuses missing vocabulary', () => {

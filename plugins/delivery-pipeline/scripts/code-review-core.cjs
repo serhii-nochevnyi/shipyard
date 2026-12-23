@@ -5,6 +5,7 @@ const path = require('node:path');
 const CONTRACT_ID = 'shipyard.phase-code-review.v1';
 const ROUND_CAP = 3;
 const ROUND_CEILING = 5;
+const LINEAGE_BOUND = 32;
 const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
 const PART_MAX_BYTES = 32 * 1024;
 const PART_LIMITS = Object.freeze({ summaryBytes: 2048, textBytes: 1024, items: 128 });
@@ -267,7 +268,7 @@ function normalizeFinal(result, parts, options) {
 function normalizeResult(result, { round, scope, priorFindings = [], readSource, extension = null } = {}) {
   if (!object(result) || !Array.isArray(result.findings) || result.findings.length > 128)
     fail('INVALID_RESULT', 'review requires at most 128 findings');
-  if (!positive(round) || round > ROUND_CEILING || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
+  if (!positive(round) || round > LINEAGE_BOUND || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
   validateReviewExtension(extension, round);
   const limitations = boundedList(result.limitations, 'limitations');
   const unresolvedSources = boundedList(result.unresolved_sources, 'unresolved_sources');
@@ -626,7 +627,7 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };

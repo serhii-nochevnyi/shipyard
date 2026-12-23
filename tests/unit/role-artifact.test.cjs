@@ -44,8 +44,10 @@ const d37Case = name => [
   'code-review lineage survives real fix-ticket membership changes and keeps reuse exact',
   'sealed disagreements retain their original target through three rounds and twin ordinal shifts',
   'code-review reuse refuses a moved base or reference contract and ticket-form subject',
-  'code-review five-deep carried needs-fix lineage seals and authenticates on the Claude runtime',
-  'code-review five-deep carried needs-fix lineage seals and authenticates on the Codex runtime',
+  'code-review carried needs-fix lineage of 12 seals and authenticates on the Claude runtime',
+  'code-review carried needs-fix lineage of 12 seals and authenticates on the Codex runtime',
+  'code-review carried needs-fix lineage of 32 seals and authenticates on the Claude runtime',
+  'code-review carried needs-fix lineage of 32 seals and authenticates on the Codex runtime',
   'code-review rounds 1 to 3 keep the sealed result and manifest shape',
   'code-review extended rounds seal with a host-authored extension and expose it on the current verdict',
   'code-review seal refuses an extended round without an extension, an early round with one and a malformed one',
@@ -2143,38 +2145,40 @@ function sealCarriedLineage(f, rounds, options = {}) {
   return { sealedRounds, history };
 }
 
-function assertFiveDeepLineage(options) {
+function assertDeepLineage(options, depth) {
   const { fixture: reviewFixture } = require('../fixtures/code-review/artifact-fixture.cjs');
   const f = reviewFixture();
   try {
-    const { history, sealedRounds } = sealCarriedLineage(f, 5, options);
+    const { history, sealedRounds } = sealCarriedLineage(f, depth, options);
     const authenticated = () => history().map(verdict => [verdict.review_round, verdict.answer_authenticated]);
-    const allFive = [1, 2, 3, 4, 5].map(round => [round, true]);
-    assert.deepEqual(authenticated(), allFive);
+    const everyRound = Array.from({ length: depth }, (_, index) => [index + 1, true]);
+    assert.deepEqual(authenticated(), everyRound);
     const last = sealedRounds.at(-1).input;
-    assert.throws(() => roleArtifact.sealJudgment({ ...last, result: { ...last.result, review_round: 6 } }),
+    assert.throws(() => roleArtifact.sealJudgment({ ...last, result: { ...last.result, review_round: 33 } }),
       error => error.code === 'INVALID_RESULT' && error.message === 'invalid code-review round, scope or prior_head');
     const current = f.lookup();
-    assert.equal(current.round, 5);
+    assert.equal(current.round, depth);
     assert.equal(current.verdict, 'needs-fix');
     const prior = history().at(-1);
-    assert.throws(() => f.input(f.advance(6), 6, prior.head, { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [], dispositions: [] }),
+    assert.throws(() => f.input(f.advance(33), 33, prior.head, { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [], dispositions: [] }),
       error => error.code === 'INVALID_RESULT');
-    assert.equal(history().length, 5);
+    assert.equal(history().length, depth);
     const file = path.join(roleArtifact.archiveAuthorityDirectory(f.root), 'catalogue.json');
     const envelope = JSON.parse(fs.readFileSync(file)), ids = Object.keys(envelope.payload.records);
-    assert.equal(ids.length, 5);
-    for (const start of [3, 4, 5]) {
+    assert.equal(ids.length, depth);
+    for (const start of [depth - 2, depth - 1, depth]) {
       const order = [...ids.slice(0, start).reverse(), ...ids.slice(start)];
       const records = Object.fromEntries(order.map(id => [id, envelope.payload.records[id]]));
       fs.writeFileSync(file, JSON.stringify({ ...envelope, payload: { ...envelope.payload, records } }));
-      assert.deepEqual(authenticated(), allFive, 'a cold read starting at round ' + start);
+      assert.deepEqual(authenticated(), everyRound, 'a cold read starting at round ' + start);
     }
   } finally { f.cleanup(); }
 }
 
-test('code-review five-deep carried needs-fix lineage seals and authenticates on the Claude runtime', () => assertFiveDeepLineage({}));
-test('code-review five-deep carried needs-fix lineage seals and authenticates on the Codex runtime', () => assertFiveDeepLineage({ runtime: 'codex' }));
+test('code-review carried needs-fix lineage of 12 seals and authenticates on the Claude runtime', () => assertDeepLineage({}, 12));
+test('code-review carried needs-fix lineage of 12 seals and authenticates on the Codex runtime', () => assertDeepLineage({ runtime: 'codex' }, 12));
+test('code-review carried needs-fix lineage of 32 seals and authenticates on the Claude runtime', () => assertDeepLineage({}, 32));
+test('code-review carried needs-fix lineage of 32 seals and authenticates on the Codex runtime', () => assertDeepLineage({ runtime: 'codex' }, 32));
 
 test('code-review rounds 1 to 3 keep the sealed result and manifest shape', () => {
   const { fixture: reviewFixture } = require('../fixtures/code-review/artifact-fixture.cjs');
@@ -2664,6 +2668,6 @@ test('code-review carrier freshness authentic canonical lifecycle on both runtim
   }
 });
 
-assert.equal(d37Selected, 12, 'exact role-artifact D37 registration');
+assert.equal(d37Selected, 14, 'exact role-artifact D37 registration');
 assert.equal(reuseSelected, 1, 'exact role-artifact reuse registration');
 done();
