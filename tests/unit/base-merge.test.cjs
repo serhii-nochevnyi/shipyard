@@ -1159,3 +1159,48 @@ test('legacy publication settles an unsettled pre-upgrade review claim as retire
   assert.equal(call(f.publish()).status, 0);
   assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create']);
 });
+
+function conflictFixture(prep) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'base-merge-extension-'));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@example.test');
+  git('config', 'commit.gpgsign', 'false');
+  fs.writeFileSync(path.join(root, 'owned.txt'), 'owned');
+  fs.writeFileSync(path.join(root, 'extended.txt'), 'seed\n');
+  git('add', '.'); git('commit', '-qm', 'seed');
+  git('branch', 'ticket/T-47-01'); git('switch', '-q', '-c', 'develop');
+  fs.writeFileSync(path.join(root, 'extended.txt'), 'base edition\n'); git('commit', '-qam', 'base change');
+  git('switch', '-q', 'ticket/T-47-01');
+  fs.writeFileSync(path.join(root, 'extended.txt'), 'ticket edition\n'); git('commit', '-qam', 'ticket change');
+  const graph = path.join(root, '.planning/graph'); fs.mkdirSync(graph, { recursive: true });
+  fs.writeFileSync(path.join(root, '.planning/config.json'), JSON.stringify({ git: { base_branch: 'develop' } }));
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: { 'T-47-01': { phase: 47, files: ['owned.txt'], branch: 'ticket/T-47-01' } } }));
+  fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({ 'T-47-01': { pr: 9 } }));
+  prep(graph);
+  const r = require('node:child_process').spawnSync(process.execPath,
+    [script, 'T-47-01', '--worktree', root, '--base', 'develop', '--graph', graph, '--no-fetch'], { encoding: 'utf8' });
+  return { root, r, text: fs.readFileSync(path.join(root, 'extended.txt'), 'utf8') };
+}
+
+test('a recorded scope extension keeps the ticket edition of a conflicting file', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const none = conflictFixture(() => {});
+  const ext = conflictFixture((graph) => addScopeExtension(graph, 'T-47-01', ['extended.txt']));
+  try {
+    assert.equal(none.r.status, 0, none.r.stdout + none.r.stderr);
+    assert.equal(none.text, 'base edition\n');
+    assert.equal(ext.r.status, 1, ext.r.stdout + ext.r.stderr);
+    assert.ok(fs.existsSync(path.join(ext.root, '.git', 'MERGE_HEAD')));
+  } finally {
+    fs.rmSync(none.root, { recursive: true, force: true }); fs.rmSync(ext.root, { recursive: true, force: true });
+  }
+});
+
+test('a corrupt scope extension record refuses the merge naming the file', () => {
+  const bad = conflictFixture((graph) => fs.writeFileSync(path.join(graph, 'scope-extensions.json'), '{not json'));
+  try {
+    assert.notEqual(bad.r.status, 0);
+    assert.match(bad.r.stderr, /scope-extensions\.json/);
+    assert.ok(!fs.existsSync(path.join(bad.root, '.git', 'MERGE_HEAD')));
+  } finally { fs.rmSync(bad.root, { recursive: true, force: true }); }
+});
