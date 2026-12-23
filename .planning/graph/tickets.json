@@ -12595,7 +12595,9 @@
         "tests/unit/reviewers.test.cjs",
         "tests/unit/claude-delivery-host.test.cjs",
         "tests/unit/run-controller.test.cjs",
-        "tests/unit/epic-restart.test.cjs"
+        "tests/unit/epic-restart.test.cjs",
+        "plugins/delivery-pipeline/commands/deliver.md",
+        "plugins/delivery-pipeline/references/pr-sentinel.md"
       ],
       "risk": "medium",
       "type": "implementation",

@@ -7049,7 +7049,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/reviewers.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/sentinel.test.cjs, tests/unit/reviewers.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/run-controller.test.cjs, tests/unit/epic-restart.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/reviewers.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/sentinel.test.cjs, tests/unit/reviewers.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/run-controller.test.cjs, tests/unit/epic-restart.test.cjs, plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/references/pr-sentinel.md]
     risk: medium
     human_checkpoint: false
     checkpoint: null
