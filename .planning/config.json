@@ -1650,6 +1650,15 @@
           ],
           "profile": "host",
           "timeout_s": 1800
+        },
+        {
+          "argv": [
+            "bash",
+            "-c",
+            "GITHUB_BASE_REF=epic/58 node --test tests/unit/phase57-installed-epic.test.cjs"
+          ],
+          "profile": "host",
+          "timeout_s": 1800
         }
       ]
     },
