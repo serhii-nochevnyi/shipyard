@@ -769,7 +769,7 @@ function prepare(scope, launch, options = {}) {
     fail('focused architecture review prompt exceeds the launch bound; drop ADR references the plan does not rely on', 'CONTEXT_OVER_BOUND');
 
   const row = prepared.rows[0].row;
-  const signals = { risk: row.risk || 'low', critical: row.critical === true,
+  const signals = { risk: row.risk || 'low', critical: false,
     checkpoint: [true, 'review', 'merge'].includes(row.human_checkpoint),
     contested: prepared.livePullRequests[0].reviewDecision === 'CHANGES_REQUESTED',
     inputTokens: Math.ceil((Buffer.byteLength(prompt, 'utf8') + prepared.diffBytes) / 4) };

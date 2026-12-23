@@ -139,7 +139,6 @@ function ticketRow(overrides = {}) {
     phase: 1,
     risk: 'low',
     human_checkpoint: false,
-    critical: false,
     files: ['src/thing.js'],
     pr_base: 'main',
     repo: null,
@@ -220,6 +219,10 @@ function cleanup(...dirs) {
 
 const sharedStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-deliver-dispatch-state-'));
 process.on('exit', () => fs.rmSync(sharedStateDir, { recursive: true, force: true }));
+
+test('buildSignals ignores a critical flag on the row', () => {
+  assert.deepEqual(deliverDispatch.buildSignals({ ...ticketRow(), critical: true }), { risk: 'low' });
+});
 
 test('Pitfall 1: ticket type never enters signals, and the row shape is accepted by the real resolver', () => {
   const row = ticketRow({ type: 'implementation' });
