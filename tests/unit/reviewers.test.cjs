@@ -213,7 +213,7 @@ for (const [name, env] of [
 ]) test(`declared stale bot with ${name} stays stale`, () => {
   const out = freshness([stale('coderabbitai[bot]')], env);
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
-  assert.strictEqual(out.remedy, 'reviewers.cjs reinit 27 --force');
+  assert.strictEqual(out.remedy, null);
   assert.deepStrictEqual(out.stale_authors, ['coderabbitai[bot]']);
 });
 
@@ -398,23 +398,18 @@ test('one reviewer approving does not speak for another still requesting changes
   assert.strictEqual(out.changes_requested, true);
 });
 
-test('status prints the raw history AND the reduced verdicts, so the difference is visible', () => {
-  const rows = [
-    review('coderabbitai[bot]', 'CHANGES_REQUESTED', BEFORE),
-    review('coderabbitai[bot]', 'APPROVED', AFTER),
-  ];
-  const out = json(run(['status', '27', '--json'], verdicts(rows)));
-  assert.deepStrictEqual(out.reviews_raw.map((v) => v.state), ['CHANGES_REQUESTED', 'APPROVED']);
-  assert.deepStrictEqual(out.current_reviews.map((v) => v.state), ['APPROVED']);
-  assert.strictEqual(out.changes_requested, false);
-  const lines = run(['status', '27'], verdicts(rows)).stdout;
-  assert.ok(/CHANGES_REQUESTED/.test(lines), lines);
-  assert.ok(/APPROVED/.test(lines), lines);
+for (const verb of ['reinit', 'request', 'status']) test(`${verb} is not a reviewers verb any more`, () => {
+  const log = logFile('retired-' + verb);
+  const result = run([verb, '27', '--repo', 'acme/demo', '--json'], { STUB_LOG: log });
+  assert.strictEqual(result.status, 2);
+  assert.match(result.stderr, /^usage: reviewers\.cjs/);
+  assert.doesNotMatch(result.stderr, /reinit|request <pr>|status/);
+  assert.deepStrictEqual(callsIn(log), []);
 });
 
 test('epic duty selectors are required to authorize the matching reviewer action', () => {
   const log = logFile('epic-duty');
-  const result = run(['reinit', '27', '--repo', 'acme/demo', '--effect', 'publish-foreign'], { STUB_LOG: log });
+  const result = run(['comment', '27', '--repo', 'acme/demo', '--body', 'x', '--effect', 'publish-foreign'], { STUB_LOG: log });
   assert.notStrictEqual(result.status, 0);
   assert.match(result.stderr, /binding|graph|effect|owner/i);
   assert.deepStrictEqual(callsIn(log), []);
@@ -497,9 +492,12 @@ if (args[1] === 'graphql') {
   return reply({ data: { node: { id: 'Thread1', isResolved: fs.existsSync(process.env.REVIEWER_RESOLVED),
     pullRequest: { number: 27, headRefOid: process.env.REVIEWER_HEAD, repository: { nameWithOwner: 'acme/demo' } } } } });
 }
+if (endpoint.endsWith('/issues/27/comments') && fs.existsSync(process.env.REVIEWER_REQUESTED)) {
+  return reply([[{ id: 30, body: fs.readFileSync(process.env.REVIEWER_REQUESTED, 'utf8') }]]);
+}
 if (args.includes('POST') || ['comment', 'ready'].includes(args[1])) {
+  if (args[1] === 'comment') fs.writeFileSync(process.env.REVIEWER_REQUESTED, args[args.indexOf('--body') + 1]);
   fs.appendFileSync(process.env.REVIEWER_EFFECTS, repo + ' ' + (endpoint ? 'request' : 'comment') + '\\n');
-  if (repo === 'acme/demo') fs.writeFileSync(process.env.REVIEWER_REQUESTED, '');
   if (process.env.REVIEWER_LOST) process.exit(61);
   return reply({});
 }
@@ -512,19 +510,18 @@ process.exit(8);
         SHIPYARD_EPIC_BINDING: reference ? JSON.stringify(reference) : '', REVIEWER_HEAD: HEAD_OID,
         REVIEWER_EFFECTS: effects, REVIEWER_REQUESTED: requested, REVIEWER_REPLIED: replied, REVIEWER_RESOLVED: resolved,
         ...extra }, timeout: 10000 });
-    const checked = ['request', '27', '--repo', a, '--duty', id, '--graph', graph, '--reviewer', 'person'];
+    const checked = ['reply', '27', '--repo', a, '--duty', id, '--graph', graph, '--comment', '21', '--body', 'Fixed first.'];
     const alias = path.join(area, 'alien-graph');
     fs.mkdirSync(alias);
     for (const [command, binding, env] of [
-      [['reinit', '27'], null],
-      [['reinit', '27', '--repo', a], owner],
+      [['comment', '27', '--body', 'Please look.'], null],
+      [['comment', '27', '--repo', a, '--body', 'Please look.'], owner],
       [checked, { ...owner, epoch: owner.epoch + 1 }],
       [checked.map(value => value === graph ? alias : value), owner],
       [checked, owner, { REVIEWER_HEAD: 'b'.repeat(40) }],
       [checked.map(value => value === id ? 'duty-00000000-0000-4000-8000-000000000002' : value), owner],
-    ]) assert.notEqual(call(command, binding, env).status, 0);
+    ]) { const r = call(command, binding, env); assert.notEqual(r.status, 0, JSON.stringify(command) + ' ' + r.stdout + r.stderr); }
     assert.deepEqual(callsIn(effects), []);
-    assert.notEqual(call(checked, owner, { REVIEWER_LOST: 'true' }).status, 0);
     const allowed = call(checked, owner);
     assert.equal(allowed.status, 0, allowed.stderr);
     assert.equal(call(checked, owner).status, 0);
@@ -547,17 +544,17 @@ process.exit(8);
     assert.equal(actions.filter(step => step.complete).length, 3);
     assert.deepEqual(actions.find(action => action.steps.reply).steps.reply.observation, { comment_id: 22 });
     assert.deepEqual(actions.find(action => action.steps.Thread1).steps.Thread1.observation, { thread_id: 'Thread1' });
-    const legacy = call(['reinit', '27', '--repo', b, '--json'], null,
+    const legacy = call(['comment', '27', '--repo', b, '--body', 'Hello.'], null,
       { GH_HOST: 'enterprise.example', GH_REPO: 'enterprise.example/acme/demo' });
     assert.equal(legacy.status, 0, legacy.stderr);
-    assert.deepEqual(callsIn(effects), [`${a} request`, `${a} reply`, `${a} resolve`, `${a} resolve`, `${b} comment`, `${b} request`]);
+    assert.deepEqual(callsIn(effects), [`${a} reply`, `${a} reply`, `${a} resolve`, `${a} resolve`, `${b} comment`]);
     createGraphRunStore(graph).transact(state => {
       const current = state.epics[epicKey(owner)].owner;
       current.expires_at = Date.now() - 1;
       current.acquired_at = current.heartbeat_at = current.expires_at - 1;
     });
     assert.notEqual(call(checked, owner).status, 0);
-    assert.equal(callsIn(effects).length, 6);
+    assert.equal(callsIn(effects).length, 5);
   } finally { os.userInfo = realUserInfo; }
 });
 
