@@ -2719,11 +2719,15 @@ test('merge handoff records a queued submission and releases only after the actu
 
 test('the merge check retires an unsettled review request as not_applied and then continues', () => {
   const src = fs.readFileSync(SENTINEL, 'utf8');
-  const start = src.indexOf('const retired = owner && pendingReviewRequest(live);');
+  const start = src.indexOf('if (pendingReviewRequest(live)) {');
   assert.ok(start > 0, 'the merge check must look for an unsettled review request');
-  const body = src.slice(start, src.indexOf("pr.mergeStateStatus === 'BLOCKED'", start));
+  const body = src.slice(start, src.indexOf("if (live.state === 'MERGED')", start));
   assert.match(body, /would be retired before merging/);
-  assert.match(body, /settleObservedEffect\(retired\.id, \{ retired: true, observed: false \}, 'not_applied'\)/);
+  assert.match(body, /if \(owner\) retireReviewRequests\(live\)/);
+  assert.ok(src.indexOf('pendingReviewRequest(live)') < src.indexOf("pr.reviewDecision === 'CHANGES_REQUESTED'"),
+    'the retirement runs before the eligibility gates');
+  assert.match(src, /settleObservedEffect\(pending\.id, \{ retired: true, observed: false \}, 'not_applied'\)/);
+  assert.match(src, /readEpic\(epicScope\)\.checkpoint\?\.intents/);
   for (const dead of ['rerequestReviewOnce', 'currentReviewRequest', 'reviewRequested(', "'reinit'"]) {
     assert.ok(!src.includes(dead), `${dead} must be gone from the sentinel`);
   }

@@ -322,8 +322,9 @@ function targetedComment(comments, body, { marker }, parent = null, strict = fal
 
 function reviewerActionDigest(cmd, { repo, number, head, base, baseOid }, { threads, comment, body }) {
   const { digest } = require('./run-controller.cjs');
-  return digest([cmd, repo.toLowerCase(), number, head, base, baseOid, threads, comment ?? null,
-    body ?? null]);
+  // @invariant: the digest layout keeps the retired reviewer and force slots so pre-upgrade receipts replay
+  return digest([cmd, repo.toLowerCase(), number, head, base, baseOid, threads, null, comment ?? null,
+    body ?? null, false]);
 }
 
 function reviewerEffects(options) {

@@ -762,17 +762,37 @@ function journal(rec, once = false) {
 }
 
 function pendingReviewRequest(live, pr = live.number, head = live.headRefOid) {
+  const binding = owner || epicScope;
+  const ids = [];
   let id = reviewRequestIntent(live.repo, pr, head);
   for (;;) {
-    const { claim, local } = controller.readEffect(owner, id);
-    if (claim?.status === 'settled') {
-      const next = reviewRequestIntent(live.repo, pr, head, id);
-      if (!controller.readEffect(owner, next).claim) return null;
-      id = next;
-      continue;
+    ids.push(id);
+    const next = reviewRequestIntent(live.repo, pr, head, id);
+    if (controller.readEffect(binding, id).claim?.status !== 'settled' || !controller.readEffect(binding, next).claim) break;
+    id = next;
+  }
+  const slug = `github:${live.repo}`.toLowerCase();
+  for (const entry of Object.values(controller.readEpic(epicScope).checkpoint?.intents || {})) {
+    if (entry.operation?.action === 'review-rerequest' && !ids.includes(entry.intent_id)
+        && entry.resources?.some(item => item.kind === 'pr' && item.value === pr && item.repository?.toLowerCase() === slug)) {
+      ids.push(entry.intent_id);
     }
-    if (claim) return { id, claim, prepared: false };
-    return local?.status === 'prepared' ? { id, claim: null, prepared: true } : null;
+  }
+  for (const candidate of ids) {
+    const { claim, local } = controller.readEffect(binding, candidate);
+    if (claim ? claim.status !== 'settled' || local && local.status !== 'settled' : local?.status === 'prepared') {
+      return { id: candidate, claim, prepared: !claim };
+    }
+  }
+  return null;
+}
+
+function retireReviewRequests(live) {
+  const seen = new Set();
+  for (let pending = pendingReviewRequest(live); pending; pending = pendingReviewRequest(live)) {
+    if (seen.has(pending.id)) throw new Error('an unsettled review request could not be retired');
+    seen.add(pending.id);
+    settleObservedEffect(pending.id, { retired: true, observed: false }, 'not_applied');
   }
 }
 
@@ -1866,6 +1886,11 @@ async function mergeTicket(id, reconcileOnly) {
         || (handoff && !sameSubject(live, handoff.parent, handoff.target))) {
       return block('the live PR identity, head or target differs from the delivery snapshot or durable merge intent');
     }
+    // @invariant: an unsettled pre-upgrade review request is retired before any eligibility gate, parked PRs included.
+    if (pendingReviewRequest(live)) {
+      if (dryRun) return block('an unsettled review request would be retired before merging');
+      if (owner) retireReviewRequests(live);
+    }
     if (live.state === 'MERGED') {
       if (dryRun) return block('live PR is merged; the merge handoff requires reconciliation');
       if (handoff?.status === 'verified') {
@@ -2082,11 +2107,6 @@ async function mergeTicket(id, reconcileOnly) {
     unresolved = reviewState.unresolved_count;
   } catch { unresolved = null; }
   if (typeof unresolved !== 'number') return block('review threads unreadable — refusing to merge blind');
-  const retired = owner && pendingReviewRequest(live);
-  if (retired) {
-    if (dryRun) return block('an unsettled review request would be retired before merging');
-    settleObservedEffect(retired.id, { retired: true, observed: false }, 'not_applied');
-  }
   if (pr.mergeStateStatus === 'BLOCKED') return block('GitHub reports the merge as BLOCKED (branch protection: a required review or check is missing)');
   if (reviewState.review_fresh === false) {
     return block(`${reviewState.review_freshness_reason || 'the approved review is stale'} — review approval must cover the current head`);
