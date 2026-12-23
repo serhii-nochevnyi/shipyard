@@ -89,8 +89,7 @@ waiting         ci       — checks still running (NOT a fixpoint, NOT a reason 
                 merge (human)/checkpoint — a human's move (fixpoint-compatible): an
                            unanswered `human_checkpoint`, a certified draft where no
                            check ran, or `CHANGES_REQUESTED` with ZERO unresolved
-                           threads (`wait-human`; a bot's own verdict is first
-                           asked for again with `rerequest`)
+                           threads (`wait-human`)
 parked          blocked  — deps unsatisfied, or parked by this run
 ```
 
@@ -169,7 +168,7 @@ CodeRabbit, Copilot — tens of minutes of waiting). They are split:
 
 ```text
 main loop   execute / publish  — worktrees, executors, new PRs, the cascade
-SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / rerequest / merge
+SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / merge
             / wait-ci / wait-parent / wait-human — everything about an OPEN PR,
             until it is merged into the epic, parked, or handed to a human
 ```
