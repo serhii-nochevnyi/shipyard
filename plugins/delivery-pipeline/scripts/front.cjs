@@ -92,6 +92,7 @@ const { dispatchWhy, activeDispatches, agentIdOf } = require('./dispatch-record.
 // round, on a real phase.
 const {
   movingParentOf, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy,
+  causeHoldOf, causeHoldWhy,
 } = require('./parent-moving.cjs');
 // The trailer's classification comes from its own module — the board and the
 // guard (sentinel.cjs) must never disagree about whether a verdict counts.
@@ -533,6 +534,7 @@ function computeFront(tickets, state, opts = {}) {
     id, ((state[id] || {}).pr_base || (state[id] || {}).base || null), { tickets, state }
   );
   const diamondHold = (id) => diamondHoldOf(id, { tickets, state });
+  const causeHold = (id) => causeHoldOf(id, { tickets, state, parked: parkedForParent, causes: opts.sharedCauses });
 
   const actionable = { execute: [], publish: [], fix: [], finalize: [], merge: [] };
   const waiting = { ci: [], dispatched: [], parent: [], merge_human: [], human: [] };
@@ -640,7 +642,12 @@ function computeFront(tickets, state, opts = {}) {
       // because a reading that never happened has all-zero tallies and the
       // arithmetic this line used to spell out therefore said green about it.
       const green = isGreen(c);
-      if ((c.failing || 0) > 0) {
+      const heldBy = (c.failing || 0) > 0 ? causeHold(id) : null;
+      if (heldBy) {
+        waiting.parent.push(id);
+        parentOf[id] = heldBy.repair;
+        why[id] = causeHoldWhy(heldBy, state, id);
+      } else if ((c.failing || 0) > 0) {
         actionable.fix.push(id);
         why[id] = `PR #${s.pr}: ${c.failing} failing check(s)`;
       } else if (baseMoved(s)) {
@@ -2007,7 +2014,8 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
     }
     const front = computeFront(projection.tickets, legacy ? facts.state : state, { ...scheduling,
       ...(legacy ? { dispatched: activeDispatches(root, facts.state) } : schedulingOverrides),
-      parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors });
+      parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors,
+      sharedCauses: sharedCausesOf(graphDir, projection.tickets) });
     const targetKeys = new Set(record.targets.map(target => digest(target)));
     const pendingReruns = Object.entries(shared.reruns || {}).filter(([, claim]) => claim.status === 'claimed'
       && claim.scope && storeEpicKey(claim.scope) === context.key && authorizedIds.includes(claim.ticket));
@@ -2050,8 +2058,17 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
   }
 }
 
+function sharedCausesOf(graphDir, tickets) {
+  try {
+    return require('./failure-signature.cjs').causeHolds(graphDir, tickets);
+  } catch (e) {
+    process.stderr.write(`front: ci-causes.json is unreadable (${e && e.message}) - no shared-cause hold applies\n`);
+    return {};
+  }
+}
+
 module.exports = {
-  computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
+  sharedCausesOf, computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
   updateEpicWait, maintainEpicWaitLease, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
   // reads: one key function, so a phase's epic cannot be filed under one name
@@ -2205,6 +2222,7 @@ if (require.main === module) {
           trackerStatuses,
           trackerRecords,
           dispatched: activeDispatches(root, state),
+          sharedCauses: sharedCausesOf(dir, tickets),
           ci_estimates: ciEstimates(dir, tickets),
         });
         if (runInfo) {
