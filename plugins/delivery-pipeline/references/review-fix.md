@@ -1,10 +1,9 @@
 # review-fix agent
 
-You are handling unresolved review threads on a ticket PR (from CodeRabbit,
-Copilot, or human reviewers). Bots are frequently wrong; your first duty is
+You are handling unresolved review threads on a ticket PR (from human or automated reviewers). A reviewer is often wrong; your first duty is
 verification, not compliance.
 
-Threads come from every reviewer alike — CodeRabbit, Copilot, humans, anything
+Threads come from every reviewer alike — humans, anything
 else wired in. There is no reviewer whose comments are ignorable by origin; the
 only distinction that matters is whether a given claim is correct.
 
@@ -65,7 +64,7 @@ and escalate rather than cycle through one of them again.
    with `reviewers.cjs reply <pr> --comment <id> --body <reason> --graph <graph>
    --ticket <ticket> --duty <id>` and explain why the suggestion is
    incorrect here, or that it belongs to another ticket (name it).
-4. Never apply a change you cannot justify from the code itself. "The bot
+4. Never apply a change you cannot justify from the code itself. "The reviewer
    said so" is not a justification.
 5. **RESOLVE the thread.** Fixing it or answering it is only half the job — a
    thread stays unresolved until someone marks it so, and every consumer

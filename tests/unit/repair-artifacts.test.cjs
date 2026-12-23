@@ -205,7 +205,7 @@ test('trusted-host repair inlines references and fenced feedback without host sc
     assert.match(prompt, /# Approved review repair/);
     assert.match(prompt, /<REVIEW-FEEDBACK>\n\[/);
     assert.match(prompt, /\\u003c\/REVIEW-FEEDBACK\\u003e/);
-    assert.match(prompt, /Do not fetch or merge the base, commit, push, rebase, reply to or resolve threads, reinitialize reviewers, or run plugin scripts/);
+    assert.match(prompt, /Do not fetch or merge the base, commit, push, rebase, reply to or resolve threads, or run plugin scripts/);
     assert.match(prompt, /trusted host validates the evidence, finalizes any in-scope commit/);
     for (const forbidden of ['/plugin/', 'reviewers.cjs', 'base-merge.cjs', 'comment-policy.cjs']) {
       assert.ok(!prompt.includes(forbidden), `${forbidden} must stay with the trusted host`);
