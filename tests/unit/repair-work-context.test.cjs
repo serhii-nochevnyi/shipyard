@@ -50,12 +50,11 @@ test('unknown and unthreaded findings remain complete; an outdated open thread s
 
 test('Claude sends current review feedback and retains the original history outside the prompt', () => {
   const feedback = { pr: 380, threads: [{ id: 'live', comments: ['Full current finding'] }],
-    bot_comments: [{ body: 'Current standalone finding' }],
     current_reviews: [{ author: 'reviewer', state: 'CHANGES_REQUESTED', body: 'Current verdict' }],
-    reviews: [{ body: 'Archived review'.repeat(100000) }], engagement: { old: 'host metadata' } };
+    reviews: [{ body: 'Archived review'.repeat(100000) }], extra: { old: 'host metadata' } };
   const work = claudeRepairFeedback(feedback);
   assert.deepEqual(work.threads, feedback.threads);
-  assert.deepEqual(work.bot_comments, feedback.bot_comments);
+  assert.deepEqual(Object.keys(work).sort(), ['current_reviews', 'pr', 'threads']);
   assert.deepEqual(work.current_reviews, feedback.current_reviews);
   assert.ok(Buffer.byteLength(JSON.stringify(work)) < 1024);
   assert.ok(feedback.reviews[0].body.length > 1024 * 1024);

@@ -501,7 +501,6 @@ function fetchReviewFeedback(options, repair) {
           || !thread.id.trim() || thread.comments_truncated === true)
         || new Set(value.threads.map((thread) => thread.id)).size !== value.threads.length
         || (value.threads.length === 0
-          && (!Array.isArray(value.bot_comments) || value.bot_comments.length === 0)
           && (!Array.isArray(value.reviews) || value.reviews.length === 0))
         || (Array.isArray(value.truncated_threads) && value.truncated_threads.length)))) {
     reject('trusted review feedback is missing, incomplete, or exceeds the prompt bound');
@@ -562,7 +561,6 @@ function applyReviewActionsWithReviewers(options, { repair, dispositions, feedba
     id: thread.id, comments: thread.comments, comment_count: thread.comment_count,
   })));
   if (snapshot(current) !== snapshot(feedback)
-      || (Array.isArray(current.bot_comments) && current.bot_comments.length > 0)
       || current.changes_requested === true) {
     reject('review feedback changed after dispatch; thread actions require a fresh repair round');
   }
@@ -1003,7 +1001,6 @@ function createClaudeDeliveryHost(options = {}) {
         feedback = repair.needsReviewFix ? fetchReviewFeedback(options, repair) : [];
         if (repair.needsReviewFix && typeof options.applyReviewActions !== 'function'
             && (feedback.threads.length === 0
-              || (Array.isArray(feedback.bot_comments) && feedback.bot_comments.length > 0)
               || feedback.changes_requested === true)) {
           reject('default review actions require complete thread-only feedback; broader findings need a trusted host action handler');
         }
