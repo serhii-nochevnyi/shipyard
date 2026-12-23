@@ -1527,7 +1527,7 @@ test('code review runtime records private custody and a read-only profile with n
     spawn(_executable, args) { calls.push(args); return childFor(output); } });
   const result = await host.launchStatic(f.selection, f.context);
   assert.equal(calls.length, 1);
-  assert.equal(f.selection.agent_file, critical ? 'shipyard-code-review-critical.toml' : 'shipyard-code-review.toml');
+  assert.equal(f.selection.agent_file, 'shipyard-code-review.toml');
   const sandbox = result.runtime_evidence.sandbox_evidence;
   const filesystem = calls[0].find(value => value.startsWith('permissions.shipyard-runtime.filesystem='));
   assert.ok(calls[0].includes('default_permissions="shipyard-runtime"'));
