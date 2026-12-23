@@ -871,16 +871,7 @@ require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(temp)} });
 require('node:os').homedir = () => ${JSON.stringify(temp)};
 const script = require('node:path').basename(process.argv[1] || '');
 if (['publish-gate.cjs', 'install-shipyard-git-hook.cjs'].includes(script)) process.exit(0);
-if (script === 'reviewers.cjs' && process.env.SHIPYARD_EPIC_BINDING) {
-  const value = flag => process.argv[process.argv.indexOf(flag) + 1];
-  const controller = require(${JSON.stringify(path.join(scripts, 'run-controller.cjs'))}).createRunController();
-  const owner = controller.attachEpic(${JSON.stringify(graph)}, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
-  controller.stagedEffect(owner, value('--effect'), 'ticket-publish', effect => {
-    if (!effect.progress.ledger || effect.progress.pr !== 77) process.exit(1);
-    effect.progress.review = { complete: true };
-  });
-  process.exit(0);
-}
+if (script === 'reviewers.cjs') process.exit(9);
 `);
   const effects = path.join(temp, 'effects.log'), barrier = path.join(temp, 'barrier'), release = path.join(temp, 'release');
   write(effects, '');
@@ -936,46 +927,7 @@ if (endpoint === 'repos/acme/demo/pulls') reply(process.env.FIXTURE_UNREADABLE_P
 else if (endpoint === 'repos/acme/demo/pulls/77/files') reply([[{ filename: 'owned.js' }]]);
 else if (endpoint === 'repos/acme/demo/issues/77/comments') reply(process.env.FIXTURE_UNREADABLE_COMMENTS ? null : [data.comments]);
 else if (endpoint === 'repos/acme/demo/pulls/77/reviews') reply([data.reviews]);
-else if (endpoint === 'repos/acme/demo/pulls/77/requested_reviewers') {
-  if (args.includes('POST')) {
-    const login = value('-f').split('=')[1];
-    if (login !== 'copilot-pull-request-reviewer[bot]') process.exit(9);
-    if (process.env.FIXTURE_OPTIONAL_UNAVAILABLE) {
-      process.stderr.write('gh: Review cannot be requested (HTTP 422)');
-      process.exit(1);
-    }
-    if (process.env.FIXTURE_REFUSE_REQUEST) process.exit(65);
-    if (process.env.FIXTURE_REVIEWER_POST) {
-      const mode = process.env.FIXTURE_REVIEWER_POST;
-      let response = { ...data.pulls.at(-1), requested_reviewers: [] };
-      if (mode === 'missing') delete response.requested_reviewers;
-      if (mode === 'wrong-head') response = { ...response, head: { ...response.head, sha: 'a'.repeat(40) } };
-      if (mode === 'wrong-base') response = { ...response, base: { ...response.base, sha: 'a'.repeat(40) } };
-      if (mode === 'wrong-repository') response = { ...response, base: { ...response.base, repo: { full_name: 'other/repo' } } };
-      if (mode === 'assigned') response.requested_reviewers.push({ login });
-      if (mode === 'malformed') response.requested_reviewers.push({});
-      data.denialPost = mode;
-      record('optional-request');
-      return reply(response);
-    }
-    if (process.env.FIXTURE_REVIEWED) data.reviews.push({ id: 21, user: { login }, commit_id: data.pulls.at(-1).head.sha });
-    else data.requested.push({ login });
-    record('request');
-  } else if (data.denialPost === 'unreadable-readback') {
-    reply(null);
-  } else if (process.env.FIXTURE_UNREADABLE_REQUEST && data.requested.length) {
-    if (!data.unreadableRequest) {
-      data.unreadableRequest = true;
-      fs.writeFileSync(model, JSON.stringify(data));
-      process.stderr.write('gh: Request readback unavailable (HTTP 422)');
-      process.exit(1);
-    }
-    reply({ users: [] });
-  } else reply({ users: data.requested });
-} else if (args[0] === 'pr' && args[1] === 'comment' && args[2] === '77') {
-  data.comments.push({ id: data.comments.length + 1, body: value('--body'), created_at: '2026-01-01T00:00:00Z' });
-  record('comment');
-} else if (endpoint.startsWith('repos/acme/demo/pulls/')) reply(data.pulls.find(row => endpoint.endsWith('/' + row.number)));
+else if (endpoint.startsWith('repos/acme/demo/pulls/')) reply(data.pulls.find(row => endpoint.endsWith('/' + row.number)));
 else if (endpoint === 'repos/acme/demo/labels') reply([data.labels]);
 else if (args[0] === 'label') {
   data.labels.push({ name: args[2] });
@@ -1022,8 +974,19 @@ else if (args[0] === 'label') {
   }));
   const recovery = () => scoped(() => Object.values(require(path.join(scripts, 'run-store.cjs')).createRepositoryEffectStore()
     .read().intents).find(entry => entry.operation.action === 'legacy-publish-review'));
+  const reserveReview = () => scoped(() => {
+    const original = controller.readEffect(scope, intent).claim;
+    const { pr, head } = original.progress;
+    const reviewId = 'legacy-publish-review-' + digest([intent, pr, head, original.operation.details.base_oid]);
+    controller.reserveEffect(scope, { intentId: reviewId, action: 'legacy-publish-review', head, base: original.operation.details.base_oid,
+      details: { ...original.operation.details, publication: intent, pr, head },
+      target: bindEffectTarget({ worktree, ticket: child, branch, pr, managedWorktree: worktree }) });
+    return reviewId;
+  });
+  const stage = (id, action, callback) => scoped(() => controller.stagedEffect(scope, id, action, callback));
+  const review = id => scoped(() => controller.readEffect(scope, id).claim);
   return { git, worktree, origin, branch, initial, baseOid, effects, barrier, release, model, takeover, reconcile, effectProcessPresent,
-    carrierHead, settlePreUpgrade, recovery, publish: extra => launch(args, extra),
+    carrierHead, settlePreUpgrade, recovery, reserveReview, review, stage, publish: extra => launch(args, extra),
     claim: () => scoped(() => controller.readEffect(scope, intent).claim) };
 }
 
@@ -1104,8 +1067,8 @@ test('legacy fallback records repair and publishes through the original reservat
   assert.equal(f.claim().operation.details.initial_head, f.initial);
   assert.equal(f.claim().progress.repair.result.head, actual);
   assert.equal(f.claim().settlement.evidence.head, actual);
-  assert.equal(f.claim().settlement.evidence.reviewers, true);
-  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['merge', 'push', 'create', 'comment', 'request']);
+  assert.deepEqual(f.claim().settlement.evidence, { pr: 77, head: actual, ledger: true });
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['merge', 'push', 'create']);
 });
 
 for (const [stage, observeFirst] of [['push', true], ['create', true], ['create', false]]) test(
@@ -1126,7 +1089,7 @@ for (const [stage, observeFirst] of [['push', true], ['create', true], ['create'
   if (observeFirst) {
     const observation = call(f.reconcile());
     assert.equal(observation.status, 0, observation.stderr);
-    assert.equal(JSON.parse(observation.stdout).stage, stage === 'push' ? 'create' : 'reviewer-reinit');
+    assert.notEqual(JSON.parse(observation.stdout).stage, 'reviewer-reinit');
     assert.equal(f.claim().intent_id, reserved.intent_id);
   }
   const recovered = call(f.publish());
@@ -1137,141 +1100,22 @@ for (const [stage, observeFirst] of [['push', true], ['create', true], ['create'
   assert.equal(f.claim().status, 'settled');
   assert.equal(f.claim().progress.ledger, true);
   assert.equal(f.claim().progress.pr, 77);
-  assert.equal(f.claim().progress.review.complete, true);
-  assert.equal(f.claim().settlement.evidence.reviewers, true);
+  assert.equal('reinit' in f.claim().progress, false);
+  assert.deepEqual(f.claim().settlement.evidence, { pr: 77, head: f.claim().progress.head, ledger: true });
   assert.equal(call(f.publish()).status, 0);
-  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'request']);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create']);
 });
 
-test('legacy publication keeps an accepted request pending after unreadable readback', t => {
-  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
-  const { spawnSync } = require('node:child_process');
-  const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
-  const unreadable = call(f.publish({ FIXTURE_UNREADABLE_REQUEST: '1' }));
-  assert.notEqual(unreadable.status, 0);
-  assert.match(unreadable.stderr, /Request readback unavailable/);
-  const pending = f.claim();
-  assert.equal(pending.status, 'linked');
-  assert.equal(pending.progress.review.steps.request.submitted, true);
-  assert.equal(pending.progress.review.steps.request.done, undefined);
-  const resumed = call(f.publish());
-  assert.equal(resumed.status, 0, resumed.stderr);
-  assert.equal(f.claim().progress.review.steps.request.result, true);
-  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'request']);
-});
 
-test('legacy publication settles after a definitive optional reviewer refusal', t => {
-  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
-  const { spawnSync } = require('node:child_process');
-  const submit = f.publish({ FIXTURE_OPTIONAL_UNAVAILABLE: '1' });
-  const published = spawnSync(process.execPath, submit.args, submit.options);
-  assert.equal(published.status, 0, published.stderr);
-  assert.equal(JSON.parse(published.stdout).pr, 77);
-  const claim = f.claim();
-  assert.equal(claim.status, 'settled');
-  assert.equal(claim.progress.review.steps.coderabbit.observation.comment_id, 1);
-  assert.equal(claim.progress.review.steps.request.done, true);
-  assert.equal(claim.progress.review.steps.request.result, false);
-  assert.match(claim.progress.review.steps.request.error, /HTTP 422/);
-  const replay = f.reconcile();
-  assert.equal(spawnSync(process.execPath, replay.args, replay.options).status, 0);
-  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment']);
-});
-
-for (const mode of ['exact', 'missing', 'wrong-head', 'wrong-base', 'wrong-repository', 'assigned', 'malformed', 'unreadable-readback']) {
-  test(`legacy publication accepts only exact optional reviewer non-acceptance (${mode})`, t => {
-    const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
-    const { spawnSync } = require('node:child_process');
-    const submit = f.publish({ FIXTURE_REVIEWER_POST: mode });
-    const result = spawnSync(process.execPath, submit.args, submit.options);
-    const claim = f.claim();
-    assert.equal(claim.progress.review.steps.coderabbit.observation.comment_id, 1);
-    assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'optional-request']);
-    const request = claim.progress.review.steps.request;
-    if (mode !== 'exact') {
-      assert.notEqual(result.status, 0);
-      assert.equal(claim.status, 'linked');
-      assert.equal(request.done, undefined);
-      return;
-    }
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(JSON.parse(result.stdout).pr, 77);
-    assert.equal(claim.status, 'settled');
-    assert.equal(request.done, true);
-    assert.equal(request.result, false);
-    assert.equal(request.observation.source, 'exact-post-and-readback');
-    const replay = f.reconcile();
-    assert.equal(spawnSync(process.execPath, replay.args, replay.options).status, 0);
-    assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment', 'optional-request']);
-  });
-}
-
-for (const observeFirst of [true, false]) test(`legacy publication recovers a lost first reviewer acknowledgement with ${observeFirst ? 'reconcile first' : 'publish first'}`, t => {
-  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
-  const { spawnSync } = require('node:child_process');
-  const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
-  const effects = () => fs.readFileSync(f.effects, 'utf8').trim().split('\n');
-  assert.notEqual(call(f.publish({ FIXTURE_LOST: 'comment' })).status, 0);
-  const reserved = f.claim();
-  assert.equal(reserved.status, 'linked');
-  assert.equal(reserved.progress.review.steps.coderabbit.submitted, true);
-  assert.equal(reserved.progress.review.steps.request, undefined);
-  assert.deepEqual(effects(), ['push', 'create', 'comment']);
-
-  const { options } = f.publish();
-  const unbound = spawnSync(process.execPath, [path.join(path.dirname(script), 'reviewers.cjs'),
-    'reinit', '77', '--repo', 'acme/demo'], options);
-  assert.notEqual(unbound.status, 0);
-  assert.match(unbound.stderr, /no unambiguous protected PR owner/);
-  assert.deepEqual(effects(), ['push', 'create', 'comment']);
-
-  const unavailable = call(f.publish({ FIXTURE_UNREADABLE_COMMENTS: '1' }));
-  assert.notEqual(unavailable.status, 0);
-  assert.match(unavailable.stderr, /complete reviewer feedback is unreadable/);
-  assert.deepEqual(effects(), ['push', 'create', 'comment']);
-  if (observeFirst) {
-    const observation = call(f.reconcile());
-    assert.equal(observation.status, 0, observation.stderr);
-    assert.equal(JSON.parse(observation.stdout).stage, 'reviewer-reinit');
-    assert.deepEqual(f.claim().progress.review.steps.coderabbit.observation, { comment_id: 1 });
-    assert.equal(f.claim().progress.review.steps.request, undefined);
-    assert.deepEqual(effects(), ['push', 'create', 'comment']);
-  }
-
-  if (observeFirst) {
-    assert.notEqual(call(f.publish({ FIXTURE_REFUSE_REQUEST: '1' })).status, 0);
-    assert.equal(f.claim().progress.review.steps.request.submitted, true);
-    const observation = call(f.reconcile());
-    assert.equal(observation.status, 0, observation.stderr);
-    assert.equal(JSON.parse(observation.stdout).stage, 'reviewer-reinit');
-    assert.deepEqual(effects(), ['push', 'create', 'comment']);
-  } else {
-    assert.notEqual(call(f.publish({ FIXTURE_LOST: 'request', FIXTURE_REVIEWED: '1' })).status, 0);
-    assert.deepEqual(effects(), ['push', 'create', 'comment', 'request']);
-  }
-  const completed = call(observeFirst ? f.publish() : f.reconcile());
-  assert.equal(completed.status, 0, completed.stderr);
-  assert.equal(JSON.parse(completed.stdout).pr, 77);
-  assert.equal(JSON.parse(completed.stdout).stage, undefined);
-  const claim = f.claim();
-  assert.equal(claim.intent_id, reserved.intent_id);
-  assert.deepEqual(claim.operation, reserved.operation);
-  assert.deepEqual(claim.progress.review.steps.coderabbit.observation, { comment_id: 1 });
-  assert.deepEqual(claim.progress.review.steps.request.observation,
-    observeFirst ? { requested: 'copilot-pull-request-reviewer[bot]' } : { review_id: 21 });
-  assert.equal(claim.settlement.evidence.reviewers, true);
-  assert.equal(call(f.reconcile()).status, 0);
-  assert.equal(call(f.publish()).status, 0);
-  assert.deepEqual(effects(), ['push', 'create', 'comment', 'request']);
-});
-
-for (const reviewed of [true, false]) test(`legacy publication preserves a pre-upgrade settlement with ${reviewed ? 'existing' : 'missing'} reviewer effects`, t => {
+for (const reviewed of [true, false]) test(`legacy publication keeps a pre-upgrade settlement settled and reserves no review claim with ${reviewed ? 'existing' : 'missing'} reviewer effects`, t => {
   const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
   const { spawnSync } = require('node:child_process');
   const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
   assert.notEqual(call(f.publish({ FIXTURE_LOST: 'create' })).status, 0);
-  assert.equal(JSON.parse(call(f.reconcile()).stdout).stage, 'reviewer-reinit');
-  f.settlePreUpgrade();
+  const observed = call(f.reconcile());
+  assert.equal(observed.status, 0, observed.stderr);
+  assert.notEqual(JSON.parse(observed.stdout).stage, 'reviewer-reinit');
+  if (f.claim().status !== 'settled') f.settlePreUpgrade();
   const original = f.claim();
   if (reviewed) {
     const model = JSON.parse(fs.readFileSync(f.model, 'utf8'));
@@ -1279,32 +1123,36 @@ for (const reviewed of [true, false]) test(`legacy publication preserves a pre-u
     model.requested.push({ login: 'copilot-pull-request-reviewer[bot]' });
     fs.writeFileSync(f.model, JSON.stringify(model));
   }
-  assert.equal(JSON.parse(call(f.reconcile()).stdout).stage, 'reviewer-reinit');
+  const reconciled = call(f.reconcile());
+  assert.equal(reconciled.status, 0, reconciled.stderr);
   assert.equal(f.recovery(), undefined);
-  if (!reviewed) {
-    assert.notEqual(call(f.publish({ FIXTURE_LOST: 'comment' })).status, 0);
-    assert.deepEqual(f.claim(), original);
-    assert.equal(f.recovery().status, 'linked');
-    const observation = call(f.reconcile());
-    assert.equal(observation.status, 0, observation.stderr);
-    assert.equal(JSON.parse(observation.stdout).stage, 'reviewer-reinit');
-    assert.deepEqual(f.recovery().progress.review.steps.coderabbit.observation, { comment_id: 1 });
-    assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create', 'comment']);
-  }
   const published = call(f.publish());
   assert.equal(published.status, 0, published.stderr);
   assert.equal(JSON.parse(published.stdout).intent, original.intent_id);
   assert.deepEqual(f.claim(), original);
-  const recovery = f.recovery();
-  assert.equal(recovery.operation.details.publication, original.intent_id);
-  assert.equal(recovery.operation.details.pr, 77);
-  assert.equal(recovery.operation.head, original.progress.head);
-  assert.equal(recovery.operation.base, f.baseOid);
-  assert.deepEqual(recovery.progress.review.steps.coderabbit.observation, { comment_id: reviewed ? 5 : 1 });
-  assert.deepEqual(recovery.progress.review.steps.request.observation, { requested: 'copilot-pull-request-reviewer[bot]' });
-  assert.equal(recovery.settlement.evidence.reviewers, true);
-  assert.equal(call(f.reconcile()).status, 0);
+  assert.equal(f.recovery(), undefined);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create']);
+});
+
+test('legacy publication settles an unsettled pre-upgrade review claim as retired without a reviewer call', t => {
+  const f = prePrDispatchFixture(t, { legacy: true, rootTicket: true });
+  const { spawnSync } = require('node:child_process');
+  const call = invocation => spawnSync(process.execPath, invocation.args, invocation.options);
+  assert.notEqual(call(f.publish({ FIXTURE_LOST: 'create' })).status, 0);
+  const observed = call(f.reconcile());
+  assert.equal(observed.status, 0, observed.stderr);
+  if (f.claim().status !== 'settled') f.settlePreUpgrade();
+  const id = f.reserveReview();
+  assert.notEqual(f.review(id).status, 'settled');
+  const refusal = { code: 'EFFECT_HELD', message: /only a retired legacy review request/ };
+  assert.throws(() => f.stage(id, 'legacy-publish-review', (_claim, authority) => authority.settle({ retired: true }, 'not_applied')), refusal);
+  assert.throws(() => f.stage(id, 'legacy-publish-review', (_claim, authority) =>
+    authority.settle({ retired: true, observed: false }, 'applied-elsewhere')), refusal);
+  assert.throws(() => f.stage(f.claim().intent_id, 'legacy-publish', (claim, authority) =>
+    authority.settle(claim.settlement.evidence, 'not_applied')), refusal);
+  const retired = call(f.reconcile());
+  assert.equal(retired.status, 0, retired.stderr);
+  assert.deepEqual(f.review(id).settlement, { disposition: 'not_applied', evidence: { retired: true, observed: false } });
   assert.equal(call(f.publish()).status, 0);
-  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'),
-    reviewed ? ['push', 'create'] : ['push', 'create', 'comment', 'request']);
+  assert.deepEqual(fs.readFileSync(f.effects, 'utf8').trim().split('\n'), ['push', 'create']);
 });

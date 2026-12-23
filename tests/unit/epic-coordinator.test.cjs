@@ -1260,7 +1260,7 @@ if (require.main === module) {
     const placement = { intent_id: claim, identity: { repository: info.common, graph_dir: f.graph, phase: 57 },
       epoch: 0, fingerprint, status: 'linked' };
     sameEpoch.effects[claim] = takeover.effects[claim] = { local: { ...placement }, claim: { ...placement } };
-    let recoveryCalls = 0, publishCalls = 0, publishedBase = base, liveBase = base;
+    let recoveryCalls = 0, publishCalls = 0, publishedBase = base, liveBase = base, ledgerValue = true;
     let stableBaseReads = Infinity;
     const intent = 'publish-' + claim;
     const pr = 710;
@@ -1270,10 +1270,10 @@ if (require.main === module) {
           details: { ticket, attempt: claim, initial_head: head, initial_ref: entry.branch, base_oid: base, base: declared.epic,
             graph_dir: f.graph, common: info.common, repo: info.repository, worktree, dispatch_id: nativeId,
             boundary_store: receiptStore, owner_epoch: 0, artifact: artifact.artifact_ref, artifact_digest: artifact.artifact_digest } } };
-      if (disposition === 'settled') effect.settlement = { disposition: 'applied', evidence: { pr, head, ledger: true, reviewers: true } };
+      if (disposition === 'settled') effect.settlement = { disposition: 'applied', evidence: { pr, head, ledger: true } };
       adapter.checkpoint.intents[intent] = effect;
       adapter.effects[intent] = { local: effect, claim: { ...effect, ...(disposition === 'settled' &&
-        { fingerprint: sha('2'), original_fingerprint: sha('1'), progress: { pr, head, ledger: true, reinit: 'complete' } }) } };
+        { fingerprint: sha('2'), original_fingerprint: sha('1'), progress: { pr, head, ledger: ledgerValue } }) } };
     }
     function observe(adapter) {
       Object.assign(adapter.seams, {
@@ -1383,6 +1383,11 @@ if (require.main === module) {
     assert.equal((await takeover.iterate()).reason, 'exact_pr_subject_unverified');
     settlePublication(takeover, 'linked');
     publishedBase = base;
+    ledgerValue = false;
+    settlePublication(takeover, 'settled');
+    assert.notEqual((await takeover.iterate()).kind, 'verified');
+    ledgerValue = true;
+    settlePublication(takeover, 'linked');
     const readback = await takeover.iterate();
     assert.equal(readback.kind, 'verified');
     assert.deepEqual(readback.progress.result, { pr, head, base, base_ref: declared.epic });

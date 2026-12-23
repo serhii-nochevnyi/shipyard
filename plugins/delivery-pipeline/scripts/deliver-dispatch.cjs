@@ -675,7 +675,6 @@ function legacyPublishFixture(argv, options) {
   try { recordPr({ graphDir, ticket, number, head: branch, repo: repository }); } catch (error) {
     fail('PUBLISH_REFUSED', `PR #${number} is already open; ledger not recorded: ${error.message}`);
   }
-  step(`reviewers reinit (PR #${number} is already open and recorded)`, process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(number), ...repoArgs]);
   return { ticket, pr: number, head: branch, base, url, evidence: evidenceFile };
 }
 
@@ -1356,11 +1355,11 @@ async function advanceTicketPublication({
   const status = stage => ({ ticket, intent: id, stage, status: 'pending', pr: progress().pr || null });
   const canSubmit = !reconcileOnly && !settled && write((_progress, context) => context.mode === 'active');
   const legacy = Boolean(ctx.ticket);
-  const verifyReviewerTarget = (pr, head) => {
+  const verifyPublishedTarget = (pr, head) => {
     checkBase();
     if (matchingTicketPull(ctx, details, head)?.number !== pr.number
         || !matchingLedger(graphDir, details, pr.number) || exactRemoteRef(step, branch) !== head) {
-      fail('PR_UNVERIFIED', 'reviewer initialization no longer matches the publication and ledger');
+      fail('PR_UNVERIFIED', 'the publication no longer matches the live pull request and ledger');
     }
   };
   checkBase();
@@ -1374,23 +1373,14 @@ async function advanceTicketPublication({
       const action = 'legacy-publish-review';
       const reviewId = action + '-' + digest([id, pr.number, facts.head, baseOid]);
       const existing = ctx.controller.readEffect(ctx.owner, reviewId).claim;
-      if (!existing) {
-        if (reconcileOnly) return status('reviewer-reinit');
-        ctx.controller.reserveEffect(ctx.owner, { intentId: reviewId, action, head: facts.head, base: baseOid,
-          details: { ...details, publication: id, pr: pr.number, head: facts.head },
-          target: bindEffectTarget({ worktree: ctx.worktree, ticket, branch, pr: pr.number, managedWorktree: ctx.worktree }) });
-      }
-      return withStagedRunner(ctx, reviewId, action, async recovery => {
-        if (recovery.settled) return result(pr);
-        recovery.write(progress => { Object.assign(progress, { pr: pr.number, head: facts.head, ledger: true }); });
-        if (!await initializePublicationReview(ctx, recovery, reviewId, pr, !reconcileOnly)) return status('reviewer-reinit');
-        verifyReviewerTarget(pr, facts.head);
-        recovery.write((progress, authority) => {
-          progress.reinit = 'complete';
-          authority.settle({ pr: pr.number, head: facts.head, ledger: true, reviewers: true });
+      if (existing && existing.status !== 'settled') {
+        return withStagedRunner(ctx, reviewId, action, async recovery => {
+          if (!recovery.settled) {
+            recovery.write((_progress, authority) => authority.settle({ retired: true, observed: false }, 'not_applied'));
+          }
+          return result(pr);
         });
-        return result(pr);
-      });
+      }
     }
     return result(pr);
   }
@@ -1559,27 +1549,11 @@ async function advanceTicketPublication({
     facts.ledger = true;
   });
 
-  if (!await initializePublicationReview(ctx, runner, id, pr, canSubmit)) return status('reviewer-reinit');
-  if (legacy) verifyReviewerTarget(pr, head);
+  if (legacy) verifyPublishedTarget(pr, head);
   write((facts, authority) => {
-    facts.reinit = 'complete';
-    authority.settle({ pr: pr.number, head, ledger: true, reviewers: true });
+    authority.settle({ pr: pr.number, head, ledger: true });
   });
   return result(pr);
-}
-
-async function initializePublicationReview(ctx, { progress, write, call }, id, pr, canSubmit) {
-  if (progress().review?.complete) return true;
-  if (!canSubmit && !progress().reinit) return false;
-  if (canSubmit) write(facts => { facts.reinit = 'running'; }, true);
-  await call(process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr.number), '--repo', ctx.repo.slug,
-    '--effect', id, '--graph', ctx.graphDir, ...(ctx.ticket ? ['--ticket', ctx.ticket] : []),
-    ...(!canSubmit ? ['--observe'] : [])], {
-    observe: !canSubmit, ...(ctx.ticket && { deadline: Date.now() + 5 * 60_000 }),
-  });
-  if (progress().review?.complete) return true;
-  if (!canSubmit) return false;
-  fail('REVIEW_UNVERIFIED', 'reviewer reinit has no durable completion');
 }
 
 function aggregateArgs(argv, options) {

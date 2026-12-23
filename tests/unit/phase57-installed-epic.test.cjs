@@ -1235,7 +1235,7 @@ else if (args[0] === 'pr' && args[1] === 'create' && args.includes('--draft')) {
   assert.equal(json(remotePr).head.sha, head);
   const observed = run(process.execPath, [dispatch, 'publish-reconcile', ...selectors], { cwd: worktree, env });
   assert.equal(observed.status, 0, observed.stderr);
-  assert.equal(JSON.parse(observed.stdout).stage, 'reviewer-reinit');
+  assert.notEqual(JSON.parse(observed.stdout).stage, 'reviewer-reinit');
   const recovered = publish();
   assert.equal(recovered.status, 0, recovered.stderr);
   assert.equal(JSON.parse(recovered.stdout).pr, 77);
@@ -1249,7 +1249,8 @@ console.log(JSON.stringify(controller.readEffect(owner, process.argv[3]).claim))
   assert.equal(claim.epoch, binding.epoch);
   assert.equal(claim.operation.details.predecessor_receipt.receipt_digest, old.receiptDigest);
   assert.equal(claim.operation.details.predecessor_receipt.epoch, old.binding.epoch);
-  assert.deepEqual(claim.settlement.evidence, { pr: 77, head, ledger: true, reviewers: true });
+  assert.deepEqual(claim.settlement.evidence, { pr: 77, head, ledger: true });
+  assert.equal('reinit' in claim.progress, false);
 }
 
 function testInstalledNativeRestartCustody(t) {

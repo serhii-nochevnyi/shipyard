@@ -2145,9 +2145,9 @@ function publishFixture({ row = {}, board = {}, manifestName = 'shipyard', ticke
 }
 
 const PUBLISH_HEAD = ['git symbolic-ref', 'git log', 'scope-gate T-01-01', 'comment-policy check', 'role-artifact validate', 'role-artifact read'];
-const PUBLISH_TAIL = ['publish-gate --worktree', 'install-shipyard-git-hook --worktree', 'git push', 'gh pr', 'reviewers reinit'];
+const PUBLISH_TAIL = ['publish-gate --worktree', 'install-shipyard-git-hook --worktree', 'git push', 'gh pr'];
 
-test('publish runs gates, validation, push, PR, ledger and reinit in order and records the match', () => {
+test('publish runs gates, validation, push, PR and ledger in order, requests no reviewer and records the match', () => {
   const p = publishFixture();
   try {
     assert.equal(p.publish().pr, 77);
@@ -2161,7 +2161,7 @@ test('publish runs gates, validation, push, PR, ledger and reinit in order and r
     assert.equal(p.args('publish-gate --worktree').includes('--working-tree'), false);
     assert.equal(p.arg('publish-gate --worktree', '--head'), 'HEAD');
     assert.equal(p.arg('install-shipyard-git-hook --worktree', '--graph'), fs.realpathSync(p.f.graphDir));
-    assert.equal(p.args('reviewers reinit')[2], '77');
+    assert.equal(p.keys().includes('reviewers reinit'), false);
     assert.equal(p.ledger()[p.f.id].number, 77);
   } finally { cleanup(p.f.root); }
 });
@@ -2278,7 +2278,7 @@ test('publish merges the base in only for a primary parent on the epic, and rend
   try {
     p.publish();
     assert.deepEqual(p.keys(), [...PUBLISH_HEAD, 'pr-hygiene format', 'pr-hygiene check', ...PUBLISH_TAIL]);
-    for (const key of ['pr-hygiene format', 'pr-hygiene check', 'gh pr', 'reviewers reinit']) assert.equal(p.arg(key, '--repo'), 'o/r');
+    for (const key of ['pr-hygiene format', 'pr-hygiene check', 'gh pr']) assert.equal(p.arg(key, '--repo'), 'o/r');
     assert.equal([p.arg('pr-hygiene format', '--type'), p.arg('pr-hygiene format', '--jira')].join(), 'fix,PRJ-7');
     assert.equal(p.arg('pr-hygiene check', '--jira'), 'PRJ-7');
     assert.equal([p.arg('pr-hygiene check', '--title'), p.arg('gh pr', '--title')].join(), 'feat: Demo ticket,feat: Demo ticket');
@@ -2549,14 +2549,7 @@ function publishFixtureClaim(f, area, mode) {
       if (script === 'role-artifact.cjs') {
         return execFileSync(file, args, { cwd: worktree, encoding: 'utf8' });
       }
-      if (script === 'reviewers.cjs') {
-        calls.push('reviewers');
-        assert.equal(flag('--effect'), intent);
-        assert.equal(flag('--graph'), graphDir);
-        assert.equal(require(path.join(scripts, 'pr-ledger.cjs')).readLedger(graphDir).entries[child].number, 77);
-        controller.stagedEffect(current, intent, 'ticket-publish', claim => { claim.progress.review = { complete: true }; });
-        return '';
-      }
+      if (script === 'reviewers.cjs') assert.fail('publication must not run reviewers.cjs');
       return '';
     },
   };
@@ -2602,7 +2595,10 @@ for (const interruption of ['none', 'stack-transition', 'lost-repair', 'missing-
       const ledger = require(path.join(scripts, 'pr-ledger.cjs')).readLedger(p.graphDir).entries[f.id];
       assert.deepEqual([ledger.number, ledger.head, ledger.repo], [77, p.branch, 'acme/demo']);
       assert.deepEqual(p.calls, ['pre-pr-merge', ...(['lost-repair', 'missing-result'].includes(interruption) ? ['pre-pr-reconcile'] : []),
-        'label', 'push', 'create', 'reviewers']);
+        'label', 'push', 'create']);
+      const settled = p.controller.readEffect(p.controller.attachEpic(p.graphDir, p.binding, { publication: true }), p.intent).claim;
+      assert.deepEqual(settled.settlement.evidence, { pr: 77, head: settled.progress.head, ledger: true });
+      assert.equal('reinit' in settled.progress, false);
     } finally {
       os.userInfo = originalUserInfo;
       cleanup(f.root, area);
@@ -2984,7 +2980,8 @@ epicDispatchTest('publish subprocess death after remote creation leaves its exac
       require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });
       const script = path.basename(process.argv[1] || '');
       if (['scope-gate.cjs', 'comment-policy.cjs', 'publish-gate.cjs', 'install-shipyard-git-hook.cjs'].includes(script)) process.exit(0);
-      if (['base-merge.cjs', 'reviewers.cjs'].includes(script)) {
+      if (script === 'reviewers.cjs') process.exit(9);
+      if (script === 'base-merge.cjs') {
         if (script === 'base-merge.cjs' && process.argv.includes('--publish-capabilities')) {
           process.stdout.write(JSON.stringify({ stages: ['pre-pr-merge', 'pre-pr-reconcile'] }));
           process.exit(0);
@@ -3004,12 +3001,6 @@ epicDispatchTest('publish subprocess death after remote creation leaves its exac
           }
           const head = cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: input.worktree, encoding: 'utf8' }).trim();
           controller.recordPublishRepair(owner, id, input, { disposition: 'applied', head, base: receipt.base_oid });
-        } else {
-          controller.stagedEffect(owner, value('--effect'), 'ticket-publish', claim => {
-            if (!claim.progress.ledger || claim.progress.pr !== Number(process.argv[3])) process.exit(3);
-            claim.progress.review = { complete: true };
-            require('node:fs').appendFileSync(process.env.T5512_EFFECTS, 'reviewers\\n');
-          });
         }
         process.exit(0);
       }
@@ -3111,7 +3102,7 @@ if (path.basename(process.argv[1]) === 'git') {
     const published = call(publish);
     assert.equal(published.status, 0, published.stderr);
     assert.equal(JSON.parse(published.stdout).pr, 77);
-    assert.deepEqual(readEffects(), ['repair', 'label', 'push', 'create', 'reviewers']);
+    assert.deepEqual(readEffects(), ['repair', 'label', 'push', 'create']);
     const exact = JSON.parse(fs.readFileSync(ledgerFile)).entries[f.id];
     assert.deepEqual([exact.number, exact.head, exact.repo], [77, p.branch, repo]);
   } finally {

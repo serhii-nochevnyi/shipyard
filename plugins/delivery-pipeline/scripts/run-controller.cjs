@@ -1992,8 +1992,12 @@ function createRunController(options = {}) {
             claim.fingerprint = digest({ resources: claim.resources, operation: claim.operation });
             claim.discovered_pr = number;
           },
-          settle(evidence) {
-            Object.assign(claim, { status: 'settled', settlement: { disposition: 'applied', evidence: checkpointData(evidence) } });
+          settle(evidence, disposition = 'applied') {
+            if (disposition !== 'applied' && !(action === LEGACY_PUBLICATION_REVIEW && disposition === 'not_applied'
+                && digest(evidence) === digest({ retired: true, observed: false }))) {
+              refuse('EFFECT_HELD', 'only a retired legacy review request may settle as not applied');
+            }
+            Object.assign(claim, { status: 'settled', settlement: { disposition, evidence: checkpointData(evidence) } });
           },
         });
       }));
