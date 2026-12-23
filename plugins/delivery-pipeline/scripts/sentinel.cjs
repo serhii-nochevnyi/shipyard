@@ -564,7 +564,13 @@ async function localTreeBlobs(checkout, pr, epic, declared, authorize, operation
 // the paths and the reason. Never a refusal: the squash cannot be undone, so the
 // value here is that the operator hears about it in the same breath.
 async function epicReceived({ t, pr, repo, epic, ticket, handoff }) {
-  const declared = (t.files || []).filter((f) => typeof f === 'string' && f.trim());
+  let declared;
+  try {
+    const { declaredFiles } = require('./graph-dir.cjs');
+    declared = declaredFiles(t, ticket, GRAPH_DIR).filter((f) => typeof f === 'string' && f.trim());
+  } catch (e) {
+    return { ok: null, epic, why: e.message };
+  }
   if (!epic) return { ok: null, why: 'the ticket carries no epic (direct-to-main) — there is no epic that could have received it' };
   if (!declared.length) return { ok: null, epic, why: 'the ticket declares no files_modified — there is nothing to assert' };
   if (!pr.headRefOid) return { ok: null, epic, why: 'the live PR view reported no head sha, so the merged tree cannot be identified' };

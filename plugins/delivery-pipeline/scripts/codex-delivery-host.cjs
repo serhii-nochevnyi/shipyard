@@ -2398,14 +2398,6 @@ function repairCoverageTransition(prior, normalized) {
   return expanded;
 }
 
-const REVIEW_COMMAND_REPLY = /<!--\s*CodeRabbit review command invocation:\s*v\d+:[0-9a-f]+\s*-->/;
-
-// @contract: CodeRabbit's reply to a review command stays in the complete inventory but needs no disposition.
-function reviewCommandReply(item) {
-  return item.kind === 'comment' && String(item.author || '').toLowerCase().startsWith('coderabbitai')
-    && REVIEW_COMMAND_REPLY.test(item.body);
-}
-
 function normalizedRepairFeedback(prepared, feedback, history, options) {
   const excluded = new Map(), resolutions = new Map(), coverage = [], historicalDispatches = [];
   for (const { attempt, receipt } of [...history.history].reverse()) {
@@ -2528,7 +2520,7 @@ function normalizedRepairFeedback(prepared, feedback, history, options) {
     if (sha256(fs.readFileSync(file)) !== actionsSha256)
       fail('REPAIR_ACTION_PENDING', 'original host actions changed during complete feedback normalization');
   }
-  const inventory = currentRepairInventory(feedback.inventory.filter(item => !excluded.has(item.id) && !reviewCommandReply(item)),
+  const inventory = currentRepairInventory(feedback.inventory.filter(item => !excluded.has(item.id)),
     { activity: feedback.activity });
   const normalized = inventory.map(item => resolutions.get(item.id) || item);
   return Object.freeze({ inventory, digest: sha256(canonical(normalized)), ...shareRepairTransitions(coverage), historical_dispatch_ids: historicalDispatches });
@@ -5627,7 +5619,6 @@ module.exports = Object.freeze({
   SCHEMA,
   MAX_ARGS_BYTES,
   normalizedRepairFeedback,
-  reviewCommandReply,
   requestValue,
   boundaryStoreFor,
   prepareRepair,

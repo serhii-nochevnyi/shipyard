@@ -274,57 +274,28 @@ test('a decision gh could not answer stays unknown, and unknown is not clean', (
 
 suite('reviewers feedback — the review state SINCE the last push');
 
-const twoRounds = {
-  STUB_COMMENTS: JSON.stringify([
-    comment('coderabbitai[bot]', BEFORE, 'round 1: rename this'),
-    comment('coderabbitai[bot]', AFTER, 'round 4: this null check is unreachable'),
-  ]),
-};
-
-test('a bot comment older than the head commit is not live feedback', () => {
-  const out = json(run(['feedback', '27'], twoRounds));
-  assert.strictEqual(out.since_head, new Date(HEAD_AT).toISOString(), JSON.stringify(out.since_head));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [AFTER],
-    `only the comment filed after the head commit is live: ${JSON.stringify(out.bot_comments)}`);
-  assert.strictEqual(out.bot_comment_count, 1);
-  // Dropping evidence silently is its own defect: say how much was left out.
-  assert.strictEqual(out.bot_comments_before_head, 1);
+test('feedback carries threads, verdicts and the live-slice marker, and no comment list or engagement', () => {
+  const log = logFile('feedback-keys');
+  const out = json(run(['feedback', '27'], {
+    STUB_COMMENTS: JSON.stringify([comment('someone', AFTER, 'a PR-level remark')]), STUB_LOG: log }));
+  for (const key of ['threads', 'reviews', 'current_reviews', 'changes_requested', 'since_head']) {
+    assert.ok(key in out, `${key} is reported`);
+  }
+  for (const key of ['bot_comments', 'bot_comment_count', 'bot_comments_before_head', 'engagement']) {
+    assert.ok(!(key in out), `${key} is gone`);
+  }
+  assert.strictEqual(out.since_head, new Date(HEAD_AT).toISOString());
+  assert.deepStrictEqual(callsIn(log).filter((c) => /issues\/27\/comments/.test(c)), []);
 });
 
-const commandReply = (summary) => '<!-- coderabbit-ai-generated:v1 --> <!-- This is an auto-generated reply by CodeRabbit --> '
-  + '<!-- CodeRabbit review command invocation: v2:3c5dca0faa2ad81e562ee578b26e099bf09aac83d8976dd6bf834866011aaeca --> '
-  + '<details><summary>' + summary + '</summary></details>';
-
-test('CodeRabbit replies to a review command are not feedback, a real CodeRabbit comment still is', () => {
-  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
-    comment('coderabbitai[bot]', AFTER, commandReply('Action performed')),
-    comment('coderabbitai[bot]', AFTER, commandReply('Action not completed')),
-    comment('coderabbitai[bot]', AFTER, '<!-- coderabbit-ai-generated:v1 --> <!-- CodeRabbit review command invocation: v2:1d2373fdfd46b21b8a25c3a0c3ddd3833b3664e258dcee07598ef5c2d6aaf13b --> I received your request.'),
-    comment('coderabbitai[bot]', AFTER, 'round 4: this null check is unreachable'),
-  ]) }));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.body), ['round 4: this null check is unreachable'],
-    JSON.stringify(out.bot_comments));
-});
-
-test('the review command marker from anyone other than CodeRabbit stays feedback', () => {
-  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
-    comment('copilot-pull-request-reviewer[bot]', AFTER, commandReply('Action performed')),
-  ]) }));
-  assert.strictEqual(out.bot_comment_count, 1);
-});
-
-test('--no-since-head restores the whole history for a human who asks for it', () => {
-  const out = json(run(['feedback', '27', '--no-since-head'], twoRounds));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [BEFORE, AFTER]);
-  assert.strictEqual(out.since_head, null, 'and says the filter was not applied');
-});
-
-test('when the head date cannot be read, nothing is hidden', () => {
-  // Fail OPEN here, deliberately: the cost of showing an addressed comment is a
-  // wasted paragraph, the cost of hiding a live one is an unaddressed finding.
-  const out = json(run(['feedback', '27'], { ...twoRounds, STUB_PR_VIEW: 'not json at all' }));
+test('when the head date cannot be read, since_head is null', () => {
+  const out = json(run(['feedback', '27'], { STUB_PR_VIEW: 'not json at all' }));
   assert.strictEqual(out.since_head, null);
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [BEFORE, AFTER]);
+});
+
+test('--no-since-head says the filter was not applied', () => {
+  const out = json(run(['feedback', '27', '--no-since-head']));
+  assert.strictEqual(out.since_head, null);
 });
 
 suite('reviewers — a verdict is the reviewer\'s LAST word, not their first');

@@ -1875,7 +1875,7 @@ function reachabilityEnv(log, extra = {}) {
   });
 }
 
-test('a local checkout compares declared blobs even when unrelated blobs differ', () => {
+function localCheckoutMerge(prep) {
   const root = project({
     tickets: { 'T-43-04': { repo: 'acme/demo', phase: 43, branch: 'ticket/T-43-04', epic: 'epic/24-x', files: ['src/declared.txt'] } },
     state: { 'T-43-04': { ...openGreen(9, 'ticket/T-43-04', 'epic/24-x'), epic: 'epic/24-x', repo: 'acme/demo' } },
@@ -1908,14 +1908,32 @@ test('a local checkout compares declared blobs even when unrelated blobs differ'
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   config.pipeline.repos = { 'acme/demo': checkout };
   fs.writeFileSync(configFile, JSON.stringify(config));
+  prep(root);
   const log = logFile('reachability-local');
   const r = JSON.parse(run(root, ['merge', 'T-43-04', '--json'], {
     env: reachabilityEnv(log, { STUB_HEAD_OID: headSha, STUB_TRAILER_HEAD: headSha }),
   }).stdout).results[0];
+  return { r, log };
+}
+
+test('a local checkout compares declared blobs even when unrelated blobs differ', () => {
+  const { r, log } = localCheckoutMerge(() => {});
   assert.strictEqual(r.merged, true, (r.blockers || []).join('; '));
   assert.strictEqual(r.reachability.ok, true, r.reachability.why);
   assert.strictEqual(r.reachability.checked, 1);
   assert.ok(!callsIn(log).some((call) => call.includes('/contents/') || call.includes('/git/trees/')), callsIn(log).join('\n'));
+});
+
+test('a recorded scope extension is checked by epic reachability', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const { r } = localCheckoutMerge((root) => addScopeExtension(path.join(root, '.planning', 'graph'), 'T-43-04', ['outside.txt']));
+  assert.strictEqual(r.reachability.checked, 2, JSON.stringify(r.reachability));
+});
+
+test('a corrupt scope extension record makes reachability unknown and keeps the merge', () => {
+  const { r } = localCheckoutMerge((root) => fs.writeFileSync(path.join(root, '.planning', 'graph', 'scope-extensions.json'), '{not json'));
+  assert.strictEqual(r.reachability.ok, null);
+  assert.match(r.reachability.why, /scope-extensions\.json/);
 });
 
 test('a truncated path-scoped API tree returns unknown and never requests the full tree', () => {

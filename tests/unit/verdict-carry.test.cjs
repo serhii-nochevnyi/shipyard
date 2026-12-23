@@ -160,6 +160,21 @@ test('a non-owned path differing from the new base re-owes', () => {
   assert.match(r.data.reason, /non-owned path extra\.js/);
   assert.deepStrictEqual(r.posted, []);
 });
+test('a recorded scope extension makes the extra path owned', () => {
+  const fx = fixture({ extra: true });
+  require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs').addScopeExtension(fx.graph, 'T-01-01', ['extra.js']);
+  const r = carry(fx);
+  assert.strictEqual(r.data.carry, 're-owed');
+  assert.ok(!/non-owned path extra\.js/.test(r.data.reason), r.data.reason);
+});
+test('a corrupt scope extension record re-owes review', () => {
+  const fx = fixture({ extra: true });
+  fs.writeFileSync(path.join(fx.graph, 'scope-extensions.json'), '{not json');
+  const r = carry(fx);
+  assert.strictEqual(r.data.carry, 're-owed');
+  assert.match(r.data.reason, /unreadable or invalid/);
+  assert.deepStrictEqual(r.posted, []);
+});
 test('unreadable judged base re-owes', () => {
   const r = carry(fixture(), { badBase: true });
   assert.strictEqual(r.data.carry, 're-owed');

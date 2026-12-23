@@ -360,7 +360,7 @@ async function main(argv) {
     ...['maintenance.auto=false', 'gc.auto=0'].map(admission.shellQuote)].filter(Boolean).join(' ');
   const fail = (message, code = 2) => { throw Object.assign(new Error(message), { exitCode: code }); };
   const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
-  const { loadTickets, resolveBaseRef } = require(path.join(__dirname, 'graph-dir.cjs'));
+  const { loadTickets, resolveBaseRef, declaredFiles } = require(path.join(__dirname, 'graph-dir.cjs'));
   const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
   const t = tickets[ticket];
   if (!t) fail(`ticket ${ticket} is not in the graph`);
@@ -376,7 +376,8 @@ async function main(argv) {
     'the worktree head or fetched base changed since the CI repair observation, or the branch differs from the ticket');
   }
   if (exact) requireExactCheckout();
-  const declared = Array.isArray(t.files) ? t.files : [];
+  let declared;
+  try { declared = declaredFiles(t, ticket, graphDir); } catch (e) { fail(e.message); }
   if (!declared.length) fail(`ticket ${ticket} declares no files — Gate 2 should have rejected that graph`);
 
   // @invariant: Review and repair use the same path ownership matcher.
@@ -398,7 +399,9 @@ async function main(argv) {
     for (const [id, row] of Object.entries(tickets)) {
       if (id === ticket) continue;
       if ((row.repo || null) !== (t.repo || null)) continue;
-      for (const d of Array.isArray(row.files) ? row.files : []) {
+      let theirs;
+      try { theirs = declaredFiles(row, id, graphDir); } catch (e) { fail(e.message); }
+      for (const d of theirs) {
         if (isGlob(d) && ownsPath(d, p)) out.push(`${id} via "${d}"`);
       }
     }

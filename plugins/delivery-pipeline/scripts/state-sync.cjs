@@ -72,7 +72,7 @@ const {
   activeTrackersForPublishLocked, metadataIdentity,
 } = require(path.join(__dirname, 'tracker-record.cjs'));
 const { writeAtomic, lockDirFor, epicProcessLockDir } = require(path.join(__dirname, 'lock.cjs'));
-const { classify, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
+const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
 const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resolve.cjs'));
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
 // verdict the board and the guard must agree on cannot be held by three copies.
@@ -447,6 +447,17 @@ function ghChecks(prNumber, repo) {
   // owns the provenance order, so the board and the guard cannot describe the
   // same `gh` answer differently.
   return { rows: null, note: unavailableNote(r) };
+}
+
+function epicPrChecks(prNumber, repo) {
+  const { rows, note } = ghChecks(prNumber, repo);
+  const c = classify(withoutPdfReview(rows));
+  const out = {
+    total: c.total, failing: c.failing, pending: c.pending,
+    none_reported: c.none_reported, unavailable: c.unavailable,
+  };
+  if (note) out.note = note;
+  return out;
 }
 
 // `valid` is the field a WRITER checks (ADR-004 D2): this script writes the board
@@ -1211,7 +1222,10 @@ if (mode === 'epic-stacked') {
           getPullRequest: () => prForNumber(repo, pr.number).find(candidate => candidate.number === pr.number),
         }) : null; } catch {}
       }
+      const epicChecks = pr?.state === 'OPEN' ? epicPrChecks(pr.number, repo) : null;
       epicInfo[epicKey(phase, repo)] = { phase: String(phase), repo, branch: e.branch, base, exists, ahead, pr, landed, landed_reason: landedReason,
+        checks: epicChecks,
+        head: pr?.state === 'OPEN' && validOid(pr.headRefOid) ? pr.headRefOid : null,
         architecture: architectureTarget({ base: pr?.baseRefName || base, integrationBranch: base }),
         authenticated_architecture: admitted?.architecture.verdict || null };
       const retirement = recut !== null && pr && pr.headRefName === e.branch && pr.baseRefName === base
@@ -1242,6 +1256,10 @@ for (const [id, ticket] of Object.entries(tickets)) {
       landed: info.landed === true,
     };
     if (pr.state === 'MERGED' && mergeShaOf(pr)) entry.epic_pr.merge_sha = mergeShaOf(pr);
+    if (pr.state === 'OPEN' && info.checks) {
+      entry.epic_pr.checks = info.checks;
+      if (info.head) entry.epic_pr.head = info.head;
+    }
   } else {
     delete entry.epic_pr;
   }

@@ -13,10 +13,7 @@ const { isDevelopmentArtifact } = require('./development-artifacts.cjs');
 //        CHANGES_REQUESTED.
 //   reviewers.cjs feedback   <pr> [--no-since-head]
 //        EVERYTHING a reviewer said SINCE THE LAST PUSH, in one call: unresolved
-//        threads + the bots' PR-level comments (CodeRabbit's summary/nitpick
-//        blocks, Copilot's remarks) + review verdicts + engagement. Threads alone
-//        miss the PR-level half, which is where CodeRabbit files most of its
-//        findings — a fixer working from `unresolved` only never saw them.
+//        threads + review verdicts.
 //        The window is the head commit's date, because a fixer on round 4 read
 //        rounds 1–3's already-addressed comments as live work. `--no-since-head`
 //        restores the whole history for a human who wants the record.
@@ -91,15 +88,6 @@ function ghJsonResult(args) {
   try { return { ok: true, value: JSON.parse(out) }; } catch { return { ok: false, value: null }; }
 }
 
-const CODERABBIT = 'coderabbitai';
-const REVIEW_MARKER = '@coderabbitai full review';
-
-const isCodeRabbit = (login) => String(login || '').toLowerCase().startsWith(CODERABBIT);
-const REVIEW_COMMAND_REPLY = /<!--\s*CodeRabbit review command invocation:\s*v\d+:[0-9a-f]+\s*-->/;
-// @contract: CodeRabbit's reply to a review command reports that command; it is never review feedback.
-const isReviewCommandReply = (login, body) => isCodeRabbit(login) && REVIEW_COMMAND_REPLY.test(String(body || ''));
-const isCopilot = (login) => String(login || '').toLowerCase().startsWith('copilot');
-
 function targetRepository(repo = REPO) {
   if (repo && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) return repo;
   const view = ghJson(['repo', 'view', '--json', 'owner,name'], null);
@@ -120,17 +108,13 @@ function isHumanHeadApproval(row, headSha, prAuthor) {
     && countedReviews([row]).length === 1 && login && login !== author);
 }
 
-// Timestamps, in one place: `prActivity` reduces rows to their newest date and
-// the verdict reduction below reduces them to the newest ROW. Same comparison,
-// two shapes, and it used to exist only inside the first.
 const at = (v) => (v ? Date.parse(v) : 0);
-const latest = (rows, pick) => rows.reduce((max, r) => Math.max(max, at(pick(r))), 0);
 
 // A verdict is the reviewer's LAST word. `changes_requested` used to be
 // `some(state === 'CHANGES_REQUESTED')` over EVERY historical review, so a
 // reviewer who later approved still read as blocking and the PR could never be
 // called settled. GitHub's own `reviewDecision` reduces to one state per author;
-// the bot verdicts this script aggregates have to be reduced the same way or the
+// the verdicts this script aggregates have to be reduced the same way or the
 // two disagree about the same PR.
 //
 // Only DECIDING states take part. A COMMENTED review is not an opinion about
@@ -214,29 +198,6 @@ function reviewFreshness(view, reviews, readable) {
 if (require.main !== module) {
   module.exports = { reviewFreshness, isHumanHeadApproval };
   return;
-}
-
-function prActivity(repo = OWNER_REPO) {
-  const host = repo === '{owner}/{repo}' ? [] : ['--hostname', 'github.com'];
-  const comments = ghJson(['api', `repos/${repo}/issues/${pr}/comments`, '--paginate', ...host], []);
-  const reviews = ghJson(['api', `repos/${repo}/pulls/${pr}/reviews`, '--paginate', ...host], []);
-
-  return {
-    comments,
-    reviews,
-    lastRequest: latest(
-      comments.filter((c) => String(c.body || '').includes(REVIEW_MARKER)),
-      (c) => c.created_at
-    ),
-    lastCodeRabbit: Math.max(
-      latest(comments.filter((c) => isCodeRabbit(c.user && c.user.login)), (c) => c.created_at),
-      latest(reviews.filter((r) => isCodeRabbit(r.user && r.user.login)), (r) => r.submitted_at)
-    ),
-    lastCopilot: Math.max(
-      latest(comments.filter((c) => isCopilot(c.user && c.user.login)), (c) => c.created_at),
-      latest(reviews.filter((r) => isCopilot(r.user && r.user.login)), (r) => r.submitted_at)
-    ),
-  };
 }
 
 function mutationOptions() {
@@ -605,8 +566,8 @@ if (cmd === 'unresolved') {
   // The review DECISION, not just the threads. A verdict lives on the review and
   // survives every thread being resolved, so "0 unresolved" and
   // CHANGES_REQUESTED coexist happily — measured on PR #645, which the board
-  // reported as `17/17, 0 threads` and planned to merge while CodeRabbit's
-  // CHANGES_REQUESTED still stood, unmoved by two later commits. `front.cjs` and
+  // reported as `17/17, 0 threads` and planned to merge while a
+  // CHANGES_REQUESTED verdict still stood, unmoved by two later commits. `front.cjs` and
   // `sentinel.cjs` both read this field and both refuse the merge; the command
   // the loop actually reads before deciding a PR is clean did not report it, so
   // the only thing that ever saw the verdict was the thing already refusing.
@@ -650,11 +611,6 @@ if (cmd === 'unresolved') {
 }
 
 // cmd === 'feedback' — the whole reviewer surface for one PR.
-// Bots do not put everything in resolvable threads: CodeRabbit posts its summary
-// and most nitpicks as PR-level issue comments, and a Copilot verdict lives on
-// the review, not on a thread. A fixer that only read `unresolved` silently
-// skipped them, which is how "green with 0 unresolved" coexisted with a page of
-// unaddressed review findings.
 const MAX_BODY = 6000;
 const MAX_ITEMS = 30;
 const clip = (body) => {
@@ -664,9 +620,7 @@ const clip = (body) => {
     : { body: s, body_truncated: false, body_length: s.length };
 };
 
-const issueComments = ghJson(['api', `repos/${OWNER_REPO}/issues/${pr}/comments`, '--paginate'], []);
 const reviews = ghJson(['api', `repos/${OWNER_REPO}/pulls/${pr}/reviews`, '--paginate'], []);
-const isBot = (login) => isCodeRabbit(login) || isCopilot(login);
 
 // WHEN the code under review last changed. Everything a reviewer said before
 // that was said about a different diff: a fixer on round 4 was handed rounds
@@ -694,19 +648,6 @@ function headCommitAt() {
 }
 const headAt = headCommitAt();
 
-const allBotComments = issueComments
-  .filter((c) => isBot(c.user && c.user.login))
-  // our own re-review asks are echoed back by nobody, but keep the filter honest
-  .filter((c) => !String(c.body || '').includes(REVIEW_MARKER))
-  .filter((c) => !isReviewCommandReply(c.user && c.user.login, c.body));
-const liveBotComments = headAt === null
-  ? allBotComments
-  : allBotComments.filter((c) => at(c.created_at) >= headAt);
-
-const botComments = liveBotComments
-  .slice(-MAX_ITEMS)
-  .map((c) => ({ author: c.user.login, created_at: c.created_at, url: c.html_url, ...clip(c.body) }));
-
 const verdicts = reviews
   .filter((r) => r.state && r.state !== 'PENDING')
   .slice(-MAX_ITEMS)
@@ -716,25 +657,12 @@ const verdicts = reviews
 // blocked because a reviewer had once said so.
 const current = currentVerdicts(verdicts);
 
-const activity = prActivity();
 console.log(JSON.stringify({
   ...threadReport,
   // The window itself, so a reader is never guessing whether they are looking at
   // the whole record or the live slice of it.
   since_head: headAt === null ? null : new Date(headAt).toISOString(),
-  bot_comments: botComments,
-  bot_comment_count: botComments.length,
-  // Dropping evidence silently is its own defect: say how much was left out.
-  bot_comments_before_head: allBotComments.length - liveBotComments.length,
   reviews: verdicts,
   current_reviews: current,
   changes_requested: current.some((v) => v.state === 'CHANGES_REQUESTED'),
-  engagement: {
-    coderabbit: { engaged: activity.lastCodeRabbit > 0, last_activity: activity.lastCodeRabbit ? new Date(activity.lastCodeRabbit).toISOString() : null },
-    copilot: { engaged: activity.lastCopilot > 0, last_activity: activity.lastCopilot ? new Date(activity.lastCopilot).toISOString() : null },
-    last_review_request: activity.lastRequest ? new Date(activity.lastRequest).toISOString() : null,
-    // "no unresolved threads" on a PR a bot never looked at is not a clean bill
-    // of health, and the sentinel has to be able to say which one it is.
-    awaiting_response: activity.lastRequest > Math.max(activity.lastCodeRabbit, activity.lastCopilot),
-  },
 }, null, 2));
