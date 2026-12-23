@@ -1147,6 +1147,9 @@ test('legacy publication settles an unsettled pre-upgrade review claim as retire
   const refusal = { code: 'EFFECT_HELD', message: /only a retired legacy review request/ };
   assert.throws(() => f.stage(id, 'legacy-publish-review', (_claim, authority) => authority.settle({ retired: true }, 'not_applied')), refusal);
   assert.throws(() => f.stage(id, 'legacy-publish-review', (_claim, authority) =>
+    authority.settle('{"observed":false,"retired":true}', 'not_applied')), refusal);
+  assert.equal(f.review(id).status === 'settled', false);
+  assert.throws(() => f.stage(id, 'legacy-publish-review', (_claim, authority) =>
     authority.settle({ retired: true, observed: false }, 'applied-elsewhere')), refusal);
   assert.throws(() => f.stage(f.claim().intent_id, 'legacy-publish', (claim, authority) =>
     authority.settle(claim.settlement.evidence, 'not_applied')), refusal);

@@ -1994,7 +1994,7 @@ function createRunController(options = {}) {
           },
           settle(evidence, disposition = 'applied') {
             if (disposition !== 'applied' && !(action === LEGACY_PUBLICATION_REVIEW && disposition === 'not_applied'
-                && digest(evidence) === digest({ retired: true, observed: false }))) {
+                && object(evidence) && stable(evidence) === stable({ retired: true, observed: false }))) {
               refuse('EFFECT_HELD', 'only a retired legacy review request may settle as not applied');
             }
             Object.assign(claim, { status: 'settled', settlement: { disposition, evidence: checkpointData(evidence) } });
