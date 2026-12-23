@@ -5,9 +5,6 @@ const { isDevelopmentArtifact } = require('./development-artifacts.cjs');
 
 // Reviewer plumbing for the babysit loop.
 //
-//   reviewers.cjs reinit     <pr> [--json] [--force]
-//        re-initialize the bot reviewers after a push: CodeRabbit full re-review
-//        + re-request Copilot. Idempotent by design (see below).
 //   reviewers.cjs unresolved <pr>
 //        print unresolved review threads as JSON (input for the review-fix agent),
 //        plus `review_decision` and a `clean` verdict. A review VERDICT outlives
@@ -23,20 +20,7 @@ const { isDevelopmentArtifact } = require('./development-artifacts.cjs');
 //        The window is the head commit's date, because a fixer on round 4 read
 //        rounds 1–3's already-addressed comments as live work. `--no-since-head`
 //        restores the whole history for a human who wants the record.
-//   reviewers.cjs status     <pr> [--json]
-//        which bot reviewers have ACTUALLY engaged on this PR, plus the review
-//        verdicts BOTH ways — the raw history and the current one-per-reviewer
-//        reduction — so the difference between "it said" and "it says" is visible
-//
-// Copilot does not re-review a push on its own — it must be re-requested.
-// A missing/disabled reviewer is a warning, not a failure, but the warning now
-// carries the real API error: the previous blanket "reviewer unavailable on this
-// repo" masked payload bugs indistinguishably from a repo without Copilot.
-//
-// CodeRabbit re-review is requested by posting a comment, and the babysit loop
-// calls reinit after EVERY push — which turned into an unbounded comment stream
-// on repos where CodeRabbit is not installed at all. So reinit only asks again
-// once the bot has actually responded to the previous ask (`--force` overrides).
+// @invariant: no verb here requests a reviewer; the script only reads and answers.
 
 const { execFileSync } = require('child_process');
 const reviewSignatures = require('./review-signature.cjs');
@@ -46,12 +30,11 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const pr = Number(argv[1]);
 const asJson = argv.includes('--json');
-const force = argv.includes('--force');
 
 // A PR NUMBER means nothing without a repo, and this script resolves the repo
 // from the current directory. In a multi-repo phase that is a live hazard: run it
-// from the wrong checkout and `reinit` posts "@coderabbitai full review" on some
-// unrelated PR that happens to share the number. `--repo owner/name` pins it.
+// from the wrong checkout and a write lands on some unrelated PR that happens to
+// share the number. `--repo owner/name` pins it.
 const repoIdx = argv.indexOf('--repo');
 const REPO = repoIdx === -1 ? null : String(argv[repoIdx + 1] || '');
 if (repoIdx !== -1 && !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(REPO)) {
@@ -74,13 +57,12 @@ const OWNER_REPO = REPO || '{owner}/{repo}';
 // a human reading the record rather than a round servicing it.
 const sinceHead = !argv.includes('--no-since-head');
 
-if (require.main === module && (!['reinit', 'request', 'comment', 'reply', 'unresolved', 'status', 'feedback', 'resolve'].includes(cmd) || !Number.isInteger(pr) || pr <= 0)) {
-  console.error('usage: reviewers.cjs <reinit|unresolved|feedback|status> <pr> [--json] [--repo owner/name]\n' +
-                '       reviewers.cjs request <pr> --reviewer <login>\n' +
+if (require.main === module && (!['comment', 'reply', 'unresolved', 'feedback', 'resolve'].includes(cmd) || !Number.isInteger(pr) || pr <= 0)) {
+  console.error('usage: reviewers.cjs <unresolved|feedback> <pr> [--json] [--repo owner/name]\n' +
                 '       reviewers.cjs comment <pr> --body <text>\n' +
                 '       reviewers.cjs reply <pr> --comment <id> --body <text>\n' +
                 '       reviewers.cjs resolve <pr> <threadId> [<threadId> ...]\n' +
-                '       Protected writes require --graph <path> and --duty <selector> or a bound publish reinit.');
+                '       Protected writes require --graph <path> and --duty <selector>.');
   process.exit(2);
 }
 
@@ -111,7 +93,6 @@ function ghJsonResult(args) {
 }
 
 const CODERABBIT = 'coderabbitai';
-const COPILOT_BOT = 'copilot-pull-request-reviewer[bot]';
 const REVIEW_MARKER = '@coderabbitai full review';
 
 const isCodeRabbit = (login) => String(login || '').toLowerCase().startsWith(CODERABBIT);
@@ -242,7 +223,7 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
   const ignored = staleBotOnly && (humanOnHead || branchRequiresNoReview(view.baseRefName, target));
   const fresh = validReviews && Boolean(headSha) && (stale.length === 0 && onHead.length > 0 || ignored);
   const reason = ignored ? 'stale-bot-ignored' : fresh ? null : 'the APPROVED review is not bound to the current head commit';
-  const remedy = fresh ? null : `reviewers.cjs reinit ${view.number || pr} --force`;
+  const remedy = null;
   return {
     fresh, reason, stale_authors: stale.map((row) => row.author), remedy,
     stale_bot_only: staleBotOnly,
@@ -266,7 +247,7 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
 
 // @contract: importing these probes must never run the reviewers CLI or contact GitHub.
 if (require.main !== module) {
-  module.exports = { reviewFreshness, branchRequiresNoReview, effectiveBotPolicy, isHumanHeadApproval, observeReviewRequest };
+  module.exports = { reviewFreshness, branchRequiresNoReview, effectiveBotPolicy, isHumanHeadApproval };
   return;
 }
 
@@ -293,93 +274,10 @@ function prActivity(repo = OWNER_REPO) {
   };
 }
 
-function report(result) {
-  if (asJson) {
-    const { lines, ...data } = result;
-    console.log(JSON.stringify(data, null, 2));
-    return;
-  }
-  for (const line of result.lines) console.log(line);
-}
-
-if (cmd === 'status') {
-  const a = prActivity();
-  // BOTH views of the verdicts, because the difference is the thing a human
-  // came here to see: "CodeRabbit requested changes" and "CodeRabbit currently
-  // approves" are both true of the same PR, and only one of them decides
-  // anything. The raw list is the evidence; the reduction is the answer.
-  const raw = a.reviews.filter((r) => r.state && r.state !== 'PENDING').map(verdictRow);
-  const current = currentVerdicts(raw);
-  const say = (rows) => (rows.length ? rows.map((v) => `${v.author} ${v.state}`).join(', ') : 'none');
-  const result = {
-    pr,
-    coderabbit: { engaged: a.lastCodeRabbit > 0, last_activity: a.lastCodeRabbit ? new Date(a.lastCodeRabbit).toISOString() : null },
-    copilot: { engaged: a.lastCopilot > 0, last_activity: a.lastCopilot ? new Date(a.lastCopilot).toISOString() : null },
-    last_review_request: a.lastRequest ? new Date(a.lastRequest).toISOString() : null,
-    reviews_raw: raw,
-    current_reviews: current,
-    changes_requested: current.some((v) => v.state === 'CHANGES_REQUESTED'),
-    lines: [
-      `PR #${pr}: CodeRabbit ${a.lastCodeRabbit ? 'engaged' : 'NEVER responded'}, Copilot ${a.lastCopilot ? 'engaged' : 'NEVER responded'}`,
-      `  reviews (every one, oldest first): ${say(raw)}`,
-      `  reviews (current, one per reviewer): ${say(current)}`
-        + ` → changes_requested: ${current.some((v) => v.state === 'CHANGES_REQUESTED')}`,
-    ],
-  };
-  report(result);
-  process.exit(0);
-}
-
-function legacyReinit(repo, repoArgs, write) {
-  const changedFiles = ghJson(['pr', 'view', String(pr), ...repoArgs, '--json', 'files'], null);
-  if (changedFiles && Array.isArray(changedFiles.files) && changedFiles.files.length
-      && changedFiles.files.every(file => isDevelopmentArtifact(file.path))) {
-    report({ pr, coderabbit: { requested: false }, copilot: { requested: false },
-      lines: ['Development artifacts are excluded from review requests.'] });
-    return;
-  }
-  const a = prActivity(repo);
-  const lines = [];
-  const result = { pr, coderabbit: {}, copilot: {}, lines };
-
-  // Ask CodeRabbit again only when it responded to the previous ask (or we have
-  // never asked). Otherwise the ask is still outstanding and repeating it just
-  // adds noise — on a repo without CodeRabbit, forever.
-  const shouldAsk = force || a.lastRequest === 0 || a.lastCodeRabbit > a.lastRequest;
-  if (shouldAsk) {
-    // tolerated: a repo that rejects PR comments must not abort the babysit round
-    const posted = write(['pr', 'comment', String(pr), ...repoArgs, '--body', REVIEW_MARKER]);
-    if (typeof posted === 'string') {
-      result.coderabbit = { requested: true, reason: force ? 'forced' : a.lastRequest === 0 ? 'first request' : 'bot responded to the previous request' };
-      lines.push(`PR #${pr}: requested CodeRabbit full review`);
-    } else {
-      result.coderabbit = { requested: false, error: posted.error };
-      lines.push(`PR #${pr}: CodeRabbit request FAILED — ${posted.error}`);
-    }
-  } else {
-    result.coderabbit = { requested: false, reason: 'a previous request is still unanswered — not repeating it (use --force to override)' };
-    lines.push(`PR #${pr}: CodeRabbit request skipped — the previous one is still unanswered${a.lastCodeRabbit === 0 ? ' (CodeRabbit has never responded on this PR — is it installed?)' : ''}`);
-  }
-
-  const copilot = write(['api', '-X', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`,
-    '-f', `reviewers[]=${COPILOT_BOT}`, '--hostname', 'github.com']);
-  if (typeof copilot === 'string') {
-    result.copilot = { requested: true };
-    lines.push(`PR #${pr}: re-requested Copilot review`);
-  } else {
-    result.copilot = { requested: false, error: copilot.error };
-    lines.push(`PR #${pr}: Copilot re-request FAILED — ${copilot.error}`);
-    lines.push('  (if this repo has no Copilot code review enabled that is expected; otherwise the payload/permissions need attention — it is NOT silently fine)');
-  }
-
-  report(result);
-  return;
-}
-
 function mutationOptions() {
   const values = { threads: [] };
-  const expected = new Set(['--repo', '--graph', '--ticket', '--duty', '--effect', '--reviewer', '--comment', '--body',
-    '--json', '--force', '--observe']);
+  const expected = new Set(['--repo', '--graph', '--ticket', '--duty', '--effect', '--comment', '--body',
+    '--json', '--observe']);
   for (let i = 2; i < argv.length; i++) {
     const key = argv[i];
     if (cmd === 'resolve' && !key.startsWith('--') && /^[A-Za-z0-9_+/=-]+$/.test(key)) {
@@ -387,7 +285,7 @@ function mutationOptions() {
       continue;
     }
     if (!expected.delete(key)) throw new Error('an unsupported or repeated reviewer option was supplied');
-    if (['--json', '--force', '--observe'].includes(key)) values[key.slice(2)] = true;
+    if (['--json', '--observe'].includes(key)) values[key.slice(2)] = true;
     else {
       const value = argv[++i];
       if (!value || key !== '--body' && value.startsWith('--')) throw new Error(`${key} requires a value`);
@@ -396,12 +294,9 @@ function mutationOptions() {
   }
   if (values.effect && values.duty || (values.effect || values.duty) && !values.graph
       || values.effect && !values.effect.startsWith('publish-')
-        && !(cmd === 'reinit' && values.force && !values.observe && /^review-[a-f0-9]{64}$/.test(values.effect))
-        && !/^legacy-publish-(?:review-)?[a-f0-9]{64}$/.test(values.effect)
       || values.duty && !/^duty-[a-f0-9-]{36}$/.test(values.duty)
       || values.observe && !values.effect) throw new Error('reviewer effect and duty selectors require their explicit bound graph');
   if (cmd === 'resolve' && (!values.threads.length || new Set(values.threads).size !== values.threads.length)
-      || cmd === 'request' && !/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(values.reviewer || '')
       || cmd === 'reply' && !/^[1-9]\d*$/.test(values.comment || '')
       || ['comment', 'reply'].includes(cmd) && (!values.body?.trim() || Buffer.byteLength(values.body) > 32768
         || values.body.includes('<!-- shipyard-review:'))) throw new Error('the reviewer action has invalid or incomplete inputs');
@@ -425,109 +320,18 @@ function targetedComment(comments, body, { marker }, parent = null, strict = fal
   return matches.length ? { comment_id: matches[0].id } : null;
 }
 
-function requestedReviewer(requested, login, strict = false) {
-  if (!Array.isArray(requested?.users) || requested.users.some(row => typeof row?.login !== 'string')) {
-    throw new Error('the current requested reviewers are unreadable');
-  }
-  const matches = requested.users.filter(row => row.login.toLowerCase() === login.toLowerCase());
-  if (strict && matches.length > 1) throw new Error('the current requested reviewer is ambiguous');
-  return matches.length ? { requested: login } : null;
-}
-
-function exactHeadReviewIds(reviews, login, head, strict) {
-  const { validOid } = require('./ticket-pr-match.cjs');
-  return reviews.filter(row => row?.user?.login?.toLowerCase() === login.toLowerCase()).filter(row => {
-    const validId = Number.isSafeInteger(row.id) && row.id > 0;
-    if (strict && (!validId || !validOid(row.commit_id))) throw new Error('the reviewer history is unreadable');
-    return validId && row.commit_id === head;
-  }).map(row => row.id);
-}
-
-function newReviewReceipt(ids, before, strict = false) {
-  const added = ids.filter(id => !before.includes(id));
-  if (strict && added.length > 1) throw new Error('the exact-head review receipt is ambiguous');
-  return added.length ? { review_id: added[0] } : null;
-}
-
-function reviewerActionDigest(cmd, { repo, number, head, base, baseOid }, { threads, reviewer, comment, body }, force) {
+function reviewerActionDigest(cmd, { repo, number, head, base, baseOid }, { threads, comment, body }) {
   const { digest } = require('./run-controller.cjs');
-  return digest([cmd, repo.toLowerCase(), number, head, base, baseOid, threads, reviewer ?? null, comment ?? null,
-    body ?? null, force]);
-}
-
-async function observeReviewRequest({ subject, review }, read) {
-  const { checkPullRequest } = require('./deliver-dispatch.cjs');
-  const { repo, number, head, base, baseOid } = subject;
-  const pull = `repos/${repo}/pulls/${number}`;
-  const issue = `repos/${repo}/issues/${number}`;
-  const exact = async () => {
-    const remote = await read(['api', pull]);
-    if (remote?.number !== number || remote.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) {
-      throw new Error('the reviewer observation returned another PR identity');
-    }
-    checkPullRequest(remote, subject);
-  };
-  const history = review === undefined ? {} : review?.steps;
-  if (review !== undefined && (review?.digest !== reviewerActionDigest('reinit', subject, { threads: [] }, true)
-    || !history || typeof history !== 'object' || Array.isArray(history)
-    || Object.keys(history).some(key => !['coderabbit', 'request'].includes(key)))) {
-    throw new Error('the retained reviewer action is unreadable or describes another revision');
-  }
-  await exact();
-  const steps = {};
-  const reviewers = [];
-  const completed = [];
-  for (const [key, step] of Object.entries(history)) {
-    if (step?.done === true && step.result === false) {
-      steps[key] = null;
-      completed.push(key);
-      continue;
-    }
-    const baseline = step?.before;
-    if (!/^<!-- shipyard-review:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12} -->$/.test(step?.marker || '')
-        || step.submitted && step.tracked !== true
-        || (key === 'coderabbit' ? !Number.isFinite(baseline?.lastRequest) || !Number.isFinite(baseline?.lastBot)
-          : !Array.isArray(baseline) || baseline.some(id => !Number.isSafeInteger(id) || id < 1))) {
-      throw new Error('the retained reviewer marker, submission or baseline is unreadable');
-    }
-    let observation;
-    if (key === 'coderabbit') {
-      const comments = reviewPages(await read(['api', `${issue}/comments`, '--paginate', '--slurp']));
-      if (comments.some(row => typeof row?.body !== 'string' || !Number.isSafeInteger(row.id) || row.id < 1)
-          || new Set(comments.map(row => row.id)).size !== comments.length) {
-        throw new Error('the reviewer comment inventory is unreadable or ambiguous');
-      }
-      observation = targetedComment(comments, REVIEW_MARKER, step, null, true);
-    } else {
-      observation = requestedReviewer(await read(['api', `${pull}/requested_reviewers`]), COPILOT_BOT, true);
-      if (!observation) {
-        const reviews = reviewPages(await read(['api', `${pull}/reviews`, '--paginate', '--slurp']));
-        if (reviews.some(row => typeof row?.user?.login !== 'string')) {
-          throw new Error('the reviewer history is unreadable');
-        }
-        observation = newReviewReceipt(exactHeadReviewIds(reviews, COPILOT_BOT, head, true), baseline, true);
-      }
-    }
-    if (step.done && step.result && (!observation
-        || key === 'coderabbit' && observation.comment_id !== step.observation?.comment_id)) {
-      throw new Error('the retained reviewer result disagrees with the live readback');
-    }
-    steps[key] = observation;
-    if (observation) {
-      reviewers.push(key === 'coderabbit' ? CODERABBIT : 'copilot');
-      completed.push(key);
-    }
-  }
-  await exact();
-  return { repo, pr: number, head, base, base_oid: baseOid, reviewers, steps, complete: completed.length === 2 };
+  return digest([cmd, repo.toLowerCase(), number, head, base, baseOid, threads, comment ?? null,
+    body ?? null]);
 }
 
 function reviewerEffects(options) {
   const fs = require('node:fs');
   const path = require('node:path');
-  const { bindEpic, createRunController, runEffectCommand, effectProcessPresent, digest } = require('./run-controller.cjs');
+  const { createRunController, runEffectCommand, effectProcessPresent, digest } = require('./run-controller.cjs');
   const { timeoutFromEnv } = require('./command-runner.cjs');
-  const { bindingReference, loadTicket, phaseNumber, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
+  const { bindingReference, livePullRequest, checkPullRequest } = require('./deliver-dispatch.cjs');
   const crypto = require('node:crypto');
   const env = { ...process.env, GH_HOST: 'github.com' };
   const repo = targetRepository();
@@ -543,61 +347,19 @@ function reviewerEffects(options) {
   checkPullRequest(live, subject);
   const controller = createRunController();
   const lookup = (remote, publication) => controller.lookupReviewerTarget({ ...subject, title: remote.title, body: remote.body }, publication);
-  let publicationMarker;
-  const reload = () => {
-    const remote = checkPullRequest(livePullRequest(raw, repo, pr), subject);
-    if (publicationMarker) {
-      if ((remote.body || '').split('\n').filter(line => line === publicationMarker).length !== 1) {
-        throw new Error('reviewer reinit no longer identifies the reserved publication');
-      }
-      if (lookup(remote, { owner, id }).status !== 'legacy') {
-        throw new Error('the legacy reviewer target is protected or held by another intent');
-      }
-    }
-    return remote;
-  };
+  const reload = () => checkPullRequest(livePullRequest(raw, repo, pr), subject);
   let owner, kind, id = options.effect || options.duty, runner, graphDir, reference;
-  const legacyPublication = options.effect?.startsWith('legacy-publish-');
-  const legacyRecovery = legacyPublication && id.startsWith('legacy-publish-review-');
-  const selected = legacyPublication ? null : lookup(live);
-  let publicationTicket;
-  if (legacyPublication) {
-    if (cmd !== 'reinit' || force || !/^T-\d+-\d+$/.test(options.ticket || '')) {
-      throw new Error('the legacy reviewer effect requires its exact publication grant');
-    }
-    kind = legacyRecovery ? 'legacy-publish-review' : 'legacy-publish';
-    graphDir = fs.realpathSync(options.graph);
-    const { row } = loadTicket(graphDir, options.ticket);
-    owner = bindEpic({ graphDir, phase: phaseNumber(row.phase), membership: [options.ticket] });
-    controller.withEffectRunner(owner, id, kind, null, claim => {
-      const { details } = claim.operation;
-      const progress = claim.progress;
-      if (progress?.reinit !== 'running' || progress.pr !== pr || progress.head !== subject.head || progress.ledger !== true
-          || details.ticket !== options.ticket || details.worktree !== fs.realpathSync(process.cwd())
-          || details.repository !== `github:${repo.toLowerCase()}` || details.branch !== subject.branch
-          || details.base !== subject.base || details.base_oid !== subject.baseOid || !details.marker
-          || !claim.resources.some(item => item.repository === details.repository && item.kind === 'pr' && item.value === pr)) {
-        throw new Error('the legacy publish reservation does not grant reviewer reinit on this head');
-      }
-      publicationMarker = details.marker;
-    }, { child: true });
-    reload();
-    publicationTicket = options.ticket;
-  } else if (selected.status !== 'legacy' || id) {
+  const selected = lookup(live);
+  if (selected.status !== 'legacy' || id) {
     if (selected.status !== 'protected') throw new Error('the reviewer effect has no unambiguous protected PR owner');
-    reference = !id && cmd === 'reinit' && !env.SHIPYARD_EPIC_BINDING
-      ? controller.sentinelReviewBinding(subject)
-      : bindingReference({}, env);
+    reference = bindingReference({}, env);
     graphDir = options.graph ? fs.realpathSync(options.graph) : selected.protection.identity.graph_dir;
     if (graphDir !== selected.protection.identity.graph_dir) throw new Error('the reviewer graph differs from the protected PR owner');
     owner = controller.attachEpic(graphDir, reference, { publication: true });
-    if (!id && cmd === 'reinit') id = 'review-' + digest([repo.toLowerCase(), pr, subject.head]);
     if (!id) throw new Error('a protected reviewer mutation requires its current member duty');
     const reservation = controller.reviewerReservation(owner, { ...subject, id, action: cmd });
     kind = reservation.kind;
-    if (!options.effect && !options.duty && kind !== 'review-rerequest') {
-      throw new Error('an unbound reviewer command cannot use another protected effect');
-    }
+    if (!options.effect && !options.duty) throw new Error('an unbound reviewer command cannot use another protected effect');
     if (options.ticket && reservation.claim.operation.details.ticket !== options.ticket) {
       const state = require('./run-store.cjs').createGraphRunStore(graphDir).read();
       const epic = state.epics[require('./run-store.cjs').epicKey(reference)];
@@ -605,20 +367,10 @@ function reviewerEffects(options) {
         throw new Error('the requested ticket differs from the reviewer duty');
       }
     }
-    if (kind === 'ticket-publish') publicationTicket = reservation.claim.operation.details.ticket;
     env.SHIPYARD_EPIC_BINDING = JSON.stringify(reference);
   }
-  if (publicationTicket) {
-    const ledger = require('./pr-ledger.cjs').readLedger(graphDir).entries[publicationTicket];
-    if (ledger?.number !== pr || ledger.head !== subject.branch || ledger.repo?.toLowerCase() !== repo.toLowerCase()) {
-      throw new Error('reviewer reinit has no exact committed publication ledger');
-    }
-  }
-  const actionDigest = reviewerActionDigest(cmd, subject, options, force);
+  const actionDigest = reviewerActionDigest(cmd, subject, options);
   const legacy = { digest: actionDigest, steps: {} };
-  const child = kind === 'ticket-publish' || legacyPublication;
-  const sentinel = kind === 'review-rerequest';
-  const singleAction = child || sentinel;
   const review = (callback, mutate = false) => {
     if (!owner) {
       if (mutate && lookup(reload()).status !== 'legacy') {
@@ -627,36 +379,34 @@ function reviewerEffects(options) {
       return callback(legacy, { mode: 'active' });
     }
     const change = (claim, context) => {
-      if (sentinel && claim.review_helper_group !== process.ppid) throw new Error('the Sentinel review submitter changed');
       const writable = context.mode === 'active' && !options.observe
-        && (claim.epoch === context.epoch || child && claim.epoch < context.epoch);
+        && claim.epoch === context.epoch;
       if (mutate && !writable) {
         throw new Error('the current reviewer authority can only reconcile observations');
       }
       const previous = claim.progress?.review;
-      let entry = singleAction || previous?.digest === actionDigest ? previous : claim.progress?.review_actions?.[actionDigest];
+      let entry = previous?.digest === actionDigest ? previous : claim.progress?.review_actions?.[actionDigest];
       if (claim.status !== 'linked' && !entry?.complete) throw new Error('the reviewer effect is no longer linked');
       if (!entry) {
         entry = { digest: actionDigest, steps: {} };
-        if (writable || legacyPublication) {
+        if (writable) {
           claim.progress ??= {};
-          if (singleAction) claim.progress.review = entry;
-          else (claim.progress.review_actions ??= {})[actionDigest] = entry;
+          (claim.progress.review_actions ??= {})[actionDigest] = entry;
         }
       }
       if (entry.digest !== actionDigest) throw new Error('the reviewer selector was already bound to another action or input');
       return callback(entry, { writable });
     };
-    if (!child && !runner) {
+    if (!runner) {
       return controller.stagedEffect(owner, id, kind, (claim, context) => {
         if (claim.status !== 'settled') throw new Error('a reviewer action needs a live effect runner');
         return change(claim, context);
       });
     }
-    return controller.withEffectRunner(owner, id, kind, runner, change, { mutate, child });
+    return controller.withEffectRunner(owner, id, kind, runner, change, { mutate });
   };
   const submit = args => {
-    if (!owner || child) {
+    if (!owner) {
       review(() => {}, true);
       return raw('gh', args);
     }
@@ -674,9 +424,6 @@ function reviewerEffects(options) {
   const pages = endpoint => reviewPages(api(['api', endpoint, '--paginate', '--slurp']));
   const issueComments = () => {
     const comments = pages(`repos/${repo}/issues/${pr}/comments`);
-    if (legacyPublication && comments.some(row => typeof row?.body !== 'string' || !Number.isSafeInteger(row.id) || row.id < 1)) {
-      throw new Error('complete publication reviewer comments are unreadable');
-    }
     return comments;
   };
   const prComments = () => pages(`repos/${repo}/pulls/${pr}/comments`);
@@ -719,7 +466,7 @@ function reviewerEffects(options) {
           response = await submit(submitArgs(pending));
         } catch (error) {
           const message = error.stderr?.toString().trim() || error.message;
-          const refusal = legacyPublication ? /\(HTTP 422\)/ : /\(HTTP (?:403|404|422)\)/;
+          const refusal = /\(HTTP (?:403|404|422)\)/;
           if (!optional || error.code === 'ETIMEDOUT' || error.signal || error.quiescent === false
               || !refusal.test(message)) throw error;
           observation = observe(pending);
@@ -743,36 +490,6 @@ function reviewerEffects(options) {
     review(entry => { entry.steps[key] = { ...pending, done: true, result: true, observation }; });
     return true;
   }
-  async function requestReviewer(login, optional = false) {
-    const reviewed = () => exactHeadReviewIds(prReviews(), login, subject.head, legacyPublication);
-    const requested = () => api(['api', `repos/${repo}/pulls/${pr}/requested_reviewers`]);
-    const requestedReview = () => requestedReviewer(requested(), login);
-    const optionalPublication = legacyPublication && optional && login === COPILOT_BOT;
-    return stage('request', {
-      optional,
-      ...(optionalPublication && { observeNonAcceptance(response, { before }) {
-        const post = JSON.parse(response);
-        const excludesCopilot = rows => Array.isArray(rows)
-          && rows.every(row => typeof row?.login === 'string' && /^[a-z0-9_.-]+(?:\[bot\])?$/i.test(row.login)
-            && !isCopilot(row.login));
-        if (post?.number !== pr || post.base?.repo?.full_name?.toLowerCase() !== repo.toLowerCase()
-            || !excludesCopilot(post.requested_reviewers)) return null;
-        checkPullRequest(post, subject);
-        reload();
-        if (!excludesCopilot(requested()?.users)) return null;
-        const reviews = prReviews();
-        if (reviews.some(row => typeof row?.user?.login !== 'string' || !row.user.login.trim())
-            || newReviewReceipt(exactHeadReviewIds(reviews, login, subject.head, true), before, true)) return null;
-        reload();
-        return { source: 'exact-post-and-readback', repo, pr, head: subject.head, base_oid: subject.baseOid };
-      } }),
-      baseline: reviewed,
-      observeExisting: before => legacyPublication
-        ? requestedReview() || (legacyRecovery && before.length ? { review_id: before[0] } : null) : null,
-      observe: ({ before }) => requestedReview() || newReviewReceipt(reviewed(), before),
-      submitArgs: () => ['api', '--method', 'POST', `repos/${repo}/pulls/${pr}/requested_reviewers`, '-f', `reviewers[]=${login}`],
-    });
-  }
   function loadThread(id) {
     const query = 'query($id:ID!){node(id:$id){... on PullRequestReviewThread{id isResolved pullRequest{number headRefOid repository{nameWithOwner}}}}}';
     const result = api(['api', 'graphql', '-f', `query=${query}`, '-f', `id=${id}`]);
@@ -786,44 +503,6 @@ function reviewerEffects(options) {
   }
   async function execute() {
     review(() => {});
-    if (cmd === 'reinit') {
-      const files = pages(`repos/${repo}/pulls/${pr}/files`);
-      if (files.length && files.every(file => typeof file.filename === 'string' && isDevelopmentArtifact(file.filename))) {
-        return { pr, coderabbit: { requested: false }, copilot: { requested: false }, lines: ['Development artifacts are excluded from review requests.'] };
-      }
-      const codeRabbit = await stage('coderabbit', {
-        optional: !legacyPublication,
-        baseline: () => {
-          const comments = issueComments();
-          const requests = comments.filter(comment => comment.body?.includes(REVIEW_MARKER));
-          return {
-            lastRequest: latest(requests, row => row.created_at),
-            lastBot: Math.max(latest(comments.filter(row => isCodeRabbit(row.user?.login)), row => row.created_at),
-              latest(prReviews().filter(row => isCodeRabbit(row.user?.login)), row => row.submitted_at)),
-            ...(legacyPublication && { existing: requests.filter(row => {
-              const [request, blank, marker, ...extra] = row.body.split('\n');
-              return request === REVIEW_MARKER && (blank === undefined || blank === '' && !extra.length
-                && /^<!-- shipyard-review:[a-f0-9-]{36} -->$/.test(marker));
-            }) }),
-          };
-        },
-        observeExisting: ({ lastBot, existing }) => {
-          const comment = existing?.find(row => legacyRecovery || Date.parse(row.created_at) >= lastBot);
-          return comment ? { comment_id: comment.id } : null;
-        },
-        skip: ({ lastRequest, lastBot }) => !legacyPublication && !force && lastRequest > 0 && lastBot <= lastRequest,
-        observe: record => targetedComment(issueComments(), REVIEW_MARKER, record),
-        submitArgs: ({ marker }) => ['pr', 'comment', String(pr), ...repoArgs, '--body', `${REVIEW_MARKER}\n\n${marker}`],
-      });
-      const copilot = await requestReviewer(COPILOT_BOT, true);
-      const errors = review(entry => ({ coderabbit: entry.steps.coderabbit?.error, copilot: entry.steps.request?.error }));
-      const summary = (name, success, error) => `PR #${pr}: ${name} request ${error || (success ? 'verified' : 'skipped or pending')}`;
-      return { pr, coderabbit: { requested: codeRabbit === true, ...(errors.coderabbit ? { error: errors.coderabbit } : {}) },
-        copilot: { requested: copilot === true, ...(errors.copilot ? { error: errors.copilot } : {}) },
-        pending: codeRabbit === null || copilot === null,
-        lines: [summary('CodeRabbit', codeRabbit, errors.coderabbit), summary('Copilot', copilot, errors.copilot)] };
-    }
-    if (cmd === 'request') return { pr, pending: await requestReviewer(options.reviewer) === null };
     if (cmd === 'resolve') {
       for (const id of options.threads) loadThread(id);
       let resolved = 0;
@@ -850,16 +529,8 @@ function reviewerEffects(options) {
     return { pr, pending: sent === null };
   }
   return async () => {
-    if (owner && !child) ({ runner } = controller.acquireEffectRunner(owner, id, kind));
+    if (owner) ({ runner } = controller.acquireEffectRunner(owner, id, kind));
     try {
-      if (!owner && cmd === 'reinit') {
-        legacyReinit(repo, repoArgs, args => {
-          reload();
-          review(() => {}, true);
-          return gh(args, { tolerate: true });
-        });
-        return null;
-      }
       const retained = review(entry => entry.complete ? structuredClone(entry.result) : null);
       if (retained) return retained;
       const result = await execute();
@@ -875,11 +546,10 @@ function reviewerEffects(options) {
   };
 }
 
-if (['reinit', 'request', 'comment', 'reply', 'resolve'].includes(cmd)) {
+if (['comment', 'reply', 'resolve'].includes(cmd)) {
   Promise.resolve().then(() => reviewerEffects(mutationOptions())()).then(result => {
     if (!result) return;
-    if (cmd === 'reinit') report(result);
-    else console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify(result, null, 2));
   }).catch(error => {
     const detail = error.code === 'ETIMEDOUT' ? error.message : error.stderr?.toString().trim() || error.message;
     console.error(`reviewers: ${detail}`);

@@ -608,3 +608,40 @@ test('merge handoff deduplicates PR mutations across checkouts and origin spelli
   assert.throws(() => bindEffectTarget({ worktree, ticket: 'T-55-01', branch: 'ticket/one', ref: 'refs/heads/other' }),
     { code: 'EFFECT_TARGET_UNKNOWN' });
 });
+
+test('the controller holds no review-request predecessor, continuation or bot-name literal', () => {
+  const source = fs.readFileSync(controllerScript, 'utf8');
+  for (const word of ['reviewPredecessor', 'reviewRequestCanContinue', 'sentinelReviewBinding', 'registerSentinelReviewRunner']) {
+    assert.equal(source.includes(word), false, word);
+  }
+  assert.equal(/coderabbit/i.test(source), false);
+  const exported = require(controllerScript);
+  assert.equal(exported.reviewRequestCanContinue, undefined);
+  assert.match(exported.reviewRequestIntent('Acme/Demo', 7, 'abc'), /^review-[0-9a-f]+$/);
+  assert.equal(exported.reviewRequestIntent('Acme/Demo', 7, 'abc'), exported.reviewRequestIntent('acme/demo', 7, 'abc'));
+  assert.notEqual(exported.reviewRequestIntent('acme/demo', 7, 'abc'), exported.reviewRequestIntent('acme/demo', 7, 'abc', 'prior'));
+});
+
+test('a review-request reservation is refused every reviewer action and settles as not_applied', (t) => {
+  const { dirs } = epicFixture(t, [[['T-55-01', 'ticket/one']]]);
+  const evidence = { retired: true, observed: false };
+  const ctl = createRunController({ now: () => 1000,
+    observeEffect: () => ({ disposition: 'not_applied', evidence, owner_quiescent: true }) });
+  const epic = ctl.beginEpic(bindEpic({ graphDir: dirs[0], phase: 55 }));
+  const { bindRemotePrTarget, reviewRequestIntent } = require(controllerScript);
+  const head = 'a'.repeat(40), base = 'b'.repeat(40);
+  for (const action of ['review-rerequest', 'ticket-publish']) {
+    const id = action === 'review-rerequest' ? reviewRequestIntent('shipyard/example', 7, head) : 'publish-' + action;
+    const target = bindRemotePrTarget({ repo: 'shipyard/example', number: 7, ticket: 'T-55-01', branch: 'ticket/one' });
+    assert.equal(ctl.reserveEffect(epic.binding, { intentId: id, target, action, head, base: 'main' }).created, true);
+    for (const reviewerAction of ['review-fix', 'finalize', 'comment']) {
+      assert.throws(() => ctl.reviewerReservation(epic.binding, { id, action: reviewerAction, repo: 'shipyard/example', number: 7,
+        branch: 'ticket/one', head, base: 'main', baseOid: base }), { code: 'EFFECT_HELD' }, action + ' ' + reviewerAction);
+    }
+    ctl.settleEffect(epic.binding, id);
+    const settled = ctl.readEffect(epic.binding, id).claim;
+    assert.equal(settled.status, 'settled');
+    assert.equal(settled.settlement.disposition, 'not_applied');
+    assert.deepEqual(settled.settlement.evidence, evidence);
+  }
+});
