@@ -1434,7 +1434,7 @@ async function codeReviewRuntimeFixture(action, critical = false) {
   try {
     const graphDir = path.join(f.root, '.planning/graph');
     const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
-    const row = Object.values(graph.tickets)[0]; row.epic = 'epic/38-code-runtime'; row.human_checkpoint = false; row.critical = critical;
+    const row = Object.values(graph.tickets)[0]; row.epic = 'epic/38-code-runtime'; row.human_checkpoint = critical ? 'merge' : false;
     helper.write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
     helper.git(f.root, ['add', '.']); helper.git(f.root, ['commit', '-m', 'code review runtime phase']);
     helper.git(f.root, ['switch', '-c', row.epic]);
@@ -1527,7 +1527,7 @@ test('code review runtime records private custody and a read-only profile with n
     spawn(_executable, args) { calls.push(args); return childFor(output); } });
   const result = await host.launchStatic(f.selection, f.context);
   assert.equal(calls.length, 1);
-  assert.equal(f.selection.agent_file, 'shipyard-code-review.toml');
+  assert.equal(f.selection.agent_file, critical ? 'shipyard-code-review-critical.toml' : 'shipyard-code-review.toml');
   const sandbox = result.runtime_evidence.sandbox_evidence;
   const filesystem = calls[0].find(value => value.startsWith('permissions.shipyard-runtime.filesystem='));
   assert.ok(calls[0].includes('default_permissions="shipyard-runtime"'));

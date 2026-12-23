@@ -6366,7 +6366,7 @@ test('code review CLI seals one static phase verdict: ' + JSON.stringify(config)
     assert.equal(result.artifact.outcome, config.incomplete ? 'incomplete' : 'pass');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].selection.agent_file, config.checkpoint
-      ?'shipyard-code-review-critical.toml' : 'shipyard-code-review.toml');
+      ? 'shipyard-code-review-critical.toml' : 'shipyard-code-review.toml');
     assert.equal(calls[0].selection.sandbox_mode, 'read-only');
     assert.equal(calls[0].context.subject_kind, 'phase');
     assert.equal(result.dispatch.ticket, request.scope.ticket);
