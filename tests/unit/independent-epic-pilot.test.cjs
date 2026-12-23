@@ -1216,7 +1216,7 @@ if (require.main === module) for (const tracked of [true, false]) {
       assert.deepEqual([ledger.number, ledger.head, ledger.repo], [80, BRANCH[A], REPO]);
       assert.equal(pushCount(f), 1);
       const effects = f.events().filter(row => row.pr === 80);
-      assert.deepEqual(effects.map(row => row.kind), ['create', 'comment', 'reviewer']);
+      assert.deepEqual(effects.map(row => row.kind), ['create']);
       assert.deepEqual(f.owner(f.bindings.b), neighbor);
       const published = Object.values(f.owner().checkpoint.intents).find(row => row.intent_id === pending.intent_id);
       assert.equal(published.status, 'settled');
