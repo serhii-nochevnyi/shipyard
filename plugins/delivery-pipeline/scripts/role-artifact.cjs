@@ -2944,7 +2944,8 @@ function completeCodeReviewFinding(finding, index, id) {
 function codeReviewManifestFields(source) {
   return { ...Object.fromEntries(['review_round', 'review_scope', 'review_completeness', 'contract_digest', 'reuse_key', 'prior_head',
     'dispositions_digest', 'disagreement_suppressed', 'citations_unresolved', 'partitions_total', 'partitions_not_reviewed']
-    .map(key => [key, source[key]])), ...(source.review_extension ? { review_extension: source.review_extension } : {}) };
+    .map(key => [key, source[key]])), ...(source.review_extension ? { review_extension: source.review_extension } : {}),
+  ...(source.review_slot !== undefined ? { review_slot: source.review_slot } : {}) };
 }
 
 function codeReviewPlanningContext(packet) {
@@ -3156,7 +3157,7 @@ function authenticateCodeReviewAnswer({ trusted, result, evidence, identity, ret
   }
   authenticateCarriedCodeReviewFindings({ trusted, identity, packet, prior, readSource, state: lineage });
   const options = { round: context.review_round, scope: context.review_scope, priorFindings: prior, readSource,
-    extension: context.review_extension ?? null };
+    extension: context.review_extension ?? null, slot: context.review_slot };
   const parts = context.parts ?? [];
   if (parts.length) core.assertPathPartition(context.change_metadata.changes, parts);
   const normalized = core.normalizeFinal(withoutHostTicketSet(original), parts, options);
@@ -3211,6 +3212,7 @@ function codeReviewCoverageRange(trusted, findings, identity) {
         || context.focused.head !== identity.head || context.focused.base_commit !== identity.base_commit))
       || (context.review_scope !== undefined && context.review_scope !== findings.review_scope)
       || (context.review_round !== undefined && context.review_round !== findings.review_round)
+      || (context.review_slot !== undefined && context.review_slot !== findings.review_slot)
       || (context.prior_head !== undefined && context.prior_head !== findings.prior_head)
       || ((material?.from ?? material?.base) !== undefined && (material.from ?? material.base) !== from)
       || ((material?.to ?? material?.head) !== undefined && (material.to ?? material.head) !== identity.head)) return null;
@@ -3261,7 +3263,11 @@ function codeReviewResultData(result, metadata, input, identity, ticketSet) {
       || (result.prior_head !== null && !/^[a-f0-9]{40}$/.test(result.prior_head || ''))
       || (result.review_scope === 'delta' && result.prior_head === null))
     fail('INVALID_RESULT', 'invalid code-review round, scope or prior_head');
-  core.validateReviewExtension(result.review_extension, result.review_round);
+  const slot = result.review_slot;
+  if (slot !== undefined && slot !== null
+      && !(Number.isSafeInteger(slot) && slot >= 1 && slot <= core.ROUND_CEILING && slot <= result.review_round))
+    fail('INVALID_RESULT', 'invalid review slot');
+  core.validateReviewExtension(result.review_extension, slot === undefined ? result.review_round : slot);
   if (!/^[a-f0-9]{64}$/.test(result.contract_digest || '')
       || result.reuse_key !== core.reuseKey({ head: identity.head, baseCommit: identity.base_commit, contractDigest: result.contract_digest })
       || (result.dispositions_digest !== null && !/^[a-f0-9]{64}$/.test(result.dispositions_digest || '')))
@@ -3386,9 +3392,11 @@ function priorCodeReviewVerdicts({ worktreePath, repository, phaseDir, graphDir 
   }
   return records.sort((a,b) => a.sealed_at.localeCompare(b.sealed_at)).map(({ head, base_commit, verdict, review_completeness,
     review_round, review_scope, prior_head, blocking_count, findings, dispositions, disagreement_suppressed,
-    citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id }) => ({ head, base_commit, verdict,
+    citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id,
+    review_slot }) => ({ head, base_commit, verdict,
     review_completeness, review_round, review_scope, prior_head, blocking_count, findings, dispositions,
-    disagreement_suppressed, citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id }));
+    disagreement_suppressed, citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id,
+    ...(review_slot !== undefined ? { review_slot } : {}) }));
 }
 
 function codeReviewPlanningReference({ worktree, graphDir, repo = null, phase, branch }) {
@@ -3577,6 +3585,7 @@ function currentCodeReviewVerdict({ worktreePath, pr, head, baseName, baseCommit
     currentDispositions = expectedDispositions;
     current = { authenticated: true, verdict: verdict.verdict, blocking_count: verdict.blocking_count,
       review_completeness: verdict.review_completeness, round: verdict.review_round, scope: verdict.review_scope,
+      slot: Object.hasOwn(verdict, 'review_slot') ? verdict.review_slot : verdict.review_round,
       prior_head: verdict.prior_head, extension: manifest.review_extension ?? null, head, base_commit: baseCommit, subject: binding.subject, dispatch_id: manifest.producer_dispatch,
       artifact_ref: verdict.artifact_ref, artifact_digest: verdict.artifact_digest, findings: verdict.findings,
       disagreement_suppressed: verdict.disagreement_suppressed, citations_unresolved: verdict.citations_unresolved,
