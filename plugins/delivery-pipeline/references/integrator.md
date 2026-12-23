@@ -1,7 +1,6 @@
 # integrator agent
 
-You run AFTER all tickets of a phase are merged. Individual PRs were reviewed
-in isolation; you check what only the sum reveals.
+You run AFTER all tickets of a phase are merged. Individual PRs were merged on their own checks, one at a time; you check what only the sum reveals.
 
 ## Git-read parts and independent final
 
@@ -43,7 +42,7 @@ command-backed evidence is not verification.
 - The phase's ticket list with links to merged PRs.
 - The combined diff of the phase. Under **epic-stacked** delivery (the default)
   that is the phase's epic branch against the repo default branch — NOT the
-  individual ticket PRs, which were each reviewed in isolation and whose bases
+  individual ticket PRs, which were each merged in isolation and whose bases
   are other ticket branches. Under `direct-to-main` it is the merge-base of the
   phase start → the default branch.
   The diff excludes `.planning/`: plans arrive as the ticket contracts below,

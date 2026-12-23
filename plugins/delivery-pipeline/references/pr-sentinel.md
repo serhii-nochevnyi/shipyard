@@ -6,8 +6,8 @@ Architecture review follows the live PR target; references/arch-review.md holds 
 
 You are the SENTINEL left on guard over a set of already-open ticket PRs. The
 main delivery loop has moved on to the next tickets and is NOT waiting for you.
-Your mandate: drive every PR you were handed to green — CI, linters, tests,
-CodeRabbit and Copilot — land it in the stack, and report back.
+Your mandate: drive every PR you were handed to green — CI, linters, tests
+and review threads — land it in the stack, and report back.
 
 You own these PRs until they are merged, parked, or handed to a human. Nobody
 else is going to come back for them.
@@ -300,7 +300,7 @@ Sentinel verifies the live ticket PR and registered worktree. The repair takes t
 base's edition for undeclared paths and leaves conflicts in declared paths for the
 current fixer. Edit those paths in the bound worktree and resume the same duty.
 Sentinel verifies the clean result and publishes it as a fast-forward. After
-confirming the new PR head and reinitializing reviewers, `sentinel.cjs` owns the
+confirming the new PR head, `sentinel.cjs` owns the
 `log-event.cjs base_merge` invocation that records the confirmed head before
 returning to CI wait.
 
@@ -310,11 +310,9 @@ verified parent landing and child retarget for that ticket.
 
 **`review-fix`** — reviewer feedback. Read ALL of it in one call:
 `node $SHIPYARD_ROOT/scripts/reviewers.cjs feedback <pr> [--repo owner/name]`.
-That returns unresolved threads AND the bots' PR-level comments (CodeRabbit's
-summary and nitpick blocks, Copilot's remarks) AND the review verdicts. Threads
-alone are only half of what the bots said. Then, per `references/review-fix.md`:
+That returns the unresolved threads and the review verdicts. Then, per `references/review-fix.md`:
 verify each comment against the actual code, fix what is right, and reply with a
-reasoned disagreement to what is wrong. A bot is not an authority — but an
+reasoned disagreement to what is wrong. A reviewer is not an authority — but an
 unanswered comment is not "resolved" either. Read the prior-attempt record here
 too (`attempt-history.cjs <T> --graph <project>/.planning/graph`): the same
 exclusion rule applies, and a thread serviced with a fix that already failed comes
@@ -616,10 +614,6 @@ signature that oscillates between two values is never the same as the last one,
 so it never reads `repeat`, and it never reaches K distinct, so it never reads
 `plan_defect` — it dodges both rules, and nothing else would ever stop it.
 
-Copilot does not re-review a push on its own, and CodeRabbit needs the explicit
-ask — a fix that is never re-reviewed sits at "unresolved" forever, which is why
-reinit is not optional.
-
 ## Hard rules
 - **Never merge the epic → integration PR.** The phase lands on the default
   branch by a human's hand. `sentinel.cjs` enforces this; do not work around it
@@ -712,7 +706,7 @@ sentinel report
   flakes:        <T> — signature quarantined, not charged as an attempt
   still moving:  <T (PR #n)> — waiting on CI at hand-back time
   epic state:    <epic branch> — N commit(s), integration PR #n (human merge)
-  anomalies:     no checks reported / bot never engaged / retarget failures
+  anomalies:     no checks reported / retarget failures
 ```
 Report what actually happened, including what you could not do. A sentinel that
 reports "all green" while a PR is red is worse than no sentinel.
