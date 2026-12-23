@@ -1659,6 +1659,16 @@
           ],
           "profile": "host",
           "timeout_s": 1800
+        },
+        {
+          "argv": [
+            "node",
+            "--test",
+            "--test-name-pattern=ordinary Phase C recovers",
+            "tests/unit/independent-epic-pilot.test.cjs"
+          ],
+          "profile": "host",
+          "timeout_s": 1800
         }
       ]
     },
