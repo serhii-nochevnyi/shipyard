@@ -449,6 +449,7 @@ function finish(value, dispatch, recorder) {
   }
   if (Object.hasOwn(result, 'review_extension')) fail('code-review review_extension is reserved to the host', 'INVALID_RESULT');
   const normalized = core.normalizeFinal(roleArtifact.withoutHostTicketSet(result), prepared.parts ?? [], { round: prepared.round.round, scope: prepared.round.scope,
+    slot: prepared.round.slot,
     extension: prepared.round.extension ?? null, priorFindings: prepared.priorFindings, readSource: options.readSource });
   normalized.ticket_set = structuredClone(prepared.binding.ticketSet);
   normalized.ticket_set_digest = prepared.binding.membership;

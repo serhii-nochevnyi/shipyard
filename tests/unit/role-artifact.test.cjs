@@ -2117,7 +2117,7 @@ const SHAPE_MANIFEST_KEYS = [
   'worktree', 'worktree_realpath'
 ];
 
-function sealCarriedLineage(f, rounds, options = {}) {
+function sealCarriedLineage(f, rounds, { slots, ...options } = {}) {
   const fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
   const core = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
   const target = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
@@ -2128,13 +2128,13 @@ function sealCarriedLineage(f, rounds, options = {}) {
   for (let round = 1; round <= rounds; round++) {
     const binding = f.advance(round);
     let input;
-    if (round === 1) input = fixtures.retainPlanningInput(f, f.input(binding, 1, null, { ...raw, findings: [raw.findings[0]] }), f.root, null, options);
+    if (round === 1) input = fixtures.retainPlanningInput(f, f.input(binding, 1, null, { ...raw, findings: [raw.findings[0]] }, undefined, slots?.(1)), f.root, null, options);
     else {
       const prior = history().at(-1);
       const priorFindings = core.carryPriorFindings({ priorFindings: prior, deltaDiff: f.git(['diff', '--unified=50', prior.head, 'HEAD']), readSource });
       const blank = { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [],
         dispositions: priorFindings.map(finding => ({ ref: finding.ref, disposition: 'unresolved', justification: 'still fails' })) };
-      input = f.input(binding, round, prior.head, { ...blank, dispositions: [] });
+      input = f.input(binding, round, prior.head, { ...blank, dispositions: [] }, undefined, slots?.(round));
       fixtures.setOriginalReview(input, blank, priorFindings);
       fixtures.retainPlanningInput(f, input, f.root, null, options);
     }
@@ -2193,7 +2193,7 @@ test('code-review rounds 1 to 3 keep the sealed result and manifest shape', () =
   } finally { f.cleanup(); }
 });
 
-function carriedRoundInput(f, binding, round, extension) {
+function carriedRoundInput(f, binding, round, extension, slot) {
   const fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
   const core = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
   const target = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
@@ -2202,7 +2202,7 @@ function carriedRoundInput(f, binding, round, extension) {
     deltaDiff: f.git(['diff', '--unified=50', prior.head, 'HEAD']) });
   const blank = { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [],
     dispositions: priorFindings.map(finding => ({ ref: finding.ref, disposition: 'unresolved', justification: 'still fails' })) };
-  const input = f.input(binding, round, prior.head, { ...blank, dispositions: [] }, extension);
+  const input = f.input(binding, round, prior.head, { ...blank, dispositions: [] }, extension, slot);
   fixtures.setOriginalReview(input, blank, priorFindings);
   return fixtures.retainPlanningInput(f, input, f.root, null, {});
 }
@@ -2285,6 +2285,118 @@ test('code-review replay stops authenticating when the sealed extension is alter
     }
     fs.writeFileSync(sealed.artifact_ref, original);
     assert.deepEqual(f.lookup().extension, EXTENSION);
+  } finally { f.cleanup(); }
+});
+
+const historyOf = f => roleArtifact.priorCodeReviewVerdicts({ worktreePath: f.root,
+  repository: require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs').repositoryIdentity(f.root), phaseDir: f.phase });
+
+test('code-review seals a slotted round 6 without an extension and exposes the slot on history and the current verdict', () => {
+  const { fixture: reviewFixture } = require('../fixtures/code-review/artifact-fixture.cjs');
+  const f = reviewFixture();
+  try {
+    const { sealedRounds } = sealCarriedLineage(f, 6, { slots: () => 1 });
+    for (const { input, validated } of sealedRounds) {
+      assert.equal(input.result.review_slot, 1);
+      assert.equal(validated.manifest.review_slot, 1);
+      assert.equal(Object.hasOwn(input.result, 'review_extension'), false);
+      assert.equal(Object.hasOwn(validated.manifest, 'review_extension'), false);
+    }
+    assert.deepEqual(historyOf(f).map(verdict => [verdict.review_round, verdict.review_slot, verdict.answer_authenticated]),
+      [1, 2, 3, 4, 5, 6].map(round => [round, 1, true]));
+    const current = f.lookup();
+    assert.equal(current.round, 6);
+    assert.equal(current.slot, 1);
+    assert.equal(current.extension, null);
+  } finally { f.cleanup(); }
+});
+
+test('code-review reads the extension rule from the slot: a portion takes none and a slot above the cap needs one', () => {
+  const { fixture: reviewFixture, EXTENSION } = require('../fixtures/code-review/artifact-fixture.cjs');
+  const f = reviewFixture();
+  try {
+    sealCarriedLineage(f, 2);
+    const refused = input => assert.throws(() => roleArtifact.sealJudgment(input),
+      error => error.code === 'INVALID_RESULT' && error.message === 'invalid review extension');
+    const withExtension = (input, value) => ({ ...input, result: { ...input.result, review_extension: value } });
+    const portion = carriedRoundInput(f, f.advance(3), 3, undefined, null);
+    assert.equal(Object.hasOwn(portion.result, 'review_slot'), true);
+    assert.equal(portion.result.review_slot, null);
+    refused(withExtension(portion, { ...EXTENSION }));
+    const sealed = roleArtifact.sealJudgment(portion);
+    const validated = roleArtifact.validateJudgmentManifest({ ...portion, artifactPath: sealed.artifact_ref, artifactDigest: sealed.artifact_digest });
+    assert.equal(validated.manifest.review_slot, null);
+    assert.equal(Object.hasOwn(validated.manifest, 'review_extension'), false);
+    assert.equal(historyOf(f).at(-1).review_slot, null);
+    const current = f.lookup();
+    assert.equal(current.round, 3);
+    assert.equal(current.slot, null);
+    const spent = carriedRoundInput(f, f.advance(4), 4, undefined, 4);
+    assert.equal(spent.result.review_slot, 4);
+    assert.deepEqual(spent.result.review_extension, EXTENSION);
+    const { review_extension: _omitted, ...withoutExtension } = spent.result;
+    refused({ ...spent, result: withoutExtension });
+    refused(withExtension(spent, null));
+    assert.ok(roleArtifact.sealJudgment(spent).artifact_ref);
+    assert.equal(f.lookup().slot, 4);
+  } finally { f.cleanup(); }
+});
+
+test('code-review seal refuses a slot above the round, above the ceiling or not an integer', () => {
+  const { fixture: reviewFixture, EXTENSION } = require('../fixtures/code-review/artifact-fixture.cjs');
+  const f = reviewFixture();
+  try {
+    sealCarriedLineage(f, 2);
+    const input = carriedRoundInput(f, f.advance(3), 3, undefined, 2);
+    const refused = value => assert.throws(() => roleArtifact.sealJudgment({ ...input, result: { ...input.result, review_slot: value, review_extension: { ...EXTENSION } } }),
+      error => error.code === 'INVALID_RESULT' && error.message === 'invalid review slot', String(value));
+    for (const value of [4, 6, 0, -1, 1.5, '2', NaN]) refused(value);
+    assert.ok(roleArtifact.sealJudgment(input).artifact_ref);
+  } finally { f.cleanup(); }
+});
+
+test('code-review keeps a verdict sealed without a slot authenticating, with the round as its slot', () => {
+  const { fixture: reviewFixture } = require('../fixtures/code-review/artifact-fixture.cjs');
+  const f = reviewFixture();
+  try {
+    const { sealedRounds } = sealCarriedLineage(f, 3);
+    for (const { input, validated } of sealedRounds) {
+      assert.equal(Object.hasOwn(input.result, 'review_slot'), false);
+      assert.equal(Object.hasOwn(validated.manifest, 'review_slot'), false);
+    }
+    const history = historyOf(f);
+    assert.deepEqual(history.map(verdict => verdict.answer_authenticated), [true, true, true]);
+    for (const verdict of history) assert.equal(Object.hasOwn(verdict, 'review_slot'), false);
+    const current = f.lookup();
+    assert.equal(current.round, 3);
+    assert.equal(current.slot, current.round);
+  } finally { f.cleanup(); }
+});
+
+test('code-review replay stops authenticating when the sealed slot is altered or differs from the retained packet', () => {
+  const { fixture: reviewFixture } = require('../fixtures/code-review/artifact-fixture.cjs');
+  const f = reviewFixture();
+  try {
+    sealCarriedLineage(f, 2, { slots: () => 1 });
+    const input = carriedRoundInput(f, f.advance(3), 3, undefined, 2);
+    const divergent = { ...input, result: { ...input.result, review_slot: 1 } };
+    assert.throws(() => roleArtifact.sealJudgment(divergent), error => error.code === 'REVIEW_NATIVE_INVALID');
+    const { review_slot: _dropped, ...unslotted } = input.result;
+    assert.throws(() => roleArtifact.sealJudgment({ ...input, result: unslotted }), error => error.code === 'REVIEW_NATIVE_INVALID');
+    const sealed = roleArtifact.sealJudgment(input);
+    const original = fs.readFileSync(sealed.artifact_ref);
+    assert.equal(f.lookup().slot, 2);
+    const text = original.toString(), manifest = JSON.parse(text);
+    assert.equal(manifest.review_slot, 2);
+    const without = (({ review_slot: _gone, ...rest }) => rest)(manifest);
+    for (const altered of [JSON.stringify({ ...manifest, review_slot: 1 }), JSON.stringify({ ...manifest, review_slot: null }), JSON.stringify(without)]) {
+      assert.notEqual(altered, text);
+      fs.writeFileSync(sealed.artifact_ref, altered);
+      assert.throws(() => historyOf(f), error => error.code === 'ARCHIVE_AUTHORITY_INVALID');
+      assert.equal(f.lookup(), null);
+    }
+    fs.writeFileSync(sealed.artifact_ref, original);
+    assert.equal(f.lookup().slot, 2);
   } finally { f.cleanup(); }
 });
 

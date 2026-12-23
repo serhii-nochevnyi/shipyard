@@ -1236,6 +1236,7 @@ function validateResult(prepared, result) {
     if (Object.hasOwn(result, 'review_extension')) reject('code-review review_extension is reserved to the host', 'INVALID_RESULT');
     const core = require('./code-review-core.cjs');
     return { ...core.normalizeFinal(result, prepared.packet.role_context.parts ?? [], { round: prepared.round.round,
+      slot: prepared.round.slot,
       scope: prepared.round.scope, extension: prepared.round.extension ?? null, priorFindings: prepared.priorFindings, readSource: prepared.readSource }),
       prior_head: prepared.round.priorHead || null, contract_digest: prepared.packet.role_context.contract_digest,
       reuse_key: core.reuseKey({ head: prepared.canonical.head, baseCommit: prepared.baseCommit,

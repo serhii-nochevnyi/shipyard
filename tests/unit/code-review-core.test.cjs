@@ -615,3 +615,55 @@ test('assemblePacket adds review_extension only for a non-null round extension',
   assert.deepEqual(extended.review_extension, GRANT);
   assert.deepEqual(Object.keys(extended).filter(key => !Object.hasOwn(plain, key)), ['review_extension']);
 });
+
+test('validateReviewExtension reads the slot: it demands an extension above the cap and refuses one on a portion', () => {
+  assert.throws(() => core.validateReviewExtension(null, 4), code('INVALID_RESULT'));
+  assert.throws(() => core.validateReviewExtension(GRANT, 3), code('INVALID_RESULT'));
+  assert.doesNotThrow(() => core.validateReviewExtension(GRANT, 4));
+  for (const missing of [null, undefined]) assert.doesNotThrow(() => core.validateReviewExtension(missing, null));
+  assert.throws(() => core.validateReviewExtension(GRANT, null), error => error.code === 'INVALID_RESULT' && error.message === 'invalid review extension');
+});
+
+test('normalizeResult seals a host-authored review_slot and reads the extension rule from it', () => {
+  const lineage = { scope: 'delta' };
+  const slotted = review(raw(), { ...lineage, round: 6, slot: 2 });
+  assert.equal(slotted.review_slot, 2);
+  assert.equal(slotted.review_round, 6);
+  assert.equal(Object.hasOwn(slotted, 'review_extension'), false);
+  const portion = review(raw(), { ...lineage, round: 3, slot: null });
+  assert.equal(Object.hasOwn(portion, 'review_slot'), true);
+  assert.equal(portion.review_slot, null);
+  assert.equal(review(raw(), { ...lineage, round: 5, slot: 4, extension: GRANT }).review_slot, 4);
+  assert.throws(() => review(raw(), { ...lineage, round: 4, slot: 4 }), code('INVALID_RESULT'));
+  assert.throws(() => review(raw(), { ...lineage, round: 3, slot: null, extension: GRANT }), code('INVALID_RESULT'));
+  assert.throws(() => review(raw(), { ...lineage, round: 6, slot: 2, extension: GRANT }), code('INVALID_RESULT'));
+  for (const slot of [0, 6, 1.5, -1, '2', NaN, Infinity])
+    assert.throws(() => review(raw(), { ...lineage, round: 8, slot }), error => error.code === 'INVALID_RESULT' && error.message === 'invalid review slot', String(slot));
+  assert.throws(() => review(raw(), { ...lineage, round: 2, slot: 3 }), error => error.code === 'INVALID_RESULT' && error.message === 'invalid review slot');
+  const legacy = review(raw(), { ...lineage, round: 2 });
+  assert.equal(Object.hasOwn(legacy, 'review_slot'), false);
+  assert.equal(Object.hasOwn(review(raw(), { round: 1, scope: 'full', slot: undefined }), 'review_slot'), false);
+});
+
+test('a model answer cannot carry review_slot', () => {
+  for (const slot of [1, null, 'x'])
+    for (const options of [{}, { round: 2, scope: 'delta', slot: 1 }, { round: 2, scope: 'delta', slot: null }])
+      assert.throws(() => review({ ...raw(), review_slot: slot }, options),
+        error => error.code === 'INVALID_RESULT' && error.message === 'review_slot is reserved to the host');
+});
+
+test('assemblePacket emits review_slot only when the round carries one', () => {
+  const identity = { id: 'subject', repository: '/repo', pr: 1, head: 'h', base_commit: 'b', merge_base: 'm', base_tree: 't', ticket_set_digest: 'd' };
+  const options = { subject: 'subject', identity, exactDiff: '', integrationBase: 'main', ticketSet: [], planAcceptance: [], priorFindings: [],
+    round: { round: 1, scope: 'full' }, changeMetadata: {}, referenceDigest: 'a'.repeat(64) };
+  const plain = core.assemblePacket(options);
+  assert.equal(Object.hasOwn(plain, 'review_slot'), false);
+  assert.deepEqual(core.assemblePacket({ ...options, round: { ...options.round, slot: undefined } }), plain);
+  const slotted = core.assemblePacket({ ...options, round: { round: 6, scope: 'delta', priorHead: 'p', slot: 2 } });
+  assert.equal(slotted.review_slot, 2);
+  assert.equal(slotted.review_round, 6);
+  const portion = core.assemblePacket({ ...options, round: { round: 2, scope: 'delta', priorHead: 'p', slot: null } });
+  assert.equal(Object.hasOwn(portion, 'review_slot'), true);
+  assert.equal(portion.review_slot, null);
+  assert.deepEqual(Object.keys(slotted).filter(key => !Object.hasOwn(plain, key)), ['review_slot']);
+});

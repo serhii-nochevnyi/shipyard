@@ -47,13 +47,18 @@ function requireText(value, label, max = 1024) {
 }
 // @contract: a part-format refusal names the field, its size and the limit; only these refusals may be retried.
 function partFormat(message) { throw Object.assign(new Error(message), { code: 'INVALID_RESULT', partFormat: true }); }
-function validateReviewExtension(value, round) {
-  if (value === null || value === undefined) {
-    if (round > ROUND_CAP) fail('INVALID_RESULT', 'invalid review extension');
+function validateReviewExtension(value, slot) {
+  const none = value === null || value === undefined;
+  if (slot === null) {
+    if (none) return;
+    fail('INVALID_RESULT', 'invalid review extension');
+  }
+  if (none) {
+    if (slot > ROUND_CAP) fail('INVALID_RESULT', 'invalid review extension');
     return;
   }
   const field = (key, max) => typeof value[key] === 'string' && bounded(value[key], max) && !/[\x00-\x1f\x7f]/.test(value[key]);
-  if (round <= ROUND_CAP || !object(value) || Object.keys(value).sort().join() !== 'at,operator,reason'
+  if (slot <= ROUND_CAP || !object(value) || Object.keys(value).sort().join() !== 'at,operator,reason'
       || !field('operator', 128) || !field('reason', 200) || !field('at', 24)
       || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) || !Number.isFinite(Date.parse(value.at)) || new Date(value.at).toISOString() !== value.at)
     fail('INVALID_RESULT', 'invalid review extension');
@@ -265,11 +270,14 @@ function normalizeFinal(result, parts, options) {
     fail('JUDGMENT_OUTCOME_MISMATCH', 'an unresolved part BLOCKER requires a blocking finding');
   return own.length ? { ...normalized, part_dispositions: own.map(({ ref, disposition, justification }) => ({ ref, disposition, justification })) } : normalized;
 }
-function normalizeResult(result, { round, scope, priorFindings = [], readSource, extension = null } = {}) {
+function normalizeResult(result, { round, slot, scope, priorFindings = [], readSource, extension = null } = {}) {
   if (!object(result) || !Array.isArray(result.findings) || result.findings.length > 128)
     fail('INVALID_RESULT', 'review requires at most 128 findings');
+  if (Object.hasOwn(result, 'review_slot')) fail('INVALID_RESULT', 'review_slot is reserved to the host');
   if (!positive(round) || round > LINEAGE_BOUND || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
-  validateReviewExtension(extension, round);
+  if (slot !== undefined && slot !== null && !(Number.isSafeInteger(slot) && slot >= 1 && slot <= ROUND_CEILING && slot <= round))
+    fail('INVALID_RESULT', 'invalid review slot');
+  validateReviewExtension(extension, slot === undefined ? round : slot);
   const limitations = boundedList(result.limitations, 'limitations');
   const unresolvedSources = boundedList(result.unresolved_sources, 'unresolved_sources');
   if (!['complete', 'incomplete'].includes(result.review_completeness)) fail('INVALID_RESULT', 'review_completeness must be complete or incomplete');
@@ -370,7 +378,8 @@ function normalizeResult(result, { round, scope, priorFindings = [], readSource,
     fail('JUDGMENT_OUTCOME_MISMATCH', 'claimed verdict differs from completeness or blocking findings');
   return { ...result, findings, dispositions: [...dispositionMap.values()], verdict, blocking_count: blockingCount, finding_count: findings.length,
     review_round: round, review_scope: scope, review_completeness: complete ? 'complete' : 'incomplete',
-    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}) };
+    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}),
+    ...(slot !== undefined ? { review_slot: slot } : {}) };
 }
 function countableVerdicts({ priorVerdicts, head, isAncestor }) {
   const countable = [], heads = new Set();
@@ -623,6 +632,7 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     prior_findings: priorFindings.map(({ identity: _identity, stored_identity: _stored, disagreement_identity: _disagreement, ...finding }) => finding),
     review_round: round.round, review_scope: round.scope, prior_head: round.priorHead || null,
     ...(round.extension ? { review_extension: round.extension } : {}),
+    ...(round.slot !== undefined ? { review_slot: round.slot } : {}),
     change_metadata: changeMetadata, contract_digest: contractDigest(referenceDigest),
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
