@@ -444,12 +444,12 @@ test('unknown or incomplete review dispositions fail before sealing or external 
   }
 });
 
-test('default review host refuses bot-only findings without a thread action contract', () => {
+test('default review host refuses changes_requested feedback without a thread action contract', () => {
   const fixture = repairFixture({
     needsReviewFix: true,
     hostOptions: {
       fetchReviewFeedback() {
-        return { pr: 303, threads: [], bot_comments: [{ url: 'https://example.test/comment/1', body: 'Change this.' }] };
+        return { pr: 303, threads: [{ id: 'T1', comments: [], comment_count: 0 }], changes_requested: true };
       },
     },
   });
