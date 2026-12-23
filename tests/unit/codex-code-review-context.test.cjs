@@ -172,13 +172,13 @@ for (const launch of [{ role: 'arch-review' }, { context: { prompt: 'injected' }
   const f = fixture(); try { assert.throws(() => f.prepare({}, launch)); } finally { f.cleanup(); }
 });
 
-test('signals derive from every graph row and never route on contested or window pressure', () => {
+test('signals derive from every graph row and a row critical flag is ignored and never route on contested or window pressure', () => {
   const f = fixture();
   try {
     f.graph.tickets['T-38-02'] = { ...f.row, critical: true, human_checkpoint: 'merge' };
     write(f.project, '.planning/graph/tickets.json', JSON.stringify(f.graph));
     const v = f.prepare();
-    assert.equal(v.launch.signals.critical, true); assert.equal(v.launch.signals.checkpoint, true);
+    assert.equal(v.launch.signals.critical, false); assert.equal(v.launch.signals.checkpoint, true);
     assert.deepEqual(Object.keys(v.launch.signals).sort(), ['checkpoint', 'critical', 'inputTokens', 'risk']);
     assert.equal(policy.resolveDispatch({ runtime: 'codex', role: 'code-review', signals: v.launch.signals }).effort, 'xhigh');
   } finally { f.cleanup(); }

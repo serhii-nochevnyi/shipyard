@@ -2238,7 +2238,7 @@ function setupCodeReview(options = {}) {
   fixture.branch = epic;
   const graph = JSON.parse(fs.readFileSync(path.join(fixture.root, '.planning/graph/tickets.json')));
   Object.assign(graph.tickets[TICKET], { branch: fixture.ticketBranch, epic, risk: 'low',
-    human_checkpoint: false, critical: false, ...options.row });
+    human_checkpoint: false, ...options.row });
   write(fixture.root, '.planning/graph/tickets.json', JSON.stringify(graph));
   codeReviewCommit(fixture, ['.planning/graph/tickets.json']);
   if (options.coordinatorGraph) useCoordinatorGraph(fixture);
@@ -2315,7 +2315,7 @@ test(`code-review authenticates one phase launch and seals its exact identity ${
     const factory = options.createRuntimeHost;
     options.createRuntimeHost = input => { const runtime = factory(input); recorder = runtime.recorder; return runtime; };
     const result = await createClaudeRoleHost(options).run(codeReviewRequest(fixture));
-    const promoted = signals.critical || signals.human_checkpoint;
+    const promoted = signals.human_checkpoint;
     assert.equal(launches, 1);
     assert.equal(result.context.model, promoted ? 'claude-opus-5-6' : 'claude-sonnet-5-6');
     assert.equal(result.context.effort, promoted ? 'high' : 'xhigh');
@@ -2351,6 +2351,15 @@ test(`code-review authenticates one phase launch and seals its exact identity ${
       assert.throws(() => reviewArtifacts.validateJudgmentManifest({ ...common, ...change }));
     write(fixture.root, 'src/role.txt', 'different head\n'); codeReviewCommit(fixture);
     assert.throws(() => reviewArtifacts.validateJudgmentManifest(common));
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review accepts a request that names critical false', async () => {
+  const fixture = setupCodeReview();
+  let launches = 0;
+  try {
+    await runCodeReview(fixture, { onLaunch() { launches++; } }, { signals: { critical: false } });
+    assert.equal(launches, 1);
   } finally { cleanupFixture(fixture); }
 });
 

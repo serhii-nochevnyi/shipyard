@@ -278,7 +278,7 @@ function prepare(scope, launch, options = {}) {
   if (Buffer.byteLength(prompt) > INPUT_MAX_BYTES) fail('complete code-review prompt exceeds the launch bound', 'CONTEXT_OVER_BOUND');
   const risks = ['low', 'medium', 'high', 'critical'];
   const signals = { risk: prepared.rows.reduce((risk, item) => risks.indexOf(item.row.risk) > risks.indexOf(risk) ? item.row.risk : risk, 'low'),
-    critical: prepared.rows.some(item => item.row.critical === true),
+    critical: false,
     checkpoint: prepared.rows.some(item => [true, 'review', 'merge'].includes(item.row.human_checkpoint)),
     inputTokens: Math.ceil(Buffer.byteLength(prompt) / 4) };
   const value = deepFreeze({ schema: SCHEMA, launch: { ...launch, role: 'code-review', dispatch_id: options.inflightDispatchId,

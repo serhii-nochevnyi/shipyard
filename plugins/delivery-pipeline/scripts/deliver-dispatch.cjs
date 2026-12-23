@@ -114,7 +114,6 @@ function buildSignals(row) {
   const signals = {};
   if (row.risk !== undefined) signals.risk = row.risk;
   if (row.human_checkpoint === true) signals.checkpoint = true;
-  if (row.critical === true) signals.critical = true;
   return signals;
 }
 
