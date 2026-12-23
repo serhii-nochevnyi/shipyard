@@ -6,6 +6,9 @@ const CONTRACT_ID = 'shipyard.phase-code-review.v1';
 const ROUND_CAP = 3;
 const ROUND_CEILING = 5;
 const LINEAGE_BOUND = 32;
+const PORTION_BOUND = 24;
+const FINAL_BOUND = 8;
+const INCOMPLETE_BOUND = 2;
 const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
 const PART_MAX_BYTES = 32 * 1024;
 const PART_LIMITS = Object.freeze({ summaryBytes: 2048, textBytes: 1024, items: 128 });
@@ -421,8 +424,8 @@ function coverageComplete({ verdict, priorVerdicts, mergeBase, isAncestor }) {
   return !!root && isAncestor(root, mergeBase) && isAncestor(mergeBase, verdict.head);
 }
 function nextRound(options) {
-  const verdicts = countableVerdicts(options), used = verdicts.length;
-  if (used >= (options.limit ?? ROUND_CAP)) return { round: null, state: 'limit', rounds_used: used, reason: 'spent' };
+  const verdicts = countableVerdicts(options), used = verdicts.length, spent = options.spent ?? used;
+  if (spent >= (options.limit ?? ROUND_CAP)) return { round: null, state: 'limit', rounds_used: used, reason: 'spent' };
   const inherit = used && verdicts.at(-1).answer_authenticated !== false
     && (options.mergeBase === undefined || coverageComplete({ verdict: verdicts.at(-1),
     priorVerdicts: verdicts, mergeBase: options.mergeBase, isAncestor: options.isAncestor }));
@@ -434,20 +437,46 @@ function extensionState({ records, countable, head, baseCommit }) {
   return records.filter(record => record.base_commit === baseCommit && (record.head === head
     || countable.some(verdict => verdict.head === record.head && verdict.sealed_at > record.created_at)));
 }
-// @contract: the record store is read only once the countable verdicts reach ROUND_CAP.
+function finalSet(ticketSet) {
+  return Array.isArray(ticketSet) && ticketSet.length > 0
+    && ticketSet.every(entry => object(entry) && object(entry.evidence) && entry.evidence.status === 'merged');
+}
+function reviewBudget({ countable, prior = [], head }) {
+  const finals = countable.filter(verdict => verdict.review_slot !== null);
+  return { lineage: countable.length, finals: finals.length, portions: countable.length - finals.length,
+    spent: finals.filter(verdict => verdict.verdict === 'needs-fix').length,
+    incompleteOnHead: prior.filter(verdict => verdict.head === head && verdict.review_completeness === 'incomplete'
+      && verdict.review_slot !== null).length };
+}
+function budgetRefusal(budget, portion) {
+  if (budget.lineage >= LINEAGE_BOUND) return 'lineage';
+  if (portion) return budget.portions >= PORTION_BOUND ? 'portions' : null;
+  if (budget.finals >= FINAL_BOUND) return 'ceiling';
+  return budget.incompleteOnHead >= INCOMPLETE_BOUND ? 'incomplete' : null;
+}
+// @contract: the record store is read only once the spent rounds reach ROUND_CAP, and never for a portion.
 function roundLookup(options) {
-  const countable = countableVerdicts(options);
-  const valid = countable.length < ROUND_CAP ? [] : extensionState({ ...options, countable, records: options.readRecords() });
+  const countable = countableVerdicts(options), portion = options.portion === true;
+  const budget = reviewBudget({ countable, prior: options.priorVerdicts, head: options.head });
+  const reason = budgetRefusal(budget, portion);
+  const idle = { countable, limit: portion ? LINEAGE_BOUND : ROUND_CAP, extension: null, slot: null, spent: budget.spent, budget };
+  if (reason) return { ...idle, round: null, state: 'limit', rounds_used: budget.lineage, reason };
+  if (portion) return { ...idle, ...nextRound({ ...options, limit: LINEAGE_BOUND, spent: 0 }) };
+  const valid = budget.spent < ROUND_CAP ? [] : extensionState({ ...options, countable, records: options.readRecords() });
   const limit = Math.min(ROUND_CEILING, ROUND_CAP + valid.length), here = valid.find(record => record.head === options.head);
   const extension = here ? { operator: here.operator, at: here.created_at, reason: here.reason } : null;
-  const next = nextRound({ ...options, limit });
-  const refused = next.state === 'ready' && countable.length >= ROUND_CAP && !(extension && next.scope === 'delta');
-  return { countable, ...(refused ? { round: null, state: 'limit', rounds_used: next.rounds_used,
-    reason: extension ? 'no-delta' : 'no-record' } : next), limit, extension };
+  const next = nextRound({ ...options, limit, spent: budget.spent });
+  const refused = next.state === 'ready' && budget.spent >= ROUND_CAP && !(extension && next.scope === 'delta');
+  const result = refused ? { round: null, state: 'limit', rounds_used: next.rounds_used, reason: extension ? 'no-delta' : 'no-record' } : next;
+  return { countable, ...result, limit, extension, slot: result.state === 'ready' ? budget.spent + 1 : null, spent: budget.spent, budget };
 }
 const LIMIT_REASONS = {
   'no-record': 'no extension record bound to this head exists; no further review can launch',
   'no-delta': 'the extended round must be a delta from the last counted review; the coverage chain does not allow one, so no full review will run',
+  ceiling: 'eight complete final reviews have run; no further review can launch',
+  incomplete: 'two reviews of this head were incomplete; no further review can launch',
+  portions: 'the portion reviews of this epic are used up; no further portion can launch',
+  lineage: 'the review lineage of this epic is at its bound; no further review can launch',
 };
 function limitMessage({ limit, reason }) {
   return LIMIT_REASONS[reason] || `${['three', 'four', 'five'][limit - ROUND_CAP]} rounds are spent; no further review can launch`;
@@ -637,7 +666,7 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };

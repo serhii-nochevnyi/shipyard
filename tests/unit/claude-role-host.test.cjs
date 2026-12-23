@@ -2276,6 +2276,14 @@ function codeFinding(overrides = {}) {
     fix_ticket: { title: 'Preserve updates', scope: 'Persist before acknowledgement.', files: ['src/role.txt'] }, ...overrides };
 }
 
+function spendRound(fixture, round, extra = {}) {
+  return { ...extra, mutateResult(result) {
+    const line_text = fs.readFileSync(path.join(fixture.root, 'src/role.txt'), 'utf8').split('\n')[0];
+    result.findings = [codeFinding({ line_text })];
+    result.dispositions = round === 1 ? [] : [{ ref: 'P-01', disposition: 'resolved' }];
+  } };
+}
+
 async function runCodeReview(fixture, extra = {}, requestExtra = {}) {
   const options = hostOptions(fixture, extra);
   const factory = options.createRuntimeHost;
@@ -2551,7 +2559,7 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
     let previous = null;
     for (let round = 1; round <= 3; round++) {
       if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
-      const result = await runCodeReview(fixture, { onLaunch(prompt) {
+      const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) {
         launches++;
         const status = require('../../plugins/delivery-pipeline/scripts/conveyor-scratch.cjs')
           .statusIgnoringScratch(fixture.root, { untracked: 'all', forJudge: true });
@@ -2565,8 +2573,8 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
         assert.equal(context.exact_diff.delta_base, previous);
         if (previous) assert.equal(context.exact_diff.base, previous);
         assert.equal(context.integration_base.commit, fixture.base);
-      } });
-      assert.equal(result.artifact.outcome, 'pass');
+      } }));
+      assert.equal(result.artifact.outcome, 'needs-fix');
       assert.equal(reviewArtifacts.authenticatedArchivePins(fixture.root).length, round * 3);
       assert.equal(require('../../plugins/delivery-pipeline/scripts/dispatch-record.cjs')
         .readProvenance(fixture.graphDir, result.dispatch.dispatch_id).role, 'code-review');
@@ -2608,7 +2616,7 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
 async function sealThreeRounds(fixture, seen = []) {
   for (let round = 1; round <= 3; round++) {
     if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
-    const result = await runCodeReview(fixture, { onLaunch(prompt) { seen.push(packetFromPrompt(prompt).role_context); } });
+    const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) { seen.push(packetFromPrompt(prompt).role_context); } }));
     const manifest = JSON.parse(fs.readFileSync(result.artifact.ref));
     for (const value of [seen.at(-1), result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
   }
@@ -2630,7 +2638,7 @@ test('code-review extended round seals the operator record for rounds 4 and 5 an
       write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture);
       const extension = grantExtension(fixture, { operator, reason: `pass ${round}` });
       let packet;
-      const result = await runCodeReview(fixture, { onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } });
+      const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } }));
       assert.equal(packet.review_round, round);
       assert.deepEqual(packet.review_extension, extension);
       assert.deepEqual(result.result.review_extension, extension);
@@ -2655,7 +2663,7 @@ test('code-review extended round refuses a reviewer-supplied review_extension, n
     write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
     const extension = grantExtension(fixture);
     for (const value of [...supplied, extension]) await refuse(value);
-    assert.deepEqual((await runCodeReview(fixture)).result.review_extension, extension);
+    assert.deepEqual((await runCodeReview(fixture, spendRound(fixture, 4))).result.review_extension, extension);
   } finally { cleanupFixture(fixture); }
 });
 
@@ -2677,9 +2685,9 @@ test('code-review extended round pins that a record removed after prepare still 
     write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
     const extension = grantExtension(fixture);
     const store = path.join(stateHome, '.local/state/shipyard/code-review-publications');
-    const result = await runCodeReview(fixture, { onLaunch() {
+    const result = await runCodeReview(fixture, spendRound(fixture, 4, { onLaunch() {
       for (const dir of fs.readdirSync(store)) fs.rmSync(path.join(store, dir, '101.extensions.json'));
-    } });
+    } }));
     assert.deepEqual(result.result.review_extension, extension);
     const current = reviewArtifacts.currentCodeReviewVerdict({ worktreePath: fixture.root, pr: 101, head: fixture.head,
       baseName: 'main', baseCommit: fixture.base, graphDir: fixture.graphDir });

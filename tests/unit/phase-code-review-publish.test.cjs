@@ -191,7 +191,7 @@ for (const jira of [null, 'PRJ-42']) {
       assert.equal(f.writes.length, 0);
       let prior = null;
       for (let round = 1; round <= 3; round++) {
-        f.seal(raw(), round, prior); prior = f.live().headRefOid;
+        f.seal(raw(true, [blocker]), round, prior); prior = f.live().headRefOid;
       }
       fs.writeFileSync(path.join(f.root, 'after.txt'), 'new head');
       f.git(['add', 'after.txt']); f.git(['commit', '--quiet', '-m', 'after cap']);
@@ -512,7 +512,9 @@ test('extended line shows the sealed value, not any record in the store', () => 
 test('extended line is absent for the limit and owed states, and the limit text is unchanged', () => {
   const f = fixture(null);
   try {
-    sealExtended(f);
+    let prior = null;
+    for (let round = 1; round <= 3; round++) { f.seal(raw(true, [blocker]), round, prior); prior = f.live().headRefOid; }
+    f.seal(raw(true, [blocker]), 4, prior, [], 'delta', GRANT);
     fs.writeFileSync(path.join(f.root, 'after.txt'), 'new head');
     f.git(['add', 'after.txt']); f.git(['commit', '--quiet', '-m', 'after round 4']);
     const limited = flow.status(f.input(), f.options);
