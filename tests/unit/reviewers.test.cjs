@@ -148,8 +148,7 @@ test('an explicit --repo is still pinned onto every call that takes one', () => 
 test('an approved review must name the current head', () => {
   const out = json(run(['unresolved', '27'], {
     STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
-    STUB_REVIEWS: JSON.stringify([review('coderabbitai[bot]', 'APPROVED', AFTER, '1111111111111111111111111111111111111111')]),
-    STUB_RULES_FAIL: '1',
+    STUB_REVIEWS: JSON.stringify([review('alice', 'APPROVED', AFTER, '1111111111111111111111111111111111111111', 'User')]),
   }));
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
   assert.match(out.review_freshness_reason, /current head/);
@@ -158,7 +157,7 @@ test('an approved review must name the current head', () => {
 test('an approved review on the current head is fresh', () => {
   const out = json(run(['unresolved', '27'], {
     STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
-    STUB_REVIEWS: JSON.stringify([review('coderabbitai[bot]', 'APPROVED', AFTER, HEAD_OID)]),
+    STUB_REVIEWS: JSON.stringify([review('alice', 'APPROVED', AFTER, HEAD_OID, 'User')]),
   }));
   assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
 });
@@ -185,109 +184,72 @@ test('an approved decision without readable review evidence is stale', () => {
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
 });
 
-// @contract: only declared stale bots may use positive current-head or branch-rule evidence.
-suite('reviewers — stale approval identity and branch evidence');
-const stale = (login, type = 'Bot') => review(login, 'APPROVED', BEFORE, '1'.repeat(40), type);
+// @contract: only a person's account (type User, no [bot] suffix) counts toward freshness.
+suite('reviewers — account type decides what counts as a review');
+const stale = (login, type = 'User') => review(login, 'APPROVED', BEFORE, '1'.repeat(40), type);
 const headReview = (login, type = 'User') => review(login, 'APPROVED', AFTER, HEAD_OID, type);
 const freshness = (rows, env = {}) => json(run(['unresolved', '27', '--repo', 'acme/demo'], {
   STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
   STUB_REVIEWS: JSON.stringify(rows), ...env,
 }));
 
-test('declared stale bot plus current human approval is fresh', () => {
-  const out = freshness([stale('coderabbitai[bot]'), headReview('alice')], { STUB_RULES_FAIL: '1' });
-  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
-});
-
-test('declared stale bot on a branch with no rules is fresh', () => {
-  const out = freshness([stale('coderabbitai[bot]')]);
-  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
-});
-
-for (const [name, env] of [
-  ['protected branch', { STUB_BRANCH: '{"protected":true}' }],
-  ['unreadable branch', { STUB_BRANCH_FAIL: '1' }],
-  ['unreadable rules', { STUB_RULES_FAIL: '1' }],
-]) test(`declared stale bot with ${name} stays stale`, () => {
-  const out = freshness([stale('coderabbitai[bot]')], env);
+test('an approval from a Bot account on the head is not fresh', () => {
+  const out = freshness([headReview('reviewer-app[bot]', 'Bot')]);
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+  assert.strictEqual(out.review_freshness_reason, 'the APPROVED review is not bound to the current head commit');
+  assert.strictEqual(out.remedy, 'a person must review the current head commit');
+});
+
+test('a User-typed row whose login ends in [bot] is dropped too', () => {
+  const out = freshness([headReview('reviewer-app[bot]', 'User')]);
+  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+});
+
+test('a person approval on the head is fresh', () => {
+  const out = freshness([headReview('alice')]);
+  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
   assert.strictEqual(out.remedy, null);
-  assert.deepStrictEqual(out.stale_authors, ['coderabbitai[bot]']);
 });
 
-test('stale human approval still blocks despite a head bot approval', () => {
-  const out = freshness([stale('alice', 'User'), headReview('coderabbitai[bot]', 'Bot')]);
+test('a stale person approval is not fresh and a later bot row changes nothing', () => {
+  const out = freshness([stale('alice'), headReview('reviewer-app[bot]', 'Bot')]);
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+  assert.deepStrictEqual(out.stale_authors, ['alice']);
 });
 
-test('unconfigured stale login counts as human', () => {
-  const out = freshness([stale('mystery[bot]')]);
-  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
-});
-
-test('configured bot login is treated as a bot', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-config-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['acme-bot[bot]'] } },
-  }));
-  const out = freshness([stale('acme-bot[bot]')], { TEST_PROJECT_ROOT: root });
+test('a stale bot approval is no longer waived by a person on the head', () => {
+  const out = freshness([stale('reviewer-app[bot]', 'Bot'), headReview('alice')]);
   assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
+  assert.deepStrictEqual(out.stale_authors, []);
+  assert.strictEqual(out.stale_bot_only, undefined);
 });
 
-test('configured wildcard matches a prefix and does not declare other logins', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-wildcard-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['acme-*'] } },
-  }));
-  const env = { TEST_PROJECT_ROOT: root };
-  assert.strictEqual(freshness([stale('acme-reviewer[bot]')], env).review_fresh, true);
-  assert.strictEqual(freshness([stale('mystery[bot]')], env).review_fresh, false);
-});
-
-test('freshness and branch probes are exported without running the CLI', () => {
+test('the removed bot policy helpers and fields are gone', () => {
   const exported = require(REVIEWERS);
   assert.strictEqual(typeof exported.reviewFreshness, 'function');
-  assert.strictEqual(typeof exported.branchRequiresNoReview, 'function');
-  assert.strictEqual(typeof exported.effectiveBotPolicy, 'function');
-  assert.strictEqual(typeof exported.isHumanHeadApproval, 'function');
+  assert.strictEqual(exported.reviewFreshness.length, 3);
+  assert.strictEqual(exported.isHumanHeadApproval.length, 3);
+  assert.strictEqual(exported.effectiveBotPolicy, undefined);
+  assert.strictEqual(exported.branchRequiresNoReview, undefined);
+  const view = JSON.parse(prView({ reviewDecision: 'CHANGES_REQUESTED' }));
+  const out = exported.reviewFreshness(view, [review('alice', 'CHANGES_REQUESTED', AFTER, HEAD_OID, 'User')], true);
+  assert.ok(!('bot_changes_only' in out) && !('stale_bot_only' in out), JSON.stringify(out));
 });
 
-test('effective bots use the target repository and keep built-ins with an explicit empty list', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-target-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['alice'], 'foreign/target': [] } },
-  }));
-  const { effectiveBotPolicy, isHumanHeadApproval } = require(REVIEWERS);
-  const bots = effectiveBotPolicy('foreign/target', undefined, root);
-  assert.ok(bots.includes('coderabbitai*') && bots.includes('copilot*'));
-  assert.ok(!bots.includes('alice'), JSON.stringify(bots));
-  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'author', bots), true);
-  assert.strictEqual(isHumanHeadApproval(headReview('coderabbitai[bot]', 'User'), HEAD_OID, 'author', bots), false);
-  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'alice', bots), false);
-  assert.strictEqual(isHumanHeadApproval(headReview('alice', null), HEAD_OID, 'author', bots), false);
+test('isHumanHeadApproval needs a person, the head and a reviewer other than the author', () => {
+  const { isHumanHeadApproval } = require(REVIEWERS);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'author'), true);
+  assert.strictEqual(isHumanHeadApproval(headReview('reviewer-app[bot]', 'User'), HEAD_OID, 'author'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('reviewer-app[bot]', 'Bot'), HEAD_OID, 'author'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'alice'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice', null), HEAD_OID, 'author'), false);
 });
 
-test('unknown target cannot establish a no-review waiver but a verified human head approval can', () => {
+test('an unreadable review timestamp is never fresh', () => {
   const { reviewFreshness } = require(REVIEWERS);
   const view = JSON.parse(prView({ reviewDecision: 'APPROVED', author: { login: 'author' } }));
-  assert.strictEqual(reviewFreshness(view, [stale('coderabbitai[bot]')], true, [], null).review_fresh, false);
-  assert.strictEqual(reviewFreshness(view, [stale('coderabbitai[bot]'), headReview('alice')], true, [], null).review_fresh, true);
-  assert.strictEqual(reviewFreshness(view, [stale('alice', 'User'), headReview('bob')], true, [], null).review_fresh, false);
-  assert.strictEqual(reviewFreshness(view, [{ ...headReview('alice'), submitted_at: 'unreadable' }], true, [], null).review_fresh, false);
-});
-
-test('a head approval with user.type Bot is not human evidence', () => {
-  const out = freshness([stale('coderabbitai[bot]'), headReview('mystery[bot]', 'Bot')], { STUB_RULES_FAIL: '1' });
-  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+  assert.strictEqual(reviewFreshness(view, [{ ...headReview('alice'), submitted_at: 'unreadable' }], true).review_fresh, false);
+  assert.strictEqual(reviewFreshness(view, [headReview('alice')], false).review_fresh, false);
 });
 
 test('the guard reads the merge state off the same call, so it costs no extra query', () => {

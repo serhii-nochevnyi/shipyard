@@ -771,16 +771,15 @@ test('delivery_pipeline.pr_title_format wins over the legacy namespace', () => {
 
 suite('per-repository config maps (ADR-020 D-01, D-05, D-07, D-09)');
 
-test('the four keys default to null in an empty configuration', () => {
-  for (const key of ['comment_markers', 'reviewer_bots', 'repo_remedies', 'verification_commands']) {
+test('the three keys default to null in an empty configuration', () => {
+  for (const key of ['comment_markers', 'repo_remedies', 'verification_commands']) {
     assert.strictEqual(withConfig({}).config[key], null, `${key} should default to unset`);
   }
 });
 
-test('all four keys are registered and accept their declared shapes without unknown-key warnings', () => {
+test('all three keys are registered and accept their declared shapes without unknown-key warnings', () => {
   const { config, warnings } = withConfig({
     comment_markers: { 'acme/widgets': ['P1', '<!--shipyard-->'], default: ['shipyard-ok', '@=-_.:'] },
-    reviewer_bots: { 'acme/widgets': ['coderabbitai[bot]', 'copilot-*'] },
     repo_remedies: {
       'acme/widgets': [{ signature: 'ci:failed', workflow: 'repair-ci.yml', inputs: { issue: '123' }, ref: 'main' }],
     },
@@ -792,7 +791,6 @@ test('all four keys are registered and accept their declared shapes without unkn
   assert.deepStrictEqual(config.comment_markers, {
     'acme/widgets': ['P1', '<!--shipyard-->'], default: ['shipyard-ok', '@=-_.:'],
   });
-  assert.deepStrictEqual(config.reviewer_bots, { 'acme/widgets': ['coderabbitai[bot]', 'copilot-*'] });
   assert.deepStrictEqual(config.repo_remedies, {
     'acme/widgets': [{ signature: 'ci:failed', workflow: 'repair-ci.yml', bot: 'github-actions[bot]',
       inputs: { issue: '123' }, ref: 'main' }],
@@ -806,7 +804,7 @@ test('all four keys are registered and accept their declared shapes without unkn
 });
 
 test('a non-map shape warns by key and falls back to null for each setting', () => {
-  for (const key of ['comment_markers', 'reviewer_bots', 'repo_remedies', 'verification_commands']) {
+  for (const key of ['comment_markers', 'repo_remedies', 'verification_commands']) {
     const { config, warnings } = withConfig({ [key]: 7 });
     assert.strictEqual(config[key], null, key);
     assert.ok(warnings.some((warning) => new RegExp(`pipeline\\.${key}`).test(warning)),
@@ -830,16 +828,11 @@ test('comment marker maps drop bad keys, arrays, and tokens with named warnings'
   assert.ok(warnings.some((warning) => /comment_markers.*default/.test(warning)), warnings.join('; '));
 });
 
-test('reviewer bot maps accept exact logins and one trailing prefix star, dropping invalid values', () => {
-  const { config, warnings } = withConfig({
-    reviewer_bots: {
-      'acme/widgets': ['coderabbitai[bot]', 'copilot-*', 'bot*name', 'bot**', 'two words', ''],
-      default: 'github-actions[bot]',
-    },
-  });
-  assert.deepStrictEqual(config.reviewer_bots, { 'acme/widgets': ['coderabbitai[bot]', 'copilot-*'] });
-  assert.ok(warnings.filter((warning) => /reviewer_bots/.test(warning)).length >= 4, warnings.join('; '));
-  assert.ok(warnings.some((warning) => /reviewer_bots.*default/.test(warning)), warnings.join('; '));
+test('a retired reviewer_bots setting loads and is reported as one unknown key', () => {
+  const { config, warnings } = withConfig({ reviewer_bots: { 'acme/widgets': ['coderabbitai[bot]'] } });
+  assert.ok(!('reviewer_bots' in config), JSON.stringify(config));
+  assert.strictEqual(warnings.filter((warning) => /unknown pipeline config key "reviewer_bots"/.test(warning)).length, 1,
+    warnings.join('; '));
 });
 
 test('repository remedies drop invalid slugs and entries with a warning naming the key', () => {
@@ -923,25 +916,22 @@ test('a repository verification command cannot use a shell string in place of ar
   assert.ok(warnings.some((warning) => /verification_commands.*argv/.test(warning)), warnings.join('; '));
 });
 
-test('delivery_pipeline values win over pipeline values for all four maps', () => {
+test('delivery_pipeline values win over pipeline values for all three maps', () => {
   const legacy = { 'acme/widgets': ['legacy'] };
   const declared = { 'acme/widgets': ['declared'] };
   const { config, warnings } = withRaw({
     pipeline: {
       comment_markers: legacy,
-      reviewer_bots: legacy,
       repo_remedies: { 'acme/widgets': [{ signature: 'old', workflow: 'old.yml' }] },
       verification_commands: { 'acme/widgets': [{ argv: ['old'] }] },
     },
     delivery_pipeline: {
       comment_markers: declared,
-      reviewer_bots: declared,
       repo_remedies: { 'acme/widgets': [{ signature: 'new', workflow: 'new.yml' }] },
       verification_commands: { 'acme/widgets': [{ argv: ['new'] }] },
     },
   });
   assert.deepStrictEqual(config.comment_markers, declared);
-  assert.deepStrictEqual(config.reviewer_bots, declared);
   assert.deepStrictEqual(config.repo_remedies, { 'acme/widgets': [{ signature: 'new', workflow: 'new.yml', bot: 'github-actions[bot]' }] });
   assert.deepStrictEqual(config.verification_commands, { 'acme/widgets': [{ argv: ['new'], profile: 'sandbox' }] });
   assert.deepStrictEqual(warnings, []);
@@ -951,7 +941,7 @@ test('repoValue picks a repository entry, then default, then null', () => {
   const cfg = { comment_markers: { 'acme/widgets': ['repo'], default: ['fallback'] } };
   assert.deepStrictEqual(repoValue(cfg, 'comment_markers', 'acme/widgets'), ['repo']);
   assert.deepStrictEqual(repoValue(cfg, 'comment_markers', 'other/repo'), ['fallback']);
-  assert.strictEqual(repoValue({ reviewer_bots: {} }, 'reviewer_bots', 'acme/widgets'), null);
+  assert.strictEqual(repoValue({ comment_markers: {} }, 'comment_markers', 'acme/widgets'), null);
   assert.strictEqual(repoValue(cfg, 'not_a_key', 'acme/widgets'), null);
 });
 

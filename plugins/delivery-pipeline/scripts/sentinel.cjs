@@ -30,7 +30,7 @@ const fs = require('fs');
 const path = require('path');
 const { diagnostic, runBounded, timeoutFromEnv } = require(path.join(__dirname, 'command-runner.cjs'));
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
-const { reviewFreshness, effectiveBotPolicy, isHumanHeadApproval } = require(path.join(__dirname, 'reviewers.cjs'));
+const { reviewFreshness, isHumanHeadApproval } = require(path.join(__dirname, 'reviewers.cjs'));
 const { withLock, lockDirFor, writeAtomic } = require(path.join(__dirname, 'lock.cjs'));
 const reviewSignatures = require(path.join(__dirname, 'review-signature.cjs'));
 const { classify, runIdOf, stateBucket, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
@@ -263,26 +263,14 @@ function reviewCheckpointApproval(pr, repo) {
   let reviews;
   try { reviews = JSON.parse(out); } catch { return false; }
   if (!Array.isArray(reviews)) return false;
-  let slug = repo;
-  if (!slug) {
-    const repoOut = gh(['repo', 'view', '--json', 'owner,name'], { tolerate: true });
-    if (typeof repoOut === 'string') {
-      try {
-        const value = JSON.parse(repoOut);
-        if (value.owner && value.owner.login && value.name) slug = `${value.owner.login}/${value.name}`;
-      } catch { /* @contract: an unreadable repo identity cannot match a repo-specific bot list. */ }
-    }
-  }
-  if (!slug) return false;
-  const bots = effectiveBotPolicy(slug, undefined, ROOT);
   for (const review of reviews) {
     if (!review || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
     if (!Number.isFinite(Date.parse(review.submitted_at || ''))) return false;
   }
   // @contract: freshness is a separate refusal; positive human identity and head binding are required as well.
-  const freshness = reviewFreshness({ ...pr, reviewDecision: 'APPROVED' }, reviews, true, bots, slug);
+  const freshness = reviewFreshness({ ...pr, reviewDecision: 'APPROVED' }, reviews, true);
   return freshness.fresh && freshness.approved_reviews.some((review) =>
-    isHumanHeadApproval(review, pr.headRefOid, pr.author, bots));
+    isHumanHeadApproval(review, pr.headRefOid, pr.author));
 }
 
 function reviewCheckpointReady(s) {

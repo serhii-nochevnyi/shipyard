@@ -48,7 +48,7 @@ const {
   matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber, validOid, verifiesPriorLandedPr,
 } = require(path.join(__dirname, 'ticket-pr-match.cjs'));
 const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
-const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
+const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
   authenticateEpicObserver, dependencyDigest, readEpicView } = require('./front.cjs');
@@ -248,7 +248,6 @@ function observationProjection(state) {
     if (Object.prototype.hasOwnProperty.call(s, 'review_fresh')) {
       projected.author = s.author || null;
       projected.approved_reviews = Array.isArray(s.approved_reviews) ? s.approved_reviews : [];
-      projected.reviewer_bots = Array.isArray(s.reviewer_bots) ? s.reviewer_bots : [];
       projected.review_fresh = s.review_fresh === true;
     }
     tickets[id] = projected;
@@ -651,7 +650,6 @@ function reviewCheckpointObservation(pr, repo) {
   const entry = {
     author: pr.author && typeof pr.author.login === 'string' ? { login: pr.author.login } : null,
     approved_reviews: [],
-    reviewer_bots: [],
     review_fresh: false,
     review_freshness_reason: null,
   };
@@ -662,8 +660,6 @@ function reviewCheckpointObservation(pr, repo) {
     entry.review_freshness_reason = 'repository identity could not be read';
     return entry;
   }
-  const configured = repoValue(cfg, 'reviewer_bots', slug);
-  entry.reviewer_bots = Array.isArray(configured) ? configured : [];
   const raw = gh(['api', `${apiBase(repo)}/pulls/${pr.number}/reviews`, '--paginate'], { tolerate: true });
   let reviews = null;
   let readable = false;
@@ -676,7 +672,7 @@ function reviewCheckpointObservation(pr, repo) {
       }
     } catch { /* @contract: A parse failure cannot count as a human approval. */ }
   }
-  const freshness = reviewFreshness(pr, reviews, readable, entry.reviewer_bots, slug);
+  const freshness = reviewFreshness(pr, reviews, readable);
   entry.approved_reviews = Array.isArray(freshness.approved_reviews) ? freshness.approved_reviews : [];
   entry.review_fresh = freshness.review_fresh === true;
   entry.review_freshness_reason = freshness.review_freshness_reason || null;

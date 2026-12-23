@@ -148,11 +148,10 @@ function needsHuman(ticket, row) {
     const s = row || {};
     const author = String((s.author && s.author.login) || s.author || '').toLowerCase();
     const approved = Array.isArray(s.approved_reviews) ? s.approved_reviews : [];
-    const { effectiveBotPolicy, isHumanHeadApproval } = require('./reviewers.cjs');
-    const bots = effectiveBotPolicy(s.repo, s.reviewer_bots);
+    const { isHumanHeadApproval } = require('./reviewers.cjs');
     // @contract: only a positively human, current-head review answers a review checkpoint.
     return !Boolean(author && s.head_sha && s.review_decision === 'APPROVED' && s.review_fresh === true
-      && approved.some((r) => isHumanHeadApproval(r, s.head_sha, author, bots)));
+      && approved.some((r) => isHumanHeadApproval(r, s.head_sha, author)));
   }
   return t.preauthorized !== true;
 }

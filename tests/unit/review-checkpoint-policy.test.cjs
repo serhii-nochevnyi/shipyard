@@ -56,8 +56,7 @@ function setup(reviewRows = reviews) {
   const ticket = { phase: '43', branch, epic, repo, title: 'checkpoint', depends_on: [],
     risk: 'high', human_checkpoint: true, checkpoint: 'review' };
   fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    git: { base_branch: 'main' }, pipeline: { repos: { [repo]: path.join(root, 'missing-checkout') },
-      reviewer_bots: { 'checkout/source': ['alice'], [repo]: [] } },
+    git: { base_branch: 'main' }, pipeline: { repos: { [repo]: path.join(root, 'missing-checkout') } },
     delivery_pipeline: { integration_mode: 'epic-stacked', gsd_sync: false },
   }));
   fs.writeFileSync(path.join(root, '.planning', 'graph', 'tickets.json'), JSON.stringify({
@@ -81,15 +80,15 @@ function run(f, script, args = []) {
   });
 }
 
-suite('review checkpoint board and live guard share target-repository bot freshness');
+suite('review checkpoint board and live guard share account-type freshness');
 
-test('stale built-in bot plus current human approval clears both decisions despite unknown rules', () => {
+test('stale bot plus current person approval clears both decisions', () => {
   const f = setup();
   try {
     const sync = run(f, 'state-sync.cjs');
     assert.strictEqual(sync.status, 0, `${sync.signal}: ${sync.stderr} ${sync.stdout}`);
     const row = JSON.parse(fs.readFileSync(path.join(f.root, '.planning', 'graph', 'delivery-state.json')))[id];
-    assert.deepStrictEqual(row.reviewer_bots, []);
+    assert.strictEqual('reviewer_bots' in row, false);
     assert.strictEqual(row.review_fresh, true, JSON.stringify(row));
     assert.strictEqual(needsHuman(f.ticket, row), false);
     const duty = run(f, 'sentinel.cjs', ['duty', '--json']);
@@ -103,7 +102,7 @@ test('stale built-in bot plus current human approval clears both decisions despi
   }
 });
 
-test('foreign unreadable rules cannot waive a stale-bot-only checkpoint', () => {
+test('a stale-bot-only checkpoint waits for a person and consults no branch rule', () => {
   const f = setup([reviews[0]]);
   try {
     const sync = run(f, 'state-sync.cjs');
@@ -115,8 +114,7 @@ test('foreign unreadable rules cannot waive a stale-bot-only checkpoint', () => 
     assert.strictEqual(duty.status, 0, duty.stderr);
     assert.strictEqual(JSON.parse(duty.stdout).items.find((entry) => entry.ticket === id).action, 'human');
     const calls = fs.readFileSync(f.callsPath, 'utf8').trim().split('\n').map(JSON.parse);
-    assert.ok(calls.some((args) => args[0] === 'api'
-      && args[1].startsWith(`repos/${repo}/rules/branches/`)));
+    assert.ok(!calls.some((args) => args[0] === 'api' && args[1].includes('/rules/branches/')));
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
