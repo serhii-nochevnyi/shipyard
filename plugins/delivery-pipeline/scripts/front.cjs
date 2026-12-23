@@ -2067,7 +2067,19 @@ function sharedCausesOf(graphDir, tickets) {
   }
 }
 
+function ownedWithinScope(owned, scope) {
+  if (!Array.isArray(scope) || !scope.length) return owned;
+  if (!Array.isArray(owned)) return [...scope];
+  const wanted = new Set(scope);
+  return owned.filter(id => wanted.has(id));
+}
+
+function parseScope(value) {
+  return [...new Set(String(value || '').split(',').map(s => s.trim()).filter(Boolean))];
+}
+
 module.exports = {
+  ownedWithinScope, parseScope,
   sharedCausesOf, computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
   updateEpicWait, maintainEpicWaitLease, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
@@ -2101,6 +2113,15 @@ if (require.main === module) {
   const argv = process.argv.slice(2);
   const value = name => { const at = argv.indexOf(name); return at < 0 ? undefined : argv[at + 1]; };
   const reference = value('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING;
+  const scopeAt = argv.indexOf('--scope');
+  const scope = scopeAt === -1 ? null : parseScope(argv[scopeAt + 1]);
+  if (scope) {
+    if (!scope.length) { process.stderr.write('front: --scope needs at least one ticket id\n'); process.exit(1); }
+    if (reference || argv.includes('--epic-binding') || value('--run-id') || process.env.SHIPYARD_RUN_ID) {
+      process.stderr.write('front: --scope does not combine with an epic binding or a ticket run\n');
+      process.exit(1);
+    }
+  }
   if (reference || argv.includes('--epic-binding')) {
     try {
       if (value('--run-id') || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
@@ -2212,11 +2233,17 @@ if (require.main === module) {
             throw new Error('owned ticket ' + id + ' has conflicting graph/state branch identity');
           }
         }
+        if (scope) {
+          const unknown = scope.filter(id => !tickets[id]);
+          if (unknown.length) throw new Error(`--scope names ticket(s) not in the graph: ${unknown.join(', ')}`);
+        }
         const trackerRecords = valid ? activeTrackerSnapshotLocked(dir, trackerStatuses) : {};
+        const protectedOwned = protectedTickets.size ? Object.keys(state).filter(id => !protectedTickets.has(id)) : undefined;
+        const scopedOwned = ownedWithinScope(protectedOwned, scope);
         const computed = computeFront(tickets, state, {
           parked, autoMerge, mergeWithoutCi, maxConcurrentAgents,
           ...(runInfo ? { ownedTickets: [runInfo.run.ticket.ticket] }
-            : protectedTickets.size ? { ownedTickets: Object.keys(state).filter(id => !protectedTickets.has(id)) } : {}),
+            : scopedOwned ? { ownedTickets: scopedOwned } : {}),
           configInvalid: !valid,
           drifted: activeDrift(root), escalated: activeParks(root, state),
           trackerStatuses,
@@ -2239,6 +2266,7 @@ if (require.main === module) {
           const derived = stateDerivedAt(dir);
           computed.source_generated_at = derived === null ? null : new Date(derived).toISOString();
         }
+        if (scope) computed.scope_by_run = scope;
         return computed;
 
       },
