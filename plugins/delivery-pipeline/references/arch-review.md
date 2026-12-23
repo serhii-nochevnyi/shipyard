@@ -142,6 +142,7 @@ Neither the declarations nor an empty finding list prove source consumption.
    the claim's file and line and write `missing command: <the narrowest command
    that would prove the claim>`; a general assertion that something was tested
    is not evidence.
+5. Check for an untraced mechanism. A new module, state file, command, config key or contract that the diff adds and that no requirement and no ADR decision names is a blocker: report it as a `violation` finding with `blocking: true` and `rule: "untraced-mechanism"`, citing in `adr` and `section` the decision list the diff exceeds, and in `hunk` the file:line that adds it. A requirement counts as naming it when the ticket's acceptance header or a selected ADR decision states it. Any other remark about complexity (an abstraction with one caller, a layer that only forwards, a helper that repeats a standard-library call) is an `informational` finding with `blocking: false`.
 
 ## Output (final message, structured)
 - `verdict: conform | violation | adr-outdated`

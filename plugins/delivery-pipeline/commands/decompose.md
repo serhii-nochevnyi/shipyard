@@ -647,6 +647,7 @@ freshly written. Do not report decomposition success without this.
      count and files. When the set clearly exceeds the estimate (for example
      more than 1.5× the tickets), say so and name the tickets that do not trace
      to a locked decision, so the user can cut them before approving.
+     Also name, per ticket, any plan that adds a module, state file, command, config key or contract that no requirement and no ADR decision names, labelled `untraced-mechanism`: architecture review and the integrator block such a mechanism after delivery, so cutting it here is cheaper.
 
    **Then ask which risk classes are pre-authorized.** Every "approve this merge?"
    that arrives at 3am is a decision that could have been made right here, with
