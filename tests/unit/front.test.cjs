@@ -966,7 +966,7 @@ test('a root with more unmerged dependents sorts first, beating id order', () =>
     'Z-k1': held('Z-root'), 'Z-k2': held('Z-root'),
     'Z-k3': held('Z-k1'), 'Z-k4': held('Z-k2'), 'Z-k5': held('Z-k3'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(
     f.actionable.execute, ['Z-root', 'A-root'],
     '5 unmerged dependents outrank 1, whatever the ids say'
@@ -994,7 +994,7 @@ test('a diamond counts the shared descendant once', () => {
     'A-chain': { status: 'pending', ready: true },
     'A-1': held('A-chain'), 'A-2': held('A-1'), 'A-3': held('A-2'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // descendants(Z-dia) is 3, which TIES the plain 3-chain and falls through to
   // the id. Double-counting D would make it 4 and put the diamond first.
   assert.deepStrictEqual(
@@ -1020,7 +1020,7 @@ test('a merged dependent needs no unblocking and is not counted', () => {
     'A-two': { status: 'pending', ready: true },
     'A-1': held('A-two'), 'A-2': held('A-1'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // Z-most has three dependents on paper but only one still needs unblocking.
   assert.deepStrictEqual(
     f.actionable.execute, ['A-two', 'Z-most'],
@@ -1037,7 +1037,7 @@ test('a parent still sorts before its own stacked child', () => {
     'Z-parent': { status: 'pending', ready: true },
     'A-child': { status: 'pending', ready: true },
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // The parent's descendant set strictly contains its unmerged child's, so
   // "drive the parents first" survives the new leading key by construction.
   assert.deepStrictEqual(f.actionable.execute, ['Z-parent', 'A-child']);
@@ -1084,7 +1084,7 @@ test('with descendants and depth tied, the slower repo starts first', () => {
     f.actionable.execute, ['Z-slow', 'A-fast'],
     'starting the slowest pipeline earliest overlaps its wait with the rest of the front'
   );
-  const none = computeFront(tickets, state, {});
+  const none = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(
     none.actionable.execute, ['A-fast', 'Z-slow'],
     'with no journal data the term falls through to the id, and nothing throws'
@@ -1103,7 +1103,7 @@ test('sentinel.duty inherits the bucket order, not the state key order', () => {
     'Z-many': { status: 'pr-open', pr: 2, draft: true, checks: checks() },
     'Z-k1': held('Z-many'), 'Z-k2': held('Z-many'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(f.actionable.finalize, ['Z-many', 'A-few']);
   assert.deepStrictEqual(
     f.sentinel.duty, ['Z-many', 'A-few'],
@@ -3137,6 +3137,33 @@ test('epic view preserves membership, same-phase evidence, global capacity and c
     os.userInfo = original;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+suite('front — a shared CI failure is waiting behind its one repair, not work for every ticket');
+
+test('two red tickets and one repair: the repair is work, the red ones wait on it', () => {
+  const h = (c) => c.repeat(40);
+  const tickets = { A: {}, B: {}, R: {} };
+  const row = (pr, head) => ({ status: 'pr-open', pr, draft: false, checks: checks(1), head_sha: head });
+  const state = { A: row(1, h('a')), B: row(2, h('b')), R: { status: 'pending', ready: true } };
+  const causes = {
+    A: { signature: 's', reason: 'base', head: h('a'), repair: 'R' },
+    B: { signature: 's', reason: 'siblings', head: h('b'), repair: 'R' },
+  };
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4, sharedCauses: causes });
+  assert.deepStrictEqual(f.actionable.execute, ['R']);
+  assert.deepStrictEqual(f.waiting.parent.slice().sort(), ['A', 'B']);
+  assert.strictEqual(f.parent_of.A, 'R');
+  assert.strictEqual(f.parent_of.B, 'R');
+  assert.deepStrictEqual(f.sentinel.waiting_parent.slice().sort(), ['A', 'B']);
+  assert.deepStrictEqual(f.actionable.fix, []);
+  assert.ok(formatFront(f).join('\n').includes('A'), 'the held ticket is printed');
+
+  const plain = computeFront(tickets, state, { maxConcurrentAgents: 4 });
+  assert.deepStrictEqual(plain.actionable.fix.slice().sort(), ['A', 'B'], 'no record, today behaviour');
+
+  const stale = computeFront(tickets, state, { maxConcurrentAgents: 4, sharedCauses: { A: { ...causes.A, head: h('z') } } });
+  assert.ok(stale.actionable.fix.includes('A'), 'a hold on another head is ignored');
 });
 
 done();

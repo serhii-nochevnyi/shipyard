@@ -24,9 +24,9 @@ const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harne
 const SCRIPTS = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts');
 const SENTINEL = path.join(SCRIPTS, 'sentinel.cjs');
 const {
-  movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf,
+  movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, causeHoldOf,
 } = require(path.join(SCRIPTS, 'parent-moving.cjs'));
-const { computeFront, formatFront } = require(path.join(SCRIPTS, 'front.cjs'));
+const { computeFront, formatFront, sharedCausesOf } = require(path.join(SCRIPTS, 'front.cjs'));
 
 const roots = [];
 
@@ -317,6 +317,120 @@ test('the reason says what the parent is DOING, not merely that it exists', () =
   assert.ok(/draft/.test(movingParentWhy('P', { P: { pr: 1, draft: true, checks: checks() } })));
   assert.ok(/green/.test(movingParentWhy('P', { P: { pr: 1, checks: checks() } })));
   assert.ok(/its PR/.test(movingParentWhy('P', {})), 'and it never invents a PR number');
+});
+
+suite('parent-moving — a failure shared with other tickets is held behind its one repair');
+
+const A40 = 'a'.repeat(40);
+const SIG = '0123456789abcdef';
+function causeFixture(over = {}) {
+  const t = {
+    A: { branch: 'ticket/A', epic: 'epic/9-x' },
+    B: { branch: 'ticket/B', epic: 'epic/9-x' },
+    C: { primary_parent: 'A', branch: 'ticket/C', epic: 'epic/9-x' },
+    R: { branch: 'ticket/R', epic: 'epic/9-x' },
+  };
+  const row = (n, ch, pr, head) => ({
+    status: 'pr-open', pr, draft: false, checks: ch, gate: conform, head_sha: head,
+    branch: `ticket/${n}`, epic: 'epic/9-x', pr_base: 'epic/9-x', merge_scope: 'stacked',
+  });
+  const st = {
+    A: row('A', checks(1), 1, A40), B: row('B', checks(), 2, 'b'.repeat(40)),
+    C: row('C', checks(1), 3, 'c'.repeat(40)), R: row('R', checks(0, 1), 4, 'd'.repeat(40)),
+  };
+  st.C.pr_base = 'ticket/A';
+  const record = over.record || { schema: 'shipyard.ci-causes.v1', causes: { [SIG]: {
+    file: 'package-lock.json', error_class: 'build', base: { pr: 9, head: 'b'.repeat(40) },
+    tickets: { A: { head: A40, at: '2026-01-01T00:00:00.000Z' } },
+    repair: { attempts: 1, tickets: over.repair || ['R'] } } } };
+  const root = project({ tickets: t, state: st });
+  const graph = path.join(root, '.planning', 'graph');
+  fs.writeFileSync(path.join(graph, 'ci-causes.json'), over.raw || JSON.stringify(record));
+  return { root, graph, t, st };
+}
+const boardOf = (fx, opts = {}) => computeFront(fx.t, fx.st, { sharedCauses: sharedCausesOf(fx.graph, fx.t), ...opts });
+
+test('a red ticket in a shared cause is waiting.parent and wait-parent, with the same sentence', () => {
+  const fx = causeFixture();
+  const f = boardOf(fx);
+  const { byId } = duty(fx.root);
+  assert.strictEqual(bucketOf(f, 'A'), 'waiting.parent', f.why.A);
+  assert.strictEqual(f.parent_of.A, 'R');
+  assert.ok(f.why.A.includes('R') && f.why.A.includes('already failing on the base'), f.why.A);
+  assert.strictEqual(byId.A.action, 'wait-parent', byId.A.why);
+  assert.strictEqual(byId.A.why, f.why.A);
+});
+
+test('the repair ticket and a green ticket are never held', () => {
+  const fx = causeFixture();
+  const f = boardOf(fx);
+  const { byId } = duty(fx.root);
+  assert.notStrictEqual(bucketOf(f, 'R'), 'waiting.parent');
+  assert.notStrictEqual(byId.R.action, 'wait-parent');
+  assert.notStrictEqual(bucketOf(f, 'B'), 'waiting.parent');
+  assert.notStrictEqual(byId.B.action, 'wait-parent');
+});
+
+test('the hold ends when the repair merges, is parked, or the head changes', () => {
+  let fx = causeFixture();
+  fx.st.R.status = 'merged';
+  assert.strictEqual(bucketOf(boardOf(fx), 'A'), 'actionable.fix');
+  fx = causeFixture();
+  fx.st.R.status = 'merged';
+  fs.writeFileSync(path.join(fx.root, '.planning', 'graph', 'delivery-state.json'), JSON.stringify(fx.st));
+  assert.strictEqual(duty(fx.root).byId.A.action, 'ci-fix');
+
+  fx = causeFixture();
+  assert.strictEqual(bucketOf(boardOf(fx, { parked: ['R'] }), 'A'), 'actionable.fix');
+  assert.strictEqual(duty(fx.root, ['--parked', 'R']).byId.A.action, 'ci-fix');
+
+  fx = causeFixture();
+  fx.st.A.head_sha = 'c'.repeat(40);
+  assert.strictEqual(bucketOf(boardOf(fx), 'A'), 'actionable.fix');
+  fs.writeFileSync(path.join(fx.root, '.planning', 'graph', 'delivery-state.json'), JSON.stringify(fx.st));
+  assert.strictEqual(duty(fx.root).byId.A.action, 'ci-fix');
+});
+
+test('no repair ticket, or one that is not in the graph, holds nothing', () => {
+  for (const repair of [[], ['GONE']]) {
+    const fx = causeFixture({ repair });
+    assert.strictEqual(bucketOf(boardOf(fx), 'A'), 'actionable.fix');
+    assert.strictEqual(duty(fx.root).byId.A.action, 'ci-fix');
+  }
+});
+
+test('the moving-parent hold still wins over the cause hold', () => {
+  const fx = causeFixture();
+  const f = boardOf(fx);
+  const { byId } = duty(fx.root);
+  assert.strictEqual(bucketOf(f, 'C'), 'waiting.parent');
+  assert.strictEqual(f.parent_of.C, 'A');
+  assert.strictEqual(byId.C.action, 'wait-parent');
+  assert.ok(/whose PR is still open/.test(byId.C.why), byId.C.why);
+});
+
+test('a corrupt ci-causes.json holds nothing and names the file', () => {
+  const fx = causeFixture({ raw: '{' });
+  const orig = process.stderr.write;
+  let err = '';
+  process.stderr.write = (m) => { err += m; return true; };
+  let causes;
+  try { causes = sharedCausesOf(fx.graph, fx.t); } finally { process.stderr.write = orig; }
+  assert.deepStrictEqual(causes, {});
+  assert.ok(err.includes('ci-causes.json'), err);
+  assert.strictEqual(bucketOf(computeFront(fx.t, fx.st, { sharedCauses: causes }), 'A'), 'actionable.fix');
+  assert.strictEqual(duty(fx.root).byId.A.action, 'ci-fix');
+});
+
+test('causeHoldOf answers directly', () => {
+  const fx = causeFixture();
+  const causes = sharedCausesOf(fx.graph, fx.t);
+  const ctx = { tickets: fx.t, state: fx.st, parked: null, causes };
+  assert.deepStrictEqual(causeHoldOf('A', ctx), { repair: 'R', signature: SIG, reason: 'base', head: A40 });
+  assert.strictEqual(causeHoldOf('A', { ...ctx, parked: new Set(['R']) }), null);
+  assert.strictEqual(causeHoldOf('A', { ...ctx, parked: ['R'] }), null);
+  assert.strictEqual(causeHoldOf('A', { ...ctx, causes: undefined }), null);
+  assert.strictEqual(causeHoldOf('R', ctx), null);
 });
 
 for (const r of roots) {
