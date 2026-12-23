@@ -45,9 +45,7 @@ bootstrap, marketplace installation or a second delivery orchestrator. Fresh
 top-level router entry retains its normal bootstrap.
 
 
-For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. CodeRabbit
-and Copilot do not know this project's ADRs — you are the only reviewer that
-checks against them.
+For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. No other reviewer checks against this project's ADRs; you are the only one.
 
 ## Verification contract
 

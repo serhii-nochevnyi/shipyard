@@ -25,7 +25,7 @@ function claudePolicy() {
     '  Anthropic work with Codex models.',
     '- Never run pdf-review (/pdf-review:run or any pdf-review skill) without the',
     '  user\'s explicit permission. Review with shipyard\'s own review roles and your',
-    '  own review tools, plus GitHub\'s reviewers (CodeRabbit, Copilot).',
+    '  own review tools.',
     '- The user should not have to invoke GSD or shipyard manually.',
     'Skip this entirely for pure questions, discussion, or non-code chatter.',
   ].join('\n');
@@ -56,7 +56,7 @@ function codexBlock(phase, marketplace = false) {
     '  only the policy signals for escalation. Never use Anthropic models here.',
     '- Never run pdf-review (any pdf-review skill or command) without the user\'s',
     '  explicit permission. Review with shipyard\'s own review roles and your own',
-    '  review tools, plus GitHub\'s reviewers (CodeRabbit, Copilot).',
+    '  review tools.',
     '- The user should not have to invoke GSD or shipyard manually.',
     'Skip this entirely for pure questions, discussion, or non-code chatter.',
     AUTO_ROUTE_END,

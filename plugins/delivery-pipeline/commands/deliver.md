@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: "Delivery (loop 3): cold start → ticket board → scope selection → worktree/PR per ticket → babysit to green (CI + CodeRabbit/Copilot re-init). At the end of the phase — integrator. Use when tickets already exist and the user explicitly wants them shipped as PRs — it opens PRs and drives merges, so invoke it deliberately, not from idle discussion."
+description: "Delivery (loop 3): cold start → ticket board → scope selection → worktree/PR per ticket → babysit to green (CI and review threads). At the end of the phase — integrator. Use when tickets already exist and the user explicitly wants them shipped as PRs — it opens PRs and drives merges, so invoke it deliberately, not from idle discussion."
 argument-hint: "[comma-separated tickets] [--epic-enrollment ID (Codex whole phase)]"
 allowed-tools:
   - Read
@@ -157,14 +157,13 @@ opens into its epic branch (`epic/<phase>`, or `feat/<slug>` in a target
 project) or onto the branch of a parent ticket in the same epic carries `pdf-review:skip`,
 which turns the pdf-review merge gate green without a review; a PR into the
 default branch gets no label. Review with shipyard's own roles (code-review,
-arch-review, integrator, review-fix) and your runtime's review tools, plus
-GitHub's reviewers through `reviewers.cjs reinit` (CodeRabbit, Copilot).
+arch-review, integrator, review-fix) and your runtime's review tools.
 
 ## The PR sentinel (вартовий) — leave a guard, take the next work
 
 Once a ticket has an open PR, two jobs run at different speeds: **cascading**
-(open the children's branches — minutes) and **driving that PR to green** (CI,
-CodeRabbit, Copilot — tens of minutes of waiting). They are split:
+(open the children's branches — minutes) and **driving that PR to green** (CI
+and review threads — tens of minutes of waiting). They are split:
 
 ```text
 main loop   execute / publish  — worktrees, executors, new PRs, the cascade
@@ -1031,8 +1030,7 @@ prints `0 agents` the project config does not parse: fix the file.
    only a reference), `base-merge.cjs` (base is the epic and the ticket HAS a primary
    parent), PR hygiene, the `pdf-review:skip` label (base is the ticket's epic or a
    same-epic parent's branch: listed, created if missing, before the push), `publish-gate.cjs`,
-   `git push`, `gh pr create --draft` (with that label), the ledger entry and the
-   first `reviewers.cjs reinit`. On a refusal:
+   `git push`, `gh pr create --draft` (with that label), the ledger entry. On a refusal:
    - scope: a decision, never a retry — revert the stray edit and escalate, or
      re-plan with the path declared;
    - comment policy: `comment-policy.cjs clean <T> --worktree <worktree> --base
@@ -1278,9 +1276,8 @@ loop:
      no checks reported at all → state-sync flags it; treat "green" as "nothing ran"
        and say so to the human rather than reporting the PR as verified
 
-  b. reviewers.cjs feedback <pr>   (threads + the bots' PR-level comments +
-     verdicts + engagement — `unresolved` alone is only half of what CodeRabbit
-     and Copilot said)
+  b. reviewers.cjs feedback <pr>   (threads and review
+     verdicts — `unresolved` alone is only half of what a reviewer said)
      there is feedback → submit `review-fix` by building the role request from
        the canonical ticket graph and review evidence file:
 
@@ -1290,8 +1287,7 @@ loop:
        ```
 
        The builder behaves as for ci-fix (path + SHA-256, exit 2 = named refusal,
-       never hand-built). `code-change`/`no-code-change`, every thread and bot
-       comment, the prior-attempt record, signed `signatureState` and a verified
+       never hand-built). `code-change`/`no-code-change`, every thread, the prior-attempt record, signed `signatureState` and a verified
        prior receipt are evidence the host binds before launch. Codex uses
        `shipyard-review-fix.toml` → `shipyard-review-fix-repeat.toml` →
        `shipyard-review-fix-deep.toml`; Claude uses Sonnet/high → Sonnet/xhigh →
@@ -1535,7 +1531,7 @@ log-event refuses the bare events).
    boundary receipt in `priorApplied` and its `previous_dispatch_id`.
    `attemptHistory` is a PRE-RENDERED string that you produce (omit it on a first
    attempt — an empty section would claim that nothing was tried). One parallel
-   pass; each agent pushes at most once and does reinit itself; `escalate` →
+   pass; each agent pushes at most once; `escalate` →
    `escalation-record.cjs mark` without halting the other PRs. The host result is
    bounded (`status`, `pushed`, `notes`, `hypothesis`, counts or references);
    resolve the complete evidence only through the trusted role artifact: for a
@@ -2022,5 +2018,5 @@ driving PRs hands the user a half-truth.
   a worktree the main loop created (two orchestrators isolating the same plans
   loses commits). GSD's fixer never runs in the conveyor.
 - Every state change goes through state-sync, never hand-edited state files.
-- Bot reviewers can be wrong: disagreement with justification is a legal
+- A reviewer can be wrong: disagreement with justification is a legal
   review-fix result, blind execution is not.
