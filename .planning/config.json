@@ -1678,6 +1678,15 @@
           ],
           "profile": "host",
           "timeout_s": 1800
+        },
+        {
+          "argv": [
+            "node",
+            "--test",
+            "tests/unit/repair-artifacts.test.cjs"
+          ],
+          "profile": "host",
+          "timeout_s": 1800
         }
       ]
     },

@@ -7071,7 +7071,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/commands/bench.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, '.shipyard/generated/gsd-delivery-rules/SKILL.md', plugins/delivery-pipeline/references/pr-sentinel.md, plugins/delivery-pipeline/references/arch-review.md, plugins/delivery-pipeline/references/review-fix.md, plugins/delivery-pipeline/references/integrator.md, plugins/delivery-pipeline/scripts/auto-route.cjs, plugins/delivery-pipeline/workflows/fix-round.mjs, tests/unit/auto-route.test.cjs, tests/unit/reviewer-bot-text.test.cjs]
+    files: [plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/commands/bench.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, '.shipyard/generated/gsd-delivery-rules/SKILL.md', plugins/delivery-pipeline/references/pr-sentinel.md, plugins/delivery-pipeline/references/arch-review.md, plugins/delivery-pipeline/references/review-fix.md, plugins/delivery-pipeline/references/integrator.md, plugins/delivery-pipeline/scripts/auto-route.cjs, plugins/delivery-pipeline/workflows/fix-round.mjs, tests/unit/auto-route.test.cjs, tests/unit/reviewer-bot-text.test.cjs, tests/unit/repair-artifacts.test.cjs]
     risk: low
     human_checkpoint: false
     checkpoint: null

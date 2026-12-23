@@ -12642,7 +12642,8 @@
         "plugins/delivery-pipeline/scripts/auto-route.cjs",
         "plugins/delivery-pipeline/workflows/fix-round.mjs",
         "tests/unit/auto-route.test.cjs",
-        "tests/unit/reviewer-bot-text.test.cjs"
+        "tests/unit/reviewer-bot-text.test.cjs",
+        "tests/unit/repair-artifacts.test.cjs"
       ],
       "risk": "low",
       "type": "implementation",
