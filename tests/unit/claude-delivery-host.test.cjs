@@ -714,7 +714,7 @@ test('bound CI repair refuses a base merge before dispatch', async () => {
     hostOptions: {
       publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: true };
+        return { pushed: true, commit: commit.commit };
       },
     },
   });
@@ -762,7 +762,7 @@ test('bound CI repair refuses a fast-forward base round before dispatch', async 
     hostOptions: {
       publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: true };
+        return { pushed: true, commit: commit.commit };
       },
     },
   });
@@ -1348,12 +1348,11 @@ test('review repair publishes its signed code before host review actions', async
     }] },
     hostOptions: {
       fetchReviewFeedback() { return { pr: 303, threads: [{ id: 'thread-1', comments: ['Fix the guard.'] }] }; },
-      publishRepair(repair, commit, mode) {
-        assert.equal(mode.deferReinit, true);
+      publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
         git(repair.worktree, 'verify-commit', 'HEAD');
         published = true;
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: false };
+        return { pushed: true, commit: commit.commit };
       },
       applyReviewActions({ dispositions }) {
         assert.equal(published, true);

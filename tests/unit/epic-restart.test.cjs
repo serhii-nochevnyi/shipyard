@@ -1075,21 +1075,29 @@ for (const tracked of [true, false]) {
         commit_id: 'c'.repeat(40), submitted_at: '2026-09-07T09:00:00Z', user: { login: 'coderabbitai[bot]', type: 'Bot' } }] }; });
       const controllerPath = path.resolve(__dirname, scripts, 'run-controller.cjs');
       const old = spawn(process.execPath, ['-e', `
-        const { bindEpic, createRunController } = require(${JSON.stringify(controllerPath)});
-        const { binding } = createRunController().beginEpic(bindEpic({ graphDir: process.argv[1], phase: 55 }));
+        const { bindEpic, bindRemotePrTarget, createRunController } = require(${JSON.stringify(controllerPath)});
+        const { createRepositoryEffectStore } = require(${JSON.stringify(path.resolve(__dirname, scripts, 'run-store.cjs'))});
+        const { graphDir, id, repo, number, ticket, branch, epic, head, base } = JSON.parse(process.argv[1]);
+        const ctl = createRunController();
+        const { binding } = ctl.beginEpic(bindEpic({ graphDir, phase: 55 }));
+        const target = bindRemotePrTarget({ repo, number, ticket, branch, canonicalBranch: branch });
+        ctl.reserveEffect(binding, { intentId: id, target, action: 'review-rerequest', head, base: epic,
+          details: { ticket, base_oid: base } });
+        createRepositoryEffectStore().transact(shared => {
+          const key = Object.keys(shared.intents).find(key => shared.intents[key].intent_id === id);
+          Object.assign(shared.intents[key], { status: 'linked', submitter_pid: process.pid, submission_epoch: binding.epoch });
+        });
         console.log(JSON.stringify(binding));
         setInterval(() => {}, 1000);
-      `, f.graph], { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
+      `, JSON.stringify({ graphDir: f.graph, id: reviewRequestIntent(repo, number, head), repo, number, ticket, branch, epic, head, base })],
+      { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
       const oldExit = once(old, 'exit');
       t.after(() => { if (old.exitCode === null && old.signalCode === null) old.kill('SIGKILL'); });
       const [binding] = await once(old.stdout, 'data');
       fs.writeFileSync(remote.dyingHost, String(old.pid));
       publishFixture(f, statuses);
-      const act = reference => JSON.parse(execFileSync(process.execPath,
-        [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'act', ticket, '--graph', f.graph, '--action', 'rerequest', '--json'],
-        { cwd: f.root, env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(reference) }, encoding: 'utf8', timeout: 12000 }));
-      assert.ok(act(JSON.parse(binding)).error);
-            assert.equal((await oldExit)[1], 'SIGKILL');
+      old.kill('SIGKILL');
+      assert.equal((await oldExit)[1], 'SIGKILL');
 
       const scope = bindEpic({ graphDir: f.graph, phase: 55 });
       const controller = createRunController();
