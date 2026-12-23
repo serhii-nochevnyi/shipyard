@@ -834,22 +834,20 @@ test('a human head approval merges and journals checkpoint review', () => {
   assert.ok(journal.split('\n').some((line) => line && JSON.parse(line).checkpoint === 'review'));
 });
 
-test('a stale built-in bot review does not hide a human approval on the head', () => {
+test('a stale bot review is dropped and a person approval on the head still merges', () => {
   const staleBot = { ...approval('coderabbitai[bot]', 'Bot'), commit_id: 'old-head',
     submitted_at: '2026-09-28T01:00:00Z' };
   const { result } = reviewMerge([staleBot, approval('alice')]);
   assert.strictEqual(result.merged, true, result.blockers.join('; '));
 });
 
-test('foreign checkpoint uses its own empty bot config and keeps live human-head approval', () => {
+test('foreign checkpoint keeps live person-head approval and drops a stale bot row', () => {
   const repo = 'foreign/target';
   const root = project({
     tickets: { A: { human_checkpoint: true, checkpoint: 'review', repo,
       branch: 'ticket/A', epic: 'epic/21-x' } },
     state: { A: { ...openGreen(9, 'ticket/A', 'epic/21-x'), repo } },
-    config: { ...epicConfig, delivery_pipeline: { reviewer_bots: {
-      'acme/demo': ['alice'], [repo]: [],
-    } } },
+    config: epicConfig,
   });
   const log = path.join(root, 'gh-calls.log');
   const staleBot = { ...approval('coderabbitai[bot]', 'Bot'), commit_id: 'old-head',
@@ -862,7 +860,7 @@ test('foreign checkpoint uses its own empty bot config and keeps live human-head
   const staleEnv = onPath(stubGh(), { ...base, STUB_REVIEWS: JSON.stringify([staleBot]) });
   const stale = JSON.parse(run(root, ['duty', '--json'], { env: staleEnv }).stdout).items[0];
   assert.strictEqual(stale.action, 'human', stale.why);
-  assert.ok(fs.readFileSync(log, 'utf8').includes(`api repos/${repo}/rules/branches/`));
+  assert.ok(!fs.readFileSync(log, 'utf8').includes('/rules/branches/'));
 });
 
 test('unreadable live review history never authorizes checkpoint merge', () => {
@@ -925,16 +923,8 @@ for (const [label, reviews, overrides] of [
   });
 }
 
-test('a configured bot login cannot authorize a review checkpoint', () => {
-  const root = project({
-    tickets: { A: { human_checkpoint: true, checkpoint: 'review', branch: 'ticket/A', epic: 'epic/21-x' } },
-    state: { A: openGreen(9, 'ticket/A', 'epic/21-x') },
-    config: { ...epicConfig, delivery_pipeline: { reviewer_bots: { 'acme/demo': ['review-helper*'] } } },
-  });
-  const env = onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/A',
-    STUB_HEAD_OID: 'head-1', STUB_PR: '9', STUB_REVIEW_DECISION: '"APPROVED"',
-    STUB_REVIEWS: JSON.stringify([approval('review-helper-1')]) });
-  const result = JSON.parse(run(root, ['merge', 'A', '--json'], { env }).stdout).results[0];
+test('a bot approval of the head does not satisfy a review checkpoint', () => {
+  const { result } = reviewMerge([approval('reviewer-app[bot]', 'Bot'), approval('reviewer-app[bot]', 'User')]);
   assert.strictEqual(result.merged, false);
   assert.ok(result.blockers.includes('awaiting human review'), result.blockers.join('; '));
 });

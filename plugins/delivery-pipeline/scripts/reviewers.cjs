@@ -24,7 +24,6 @@ const { isDevelopmentArtifact } = require('./development-artifacts.cjs');
 
 const { execFileSync } = require('child_process');
 const reviewSignatures = require('./review-signature.cjs');
-const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -101,15 +100,6 @@ const REVIEW_COMMAND_REPLY = /<!--\s*CodeRabbit review command invocation:\s*v\d
 const isReviewCommandReply = (login, body) => isCodeRabbit(login) && REVIEW_COMMAND_REPLY.test(String(body || ''));
 const isCopilot = (login) => String(login || '').toLowerCase().startsWith('copilot');
 
-// @contract: built-in bot identities remain active even with an explicit empty list.
-function botIdentity(login, configured = []) {
-  const name = String(login || '').toLowerCase();
-  return configured.some((entry) => {
-    const value = String(entry).toLowerCase();
-    return value.endsWith('*') ? name.startsWith(value.slice(0, -1)) : name === value;
-  });
-}
-
 function targetRepository(repo = REPO) {
   if (repo && /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) return repo;
   const view = ghJson(['repo', 'view', '--json', 'owner,name'], null);
@@ -117,29 +107,17 @@ function targetRepository(repo = REPO) {
     ? `${view.owner.login}/${view.name}` : null;
 }
 
-// @contract: classify against the target repository, never the process checkout.
-function effectiveBotPolicy(repo, configured = undefined, projectRoot = process.cwd()) {
-  const value = configured === undefined && repo
-    ? repoValue(loadConfig(projectRoot), 'reviewer_bots', repo) : configured;
-  return ['coderabbitai*', 'copilot*', ...(Array.isArray(value) ? value : [])];
+// @security: only a person's account (type User, no [bot] suffix) counts as a review.
+function countedReviews(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((r) => r && r.user && r.user.type === 'User'
+    && !String(r.user.login || '').toLowerCase().endsWith('[bot]'));
 }
 
-function isHumanHeadApproval(row, headSha, prAuthor, bots) {
+function isHumanHeadApproval(row, headSha, prAuthor) {
   const login = String(row && row.user && row.user.login || '').toLowerCase();
   const author = String(prAuthor && prAuthor.login || prAuthor || '').toLowerCase();
   return Boolean(row && row.state === 'APPROVED' && headSha && row.commit_id === headSha
-    && row.user && row.user.type === 'User' && login && login !== author
-    && !login.endsWith('[bot]') && !botIdentity(login, bots));
-}
-
-// @contract: both readable rule surfaces must affirm no review requirement; unknown repo refuses.
-function branchRequiresNoReview(base, repo = null) {
-  if (!base || !repo || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)) return false;
-  const encoded = encodeURIComponent(base);
-  const rules = ghJsonResult(['api', `repos/${repo}/rules/branches/${encoded}`]);
-  if (!rules.ok || !Array.isArray(rules.value) || rules.value.length !== 0) return false;
-  const branch = ghJsonResult(['api', `repos/${repo}/branches/${encoded}`]);
-  return Boolean(branch.ok && branch.value && branch.value.protected === false);
+    && countedReviews([row]).length === 1 && login && login !== author);
 }
 
 // Timestamps, in one place: `prActivity` reduces rows to their newest date and
@@ -172,7 +150,6 @@ function currentVerdicts(rows) {
 }
 const verdictRow = (r) => ({
   author: (r.user && r.user.login) || 'unknown',
-  bot: isCodeRabbit(r.user && r.user.login) || isCopilot(r.user && r.user.login),
   state: r.state,
   submitted_at: r.submitted_at,
   url: r.html_url,
@@ -189,17 +166,13 @@ function processOnly(view) {
     && view.files.every(file => isDevelopmentArtifact(file.path));
 }
 
-function reviewFreshness(view, reviews, readable = true, configured = undefined, repo = null) {
+function reviewFreshness(view, reviews, readable) {
   if (processOnly(view)) {
     return { fresh: true, reason: 'development-artifacts-only', stale_authors: [], remedy: null,
       review_fresh: true, review_freshness_required: false, review_freshness_reason: null };
   }
   if (!view || view.reviewDecision !== 'APPROVED') {
-    const standing = readable && view?.reviewDecision === 'CHANGES_REQUESTED'
-      ? currentVerdicts(normalizedReviews(reviews)).filter((row) => row.state === 'CHANGES_REQUESTED') : [];
-    const target = standing.length ? repo || (configured === undefined ? targetRepository() : null) : null;
-    const bots = standing.length ? effectiveBotPolicy(target, configured) : null;
-    return { bot_changes_only: standing.length > 0 && standing.every((row) => botIdentity(row.author, bots)), head_sha: view?.headRefOid || null, fresh: true, reason: null, stale_authors: [], remedy: null,
+    return { head_sha: view?.headRefOid || null, fresh: true, reason: null, stale_authors: [], remedy: null,
       review_fresh: true, review_freshness_required: false, review_freshness_reason: null };
   }
   const headSha = view.headRefOid || null;
@@ -207,26 +180,18 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
     .map((commit) => at(commit.committedDate || commit.authoredDate))
     .filter((value) => value > 0);
   const headAt = headDates.length ? Math.max(...headDates) : 0;
-  const observed = normalizedReviews(reviews);
+  const observed = normalizedReviews(countedReviews(reviews));
   const validReviews = readable && observed.every((row) => !DECIDING.has(row.state)
     || Number.isFinite(Date.parse(row.submitted_at || '')));
   const current = currentVerdicts(observed);
   const approvals = current.filter((row) => row.state === 'APPROVED');
   const stale = approvals.filter((row) => row.commit_id !== headSha);
   const onHead = approvals.filter((row) => row.commit_id === headSha);
-  const target = repo || (configured === undefined ? targetRepository() : null);
-  const bots = effectiveBotPolicy(target, configured);
-  const staleBotOnly = validReviews && Boolean(headSha) && stale.length > 0
-    && stale.every((row) => botIdentity(row.author, bots));
-  const humanOnHead = onHead.some((row) => isHumanHeadApproval(row, headSha, view.author, bots));
-  // @contract: a stale human remains a refusal even if another reviewer approved this head.
-  const ignored = staleBotOnly && (humanOnHead || branchRequiresNoReview(view.baseRefName, target));
-  const fresh = validReviews && Boolean(headSha) && (stale.length === 0 && onHead.length > 0 || ignored);
-  const reason = ignored ? 'stale-bot-ignored' : fresh ? null : 'the APPROVED review is not bound to the current head commit';
-  const remedy = null;
+  const fresh = validReviews && Boolean(headSha) && stale.length === 0 && onHead.length > 0;
+  const reason = fresh ? null : 'the APPROVED review is not bound to the current head commit';
+  const remedy = fresh ? null : 'a person must review the current head commit';
   return {
     fresh, reason, stale_authors: stale.map((row) => row.author), remedy,
-    stale_bot_only: staleBotOnly,
     review_fresh: fresh,
     review_freshness_required: true,
     review_freshness_reason: reason,
@@ -247,7 +212,7 @@ function reviewFreshness(view, reviews, readable = true, configured = undefined,
 
 // @contract: importing these probes must never run the reviewers CLI or contact GitHub.
 if (require.main !== module) {
-  module.exports = { reviewFreshness, branchRequiresNoReview, effectiveBotPolicy, isHumanHeadApproval };
+  module.exports = { reviewFreshness, isHumanHeadApproval };
   return;
 }
 

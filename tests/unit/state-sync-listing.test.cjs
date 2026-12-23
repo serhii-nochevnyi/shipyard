@@ -553,14 +553,13 @@ test('state-sync publishes current human approval evidence for review checkpoint
   ];
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
-    pipeline: { reviewer_bots: { 'acme/demo': ['review-helper*'] } },
     responses: { open: [approved], review: [approved], pullReviews: { 330: reviewRows } },
   });
   const result = run(f);
   assert.equal(result.status, 0, result.stderr);
   const row = state(f)[TICKET];
   assert.deepEqual(row.author, { login: 'pr-author' });
-  assert.deepEqual(row.reviewer_bots, ['review-helper*']);
+  assert.equal('reviewer_bots' in row, false);
   assert.deepEqual(row.approved_reviews, [{
     author: 'alice', state: 'APPROVED', commit_id: approved.headRefOid,
     submitted_at: '2026-09-02T00:00:00Z', user: { login: 'alice', type: 'User' },
@@ -574,7 +573,7 @@ test('state-sync publishes current human approval evidence for review checkpoint
       state: 'APPROVED', commit_id: approved.headRefOid,
       user: { login: 'review-helper[bot]', type: 'User' },
     }],
-  }), true, 'the state-sync bot configuration prevents a machine reviewer from clearing the gate');
+  }), true, 'an account whose login ends in [bot] cannot clear the gate');
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), {
     ...row,
     approved_reviews: [{
@@ -584,7 +583,7 @@ test('state-sync publishes current human approval evidence for review checkpoint
   }), true, 'the PR author cannot clear their own checkpoint');
   const projected = metadata(f).observation_projection.tickets[TICKET];
   assert.deepEqual(projected.author, row.author);
-  assert.deepEqual(projected.reviewer_bots, row.reviewer_bots);
+  assert.equal('reviewer_bots' in projected, false);
   assert.equal(projected.review_fresh, true);
   assert.deepEqual(projected.approved_reviews, row.approved_reviews);
   assert.equal(calls(f).filter((args) => args[0] === 'api' && /\/pulls\/330\/reviews$/.test(args[1])).length, 1,
@@ -605,7 +604,7 @@ test('unreadable approval history leaves a review checkpoint waiting for a perso
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), true);
 });
 
-test('an explicit empty bot list still recognizes built-ins and a current human', () => {
+test('a stale bot approval is dropped and a current person approval is fresh', () => {
   const approved = { ...pr(335, 'OPEN'), reviewDecision: 'APPROVED' };
   const reviewRows = [
     { user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
@@ -615,17 +614,16 @@ test('an explicit empty bot list still recognizes built-ins and a current human'
   ];
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
-    pipeline: { reviewer_bots: { 'acme/demo': [] } },
     responses: { open: [approved], review: [approved], pullReviews: { 335: reviewRows } },
   });
   assert.equal(run(f).status, 0);
   const row = state(f)[TICKET];
-  assert.deepEqual(row.reviewer_bots, []);
+  assert.equal('reviewer_bots' in row, false);
   assert.equal(row.review_fresh, true);
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), false);
 });
 
-test('stale built-in bot alone cannot use unreadable branch rules as a waiver', () => {
+test('a stale bot approval alone is never fresh and no branch rule is consulted', () => {
   const approved = { ...pr(336, 'OPEN'), reviewDecision: 'APPROVED' };
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
@@ -638,8 +636,7 @@ test('stale built-in bot alone cannot use unreadable branch rules as a waiver', 
   const row = state(f)[TICKET];
   assert.equal(row.review_fresh, false);
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), true);
-  assert.ok(calls(f).some((args) => args[0] === 'api'
-    && args[1].startsWith('repos/acme/demo/rules/branches/')));
+  assert.ok(!calls(f).some((args) => args[0] === 'api' && /\/rules\/branches\//.test(args[1])));
 });
 
 test('a stale human verdict keeps the board aligned with the live guard', () => {
