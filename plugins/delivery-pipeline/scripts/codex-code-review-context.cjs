@@ -150,6 +150,7 @@ function collect(scope, options) {
     catch (error) { if (error.status === 1) return false; throw error; }
   };
   const roundOptions = { priorVerdicts, head, isAncestor, mergeBase, baseCommit: live.baseRefOid,
+    portion: !core.finalSet(binding.ticketSet),
     readRecords: () => require('./phase-code-review.cjs').readExtensions({ repository, repo: options.phaseRepo ?? null,
       pr: number, roots: [worktree, project] }) };
   const { countable: verdicts, ...round } = core.roundLookup(roundOptions);
