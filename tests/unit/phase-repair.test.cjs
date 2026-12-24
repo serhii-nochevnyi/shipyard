@@ -1,5 +1,5 @@
 'use strict';
-const { test } = require('node:test');
+const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -561,11 +561,12 @@ function validateProject(p) {
   return spawnSync(process.execPath, [validator], { cwd: p.root, env: p.env, encoding: 'utf8' });
 }
 
-function project(t, { extra = [], adr = true } = {}) {
+function project(t, { extra = [], adr = true, files = [] } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard repair-home-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   t.mock.method(os, 'userInfo', () => ({ homedir: home }));
   const p = fixture(t);
+  for (const file of files) p.write(file, '{}\n');
   p.write(`${PHASE_REL}/58-01-PLAN.md`, planText('01', ['src/a.js'], ['REQ-1'], [A_BULLET]));
   p.write(`${PHASE_REL}/58-02-PLAN.md`, planText('02', ['src/b.js'], ['REQ-2']));
   for (const [number, files, requirements, bullets, repo] of extra) {
@@ -860,6 +861,99 @@ test('admit rejects an argument it cannot trust before it reads anything', (t) =
     assert.throws(() => admit(args, never), (error) => error instanceof Error && error.message.includes(name), name);
   }
   assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
+});
+
+const LOCK = 'package-lock.json';
+const CI_FILE = '.github/workflows/ci.yml';
+const SIGNATURE = '0123456789abcdef';
+const ciProject = (t) => project(t, { files: [LOCK, CI_FILE] });
+const ciFix = (id, files, extra = {}) => flat(id, { title: `Repair the build for ${id}`, files, decision: decisionOf('none'), signature: SIGNATURE, ...extra });
+const ciAdmit = (p, sources) => admit(argsOf(p, sources), { readEpic: () => ({ owner: null }) });
+
+describe('phase-repair — a CI repair may touch a lock or CI file', () => {
+  test('a CI repair may touch a lock file no ticket declares, and the plan lists exactly that file', (t) => {
+    const p = ciProject(t);
+    const result = ciAdmit(p, { epicCi: [ciFix('C-1', [LOCK])] });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.key, entry.ticket, entry.files, entry.depends_on]), [['epic-ci:C-1', 'T-58-03', [LOCK], []]]);
+    assert.deepEqual(frontOf(p, result.admitted[0]).files_modified, [LOCK]);
+    assert.deepEqual(result.admitted[0].requirements, ['REQ-1', 'REQ-2']);
+    assert.deepEqual(frontOf(p, result.admitted[0]).requirements, ['REQ-1', 'REQ-2']);
+    assert.equal(validateProject(p).status, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(p.ticketsFile, 'utf8')).tickets['T-58-03'].files, [LOCK]);
+  });
+
+  test('a shared-cause repair has the same exemption as an epic CI repair', (t) => {
+    const p = ciProject(t);
+    const result = ciAdmit(p, { sharedCause: [ciFix('S-1', [LOCK])] });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.key, entry.files]), [['shared-cause:S-1', [LOCK]]]);
+    assert.equal(validateProject(p).status, 0);
+  });
+
+  test('a code review fix on a lock file is still outside the phase and writes nothing', (t) => {
+    const p = ciProject(t);
+    const before = snapshot(p);
+    const result = ciAdmit(p, {
+      codeReview: [row('F-1', { files: [LOCK], decision: decisionOf('none') })],
+      integrator: [finding('I-1', 'fix', { fix_ticket: ticket({ files: [CI_FILE] }) })],
+      archReview: [finding('A-1', 'violation', { fix_ticket: ticket({ files: [LOCK] }) })],
+    });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [
+      ['arch-review:A-1', 'files_outside_phase'], ['code-review:F-1', 'files_outside_phase'], ['integrator:I-1', 'files_outside_phase'],
+    ]);
+    assert.deepEqual(snapshot(p), before);
+  });
+
+  test('a CI repair on a CI workflow and a declared file takes the owner depends_on and requirements', (t) => {
+    const p = ciProject(t);
+    const result = ciAdmit(p, { epicCi: [ciFix('C-1', [CI_FILE, 'src/a.js'])] });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted[0].files, [CI_FILE, 'src/a.js']);
+    assert.ok(result.admitted[0].depends_on.includes('T-58-01'));
+    assert.deepEqual(result.admitted[0].requirements, ['REQ-1']);
+    assert.deepEqual(verificationBullets(planOf(p, result.admitted[0])), [A_BULLET]);
+    assert.equal(validateProject(p).status, 0);
+  });
+
+  test('the exemption is no general escape: a source file no ticket declares is still outside the phase', (t) => {
+    const p = ciProject(t);
+    const before = snapshot(p);
+    const result = ciAdmit(p, {
+      epicCi: [ciFix('C-1', ['src/other.js']), ciFix('C-2', [LOCK, 'src/other.js']), ciFix('C-3', ['.planning/graph/tickets.json'])],
+      sharedCause: [ciFix('S-1', ['src/other.js', CI_FILE])],
+    });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [
+      ['epic-ci:C-1', 'files_outside_phase'], ['epic-ci:C-2', 'files_outside_phase'], ['epic-ci:C-3', 'files_outside_phase'],
+      ['shared-cause:S-1', 'files_outside_phase'],
+    ]);
+    assert.deepEqual(snapshot(p), before);
+  });
+
+  test('the exemption is decided from the source and the path, never from the item', (t) => {
+    const p = ciProject(t);
+    const claim = { extraOwned: ['src/other.js'], extra_owned: ['src/other.js'], exempt: true, source: 'code-review' };
+    const result = ciAdmit(p, { epicCi: [ciFix('C-1', [LOCK], claim), ciFix('C-2', ['src/other.js'], claim)] });
+    assert.deepEqual(result.admitted.map((entry) => entry.key), ['epic-ci:C-1']);
+    assert.deepEqual(keysAndReasons(result.human), [['epic-ci:C-2', 'files_outside_phase']]);
+  });
+
+  test('two lock repairs in one call are ordered after each other and validate together', (t) => {
+    const p = ciProject(t);
+    const result = ciAdmit(p, { epicCi: [ciFix('C-1', [LOCK]), ciFix('C-2', [LOCK, CI_FILE])] });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.depends_on]), [['T-58-03', []], ['T-58-04', ['T-58-03']]]);
+    assert.equal(validateProject(p).status, 0);
+  });
+
+  test('the other checks still apply to an exempt file', (t) => {
+    const p = ciProject(t);
+    const result = ciAdmit(p, { epicCi: [ciFix('C-1', [LOCK], { decision: decisionOf('changed') }), ciFix('C-2', [LOCK], { decision: null })] });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [['epic-ci:C-1', 'decision_changed'], ['epic-ci:C-2', 'decision_missing']]);
+  });
 });
 
 function sinks(deps) {

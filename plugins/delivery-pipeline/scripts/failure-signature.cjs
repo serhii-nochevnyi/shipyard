@@ -646,6 +646,55 @@ function recordCause(graphDir, { signature, ticket, head, file, error_class: err
   }, { label: 'ci-causes' });
 }
 
+const REPAIR_ATTEMPTS_MAX = 1000;
+const REPAIR_TICKETS_MAX = 16;
+
+function recordRepair(graphDir, { signature, ticket }) {
+  if (typeof signature !== 'string' || !CAUSE_SIG.test(signature)) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(signature)} is not a known signature and no repair can be counted for it`);
+  }
+  if (typeof ticket !== 'string' || !CAUSE_TICKET.test(ticket)) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(ticket)} is not a ticket id`);
+  }
+  const { writeAtomic } = require('./lock.cjs');
+  const target = path.join(graphDir, CAUSE_FILE);
+  return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
+    const causes = readCauses(graphDir);
+    const cause = causes[signature];
+    if (!cause) throw new Error(`${CAUSE_FILE}: ${signature} has no recorded cause, so no repair can be counted for it`);
+    const { repair } = cause;
+    // @invariant: a repair id is counted once per cause; the list is a bounded window and attempts is the total.
+    if (!repair.tickets.includes(ticket)) {
+      if (repair.attempts >= REPAIR_ATTEMPTS_MAX) throw new Error(`${CAUSE_FILE}: ${signature} already counts ${REPAIR_ATTEMPTS_MAX} repair attempts`);
+      repair.attempts += 1;
+      repair.tickets.push(ticket);
+      if (repair.tickets.length > REPAIR_TICKETS_MAX) repair.tickets.shift();
+      writeAtomic(target, JSON.stringify({ schema: CAUSE_SCHEMA, causes }, null, 2) + '\n');
+    }
+    return { attempts: repair.attempts, tickets: [...repair.tickets] };
+  }, { label: 'ci-causes' });
+}
+
+function clearBase(graphDir, { head }) {
+  if (head !== null && !(typeof head === 'string' && CAUSE_HEAD.test(head))) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(head)} is neither null nor a commit sha`);
+  }
+  const { writeAtomic } = require('./lock.cjs');
+  const target = path.join(graphDir, CAUSE_FILE);
+  return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
+    const causes = readCauses(graphDir);
+    const cleared = [];
+    for (const [signature, cause] of Object.entries(causes)) {
+      if (cause.base === null) continue;
+      if (head !== null && cause.base.head.toLowerCase() === head.toLowerCase()) continue;
+      cause.base = null;
+      cleared.push(signature);
+    }
+    if (cleared.length) writeAtomic(target, JSON.stringify({ schema: CAUSE_SCHEMA, causes }, null, 2) + '\n');
+    return cleared.sort();
+  }, { label: 'ci-causes' });
+}
+
 function causeOthers(cause, self, rows, graphDir) {
   const { declaredFiles } = require('./graph-dir.cjs');
   return Object.keys(cause.tickets).filter((id) => id !== self && rows[id])
@@ -885,7 +934,7 @@ if (require.main === module) {
 
 module.exports = {
   CAUSE_FILE, CAUSE_SCHEMA, CAUSE_MAX, CAUSE_TICKETS_MAX,
-  sharedCause, readCauses, recordCause, decideCause, causeHolds,
+  sharedCause, readCauses, recordCause, recordRepair, clearBase, decideCause, causeHolds,
   computeSignature, computeVerdict, normalize, relativize,
   isUnknownSignature, UNKNOWN_PREFIX, VERDICTS, DEFAULT_K,
   EXHAUSTED_PRIOR_REPEATS, UNMEASURED_EFFORTS,
