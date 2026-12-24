@@ -812,3 +812,75 @@ test('assemblePacket emits review_slot only when the round carries one', () => {
   assert.equal(portion.review_slot, null);
   assert.deepEqual(Object.keys(slotted).filter(key => !Object.hasOwn(plain, key)), ['review_slot']);
 });
+
+const decisionOf = (touches, changes) => ({ touches, changes });
+const withDecision = decision => {
+  const value = raw();
+  value.findings[0].fix_ticket = { ...value.findings[0].fix_ticket, decision };
+  return value;
+};
+
+test('fixDecision exports its closed vocabulary and accepts only the exact shape', () => {
+  assert.deepEqual(core.FIX_DECISION_CHANGES, ['none', 'changed', 'unsure']);
+  assert.equal(core.FIX_DECISION_TOUCHES, 16);
+  const none = decisionOf([], 'none');
+  const changed = decisionOf([{ adr: 'ADR-040', label: 'R-12' }], 'changed');
+  assert.deepEqual(core.fixDecision(none), none);
+  assert.deepEqual(core.fixDecision(changed), changed);
+  const copy = core.fixDecision(changed);
+  assert.notEqual(copy, changed);
+  assert.notEqual(copy.touches, changed.touches);
+  assert.notEqual(copy.touches[0], changed.touches[0]);
+  copy.touches[0].adr = 'ADR-999'; copy.touches.push({ adr: 'ADR-1', label: 'D-1' }); copy.changes = 'none';
+  assert.deepEqual(changed, decisionOf([{ adr: 'ADR-040', label: 'R-12' }], 'changed'));
+  assert.equal(core.fixDecision(decisionOf(Array(16).fill({ adr: 'ADR-1', label: 'D-1' }), 'unsure')).touches.length, 16);
+  assert.deepEqual(core.fixDecision(decisionOf([{ adr: 'ADR-7', label: 'REQ2-30' }], 'unsure')).touches, [{ adr: 'ADR-7', label: 'REQ2-30' }]);
+});
+
+test('fixDecision refuses every other value', () => {
+  const entry = { adr: 'ADR-040', label: 'R-12' };
+  const invalid = [undefined, null, 'none', 7, true, [], [entry],
+    { ...decisionOf([], 'none'), extra: 1 }, { touches: [], changes: 'none', confidence: 'high' },
+    decisionOf([], 'maybe'), decisionOf([], ''), decisionOf([], undefined), { touches: [] }, { changes: 'none' },
+    decisionOf(undefined, 'none'), decisionOf(null, 'none'), decisionOf({}, 'none'), decisionOf('ADR-1', 'none'),
+    decisionOf(Array(17).fill(entry), 'changed'),
+    decisionOf([{ adr: 'adr-040', label: 'R-12' }], 'changed'), decisionOf([{ adr: 'ADR-04x', label: 'R-12' }], 'changed'),
+    decisionOf([{ adr: 'ADR-', label: 'R-12' }], 'changed'), decisionOf([{ adr: 'ADR-040 ', label: 'R-12' }], 'changed'),
+    decisionOf([{ adr: 'ADR-040\n', label: 'R-12' }], 'changed'), decisionOf([{ adr: 40, label: 'R-12' }], 'changed'),
+    decisionOf([{ adr: 'ADR-040', label: 'r-1' }], 'changed'), decisionOf([{ adr: 'ADR-040', label: 'R1' }], 'changed'),
+    decisionOf([{ adr: 'ADR-040', label: 'R-' }], 'changed'), decisionOf([{ adr: 'ADR-040', label: '1-R' }], 'changed'),
+    decisionOf([{ adr: 'ADR-040', label: 'R-12\n' }], 'changed'), decisionOf([{ adr: 'ADR-040', label: 12 }], 'changed'),
+    decisionOf([{ adr: 'ADR-040' }], 'changed'), decisionOf([{ label: 'R-12' }], 'changed'),
+    decisionOf([{ ...entry, extra: true }], 'changed'), decisionOf([null], 'changed'), decisionOf(['ADR-040'], 'changed'),
+    decisionOf([[entry]], 'changed')];
+  for (const value of invalid) assert.equal(core.fixDecision(value), null, JSON.stringify(value));
+});
+
+test('a BLOCKER fix_ticket keeps a valid decision and loses a malformed one without losing its severity', () => {
+  const decision = decisionOf([{ adr: 'ADR-040', label: 'R-12' }], 'changed');
+  const sealed = review(withDecision(decision));
+  assert.deepEqual(sealed.findings[0].fix_ticket.decision, decision);
+  assert.equal(sealed.blocking_count, 1);
+  assert.equal(sealed.demoted_for_evidence, 0);
+  assert.deepEqual({ ...sealed.findings[0].fix_ticket, decision: undefined }, { ...raw().findings[0].fix_ticket, decision: undefined });
+  const empty = review(withDecision(decisionOf([], 'none')));
+  assert.deepEqual(empty.findings[0].fix_ticket.decision, decisionOf([], 'none'));
+  for (const bad of [decisionOf([], 'maybe'), { touches: [], changes: 'none', extra: 1 }, 'none', [], null, 7,
+    decisionOf([{ adr: 'adr-1', label: 'R-1' }], 'changed')]) {
+    const result = review(withDecision(bad));
+    assert.equal(result.findings[0].severity, 'BLOCKER', JSON.stringify(bad));
+    assert.equal(result.blocking_count, 1);
+    assert.equal(result.demoted_for_evidence, 0);
+    assert.equal(Object.hasOwn(result.findings[0].fix_ticket, 'decision'), false, JSON.stringify(bad));
+    assert.deepEqual(result.findings[0].fix_ticket, raw().findings[0].fix_ticket);
+  }
+  assert.equal(Object.hasOwn(review().findings[0].fix_ticket, 'decision'), false);
+  assert.deepEqual(review().findings[0].fix_ticket, raw().findings[0].fix_ticket);
+});
+
+test('a sealed decision is a copy of the reviewer input, not the input itself', () => {
+  const input = withDecision(decisionOf([{ adr: 'ADR-040', label: 'R-12' }], 'changed'));
+  const sealed = review(input);
+  input.findings[0].fix_ticket.decision.touches[0].label = 'R-99';
+  assert.equal(sealed.findings[0].fix_ticket.decision.touches[0].label, 'R-12');
+});

@@ -140,6 +140,28 @@ function completeFixTicket(value) {
     && (value.depends_on === undefined || (Array.isArray(value.depends_on) && value.depends_on.length <= 128
       && value.depends_on.every(id => bounded(id) && !/\s/.test(id))));
 }
+const FIX_DECISION_CHANGES = Object.freeze(['none', 'changed', 'unsure']);
+const FIX_DECISION_TOUCHES = 16;
+const hasExactKeys = (value, keys) => { const own = Object.keys(value); return own.length === keys.length && keys.every(key => own.includes(key)); };
+// @contract: a valid decision is a fresh copy; anything else is null, which readers treat as unsure.
+function fixDecision(value) {
+  if (!object(value) || !hasExactKeys(value, ['touches', 'changes'])) return null;
+  const { touches, changes } = value;
+  if (!FIX_DECISION_CHANGES.includes(changes) || !Array.isArray(touches) || touches.length > FIX_DECISION_TOUCHES) return null;
+  const copied = [];
+  for (const touch of touches) {
+    if (!object(touch) || !hasExactKeys(touch, ['adr', 'label'])) return null;
+    const { adr, label } = touch;
+    if (typeof adr !== 'string' || !/^ADR-[0-9]+$/.test(adr) || typeof label !== 'string' || !/^[A-Z][A-Z0-9]*-[0-9]+$/.test(label)) return null;
+    copied.push({ adr, label });
+  }
+  return { touches: copied, changes };
+}
+function sealedFixTicket(fixTicket) {
+  const { decision, ...rest } = fixTicket;
+  const valid = fixDecision(decision);
+  return valid ? { ...rest, decision: valid } : rest;
+}
 function boundedList(value, label) {
   if (!Array.isArray(value) || value.length > 128 || value.some(text => !bounded(text)))
     fail('INVALID_RESULT', `${label} must have at most 128 strings of at most 1024 bytes`);
@@ -206,11 +228,11 @@ function normalizePartResult(result, group, integrator) {
     const { id, path: file, line, line_text, summary, failure_scenario, rule, fix_ticket, type, evidence, ticket } = finding;
     if (integrator && typeof finding.blocking !== 'boolean') fail('INVALID_RESULT', 'part finding blocking must be a boolean');
     const blocker = integrator ? finding.blocking : findingSeverity(finding) === 'BLOCKER';
-    const { title, scope, files, depends_on } = object(fix_ticket) ? fix_ticket : {};
+    const { title, scope, files, depends_on, decision } = object(fix_ticket) ? fix_ticket : {};
     return JSON.parse(JSON.stringify({ id, ...(integrator ? { type, blocking: blocker, evidence, ticket }
       : { severity: findingSeverity(finding), path: file, line, line_text, failure_scenario, rule }), summary,
       ...(blocker ? { ref: `PB-${group.ordinal}-${index + 1}` } : {}),
-      fix_ticket: object(fix_ticket) ? { title, scope, files, depends_on } : undefined }));
+      fix_ticket: object(fix_ticket) ? { title, scope, files, depends_on, decision: fixDecision(decision) || undefined } : undefined }));
   });
   const part = { id: group.id, ordinal: group.ordinal, paths: group.paths, review_completeness: result.review_completeness,
     limitations: partList(result.limitations, 'limitations'), unresolved_sources: partList(result.unresolved_sources, 'unresolved_sources'),
@@ -325,7 +347,7 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
     const prior = citation.identity ? priorByIdentity.get(citation.identity) : null;
     returned.push({ id, rule, severity, path: file, line, summary: finding.summary,
       ...(bounded(finding.failure_scenario) ? { failure_scenario: finding.failure_scenario } : {}),
-      ...(severity === 'BLOCKER' ? { fix_ticket: finding.fix_ticket } : {}),
+      ...(severity === 'BLOCKER' ? { fix_ticket: sealedFixTicket(finding.fix_ticket) } : {}),
       ...citation, classification: prior ? 'prior' : 'new', ...(prior ? { ref: prior.ref } : {}), blocking: severity === 'BLOCKER' });
   }
   const dispositionMap = new Map();
@@ -673,7 +695,7 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { FIX_DECISION_CHANGES, FIX_DECISION_TOUCHES, fixDecision, PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };

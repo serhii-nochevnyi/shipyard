@@ -283,3 +283,39 @@ test('every review prompt that asks for completeness carries the one shared defi
     assert.match(core.partDirections({ parts: [], integrator })[0], /A part counts as reviewed only when its review_completeness is complete with empty limitations and unresolved_sources/);
   assert.match(core.partDirections({ part: { ordinal: 1, of: 2 }, refusal: 'x' })[0], /within every bound and rule above/);
 });
+
+test('a part BLOCKER keeps a valid fix decision and drops a malformed one without losing its severity or ref', () => {
+  const group = { id: 'part-1', ordinal: 1, paths: ['a.js'] };
+  const decision = { touches: [{ adr: 'ADR-040', label: 'R-12' }], changes: 'changed' };
+  const result = fix_ticket => ({ part: 'part-1', review_completeness: 'complete', limitations: [], unresolved_sources: [], summary: 'ok',
+    findings: [{ ...blocker, fix_ticket }] });
+  const kept = core.normalizePart(result({ ...blocker.fix_ticket, decision }), group).findings[0];
+  assert.deepEqual(kept.fix_ticket, { ...blocker.fix_ticket, decision });
+  assert.equal(kept.severity, 'BLOCKER');
+  assert.equal(kept.ref, 'PB-1-1');
+  for (const bad of [{ ...decision, changes: 'maybe' }, { ...decision, extra: true }, 'none', null, { touches: [], changes: 'none', x: 1 }]) {
+    const dropped = core.normalizePart(result({ ...blocker.fix_ticket, decision: bad }), group).findings[0];
+    assert.equal(dropped.severity, 'BLOCKER');
+    assert.equal(dropped.ref, 'PB-1-1');
+    assert.deepEqual(dropped.fix_ticket, blocker.fix_ticket);
+    assert.equal(Object.hasOwn(dropped.fix_ticket, 'decision'), false);
+  }
+  const input = { ...blocker.fix_ticket, decision: { touches: [{ adr: 'ADR-040', label: 'R-12' }], changes: 'none' } };
+  const copied = core.normalizePart(result(input), group).findings[0];
+  input.decision.touches[0].label = 'R-99';
+  assert.equal(copied.fix_ticket.decision.touches[0].label, 'R-12');
+});
+
+test('the final review seals a valid decision on its own BLOCKER and an unresolved part BLOCKER still blocks', () => {
+  const decision = { touches: [{ adr: 'ADR-040', label: 'R-12' }], changes: 'none' };
+  const parts = [part('complete', [], [blocker])];
+  const dispositions = [{ ref: 'PB-1-1', disposition: 'unresolved', justification: 'Verified in the handler.' }];
+  const sealed = core.normalizeFinal(final({ dispositions, findings: [{ ...blocker, fix_ticket: { ...blocker.fix_ticket, decision } }] }), parts, OPTIONS);
+  assert.equal(sealed.verdict, 'needs-fix');
+  assert.deepEqual(sealed.findings[0].fix_ticket.decision, decision);
+  const malformed = core.normalizeFinal(final({ dispositions,
+    findings: [{ ...blocker, fix_ticket: { ...blocker.fix_ticket, decision: { touches: [], changes: 'maybe' } } }] }), parts, OPTIONS);
+  assert.equal(malformed.verdict, 'needs-fix');
+  assert.equal(malformed.findings[0].severity, 'BLOCKER');
+  assert.equal(Object.hasOwn(malformed.findings[0].fix_ticket, 'decision'), false);
+});

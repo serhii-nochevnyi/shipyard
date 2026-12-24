@@ -941,6 +941,34 @@ test(`${role} result with ${name} ticket_set: the host owns the membership and o
   }
 });
 
+test('integrator launch schema gives fix_ticket a closed optional decision drawn from the core vocabulary', async () => {
+  const core = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
+  const fixture = setupRepository('integrator');
+  let schema;
+  try {
+    await createClaudeRoleHost(hostOptions(fixture, { onLaunch(prompt, selection) { schema = selection.schema; } })).run(request(fixture));
+    const fix = schema.properties.findings.items.properties.fix_ticket;
+    assert.deepEqual(fix.required, ['title', 'scope', 'files']);
+    assert.equal(fix.additionalProperties, false);
+    const decision = fix.properties.decision;
+    assert.equal(decision.type, 'object');
+    assert.equal(decision.additionalProperties, false);
+    assert.deepEqual(decision.required, ['touches', 'changes']);
+    assert.deepEqual(decision.properties.changes.enum, core.FIX_DECISION_CHANGES);
+    assert.equal(decision.properties.touches.type, 'array');
+    assert.equal(decision.properties.touches.maxItems, core.FIX_DECISION_TOUCHES);
+    assert.equal(decision.properties.touches.maxItems, 16);
+    const touch = decision.properties.touches.items;
+    assert.equal(touch.type, 'object');
+    assert.equal(touch.additionalProperties, false);
+    assert.deepEqual(touch.required, ['adr', 'label']);
+    assert.equal(touch.properties.adr.type, 'string');
+    assert.equal(touch.properties.label.type, 'string');
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
 test('pr-sentinel expires a changed member while retaining the rest of the round', async () => {
   const fixture = setupSentinelRepository();
   try {
