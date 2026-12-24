@@ -194,7 +194,7 @@ test('documented review argv selects project hold policy over a linked epic repo
           const implicit = argv.slice(0, argv.indexOf('--graph'));
           for (const request of [implicit, argv]) {
             if (argv[0] === 'code-review') assert.strictEqual(dispatcher.build(request, options).graph_dir, graphDir);
-            else assert.throws(() => dispatcher.build(request, options), /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+            else assert.strictEqual(dispatcher.build(request, options).role, 'arch-review');
           }
         }
       }

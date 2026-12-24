@@ -2785,14 +2785,9 @@ function buildPhaseArchitectureRequest(args, options) {
   const live = requireArchitectureTarget({ ...input, row, branch, stateRow: {} }, args, options);
   const flow = require('./phase-code-review.cjs');
   const match = flow.matchEpicPullRequest({ graph: input.graph, state, live, repo, phase: args.phase });
-  if (args.role === 'code-review' && match.kind !== 'epic') buildFail('--pr', flow.refusalText(match.kind,
+  if ((args.role === 'code-review' || args.role === 'arch-review') && match.kind !== 'epic') buildFail('--pr', flow.refusalText(match.kind,
     match.reason || 'this PR is a ticket PR; the phase code review applies only to the phase epic PR',
     { config_path: path.join(input.projectRoot, '.planning/config.json') }));
-  if (args.role === 'arch-review') {
-    const gate = flow.evaluateGate({ phase: args.phase, pr: args.pr, worktree: input.worktree,
-      graphDir: input.graphDir, repo, live }, options);
-    if (!gate.ok) buildFail('--pr', gate.message, gate.state === 'limit' ? 'CODE_REVIEW_ROUND_LIMIT' : undefined);
-  }
   const binding = require('./architecture-target.cjs').phaseBinding({ graph: input.graph, state,
     phase: args.phase, repository, repo, branch: match.branch || branch, pr: args.pr, head: live.headRefOid, base: live.baseRefOid });
   require('./architecture-target.cjs').parseSubject('architecture-review', binding.subject);
