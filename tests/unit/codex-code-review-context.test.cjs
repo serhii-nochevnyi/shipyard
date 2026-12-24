@@ -1082,7 +1082,7 @@ for (const incomplete of [false, true])
       assert.equal(prior[0].verdict, incomplete ? 'incomplete' : 'pass');
       assert.equal(f.lookup().artifact_digest, r.result.artifact.digest);
       const status = f.status(), flow = require(path.join(scripts, 'phase-code-review.cjs'));
-      assert.equal(status.rounds_used, incomplete ? 0 : 1);
+      assert.equal(status.rounds_used, 0);
       assert.equal(flow.evaluateGate(status).ok, !incomplete);
       if (incomplete) {
         assert.equal(status.state, 'owed'); assert.equal(status.retry, true);
@@ -1335,7 +1335,7 @@ for(const baselineComplete of [false,true])test('coverage incomplete retry '+bas
   const pins=r5archive(f),history=f.prior(),before=f.status();
   const incomplete=history.find(p=>p.artifact_digest===failed.result.artifact.digest);
   assert.equal(incomplete.review_completeness,'incomplete');assert.equal(incomplete.blocking_count,1);
-  assert.equal(before.state,'owed');assert.equal(before.rounds_used,baselineComplete?1:0);assert.equal(before.retry,true);
+  assert.equal(before.state,'owed');assert.equal(before.rounds_used,0);assert.equal(before.retry,true);
   assert.equal(f.gate().ok,false);
   assert.deepEqual(require(path.join(scripts,'phase-code-review.cjs')).fixTickets(f.input(),{defaultBranch:'main',stderr:{write(){}}}),[]);
   const codex=f.prepare().prepared,claude=f.pureClaude();
@@ -1345,7 +1345,7 @@ for(const baselineComplete of [false,true])test('coverage incomplete retry '+bas
   if(!baselineComplete)assert.deepEqual(codex.packet.role_context.change_metadata.changes.flatMap(change=>change.paths),['src/reviewed.txt']);
   const retry=review(f);
   assert.equal(f.current().verdict,'pass');assert.equal(f.current().blocking_count,0);assert.equal(f.gate().ok,true);
-  assert.equal(f.status().rounds_used,baselineComplete?2:1);
+  assert.equal(f.status().rounds_used,0);
   assert.equal(f.prior().find(p=>p.artifact_digest===failed.result.artifact.digest).blocking_count,1);
   r5archiveUnchanged(f,pins);
  }finally{f.cleanup();}
@@ -1373,7 +1373,7 @@ test('coverage integration base rewind',()=>{
   git(f.root,['update-ref','refs/heads/main',A]);git(f.root,['update-ref','refs/remotes/origin/main',A]);f.pr.baseRefOid=A;
   assert.equal(git(f.root,['rev-parse','HEAD']),H);
   const prior=f.prior();assert.equal(prior.length,1);assert.equal(prior[0].base_commit,B);assert.equal(prior[0].artifact_digest,first.result.artifact.digest);
-  assert.equal(f.current(),null);const owed=f.status();assert.equal(owed.state,'owed');assert.equal(owed.rounds_used,1);assert.equal(f.gate().ok,false);
+  assert.equal(f.current(),null);const owed=f.status();assert.equal(owed.state,'owed');assert.equal(owed.rounds_used,0);assert.equal(f.gate().ok,false);
   assert.throws(()=>context.recheckInstalledLaunch(first.value));
   const fullCurrentDiff=git(f.root,['diff',A,H,'--','src']);
   assert(fullCurrentDiff.includes(marker));assert(fullCurrentDiff.includes('phaseChange'));
@@ -1385,7 +1385,7 @@ test('coverage integration base rewind',()=>{
   assert.equal(claude.round.priorHead,H);assert.equal(claude.packet.role_context.integration_base.commit,A);
   const second=review(f),current=f.current(),after=f.status(),latest=f.prior();
   assert.equal(current.verdict,'pass');assert.equal(current.scope,'full');assert.equal(current.prior_head,H);
-  assert.equal(after.state,'current');assert.equal(after.rounds_used,2);assert.equal(f.gate().ok,true);
+  assert.equal(after.state,'current');assert.equal(after.rounds_used,0);assert.equal(f.gate().ok,true);
   assert.equal(latest.length,2);assert(latest.some(p=>p.base_commit===B&&p.review_scope==='full'));assert(latest.some(p=>p.base_commit===A&&p.review_scope==='full'));
   r5archiveUnchanged(f,pins);
  }finally{f.cleanup();}
@@ -1436,7 +1436,7 @@ test('expanded material preserves own-head disagreement and twin identities in b
     const pins = r5archive(f);
     move(B);
     assert.equal(f.current(), null);
-    assert.equal(f.status().rounds_used, 2); assert.equal(f.gate().ok, false);
+    assert.equal(f.status().rounds_used, 1); assert.equal(f.gate().ok, false);
     r5archiveUnchanged(f, pins);
     const currentCarrier = fs.readFileSync(path.join(f.project, relative));
     fs.unlinkSync(path.join(f.project, relative));
@@ -1451,7 +1451,7 @@ test('expanded material preserves own-head disagreement and twin identities in b
       assert.equal(prepared.packet.role_context.change_metadata.name_status, '');
     }
     review(f);
-    assert.equal(f.status().rounds_used, 3); assert.equal(f.gate().ok, true);
+    assert.equal(f.status().rounds_used, 1); assert.equal(f.gate().ok, true);
     move(initialBase);
     assert.equal(f.current(), null); assert.equal(f.status().state, 'owed'); assert.equal(f.gate().ok, false);
     for (const prepared of [f.prepare().prepared, f.pureClaude()]) assert.equal(prepared.round.slot, 2);

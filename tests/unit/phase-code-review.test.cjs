@@ -836,9 +836,64 @@ for (const jira of shapes) test('R-11 publication: the sealed round 4 shows the 
   } finally { f.cleanup(); }
 });
 
-function artifactInput(f, binding, result, round = 1, priorHead = null, extension) {
-  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result, extension));
+function artifactInput(f, binding, result, round = 1, priorHead = null, extension, slot) {
+  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result, extension, slot));
 }
+
+function sealSlots(f, plan) {
+  const heads = [];
+  plan.forEach(([slot, findings], index) => {
+    const round = index + 1;
+    artifact.sealJudgment(artifactInput(f, f.advance(round), raw(true, findings), round, heads.at(-1) || null, undefined, slot));
+    heads.push(f.live().headRefOid);
+  });
+}
+
+test('spent rounds, not lineage length, decide round and repair', () => {
+  const f = fixture(null);
+  try {
+    sealSlots(f, [[1, [blocker]], [2, []], [2, [blocker]]]);
+    const status = flow.status(f.input());
+    assert.equal(status.state, 'current'); assert.equal(status.round, 2); assert.equal(status.slot, 2);
+    assert.equal(status.rounds_used, 2); assert.equal(status.repair, 'tickets'); assert.equal(status.limit_reason, null);
+  } finally { f.cleanup(); }
+  const g = fixture(null);
+  try {
+    sealSlots(g, [[1, [blocker]], [2, [blocker]], [3, [blocker]]]);
+    const status = flow.status(g.input());
+    assert.equal(status.round, 3); assert.equal(status.repair, 'human');
+    const written = []; 
+    assert.deepEqual(flow.fixTickets(g.input(), { ...g.options, stderr: { write: text => written.push(text) } }), []);
+    assert.equal(written.length, 1);
+  } finally { g.cleanup(); }
+});
+
+test('a current portion verdict is owed a final review and never current', () => {
+  const f = fixture(null);
+  try {
+    sealSlots(f, [[null, []]]);
+    const status = flow.status(f.input());
+    assert.equal(status.state, 'owed'); assert.equal(status.retry, false); assert.equal(status.repair, 'none');
+    assert.match(status.reason, /final review is owed/);
+  } finally { f.cleanup(); }
+});
+
+test('non-extendable limit reasons are reported and refused by extend', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    for (const reason of ['ceiling', 'incomplete', 'portions', 'lineage']) {
+      const stub = { './code-review-core.cjs': { ...core, roundLookup: options => ({ ...core.roundLookup(options), state: 'limit', round: null, slot: null, reason }) } };
+      withFlowDependencies(stub, isolated => {
+        const status = isolated.status(f.input());
+        assert.equal(status.limit_reason, reason);
+        assert.doesNotMatch(status.reason, /extend-review-round/);
+        refusedExtend(f, {}, new RegExp(core.limitMessage({ limit: 3, reason }).slice(0, 30)), isolated);
+      });
+    }
+    assert.equal(flow.status(f.input()).limit_reason, 'spent');
+  } finally { f.cleanup(); }
+});
 
 function assertFixGraph(fix) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-fix-plan-')));
@@ -1207,7 +1262,7 @@ for (const mode of ['hold', 'report']) test('D35 completed normalization control
     assert.equal(artifact.currentCodeReviewVerdict({ worktreePath: f.root, pr: 52, head: f.live().headRefOid,
       baseName: 'main', baseCommit: f.base, graphDir: f.graphDir }), null);
     const owed = flow.status(f.input());
-    assert.equal(owed.state, 'owed'); assert.equal(owed.reuse, false); assert.equal(owed.rounds_used, 1);
+    assert.equal(owed.state, 'owed'); assert.equal(owed.reuse, false); assert.equal(owed.rounds_used, 0);
     assert.equal(flow.verifyCodeReview(f.input()).ok, mode === 'report');
     assert.equal(flow.evaluateGate(f.input()).ok, mode === 'report');
     assert.throws(() => artifact.validateJudgmentManifest({ ...input, artifactPath: sealed.artifact_ref,
