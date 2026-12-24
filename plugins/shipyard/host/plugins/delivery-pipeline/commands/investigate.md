@@ -92,7 +92,11 @@ Read `.planning/investigations/` (may not exist):
    pain / what success will be / what is definitely out of scope. Ask only what you
    cannot derive from the statement. Split success into **Must** (the minimum
    acceptable outcome) and **Nice to have**; when the user gives one list, ask
-   which items are truly required. Fill in PROBLEM.md.
+   which items are truly required. Fill in PROBLEM.md. Fill in RESEARCH-CONTRACT.md in
+   the same interview: the source base the research reads, the items to confirm or
+   reject with the evidence that raised each, and one question per research line; the
+   research builder in step 5 reads it as required material and refuses an
+   investigation without it.
 5. **Research fan-out**: build the initial four-line request once from the
    canonical graph and investigation files with
    `deliver-dispatch.cjs build research <INV-id>`. The builder reads
