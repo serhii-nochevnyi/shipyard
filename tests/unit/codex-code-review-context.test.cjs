@@ -34,7 +34,8 @@ const admissions = new WeakMap();
 const pinNames = ['codex-code-review-context.cjs', 'codex-delivery-host.cjs', 'codex-runtime-host.cjs',
   'codex-arch-review-context.cjs', 'claude-role-host.cjs', 'code-review-core.cjs', 'role-artifact.cjs',
   'conveyor-scratch.cjs', 'dispatch-record.cjs', 'architecture-target.cjs', 'development-artifacts.cjs',
-  'context-packet.cjs', 'lock.cjs', 'model-policy.cjs', 'model-policy-internal.cjs', 'frontmatter.cjs'];
+  'context-packet.cjs', 'lock.cjs', 'model-policy.cjs', 'model-policy-internal.cjs', 'frontmatter.cjs', 'adr-ingest.cjs'];
+const ADR_PATH = '.planning/architecture/ADR-014-host-bound-review.md';
 
 function fixture(label = 'plain', sameRoot = false) {
   const f = archFixture();
@@ -224,6 +225,68 @@ test('product diff excludes development artifacts while complete plans stay in t
     assert.ok(packet.plan_acceptance[0].acceptance.length);
     assert.equal(packet.plan_acceptance[0].content, undefined);
   } finally { f.cleanup(); }
+});
+
+test('the packet carries the named ADR text and the same ADR keys as the Claude host', () => {
+  const f = fixture();
+  try {
+    const v = f.prepare(), role = v.prepared.packet.role_context;
+    assert.deepEqual(role.adr_refs.map(ref => ref.id), ['ADR-014']);
+    assert.deepEqual(role.adr_excluded, []);
+    assert.deepEqual(role.adr_unresolved, []);
+    assert.deepEqual(role.adr_labels, { 'ADR-014': [] });
+    assert.equal(v.prepared.packet.required_refs.find(ref => ref.path === ADR_PATH).content,
+      fs.readFileSync(path.join(f.project, ADR_PATH), 'utf8'));
+    const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8');
+    const claude = require(path.join(scripts, 'claude-role-host.cjs')).codeReviewArchitecture(f.project, [{ content: plan }]);
+    assert.deepEqual([role.adr_refs, role.adr_excluded, role.adr_unresolved, role.adr_labels],
+      [claude.refs, claude.excluded, claude.unresolved, claude.labels]);
+  } finally { f.cleanup(); }
+});
+
+test('ADR labels, unresolved ids and superseded records follow the shared function', () => {
+  const f = fixture();
+  try {
+    write(f.project, ADR_PATH, '# ADR-014: Host-bound review\nStatus: accepted\n\n## Decision\n- R-1 First\n- R-2 Second\n');
+    const plan = path.join(f.project, f.row.plan);
+    fs.appendFileSync(plan, '\nSee ADR-999.\n');
+    let role = f.prepare().prepared.packet.role_context;
+    assert.deepEqual(role.adr_labels['ADR-014'], ['R-1', 'R-2']);
+    assert.deepEqual(role.adr_unresolved, ['ADR-999']);
+    write(f.project, ADR_PATH, '# ADR-014: Host-bound review\nStatus: superseded\n');
+    const v = f.prepare();
+    role = v.prepared.packet.role_context;
+    assert.ok(role.adr_excluded.some(item => item.id === 'ADR-014'));
+    assert.equal(v.prepared.packet.required_refs.some(ref => ref.path === ADR_PATH), false);
+  } finally { f.cleanup(); }
+});
+
+test('a missing or empty architecture corpus refuses the review', () => {
+  const f = fixture();
+  try {
+    const dir = path.join(f.project, '.planning/architecture');
+    fs.rmSync(dir, { recursive: true });
+    assert.throws(() => f.prepare(), /architecture corpus is unavailable/);
+    fs.mkdirSync(dir);
+    assert.throws(() => f.prepare(), /architecture corpus has no Markdown records/);
+  } finally { f.cleanup(); }
+});
+
+test('an ADR file changed while collecting refuses with STALE_CONTEXT', () => {
+  const f = fixture();
+  const original = fs.realpathSync;
+  let armed = false;
+  try {
+    fs.realpathSync = function (file, ...rest) {
+      if (armed && String(file).endsWith('references/code-review.md')) {
+        armed = false;
+        fs.appendFileSync(path.join(f.project, ADR_PATH), 'changed\n');
+      }
+      return original.call(this, file, ...rest);
+    };
+    armed = true;
+    assert.throws(() => f.prepare(), { code: 'STALE_CONTEXT' });
+  } finally { fs.realpathSync = original; f.cleanup(); }
 });
 
 for (const [label, mutate] of [
@@ -815,7 +878,7 @@ test('aggregate Codex review stays within the launch bound with a large unrelate
     const packet = packets.decodeUniqueContent(JSON.parse(encoded));
     const legacy = packets.buildContextPacket({ root: f.project, role: 'code-review', subject: f.scope().ticket,
       sourceRevision: f.pr.headRefOid, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
-      scope: packet.immutable_scope, requiredRefs: [f.row.plan], roleContext: packet.role_context,
+      scope: packet.immutable_scope, requiredRefs: [f.row.plan, ADR_PATH], roleContext: packet.role_context,
       tokenCeiling: packet.accounting.soft_ceiling });
     assert.equal(legacy.backlog.selected.length, count);
     assert.ok(Buffer.byteLength(JSON.stringify(packets.encodeUniqueContent(legacy))) > partitions.INPUT_MAX_BYTES);
@@ -835,9 +898,12 @@ test('aggregate Codex review stays within the launch bound with a large unrelate
     const base = git(f.root, ['rev-parse', 'refs/remotes/origin/main']);
     const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8');
     assert.equal(packet.source_revision, head);
-    assert.deepEqual(packet.logical_source_obligations, [{ path: f.row.plan, source_revision: head,
-      sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' }]);
-    assert.equal(packet.required_refs[0].content, plan);
+    const adr = fs.readFileSync(path.join(f.project, ADR_PATH), 'utf8');
+    assert.deepEqual(packet.logical_source_obligations.map(item => item.path).sort(), [f.row.plan, ADR_PATH].sort());
+    assert.deepEqual(packet.logical_source_obligations.find(item => item.path === f.row.plan), { path: f.row.plan, source_revision: head,
+      sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' });
+    assert.equal(packet.required_refs.find(ref => ref.path === f.row.plan).content, plan);
+    assert.equal(packet.required_refs.find(ref => ref.path === ADR_PATH).content, adr);
     assert.equal(packet.role_context.plan_acceptance[0].path, f.row.plan);
     assert.deepEqual(packet.role_context.ticket_set.map(({ id }) => id), Object.keys(f.graph.tickets));
     assert.equal(packet.role_context.focused.ticket_set_digest, value.prepared.binding.membership);
