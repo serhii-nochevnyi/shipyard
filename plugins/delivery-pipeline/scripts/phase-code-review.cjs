@@ -8,11 +8,14 @@ const target = require('./architecture-target.cjs');
 const core = require('./code-review-core.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
 const { loadConfig, DEFAULTS } = require('./pipeline-config.cjs');
+const { productPathspec } = require('./development-artifacts.cjs');
+const { focusedChangeInventory } = require('./codex-arch-review-context.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const EXTEND_CONFIRM = 'extend-review-round';
 const extendCommand = (phase, pr) => `phase-code-review.cjs extend --phase ${phase ?? 'N'} --pr ${pr ?? 'P'} --reason "..." --confirm ${EXTEND_CONFIRM}`;
 const details = new WeakMap();
 const phaseNumber = value => Number(String(value).match(/^0*(\d+)/)?.[1]);
+const DIFF_MAX_BYTES = 6291456;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function readJson(file) {
@@ -79,11 +82,11 @@ function assertPublicationConfig(mode) {
   { code: 'CONFIG_INVALID', file: loaded.error.file });
 }
 
-function git(worktree, args) {
+function git(worktree, args, maxBuffer = 65536) {
   const env = { ...process.env };
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[name];
   return execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8', env,
-    stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 65536 }).trim();
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer }).trim();
 }
 
 function refusal(state, reason, mode, options = {}) {
@@ -135,6 +138,12 @@ function extensionGrantable(history, live, limit) {
     && probeLookup(history, records, { head: live.headRefOid, base_commit: live.baseRefOid, operator: 'probe', created_at: new Date().toISOString(), reason: 'probe' }).state === 'ready';
 }
 
+function bindingOf(ctx) {
+  const { graph, repository, repo, live, pr, match } = ctx;
+  return target.phaseBinding({ graph, state: ctx.state?.tickets || ctx.state, phase: match.phase,
+    repository, repo, branch: match.branch, pr, head: live.headRefOid, base: live.baseRefOid });
+}
+
 function status(input, options = {}) {
   const ctx = context(input, options);
   const { worktree, repository, mode, repo, live, pr, graph, match } = ctx;
@@ -146,8 +155,7 @@ function status(input, options = {}) {
     disagreement_suppressed: 0, partitions_not_reviewed: 0, artifact_ref: null, extension: null, reason: match.reason || null };
   details.set(result, { mode, current: null, ctx });
   if (match.kind === 'unmatched') return Object.freeze(result);
-  const binding = target.phaseBinding({ graph, state: ctx.state?.tickets || ctx.state, phase: match.phase,
-    repository, repo, branch: match.branch, pr, head: live.headRefOid, base: live.baseRefOid });
+  const binding = bindingOf(ctx);
   target.parseSubject('architecture-review', binding.subject);
   const selector = input.phaseDirectory || input.phaseDir;
   if (binding.phase !== match.phase_dir || (selector && selector !== binding.phase))
@@ -200,6 +208,28 @@ function status(input, options = {}) {
         : 'the sealed delta has no complete full-scope lineage') + '; ' : ''}run deliver-dispatch.cjs build code-review first` });
   details.set(result, { mode, current, ctx, prior: countable, history });
   return Object.freeze(result);
+}
+
+function portionStatus(input, options = {}) {
+  const runtimes = Object.keys(core.PART_BUDGET);
+  if (!runtimes.includes(input.runtime)) throw Object.assign(new Error(`--runtime requires one of ${runtimes.join(', ')}`), { code: 'USAGE', exitCode: 2 });
+  const answer = (reason, extra = {}) => ({ schema: 'shipyard.phase-code-review-portion.v1', owed: false, reason, runtime: input.runtime,
+    weight: null, threshold: null, phase: null, pr: input.pr ?? null, head: null, since: null, ...extra });
+  if (!input.pr) return answer('no-open-epic-pr');
+  const current = status(input, options), held = details.get(current);
+  const live = held.ctx.live, base = { phase: current.phase, pr: current.pr, head: current.head };
+  if (current.state === 'unmatched') return answer('unmatched', base);
+  const binding = bindingOf(held.ctx);
+  if (core.finalSet(binding.ticketSet)) return answer('final-review-due', base);
+  const { history } = held, worktree = held.ctx.worktree;
+  const lookup = core.roundLookup({ ...history, portion: true });
+  if (lookup.state === 'limit') return answer(lookup.reason, base);
+  const since = lookup.deltaBase ?? history.mergeBase;
+  const range = ['--find-renames', since, live.headRefOid, ...productPathspec()];
+  const changes = focusedChangeInventory(git(worktree, ['diff', '--name-status', '-z', ...range], DIFF_MAX_BYTES),
+    git(worktree, ['diff', '--numstat', '-z', ...range], DIFF_MAX_BYTES));
+  const decided = core.portionOwed({ changes, budget: core.PART_BUDGET[input.runtime], outstanding: input.outstanding === 'yes' });
+  return answer(decided.reason, { ...base, owed: decided.owed, weight: decided.weight, threshold: decided.threshold, since });
 }
 
 function evaluateGate(input, options = {}) {
@@ -686,22 +716,24 @@ function verifyCodeReview(input, options = {}) {
   return { ...current, ok: gate.ok, reason: gate.ok ? current.reason : gate.message };
 }
 
-module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
+module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
 
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2), verb = argv[0];
     const usage = message => { throw Object.assign(new Error(message), { code: 'USAGE', exitCode: 2 }); };
-    const extending = verb === 'extend';
-    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
-      usage('phase-code-review.cjs <status|gate|fix-tickets|publish> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
+    const extending = verb === 'extend', portioning = verb === 'portion-owed';
+    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend', 'portion-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
+      usage('phase-code-review.cjs <status|gate|fix-tickets|publish|portion-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
     const input = extending ? {} : { phaseDirectory: argv[1] }, seen = new Set();
     const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree',
+      ...(portioning ? { '--runtime': 'runtime', '--outstanding': 'outstanding' } : {}),
       ...(extending ? { '--reason': 'reason', '--confirm': 'confirm' } : {}) };
     for (let i = extending ? 1 : 2; i < argv.length; i += 2) {
       const name = names[argv[i]], value = argv[i + 1];
       if (!name || seen.has(name) || !value || value.startsWith('--')) usage(`invalid argument ${argv[i]}`);
       seen.add(name);
+      if (name === 'outstanding' && !['yes', 'no'].includes(value)) usage('--outstanding accepts only yes or no');
       if (['phase', 'pr'].includes(name)) {
         if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) usage(`${argv[i]} requires a positive integer`);
         input[name] = Number(value);
@@ -711,8 +743,9 @@ if (require.main === module) {
         input[name] = value;
       }
     }
-    if (!input.phase || !input.pr) usage('--phase and --pr are required');
-    if (verb === 'gate') {
+    if (!input.phase || (!input.pr && !portioning)) usage('--phase and --pr are required');
+    if (portioning) console.log(JSON.stringify(portionStatus(input)));
+    else if (verb === 'gate') {
       const gate = evaluateGate(input); process.stderr.write(`${gate.message}\n`); process.exitCode = gate.ok ? 0 : 1;
     } else if (verb === 'publish') {
       const result = publish(input); console.log(JSON.stringify(result));

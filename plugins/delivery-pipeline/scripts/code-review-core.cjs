@@ -146,8 +146,15 @@ function boundedList(value, label) {
   return value;
 }
 function changePath(change) { return change.new_path ?? change.old_path; }
+const PORTION_OWED_PERCENT = 75;
+function changeWeight(change) { return 1 + (change.additions ?? 0) + (change.deletions ?? 0); }
+function portionOwed({ changes, budget, outstanding = false }) {
+  const total = changes.reduce((sum, change) => sum + changeWeight(change), 0);
+  const threshold = Math.ceil(budget * PORTION_OWED_PERCENT / 100);
+  const reason = outstanding ? 'outstanding' : changes.length === 0 ? 'no-delta' : total < threshold ? 'below-threshold' : 'owed';
+  return { owed: reason === 'owed', reason, weight: total, threshold };
+}
 function pathGroups(changes, budget) {
-  const weight = change => 1 + (change.additions ?? 0) + (change.deletions ?? 0);
   const directories = new Map();
   for (const change of [...changes].sort((a, b) => changePath(a) < changePath(b) ? -1 : changePath(a) > changePath(b) ? 1 : 0)) {
     const directory = path.posix.dirname(changePath(change));
@@ -156,12 +163,12 @@ function pathGroups(changes, budget) {
   const groups = [];
   let open = null;
   const place = items => {
-    const size = items.reduce((sum, change) => sum + weight(change), 0);
+    const size = items.reduce((sum, change) => sum + changeWeight(change), 0);
     if (open && open.size + size <= budget) { open.changes.push(...items); open.size += size; }
     else groups.push(open = { changes: [...items], size });
   };
   for (const items of directories.values()) {
-    if (items.reduce((sum, change) => sum + weight(change), 0) <= budget) place(items);
+    if (items.reduce((sum, change) => sum + changeWeight(change), 0) <= budget) place(items);
     else for (const change of items) place([change]);
   }
   return groups.map((group, index) => ({ id: 'part-' + (index + 1), ordinal: index + 1, changes: group.changes,
@@ -666,7 +673,7 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };
