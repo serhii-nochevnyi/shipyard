@@ -1142,6 +1142,19 @@ function SENTINEL_DUTY_SCHEMA(kind) {
   };
 }
 
+const FIX_DECISION_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: ['touches', 'changes'],
+  properties: {
+    touches: { type: 'array', maxItems: require('./code-review-core.cjs').FIX_DECISION_TOUCHES, items: {
+      type: 'object', additionalProperties: false, required: ['adr', 'label'],
+      properties: { adr: { type: 'string' }, label: { type: 'string' } },
+    } },
+    changes: { type: 'string', enum: [...require('./code-review-core.cjs').FIX_DECISION_CHANGES] },
+  },
+});
+
 const FIX_TICKET_SCHEMA = Object.freeze({
   type: 'object',
   additionalProperties: false,
@@ -1150,6 +1163,7 @@ const FIX_TICKET_SCHEMA = Object.freeze({
     title: { type: 'string' }, scope: { type: 'string' },
     files: { type: 'array', minItems: 1, items: { type: 'string' } },
     depends_on: { type: 'array', items: { type: 'string' } },
+    decision: FIX_DECISION_SCHEMA,
   },
 });
 

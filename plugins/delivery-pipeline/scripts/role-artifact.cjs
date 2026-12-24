@@ -2866,7 +2866,7 @@ function findingLine(finding, label) {
 function validateFixTicket(finding, index, role) {
   if (!object(finding.fix_ticket)) {
     fail('INCOMPLETE_FINDING', `${role} finding ${index}.fix_ticket is required; remedy: put the proposed `
-      + 'ticket {title, scope, files, depends_on} in fix_ticket');
+      + 'ticket {title, scope, files, depends_on, decision (optional)} in fix_ticket');
   }
   const fixTicket = finding.fix_ticket;
   roleText(fixTicket.title, `${role} finding ${index}.fix_ticket.title`);
@@ -2884,6 +2884,12 @@ function validateFixTicket(finding, index, role) {
     for (const [dependIndex, depend] of fixTicket.depends_on.entries()) {
       compactIdentity(depend, `${role} finding ${index}.fix_ticket.depends_on[${dependIndex}]`);
     }
+  }
+  const core = require('./code-review-core.cjs');
+  if (fixTicket.decision !== undefined && core.fixDecision(fixTicket.decision) === null) {
+    fail('INCOMPLETE_FINDING', `${role} finding ${index}.fix_ticket.decision must be exactly {touches, changes}: touches at most `
+      + `${core.FIX_DECISION_TOUCHES} entries of exactly {adr: "ADR-<n>", label: "<LETTERS>-<n>"}, changes one of `
+      + `${core.FIX_DECISION_CHANGES.join(', ')}; remedy: correct decision or omit it`);
   }
 }
 

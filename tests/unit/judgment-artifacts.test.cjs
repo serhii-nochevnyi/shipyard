@@ -703,6 +703,50 @@ test('integrator findings state the ticket and fix_ticket contract with a named 
   }
 });
 
+test('integrator fix_ticket decision seals unchanged when valid and is refused by name when malformed', () => {
+  const tickets = ['T-33-01'];
+  const finding = decision => ({ id: 'F1', type: 'fix-ticket', blocking: true, summary: 'seam summary', ticket: null,
+    fix_ticket: { title: 'Fix title', scope: 'scope text', files: ['a.cjs'], depends_on: [], ...(decision === undefined ? {} : { decision }) } });
+  const sealed = (findings, check) => {
+    const value = fixture('integrator', (root) => phaseSubject(root, tickets));
+    try {
+      const identity = revision(value.root);
+      const integrationPath = evidence(value.root, path.relative(value.root, integrationEvidencePath(value.root)), 'complete integration evidence');
+      const sealOpts = { role: 'integrator', phase: INTEGRATION_PHASE, ticketSet: tickets, evidencePath: integrationPath };
+      const result = {
+        outcome: 'needs-fix', head: identity.head, head_tree: identity.headTree, base: identity.base, base_tree: identity.baseTree,
+        ticket_set: tickets, ticket_set_digest: crypto.createHash('sha256').update(JSON.stringify(tickets)).digest('hex'),
+        blocking_count: 1, summary: 'fix required', findings,
+      };
+      check(() => roleArtifact.seal(sealInput(value, result, sealOpts)),
+        artifact => roleArtifact.read(sealInput(value, undefined, { ...sealOpts, artifactPath: artifact.artifact_ref, artifactDigest: artifact.artifact_digest })));
+    } finally {
+      fs.rmSync(value.root, { recursive: true, force: true });
+    }
+  };
+
+  const valid = { touches: [{ adr: 'ADR-040', label: 'R-12' }], changes: 'changed' };
+  sealed([finding(valid)], (seal, read) => {
+    const artifact = seal();
+    assert.equal(artifact.envelope.blocking_count, 1);
+    assert.deepStrictEqual(read(artifact).findings.findings[0].fix_ticket.decision, valid);
+  });
+  const none = { touches: [], changes: 'none' };
+  sealed([finding(none)], (seal, read) => {
+    assert.deepStrictEqual(read(seal()).findings.findings[0].fix_ticket.decision, none);
+  });
+  sealed([finding()], (seal, read) => {
+    assert.equal(Object.hasOwn(read(seal()).findings.findings[0].fix_ticket, 'decision'), false);
+  });
+
+  for (const bad of [{ touches: [], changes: 'maybe' }, { touches: [], changes: 'none', extra: 1 },
+    { touches: [{ adr: 'adr-1', label: 'R-1' }], changes: 'changed' },
+    { touches: Array(17).fill({ adr: 'ADR-1', label: 'D-1' }), changes: 'changed' }, 'none', null, []]) {
+    sealed([finding(bad)], (seal) => assert.throws(seal,
+      (error) => error && error.code === 'INCOMPLETE_FINDING' && /fix_ticket\.decision/.test(error.message)));
+  }
+});
+
 test('integrator refuses missing or empty complete integration evidence', () => {
   const tickets = [];
   const value = fixture('integrator', (root) => phaseSubject(root, tickets));
