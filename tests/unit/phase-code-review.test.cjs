@@ -1567,3 +1567,84 @@ for (const mode of d37Modes) test('D37 foreign mapping and selected references r
     }
   } finally { f.cleanup(); fs.rmSync(coordinator, { recursive: true, force: true }); }
 });
+
+const decided = { ...blocker, fix_ticket: { ...blocker.fix_ticket, decision: { touches: [{ adr: 'ADR-014', label: 'R-1' }], changes: 'none' } } };
+function sealRounds(f, rounds, finding) {
+  const heads = [];
+  for (let round = 1; round <= rounds; round++) {
+    const binding = f.advance(round);
+    artifact.sealJudgment(artifactInput(f, binding, raw(true, [finding]), round, heads.at(-1) || null));
+    heads.push(f.live().headRefOid);
+  }
+}
+const admitStub = calls => args => { calls.push(args); return { schema: 'shipyard.phase-repair.v1', phase: 52, bound: false, admitted: [], human: [] }; };
+
+for (const jira of shapes) test('REQ-246 fixTickets forwards a sealed decision as a fresh copy and adds no key otherwise: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    sealRounds(f, 1, decided);
+    const rows = flow.fixTickets(f.input(), { stderr: { write() {} } });
+    assert.equal(rows.length, 1);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['decision', 'depends_on', 'files', 'finding_id', 'scope', 'title']);
+    assert.deepEqual(rows[0].decision, decided.fix_ticket.decision);
+    assert.notEqual(rows[0].decision, decided.fix_ticket.decision);
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair passes the three sources to admission: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('hold');
+    sealRounds(f, 1, blocker);
+    const calls = [];
+    const integrator = [{ id: 'i-1' }], arch = [{ id: 'a-1' }];
+    const out = flow.repair({ ...f.input(), integratorFindings: integrator, archFindings: arch }, { admit: admitStub(calls), stderr: { write() {} } });
+    assert.equal(calls.length, 1);
+    const call = calls[0];
+    assert.deepEqual(call.sources.codeReview, flow.fixTickets(f.input(), { stderr: { write() {} } }));
+    assert.deepEqual(call.sources.integrator, integrator); assert.deepEqual(call.sources.archReview, arch);
+    assert.ok(call.phaseDir.endsWith(f.phase), call.phaseDir);
+    assert.equal(call.phase, 52); assert.equal(call.repo, null);
+    assert.equal(call.projectRoot, flow.resolveCodeReviewMode(f.input()).project_root);
+    assert.equal(call.graphDir, flow.resolveCodeReviewMode(f.input()).graph_dir);
+    assert.deepEqual(out.review, { state: 'current', repair: 'tickets' });
+    const bare = []; flow.repair(f.input(), { admit: admitStub(bare), stderr: { write() {} } });
+    assert.deepEqual(bare[0].sources.integrator, []); assert.deepEqual(bare[0].sources.archReview, []);
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair leaves code-review rows empty in round 3: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('hold');
+    sealRounds(f, 3, blocker);
+    const calls = [];
+    const out = flow.repair({ ...f.input(), integratorFindings: [{ id: 'i-1' }] }, { admit: admitStub(calls), stderr: { write() {} } });
+    assert.deepEqual(calls[0].sources.codeReview, []);
+    assert.deepEqual(calls[0].sources.integrator, [{ id: 'i-1' }]);
+    assert.equal(out.review.repair, 'human');
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair refuses in report mode: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('report');
+    assert.throws(() => flow.repair(f.input(), { admit: admitStub([]) }), error => error.code === 'REPAIR_REPORT_MODE' && /list the fixes with fix-tickets/.test(error.message));
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair CLI rejects bad finding files: ' + jira, () => {
+  const f = fixture(jira);
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-repair-cli-')));
+  try {
+    const run = extra => spawnSync(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), 'repair', f.phase,
+      '--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir, ...extra], { cwd: temporary, encoding: 'utf8', env: { ...process.env, HOME: home } });
+    const big = path.join(temporary, 'big.json'); fs.writeFileSync(big, '[' + ' '.repeat(1048577) + ']');
+    const object = path.join(temporary, 'object.json'); fs.writeFileSync(object, '{}');
+    const bad = path.join(temporary, 'bad.json'); fs.writeFileSync(bad, '{nope');
+    for (const file of [big, temporary, object, bad]) assert.equal(run(['--integrator-findings', file]).status, 2, file);
+    assert.equal(run(['--unknown', 'x']).status, 2);
+    assert.equal(run(['--arch-findings']).status, 2);
+  } finally { f.cleanup(); fs.rmSync(temporary, { recursive: true, force: true }); }
+});
