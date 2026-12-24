@@ -11,7 +11,7 @@ const { resolveIntegrationBranch, architectureTarget, phaseBinding, phaseRows, P
 const roleArtifact = require('./role-artifact.cjs');
 const core = require('./code-review-core.cjs');
 const packets = require('./context-packet.cjs');
-const { CODE_REVIEW_PACKET_TOKENS } = require('./claude-role-host.cjs');
+const { CODE_REVIEW_PACKET_TOKENS, codeReviewArchitecture } = require('./claude-role-host.cjs');
 const { CODE_REVIEW_CONTRACT, INPUT_MAX_BYTES, EVIDENCE_MAX_BYTES, REVIEW_RESULT_BOUND, FILE_LIMITS, focusedChangeInventory,
   codexResultText, boundedBytes, file } = require('./codex-arch-review-context.cjs');
 const SCHEMA = 'shipyard.codex-code-review-context.v1';
@@ -23,7 +23,7 @@ const sourceFiles = Object.freeze(['codex-code-review-context.cjs', 'codex-deliv
   'codex-runtime-host.cjs', 'codex-arch-review-context.cjs', 'claude-role-host.cjs', 'code-review-core.cjs',
   'role-artifact.cjs', 'conveyor-scratch.cjs', 'dispatch-record.cjs', 'architecture-target.cjs',
   'development-artifacts.cjs', 'context-packet.cjs', 'lock.cjs', 'model-policy.cjs', 'model-policy-internal.cjs',
-  'frontmatter.cjs']);
+  'frontmatter.cjs', 'adr-ingest.cjs']);
 
 function fail(message, code = 'INVALID_CODE_REVIEW_CONTEXT') {
   throw Object.assign(new Error('codex-code-review-context: ' + message), { code });
@@ -180,6 +180,7 @@ function collect(scope, options) {
     return { id: binding.rows[index].id, path: plan.path, acceptance,
       verification: planSection(plan.content, 'Verification commands'), ...(!acceptance.length && { content: plan.content }) };
   });
+  const architecture = codeReviewArchitecture(project, plans);
   const reference = file(path.resolve(__dirname, '..'), 'references/code-review.md');
   const identity = { repository, id: binding.subject, pr: number, head, base_commit: live.baseRefOid,
     merge_base: mergeBase, base_tree: mergeBaseTree, ticket_set_digest: binding.membership };
@@ -193,16 +194,20 @@ function collect(scope, options) {
   roleContext.graph = { sha256: graphFile.sha256, state_sha256: stateFile.sha256 };
   roleContext.planning_reference = planning;
   roleContext.phase_repo = binding.repo;
+  roleContext.adr_refs = architecture.refs;
+  roleContext.adr_excluded = architecture.excluded;
+  roleContext.adr_unresolved = architecture.unresolved;
+  roleContext.adr_labels = architecture.labels;
   const modelPolicy = require('./model-policy.cjs');
   const packet = packets.buildContextPacket({ root: project, role: 'code-review', subject: binding.subject,
     sourceRevision: head, policy: modelPolicy.POLICY, policyHash: modelPolicy.POLICY_HASH,
     scope: { files_modified: [...new Set(binding.rows.flatMap(item => item.row.files || []))] },
-    requiredRefs: plans.map(plan => plan.path), roleContext, tokenCeiling: CODE_REVIEW_PACKET_TOKENS,
+    requiredRefs: [...plans.map(plan => plan.path), ...architecture.refs.map(ref => ref.path)], roleContext, tokenCeiling: CODE_REVIEW_PACKET_TOKENS,
     selectedBacklogIds: [], backlogInventory: 'selected',
     backlogWhySelected: 'The canonical phase plans and product diff define the aggregate code-review scope.' });
   packets.validateContextPacket(packet, { role: 'code-review', subject: binding.subject, sourceRevision: head });
   const serialized = JSON.stringify(packets.encodeUniqueContent(packet));
-  for (const pin of [graphFile, stateFile, ...plans])
+  for (const pin of [graphFile, stateFile, ...plans, ...architecture.refs])
     if (file(project, pin.path).sha256 !== pin.sha256) fail('context source changed while collecting', 'STALE_CONTEXT');
   if (file(path.resolve(__dirname, '..'), reference.path).sha256 !== reference.sha256)
     fail('review reference changed while collecting', 'STALE_CONTEXT');
@@ -287,7 +292,8 @@ function prepare(scope, launch, options = {}) {
     prepared: { ...prepared, signals, prompt }, evidence: { ticket: prepared.ticket, pr: prepared.pr,
       head: prepared.canonical.head, base: prepared.base, merge_base_tree: prepared.mergeBaseTree,
       packet_digest: prepared.packet.digest, packet_bytes: prepared.packet.accounting.estimated_bytes,
-      input_tokens: signals.inputTokens, selected_refs: prepared.packet.required_refs.map(({ path, sha256, bytes }) => ({ path, sha256, bytes })) } });
+      input_tokens: signals.inputTokens, selected_refs: prepared.packet.required_refs.filter(ref => !prepared.packet.role_context.adr_refs.some(adr => adr.path === ref.path))
+        .map(({ path, sha256, bytes }) => ({ path, sha256, bytes })) } });
   preparedContexts.add(value);
   preparedOptions.set(value, { ...options, scope: { ...scope }, readSource });
   return value;
