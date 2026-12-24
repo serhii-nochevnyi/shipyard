@@ -68,7 +68,7 @@ command-backed evidence is not verification.
 ## Verdict
 - `passed` — phase is coherent, nothing to do.
 - `needs-fix` — attach each fix ticket as a `fix-ticket` finding whose
-  `fix_ticket` carries `title`, `scope`, `files`, `depends_on`, ready for
+  `fix_ticket` carries `title`, `scope`, `files`, `depends_on` and `decision`, ready for
   validate-graph; these go through the normal delivery loop.
 - `human-review-required` — judgment calls only a human can make; state the
   question precisely.
@@ -117,7 +117,8 @@ A `needs-fix` result attaches its fix tickets as findings:
         "title": "Make the bootstrap produce a project the projection accepts",
         "scope": "what the fix ticket must change and why",
         "files": ["plugins/delivery-pipeline/scripts/adr-bootstrap.cjs"],
-        "depends_on": []
+        "depends_on": [],
+        "decision": { "touches": [{ "adr": "ADR-014", "label": "R-4" }], "changes": "none" }
       }
     },
     {
@@ -140,7 +141,17 @@ it is a compact ticket id string (for example `"T-39-09"`)
 or null for a phase-level finding. A `fix-ticket` finding carries the proposed
 ticket in `fix_ticket`: `{ "title": text, "scope": text, "files": [non-empty
 text, …] (at least one), "depends_on": [ticket id, …] }`. `depends_on` is
-optional and defaults to absent. A `human-question` carries the exact question
+optional and defaults to absent. `decision` is optional and closed:
+`{ "touches": [{ "adr": text, "label": text }], "changes": "none" | "changed" | "unsure" }`,
+with at most 16 entries in `touches`. Each entry copies an ADR id and a label exactly as
+the record under `.planning/architecture/` prints it at the start of one decision.
+`changes` is `none` when the fix leaves every listed decision as written, `changed` when
+it amends, replaces or contradicts one, and `unsure` when you cannot tell. A fix touching
+no recorded decision is `{ "touches": [], "changes": "none" }`. A decision whose record
+prints no label is never listed, and the fix is `unsure`. Leaving `decision` out means `unsure`.
+The host refuses a result whose `decision` is malformed. A fix that changes a decision or
+is unsure goes to the human, and one that changes none becomes a ticket without one.
+A `human-question` carries the exact question
 and its evidence location. A `passed` result must have `blocking_count: 0` and
 an empty blocking finding index. `needs-fix` and `human-review-required` retain
 all blocking findings; they cannot be reduced to `passed` by truncating the
