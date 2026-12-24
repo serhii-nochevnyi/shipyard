@@ -1800,11 +1800,11 @@ driving PRs hands the user a half-truth.
      epic while they run (Step 2a refresh) and push nothing, because either
      moves the head and re-owes all three; fix tickets are created once the
      three verdicts are sealed, not between them. A `needs-fix` final review
-     spends a round. `repair: tickets` (the first and second spent round) feeds
-     `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
-     --pr <integration-pr> --graph <project-root>/.planning/graph` into decompose
-     Step 4 and the next delivery loop together with the other two reviews' fix
-     tickets; in `report`, show them without injecting and continue.
+     spends a round. `repair: tickets` (the first and second spent round) means the
+     BLOCKER fixes of this review join the batch repair below; in `report` list
+     them with `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
+     --pr <integration-pr> --graph <project-root>/.planning/graph` instead,
+     admit nothing and continue.
      `repair: human` (the third or later spent round), `incomplete` and `limit`
      stop for the operator with the printed reason. The host names the reason:
      spent rounds, the ceiling of eight final reviews, two incomplete reviews of
@@ -1958,9 +1958,16 @@ driving PRs hands the user a half-truth.
      there is no validated artifact, project no result and create no fix tickets.
      Finish the last reads first: validation, the `gsd-sync.cjs` write and
      `--check` runs above when they execute in the epic worktree, and, for
-     `needs-fix`, copy the `fix-ticket` findings out of the validated artifact
-     with `role-artifact.cjs read`. Those findings come from the sealed evidence,
-     not the live file. Then clear exactly the role-owned live file:
+     `needs-fix`, read the `fix-ticket` findings from the sealed evidence, never
+     from the live file, into a findings file outside the repository (for
+     example under the system temporary directory), because the batch repair
+     below reads it and nothing commits it:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs read --role integrator --ticket <phase-subject> --worktree <worktree> --phase <phase> --base <default-branch> --boundary-store <receipt-store> --dispatch-id <dispatch-id> --ticket-set-file <ticket-set.json> --artifact <artifact-ref> --artifact-digest <artifact-digest> --findings-out <integrator-findings-file>
+     ```
+
+     Then clear exactly the role-owned live file:
 
      ```sh
      node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs prepare --worktree <epic-worktree> --role integrator --phase <phase-directory-name>
@@ -1989,9 +1996,9 @@ driving PRs hands the user a half-truth.
      re-owed code review after `needs-fix` in the next loop, and the review after
      an operator resolves a `human-review-required` stop or a refused launch.
    - Act on the integrator outcome only after restore:
-     `needs-fix` → hold its fix tickets until the phase architecture review of the
-     same head is sealed, then fix tickets as new plans in the same phase (their
-     base — the epic) → /shipyard:decompose Step 4 → the next /shipyard:deliver.
+     `needs-fix` → fix tickets as new plans in the same phase, admitted by the
+     batch repair below once the phase architecture review of the same head is
+     sealed; keep the findings file for it and create no ticket yet.
      `human-review-required` stops for the operator; a launch, seal or validation
      refusal parks the phase with its captured text verbatim. `passed` continues
      to the phase architecture review below, without removing the draft here.
@@ -2007,9 +2014,43 @@ driving PRs hands the user a half-truth.
 
      Add `--repo owner/name` to both commands for a foreign repository. The
      builder's hold-mode refusal and the verifier's exit are gates. Apply the
-     existing architecture verdict handling: only `conform` continues; faults
-     or refusal park with their reason. Any push re-owes the code review, the
-     integrator and the architecture review on the new head.
+     architecture verdict handling: `conform` continues to the batch repair
+     check below; a `violation` goes to the batch repair (read its findings the
+     way the integrator's were read, with its own `--artifact` and
+     `--artifact-digest` from the sealed result):
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs read --role arch-review --ticket <phase-subject> --worktree <worktree> --phase <phase> --base <default-branch> --boundary-store <receipt-store> --dispatch-id <dispatch-id> --artifact <artifact-ref> --artifact-digest <artifact-digest> --findings-out <arch-findings-file>
+     ```
+
+     `adr-outdated`, faults and refusals
+     park with their reason, because a decision that no longer fits is the
+     operator's to change. Any push re-owes the code review, the integrator and
+     the architecture review on the new head.
+   - **Batch repair (once the code review, the integrator and the phase
+     architecture review of the head are sealed).** Run once for the head, from
+     the epic worktree:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-code-review.cjs repair <phase-directory> --phase <N> --pr <integration-pr> --graph <project-root>/.planning/graph --integrator-findings <integrator-findings-file> --arch-findings <arch-findings-file>
+     ```
+
+     Omit an option when that review reported no findings, and add `--repo
+     owner/name` for a foreign repository. The command admits every fix that
+     stays inside the phase's files and changes no recorded decision as a new
+     ticket of the same phase, runs the mechanical Gate 2 itself and admits
+     without a human approval. It prints one
+     JSON line: `admitted` lists the new tickets, `human` lists each fix it
+     returned with a `reason` and a `summary`, and `review` repeats the
+     code-review state. Show every `human` entry. When `admitted` is not empty,
+     run the next `/shipyard:deliver` loop for those tickets (the next
+     state-sync publishes the rows and they branch from the epic). When
+     `admitted` is empty and a `human` entry remains, stop for the operator. A
+     `reason` of `epic_membership_fixed` means an operator fixed the epic's
+     members, so the fix cannot join this run and the operator decides. In
+     `report` the command refuses, so list the fixes of all three reviews
+     without admitting them (the code review's with `fix-tickets`, the others
+     from their findings files) and continue.
    - Recheck the conform phase architecture verdict and a complete final code
      review of the confirmed aggregate PR and its reviewed head (a passing one in
      `hold` mode) with `phase-code-review.cjs gate <phase-directory> --phase <N>
