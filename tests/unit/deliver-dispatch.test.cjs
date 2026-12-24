@@ -2796,6 +2796,14 @@ if (path.basename(process.argv[1]) === 'git') {
     }
     if (process.env.AGGREGATE_LOST === kind) process.exit(65);
     process.stdout.write(row.html_url);
+  } else if (args[0] === 'pr' && args[1] === 'checks') {
+    if (process.env.AGGREGATE_CHECKS_FAIL) {
+      process.stderr.write('HTTP 502');
+      process.exitCode = 1;
+    } else {
+      process.stdout.write(process.env.AGGREGATE_CHECKS || '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]');
+      process.exitCode = Number(process.env.AGGREGATE_CHECKS_EXIT || 0);
+    }
   } else process.exit(7);
 }
 `;
@@ -2941,12 +2949,12 @@ epicDispatchTest('aggregate epic PR shell refuses an unbound call for a branch t
   }
 });
 
-function withUnboundEpic(body, { create = true } = {}) {
+function withUnboundEpic(body, { create = true, fixture = {} } = {}) {
   const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
   const originalUserInfo = os.userInfo;
   os.userInfo = () => ({ homedir: area });
   try {
-    const f = aggregateFixture(area, true);
+    const f = aggregateFixture(area, true, fixture);
     const flags = ['--graph', f.graphDir, '--phase', '1', '--repo', f.repo];
     const run = (action, env, ...rest) => spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), action, ...rest],
       { cwd: f.root, encoding: 'utf8', timeout: 60000, env: { ...f.env, ...env } });
@@ -3031,6 +3039,85 @@ epicDispatchTest('aggregate epic PR shell returns an unbound epic PR to draft wh
     assert.match(result.stderr, /returned to draft/);
     assert.equal(log(), 'create 77\nready 77\nundo 77\n');
     assert.equal(pulls()[0].draft, true);
+  });
+});
+
+const checkRows = (...rows) => JSON.stringify(rows.map(([name, state, bucket]) => ({ name, state, bucket })));
+
+function assertEpicKeptDraft({ result, log, pulls }, pattern) {
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, pattern);
+  assert.equal(log(), 'create 77\n');
+  assert.equal(pulls()[0].draft, true);
+}
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft while a check fails', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /1 failing check/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft while a check is running', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'IN_PROGRESS', 'pending']), AGGREGATE_CHECKS_EXIT: '8' });
+    assertEpicKeptDraft({ result, log, pulls }, /still running/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft after a cancelled run', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'CANCELLED', 'cancel']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /cancelled/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft when the checks cannot be read', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS_FAIL: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /cannot be read/);
+    assert.match(result.stderr, /HTTP 502/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell holds an epic PR with no checks reported', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: '[]' });
+    assertEpicKeptDraft({ result, log, pulls }, /no CI checks were reported/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell readies an epic PR with no checks when the project allows it', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: '[]' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  }, { fixture: { config: { pipeline: { merge_without_ci: true } } } });
+});
+
+epicDispatchTest('aggregate epic PR shell readies an epic PR whose checks are green or skipped', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'SUCCESS', 'pass'], ['docs', 'SKIPPED', 'skipping']) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell does not count a pdf-review check', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, {
+      AGGREGATE_CHECKS: checkRows(['ci', 'SUCCESS', 'pass'], ['pdf-review', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['pdf-review', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /no CI checks were reported/);
   });
 });
 
