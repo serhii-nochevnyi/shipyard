@@ -656,9 +656,15 @@ refused as `WORKTREE_MUTATED`.
 
 #### Phase code review before the finale
 
-The phase epic PR runs code review, then the integrator, then phase `arch-review`,
-once on the final head, before readiness and human hand-off. The read-only code
-review role reports source BLOCKERs and WARNINGs through sealed evidence. The
+The phase epic PR's code review, integrator and phase `arch-review` judge the same
+head, and none waits for another's verdict; the coordinator launches them in that
+order on one head and does not refresh the epic or push while they run, because
+either moves the head and re-owes all three. A code review is a final review once
+every ticket of the phase has merged into the epic. Before that it is a portion:
+a delta of the unreviewed epic diff, asked for after a merge by
+`phase-code-review.cjs portion-owed`, run in the background, never blocking a
+ticket merge, spending no round, unpublished and starting no repair. The read-only
+code review role reports source BLOCKERs and WARNINGs through sealed evidence. The
 trusted host's `phase-code-review.cjs publish` writes the `code-review` commit
 status and one marker-based PR comment edited in place. A complete pass is
 `success`; needs-fix, incomplete and limit are `pending`, never failure or error.
@@ -669,23 +675,24 @@ never a ticket PR or a head shared with a graph ticket PR. This works for both
 plain epic branches and Jira-named epic branches.
 
 `delivery_pipeline.code_review` in the project root's `.planning/config.json`
-selects `hold` (the shipped default) or `report`. Report mode observes without
-holding and shows proposed fix tickets without injecting them; hold feeds them
-to decompose Step 4 only in rounds 1 and 2. Three rounds are counted by default;
-an operator can grant up to two more, one per record written by
+selects `hold` (the shipped default) or `report`. Report mode shows proposed fix
+tickets without injecting them; hold feeds them to decompose Step 4 after the
+first and second spent round, together with the fix tickets of the other two
+reviews. Only a `needs-fix` verdict of a final review spends one of the three
+rounds, counted apart from the delta lineage. At most eight complete final reviews
+run per epic, and two incomplete reviews of one head stop the work for the human.
+An operator can grant up to two more rounds, one per record written by
 `phase-code-review.cjs extend` (five rounds in total at most). Each extended
 round is bound to the head and base commit of its record and is always a delta
-from the last counted review, and repair tickets are proposed only in rounds 1
-and 2. Incomplete
-reviews retry after the cause is fixed. Hold stops with the printed reason and
-two exits: at the round limit, after the fixes are pushed and while the ceiling
-is not reached, run `extend` for one more round, or set
-`delivery_pipeline.code_review` to `report`. `report` applies to the
-whole project until it is set back to `hold`; restore `hold` once the PR
-merges. The prelaunch gate and architecture builder require a
-current complete pass with no blocking finding on the exact head in hold mode.
-Readiness and hand-off wait too. Both modes publish the status, and a human can
-still merge. A push re-owes code review before the later reviews.
+from the last counted review. Incomplete reviews before the second retry after
+the cause is fixed. Hold stops with the printed reason and, at the round limit,
+two exits: after the fixes are pushed and while the ceiling is not reached, run
+`extend` for one more round, or set `delivery_pipeline.code_review` to `report`.
+`report` applies to the whole project until it is set back to `hold`; restore
+`hold` once the PR merges. No prelaunch gate sits before the integrator. In both
+modes readiness and hand-off need a complete final code review of the exact head,
+a passing one in hold mode; the epic stays a draft otherwise. Both modes publish
+the status, and a human can still merge. A push re-owes all three reviews.
 
 An operator records disagreements in the project root's
 `.planning/phases/<phase-directory>/code-review-disagreements.json`, using schema

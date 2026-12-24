@@ -58,13 +58,14 @@ test('every documented phase review builder explicitly selects the canonical pro
     /deliver-dispatch\.cjs build arch-review <T>\s+--runtime <r> --pr <N> --graph "\$GRAPH"(?:\s|$)/);
 });
 
-test('phase finale orders publication, prelaunch gate, integrator, architecture review and ready', () => {
+test('phase finale orders publication, integrator, architecture review, readiness gate and ready', () => {
   const ready = '`epic-branch.sh ready "$EPIC" --graph "$GRAPH" --phase "$PHASE" --binding "$BINDING" --pr "$PR" --head "$REVIEWED_HEAD"`';
   const finale = step5.replace(/\s+/g, ' ');
   let previous = -1;
   for (const token of ['phase-code-review.cjs status', 'build code-review', 'phase-code-review.cjs publish',
-    'phase-code-review.cjs gate', "role: 'integrator'", 'build arch-review', 'gate-trailer.cjs verify',
-    'Recheck the conform phase architecture verdict and, in hold mode, the complete passing code review against the confirmed aggregate PR and its reviewed head.', ready]) {
+    "role: 'integrator'", 'build arch-review', 'gate-trailer.cjs verify',
+    'Recheck the conform phase architecture verdict and a complete final code review of the confirmed aggregate PR and its reviewed head',
+    'phase-code-review.cjs gate', ready]) {
     const index = finale.indexOf(token);
     assert.ok(index > previous, `${token} must follow the prior finale step`); previous = index;
   }
