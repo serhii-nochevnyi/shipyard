@@ -140,7 +140,7 @@ function status(input, options = {}) {
   const { worktree, repository, mode, repo, live, pr, graph, match } = ctx;
   if (match.kind === 'ticket') rejectTicket(mode);
   const result = { schema: 'shipyard.phase-code-review-status.v1', mode: mode.mode, phase: null, pr,
-    head: live.headRefOid, base_commit: live.baseRefOid, subject: null, state: 'unmatched', round: null,
+    head: live.headRefOid, base_commit: live.baseRefOid, subject: null, state: 'unmatched', round: null, slot: null, limit_reason: null,
     round_cap: core.ROUND_CAP, round_limit: core.ROUND_CAP, rounds_used: 0, scope: null, verdict: null, blocking_count: null,
     warning_count: null, review_completeness: null, reuse: false, retry: false, repair: 'none',
     disagreement_suppressed: 0, partitions_not_reviewed: 0, artifact_ref: null, extension: null, reason: match.reason || null };
@@ -172,26 +172,30 @@ function status(input, options = {}) {
   } catch (error) {
     if (error.code === 'REPOSITORY_IDENTITY_INVALID') throw error;
   }
-  result.rounds_used = countable.length; result.round_limit = next.limit;
+  result.rounds_used = next.spent; result.round_limit = next.limit;
+  const finalVerdict = current && current.slot !== null;
   const counted = current && current.subject === binding.subject && countable.some(entry => entry.artifact_ref === current.artifact_ref
     && entry.head === current.head && entry.base_commit === current.base_commit);
-  if (current && current.review_completeness === 'complete' && counted) {
-    Object.assign(result, { state: 'current', round: current.round, scope: current.scope, verdict: current.verdict,
+  if (finalVerdict && current.review_completeness === 'complete' && counted) {
+    Object.assign(result, { state: 'current', round: current.slot, slot: current.slot, scope: current.scope, verdict: current.verdict,
       blocking_count: current.blocking_count, warning_count: current.findings.filter(finding => finding.severity === 'WARNING').length,
       review_completeness: current.review_completeness, reuse: true,
-      repair: current.verdict === 'needs-fix' ? (core.repairAllowed(current.round) ? 'tickets' : 'human') : 'none',
+      repair: current.verdict === 'needs-fix' ? (core.repairAllowed(current.slot) ? 'tickets' : 'human') : 'none',
       disagreement_suppressed: current.disagreement_suppressed, partitions_not_reviewed: current.partitions_not_reviewed,
       artifact_ref: current.artifact_ref, extension: current.extension ?? null, reason: current.verdict === 'pass' ? 'the complete verdict is current'
         : `the current verdict is ${current.verdict} with ${current.blocking_count} BLOCKERs` });
     details.set(result, { mode, current, ctx, prior: countable, history });
     return Object.freeze(result);
   }
-  const incomplete = current || prior.filter(entry => entry.head === live.headRefOid
+  const portionCurrent = current && current.slot === null;
+  const incomplete = portionCurrent ? null : current || prior.filter(entry => entry.head === live.headRefOid
     && !countable.includes(entry)).at(-1);
-  Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.round, scope: next.scope || null,
+  Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.slot, slot: next.slot,
+    limit_reason: next.state === 'limit' ? next.reason : null, scope: next.scope || null,
     retry: !!incomplete, review_completeness: incomplete?.review_completeness || null,
     partitions_not_reviewed: incomplete?.partitions_not_reviewed ?? 0, reason: next.state === 'limit'
-      ? refusal('limit', core.limitMessage(next), mode, { canExtend: extensionGrantable(history, live, next.limit), phase: match.phase, pr })
+      ? refusal('limit', core.limitMessage(next), mode, { canExtend: ['spent', 'no-record', 'no-delta'].includes(next.reason) && extensionGrantable(history, live, next.limit), phase: match.phase, pr })
+      : portionCurrent ? 'the current verdict is a portion review; a final review is owed'
       : `${incomplete ? (incomplete.review_completeness !== 'complete' ? 'the sealed review is incomplete'
         : 'the sealed delta has no complete full-scope lineage') + '; ' : ''}run deliver-dispatch.cjs build code-review first` });
   details.set(result, { mode, current, ctx, prior: countable, history });
@@ -238,7 +242,7 @@ function statusDescription(current) {
   };
   const shown = text => {
     if (current.state !== 'current' || !current.extension) return text;
-    return `${text}; ${extensionLine(current.round, current.extension, require('./gate-trailer.cjs').STATUS_MAX - text.length - 2)}`;
+    return `${text}; ${extensionLine(current.slot ?? current.round, current.extension, require('./gate-trailer.cjs').STATUS_MAX - text.length - 2)}`;
   };
   if (current.state === 'limit') return { state: 'pending',
     description: 'code review limit reached: no further review will run for this head' };
@@ -298,7 +302,7 @@ function originalLocator(finding, sealed, prior, ctx, readSource) {
 function findingsComment(current, sealed, prior, ctx) {
   const readSource = core.createSourceReader({ git: args => git(ctx.worktree, args), head: sealed.head });
   const header = `<!-- code-review -->\nCode review — round ${sealed.round}, scope ${sealed.scope}\n`
-    + (current.extension ? extensionLine(sealed.round, current.extension) + '\n' : '') + `Verdict: ${sealed.verdict}\n\n`;
+    + (current.extension ? extensionLine(sealed.slot ?? sealed.round, current.extension) + '\n' : '') + `Verdict: ${sealed.verdict}\n\n`;
   const stop = current.mode === 'hold' && !(current.state === 'current' && current.verdict === 'pass');
   const projectWide = 'set delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold".';
   const exits = current.round_limit < core.ROUND_CEILING
@@ -550,13 +554,15 @@ function extend(input, options = {}) {
     : 'this head already has a counted review that needs fixes; push the fixes first, then run extend for the new head');
   if (current.state === 'owed') refuseExtension('no review limit has been reached for this head; the review is owed, so no extension is needed');
   if (current.state !== 'limit') refuseExtension(`phase code review is ${current.state}: ${current.reason}`);
+  if (['ceiling', 'incomplete', 'portions', 'lineage'].includes(current.limit_reason))
+    refuseExtension(core.limitMessage({ limit: current.round_limit, reason: current.limit_reason }));
   if (current.round_limit >= core.ROUND_CEILING) refuseExtension(`the ceiling of ${core.ROUND_CEILING} rounds is reached; the human decides from the findings on the PR,`
     + ' or sets delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold"');
   const probe = { head: current.head, base_commit: current.base_commit, operator, created_at, reason };
   const lookup = probeLookup(history, records, probe);
   if (lookup.state !== 'ready') refuseExtension(core.limitMessage(lookup));
   const stored = appendExtension(ctx, probe);
-  return report(stored, stored === probe ? 'created' : 'existing', lookup.round, lookup.limit);
+  return report(stored, stored === probe ? 'created' : 'existing', lookup.slot, lookup.limit);
 }
 
 function publish(input, options = {}) {
