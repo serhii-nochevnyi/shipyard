@@ -604,6 +604,7 @@ function prepareCodeReview(options, request, canonical, graph, rows) {
     repository: canonical.commonPath, phaseDir: binding.phase, graphDir: graph.directory });
   const ancestry = new Map();
   const history = { priorVerdicts, mergeBase, head: canonical.head, baseCommit: live.baseRefOid,
+    portion: !core.finalSet(binding.ticketSet),
     readRecords: () => require('./phase-code-review.cjs').readExtensions({ repository: canonical.commonPath, repo: request.repo,
       pr: live.number, roots: [canonical.worktree, canonical.projectRoot] }), isAncestor(earlier, current) {
     const key = `${earlier}:${current}`;

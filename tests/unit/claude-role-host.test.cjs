@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PHASE, TICKET, POLICY_MD, git, fileSha, write, planText, writeCorpus, setupRepository, livePr, stable, packetFromPrompt, fakeEvidence, hostOptions, cleanupFixture, request } = require('./helpers/claude-role-fixtures.cjs');
+const { PHASE, TICKET, POLICY_MD, git, fileSha, write, planText, writeCorpus, setupRepository, livePr, stable, packetFromPrompt, fakeEvidence, hostOptions, cleanupFixture, request, ticketRow, recordTickets, mergedPr } = require('./helpers/claude-role-fixtures.cjs');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createClaudeRoleHost, parseCli, parseRequest, REQUEST_SCHEMA } = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
@@ -2241,8 +2241,30 @@ function setupCodeReview(options = {}) {
     human_checkpoint: false, ...options.row });
   write(fixture.root, '.planning/graph/tickets.json', JSON.stringify(graph));
   codeReviewCommit(fixture, ['.planning/graph/tickets.json']);
+  setTicketStatuses(fixture, { [TICKET]: Object.hasOwn(options, 'status') ? options.status : 'merged' });
   if (options.coordinatorGraph) useCoordinatorGraph(fixture);
   return fixture;
+}
+
+function setTicketStatuses(fixture, statuses) {
+  const file = path.join(fixture.root, '.planning/graph/delivery-state.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const [id, status] of Object.entries(statuses)) {
+    if (status === undefined) delete state[id].status; else state[id].status = status;
+  }
+  write(fixture.root, '.planning/graph/delivery-state.json', JSON.stringify(state));
+  codeReviewCommit(fixture, ['.planning/graph/delivery-state.json']);
+}
+
+function addExtraTickets(fixture, statuses) {
+  const entries = statuses.map((status, offset) => {
+    const index = offset + 2;
+    const { id, row } = ticketRow(fixture, index, `ticket/extra-${index}`, fixture.branch);
+    return { id, row, pr: mergedPr(fixture, 101 + index, id, row.branch, fixture.branch, fixture.head, fixture.head), status };
+  });
+  recordTickets(fixture, entries);
+  codeReviewCommit(fixture, ['.planning']);
+  setTicketStatuses(fixture, Object.fromEntries(entries.map(({ id, status }) => [id, status])));
 }
 
 function useCoordinatorGraph(fixture) {
@@ -2694,6 +2716,153 @@ test('code-review extended round pins that a record removed after prepare still 
     assert.deepEqual(current.extension, extension);
     write(fixture.root, 'src/role.txt', 'fixed change 5\n'); codeReviewCommit(fixture);
     await assert.rejects(runCodeReview(fixture), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
+  } finally { cleanupFixture(fixture); }
+});
+
+function watchLookup(stub) {
+  const original = reviewCore.roundLookup, portions = [];
+  reviewCore.roundLookup = options => { portions.push(options.portion); return stub ? stub(options) : original(options); };
+  return { portions, restore() { reviewCore.roundLookup = original; } };
+}
+
+async function launchReview(fixture, extra = {}) {
+  let packet;
+  const result = await runCodeReview(fixture, { ...extra, onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } });
+  return { packet, result, manifest: JSON.parse(fs.readFileSync(result.artifact.ref)) };
+}
+
+function assertSealedSlot({ packet, result, manifest }, slot) {
+  assert.equal(packet.review_slot, slot);
+  assert.equal(result.result.review_slot, slot);
+  assert.equal(manifest.review_slot, slot);
+  if (slot === null) for (const value of [packet, result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
+}
+
+test('code-review over a fully merged ticket set is a final and seals slot 1 for its first review', async () => {
+  const fixture = setupCodeReview();
+  const watch = watchLookup();
+  try {
+    const sealed = await launchReview(fixture);
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 1);
+    assert.ok(watch.portions.length > 0 && watch.portions.every(portion => portion === false));
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+test('code-review final slot follows the spent needs-fix finals and the extension rule reads that slot', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    await sealThreeRounds(fixture);
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const extension = grantExtension(fixture);
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assertSealedSlot(sealed, 4);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.deepEqual(sealed.packet.review_extension, extension);
+    assert.deepEqual(sealed.result.result.review_extension, extension);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review final slot is not spent by passing finals', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
+      assertSealedSlot(await launchReview(fixture), 1);
+    }
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const sealed = await launchReview(fixture);
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.equal(Object.hasOwn(sealed.packet, 'review_extension'), false);
+  } finally { cleanupFixture(fixture); }
+});
+
+const NOT_FINAL = [
+  ['one ticket open', fixture => setTicketStatuses(fixture, { [TICKET]: 'pr-open' })],
+  ['evidence.status removed', fixture => setTicketStatuses(fixture, { [TICKET]: undefined })],
+  ['half merged', fixture => addExtraTickets(fixture, ['merged', 'pr-open'])],
+  ['an extra ticket without evidence.status', fixture => addExtraTickets(fixture, ['merged', undefined])],
+];
+
+for (const [name, unmerge] of NOT_FINAL)
+test(`code-review over a ticket set that is not fully merged (${name}) is a portion with no slot and no extension`, async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  const watch = watchLookup();
+  try {
+    await sealThreeRounds(fixture);
+    unmerge(fixture);
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    grantExtension(fixture);
+    watch.portions.length = 0;
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assert.equal(sealed.packet.review_round, 4);
+    assertSealedSlot(sealed, null);
+    assert.ok(watch.portions.length > 0 && watch.portions.every(portion => portion === true));
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+test('code-review portion never reads the extension store that a final of the same history must read', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    await sealThreeRounds(fixture);
+    grantExtension(fixture);
+    const store = path.join(stateHome, '.local/state/shipyard/code-review-publications');
+    for (const dir of fs.readdirSync(store)) fs.writeFileSync(path.join(store, dir, '101.extensions.json'), '{');
+    setTicketStatuses(fixture, { [TICKET]: 'pr-open' });
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    assertSealedSlot(await launchReview(fixture, spendRound(fixture, 4)), null);
+    setTicketStatuses(fixture, { [TICKET]: 'merged' });
+    write(fixture.root, 'src/role.txt', 'fixed change 5\n'); codeReviewCommit(fixture);
+    let launches = 0;
+    await assert.rejects(runCodeReview(fixture, { onLaunch() { launches++; } }), error => error.code !== 'CODE_REVIEW_ROUND_LIMIT');
+    assert.equal(launches, 0);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review portions seal no slot and leave the final budget untouched for the first final', async () => {
+  const fixture = setupCodeReview({ status: 'pr-open', coordinatorGraph: true });
+  try {
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
+      const sealed = await launchReview(fixture, spendRound(fixture, round));
+      assert.equal(sealed.result.artifact.outcome, 'needs-fix');
+      assertSealedSlot(sealed, null);
+    }
+    assert.deepEqual(reviewHistory(fixture).map(verdict => verdict.review_slot), [null, null, null]);
+    setTicketStatuses(fixture, { [TICKET]: 'merged' });
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.equal(Object.hasOwn(sealed.packet, 'review_extension'), false);
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const status of ['merged', 'pr-open'])
+for (const reason of ['no-record', 'no-delta', 'ceiling', 'incomplete', 'portions', 'lineage', 'spent'])
+test(`code-review refuses a ${status === 'merged' ? 'final' : 'portion'} lookup that returns limit ${reason} with the core message`, async () => {
+  const fixture = setupCodeReview({ status });
+  const round = { round: null, state: 'limit', rounds_used: 0, limit: 3, reason, extension: null, slot: null, spent: 0,
+    budget: reviewCore.reviewBudget({ countable: [] }) };
+  const watch = watchLookup(() => ({ countable: [], ...round }));
+  let launches = 0;
+  try {
+    await assert.rejects(runCodeReview(fixture, { onLaunch() { launches++; } }), error =>
+      error.code === 'CODE_REVIEW_ROUND_LIMIT' && error.message.endsWith(reviewCore.limitMessage(round)));
+    assert.equal(launches, 0);
+    assert.deepEqual(watch.portions, [status !== 'merged']);
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+for (const humanCheckpoint of [false, true])
+for (const status of ['merged', 'pr-open'])
+test(`code-review model and effort are unchanged for a ${status === 'merged' ? 'final' : 'portion'} (human_checkpoint ${humanCheckpoint})`, async () => {
+  const fixture = setupCodeReview({ status, row: { human_checkpoint: humanCheckpoint } });
+  try {
+    const { result } = await launchReview(fixture);
+    assert.equal(result.context.model, humanCheckpoint ? 'claude-opus-5-6' : 'claude-sonnet-5-6');
+    assert.equal(result.context.effort, humanCheckpoint ? 'high' : 'xhigh');
   } finally { cleanupFixture(fixture); }
 });
 
