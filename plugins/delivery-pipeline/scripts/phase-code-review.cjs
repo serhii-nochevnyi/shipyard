@@ -205,12 +205,17 @@ function status(input, options = {}) {
 function evaluateGate(input, options = {}) {
   const current = details.has(input) ? input : status(input, options);
   const mode = details.get(current)?.mode || resolveCodeReviewMode(input);
-  const ok = current.mode === 'report' || (current.state === 'current' && current.reuse
-    && current.verdict === 'pass' && current.blocking_count === 0 && current.review_completeness === 'complete');
-  return { ok, state: current.state, reason: current.reason, message: current.mode === 'report'
-    ? `phase code review is ${current.state}: ${current.reason}; nothing is held in report mode`
+  const report = current.mode === 'report';
+  const reviewed = current.state === 'current' && current.reuse === true
+    && current.review_completeness === 'complete' && current.slot !== null;
+  const ok = (current.state === 'unmatched' && report)
+    || (reviewed && (report || (current.verdict === 'pass' && current.blocking_count === 0)));
+  const message = report
+    ? `phase code review is ${current.state}: ${current.reason}; ${ok ? 'nothing is held in report mode'
+      : 'report mode holds no findings, but the epic is not ready until a complete final review of this head is current'}`
     : ok ? `phase code review is current: ${current.reason}`
-      : current.state === 'limit' ? current.reason : refusal(current.state, current.reason, mode) };
+      : current.state === 'limit' ? current.reason : refusal(current.state, current.reason, mode);
+  return { ok, state: current.state, reason: current.reason, message };
 }
 
 function fixTickets(input, options = {}) {
