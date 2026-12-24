@@ -2680,9 +2680,9 @@ function aggregateFixture(area, tracked, { branch, meta, config, targetProject }
       const archive = require.resolve(data + '/role-artifact.cjs');
       require(review); require(archive);
       require.cache[review].exports = { ...require.cache[review].exports,
-        status: () => ({}), evaluateGate: () => ({ ok: true }) };
+        status: () => ({}), evaluateGate: () => ({ ok: !process.env.AGGREGATE_GATE_HELD }) };
       require.cache[archive].exports = { ...require.cache[archive].exports,
-        currentArchitectureVerdict: args => ({ authenticated: true, verdict: 'conform',
+        currentArchitectureVerdict: args => process.env.AGGREGATE_VERDICT_HELD ? null : ({ authenticated: true, verdict: 'conform',
           head: args.head, base_commit: args.baseCommit, pr: args.pr }) };
     }
   `);
@@ -2715,7 +2715,7 @@ if (path.basename(process.argv[1]) === 'git') {
     reply({ ahead_by: process.env.AGGREGATE_NO_DIFF ? 0 : 1, base_commit: { sha: data.refs.main } });
   } else if (args[0] === 'pr' && ['create', 'ready'].includes(args[1])) {
     if (flag('--repo') !== data.repo) process.exit(9);
-    const kind = args[1];
+    let kind = args[1];
     let row;
     if (kind === 'create') {
       const head = flag('--head'), base = flag('--base');
@@ -2727,8 +2727,15 @@ if (path.basename(process.argv[1]) === 'git') {
       data.pulls.push(row);
     } else {
       row = data.pulls.find(row => row.number === Number(args[2]));
-      if (!row?.draft) process.exit(8);
-      row.draft = false;
+      if (args.includes('--undo')) {
+        if (!row || row.draft) process.exit(8);
+        kind = 'undo';
+        row.draft = true;
+      } else {
+        if (!row?.draft) process.exit(8);
+        row.draft = false;
+        if (process.env.AGGREGATE_MOVE_ON_READY) data.refs[row.head.ref] = 'f'.repeat(40);
+      }
     }
     fs.writeFileSync(model + '.next', JSON.stringify(data));
     fs.renameSync(model + '.next', model);
@@ -2884,19 +2891,97 @@ epicDispatchTest('aggregate epic PR shell refuses an unbound call for a branch t
   }
 });
 
-epicDispatchTest('aggregate epic PR shell refuses an unbound ready', () => {
+function withUnboundEpic(body, { create = true } = {}) {
   const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
   const originalUserInfo = os.userInfo;
   os.userInfo = () => ({ homedir: area });
   try {
     const f = aggregateFixture(area, true);
-    const result = unboundShell(f, 'ready', f.epicA, '--pr', '77', '--head', f.head, '--graph', f.graphDir, '--phase', '1');
-    assert.notEqual(result.status, 0);
-    assert.equal(fs.existsSync(f.effects), false);
+    const flags = ['--graph', f.graphDir, '--phase', '1', '--repo', f.repo];
+    const run = (action, env, ...rest) => spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), action, ...rest],
+      { cwd: f.root, encoding: 'utf8', timeout: 60000, env: { ...f.env, ...env } });
+    if (create) {
+      const opened = run('pr', { AGGREGATE_SCRIPTS: undefined }, f.epicA, 'main', ...flags);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.equal(opened.stdout.trim(), '77');
+    }
+    const ready = (head = f.head, env = {}) => run('ready', env, f.epicA, '--pr', '77', '--head', head, ...flags);
+    const log = () => fs.existsSync(f.effects) ? fs.readFileSync(f.effects, 'utf8') : '';
+    const pulls = () => JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+    return body({ f, ready, log, pulls });
   } finally {
     os.userInfo = originalUserInfo;
     cleanup(area);
   }
+}
+
+epicDispatchTest('aggregate epic PR shell readies an unbound epic PR on a reviewed head', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const first = ready();
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+    const second = ready();
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an unbound epic PR draft when the code review term holds', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_GATE_HELD: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /current phase code and architecture review evidence/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an unbound epic PR draft without architecture evidence', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_SCRIPTS: undefined });
+    assert.notEqual(result.status, 0);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+    const held = ready(undefined, { AGGREGATE_VERDICT_HELD: '1' });
+    assert.notEqual(held.status, 0);
+    assert.match(held.stderr, /current phase code and architecture review evidence/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound ready for a stale head', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready('e'.repeat(40));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /current aggregate head/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound ready for a protected phase', () => {
+  withUnboundEpic(({ f, ready, log }) => {
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const result = ready();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /binding|owner/i);
+    assert.equal(log(), '');
+  }, { create: false });
+});
+
+epicDispatchTest('aggregate epic PR shell returns an unbound epic PR to draft when the head moves during readiness', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_MOVE_ON_READY: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /returned to draft/);
+    assert.equal(log(), 'create 77\nready 77\nundo 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
 });
 
 async function waitForEffect(predicate, duration = 60000) {

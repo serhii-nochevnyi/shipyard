@@ -1740,16 +1740,20 @@ function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, r
     : 'aggregate-ready-' + digest([...subject, baseOid]);
 }
 
-const ORDINARY_FLAGS = { create: ['graph-dir', 'phase', 'repo', 'expected-head', 'expected-base'] };
+const ORDINARY_FLAGS = {
+  create: ['graph-dir', 'phase', 'repo', 'expected-head', 'expected-base'],
+  ready: ['graph-dir', 'phase', 'repo', 'pr', 'head'],
+};
 
 function ordinaryRequested(argv, options) {
-  return argv[0] === 'create' && !argv.includes('--binding') && !effectEnvironment(options).SHIPYARD_EPIC_BINDING;
+  return ['create', 'ready'].includes(argv[0]) && !argv.includes('--binding')
+    && !effectEnvironment(options).SHIPYARD_EPIC_BINDING;
 }
 
 function ordinaryScope(action, argv, options) {
   const args = argv.slice(1);
   const epic = args.shift();
-  const requestedBase = args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
+  const requestedBase = action === 'create' && args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
   const input = exactFlags(args, ORDINARY_FLAGS[action], { '--graph': 'graph-dir' });
   if ((input['expected-head'] !== undefined || input['expected-base'] !== undefined)
       && (!validOid(input['expected-head']) || !validOid(input['expected-base']))) {
@@ -1757,6 +1761,9 @@ function ordinaryScope(action, argv, options) {
   }
   if (!epic || !input['graph-dir'] || input.phase !== undefined && !/^\d+$/.test(input.phase)) {
     fail('USAGE', 'aggregate PR operations require an epic branch and a graph');
+  }
+  if (action === 'ready' && (!/^[1-9]\d*$/.test(input.pr || '') || !Number.isSafeInteger(Number(input.pr)) || !validOid(input.head))) {
+    fail('USAGE', 'aggregate PR operations require a graph, phase and owner binding, plus the exact PR and head for ready');
   }
   const worktree = fs.realpathSync(options.cwd || process.cwd());
   const graphDir = resolveLaunchGraphDir({ worktree, explicitGraphDir: input['graph-dir'] });
@@ -1809,8 +1816,31 @@ function ordinaryScope(action, argv, options) {
   return { ctx, input, branch, ref, base, head, baseOid, rows, members, meta, foreign, projectRoot, details };
 }
 
+function ordinaryReady({ ctx, input, base, head, foreign, details }) {
+  const { step, repo, worktree, env } = ctx;
+  const ready = number => ({ pr: number, draft: false, head, base, state: 'ready' });
+  if (input.head !== details.head) fail('REF_UNVERIFIED', 'ready requires the current aggregate head');
+  const pr = aggregateRevision(ctx, details, Number(input.pr));
+  if (!pr) fail('PR_UNVERIFIED', 'aggregate ready requires one verified aggregate pull request');
+  if (!pr.draft) return ready(pr.number);
+  aggregateReview(ctx, { foreign, base }, pr);
+  const reviewed = aggregateRevision(ctx, details, pr.number);
+  if (!reviewed?.draft) fail('PR_UNVERIFIED', 'the aggregate pull request changed state during the review check');
+  verifyAggregateSubmission({ worktree, repo, details, pr: pr.number, draft: true }, step, env);
+  step('gh', ['pr', 'ready', String(pr.number), '--repo', repo.slug]);
+  let after = null;
+  try { after = aggregateRevision(ctx, details, pr.number); } catch { after = null; }
+  if (!after || after.head.sha !== details.head || after.base.sha !== details.baseOid) {
+    step('gh', ['pr', 'ready', String(pr.number), '--undo', '--repo', repo.slug]);
+    fail('EFFECT_HELD', 'aggregate readiness changed revision and the PR was returned to draft');
+  }
+  if (after.draft) fail('PR_UNVERIFIED', 'the ready operation has no verified live result');
+  return ready(pr.number);
+}
+
 async function ordinaryAggregate(argv, options) {
-  const scope = ordinaryScope('create', argv, options);
+  const scope = ordinaryScope(argv[0], argv, options);
+  if (argv[0] === 'ready') return ordinaryReady(scope);
   const { ctx, branch, base, head, baseOid, rows, members, meta, projectRoot, details } = scope;
   const { step, repo, worktree, env } = ctx;
   const print = (pr, state) => ({ pr: pr?.number || null, draft: pr?.draft ?? null, head, base, state });
