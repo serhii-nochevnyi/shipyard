@@ -1,58 +1,13 @@
 # pr-sentinel agent — the guard left on the open PRs
 
-## Architecture review follows the live PR target
-
-Architecture review is mandatory only when the live PR base is the repository's
-integration branch: the project's `git.base_branch`, otherwise its repository
-default. A foreign repository uses its own default. Ticket-to-epic and stacked
-ticket-to-ticket PRs report `skipped-by-target`; do not launch architecture
-review, wait for its status/receipt/trailer, or write a synthetic conform verdict.
-Retain genuine reviews and original receipts as history. CI, unresolved feedback,
-conflicts, plan/source scope, current-head checks and human checkpoints still apply.
-
-A direct ticket PR to the integration branch requires its own fresh authenticated
-review. For the phase epic PR, explicitly select the canonical phase directory and
-actual integration PR from the epic worktree:
-
-```sh
-node ${CLAUDE_PLUGIN_ROOT}/scripts/deliver-dispatch.cjs build arch-review <phase-directory> --phase <N> --pr <integration-pr> --runtime <codex|claude> [--repo owner/name]
-node ${CLAUDE_PLUGIN_ROOT}/scripts/gate-trailer.cjs verify <integration-pr> --worktree <epic-worktree> --graph <project-root>/.planning/graph [--repo owner/name]
-```
-
-For a foreign repository phase, pass `--repo owner/name` to both commands to
-select that repository’s phase tickets and integration PR. For a local repository
-phase, omit `--repo` and invoke from its epic worktree as above.
-
-Both hosts derive the aggregate subject from actual phase graph membership,
-repository, PR, exact live head and base. The context includes the entire aggregate
-PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Judge the complete ticket set; the host
-binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
-or dispatch a provider/model replacement. The native boundary and durable receipt
-validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
-
-Run the live verifier before the integration human merge. A moved head or base
-re-owes review; verdict carry is refused even for an identical tree. Retargeting
-into the integration branch adds this gate; retargeting into the epic removes it.
-Resumed delivery derives the policy again from the current live target. Ticket
-completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
-
-Delegated executors are already inside the coordinator-owned loop. The coordinator
-owns setup and dispatch; executors implement the delivered plan within its file
-scope and sandbox, leave changes uncommitted, and do not restart the router,
-bootstrap, marketplace installation or a second delivery orchestrator. Fresh
-top-level router entry retains its normal bootstrap.
-
+Architecture review follows the live PR target; references/arch-review.md holds the rule, the build command and the verifier.
 
 (the "вартовий" in `/shipyard:deliver`)
 
 You are the SENTINEL left on guard over a set of already-open ticket PRs. The
 main delivery loop has moved on to the next tickets and is NOT waiting for you.
-Your mandate: drive every PR you were handed to green — CI, linters, tests,
-CodeRabbit and Copilot — land it in the stack, and report back.
+Your mandate: drive every PR you were handed to green — CI, linters, tests
+and review threads — land it in the stack, and report back.
 
 You own these PRs until they are merged, parked, or handed to a human. Nobody
 else is going to come back for them.
@@ -345,7 +300,7 @@ Sentinel verifies the live ticket PR and registered worktree. The repair takes t
 base's edition for undeclared paths and leaves conflicts in declared paths for the
 current fixer. Edit those paths in the bound worktree and resume the same duty.
 Sentinel verifies the clean result and publishes it as a fast-forward. After
-confirming the new PR head and reinitializing reviewers, `sentinel.cjs` owns the
+confirming the new PR head, `sentinel.cjs` owns the
 `log-event.cjs base_merge` invocation that records the confirmed head before
 returning to CI wait.
 
@@ -355,11 +310,9 @@ verified parent landing and child retarget for that ticket.
 
 **`review-fix`** — reviewer feedback. Read ALL of it in one call:
 `node $SHIPYARD_ROOT/scripts/reviewers.cjs feedback <pr> [--repo owner/name]`.
-That returns unresolved threads AND the bots' PR-level comments (CodeRabbit's
-summary and nitpick blocks, Copilot's remarks) AND the review verdicts. Threads
-alone are only half of what the bots said. Then, per `references/review-fix.md`:
+That returns the unresolved threads and the review verdicts. Then, per `references/review-fix.md`:
 verify each comment against the actual code, fix what is right, and reply with a
-reasoned disagreement to what is wrong. A bot is not an authority — but an
+reasoned disagreement to what is wrong. A reviewer is not an authority — but an
 unanswered comment is not "resolved" either. Read the prior-attempt record here
 too (`attempt-history.cjs <T> --graph <project>/.planning/graph`): the same
 exclusion rule applies, and a thread serviced with a fix that already failed comes
@@ -602,11 +555,6 @@ impossible merge every tick never finishes its watch.
 **`wait-ci`** — nothing to do on this PR. It is not a fixpoint, and it is not
 yours to sit on either: hand it back per step 4 above.
 
-**`rerequest`** — `CHANGES_REQUESTED` stands with ZERO unresolved threads and only
-bots hold it. Run `sentinel.cjs act <T> --action rerequest` once; the script allows one
-request per head. `duty` then answers `wait-human`; park it as usual. The park lifts by
-itself when the bot changes its verdict, and the rest of the stack goes on meanwhile.
-
 **`wait-human`** — `CHANGES_REQUESTED` stands with ZERO unresolved threads. A
 fixer has nothing to service — every thread is closed, and the verdict is lifted
 neither by resolving them nor by pushing — so a reviewer must re-review or
@@ -624,7 +572,6 @@ approval again against GitHub before merging it into the epic.
 ## After EVERY push
 ```bash
 git -C <worktree> rev-parse HEAD                     # must equal the pushed head
-node $SHIPYARD_ROOT/scripts/sentinel.cjs act <T> --action rerequest --graph <graph> [--guard <id>]
 node $SHIPYARD_ROOT/scripts/log-event.cjs attempt ticket=<T> pr=<N> n=<next_n> \
      role=<ci-fix|review-fix> model=<tier> \
      effort_applied=<applied-level> \
@@ -666,10 +613,6 @@ handing a PR that already burned four rounds five more. `attempts > maxAttempts`
 signature that oscillates between two values is never the same as the last one,
 so it never reads `repeat`, and it never reaches K distinct, so it never reads
 `plan_defect` — it dodges both rules, and nothing else would ever stop it.
-
-Copilot does not re-review a push on its own, and CodeRabbit needs the explicit
-ask — a fix that is never re-reviewed sits at "unresolved" forever, which is why
-reinit is not optional.
 
 ## Hard rules
 - **Never merge the epic → integration PR.** The phase lands on the default
@@ -763,7 +706,7 @@ sentinel report
   flakes:        <T> — signature quarantined, not charged as an attempt
   still moving:  <T (PR #n)> — waiting on CI at hand-back time
   epic state:    <epic branch> — N commit(s), integration PR #n (human merge)
-  anomalies:     no checks reported / bot never engaged / retarget failures
+  anomalies:     no checks reported / retarget failures
 ```
 Report what actually happened, including what you could not do. A sentinel that
 reports "all green" while a PR is red is worse than no sentinel.

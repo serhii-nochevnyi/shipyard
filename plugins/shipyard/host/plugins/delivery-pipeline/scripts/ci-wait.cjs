@@ -1455,6 +1455,10 @@ async function refreshPublishedState(reason) {
   const current = readJson(path.join(GRAPH, 'delivery-front.json')) || {};
   const parked = Array.isArray(current.parked_by_run) ? current.parked_by_run : [];
   if (parked.length) args.push('--parked', parked.join(','));
+  if (Array.isArray(current.scope_by_run) && current.scope_by_run.length
+      && current.scope_by_run.every(id => typeof id === 'string')) {
+    args.push('--scope', current.scope_by_run.join(','));
+  }
   const timeoutMs = remainingTimeoutMs(60000, deadline);
   if (timeoutMs <= 0) return { enabled: true, ok: false, reason: 'wait call deadline reached before state refresh' };
   const sync = runBounded(process.execPath, args, {

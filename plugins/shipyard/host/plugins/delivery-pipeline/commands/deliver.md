@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: "Delivery (loop 3): cold start → ticket board → scope selection → worktree/PR per ticket → babysit to green (CI + CodeRabbit/Copilot re-init). At the end of the phase — integrator. Use when tickets already exist and the user explicitly wants them shipped as PRs — it opens PRs and drives merges, so invoke it deliberately, not from idle discussion."
+description: "Delivery (loop 3): cold start → ticket board → scope selection → worktree/PR per ticket → babysit to green (CI and review threads). At the end of the phase — integrator. Use when tickets already exist and the user explicitly wants them shipped as PRs — it opens PRs and drives merges, so invoke it deliberately, not from idle discussion."
 argument-hint: "[comma-separated tickets] [--epic-enrollment ID (Codex whole phase)]"
 allowed-tools:
   - Read
@@ -16,19 +16,9 @@ allowed-tools:
 
 # /shipyard:deliver
 
-## Architecture review follows the live PR target
+After a context compaction or a resumed session, re-read the section of this file for your current step before acting; do not continue from a summary of it.
 
-Architecture review is mandatory only when the live PR base is the repository's
-integration branch: the project's `git.base_branch`, otherwise its repository
-default. A foreign repository uses its own default. Ticket-to-epic and stacked
-ticket-to-ticket PRs report `skipped-by-target`; do not launch architecture
-review, wait for its status/receipt/trailer, or write a synthetic conform verdict.
-Retain genuine reviews and original receipts as history. CI, unresolved feedback,
-conflicts, plan/source scope, current-head checks and human checkpoints still apply.
-
-A direct ticket PR to the integration branch requires its own fresh authenticated
-review. For the phase epic PR, explicitly select the canonical phase directory and
-actual integration PR from the epic worktree:
+Architecture review follows the live PR target; references/arch-review.md holds the rule and the verifier. For the phase epic PR, explicitly select the canonical phase directory and actual integration PR from the epic worktree:
 
 ```sh
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs build arch-review <phase-directory> --phase <N> --pr <integration-pr> --runtime <codex|claude> --graph <project-root>/.planning/graph [--repo owner/name]
@@ -48,22 +38,7 @@ For a foreign repository phase, pass `--repo owner/name` to both commands to
 select that repository’s phase tickets and integration PR. For a local repository
 phase, omit `--repo` and invoke from its epic worktree as above.
 
-Both hosts derive the aggregate subject from actual phase graph membership,
-repository, PR, exact live head and base. The context includes the entire aggregate
-PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Judge the complete ticket set; the host
-binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
-or dispatch a provider/model replacement. The native boundary and durable receipt
-validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
-
-Run the live verifier before the integration human merge. A moved head or base
-re-owes review; verdict carry is refused even for an identical tree. Retargeting
-into the integration branch adds this gate; retargeting into the epic removes it.
-Resumed delivery derives the policy again from the current live target. Ticket
-completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
+## Delegated executors
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
@@ -114,8 +89,7 @@ waiting         ci       — checks still running (NOT a fixpoint, NOT a reason 
                 merge (human)/checkpoint — a human's move (fixpoint-compatible): an
                            unanswered `human_checkpoint`, a certified draft where no
                            check ran, or `CHANGES_REQUESTED` with ZERO unresolved
-                           threads (`wait-human`; a bot's own verdict is first
-                           asked for again with `rerequest`)
+                           threads (`wait-human`)
 parked          blocked  — deps unsatisfied, or parked by this run
 ```
 
@@ -183,18 +157,17 @@ opens into its epic branch (`epic/<phase>`, or `feat/<slug>` in a target
 project) or onto the branch of a parent ticket in the same epic carries `pdf-review:skip`,
 which turns the pdf-review merge gate green without a review; a PR into the
 default branch gets no label. Review with shipyard's own roles (code-review,
-arch-review, integrator, review-fix) and your runtime's review tools, plus
-GitHub's reviewers through `reviewers.cjs reinit` (CodeRabbit, Copilot).
+arch-review, integrator, review-fix) and your runtime's review tools.
 
 ## The PR sentinel (вартовий) — leave a guard, take the next work
 
 Once a ticket has an open PR, two jobs run at different speeds: **cascading**
-(open the children's branches — minutes) and **driving that PR to green** (CI,
-CodeRabbit, Copilot — tens of minutes of waiting). They are split:
+(open the children's branches — minutes) and **driving that PR to green** (CI
+and review threads — tens of minutes of waiting). They are split:
 
 ```text
 main loop   execute / publish  — worktrees, executors, new PRs, the cascade
-SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / rerequest / merge
+SENTINEL    ci-fix / base-merge / review-fix / arch-review / undraft / merge
             / wait-ci / wait-parent / wait-human — everything about an OPEN PR,
             until it is merged into the epic, parked, or handed to a human
 ```
@@ -275,7 +248,7 @@ sharing an account set `SHIPYARD_CAPACITY_STORE`, `SHIPYARD_CAPACITY_PROVIDER` a
 
 The grids are independent and authoritative in `model-policy.cjs` (see also
 CLAUDE.md): Codex Sol is `gpt-6.2-sol` and Luna `gpt-6-luna`; Claude Sonnet is
-`claude-sonnet-5-5` and Opus `claude-opus-5-5`. Never translate one grid into the
+`claude-sonnet-5-6` and Opus `claude-opus-5-6`. Never translate one grid into the
 other or restate it in a launch. The host (not the caller) runs the selector:
 
 ```text
@@ -971,8 +944,8 @@ prints `0 agents` the project config does not parse: fix the file.
    worktree is on its own named branch, not a ticket or epic branch. It derives the signals (`risk`, `checkpoint`,
    `critical`; never the ticket's `type`) and the fenced context packet from the
    canonical graph itself and submits one scoped request to the selected host. The
-   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, commit
-   atomically with the prefix `(T): ...`, run the plan's Verification commands to
+   executor's `<TICKET-CONTRACT>` says: work ONLY within `files_modified`, leave changes
+   uncommitted (the host validates scope and creates the signed commit), run the plan's Verification commands to
    green locally — exactly those, never widened to the full suite or e2e, which CI
    owns — and do NOT push or open a PR; the ticket's `reuse_candidates` ride along.
    A packet authorizes no mutation or merge: the sentinel, scope, review,
@@ -1057,8 +1030,7 @@ prints `0 agents` the project config does not parse: fix the file.
    only a reference), `base-merge.cjs` (base is the epic and the ticket HAS a primary
    parent), PR hygiene, the `pdf-review:skip` label (base is the ticket's epic or a
    same-epic parent's branch: listed, created if missing, before the push), `publish-gate.cjs`,
-   `git push`, `gh pr create --draft` (with that label), the ledger entry and the
-   first `reviewers.cjs reinit`. On a refusal:
+   `git push`, `gh pr create --draft` (with that label), the ledger entry. On a refusal:
    - scope: a decision, never a retry — revert the stray edit and escalate, or
      re-plan with the path declared;
    - comment policy: `comment-policy.cjs clean <T> --worktree <worktree> --base
@@ -1304,9 +1276,8 @@ loop:
      no checks reported at all → state-sync flags it; treat "green" as "nothing ran"
        and say so to the human rather than reporting the PR as verified
 
-  b. reviewers.cjs feedback <pr>   (threads + the bots' PR-level comments +
-     verdicts + engagement — `unresolved` alone is only half of what CodeRabbit
-     and Copilot said)
+  b. reviewers.cjs feedback <pr>   (threads and review
+     verdicts — `unresolved` alone is only half of what a reviewer said)
      there is feedback → submit `review-fix` by building the role request from
        the canonical ticket graph and review evidence file:
 
@@ -1316,8 +1287,7 @@ loop:
        ```
 
        The builder behaves as for ci-fix (path + SHA-256, exit 2 = named refusal,
-       never hand-built). `code-change`/`no-code-change`, every thread and bot
-       comment, the prior-attempt record, signed `signatureState` and a verified
+       never hand-built). `code-change`/`no-code-change`, every thread, the prior-attempt record, signed `signatureState` and a verified
        prior receipt are evidence the host binds before launch. Codex uses
        `shipyard-review-fix.toml` → `shipyard-review-fix-repeat.toml` →
        `shipyard-review-fix-deep.toml`; Claude uses Sonnet/high → Sonnet/xhigh →
@@ -1561,7 +1531,7 @@ log-event refuses the bare events).
    boundary receipt in `priorApplied` and its `previous_dispatch_id`.
    `attemptHistory` is a PRE-RENDERED string that you produce (omit it on a first
    attempt — an empty section would claim that nothing was tried). One parallel
-   pass; each agent pushes at most once and does reinit itself; `escalate` →
+   pass; each agent pushes at most once; `escalate` →
    `escalation-record.cjs mark` without halting the other PRs. The host result is
    bounded (`status`, `pushed`, `notes`, `hypothesis`, counts or references);
    resolve the complete evidence only through the trusted role artifact: for a
@@ -1879,8 +1849,7 @@ driving PRs hands the user a half-truth.
 
      Genuine Codex and Claude acceptance are separate obligations: fixtures,
      another provider and ticket delivery cannot substitute for a live run on
-     each runtime, and until both exist phase acceptance stays R8 INCOMPLETE.
-     Then obtain fresh architecture on the final current subject, preserving
+     each runtime. Then obtain fresh architecture on the final current subject, preserving
      code-review → integration → architecture order, report mode and the human
      epic-to-main merge.
 
@@ -2049,5 +2018,5 @@ driving PRs hands the user a half-truth.
   a worktree the main loop created (two orchestrators isolating the same plans
   loses commits). GSD's fixer never runs in the conveyor.
 - Every state change goes through state-sync, never hand-edited state files.
-- Bot reviewers can be wrong: disagreement with justification is a legal
+- A reviewer can be wrong: disagreement with justification is a legal
   review-fix result, blind execution is not.

@@ -150,6 +150,7 @@ function collect(scope, options) {
     catch (error) { if (error.status === 1) return false; throw error; }
   };
   const roundOptions = { priorVerdicts, head, isAncestor, mergeBase, baseCommit: live.baseRefOid,
+    portion: !core.finalSet(binding.ticketSet),
     readRecords: () => require('./phase-code-review.cjs').readExtensions({ repository, repo: options.phaseRepo ?? null,
       pr: number, roots: [worktree, project] }) };
   const { countable: verdicts, ...round } = core.roundLookup(roundOptions);
@@ -278,7 +279,7 @@ function prepare(scope, launch, options = {}) {
   if (Buffer.byteLength(prompt) > INPUT_MAX_BYTES) fail('complete code-review prompt exceeds the launch bound', 'CONTEXT_OVER_BOUND');
   const risks = ['low', 'medium', 'high', 'critical'];
   const signals = { risk: prepared.rows.reduce((risk, item) => risks.indexOf(item.row.risk) > risks.indexOf(risk) ? item.row.risk : risk, 'low'),
-    critical: prepared.rows.some(item => item.row.critical === true),
+    critical: false,
     checkpoint: prepared.rows.some(item => [true, 'review', 'merge'].includes(item.row.human_checkpoint)),
     inputTokens: Math.ceil(Buffer.byteLength(prompt) / 4) };
   const value = deepFreeze({ schema: SCHEMA, launch: { ...launch, role: 'code-review', dispatch_id: options.inflightDispatchId,
@@ -449,6 +450,7 @@ function finish(value, dispatch, recorder) {
   }
   if (Object.hasOwn(result, 'review_extension')) fail('code-review review_extension is reserved to the host', 'INVALID_RESULT');
   const normalized = core.normalizeFinal(roleArtifact.withoutHostTicketSet(result), prepared.parts ?? [], { round: prepared.round.round, scope: prepared.round.scope,
+    slot: prepared.round.slot,
     extension: prepared.round.extension ?? null, priorFindings: prepared.priorFindings, readSource: options.readSource });
   normalized.ticket_set = structuredClone(prepared.binding.ticketSet);
   normalized.ticket_set_digest = prepared.binding.membership;

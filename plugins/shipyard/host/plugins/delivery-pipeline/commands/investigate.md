@@ -235,10 +235,7 @@ For subsequent decomposition, use unchanged output from
 delegating to the typed decomposition host. A direct ADR must be accepted and
 contain decisions; its decomposition run subject binds the requested phase and
 input. ADR research and executor/integrator INV/ADR subjects refuse. Planning
-admission does not authorize execution. Continue using the supported linked INV
-until the complete direct ADR record/host guard is verified by T-47-06; the
-installed native acceptance remains T-47-08's obligation. Preserve the already
-accepted INV-014 research lines instead of launching them again.
+admission does not authorize execution. Continue using the supported linked INV; do not launch research lines again that are already accepted.
 
 ## Step 2 — Iterative dialogue (the main resume mode)
 

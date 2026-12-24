@@ -501,7 +501,6 @@ function fetchReviewFeedback(options, repair) {
           || !thread.id.trim() || thread.comments_truncated === true)
         || new Set(value.threads.map((thread) => thread.id)).size !== value.threads.length
         || (value.threads.length === 0
-          && (!Array.isArray(value.bot_comments) || value.bot_comments.length === 0)
           && (!Array.isArray(value.reviews) || value.reviews.length === 0))
         || (Array.isArray(value.truncated_threads) && value.truncated_threads.length)))) {
     reject('trusted review feedback is missing, incomplete, or exceeds the prompt bound');
@@ -562,7 +561,6 @@ function applyReviewActionsWithReviewers(options, { repair, dispositions, feedba
     id: thread.id, comments: thread.comments, comment_count: thread.comment_count,
   })));
   if (snapshot(current) !== snapshot(feedback)
-      || (Array.isArray(current.bot_comments) && current.bot_comments.length > 0)
       || current.changes_requested === true) {
     reject('review feedback changed after dispatch; thread actions require a fresh repair round');
   }
@@ -776,56 +774,9 @@ function finalizedRepair(options, repair) {
   });
 }
 
-function reinitializeRepairReviewers(options, repair, head) {
-  const epic = options.epicAdmission;
-  let reinit;
-  try {
-    const invoke = (selectors = [], env = process.env) => JSON.parse(
-      hostCommand(options, process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit',
-        String(repair.pr), '--json', ...(repair.repo ? ['--repo', repair.repo] : []), ...selectors], {
-        cwd: repair.worktree, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000,
-      }));
-    if (epic) {
-      const { bindRemotePrTarget, digest } = require('./run-controller.cjs');
-      const member = epic.liveRepair(head, ['settled']);
-      const id = 'review-' + digest([member.slug.toLowerCase(), member.pr, head]);
-      const controller = createRunController({ observeEffect() {
-        epic.liveRepair(head, ['settled']);
-        return { owner_quiescent: true, disposition: 'applied', evidence: { pr: member.pr, head,
-          native_dispatch_id: epic.dispatchId, coderabbit: reinit.coderabbit, copilot: reinit.copilot } };
-      } });
-      const owner = controller.attachEpic(epic.graphDir, epic.binding);
-      const target = bindRemotePrTarget({ repo: member.slug, number: member.pr, ticket: member.ticket,
-        branch: member.head, canonicalBranch: member.canonical_branch });
-      const reservation = controller.reserveEffect(owner, { intentId: id, target, action: 'review-rerequest',
-        head, base: member.base, details: { ticket: member.ticket, duty: epic.link.attempt, base_oid: member.base_oid } });
-      if (!reservation.created || !controller.linkEffect(owner, id, { resumeReserved: true }).granted) {
-        reject('existing reviewer handoff requires reconciliation');
-      }
-      epic.liveRepair(head, ['settled']);
-      reinit = invoke(['--graph', epic.graphDir, '--effect', id], epic.env);
-      if (reinit.pr !== member.pr || reinit.pending) reject('reviewer handoff requires independent confirmation');
-      controller.settleEffect(owner, id);
-    } else reinit = repairEffect(options, repair, 'reinit', head, invoke);
-  } catch (error) {
-    return { reviewer_reinitialized: false,
-      reviewer_error: String(error.stderr || error.message).trim().slice(0, 500) };
-  }
-  if (!object(reinit) || reinit.pr !== repair.pr) {
-    return { reviewer_reinitialized: false,
-      reviewer_error: 'reviewer reinitialization returned no matching PR result' };
-  }
-  const errors = [reinit.coderabbit && reinit.coderabbit.error, reinit.copilot && reinit.copilot.error]
-    .filter(Boolean);
-  return {
-    reviewer_reinitialized: errors.length === 0,
-    ...(errors.length ? { reviewer_error: errors.join('; ').slice(0, 500) } : {}),
-  };
-}
-
-function publishRepair(options, repair, commit, { deferReinit = false } = {}) {
+function publishRepair(options, repair, commit) {
   if (typeof options.publishRepair === 'function') return repairEffect(options, repair, 'push', repair.expectedHead,
-    () => options.publishRepair(repair, commit, { deferReinit }));
+    () => options.publishRepair(repair, commit));
   if (git(repair.worktree, ['rev-parse', '--verify', 'HEAD^{commit}']) !== commit.commit
       || git(repair.worktree, ['symbolic-ref', '--quiet', '--short', 'HEAD']) !== repair.branch) {
     reject('signed repair commit moved before publication');
@@ -857,8 +808,6 @@ function publishRepair(options, repair, commit, { deferReinit = false } = {}) {
   return Object.freeze({
     pushed: true,
     commit: commit.commit,
-    ...(deferReinit || options.epicAdmission ? { reviewer_reinitialized: false }
-      : reinitializeRepairReviewers(options, repair, commit.commit)),
   });
 }
 
@@ -1052,7 +1001,6 @@ function createClaudeDeliveryHost(options = {}) {
         feedback = repair.needsReviewFix ? fetchReviewFeedback(options, repair) : [];
         if (repair.needsReviewFix && typeof options.applyReviewActions !== 'function'
             && (feedback.threads.length === 0
-              || (Array.isArray(feedback.bot_comments) && feedback.bot_comments.length > 0)
               || feedback.changes_requested === true)) {
           reject('default review actions require complete thread-only feedback; broader findings need a trusted host action handler');
         }
@@ -1118,7 +1066,7 @@ function createClaudeDeliveryHost(options = {}) {
         const commit = committedRepairs.get(repair.ticket) || baseCommit;
         let publication;
         if (commit && repair.needsReviewFix) {
-          publication = boundedPublication(await publishRepair(options, repair, commit, { deferReinit: true }));
+          publication = boundedPublication(await publishRepair(options, repair, commit));
         }
         if (repair.needsReviewFix) {
           const input = Object.freeze({ repair, result: bounded, head: publication ? commit.commit : repair.expectedHead,
@@ -1139,18 +1087,10 @@ function createClaudeDeliveryHost(options = {}) {
           return result;
         }
         if (!publication) publication = boundedPublication(await publishRepair(options, repair, commit));
-        if (!epic && repair.needsReviewFix && typeof options.publishRepair !== 'function') {
-          publication = boundedPublication(Object.freeze({
-            ...publication, ...reinitializeRepairReviewers(options, repair, commit.commit),
-          }));
-        }
         committedRepairs.delete(repair.ticket);
         if (epic) {
           require('./dispatch-record.cjs').markEpicTicket(epic, { complete: true });
           epic.complete({ result, publication });
-          if (typeof options.publishRepair !== 'function') publication = boundedPublication({
-            ...publication, ...reinitializeRepairReviewers(options, repair, commit.commit),
-          });
         }
         return result.map((entry) => Object.freeze({ ...entry, status: 'fixed', host_publication: publication }));
       }).catch(verificationResult).finally(() => { repairActive = false; ciCustody = null; });
