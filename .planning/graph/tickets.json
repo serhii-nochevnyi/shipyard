@@ -12569,7 +12569,8 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/phase-code-review.cjs",
-        "tests/unit/phase-code-review.test.cjs"
+        "tests/unit/phase-code-review.test.cjs",
+        "tests/unit/trailer.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",

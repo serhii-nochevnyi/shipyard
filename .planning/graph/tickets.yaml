@@ -7027,7 +7027,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/trailer.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
