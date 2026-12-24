@@ -488,6 +488,38 @@ test('trusted repair host blocks a failed signed finalizer before sealing or pub
   }
 });
 
+const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+
+test('trusted repair host hands the finalizer the recorded scope extension', async () => {
+  let seen;
+  const fixture = repairFixture({
+    status: 'fixed', changeCode: true,
+    hostOptions: {
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) { seen = input.files_modified; throw new Error('signer unavailable'); },
+      publishRepair() { return { pushed: true }; },
+    },
+  });
+  try {
+    addScopeExtension(fixture.graphDir, 'T-38-03', ['src/extra.txt']);
+    await assert.rejects(() => fixture.host.run('fix-round', fixture.args), /signer unavailable/);
+    assert.deepEqual([...seen], ['src/owned.txt', 'src/extra.txt']);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('trusted repair host refuses a corrupt scope extension record before launch', () => {
+  const fixture = repairFixture();
+  try {
+    fs.writeFileSync(path.join(fixture.graphDir, 'scope-extensions.json'), '{');
+    assert.throws(() => fixture.host.run('fix-round', fixture.args), /scope-extensions\.json/);
+    assert.equal(fixture.launches(), 0);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('allow-listed host verification failure blocks Claude repair finalization', async () => {
   let finalized = 0;
   const fixture = repairFixture({ status: 'fixed', changeCode: true,
@@ -1526,17 +1558,20 @@ test('executor and drift-check prompts carry the delivered plan contract; a call
   }
 });
 
-for (const variant of ['success', 'missing-body', 'missing-evidence', 'wrong-ticket', 'files-after-signing', 'head-before-sealing']) {
+for (const variant of ['success', 'missing-body', 'missing-evidence', 'wrong-ticket', 'files-after-signing', 'head-before-sealing', 'extended-scope']) {
 test('Claude executor publication contract: ' + variant, async () => {
   const releaseGpg = await holdGpg();
   const fixture = repairFixture();
   const prompts = [];
   let originalHead;
+  let scopeSeen;
+  if (variant === 'extended-scope') addScopeExtension(fixture.graphDir, 'T-38-03', ['src/extra.txt']);
   fs.writeFileSync(fixture.planPath, '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n');
   const evidence = new WeakMap();
   const host = createClaudeDeliveryHost({
     verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
     finalizeCommit(input) {
+      scopeSeen = [...input.files_modified];
       const result = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs').finalizeDeliveryCommit(input);
       if (variant === 'files-after-signing') fs.appendFileSync(path.join(fixture.worktree, '.shipyard-evidence.md'), 'Substituted evidence.\n');
       if (variant === 'head-before-sealing') git(fixture.worktree, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Concurrent unverified HEAD');
@@ -1587,7 +1622,7 @@ test('Claude executor publication contract: ' + variant, async () => {
       }],
       deliveryRulesHint: 'CUSTOM RULES HINT FROM THE CALLER',
     });
-    if (variant !== 'success') {
+    if (variant !== 'success' && variant !== 'extended-scope') {
       await assert.rejects(action, /artifact|identity|ticket|PR body|evidence/i);
       assert.equal(fs.existsSync(path.join(fixture.worktree, '.shipyard-role-artifact.json')), false);
       return;
@@ -1595,6 +1630,7 @@ test('Claude executor publication contract: ' + variant, async () => {
     const completion = await action();
     const produced = completion[0];
     assert.equal(produced.status, 'committed');
+    if (variant === 'extended-scope') assert.deepEqual(scopeSeen, ['src/owned.txt', 'src/extra.txt']);
     assert.ok(produced.artifact_ref);
     assert.equal(produced.artifact.envelope.blocking_count, 0);
     const manifest = JSON.parse(fs.readFileSync(produced.artifact_ref, 'utf8'));

@@ -401,6 +401,30 @@ test('rc55 executor consumes the exact reviewed case-only rename from its pinned
   } finally { clean(f); }
 });
 
+test('executor commits the recorded scope extension and refuses a corrupt record before launch', async () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const f = fixture();
+  try {
+    addScopeExtension(f.graphDir, 'T-38-04', ['src/extra.txt']);
+    f.host.launch = (selection, context) => {
+      fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'changed\n');
+      fs.writeFileSync(path.join(f.root, 'src/extra.txt'), 'extra\n');
+      return application(selection, context);
+    };
+    const result = await delivery(f).run({ role: 'executor', dispatch_id: 'extended-scope',
+      context: { prompt: 'Implement the scoped ticket.' } });
+    assert.equal(result.artifact.status, 'committed');
+    assert.deepEqual([...result.artifact.changed].sort(), ['src/extra.txt', 'src/owned.txt']);
+  } finally { clean(f); }
+  const g = fixture();
+  try {
+    fs.writeFileSync(path.join(g.graphDir, 'scope-extensions.json'), '{');
+    await assert.rejects(() => delivery(g).run({ role: 'executor', context: { prompt: 'Implement.' } }),
+      /scope-extensions\.json/);
+    assert.equal(g.calls.length, 0);
+  } finally { clean(g); }
+});
+
 test('rc55 executor refuses an unauthenticated pre-existing manifest without moving HEAD', async () => {
   const f = fixture();
   try {
