@@ -25,14 +25,20 @@ node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/deliver-dispatch.cjs bui
 node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/gate-trailer.cjs verify <integration-pr> --worktree <epic-worktree> --graph <project-root>/.planning/graph [--repo owner/name]
 ```
 
-For the phase epic PR run the phase code review first, then the integrator,
-then `arch-review`; in `hold` mode the builder refuses until a current verdict
-with no blocking finding exists for the exact head. The operator has two exits:
-at the round limit, allow one more round with `phase-code-review.cjs extend`
-(one more round per operator record, five rounds in total at most), or set
+For the phase epic PR the code review, the integrator and `arch-review` judge the
+same head and none waits for another's verdict. A code review is a final review
+once every ticket of the phase has merged into the epic and a portion before
+that (a delta of the unreviewed epic diff that spends no round and never blocks
+a ticket merge). Rounds are spent by outcome: only a `needs-fix` verdict of a
+final review spends one of the three rounds, counted apart from the delta
+lineage; at most eight complete final reviews run per epic, and two incomplete
+reviews of one head stop the work for the human. The operator has two exits: at
+the round limit, allow one more round with `phase-code-review.cjs extend` (one
+more round per operator record, five rounds in total at most), or set
 `delivery_pipeline.code_review` to `report` in the project root's
 `.planning/config.json`. `report` applies to the whole project until it is set
-back to `hold`; nothing is held while it is on.
+back to `hold`; nothing is held while it is on, but the epic is ready only with
+a complete final code review of its head.
 
 For a foreign repository phase, pass `--repo owner/name` to both commands to
 select that repository’s phase tickets and integration PR. For a local repository
@@ -1669,7 +1675,26 @@ the board says `fixpoint: YES`. After each parent merge:
 - For a verified aggregate in the exact repository checkout, run
   `epic-branch.sh pr "$EPIC" --graph "$GRAPH" --phase "$PHASE" --binding "$BINDING"`
   and pass `--repo "$SLUG"` for a foreign checkout. Creation and retry share the
-  same reservation; direct-to-integration phases skip this aggregate step.
+  same reservation; direct-to-integration phases skip this aggregate step. An
+  ordinary run has no epic record and so no `$BINDING`; it runs
+  `epic-branch.sh pr "$EPIC" --graph "$GRAPH" --phase "$PHASE"` (plus
+  `--repo "$SLUG"` for a foreign checkout) as soon as the epic holds one landed
+  ticket. That opens one draft epic PR, and prints nothing while the epic has no
+  commit ahead of its base.
+- **Portion review.** From the epic worktree run:
+
+  ```sh
+  node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-code-review.cjs portion-owed <phase-directory> --phase <N> [--pr <integration-pr>] --runtime <codex|claude> --graph <project-root>/.planning/graph
+  ```
+
+  It prints one JSON line and exits 0. When `owed` is true, build the request
+  with the same code-review request builder the phase finale uses and launch it by the finale's request route, in the background.
+  While tickets of the phase are open the host classifies the review as a
+  portion (the sealed result carries `review_slot: null`). A portion never
+  blocks a ticket merge, spends no round, is not published and starts no
+  repair; its findings are carried into the final review. One portion runs at a
+  time: pass `--outstanding yes` while one runs. The reason `no-open-epic-pr`
+  means open the draft PR first.
 
 A green/branched parent unblocks the next tickets in scope → return to Step 3 via
 the loop-back above. Do NOT end while the front is not empty.
@@ -1696,7 +1721,9 @@ driving PRs hands the user a half-truth.
 2. If these were the LAST tickets of the phase (all phase tickets flowed into the epic) →
    finalize the epic — once per repo the phase touches:
    - Ensure the integration PR exists with the same guarded `epic-branch.sh pr`
-     command from cascade, in each verified repository checkout.
+     command from cascade, in each verified repository checkout. An ordinary run
+     without an epic record omits `--binding` and runs
+     `epic-branch.sh pr "$EPIC" --graph "$GRAPH" --phase "$PHASE"`.
    - **Phase code review.** `delivery_pipeline.code_review` defaults to `hold`;
      `report` observes without holding and applies to the whole project until it
      is set back to `hold`; restore `hold` once the PR merges.
@@ -1764,34 +1791,35 @@ driving PRs hands the user a half-truth.
      Inspect status and comment results independently: a hygiene-refused comment
      leaves the verdict status on the PR; show its rule names. The model never
      writes either to GitHub. In both modes the `code-review` status is on the PR.
-     A complete `pass` continues. In `hold`, `needs-fix` with `repair: tickets`
-     feeds `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
+     A portion verdict sealed for an earlier head does not make the head current;
+     the final review is still owed. A sealed complete verdict of any outcome
+     continues the batch: the three reviews judge this head and none waits for
+     another's verdict. Run the integrator and then `arch-review` on the head the
+     code review judged, and check that the head has not moved before each
+     launch (a moved head means start again from `status`). Do not refresh the
+     epic while they run (Step 2a refresh) and push nothing, because either
+     moves the head and re-owes all three; fix tickets are created once the
+     three verdicts are sealed, not between them. A `needs-fix` final review
+     spends a round. `repair: tickets` (the first and second spent round) feeds
+     `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
      --pr <integration-pr> --graph <project-root>/.planning/graph` into decompose
-     Step 4 and the next delivery loop, only in rounds 1 and 2. In `report`, show
-     those proposed tickets without injecting them and continue. In `hold`,
-     `needs-fix` with `repair: human` (round 3, 4 or 5), `incomplete` and `limit`
-     stop for the operator with the printed reason and its named exits: at
-     `limit`, `phase-code-review.cjs extend --phase <N> --pr <integration-pr>
-     --reason "<why>" --confirm extend-review-round` grants one more round
-     (a delta from the last counted review, five rounds in total at most; the
-     operator runs it, a role-hosted child is refused), or set
+     Step 4 and the next delivery loop together with the other two reviews' fix
+     tickets; in `report`, show them without injecting and continue.
+     `repair: human` (the third or later spent round), `incomplete` and `limit`
+     stop for the operator with the printed reason. The host names the reason:
+     spent rounds, the ceiling of eight final reviews, two incomplete reviews of
+     one head, 24 portions, or 32 reviews in the lineage. Only the spent-rounds
+     stop offers the named exits: `phase-code-review.cjs extend --phase <N>
+     --pr <integration-pr> --reason "<why>" --confirm extend-review-round`
+     grants one more round (a delta from the last counted review, five rounds in
+     total at most; the operator runs it, a role-hosted child is refused), or set
      `delivery_pipeline.code_review` to `report` in the project root's
      `.planning/config.json`, which applies to the whole project until it is set
-     back to `hold`. For `incomplete`, fix the cause and retry, or use `report`.
-     Report mode shows the reason and exits without holding integration; the
-     operator sets `hold` again once the PR merges. Reviews run once on
-     the final head: the integrator and phase architecture review are not
-     launched until the verdict is current or the mode is `report`. Any push
-     re-owes code review first.
-   - **Code review prelaunch gate.** Immediately before the integrator boundary,
-     on either runtime (the integrator has no builder), run:
-
-     ```sh
-     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-code-review.cjs gate <phase-directory> --phase <N> --pr <integration-pr> --graph <project-root>/.planning/graph
-     ```
-
-     A non-zero exit parks the phase with the refusal verbatim and does not fall
-     through to the integrator boundary.
+     back to `hold`, holds nothing, and leaves the epic a draft until a complete
+     final review of its head is current (the human may still merge it in
+     GitHub). For `incomplete` before the second one, fix the cause and retry.
+   - **Review batch.** The integrator launches directly after the code-review
+     verdict is sealed and published, with no gate between.
    - an integrator run per `${CLAUDE_PLUGIN_ROOT}/references/integrator.md` — the
      epic diff against the default branch, not the individual ticket-PRs →
      `.planning/phases/<phase>/INTEGRATION.md`. Record descriptive epic size,
@@ -1961,8 +1989,9 @@ driving PRs hands the user a half-truth.
      re-owed code review after `needs-fix` in the next loop, and the review after
      an operator resolves a `human-review-required` stop or a refused launch.
    - Act on the integrator outcome only after restore:
-     `needs-fix` → fix tickets as new plans in the same phase (their base — the epic) →
-     /shipyard:decompose Step 4 → the next /shipyard:deliver.
+     `needs-fix` → hold its fix tickets until the phase architecture review of the
+     same head is sealed, then fix tickets as new plans in the same phase (their
+     base — the epic) → /shipyard:decompose Step 4 → the next /shipyard:deliver.
      `human-review-required` stops for the operator; a launch, seal or validation
      refusal parks the phase with its captured text verbatim. `passed` continues
      to the phase architecture review below, without removing the draft here.
@@ -1979,13 +2008,19 @@ driving PRs hands the user a half-truth.
      Add `--repo owner/name` to both commands for a foreign repository. The
      builder's hold-mode refusal and the verifier's exit are gates. Apply the
      existing architecture verdict handling: only `conform` continues; faults
-     or refusal park with their reason. Any push re-owes code review first, then
-     integration and architecture review on the final head.
-   - Recheck the conform phase architecture verdict and, in hold mode, the
-     complete passing code review against the confirmed aggregate PR and its
-     reviewed head. Run `epic-branch.sh ready "$EPIC" --graph "$GRAPH" --phase
-     "$PHASE" --binding "$BINDING" --pr "$PR" --head "$REVIEWED_HEAD"` from its
-     exact repository checkout. For foreign targets include `--repo "$SLUG"`.
+     or refusal park with their reason. Any push re-owes the code review, the
+     integrator and the architecture review on the new head.
+   - Recheck the conform phase architecture verdict and a complete final code
+     review of the confirmed aggregate PR and its reviewed head (a passing one in
+     `hold` mode) with `phase-code-review.cjs gate <phase-directory> --phase <N>
+     --pr <integration-pr> --graph <project-root>/.planning/graph`; a non-zero
+     exit keeps the epic a draft. Run `epic-branch.sh ready "$EPIC" --graph
+     "$GRAPH" --phase "$PHASE" --binding "$BINDING" --pr "$PR" --head
+     "$REVIEWED_HEAD"` from its exact repository checkout. An ordinary run omits
+     `--binding` and runs `epic-branch.sh ready "$EPIC" --graph "$GRAPH" --phase
+     "$PHASE" --pr "$PR" --head "$REVIEWED_HEAD"` the same way; the script marks
+     the PR ready only after its own review check. For foreign targets include
+     `--repo "$SLUG"`.
      If the checked head or base changes, hold for the existing gate. Reconcile
      a lost create or ready acknowledgement with `deliver-dispatch.cjs
      aggregate-pr reconcile --graph-dir "$GRAPH" --phase "$PHASE" --binding

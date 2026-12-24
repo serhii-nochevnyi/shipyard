@@ -414,6 +414,6 @@ function failureReason(failure) {
   return `host verification failed (${command}): ${summary}`.slice(0, 400);
 }
 
-module.exports = Object.freeze({ planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
+module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan,
   retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths });
