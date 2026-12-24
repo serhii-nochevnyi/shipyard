@@ -121,7 +121,7 @@ function nativeRole(role) {
 function ciPreflightEvidence(entry, result) {
   const outcome = result?.ci_outcome;
   if (entry?.kind !== 'duty' || entry.action !== 'ci-fix' || entry.native_dispatch || entry.runtime
-      || !['already_observed', 'base_refresh', 'escalate', 'flake', 'flake_candidate', 'plan_defect', 'unknown_signature'].includes(result?.status)
+      || !['already_observed', 'base_refresh', 'escalate', 'flake', 'flake_candidate', 'plan_defect', 'shared_cause', 'unknown_signature'].includes(result?.status)
       || !isObject(outcome) || result.status !== outcome.outcome || Object.keys(result).length !== 2
       || outcome.head !== entry.member.head_oid || outcome.pr !== entry.member.pr || outcome.repo !== entry.member.slug
       || outcome.outcome === 'base_refresh' && (outcome.base !== entry.member.base || outcome.base_head !== entry.member.base_oid)) return null;
@@ -3726,6 +3726,7 @@ function repairScopeFiles(graphDir, ticket) {
 
 module.exports = Object.freeze({
   repairScopeFiles,
+  ciPreflightEvidence,
   OBSERVATION_UNKNOWN,
   GSD_TYPED_ROLES,
   GSD_LAUNCH_MECHANISM,

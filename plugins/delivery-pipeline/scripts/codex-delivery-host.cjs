@@ -19,7 +19,7 @@ const { currentRepairInventory, repairWorkContext } = require('./repair-work-con
 const roleArtifact = require('./role-artifact.cjs');
 const { recordedPolicyFor, ciFixAstraPilot } = require('./runtime-adapters.cjs');
 const ciContext = require('./ci-fix-context.cjs');
-const { computeVerdict, isUnknownSignature } = require('./failure-signature.cjs');
+const { computeVerdict, isUnknownSignature, recordCause, decideCause } = require('./failure-signature.cjs');
 const { sealResearch, researchLineFailure, verifySealedLine, assertContained, captureContainmentBaseline } = require('./planning-result-sealer.cjs');
 const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
@@ -3232,6 +3232,15 @@ function ciPriorReceipt(attempt, stateRoot, key, { scope, historical = false }) 
   return { recorder, receipt: original.receipt };
 }
 
+function sharedCauseOf(graphDir, subject, failure) {
+  try {
+    recordCause(graphDir, { signature: failure.signature, ticket: subject.ticket, head: subject.head, file: failure.file || '' });
+    return decideCause({ graphDir, signature: failure.signature, ticket: subject.ticket });
+  } catch {
+    return { shared: false, reason: 'record_unreadable', with: [], file: '', repair: null };
+  }
+}
+
 function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot, key) {
   const failure = subject.failure;
   const attempts = ledger.attempts;
@@ -3282,6 +3291,8 @@ function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot,
   if (verdict === 'flake_candidate') {
     return { ...result, outcome: 'flake_candidate' };
   }
+  const shared = sharedCauseOf(lineage.scope.graph_dir, subject, failure);
+  if (shared.shared) return { ...result, outcome: 'shared_cause', shared_cause: shared };
   const otherAttempts = journal.rows.filter(({ row }) => (row.pr == null || row.pr === subject.pr)
     && (row.event === 'remedy_dispatch' || (row.event === 'attempt' && row.outcome !== 'flake'
       && !attempts.some(attempt => attempt.dispatch_id === row.dispatch_id)))).length;

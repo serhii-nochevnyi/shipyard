@@ -2704,6 +2704,16 @@ test('repair sandbox file scope carries the recorded scope extension', () => {
   }
 });
 
+test('ciPreflightEvidence accepts a shared_cause outcome and nothing invented', () => {
+  const head = 'a'.repeat(40);
+  const entry = { kind: 'duty', action: 'ci-fix', attempt: 'duty-1', epoch: 1, fingerprint: 'f',
+    member: { head_oid: head, pr: 7, slug: 'acme/repo', base: 'main', base_oid: 'b'.repeat(40) } };
+  const outcome = { outcome: 'shared_cause', head, pr: 7, repo: 'acme/repo' };
+  assert.match(boundaryModule.ciPreflightEvidence(entry, { status: 'shared_cause', ci_outcome: outcome }), /^[a-f0-9]{64}$/);
+  assert.equal(boundaryModule.ciPreflightEvidence(entry, { status: 'invented', ci_outcome: { ...outcome, outcome: 'invented' } }), null);
+  assert.equal(boundaryModule.ciPreflightEvidence(entry, { status: 'shared_cause', ci_outcome: outcome, extra: 1 }), null);
+});
+
 // @invariant: kept last — assert-harness runs later sync tests before this async body settles.
 test('file-backed reservation is atomic across concurrent Node processes', async () => {
   const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-boundary-race-'));
