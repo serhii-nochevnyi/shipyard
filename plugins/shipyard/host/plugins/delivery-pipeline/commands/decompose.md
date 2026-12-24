@@ -647,6 +647,7 @@ freshly written. Do not report decomposition success without this.
      count and files. When the set clearly exceeds the estimate (for example
      more than 1.5× the tickets), say so and name the tickets that do not trace
      to a locked decision, so the user can cut them before approving.
+     Also name, per ticket, any plan that adds a module, state file, command, config key or contract that no requirement and no ADR decision names, labelled `untraced-mechanism`: architecture review and the integrator block such a mechanism after delivery, so cutting it here is cheaper.
 
    **Then ask which risk classes are pre-authorized.** Every "approve this merge?"
    that arrives at 3am is a decision that could have been made right here, with
@@ -684,6 +685,29 @@ freshly written. Do not report decomposition success without this.
    an unanswered one — each leaves the frontmatter untouched, requires no
    re-validation, and leaves the conveyor behaving exactly as it does today.
    Silence is not consent.
+
+   **Then ask once for the inputs the tickets need.** Read the plans for what a
+   ticket needs from a person that the repository does not hold: environment
+   variables or secrets, accounts and access scopes, files or data a person
+   supplies, and approvals (for example a vendor or security sign-off).
+
+   - Ask one question (`AskUserQuestion`, in the user's language) that lists
+     every such item by name with the tickets that need it, and ask the user to
+     confirm that each will be available when the run starts. Ask nothing about
+     a ticket that needs nothing. If nothing is needed, say so in one line and
+     do not ask.
+   - Record, in the plan of each ticket that needs it, an `## Inputs` section
+     with one bullet per item: the name in backticks, what it is for, and a
+     presence check, a read-only command that exits zero when the item is
+     present and prints nothing that could contain a value
+     (`test -n "${NAME:-}"`, `test -f <path>`). Record
+     a name and a presence check, never a value. There is
+     no new frontmatter key and no change to `tickets.json`.
+   - Never ask for a value. If the user pastes a secret, do not store it, do
+     not repeat it back, and tell them to set it in their own environment.
+   - After writing the sections, re-run `validate-graph.cjs`, as the
+     pre-authorization write-back does, and ask again after a re-slice
+     (Step 4.4) for the tickets whose plans changed.
 4. The user wants changes ("split T-03 into two") → targeted edit of the plans →
    back to Step 4.1.
 5. Approval → proceed to Step 5 (Jira export), then state the next step:

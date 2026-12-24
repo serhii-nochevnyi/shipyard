@@ -210,7 +210,7 @@ if (!Array.isArray(argv.tickets)) {
 }
 
 const tickets = argv.tickets
-const rulesHint = (argv && argv.deliveryRulesHint) || 'Work ONLY within files_modified; commit atomically with a (T-id): prefix.'
+const rulesHint = (argv && argv.deliveryRulesHint) || 'Work ONLY within files_modified; do not commit, the host commits your verified diff.'
 const prBodyGuide = (argv && argv.prBodyGuide) || 'PR body: FIRST line must be the machine-readable marker "Ticket: <ticket-id>" (state-sync match anchor), then Problem / Scope / Dependency slice / Test evidence / Rollout-Rollback (risky only).'
 // This path builds prompts deterministically, which means it also BYPASSES the
 // skill's language block — so the artifact-language rule has to be stated here or
@@ -325,9 +325,7 @@ const results = await parallel(
         `4. Run the ticket's Verification commands locally until GREEN. Run exactly those — they are scoped to this ticket on purpose; do NOT widen them to the project's full test suite or its e2e run, which CI owns and which would block your worktree and every executor beside it. If the plan's commands are broken or do not cover your change, narrow/fix them and say so in your evidence. Capture the command and the tail of its output as your evidence.`,
         `   Run one command per Bash call, from the working directory, with literal paths. The sandbox denies chains that use cd, shell variables, or computed paths; split a denied chain instead of giving up on Bash.`,
         `4a. Keep added code comments to required directives, licence/generated markers, or one-line @invariant:, @security:, or @contract: markers of at most 120 characters. Do not add explanatory, historical, ticket, or multi-line comments; remove narration that repeats the code.`,
-        ...(argv.hostFinalizesCommit
-          ? [`5. Do not commit. The trusted host checks the in-scope diff and creates the signed commit after your verification.`]
-          : [`5. Commit atomically in the worktree, message prefixed with the ticket id, e.g. "feat(${t.id}): …".`]),
+        `5. Do not commit. The trusted host checks the in-scope diff and creates the signed commit after your verification.`,
         `6. Do NOT push. Do NOT open a pull request. Do NOT touch reviewers. The main loop verifies the worktree mechanically and publishes.`,
         `7. Write your two documents to the worktree — do NOT put them in your reply. Write the complete, ready-to-use PR body to "${prBodyPath}" (${prBodyGuide}). Write complete verification evidence, including blocking findings and command tails, to "${evidencePath}".`,
         `8. Return only the result fields id "${t.id}", status "committed" or "blocked", summary (at most 500 characters), optional actionable_delta, and blocking_count. Do not return a receipt, file contents, expected hashes, or an alternate path: the trusted host obtains the finalized boundary receipt and seals the fixed files itself.`,

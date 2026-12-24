@@ -30,7 +30,7 @@ const fs = require('fs');
 const path = require('path');
 const { diagnostic, runBounded, timeoutFromEnv } = require(path.join(__dirname, 'command-runner.cjs'));
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
-const { reviewFreshness, effectiveBotPolicy, isHumanHeadApproval } = require(path.join(__dirname, 'reviewers.cjs'));
+const { reviewFreshness, isHumanHeadApproval } = require(path.join(__dirname, 'reviewers.cjs'));
 const { withLock, lockDirFor, writeAtomic } = require(path.join(__dirname, 'lock.cjs'));
 const reviewSignatures = require(path.join(__dirname, 'review-signature.cjs'));
 const { classify, runIdOf, stateBucket, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
@@ -53,11 +53,11 @@ const { classify, runIdOf, stateBucket, unavailableNote, CHECK_FIELDS } = requir
 const {
   needsHuman, checkpointParentOf: checkpointParentIn, noCiHold, NO_CI_WHY,
   reviewStandsAlone, REVIEW_STANDS_WHY, baseMoved, baseMergeWhy, dependencyDigest,
-  authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding,
+  authenticateEpicObserver, graphEpicRecords, readEpicView, requiresEpicBinding, sharedCausesOf,
 } = require(path.join(__dirname, 'front.cjs'));
 const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
 const { bindEpic, bindRemotePrTarget, createRunController, digest, runEffectCommand, effectProcessPresent,
-  guardedPrCanContinue, guardedPrUnsubmitted, reviewRequestCanContinue, reviewRequestIntent } = require('./run-controller.cjs');
+  guardedPrCanContinue, guardedPrUnsubmitted, reviewRequestIntent } = require('./run-controller.cjs');
 const { normalizeTicketId, projectPhaseDependencies, samePhase } = require('./phase-dependencies.cjs');
 const { matchPositiveTicketPr, sameRepo, validOid, verifiesPrBinding } = require('./ticket-pr-match.cjs');
 const { readLedger } = require('./pr-ledger.cjs');
@@ -73,6 +73,8 @@ const {
   limbRemedy: limbRemedyIn,
   diamondHoldOf: diamondHoldIn,
   diamondHoldWhy,
+  causeHoldOf: causeHoldIn,
+  causeHoldWhy: causeHoldWhyIn,
 } = require(path.join(__dirname, 'parent-moving.cjs'));
 
 function currentReviewAdmission(input) {
@@ -84,7 +86,7 @@ module.exports = Object.freeze({ currentReviewAdmission });
 async function main() {
 const repair = require('./base-merge.cjs');
 const admission = require('./epic-admission.cjs');
-const actions = new Set(['base-merge', 'push', 'reconcile', 'rerun', 'undraft', 'rerequest', 'merge', 'retarget',
+const actions = new Set(['base-merge', 'push', 'reconcile', 'rerun', 'undraft', 'merge', 'retarget',
   'ci-fix', 'review-fix', 'arch-review', 'finalize']);
 const GH_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_GH_TIMEOUT_MS', 60_000, 5 * 60_000);
 const REVIEWER_TIMEOUT_MS = timeoutFromEnv('SHIPYARD_REVIEWER_TIMEOUT_MS', 120_000, 10 * 60_000);
@@ -263,26 +265,14 @@ function reviewCheckpointApproval(pr, repo) {
   let reviews;
   try { reviews = JSON.parse(out); } catch { return false; }
   if (!Array.isArray(reviews)) return false;
-  let slug = repo;
-  if (!slug) {
-    const repoOut = gh(['repo', 'view', '--json', 'owner,name'], { tolerate: true });
-    if (typeof repoOut === 'string') {
-      try {
-        const value = JSON.parse(repoOut);
-        if (value.owner && value.owner.login && value.name) slug = `${value.owner.login}/${value.name}`;
-      } catch { /* @contract: an unreadable repo identity cannot match a repo-specific bot list. */ }
-    }
-  }
-  if (!slug) return false;
-  const bots = effectiveBotPolicy(slug, undefined, ROOT);
   for (const review of reviews) {
     if (!review || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state)) continue;
     if (!Number.isFinite(Date.parse(review.submitted_at || ''))) return false;
   }
   // @contract: freshness is a separate refusal; positive human identity and head binding are required as well.
-  const freshness = reviewFreshness({ ...pr, reviewDecision: 'APPROVED' }, reviews, true, bots, slug);
+  const freshness = reviewFreshness({ ...pr, reviewDecision: 'APPROVED' }, reviews, true);
   return freshness.fresh && freshness.approved_reviews.some((review) =>
-    isHumanHeadApproval(review, pr.headRefOid, pr.author, bots));
+    isHumanHeadApproval(review, pr.headRefOid, pr.author));
 }
 
 function reviewCheckpointReady(s) {
@@ -576,7 +566,13 @@ async function localTreeBlobs(checkout, pr, epic, declared, authorize, operation
 // the paths and the reason. Never a refusal: the squash cannot be undone, so the
 // value here is that the operator hears about it in the same breath.
 async function epicReceived({ t, pr, repo, epic, ticket, handoff }) {
-  const declared = (t.files || []).filter((f) => typeof f === 'string' && f.trim());
+  let declared;
+  try {
+    const { declaredFiles } = require('./graph-dir.cjs');
+    declared = declaredFiles(t, ticket, GRAPH_DIR).filter((f) => typeof f === 'string' && f.trim());
+  } catch (e) {
+    return { ok: null, epic, why: e.message };
+  }
   if (!epic) return { ok: null, why: 'the ticket carries no epic (direct-to-main) — there is no epic that could have received it' };
   if (!declared.length) return { ok: null, epic, why: 'the ticket declares no files_modified — there is nothing to assert' };
   if (!pr.headRefOid) return { ok: null, epic, why: 'the live PR view reported no head sha, so the merged tree cannot be identified' };
@@ -761,133 +757,39 @@ function journal(rec, once = false) {
   }, { label: 'sentinel journal' });
 }
 
-function currentReviewRequest(live, pr = live.number, head = live.headRefOid) {
+function pendingReviewRequest(live, pr = live.number, head = live.headRefOid) {
+  const binding = owner || epicScope;
+  const ids = [];
   let id = reviewRequestIntent(live.repo, pr, head);
-  const reconciled = new Set();
   for (;;) {
-    const { claim, local } = controller.readEffect(owner, id);
-    if (!reviewRequestCanContinue(claim) || claim.operation.base !== live.baseRefName
-        || claim.operation.details.base_oid !== live.baseRefOid) return { id, claim, prepared: !claim && local?.status === 'prepared', reconciled };
-    reconciled.add(id);
-    id = reviewRequestIntent(live.repo, pr, head, id);
+    ids.push(id);
+    const next = reviewRequestIntent(live.repo, pr, head, id);
+    if (controller.readEffect(binding, id).claim?.status !== 'settled' || !controller.readEffect(binding, next).claim) break;
+    id = next;
   }
+  const slug = `github:${live.repo}`.toLowerCase();
+  for (const entry of Object.values(controller.readEpic(epicScope).checkpoint?.intents || {})) {
+    if (entry.operation?.action === 'review-rerequest' && !ids.includes(entry.intent_id)
+        && entry.resources?.some(item => item.kind === 'pr' && item.value === pr && item.repository?.toLowerCase() === slug)) {
+      ids.push(entry.intent_id);
+    }
+  }
+  for (const candidate of ids) {
+    const { claim, local } = controller.readEffect(binding, candidate);
+    if (claim ? claim.status !== 'settled' || local && local.status !== 'settled' : local?.status === 'prepared') {
+      return { id: candidate, claim, prepared: !claim };
+    }
+  }
+  return null;
 }
 
-function reviewRequested(ticket, pr, head) {
-  let rows = [];
-  try { rows = fs.readFileSync(JOURNAL, 'utf8').split('\n').filter(line => line.includes('review_rerequest')); } catch {}
-  return rows.some(line => {
-    let row;
-    try { row = JSON.parse(line); } catch { return false; }
-    return ['review_rerequest', 'review_rerequest_attempt'].includes(row.event) && row.ticket === ticket
-      && row.pr === pr && row.head === head;
-  });
-}
-
-async function rerequestReviewOnce(ticket, pr, head, repo, live) {
-  let intentId;
-  let predecessor;
-  let reconciled = new Set();
-  function current() {
-    const row = exactPr(live.repo, pr);
-    if (row.state !== 'OPEN' || row.headRefOid !== head
-        || row.headRefName !== live.headRefName || row.baseRefName !== live.baseRefName
-        || row.baseRefOid !== live.baseRefOid) {
-      throw new Error('the PR changed before review reconsideration');
-    }
-    return row;
+function retireReviewRequests(live) {
+  const seen = new Set();
+  for (let pending = pendingReviewRequest(live); pending; pending = pendingReviewRequest(live)) {
+    if (seen.has(pending.id)) throw new Error('an unsettled review request could not be retired');
+    seen.add(pending.id);
+    settleObservedEffect(pending.id, { retired: true, observed: false }, 'not_applied');
   }
-  function attempts() {
-    const rows = fs.existsSync(JOURNAL) ? fs.readFileSync(JOURNAL, 'utf8').trimEnd().split('\n').filter(Boolean) : [];
-    return rows.map(line => JSON.parse(line)).filter(row => ['review_rerequest', 'review_rerequest_attempt'].includes(row.event)
-      && row.ticket === ticket && row.pr === pr && row.head === head);
-  }
-  const recordRequest = (reviewers, error) => journal({ event: 'review_rerequest', ticket, pr, head, reviewers,
-    ...(owner ? { intent_id: intentId } : {}), ...(error ? { error } : {}) }, Boolean(owner));
-  let linked = false;
-  if (owner) {
-    current();
-    if (upgradedLegacy) effectAuthority(live, ticket);
-    const { id, claim: existing, reconciled: prior } = currentReviewRequest(live, pr, head);
-    intentId = id;
-    reconciled = prior;
-    predecessor = [...prior].at(-1);
-    if (existing && (existing.operation.base !== live.baseRefName
-        || existing.operation.details.base_oid && existing.operation.details.base_oid !== live.baseRefOid)) {
-      return { error: 'the existing review request names another PR base' };
-    }
-    if (existing?.status === 'settled') {
-      const { disposition, evidence } = existing.settlement;
-      if (disposition === 'applied' && Array.isArray(evidence.reviewers) && evidence.reviewers.length) {
-        recordRequest(evidence.reviewers);
-        return { already: true, confirmed: true };
-      }
-      return { error: 'the prior review request has no verified remote result' };
-    }
-    linked = existing?.status === 'linked';
-    if (linked && existing.epoch !== owner.epoch) return { error: 'the review request requires epic restart reconciliation' };
-    if (linked && controller.readEffect(owner, intentId).local?.status === 'prepared') {
-      controller.linkEffect(owner, intentId);
-    }
-    if (!linked && attempts().some(row => !reconciled.has(row.intent_id))) {
-      return { error: 'an earlier review request has no protected receipt' };
-    }
-    if (!linked && !effectAttempt(intentId, effectTarget(live, ticket), {
-      action: 'review-rerequest', head, base: live.baseRefName,
-      details: { ticket, base_oid: live.baseRefOid, ...(predecessor && { retry_of: predecessor }) },
-    }, () => Boolean(current()))) return { error: 'the review request reservation changed' };
-  } else assertLegacyPr(live, tickets[ticket]?.branch);
-  const reserved = withLock(lockDirFor(ROOT), 'state', () => {
-    const prior = attempts().filter(row => !reconciled.has(row.intent_id));
-    if (prior.length) return linked ? null
-      : { already: true, confirmed: prior.some(row => row.event === 'review_rerequest' && !row.error) };
-    const write = () => fs.appendFileSync(JOURNAL, JSON.stringify({
-      ts: new Date().toISOString(), event: 'review_rerequest_attempt', ticket, pr, head, ...(owner ? { intent_id: intentId } : {}),
-    }) + '\n');
-    if (owner) controller.updateEpic(owner, (_checkpoint, epic) => {
-      if (!currentMode(epic) || !epic.membership.includes(ticket)) throw new Error('the review journal duty was fenced');
-      write();
-    });
-    else write();
-    return null;
-  }, { label: 'sentinel review rerequest' });
-  if (reserved) return reserved;
-  const args = [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr), '--force', '--json', ...repoArg(repo || live.repo)];
-  if (predecessor) args.push('--graph', GRAPH_DIR, '--effect', intentId);
-  const env = { ...gitEnv, ...remoteContext.env, GH_HOST: 'github.com' };
-  delete env.GH_REPO;
-  let result = null;
-  let error = null;
-  let output;
-  try {
-    if (owner) {
-      output = await runEffectCommand(process.execPath, args, {
-        cwd: ROOT, env, deadline: Date.now() + REVIEWER_TIMEOUT_MS,
-        authorize(group) {
-          current();
-          if (upgradedLegacy) effectAuthority(live, ticket);
-          controller.registerSentinelReviewRunner(owner, intentId, group);
-        },
-      });
-    } else {
-      const call = runBounded('node', args, { cwd: ROOT, env, timeoutMs: REVIEWER_TIMEOUT_MS });
-      if (call.status !== 0) error = diagnostic(call);
-      else output = call.stdout;
-    }
-  } catch (failure) {
-    error = failure.stderr?.trim() || failure.message;
-  }
-  if (!error) try { result = JSON.parse(output); } catch { error = 'reinit returned unreadable JSON'; }
-  const reviewers = result
-    ? [result.coderabbit?.requested && 'coderabbitai', result.copilot?.requested && 'copilot'].filter(Boolean)
-    : [];
-  if (!error && (result?.pending || !reviewers.length)) error = 'reinit did not confirm the requested reviewers';
-  if (owner && !error) {
-    current();
-    settleObservedEffect(intentId, { repo: live.repo, pr, head, reviewers });
-  }
-  if (!owner || !error) recordRequest(reviewers, error);
-  return error ? { error } : { reviewers, confirmed: true };
 }
 
 // ── duty: who owns each open PR right now ───────────────────────────────────
@@ -1020,8 +922,6 @@ function settlement(pr, repo) {
         review_coverage: j.review_coverage || null,
         review_progress: reviewProgress,
         review_fresh: j.review_fresh,
-        stale_bot_only: j.stale_bot_only,
-        bot_changes_only: j.bot_changes_only === true,
         head_sha: j.head_sha || null,
       };
       if (!epicBinding && !requiresEpicBinding(GRAPH_DIR, { includeWorktrees: true })
@@ -1259,7 +1159,7 @@ async function submitPrEffect(effect, id, args, current, expected, destination) 
   }
 }
 
-function settleObservedEffect(id, evidence) {
+function settleObservedEffect(id, evidence, forced) {
   if (!id) return;
   const { local, claim } = controller.readEffect(owner, id);
   if (!local && !claim) return;
@@ -1272,7 +1172,7 @@ function settleObservedEffect(id, evidence) {
       || claim?.runner?.pid && effectProcessPresent(claim.runner.pid)) {
     throw new Error('the PR submitter still has live descendants');
   }
-  const disposition = claim ? 'applied' : 'not_applied';
+  const disposition = forced || (claim ? 'applied' : 'not_applied');
   effectEvidence.set(id, { disposition, evidence, owner_quiescent: true });
   try { controller.settleEffect(owner, id); }
   finally { effectEvidence.delete(id); }
@@ -1598,6 +1498,7 @@ function codexCiBase(ticket, s, base, repo, handoffs) {
 
 function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
   const items = [];
+  const causes = sharedCausesOf(GRAPH_DIR, tickets);
   for (const [id, s] of Object.entries(state)) {
       if (!selected(id)) continue;
     if (!epicView && s.pr && tickets[id]?.branch && legacyGraphProtected) {
@@ -1614,6 +1515,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
     const t = tickets[id] || {};
     const c = s.checks || {};
     const base = s.pr_base || s.base || null;
+    let hold = null;
     const item = {
       ticket: id,
       pr: s.pr,
@@ -1647,6 +1549,9 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       // it is the difference between paying for CI once and paying twice.
       item.action = 'wait-parent';
       item.why = `stacked on ${tickets[id].primary_parent}, whose PR is still open — driving this one to green now buys a green that the base move will undo`;
+    } else if ((c.failing || 0) > 0 && (hold = causeHoldIn(id, { tickets, state, parked: PARKED, causes }))) {
+      item.action = 'wait-parent';
+      item.why = causeHoldWhyIn(hold, state, id);
     } else if ((c.failing || 0) > 0) {
       // @invariant: a Codex CI repair requires the current base to be incorporated.
       const currentBase = runtime === 'codex' ? codexCiBase(id, s, base, s.repo || null, handoffs) : null;
@@ -1662,7 +1567,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
         item.why = 'the live PR base needs an update; use the pinned CI base refresh for this PR';
       } else {
         item.action = 'ci-fix';
-        item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push, reinit reviewers`;
+        item.why = `${c.failing} failing check(s) — read the failure log, fix in the worktree, push`;
       }
     } else {
     // Threads are read here, BEFORE the pending-CI branch, and only when nothing
@@ -1757,14 +1662,8 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       // repeated signature escalated the ticket after the attempt budget — paid
       // work re-deciding a state only a reviewer can move. NOT in ACTIONABLE:
       // the board answers `waiting.human` for the same PR.
-      const asked = reviewState.bot_changes_only && reviewRequested(id, s.pr, reviewState.head_sha || s.head_sha);
-      if (reviewState.bot_changes_only && !asked) {
-        item.action = 'rerequest';
-        item.why = 'CHANGES_REQUESTED is only a bot\'s and no thread is open — ask it to review this head again, once';
-      } else {
-        item.action = 'wait-human';
-        item.why = asked ? 'the bot was asked to review this head again; the park lifts by itself when its verdict moves' : REVIEW_STANDS_WHY;
-      }
+      item.action = 'wait-human';
+      item.why = REVIEW_STANDS_WHY;
     } else if (s.review_decision === 'CHANGES_REQUESTED') {
       // Reached only with an UNKNOWN thread count (a real 0 is the branch above,
       // and >0 was handled at the top of this block). Fail towards the work: the
@@ -1870,7 +1769,7 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
 // the writer and the script never was. Corrected 2026-09-09 —
 // `.planning/backlog/` carries the gap on the guard's path, whose reference file
 // still names no caller.
-const ACTIONABLE = new Set(['ci-fix', 'review-fix', 'arch-review', 'undraft', 'merge', 'base-merge', 'rerequest']);
+const ACTIONABLE = new Set(['ci-fix', 'review-fix', 'arch-review', 'undraft', 'merge', 'base-merge']);
 
 // The one line an invalid configuration is allowed to produce, and the reason it
 // is a line and not a board: every action `duty` hands out is a dispatch decision
@@ -1987,6 +1886,11 @@ async function mergeTicket(id, reconcileOnly) {
         || (s.status === 'merged' && s.merged_into && s.merged_into !== live.baseRefName)
         || (handoff && !sameSubject(live, handoff.parent, handoff.target))) {
       return block('the live PR identity, head or target differs from the delivery snapshot or durable merge intent');
+    }
+    // @invariant: an unsettled pre-upgrade review request is retired before any eligibility gate, parked PRs included.
+    if (pendingReviewRequest(live)) {
+      if (dryRun) return block('an unsettled review request would be retired before merging');
+      if (owner) retireReviewRequests(live);
     }
     if (live.state === 'MERGED') {
       if (dryRun) return block('live PR is merged; the merge handoff requires reconciliation');
@@ -2204,38 +2108,8 @@ async function mergeTicket(id, reconcileOnly) {
     unresolved = reviewState.unresolved_count;
   } catch { unresolved = null; }
   if (typeof unresolved !== 'number') return block('review threads unreadable — refusing to merge blind');
-  const reviewRequest = owner && currentReviewRequest(live);
-  if (reviewRequest && (['reserved', 'linked'].includes(reviewRequest.claim?.status)
-      || (!reviewRequest.claim && (reviewRequest.prepared || reviewRequest.reconciled.size)))) {
-    if (dryRun) return block('an incomplete review request would be resumed before merging');
-    const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live);
-    return block(request.error ? `review re-request remains unresolved (${request.error})`
-      : request.already ? 'review already requested on this head; waiting for review'
-        : `re-requested ${request.reviewers.join(', ')} on this head; waiting for review`);
-  }
   if (pr.mergeStateStatus === 'BLOCKED') return block('GitHub reports the merge as BLOCKED (branch protection: a required review or check is missing)');
   if (reviewState.review_fresh === false) {
-    if (reviewState.stale_bot_only && pr.headRefOid) {
-      const remedy = reviewState.remedy || `reviewers.cjs reinit ${s.pr} --force`;
-      if (dryRun) return block(`stale bot approval — would re-request review once; if still stale, run ${remedy}`);
-      const request = await rerequestReviewOnce(id, s.pr, pr.headRefOid, repo, live || { ...pr, repo: repositorySlug(repo) });
-      if (request.already) {
-        const reason = `stale bot approval remains after one re-request on this head — ${remedy}`;
-        if (owner) {
-          controller.updateEpic(owner, (cp, epic) => {
-            if (!currentMode(epic) || !epic.membership.includes(id)) throw new Error('the ticket is outside the current epic');
-            cp.parks[id] = { reason, head_sha: pr.headRefOid };
-          });
-        } else if (!ESCALATED[id]) {
-          const marked = runBounded('node', [path.join(__dirname, 'escalation-record.cjs'),
-            'mark', id, reason, '--graph', GRAPH_DIR], { timeoutMs: REVIEWER_TIMEOUT_MS });
-          if (marked.status !== 0) return block(`${reason}; escalation record failed (${diagnostic(marked)})`);
-        }
-        return block(`escalated: ${reason}`);
-      }
-      if (request.error) return block(`stale bot approval; re-request failed (${request.error}) — escalate: ${remedy}`);
-      return block(`stale bot approval — re-requested ${request.reviewers.join(', ')} on this head; waiting for review`);
-    }
     return block(`${reviewState.review_freshness_reason || 'the approved review is stale'} — review approval must cover the current head`);
   }
   if (unresolved > 0) return block(`${unresolved} unresolved review thread(s)`);
@@ -2486,8 +2360,6 @@ async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh 
   if (published.head !== live.headRefOid || live.state !== 'OPEN' || live.baseRefName !== pr.baseRefName
       || live.headRefName !== pr.headRefName) throw new Error('the confirmed post-repair PR head is unavailable');
   if (published.head !== published.previous_head) {
-    const review = await rerequestReviewOnce(ticket, pr.number, live.headRefOid, pr.repo, live);
-    if (review.error || !review.confirmed) throw new Error(review.error || 'reviewer reinitialization remains unverified');
     const journalArgs = [path.join(__dirname, 'log-event.cjs'), 'base_merge', `ticket=${ticket}`,
       `pr=${pr.number}`, `base=${live.baseRefName}`, `head=${live.headRefOid}`, `repo=${pr.repo}`, '--graph', GRAPH_DIR,
       duty ? '--duty' : '--effect', published.effect];
@@ -2636,20 +2508,6 @@ async function act(id, action) {
     }
     return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty, refresh,
       stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
-  }
-  if (action === 'rerequest') {
-    const prior = owner && currentReviewRequest(pr);
-    const request = prior?.claim;
-    if (prior?.reconciled.size || request?.status === 'linked' || request?.settlement?.disposition === 'applied'
-        && request.settlement.evidence.reference === 'review-rerequest-readback') {
-      return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
-    }
-    const review = settlement(pr.number, repo);
-    const staleApproval = review.review_fresh === false && review.stale_bot_only === true;
-    if ((!staleApproval && review.bot_changes_only !== true) || review.unresolved !== 0) {
-      throw new Error('the live feedback does not authorize a stale-bot rerequest');
-    }
-    return rerequestReviewOnce(id, pr.number, pr.headRefOid, repo, pr);
   }
   if (action === 'undraft') {
     const ready = () => {

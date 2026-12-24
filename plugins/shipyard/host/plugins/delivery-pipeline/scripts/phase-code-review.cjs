@@ -8,11 +8,14 @@ const target = require('./architecture-target.cjs');
 const core = require('./code-review-core.cjs');
 const { resolveGraphDir } = require('./graph-dir.cjs');
 const { loadConfig, DEFAULTS } = require('./pipeline-config.cjs');
+const { productPathspec } = require('./development-artifacts.cjs');
+const { focusedChangeInventory } = require('./codex-arch-review-context.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const EXTEND_CONFIRM = 'extend-review-round';
 const extendCommand = (phase, pr) => `phase-code-review.cjs extend --phase ${phase ?? 'N'} --pr ${pr ?? 'P'} --reason "..." --confirm ${EXTEND_CONFIRM}`;
 const details = new WeakMap();
 const phaseNumber = value => Number(String(value).match(/^0*(\d+)/)?.[1]);
+const DIFF_MAX_BYTES = 6291456;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 function readJson(file) {
@@ -79,11 +82,11 @@ function assertPublicationConfig(mode) {
   { code: 'CONFIG_INVALID', file: loaded.error.file });
 }
 
-function git(worktree, args) {
+function git(worktree, args, maxBuffer = 65536) {
   const env = { ...process.env };
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[name];
   return execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8', env,
-    stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 65536 }).trim();
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer }).trim();
 }
 
 function refusal(state, reason, mode, options = {}) {
@@ -135,19 +138,24 @@ function extensionGrantable(history, live, limit) {
     && probeLookup(history, records, { head: live.headRefOid, base_commit: live.baseRefOid, operator: 'probe', created_at: new Date().toISOString(), reason: 'probe' }).state === 'ready';
 }
 
+function bindingOf(ctx) {
+  const { graph, repository, repo, live, pr, match } = ctx;
+  return target.phaseBinding({ graph, state: ctx.state?.tickets || ctx.state, phase: match.phase,
+    repository, repo, branch: match.branch, pr, head: live.headRefOid, base: live.baseRefOid });
+}
+
 function status(input, options = {}) {
   const ctx = context(input, options);
   const { worktree, repository, mode, repo, live, pr, graph, match } = ctx;
   if (match.kind === 'ticket') rejectTicket(mode);
   const result = { schema: 'shipyard.phase-code-review-status.v1', mode: mode.mode, phase: null, pr,
-    head: live.headRefOid, base_commit: live.baseRefOid, subject: null, state: 'unmatched', round: null,
+    head: live.headRefOid, base_commit: live.baseRefOid, subject: null, state: 'unmatched', round: null, slot: null, limit_reason: null,
     round_cap: core.ROUND_CAP, round_limit: core.ROUND_CAP, rounds_used: 0, scope: null, verdict: null, blocking_count: null,
     warning_count: null, review_completeness: null, reuse: false, retry: false, repair: 'none',
     disagreement_suppressed: 0, partitions_not_reviewed: 0, artifact_ref: null, extension: null, reason: match.reason || null };
   details.set(result, { mode, current: null, ctx });
   if (match.kind === 'unmatched') return Object.freeze(result);
-  const binding = target.phaseBinding({ graph, state: ctx.state?.tickets || ctx.state, phase: match.phase,
-    repository, repo, branch: match.branch, pr, head: live.headRefOid, base: live.baseRefOid });
+  const binding = bindingOf(ctx);
   target.parseSubject('architecture-review', binding.subject);
   const selector = input.phaseDirectory || input.phaseDir;
   if (binding.phase !== match.phase_dir || (selector && selector !== binding.phase))
@@ -172,41 +180,72 @@ function status(input, options = {}) {
   } catch (error) {
     if (error.code === 'REPOSITORY_IDENTITY_INVALID') throw error;
   }
-  result.rounds_used = countable.length; result.round_limit = next.limit;
+  result.rounds_used = next.spent; result.round_limit = next.limit;
+  const finalVerdict = current && current.slot !== null;
   const counted = current && current.subject === binding.subject && countable.some(entry => entry.artifact_ref === current.artifact_ref
     && entry.head === current.head && entry.base_commit === current.base_commit);
-  if (current && current.review_completeness === 'complete' && counted) {
-    Object.assign(result, { state: 'current', round: current.round, scope: current.scope, verdict: current.verdict,
+  if (finalVerdict && current.review_completeness === 'complete' && counted) {
+    Object.assign(result, { state: 'current', round: current.slot, slot: current.slot, scope: current.scope, verdict: current.verdict,
       blocking_count: current.blocking_count, warning_count: current.findings.filter(finding => finding.severity === 'WARNING').length,
       review_completeness: current.review_completeness, reuse: true,
-      repair: current.verdict === 'needs-fix' ? (core.repairAllowed(current.round) ? 'tickets' : 'human') : 'none',
+      repair: current.verdict === 'needs-fix' ? (core.repairAllowed(current.slot) ? 'tickets' : 'human') : 'none',
       disagreement_suppressed: current.disagreement_suppressed, partitions_not_reviewed: current.partitions_not_reviewed,
       artifact_ref: current.artifact_ref, extension: current.extension ?? null, reason: current.verdict === 'pass' ? 'the complete verdict is current'
         : `the current verdict is ${current.verdict} with ${current.blocking_count} BLOCKERs` });
     details.set(result, { mode, current, ctx, prior: countable, history });
     return Object.freeze(result);
   }
-  const incomplete = current || prior.filter(entry => entry.head === live.headRefOid
+  const portionCurrent = current && current.slot === null;
+  const incomplete = portionCurrent ? null : current || prior.filter(entry => entry.head === live.headRefOid
     && !countable.includes(entry)).at(-1);
-  Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.round, scope: next.scope || null,
+  Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.slot, slot: next.slot,
+    limit_reason: next.state === 'limit' ? next.reason : null, scope: next.scope || null,
     retry: !!incomplete, review_completeness: incomplete?.review_completeness || null,
     partitions_not_reviewed: incomplete?.partitions_not_reviewed ?? 0, reason: next.state === 'limit'
-      ? refusal('limit', core.limitMessage(next), mode, { canExtend: extensionGrantable(history, live, next.limit), phase: match.phase, pr })
+      ? refusal('limit', core.limitMessage(next), mode, { canExtend: ['spent', 'no-record', 'no-delta'].includes(next.reason) && extensionGrantable(history, live, next.limit), phase: match.phase, pr })
+      : portionCurrent ? 'the current verdict is a portion review; a final review is owed'
       : `${incomplete ? (incomplete.review_completeness !== 'complete' ? 'the sealed review is incomplete'
         : 'the sealed delta has no complete full-scope lineage') + '; ' : ''}run deliver-dispatch.cjs build code-review first` });
   details.set(result, { mode, current, ctx, prior: countable, history });
   return Object.freeze(result);
 }
 
+function portionStatus(input, options = {}) {
+  const runtimes = Object.keys(core.PART_BUDGET);
+  if (!runtimes.includes(input.runtime)) throw Object.assign(new Error(`--runtime requires one of ${runtimes.join(', ')}`), { code: 'USAGE', exitCode: 2 });
+  const answer = (reason, extra = {}) => ({ schema: 'shipyard.phase-code-review-portion.v1', owed: false, reason, runtime: input.runtime,
+    weight: null, threshold: null, phase: null, pr: input.pr ?? null, head: null, since: null, ...extra });
+  if (!input.pr) return answer('no-open-epic-pr');
+  const current = status(input, options), held = details.get(current);
+  const live = held.ctx.live, base = { phase: current.phase, pr: current.pr, head: current.head };
+  if (current.state === 'unmatched') return answer('unmatched', base);
+  const binding = bindingOf(held.ctx);
+  if (core.finalSet(binding.ticketSet)) return answer('final-review-due', base);
+  const { history } = held, worktree = held.ctx.worktree;
+  const lookup = core.roundLookup({ ...history, portion: true });
+  if (lookup.state === 'limit') return answer(lookup.reason, base);
+  const since = lookup.deltaBase ?? history.mergeBase;
+  const range = ['--find-renames', since, live.headRefOid, ...productPathspec()];
+  const changes = focusedChangeInventory(git(worktree, ['diff', '--name-status', '-z', ...range], DIFF_MAX_BYTES),
+    git(worktree, ['diff', '--numstat', '-z', ...range], DIFF_MAX_BYTES));
+  const decided = core.portionOwed({ changes, budget: core.PART_BUDGET[input.runtime], outstanding: input.outstanding === 'yes' });
+  return answer(decided.reason, { ...base, owed: decided.owed, weight: decided.weight, threshold: decided.threshold, since });
+}
+
 function evaluateGate(input, options = {}) {
   const current = details.has(input) ? input : status(input, options);
   const mode = details.get(current)?.mode || resolveCodeReviewMode(input);
-  const ok = current.mode === 'report' || (current.state === 'current' && current.reuse
-    && current.verdict === 'pass' && current.blocking_count === 0 && current.review_completeness === 'complete');
-  return { ok, state: current.state, reason: current.reason, message: current.mode === 'report'
-    ? `phase code review is ${current.state}: ${current.reason}; nothing is held in report mode`
+  const report = current.mode === 'report';
+  const reviewed = current.state === 'current' && current.reuse === true
+    && current.review_completeness === 'complete' && current.slot !== null;
+  const ok = (current.state === 'unmatched' && report)
+    || (reviewed && (report || (current.verdict === 'pass' && current.blocking_count === 0)));
+  const message = report
+    ? `phase code review is ${current.state}: ${current.reason}; ${ok ? 'nothing is held in report mode'
+      : 'report mode holds no findings, but the epic is not ready until a complete final review of this head is current'}`
     : ok ? `phase code review is current: ${current.reason}`
-      : current.state === 'limit' ? current.reason : refusal(current.state, current.reason, mode) };
+      : current.state === 'limit' ? current.reason : refusal(current.state, current.reason, mode);
+  return { ok, state: current.state, reason: current.reason, message };
 }
 
 function fixTickets(input, options = {}) {
@@ -238,7 +277,7 @@ function statusDescription(current) {
   };
   const shown = text => {
     if (current.state !== 'current' || !current.extension) return text;
-    return `${text}; ${extensionLine(current.round, current.extension, require('./gate-trailer.cjs').STATUS_MAX - text.length - 2)}`;
+    return `${text}; ${extensionLine(current.slot ?? current.round, current.extension, require('./gate-trailer.cjs').STATUS_MAX - text.length - 2)}`;
   };
   if (current.state === 'limit') return { state: 'pending',
     description: 'code review limit reached: no further review will run for this head' };
@@ -298,7 +337,7 @@ function originalLocator(finding, sealed, prior, ctx, readSource) {
 function findingsComment(current, sealed, prior, ctx) {
   const readSource = core.createSourceReader({ git: args => git(ctx.worktree, args), head: sealed.head });
   const header = `<!-- code-review -->\nCode review — round ${sealed.round}, scope ${sealed.scope}\n`
-    + (current.extension ? extensionLine(sealed.round, current.extension) + '\n' : '') + `Verdict: ${sealed.verdict}\n\n`;
+    + (current.extension ? extensionLine(sealed.slot ?? sealed.round, current.extension) + '\n' : '') + `Verdict: ${sealed.verdict}\n\n`;
   const stop = current.mode === 'hold' && !(current.state === 'current' && current.verdict === 'pass');
   const projectWide = 'set delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold".';
   const exits = current.round_limit < core.ROUND_CEILING
@@ -550,13 +589,15 @@ function extend(input, options = {}) {
     : 'this head already has a counted review that needs fixes; push the fixes first, then run extend for the new head');
   if (current.state === 'owed') refuseExtension('no review limit has been reached for this head; the review is owed, so no extension is needed');
   if (current.state !== 'limit') refuseExtension(`phase code review is ${current.state}: ${current.reason}`);
+  if (['ceiling', 'incomplete', 'portions', 'lineage'].includes(current.limit_reason))
+    refuseExtension(core.limitMessage({ limit: current.round_limit, reason: current.limit_reason }));
   if (current.round_limit >= core.ROUND_CEILING) refuseExtension(`the ceiling of ${core.ROUND_CEILING} rounds is reached; the human decides from the findings on the PR,`
     + ' or sets delivery_pipeline.code_review to "report", which applies to the whole project until it is set back to "hold"');
   const probe = { head: current.head, base_commit: current.base_commit, operator, created_at, reason };
   const lookup = probeLookup(history, records, probe);
   if (lookup.state !== 'ready') refuseExtension(core.limitMessage(lookup));
   const stored = appendExtension(ctx, probe);
-  return report(stored, stored === probe ? 'created' : 'existing', lookup.round, lookup.limit);
+  return report(stored, stored === probe ? 'created' : 'existing', lookup.slot, lookup.limit);
 }
 
 function publish(input, options = {}) {
@@ -675,22 +716,24 @@ function verifyCodeReview(input, options = {}) {
   return { ...current, ok: gate.ok, reason: gate.ok ? current.reason : gate.message };
 }
 
-module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
+module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
 
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2), verb = argv[0];
     const usage = message => { throw Object.assign(new Error(message), { code: 'USAGE', exitCode: 2 }); };
-    const extending = verb === 'extend';
-    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
-      usage('phase-code-review.cjs <status|gate|fix-tickets|publish> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
+    const extending = verb === 'extend', portioning = verb === 'portion-owed';
+    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend', 'portion-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
+      usage('phase-code-review.cjs <status|gate|fix-tickets|publish|portion-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
     const input = extending ? {} : { phaseDirectory: argv[1] }, seen = new Set();
     const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree',
+      ...(portioning ? { '--runtime': 'runtime', '--outstanding': 'outstanding' } : {}),
       ...(extending ? { '--reason': 'reason', '--confirm': 'confirm' } : {}) };
     for (let i = extending ? 1 : 2; i < argv.length; i += 2) {
       const name = names[argv[i]], value = argv[i + 1];
       if (!name || seen.has(name) || !value || value.startsWith('--')) usage(`invalid argument ${argv[i]}`);
       seen.add(name);
+      if (name === 'outstanding' && !['yes', 'no'].includes(value)) usage('--outstanding accepts only yes or no');
       if (['phase', 'pr'].includes(name)) {
         if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) usage(`${argv[i]} requires a positive integer`);
         input[name] = Number(value);
@@ -700,8 +743,9 @@ if (require.main === module) {
         input[name] = value;
       }
     }
-    if (!input.phase || !input.pr) usage('--phase and --pr are required');
-    if (verb === 'gate') {
+    if (!input.phase || (!input.pr && !portioning)) usage('--phase and --pr are required');
+    if (portioning) console.log(JSON.stringify(portionStatus(input)));
+    else if (verb === 'gate') {
       const gate = evaluateGate(input); process.stderr.write(`${gate.message}\n`); process.exitCode = gate.ok ? 0 : 1;
     } else if (verb === 'publish') {
       const result = publish(input); console.log(JSON.stringify(result));

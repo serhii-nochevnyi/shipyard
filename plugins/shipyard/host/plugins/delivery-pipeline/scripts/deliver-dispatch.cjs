@@ -114,7 +114,6 @@ function buildSignals(row) {
   const signals = {};
   if (row.risk !== undefined) signals.risk = row.risk;
   if (row.human_checkpoint === true) signals.checkpoint = true;
-  if (row.critical === true) signals.critical = true;
   return signals;
 }
 
@@ -675,7 +674,6 @@ function legacyPublishFixture(argv, options) {
   try { recordPr({ graphDir, ticket, number, head: branch, repo: repository }); } catch (error) {
     fail('PUBLISH_REFUSED', `PR #${number} is already open; ledger not recorded: ${error.message}`);
   }
-  step(`reviewers reinit (PR #${number} is already open and recorded)`, process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(number), ...repoArgs]);
   return { ticket, pr: number, head: branch, base, url, evidence: evidenceFile };
 }
 
@@ -1356,11 +1354,11 @@ async function advanceTicketPublication({
   const status = stage => ({ ticket, intent: id, stage, status: 'pending', pr: progress().pr || null });
   const canSubmit = !reconcileOnly && !settled && write((_progress, context) => context.mode === 'active');
   const legacy = Boolean(ctx.ticket);
-  const verifyReviewerTarget = (pr, head) => {
+  const verifyPublishedTarget = (pr, head) => {
     checkBase();
     if (matchingTicketPull(ctx, details, head)?.number !== pr.number
         || !matchingLedger(graphDir, details, pr.number) || exactRemoteRef(step, branch) !== head) {
-      fail('PR_UNVERIFIED', 'reviewer initialization no longer matches the publication and ledger');
+      fail('PR_UNVERIFIED', 'the publication no longer matches the live pull request and ledger');
     }
   };
   checkBase();
@@ -1374,23 +1372,14 @@ async function advanceTicketPublication({
       const action = 'legacy-publish-review';
       const reviewId = action + '-' + digest([id, pr.number, facts.head, baseOid]);
       const existing = ctx.controller.readEffect(ctx.owner, reviewId).claim;
-      if (!existing) {
-        if (reconcileOnly) return status('reviewer-reinit');
-        ctx.controller.reserveEffect(ctx.owner, { intentId: reviewId, action, head: facts.head, base: baseOid,
-          details: { ...details, publication: id, pr: pr.number, head: facts.head },
-          target: bindEffectTarget({ worktree: ctx.worktree, ticket, branch, pr: pr.number, managedWorktree: ctx.worktree }) });
-      }
-      return withStagedRunner(ctx, reviewId, action, async recovery => {
-        if (recovery.settled) return result(pr);
-        recovery.write(progress => { Object.assign(progress, { pr: pr.number, head: facts.head, ledger: true }); });
-        if (!await initializePublicationReview(ctx, recovery, reviewId, pr, !reconcileOnly)) return status('reviewer-reinit');
-        verifyReviewerTarget(pr, facts.head);
-        recovery.write((progress, authority) => {
-          progress.reinit = 'complete';
-          authority.settle({ pr: pr.number, head: facts.head, ledger: true, reviewers: true });
+      if (existing && existing.status !== 'settled') {
+        return withStagedRunner(ctx, reviewId, action, async recovery => {
+          if (!recovery.settled) {
+            recovery.write((_progress, authority) => authority.settle({ retired: true, observed: false }, 'not_applied'));
+          }
+          return result(pr);
         });
-        return result(pr);
-      });
+      }
     }
     return result(pr);
   }
@@ -1559,27 +1548,11 @@ async function advanceTicketPublication({
     facts.ledger = true;
   });
 
-  if (!await initializePublicationReview(ctx, runner, id, pr, canSubmit)) return status('reviewer-reinit');
-  if (legacy) verifyReviewerTarget(pr, head);
+  if (legacy) verifyPublishedTarget(pr, head);
   write((facts, authority) => {
-    facts.reinit = 'complete';
-    authority.settle({ pr: pr.number, head, ledger: true, reviewers: true });
+    authority.settle({ pr: pr.number, head, ledger: true });
   });
   return result(pr);
-}
-
-async function initializePublicationReview(ctx, { progress, write, call }, id, pr, canSubmit) {
-  if (progress().review?.complete) return true;
-  if (!canSubmit && !progress().reinit) return false;
-  if (canSubmit) write(facts => { facts.reinit = 'running'; }, true);
-  await call(process.execPath, [path.join(__dirname, 'reviewers.cjs'), 'reinit', String(pr.number), '--repo', ctx.repo.slug,
-    '--effect', id, '--graph', ctx.graphDir, ...(ctx.ticket ? ['--ticket', ctx.ticket] : []),
-    ...(!canSubmit ? ['--observe'] : [])], {
-    observe: !canSubmit, ...(ctx.ticket && { deadline: Date.now() + 5 * 60_000 }),
-  });
-  if (progress().review?.complete) return true;
-  if (!canSubmit) return false;
-  fail('REVIEW_UNVERIFIED', 'reviewer reinit has no durable completion');
 }
 
 function aggregateArgs(argv, options) {
@@ -1767,7 +1740,132 @@ function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, r
     : 'aggregate-ready-' + digest([...subject, baseOid]);
 }
 
+const ORDINARY_FLAGS = {
+  create: ['graph-dir', 'phase', 'repo', 'expected-head', 'expected-base'],
+  ready: ['graph-dir', 'phase', 'repo', 'pr', 'head'],
+};
+
+function ordinaryRequested(argv, options) {
+  return ['create', 'ready'].includes(argv[0]) && !argv.includes('--binding')
+    && !effectEnvironment(options).SHIPYARD_EPIC_BINDING;
+}
+
+function ordinaryScope(action, argv, options) {
+  const args = argv.slice(1);
+  const epic = args.shift();
+  const requestedBase = action === 'create' && args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
+  const input = exactFlags(args, ORDINARY_FLAGS[action], { '--graph': 'graph-dir' });
+  if ((input['expected-head'] !== undefined || input['expected-base'] !== undefined)
+      && (!validOid(input['expected-head']) || !validOid(input['expected-base']))) {
+    fail('USAGE', 'aggregate create requires both expected commits when either is provided');
+  }
+  if (!epic || !input['graph-dir'] || input.phase !== undefined && !/^\d+$/.test(input.phase)) {
+    fail('USAGE', 'aggregate PR operations require an epic branch and a graph');
+  }
+  if (action === 'ready' && (!/^[1-9]\d*$/.test(input.pr || '') || !Number.isSafeInteger(Number(input.pr)) || !validOid(input.head))) {
+    fail('USAGE', 'aggregate PR operations require a graph, phase and owner binding, plus the exact PR and head for ready');
+  }
+  const worktree = fs.realpathSync(options.cwd || process.cwd());
+  const graphDir = resolveLaunchGraphDir({ worktree, explicitGraphDir: input['graph-dir'] });
+  const env = effectEnvironment(options);
+  const repo = epicAdmission.repositoryAndRoot(worktree, env);
+  if (!repo.slug) fail('REPO_UNRESOLVED', 'pull request effects require a verified GitHub origin');
+  if (input.repo && input.repo.toLowerCase() !== repo.slug.toLowerCase()) {
+    fail('REPO_UNRESOLVED', 'the aggregate repository differs from the execution origin');
+  }
+  const ctx = { graphDir, env, repo, worktree, options, step: effectStep(worktree, options, env) };
+  const ref = canonicalRef(epic, 'epic branch');
+  const branch = ref.slice('refs/heads/'.length);
+  const graph = readJsonBounded(path.join(graphDir, 'tickets.json'));
+  const slug = repo.slug.toLowerCase();
+  const entries = Object.entries(graph.tickets || {}).filter(([, row]) => row.epic === branch
+    && (!row.repo || row.repo.toLowerCase() === slug));
+  const phases = new Set(entries.map(([, row]) => phaseNumber(row.phase)));
+  if (phases.size !== 1 || input.phase !== undefined && !phases.has(phaseNumber(input.phase))) {
+    fail('EFFECT_HELD', 'the epic branch is not an epic of this graph');
+  }
+  const [phase] = phases;
+  ctx.phase = phase;
+  const rows = entries.map(([, row]) => row);
+  const members = entries.map(([ticket]) => ({ ticket }));
+  const meta = Object.entries(graph.epics || {}).find(([key, value]) => Number(key) === phase && value?.branch === branch)?.[1] || null;
+  const foreign = rows.every(row => row.repo != null);
+  const projectRoot = path.resolve(graphDir, '..', '..');
+  const controller = createRunController();
+  const view = controller.readEpic(bindEpic({ graphDir, phase }));
+  const integration = resolveIntegrationBranch({ projectRoot, repo: foreign ? repo.slug : null,
+    exec: (_file, ghArgs) => ctx.step('gh', ['repo', 'view', repo.slug, ...ghArgs.slice(ghArgs.indexOf('--json'))]) });
+  const target = bindEffectTarget({ worktree, branch, relatedBranches: [integration] });
+  // @security: an unbound effect is allowed only when no epic record and no protection covers the target.
+  if (view.mode !== 'legacy' || view.restart || view.owner !== null
+      || controller.lookupProtectedTarget(target, { includeOutstanding: true }).status !== 'legacy') {
+    fail('EPIC_OWNER_REQUIRED', 'the effect requires a current epic binding');
+  }
+  if (requestedBase && canonicalRef(requestedBase, 'integration base') !== canonicalRef(integration, 'integration base')) {
+    fail('EFFECT_HELD', 'the requested base differs from the canonical integration branch');
+  }
+  const base = integration;
+  const head = exactRemoteRef(ctx.step, branch), baseOid = exactRemoteRef(ctx.step, base);
+  if (!head || !baseOid) fail('REF_UNVERIFIED', 'origin has no verified aggregate head and integration base');
+  if (input['expected-head'] !== undefined && (input['expected-head'] !== head || input['expected-base'] !== baseOid)) {
+    fail('REF_UNVERIFIED', 'the aggregate source or integration base differs from the expected commits');
+  }
+  const details = { repo: repo.slug, repository: repo.repository, common: repo.common, branch, ref,
+    base, baseRef: canonicalRef(base, 'integration base'), head, baseOid,
+    marker: `<!-- integration-publication:${crypto.randomUUID()} -->` };
+  return { ctx, input, branch, ref, base, head, baseOid, rows, members, meta, foreign, projectRoot, details };
+}
+
+function ordinaryReady({ ctx, input, base, head, foreign, details }) {
+  const { step, repo, worktree, env } = ctx;
+  const ready = number => ({ pr: number, draft: false, head, base, state: 'ready' });
+  if (input.head !== details.head) fail('REF_UNVERIFIED', 'ready requires the current aggregate head');
+  const pr = aggregateRevision(ctx, details, Number(input.pr));
+  if (!pr) fail('PR_UNVERIFIED', 'aggregate ready requires one verified aggregate pull request');
+  if (!pr.draft) return ready(pr.number);
+  aggregateReview(ctx, { foreign, base }, pr);
+  const reviewed = aggregateRevision(ctx, details, pr.number);
+  if (!reviewed?.draft) fail('PR_UNVERIFIED', 'the aggregate pull request changed state during the review check');
+  verifyAggregateSubmission({ worktree, repo, details, pr: pr.number, draft: true }, step, env);
+  step('gh', ['pr', 'ready', String(pr.number), '--repo', repo.slug]);
+  let after = null;
+  try { after = aggregateRevision(ctx, details, pr.number); } catch { after = null; }
+  if (!after || after.head.sha !== details.head || after.base.sha !== details.baseOid) {
+    step('gh', ['pr', 'ready', String(pr.number), '--undo', '--repo', repo.slug]);
+    fail('EFFECT_HELD', 'aggregate readiness changed revision and the PR was returned to draft');
+  }
+  if (after.draft) fail('PR_UNVERIFIED', 'the ready operation has no verified live result');
+  return ready(pr.number);
+}
+
+async function ordinaryAggregate(argv, options) {
+  const scope = ordinaryScope(argv[0], argv, options);
+  if (argv[0] === 'ready') return ordinaryReady(scope);
+  const { ctx, branch, base, head, baseOid, rows, members, meta, projectRoot, details } = scope;
+  const { step, repo, worktree, env } = ctx;
+  const print = (pr, state) => ({ pr: pr?.number || null, draft: pr?.draft ?? null, head, base, state });
+  const existing = aggregateRevision(ctx, details, null);
+  if (existing) return print(existing, 'open');
+  const comparison = effectJson(step, ['api', `repos/${repo.slug}/compare/${baseOid}...${head}`]);
+  if (!Number.isSafeInteger(comparison?.ahead_by) || comparison.ahead_by < 0 || comparison.base_commit?.sha !== baseOid) {
+    fail('REF_UNVERIFIED', 'the aggregate diff could not be verified');
+  }
+  if (comparison.ahead_by === 0) return print(null, 'no-diff');
+  const body = aggregateTitleBody({ ctx, branch, base, projectRoot, rows, members, meta }, details);
+  try {
+    verifyAggregateSubmission({ worktree, repo, details, pr: null, create: true }, step, env);
+    step('gh', ['pr', 'create', '--repo', repo.slug, '--base', base, '--head', branch, '--draft',
+      '--title', body.title, '--body-file', body.file]);
+  } finally { fs.rmSync(body.directory, { recursive: true, force: true }); }
+  const pr = aggregateRevision(ctx, details, null);
+  if (!pr || !pr.draft || (pr.body || '').split('\n').filter(line => line === details.marker).length !== 1) {
+    fail('PR_UNVERIFIED', 'aggregate creation has no verified live result');
+  }
+  return print(pr, 'open');
+}
+
 async function aggregatePr(argv, options = {}) {
+  if (ordinaryRequested(argv, options)) return ordinaryAggregate(argv, options);
   const input = aggregateArgs(argv, options);
   const { ctx, action, branch, ref, base, recheckGraph } = input;
   const { controller, owner, step, repo, worktree } = ctx;
@@ -2812,14 +2910,9 @@ function buildPhaseArchitectureRequest(args, options) {
   const live = requireArchitectureTarget({ ...input, row, branch, stateRow: {} }, args, options);
   const flow = require('./phase-code-review.cjs');
   const match = flow.matchEpicPullRequest({ graph: input.graph, state, live, repo, phase: args.phase });
-  if (args.role === 'code-review' && match.kind !== 'epic') buildFail('--pr', flow.refusalText(match.kind,
+  if ((args.role === 'code-review' || args.role === 'arch-review') && match.kind !== 'epic') buildFail('--pr', flow.refusalText(match.kind,
     match.reason || 'this PR is a ticket PR; the phase code review applies only to the phase epic PR',
     { config_path: path.join(input.projectRoot, '.planning/config.json') }));
-  if (args.role === 'arch-review') {
-    const gate = flow.evaluateGate({ phase: args.phase, pr: args.pr, worktree: input.worktree,
-      graphDir: input.graphDir, repo, live }, options);
-    if (!gate.ok) buildFail('--pr', gate.message, gate.state === 'limit' ? 'CODE_REVIEW_ROUND_LIMIT' : undefined);
-  }
   const binding = require('./architecture-target.cjs').phaseBinding({ graph: input.graph, state,
     phase: args.phase, repository, repo, branch: match.branch || branch, pr: args.pr, head: live.headRefOid, base: live.baseRefOid });
   require('./architecture-target.cjs').parseSubject('architecture-review', binding.subject);

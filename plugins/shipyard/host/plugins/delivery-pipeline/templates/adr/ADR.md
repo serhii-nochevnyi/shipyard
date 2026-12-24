@@ -15,7 +15,7 @@
 
 ## Decision
 
-- <one locked decision, as an affirmative statement>
+- R-1 <one locked decision, as an affirmative statement>
 
 ## Consequences
 
