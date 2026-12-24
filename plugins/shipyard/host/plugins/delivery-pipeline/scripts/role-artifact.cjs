@@ -2957,7 +2957,10 @@ function codeReviewManifestFields(source) {
 function codeReviewPlanningContext(packet) {
   const context = packet.role_context;
   const paths = [...new Set(context.ticket_set.map(item => item.row?.plan))];
-  if (!Array.isArray(packet.required_refs) || paths.length !== packet.required_refs.length
+  const adr = new Set(Array.isArray(context.adr_refs) ? context.adr_refs.map(ref => ref?.path) : []);
+  if (!Array.isArray(packet.required_refs)
+      || new Set(packet.required_refs.map(ref => ref.path)).size !== packet.required_refs.length
+      || packet.required_refs.some(ref => !paths.includes(ref.path) && !adr.has(ref.path))
       || paths.some(file => typeof file !== 'string' || !packet.required_refs.some(ref => ref.path === file)))
     fail('REVIEW_NATIVE_INVALID', 'original complete code-review planning inventory differs');
   return { planning_reference: context.planning_reference, selected_refs: paths.map(file => {
@@ -3621,9 +3624,14 @@ function completeFinding(finding, index, role) {
         + '{title, scope, files, depends_on}');
     }
   }
-  if (finding.fix_ticket !== undefined && type !== 'fix-ticket' && type !== 'fix') {
-    fail('INVALID_RESULT', `${role} finding ${index}.fix_ticket is only valid on a fix-ticket finding; `
-      + 'remedy: set type to fix-ticket or drop fix_ticket');
+  if (role === 'arch-review' && type === 'adr-outdated' && finding.fix_ticket !== undefined) {
+    fail('INVALID_RESULT', `${role} finding ${index}.fix_ticket is not valid on an adr-outdated finding; `
+      + 'remedy: an outdated decision needs a human, so drop fix_ticket');
+  }
+  const archViolation = role === 'arch-review' && type === 'violation';
+  if (finding.fix_ticket !== undefined && type !== 'fix-ticket' && type !== 'fix' && !archViolation) {
+    fail('INVALID_RESULT', `${role} finding ${index}.fix_ticket is only valid on a fix-ticket finding `
+      + '(or an architecture violation); remedy: set type to fix-ticket or drop fix_ticket');
   }
 
   if (role === 'arch-review') {
@@ -3636,6 +3644,7 @@ function completeFinding(finding, index, role) {
       findingText(finding, ['remediation', 'minimal_remediation'], `${role} finding ${index}.remediation`);
       findingText(finding, ['summary', 'reason'], `${role} finding ${index}.summary`);
       if (!file) fail('INCOMPLETE_FINDING', `${role} finding ${index}.file is required`);
+      if (finding.fix_ticket !== undefined) validateFixTicket(finding, index, role);
     } else if (type === 'adr-outdated') {
       findingText(finding, ['adr', 'adr_id'], `${role} finding ${index}.adr`);
       findingText(finding, ['decision', 'section', 'adr_section'], `${role} finding ${index}.decision`);
@@ -5191,6 +5200,7 @@ function cli(argv) {
 
 module.exports = Object.freeze(Object.assign(Object.create(null), {
   withoutHostTicketSet,
+  codeReviewPlanningContext,
   ROLE_ARTIFACT_SCHEMA,
   ENVELOPE_SCHEMA,
   ENVELOPE_MAX_BYTES,

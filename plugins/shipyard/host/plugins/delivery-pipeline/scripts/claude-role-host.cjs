@@ -41,8 +41,6 @@ const CODE_REVIEW_PACKET_TOKENS = 262144;
 const PR_SENTINEL_PACKET_TOKENS = 40000;
 const ROLES = Object.freeze(['arch-review', 'integrator', 'pr-sentinel', 'code-review']);
 const BACKLOG_EXCLUDED_STATUSES = new Set(['verified_closed', 'deferred', 'superseded']);
-const ADR_ID_RE = /\bADR-(\d{3})\b/g;
-const ADR_COMPANION_SUFFIX_RE = /^[A-Z][A-Z0-9-]*\.md$/;
 const ADR_SUPERSEDED_STATUS_RE = /^\s*(?:[-*]\s+)?(?:\*\*)?Status(?:\*\*)?\s*:(?:\*\*)?\s*superseded\b/im;
 const DECISIONS_PATH_RE = /\.planning\/investigations\/[A-Za-z0-9._/-]+\/DECISIONS\.md/g;
 const HEX64_RE = /^[a-f0-9]{64}$/i;
@@ -311,43 +309,15 @@ function parsePlan(plan) {
   return { acceptance: planAcceptanceCriteria(plan), verification: planSection(plan, 'Verification commands') };
 }
 
-function architectureFileId(name) {
-  const match = /^ADR-(\d{3})-/.exec(name);
-  return match ? `ADR-${match[1]}` : null;
-}
-
 function architectureRefs(worktree, plans, complete = false) {
   const directory = path.join(worktree, '.planning', 'architecture');
   let names;
   try { names = fs.readdirSync(directory).filter((name) => name.endsWith('.md')).sort(); } catch { reject('architecture corpus is unavailable'); }
   if (!names.length) reject('architecture corpus has no Markdown records');
 
-  const referencedIds = new Set();
-  const namedFiles = new Set();
-  for (const plan of plans) {
-    for (const match of plan.content.matchAll(ADR_ID_RE)) referencedIds.add(`ADR-${match[1]}`);
-    for (const name of names) if (plan.content.includes(`.planning/architecture/${name}`)) namedFiles.add(name);
-  }
-
-  if (complete) for (const name of names) namedFiles.add(name);
-  const decisionRecordFor = new Map();
-  for (const name of names) {
-    const match = /^ADR-(\d{3})-(.+)\.md$/.exec(name);
-    if (!match || ADR_COMPANION_SUFFIX_RE.test(`${match[2]}.md`)) continue;
-    const id = `ADR-${match[1]}`;
-    if (!decisionRecordFor.has(id)) decisionRecordFor.set(id, name);
-  }
-
-  const unresolved = [];
-  const candidates = new Map();
-  for (const id of [...referencedIds].sort()) {
-    const name = decisionRecordFor.get(id);
-    if (!name) { unresolved.push(id); continue; }
-    if (!candidates.has(name)) candidates.set(name, id);
-  }
-  for (const name of [...namedFiles].sort()) {
-    if (!candidates.has(name)) candidates.set(name, architectureFileId(name));
-  }
+  const { candidates: named, unresolved } = require('./adr-ingest.cjs')
+    .namedAdrs(plans.map((plan) => plan.content), names, { all: complete });
+  const candidates = new Map(named.map((item) => [item.name, item.id]));
 
   let total = 0;
   const excluded = [];
@@ -380,6 +350,18 @@ function architectureRefs(worktree, plans, complete = false) {
 
   refs.sort((a, b) => a.path.localeCompare(b.path));
   return { refs, excluded, unresolved };
+}
+
+function codeReviewArchitecture(root, plans) {
+  const { decisionLabels } = require('./adr-ingest.cjs');
+  const { refs, excluded, unresolved } = architectureRefs(root, plans);
+  const labels = {};
+  for (const ref of refs) {
+    if (!ref.id) continue;
+    const merged = labels[ref.id] || (labels[ref.id] = []);
+    for (const label of decisionLabels(fileText(root, ref.path))) if (!merged.includes(label)) merged.push(label);
+  }
+  return { refs, excluded, unresolved, labels };
 }
 
 function selectedBacklogIds(worktree, plans) {
@@ -635,8 +617,9 @@ function prepareCodeReview(options, request, canonical, graph, rows) {
     const content = fileText(canonical.projectRoot, row.plan);
     return { id, path: row.plan, content, ...parsePlan(content) };
   });
+  const architecture = codeReviewArchitecture(canonical.projectRoot, plans);
   const sources = { plans, files: [...new Set(rows.flatMap(({ row }) => row.files))].sort(),
-    requiredRefs: [], architecture: { refs: [], excluded: [], unresolved: [] } };
+    requiredRefs: architecture.refs.map((ref) => ref.path), architecture };
   const reference = loadClaudeReferenceContent('code-review');
   const changeMetadata = changeInventory(options, canonical.worktree, range);
   const groups = core.pathGroups(changeMetadata.changes, options.partBudget ?? core.PART_BUDGET.claude);
@@ -654,6 +637,10 @@ function prepareCodeReview(options, request, canonical, graph, rows) {
     roleContext.reference_digest = referenceDigest(reference);
     roleContext.ticket_set_digest = binding.membership;
     roleContext.phase_repo = binding.repo;
+    roleContext.adr_refs = architecture.refs;
+    roleContext.adr_excluded = architecture.excluded;
+    roleContext.adr_unresolved = architecture.unresolved;
+    roleContext.adr_labels = architecture.labels;
     const packet = buildPacket(canonical, 'code-review', binding.subject, sources, plans[0], roleContext);
     return { packet, prompt: makePrompt('code-review', binding.subject, packet, reference, false, refusal), part };
   };
@@ -1945,6 +1932,8 @@ function runClaudeRoleCli(argv = process.argv.slice(2), output = process.stdout,
 
 module.exports = Object.freeze({
   consumeEpicAdmission,
+  architectureRefs,
+  codeReviewArchitecture,
   DIFF_MAX_BYTES,
   RESULT_MAX_BYTES,
   ARCH_REVIEW_PACKET_TOKENS,
