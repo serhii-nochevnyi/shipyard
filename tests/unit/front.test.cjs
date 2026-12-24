@@ -6,7 +6,7 @@
 
 const path = require('path');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
-const { computeFront, formatFront, ciEstimates, needsHuman, checkpointParentOf, epicKey, AGENT_CARDINALITY } = require(path.join(
+const { computeFront, formatFront, ciEstimates, needsHuman, checkpointParentOf, epicKey, AGENT_CARDINALITY, ownedWithinScope } = require(path.join(
   __dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'
 ));
 
@@ -3164,6 +3164,92 @@ test('two red tickets and one repair: the repair is work, the red ones wait on i
 
   const stale = computeFront(tickets, state, { maxConcurrentAgents: 4, sharedCauses: { A: { ...causes.A, head: h('z') } } });
   assert.ok(stale.actionable.fix.includes('A'), 'a hold on another head is ignored');
+});
+
+suite('front — a run scope narrows the ordinary board');
+
+test('ownedWithinScope leaves an absent or empty scope alone and intersects a protected list', () => {
+  assert.strictEqual(ownedWithinScope(undefined, undefined), undefined);
+  assert.strictEqual(ownedWithinScope(undefined, null), undefined);
+  assert.strictEqual(ownedWithinScope(undefined, []), undefined);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B'], []), ['A', 'B']);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B'], null), ['A', 'B']);
+  const scope = ['B', 'C'];
+  const copy = ownedWithinScope(undefined, scope);
+  assert.deepStrictEqual(copy, ['B', 'C']);
+  assert.notStrictEqual(copy, scope);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B', 'D'], ['D', 'B', 'C']), ['B', 'D']);
+});
+
+test('a scope removes a ticket outside it from every bucket and from the count', () => {
+  const tickets = { 'T-01-01': {}, 'T-01-02': {} };
+  const state = {
+    'T-01-01': { status: 'pending', ready: true },
+    'T-01-02': { status: 'pending', ready: true },
+  };
+  const scoped = computeFront(tickets, state, { ownedTickets: ownedWithinScope(undefined, ['T-01-01']) });
+  assert.deepStrictEqual(scoped.actionable.execute, ['T-01-01']);
+  assert.strictEqual(scoped.actionable_count, 1);
+  assert.ok(!JSON.stringify([scoped.actionable, scoped.waiting, scoped.parked]).includes('T-01-02'));
+  const plain = computeFront(tickets, state, {});
+  assert.deepStrictEqual(plain.actionable.execute, ['T-01-01', 'T-01-02']);
+});
+
+suite('front — the standalone CLI honours --scope');
+
+function scopeCli() {
+  const fs = require('fs');
+  const os = require('os');
+  const { spawnSync } = require('child_process');
+  const script = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-front-scope-'));
+  const graph = path.join(dir, '.planning', 'graph');
+  fs.mkdirSync(graph, { recursive: true });
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: { 'T-01-01': {}, 'T-01-02': {} } }));
+  fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({
+    'T-01-01': { status: 'pending', ready: true, branch: 'ticket/T-01-01-x' },
+    'T-01-02': { status: 'pending', ready: true, branch: 'ticket/T-01-02-y' },
+  }));
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/^SHIPYARD_/.test(key)) delete env[key];
+  const cli = (args = [], extra = {}) => spawnSync(process.execPath, [script, ...args], {
+    cwd: dir, encoding: 'utf8', env: { ...env, ...extra },
+  });
+  return { dir, cli, fs };
+}
+
+test('--scope prints only the run board and carries scope_by_run in --json', () => {
+  const { dir, cli, fs } = scopeCli();
+  try {
+    const scoped = cli(['--json', '--scope', 'T-01-01']);
+    assert.strictEqual(scoped.status, 0, scoped.stderr);
+    const board = JSON.parse(scoped.stdout);
+    assert.deepStrictEqual(board.actionable.execute, ['T-01-01']);
+    assert.deepStrictEqual(board.scope_by_run, ['T-01-01']);
+    const text = cli(['--scope', 'T-01-01']);
+    assert.ok(!text.stdout.includes('T-01-02'), text.stdout);
+    const plain = cli(['--json']);
+    assert.deepStrictEqual(JSON.parse(plain.stdout).actionable.execute, ['T-01-01', 'T-01-02']);
+    assert.ok(!('scope_by_run' in JSON.parse(plain.stdout)));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('--scope is refused when empty, unknown, or combined with a binding or a run id', () => {
+  const { dir, cli, fs } = scopeCli();
+  try {
+    const cases = [
+      [['--scope', ''], {}],
+      [['--scope', 'T-01-99'], {}],
+      [['--scope', 'T-01-01', '--epic-binding', '{}'], {}],
+      [['--scope', 'T-01-01', '--run-id', 'x'], {}],
+      [['--scope', 'T-01-01'], { SHIPYARD_EPIC_BINDING: '{}' }],
+    ];
+    for (const [args, env] of cases) {
+      const result = cli(args, env);
+      assert.strictEqual(result.status, 1, args.join(' '));
+      assert.ok(/--scope/.test(result.stderr), result.stderr);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 done();

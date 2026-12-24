@@ -246,7 +246,7 @@ test('rounds two and three admit their exact sealed archives and fourth refuses 
   const f = fixture();
   try {
     for (let n = 1; n <= 3; n++) {
-      const r = review(f, raw => { raw.findings = [warning()]; raw.ticket_set = reverseReviewKeys(raw.ticket_set); });
+      const r = review(f, raw => { spendRound(n)(raw); raw.ticket_set = reverseReviewKeys(raw.ticket_set); });
       assert.equal(r.result.result.review_round, n); assert.equal(r.result.result.review_scope, n === 1 ? 'full' : 'delta');
       assert.equal(artifact.authenticatedArchivePins(f.root).length, 3 * n);
       if (n < 3) f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
@@ -281,10 +281,17 @@ function grantExtension(f, overrides) {
   return { operator: record.operator, at: record.created_at, reason: record.reason };
 }
 
+function spendRound(round) {
+  return raw => {
+    raw.findings = round === 1 ? [blocker()] : [];
+    raw.dispositions = round === 1 ? [] : [{ ref: 'P-01', disposition: 'unresolved', justification: 'The failure still reproduces.' }];
+  };
+}
+
 function sealThreeRounds(f) {
   for (let n = 1; n <= 3; n++) {
     if (n > 1) f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
-    const r = review(f);
+    const r = review(f, spendRound(n));
     const manifest = JSON.parse(fs.readFileSync(r.result.artifact.ref));
     for (const value of [r.value.prepared.packet.role_context, r.result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
   }
@@ -297,7 +304,7 @@ test('code-review extended round seals the operator record for rounds 4 and 5 an
     for (const [round, operator] of [[4, 'Ada'], [5, 'Grace']]) {
       f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
       const extension = grantExtension(f, { operator, reason: `pass ${round}` });
-      const r = review(f);
+      const r = review(f, spendRound(round));
       assert.equal(r.value.prepared.packet.role_context.review_round, round);
       assert.deepEqual(r.value.prepared.packet.role_context.review_extension, extension);
       assert.deepEqual(r.result.result.review_extension, extension);
@@ -322,7 +329,7 @@ test('code-review extended round refuses a reviewer-supplied review_extension, n
     f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
     const extension = grantExtension(f);
     for (const value of [...supplied, extension]) refuse(value);
-    assert.deepEqual(review(f).result.result.review_extension, extension);
+    assert.deepEqual(review(f, spendRound(4)).result.result.review_extension, extension);
   } finally { f.cleanup(); }
 });
 
@@ -343,7 +350,8 @@ test('code-review extended round pins that a record removed after prepare makes 
     f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
     grantExtension(f);
     const store = path.join(home, '.local/state/shipyard/code-review-publications');
-    assert.throws(() => review(f, () => {
+    assert.throws(() => review(f, raw => {
+      spendRound(4)(raw);
       for (const dir of fs.readdirSync(store)) fs.rmSync(path.join(store, dir, `${f.pr.number}.extensions.json`));
     }), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
     assert.equal(artifact.authenticatedArchivePins(f.root).length, 9);
@@ -1256,7 +1264,7 @@ test('coverage integration base rewind',()=>{
  }finally{f.cleanup();}
 });
 
-test('expanded material preserves own-head disagreement and twin identities in both preparations and spends the cap', () => {
+test('expanded material preserves own-head disagreement and twin identities in both preparations and spends only the needs-fix round', () => {
   const f = r5setup('coverage-twin');
   try {
     const initialBase = f.pr.baseRefOid;
@@ -1318,9 +1326,8 @@ test('expanded material preserves own-head disagreement and twin identities in b
     review(f);
     assert.equal(f.status().rounds_used, 3); assert.equal(f.gate().ok, true);
     move(initialBase);
-    assert.equal(f.current(), null); assert.equal(f.status().state, 'limit'); assert.equal(f.gate().ok, false);
-    assert.throws(() => f.prepare(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
-    assert.throws(() => f.pureClaude(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
+    assert.equal(f.current(), null); assert.equal(f.status().state, 'owed'); assert.equal(f.gate().ok, false);
+    for (const prepared of [f.prepare().prepared, f.pureClaude()]) assert.equal(prepared.round.slot, 2);
     r5archiveUnchanged(f, pins);
   } finally { f.cleanup(); }
 });
@@ -1365,7 +1372,7 @@ for (const kind of ['needs-fix', 'incomplete']) test('D35 Codex public sealer re
       else { raw.review_completeness = 'incomplete'; raw.limitations = ['Unread source']; }
     });
     const core = require(path.join(scripts, 'code-review-core.cjs'));
-    const { evidence_markdown: _markdown, ...normalized } = core.normalizeResult(d.raw, { round: 1, scope: 'full',
+    const { evidence_markdown: _markdown, ...normalized } = core.normalizeResult(d.raw, { round: 1, slot: value.prepared.round.slot, scope: 'full',
       readSource: file => fs.readFileSync(path.join(f.root, file), 'utf8') });
     const { digest: _digest, ...packet } = value.prepared.packet;
     const forged = { ...normalized, verdict: 'pass', findings: [], dispositions: [], blocking_count: 0, finding_count: 0,

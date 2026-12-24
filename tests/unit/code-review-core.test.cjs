@@ -391,7 +391,7 @@ test('coverage and permanent round costs stay independent across expanding and n
 });
 
 test('roundLookup equals the countable verdicts joined with the next round for every history', () => {
-  const verdict = n => ({ head: 'h' + n, sealed_at: '2026-01-0' + n, review_completeness: 'complete',
+  const verdict = n => ({ head: 'h' + n, sealed_at: '2026-01-0' + n, review_completeness: 'complete', verdict: 'needs-fix',
     review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : 'h' + (n - 1), answer_authenticated: true });
   const all = [1, 2, 3].map(verdict), isAncestor = () => true, readRecords = () => [];
   const histories = [];
@@ -401,9 +401,12 @@ test('roundLookup equals the countable verdicts joined with the next round for e
   histories.push({ priorVerdicts: all.slice(0, 2), head: 'current', readRecords, isAncestor: head => head !== 'h2' });
   histories.push({ priorVerdicts: [all[0], { ...all[1], answer_authenticated: false }], head: 'current', isAncestor, readRecords });
   histories.push({ priorVerdicts: [all[0], { ...all[1], answer_authenticated: false }], head: 'current', isAncestor, readRecords, mergeBase: 'm' });
-  for (const history of histories)
-    assert.deepEqual(core.roundLookup(history), { countable: core.countableVerdicts(history), ...core.nextRound(history),
-      limit: 3, extension: null });
+  for (const history of histories) {
+    const countable = core.countableVerdicts(history), next = core.nextRound(history);
+    const budget = core.reviewBudget({ countable, prior: history.priorVerdicts, head: history.head });
+    assert.deepEqual(core.roundLookup(history), { countable, ...next, limit: 3, extension: null,
+      slot: next.state === 'ready' ? budget.spent + 1 : null, spent: budget.spent, budget });
+  }
   assert.equal(core.roundLookup(histories[3]).state, 'limit');
   assert.equal(core.roundLookup(histories[1]).countable.length, 1);
   assert.equal(core.roundLookup(histories.at(-3)).countable.length, 1);
@@ -411,7 +414,7 @@ test('roundLookup equals the countable verdicts joined with the next round for e
 
 test('the limit is the cap plus the valid records, clamped to the ceiling, and consumption comes from the sealed history', () => {
   const heads = ['H1', 'H2', 'H3', 'H4', 'H5', 'H6'], isAncestor = (a, b) => heads.indexOf(a) <= heads.indexOf(b);
-  const verdict = n => ({ head: heads[n - 1], sealed_at: `2026-02-0${n}`, review_completeness: 'complete',
+  const verdict = n => ({ head: heads[n - 1], sealed_at: `2026-02-0${n}`, review_completeness: 'complete', verdict: 'needs-fix',
     review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : heads[n - 2], answer_authenticated: true });
   const rec = (head, extra = {}) => ({ head, base_commit: 'B', operator: 'Ada', created_at: '2026-02-03T12:00:00.000Z', reason: 'why', ...extra });
   const look = (sealed, records, head, baseCommit = 'B') => {
@@ -443,7 +446,7 @@ test('the limit is the cap plus the valid records, clamped to the ceiling, and c
 
 test('an extended round is owed only as a delta with a record for the current head, never as a full review', () => {
   const order = ['B0', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'], isAncestor = (a, b) => order.indexOf(a) <= order.indexOf(b);
-  const verdict = n => ({ head: 'H' + n, sealed_at: '2026-03-0' + n, review_completeness: 'complete', answer_authenticated: true,
+  const verdict = n => ({ head: 'H' + n, sealed_at: '2026-03-0' + n, review_completeness: 'complete', answer_authenticated: true, verdict: 'needs-fix',
     review_scope: n === 1 ? 'full' : 'delta', prior_head: n === 1 ? null : 'H' + (n - 1),
     coverage_range: { from: n === 1 ? 'B0' : 'H' + (n - 1), to: 'H' + n, merge_base: 'B0' } });
   const rec = (head, created_at = '2026-03-03T12:00:00.000Z') => ({ head, base_commit: 'B', operator: 'Ada', created_at, reason: 'why' });
@@ -452,16 +455,19 @@ test('an extended round is owed only as a delta with a record for the current he
   const grant = { operator: 'Ada', at: '2026-03-03T12:00:00.000Z', reason: 'why' };
   const ready = look(3, 'H4', [rec('H4')]);
   assert.deepEqual([ready.state, ready.round, ready.scope, ready.deltaBase, ready.limit], ['ready', 4, 'delta', 'H3', 4]);
-  const { countable, ...refused } = look(3, 'H4', [rec('H4')], 'H4');
+  const { countable, slot, spent, budget, ...refused } = look(3, 'H4', [rec('H4')], 'H4');
   assert.equal(countable.length, 3);
+  assert.deepEqual([slot, spent, budget.lineage], [null, 3, 3]);
   assert.deepEqual(refused, { round: null, state: 'limit', rounds_used: 3, limit: 4, extension: grant, reason: 'no-delta' });
-  const { countable: fifth, ...refusedFifth } = look(4, 'H5', [rec('H4'), rec('H5')], 'H5');
+  const { countable: fifth, slot: fifthSlot, spent: fifthSpent, budget: fifthBudget, ...refusedFifth } = look(4, 'H5', [rec('H4'), rec('H5')], 'H5');
   assert.equal(fifth.length, 4);
+  assert.deepEqual([fifthSlot, fifthSpent, fifthBudget.lineage], [null, 4, 4]);
   assert.deepEqual(refusedFifth, { round: null, state: 'limit', rounds_used: 4, limit: 5, extension: grant, reason: 'no-delta' });
   const early = rec('H3', '2026-03-02T12:00:00.000Z');
   for (const [sealed, head, records, limit] of [[3, 'H4', [early], 4], [4, 'H5', [early, rec('H4', '2026-03-02T12:00:00.000Z')], 5]]) {
-    const { countable: used, ...result } = look(sealed, head, records);
+    const { countable: used, slot: usedSlot, spent: usedSpent, budget: usedBudget, ...result } = look(sealed, head, records);
     assert.equal(used.length, sealed);
+    assert.deepEqual([usedSlot, usedSpent, usedBudget.lineage], [null, sealed, sealed]);
     assert.deepEqual(result, { round: null, state: 'limit', rounds_used: sealed, limit, extension: null, reason: 'no-record' });
   }
   assert.equal(look(3, 'H4', []).reason, 'spent');
@@ -469,6 +475,145 @@ test('an extended round is owed only as a delta with a record for the current he
     'four rounds are spent; no further review can launch',
     'no extension record bound to this head exists; no further review can launch',
     'the extended round must be a delta from the last counted review; the coverage chain does not allow one, so no full review will run']);
+});
+
+test('finalSet is true only for a non-empty set whose every ticket merged', () => {
+  const entry = (id, evidence) => ({ id, row: {}, ...(evidence ? { evidence } : {}) });
+  assert.equal(core.finalSet([]), false);
+  assert.equal(core.finalSet(undefined), false);
+  assert.equal(core.finalSet([entry('T-1', { status: 'merged' }), entry('T-2', { status: 'merged', pr: 7 })]), true);
+  assert.equal(core.finalSet([entry('T-1', { status: 'merged' }), entry('T-2', { status: 'open' })]), false);
+  assert.equal(core.finalSet([entry('T-1', { status: 'merged' }), entry('T-2')]), false);
+  assert.equal(core.finalSet([entry('T-1', {})]), false);
+});
+
+test('the review bounds are named constants beside the unchanged spend limits', () => {
+  assert.deepEqual([core.ROUND_CAP, core.ROUND_CEILING, core.LINEAGE_BOUND, core.PORTION_BOUND, core.FINAL_BOUND, core.INCOMPLETE_BOUND],
+    [3, 5, 32, 24, 8, 2]);
+  assert.deepEqual([1, 2, 3, 4, 5].map(core.repairAllowed), [true, true, false, false, false]);
+});
+
+test('the budget separates lineage, finals, portions, spent rounds and incomplete finals of the head', () => {
+  const entry = (extra = {}) => ({ head: 'H', review_completeness: 'complete', verdict: 'pass', ...extra });
+  const countable = [entry({ verdict: 'needs-fix' }), entry({ review_slot: 1, verdict: 'needs-fix' }),
+    entry({ review_slot: null, verdict: 'needs-fix' }), entry({ review_slot: null }), entry({ review_slot: 2 })];
+  const incomplete = (extra = {}) => entry({ review_completeness: 'incomplete', verdict: 'incomplete', ...extra });
+  const prior = [...countable, incomplete({ review_slot: 3 }), incomplete({ head: 'other', review_slot: 3 }),
+    incomplete({ review_slot: null }), incomplete(), entry({ review_slot: 4 })];
+  assert.deepEqual(core.reviewBudget({ countable, prior, head: 'H' }), { lineage: 5, finals: 3, portions: 2, spent: 2, incompleteOnHead: 2 });
+  assert.deepEqual(core.reviewBudget({ countable: [], head: 'H' }), { lineage: 0, finals: 0, portions: 0, spent: 0, incompleteOnHead: 0 });
+});
+
+test('only a needs-fix final spends a round, so passes lengthen the lineage without spending', () => {
+  const heads = Array.from({ length: 40 }, (_, index) => `H${index + 1}`);
+  const entry = (index, extra = {}) => ({ head: heads[index], sealed_at: `2026-04-01T00:00:${String(index).padStart(2, '0')}Z`,
+    review_completeness: 'complete', review_scope: index === 0 ? 'full' : 'delta', prior_head: index === 0 ? null : heads[index - 1],
+    answer_authenticated: true, verdict: 'pass', ...extra });
+  const history = extras => extras.map((extra, index) => entry(index, extra));
+  const forbidden = () => { throw Error('the record store was read'); };
+  const look = (priorVerdicts, options = {}) => core.roundLookup({ priorVerdicts, head: 'HX', baseCommit: 'B',
+    isAncestor: () => true, readRecords: forbidden, ...options });
+  const fix = { verdict: 'needs-fix' }, pass = {}, portion = { review_slot: null };
+  const grant = { head: 'HX', base_commit: 'B', operator: 'Ada', created_at: '2026-04-02T00:00:00.000Z', reason: 'why' };
+
+  const passes = look(history([pass, pass, pass]));
+  assert.deepEqual([passes.state, passes.round, passes.scope, passes.slot, passes.spent, passes.limit, passes.extension],
+    ['ready', 4, 'delta', 1, 0, 3, null]);
+  assert.deepEqual(passes.budget, { lineage: 3, finals: 3, portions: 0, spent: 0, incompleteOnHead: 0 });
+
+  const two = look(history([fix, fix, pass]));
+  assert.deepEqual([two.state, two.round, two.slot, two.spent], ['ready', 4, 3, 2]);
+
+  const spent = look(history([fix, fix, fix]), { readRecords: () => [] });
+  assert.deepEqual([spent.state, spent.round, spent.reason, spent.slot, spent.spent, spent.rounds_used], ['limit', null, 'spent', null, 3, 3]);
+
+  const extended = look(history([fix, fix, fix]), { readRecords: () => [grant] });
+  assert.deepEqual([extended.state, extended.round, extended.scope, extended.slot, extended.spent, extended.limit], ['ready', 4, 'delta', 4, 3, 4]);
+  assert.deepEqual(extended.extension, { operator: 'Ada', at: grant.created_at, reason: 'why' });
+
+  const mixed = look(history([fix, pass, fix, pass, fix]), { readRecords: () => [] });
+  assert.deepEqual([mixed.state, mixed.reason, mixed.spent, mixed.budget.lineage], ['limit', 'spent', 3, 5]);
+
+  const next = { priorVerdicts: history([pass, pass, pass]), head: 'HX', isAncestor: () => true };
+  assert.equal(core.nextRound(next).state, 'limit');
+  assert.deepEqual(core.nextRound({ ...next, spent: 2 }), { round: 4, state: 'ready', scope: 'delta', rounds_used: 3, priorHead: 'H3', deltaBase: 'H3' });
+  assert.equal(core.nextRound({ ...next, spent: 3 }).reason, 'spent');
+  assert.equal(core.nextRound({ ...next, spent: 0, limit: 3 }).state, 'ready');
+});
+
+test('eight complete finals stop a final lookup before the record store is read', () => {
+  const heads = Array.from({ length: 12 }, (_, index) => `H${index + 1}`);
+  const entry = (index, extra = {}) => ({ head: heads[index], sealed_at: `2026-05-01T00:00:${String(index).padStart(2, '0')}Z`,
+    review_completeness: 'complete', review_scope: index === 0 ? 'full' : 'delta', prior_head: index === 0 ? null : heads[index - 1],
+    answer_authenticated: true, verdict: 'pass', ...extra });
+  const forbidden = () => { throw Error('the record store was read'); };
+  const look = priorVerdicts => core.roundLookup({ priorVerdicts, head: 'HX', baseCommit: 'B', isAncestor: () => true, readRecords: forbidden });
+  const eight = Array.from({ length: 8 }, (_, index) => entry(index, index < 2 ? { verdict: 'needs-fix' } : {}));
+  const { countable, ...ceiling } = look(eight);
+  assert.equal(countable.length, 8);
+  assert.deepEqual(ceiling, { round: null, state: 'limit', rounds_used: 8, reason: 'ceiling', limit: 3, extension: null, slot: null, spent: 2,
+    budget: { lineage: 8, finals: 8, portions: 0, spent: 2, incompleteOnHead: 0 } });
+  const allSpent = look(Array.from({ length: 8 }, (_, index) => entry(index, { verdict: 'needs-fix' })));
+  assert.deepEqual([allSpent.state, allSpent.reason, allSpent.spent], ['limit', 'ceiling', 8]);
+  const seven = look(eight.slice(0, 7));
+  assert.deepEqual([seven.state, seven.round, seven.slot, seven.spent], ['ready', 8, 3, 2]);
+  const portions = Array.from({ length: 8 }, (_, index) => entry(index, { review_slot: null }));
+  assert.equal(look(portions).state, 'ready');
+  assert.equal(look(portions).slot, 1);
+});
+
+test('two incomplete finals of the current head stop a final lookup and one does not', () => {
+  const incomplete = (extra = {}) => ({ head: 'HX', review_completeness: 'incomplete', review_scope: 'full', prior_head: null,
+    answer_authenticated: true, verdict: 'incomplete', sealed_at: '2026-06-01T00:00:00Z', ...extra });
+  const forbidden = () => { throw Error('the record store was read'); };
+  const look = priorVerdicts => core.roundLookup({ priorVerdicts, head: 'HX', baseCommit: 'B', isAncestor: () => true, readRecords: forbidden });
+  const { countable, ...stopped } = look([incomplete({ review_slot: 1 }), incomplete({ review_slot: 2 })]);
+  assert.equal(countable.length, 0);
+  assert.deepEqual(stopped, { round: null, state: 'limit', rounds_used: 0, reason: 'incomplete', limit: 3, extension: null, slot: null, spent: 0,
+    budget: { lineage: 0, finals: 0, portions: 0, spent: 0, incompleteOnHead: 2 } });
+  assert.equal(look([incomplete({ review_slot: 1 }), incomplete()]).reason, 'incomplete');
+  const one = look([incomplete({ review_slot: 1 })]);
+  assert.deepEqual([one.state, one.round, one.slot, one.budget.incompleteOnHead], ['ready', 1, 1, 1]);
+  assert.equal(look([incomplete({ review_slot: 1 }), incomplete({ head: 'HY', review_slot: 2 })]).state, 'ready');
+  assert.equal(look([incomplete({ review_slot: 1 }), incomplete({ review_slot: null })]).state, 'ready');
+});
+
+test('a portion lookup never reads the record store, owns no slot and stops at 24 portions or the lineage bound', () => {
+  const heads = Array.from({ length: 40 }, (_, index) => `H${index + 1}`);
+  const entry = (index, extra = {}) => ({ head: heads[index], sealed_at: `2026-07-01T00:00:${String(index).padStart(2, '0')}Z`,
+    review_completeness: 'complete', review_scope: index === 0 ? 'full' : 'delta', prior_head: index === 0 ? null : heads[index - 1],
+    answer_authenticated: true, verdict: 'pass', ...extra });
+  const history = (count, extra) => Array.from({ length: count }, (_, index) => entry(index, typeof extra === 'function' ? extra(index) : extra));
+  const forbidden = () => { throw Error('the record store was read'); };
+  const look = (priorVerdicts, portion) => core.roundLookup({ priorVerdicts, head: 'HX', baseCommit: 'B', isAncestor: () => true,
+    readRecords: forbidden, portion });
+
+  const spentThree = look(history(3, { verdict: 'needs-fix' }), true);
+  assert.deepEqual([spentThree.state, spentThree.round, spentThree.scope, spentThree.slot, spentThree.extension, spentThree.limit, spentThree.spent],
+    ['ready', 4, 'delta', null, null, 32, 3]);
+  assert.deepEqual(look([], true), { countable: [], round: 1, state: 'ready', scope: 'full', rounds_used: 0, priorHead: null, deltaBase: null,
+    limit: 32, extension: null, slot: null, spent: 0, budget: { lineage: 0, finals: 0, portions: 0, spent: 0, incompleteOnHead: 0 } });
+
+  assert.equal(look(history(23, { review_slot: null }), true).state, 'ready');
+  const full = look(history(24, { review_slot: null }), true);
+  assert.deepEqual([full.state, full.round, full.reason, full.slot, full.rounds_used], ['limit', null, 'portions', null, 24]);
+  assert.equal(look(history(24, { review_slot: null })).state, 'ready');
+  assert.equal(look(history(24, { review_slot: null })).slot, 1);
+
+  const lineage = history(32, index => (index < 8 ? {} : { review_slot: null }));
+  for (const portion of [false, true]) {
+    const refused = look(lineage, portion);
+    assert.deepEqual([refused.state, refused.round, refused.reason, refused.slot, refused.rounds_used], ['limit', null, 'lineage', null, 32], String(portion));
+  }
+  assert.equal(look(lineage.slice(0, 31).map(value => ({ ...value, review_slot: null })), true).reason, 'portions');
+});
+
+test('the limit message names each new refusal and keeps the spent wording', () => {
+  assert.equal(core.limitMessage({ limit: 3, reason: 'ceiling' }), 'eight complete final reviews have run; no further review can launch');
+  assert.equal(core.limitMessage({ limit: 3, reason: 'incomplete' }), 'two reviews of this head were incomplete; no further review can launch');
+  assert.equal(core.limitMessage({ limit: 3, reason: 'portions' }), 'the portion reviews of this epic are used up; no further portion can launch');
+  assert.equal(core.limitMessage({ limit: 3, reason: 'lineage' }), 'the review lineage of this epic is at its bound; no further review can launch');
+  assert.equal(core.limitMessage({ limit: 3, reason: 'spent' }), 'three rounds are spent; no further review can launch');
 });
 
 test('the part budget is one weight bound per runtime', () => {

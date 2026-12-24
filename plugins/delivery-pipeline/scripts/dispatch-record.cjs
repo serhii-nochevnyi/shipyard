@@ -1532,7 +1532,7 @@ function refreshFront(cwd) {
   // Required lazily and ON PURPOSE: front.cjs requires THIS file at load time for
   // `dispatchWhy`, so a top-level require here would hand it a half-built module.
   // By the time this function runs, both are fully loaded.
-  const { computeFront, ciEstimates } = require(path.join(__dirname, 'front.cjs'));
+  const { computeFront, ciEstimates, ownedWithinScope } = require(path.join(__dirname, 'front.cjs'));
   const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
   const { activeParks } = require(path.join(__dirname, 'escalation-record.cjs'));
   const { config, valid, error } = loadConfig(cwd);
@@ -1566,7 +1566,11 @@ function refreshFront(cwd) {
         return null; // no board here yet — state-sync writes the first one
       }
       if (!previous || typeof previous !== 'object' || !state || typeof state !== 'object') return null;
+      const scope = Array.isArray(previous.scope_by_run) && previous.scope_by_run.length
+        && previous.scope_by_run.every(id => typeof id === 'string') ? previous.scope_by_run : null;
+      const scopedOwned = ownedWithinScope(undefined, scope);
       const front = computeFront(tickets, state, {
+        ...(scopedOwned ? { ownedTickets: scopedOwned } : {}),
         parked: previous.parked_by_run || [],
         autoMerge: valid && previous.auto_merge === 'epic',
         configInvalid: !valid,
@@ -1584,6 +1588,7 @@ function refreshFront(cwd) {
       writeAtomic(frontFile, JSON.stringify({
         generated_at: previous.generated_at,
         parked_by_run: previous.parked_by_run || [],
+        ...(scope ? { scope_by_run: scope } : {}),
         auto_merge: valid ? (previous.auto_merge || 'off') : 'off',
         dispatches_applied_at: new Date().toISOString(),
         ...front,
