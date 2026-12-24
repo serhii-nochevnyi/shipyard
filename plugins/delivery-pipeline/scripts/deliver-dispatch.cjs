@@ -7,7 +7,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 
-const { computeFront } = require('./front.cjs');
+const { computeFront, noCiHold, NO_CI_WHY } = require('./front.cjs');
+const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require('./check-state.cjs');
 const { resolveGraphDir, resolveBaseRef, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
 const { ensureDependencies } = require('./worktree-deps.cjs');
@@ -1714,6 +1715,42 @@ function aggregateTitleBody({ ctx, branch, base, projectRoot, rows, members, met
   }
 }
 
+function aggregateChecks(ctx, pr) {
+  const argv = ['pr', 'checks', String(pr.number), '--repo', ctx.repo.slug, '--json', CHECK_FIELDS];
+  const text = value => value == null ? '' : String(value);
+  let answer;
+  // @invariant: the rows gh pr checks prints are the answer; its non-zero exit on red or pending is not.
+  try {
+    const stdout = (ctx.options.run || ctx.options.read || execStep)('gh', argv, ctx.worktree, ctx.env);
+    answer = { stdout: text(stdout), stderr: '', status: 0 };
+  } catch (error) {
+    answer = { stdout: text(error.stdout), stderr: text(error.stderr), status: error.status ?? null,
+      ...(error.status == null && { error }) };
+  }
+  let rows = null;
+  try {
+    const parsed = JSON.parse(answer.stdout);
+    if (Array.isArray(parsed)) rows = parsed;
+  } catch { rows = null; }
+  const checks = classify(withoutPdfReview(rows));
+  if (checks.unavailable) {
+    fail('CI_UNVERIFIED', `aggregate ready: the epic checks cannot be read (${unavailableNote(answer)})`);
+  }
+  if (checks.failing > 0) {
+    fail('CI_UNVERIFIED', `aggregate ready: the epic pull request has ${checks.failing} failing check(s)`);
+  }
+  if (checks.cancelled > 0) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${checks.cancelled} check run(s) of the epic pull request were cancelled`);
+  }
+  if (!isGreen(checks)) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${checks.pending} check(s) of the epic pull request are still running`);
+  }
+  if (noCiHold(checks, { autoMerge: true,
+    mergeWithoutCi: () => pipelineConfig.loadConfig(path.resolve(ctx.graphDir, '..', '..')).config.merge_without_ci })) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${NO_CI_WHY}`);
+  }
+}
+
 function aggregateReview(ctx, input, pr) {
   const live = { number: pr.number, state: 'OPEN', headRefName: pr.head.ref, headRefOid: pr.head.sha,
     baseRefName: pr.base.ref, baseRefOid: pr.base.sha };
@@ -1737,6 +1774,7 @@ function aggregateReview(ctx, input, pr) {
       || verdict.head !== live.headRefOid || verdict.base_commit !== live.baseRefOid || verdict.pr !== pr.number) {
     fail('REVIEW_UNVERIFIED', 'aggregate ready requires current phase code and architecture review evidence');
   }
+  aggregateChecks(ctx, pr);
 }
 
 function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, readEffect) {
