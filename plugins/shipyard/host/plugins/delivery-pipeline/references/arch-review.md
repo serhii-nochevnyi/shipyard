@@ -37,9 +37,6 @@ re-owes review; verdict carry is refused even for an identical tree. Retargeting
 into the integration branch adds this gate; retargeting into the epic removes it.
 Resumed delivery derives the policy again from the current live target. Ticket
 completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
@@ -48,9 +45,7 @@ bootstrap, marketplace installation or a second delivery orchestrator. Fresh
 top-level router entry retains its normal bootstrap.
 
 
-For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. CodeRabbit
-and Copilot do not know this project's ADRs — you are the only reviewer that
-checks against them.
+For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. No other reviewer checks against this project's ADRs; you are the only one.
 
 ## Verification contract
 
@@ -147,6 +142,7 @@ Neither the declarations nor an empty finding list prove source consumption.
    the claim's file and line and write `missing command: <the narrowest command
    that would prove the claim>`; a general assertion that something was tested
    is not evidence.
+5. Check for an untraced mechanism. A new module, state file, command, config key or contract that the diff adds and that no requirement and no ADR decision names is a blocker: report it as a `violation` finding with `blocking: true` and `rule: "untraced-mechanism"`, citing in `adr` and `section` the decision list the diff exceeds, and in `hunk` the file:line that adds it. A requirement counts as naming it when the ticket's acceptance header or a selected ADR decision states it. Any other remark about complexity (an abstraction with one caller, a layer that only forwards, a helper that repeats a standard-library call) is an `informational` finding with `blocking: false`.
 
 ## Output (final message, structured)
 - `verdict: conform | violation | adr-outdated`

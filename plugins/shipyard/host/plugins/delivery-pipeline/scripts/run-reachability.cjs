@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { parse, owns, literalPrefix, segMatch, GRAMMAR } = require('./path-owner.cjs');
+const { declaredFiles: ticketDeclaredFiles } = require('./graph-dir.cjs');
 
 const SCHEMA = 'shipyard.run-reachability.v1';
 const VERSION = 1;
@@ -364,7 +365,13 @@ function cli(argv = process.argv.slice(2)) {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     const row = raw.tickets && raw.tickets[ticket];
     if (!row) throw reachabilityError('TICKET_UNKNOWN', `ticket ${ticket} is not in the graph`, { ticket });
-    declared = Array.isArray(row.files) ? row.files : declared;
+    if (Array.isArray(row.files)) {
+      try {
+        declared = ticketDeclaredFiles(row, ticket, graphDir);
+      } catch (e) {
+        throw reachabilityError('GRAPH_UNAVAILABLE', e.message, { graphDir });
+      }
+    }
   }
   const { result, exitCode } = prove({
     repo,

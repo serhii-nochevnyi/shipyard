@@ -92,6 +92,7 @@ const { dispatchWhy, activeDispatches, agentIdOf } = require('./dispatch-record.
 // round, on a real phase.
 const {
   movingParentOf, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy,
+  causeHoldOf, causeHoldWhy,
 } = require('./parent-moving.cjs');
 // The trailer's classification comes from its own module — the board and the
 // guard (sentinel.cjs) must never disagree about whether a verdict counts.
@@ -148,11 +149,10 @@ function needsHuman(ticket, row) {
     const s = row || {};
     const author = String((s.author && s.author.login) || s.author || '').toLowerCase();
     const approved = Array.isArray(s.approved_reviews) ? s.approved_reviews : [];
-    const { effectiveBotPolicy, isHumanHeadApproval } = require('./reviewers.cjs');
-    const bots = effectiveBotPolicy(s.repo, s.reviewer_bots);
+    const { isHumanHeadApproval } = require('./reviewers.cjs');
     // @contract: only a positively human, current-head review answers a review checkpoint.
     return !Boolean(author && s.head_sha && s.review_decision === 'APPROVED' && s.review_fresh === true
-      && approved.some((r) => isHumanHeadApproval(r, s.head_sha, author, bots)));
+      && approved.some((r) => isHumanHeadApproval(r, s.head_sha, author)));
   }
   return t.preauthorized !== true;
 }
@@ -534,6 +534,7 @@ function computeFront(tickets, state, opts = {}) {
     id, ((state[id] || {}).pr_base || (state[id] || {}).base || null), { tickets, state }
   );
   const diamondHold = (id) => diamondHoldOf(id, { tickets, state });
+  const causeHold = (id) => causeHoldOf(id, { tickets, state, parked: parkedForParent, causes: opts.sharedCauses });
 
   const actionable = { execute: [], publish: [], fix: [], finalize: [], merge: [] };
   const waiting = { ci: [], dispatched: [], parent: [], merge_human: [], human: [] };
@@ -641,7 +642,12 @@ function computeFront(tickets, state, opts = {}) {
       // because a reading that never happened has all-zero tallies and the
       // arithmetic this line used to spell out therefore said green about it.
       const green = isGreen(c);
-      if ((c.failing || 0) > 0) {
+      const heldBy = (c.failing || 0) > 0 ? causeHold(id) : null;
+      if (heldBy) {
+        waiting.parent.push(id);
+        parentOf[id] = heldBy.repair;
+        why[id] = causeHoldWhy(heldBy, state, id);
+      } else if ((c.failing || 0) > 0) {
         actionable.fix.push(id);
         why[id] = `PR #${s.pr}: ${c.failing} failing check(s)`;
       } else if (baseMoved(s)) {
@@ -2008,7 +2014,8 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
     }
     const front = computeFront(projection.tickets, legacy ? facts.state : state, { ...scheduling,
       ...(legacy ? { dispatched: activeDispatches(root, facts.state) } : schedulingOverrides),
-      parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors });
+      parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors,
+      sharedCauses: sharedCausesOf(graphDir, projection.tickets) });
     const targetKeys = new Set(record.targets.map(target => digest(target)));
     const pendingReruns = Object.entries(shared.reruns || {}).filter(([, claim]) => claim.status === 'claimed'
       && claim.scope && storeEpicKey(claim.scope) === context.key && authorizedIds.includes(claim.ticket));
@@ -2051,8 +2058,29 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
   }
 }
 
+function sharedCausesOf(graphDir, tickets) {
+  try {
+    return require('./failure-signature.cjs').causeHolds(graphDir, tickets);
+  } catch (e) {
+    process.stderr.write(`front: ci-causes.json is unreadable (${e && e.message}) - no shared-cause hold applies\n`);
+    return {};
+  }
+}
+
+function ownedWithinScope(owned, scope) {
+  if (!Array.isArray(scope) || !scope.length) return owned;
+  if (!Array.isArray(owned)) return [...scope];
+  const wanted = new Set(scope);
+  return owned.filter(id => wanted.has(id));
+}
+
+function parseScope(value) {
+  return [...new Set(String(value || '').split(',').map(s => s.trim()).filter(Boolean))];
+}
+
 module.exports = {
-  computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
+  ownedWithinScope, parseScope,
+  sharedCausesOf, computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
   updateEpicWait, maintainEpicWaitLease, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
   // reads: one key function, so a phase's epic cannot be filed under one name
@@ -2085,6 +2113,15 @@ if (require.main === module) {
   const argv = process.argv.slice(2);
   const value = name => { const at = argv.indexOf(name); return at < 0 ? undefined : argv[at + 1]; };
   const reference = value('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING;
+  const scopeAt = argv.indexOf('--scope');
+  const scope = scopeAt === -1 ? null : parseScope(argv[scopeAt + 1]);
+  if (scope) {
+    if (!scope.length) { process.stderr.write('front: --scope needs at least one ticket id\n'); process.exit(1); }
+    if (reference || argv.includes('--epic-binding') || value('--run-id') || process.env.SHIPYARD_RUN_ID) {
+      process.stderr.write('front: --scope does not combine with an epic binding or a ticket run\n');
+      process.exit(1);
+    }
+  }
   if (reference || argv.includes('--epic-binding')) {
     try {
       if (value('--run-id') || process.env.SHIPYARD_RUN_ID) throw new Error('conflicting ticket-run and epic bindings');
@@ -2196,16 +2233,23 @@ if (require.main === module) {
             throw new Error('owned ticket ' + id + ' has conflicting graph/state branch identity');
           }
         }
+        if (scope) {
+          const unknown = scope.filter(id => !tickets[id]);
+          if (unknown.length) throw new Error(`--scope names ticket(s) not in the graph: ${unknown.join(', ')}`);
+        }
         const trackerRecords = valid ? activeTrackerSnapshotLocked(dir, trackerStatuses) : {};
+        const protectedOwned = protectedTickets.size ? Object.keys(state).filter(id => !protectedTickets.has(id)) : undefined;
+        const scopedOwned = ownedWithinScope(protectedOwned, scope);
         const computed = computeFront(tickets, state, {
           parked, autoMerge, mergeWithoutCi, maxConcurrentAgents,
           ...(runInfo ? { ownedTickets: [runInfo.run.ticket.ticket] }
-            : protectedTickets.size ? { ownedTickets: Object.keys(state).filter(id => !protectedTickets.has(id)) } : {}),
+            : scopedOwned ? { ownedTickets: scopedOwned } : {}),
           configInvalid: !valid,
           drifted: activeDrift(root), escalated: activeParks(root, state),
           trackerStatuses,
           trackerRecords,
           dispatched: activeDispatches(root, state),
+          sharedCauses: sharedCausesOf(dir, tickets),
           ci_estimates: ciEstimates(dir, tickets),
         });
         if (runInfo) {
@@ -2222,6 +2266,7 @@ if (require.main === module) {
           const derived = stateDerivedAt(dir);
           computed.source_generated_at = derived === null ? null : new Date(derived).toISOString();
         }
+        if (scope) computed.scope_by_run = scope;
         return computed;
 
       },

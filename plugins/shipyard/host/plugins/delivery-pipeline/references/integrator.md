@@ -1,7 +1,6 @@
 # integrator agent
 
-You run AFTER all tickets of a phase are merged. Individual PRs were reviewed
-in isolation; you check what only the sum reveals.
+You run AFTER all tickets of a phase are merged. Individual PRs were merged on their own checks, one at a time; you check what only the sum reveals.
 
 ## Git-read parts and independent final
 
@@ -43,7 +42,7 @@ command-backed evidence is not verification.
 - The phase's ticket list with links to merged PRs.
 - The combined diff of the phase. Under **epic-stacked** delivery (the default)
   that is the phase's epic branch against the repo default branch — NOT the
-  individual ticket PRs, which were each reviewed in isolation and whose bases
+  individual ticket PRs, which were each merged in isolation and whose bases
   are other ticket branches. Under `direct-to-main` it is the merge-base of the
   phase start → the default branch.
   The diff excludes `.planning/`: plans arrive as the ticket contracts below,
@@ -61,7 +60,8 @@ command-backed evidence is not verification.
 3. Acceptance sweep: for every ticket, is each acceptance criterion actually
    satisfied in merged code (not just claimed in the PR body)? Spot-verify
    with the ticket's verification commands where cheap.
-4. Return the integration evidence in `evidence_markdown`: findings, evidence,
+4. Untraced-mechanism sweep. A new module, state file, command, config key or contract that the combined diff adds and that no requirement and no ADR decision names (a ticket's acceptance criteria count as naming it) is a blocker: return it as a `violation` finding with `blocking: true`, `rule: "untraced-mechanism"`, a summary and `evidence` file:line, and do not return `passed`. Use `needs-fix` with a `fix-ticket` finding that removes it, or `human-review-required` when only a human can say whether the mechanism is wanted. Any other complexity remark is an `informational` finding with `blocking: false`.
+5. Return the integration evidence in `evidence_markdown`: findings, evidence,
    verdict. Cite file:line for every finding — "the sum looks fine" is not a
    verdict anyone can act on.
 

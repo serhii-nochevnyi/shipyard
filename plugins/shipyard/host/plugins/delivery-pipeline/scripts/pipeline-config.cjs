@@ -468,21 +468,6 @@ function normalizeCommentDocblocks(value, warnings) {
   return out;
 }
 
-function normalizeReviewerBots(value, warnings) {
-  return normalizeRepositoryArrayMap(value, warnings, 'reviewer_bots', true, (login) => {
-    const wildcard = typeof login === 'string' && login.endsWith('*');
-    const base = typeof login === 'string' ? (wildcard ? login.slice(0, -1) : login) : '';
-    const name = base.endsWith('[bot]') ? base.slice(0, -5) : base;
-    const valid = typeof login === 'string' && login.length > 0 && !/\s/.test(login)
-      && (login.match(/\*/g) || []).length === (wildcard ? 1 : 0)
-      && /^[A-Za-z0-9][A-Za-z0-9-]*$/.test(name)
-      && (wildcard || !name.endsWith('-'));
-    return valid
-      ? { ok: true, value: login }
-      : { ok: false, error: `login ${JSON.stringify(login)} must be a login optionally ending in one "*"` };
-  });
-}
-
 function normalizeRepositoryRemedies(value, warnings) {
   return normalizeRepositoryArrayMap(value, warnings, 'repo_remedies', false, (remedy) => {
     if (!remedy || typeof remedy !== 'object' || Array.isArray(remedy)) {
@@ -669,7 +654,6 @@ const DEFAULTS = {
   pr_title_format: null,
   comment_markers: null,
   comment_docblocks: null,
-  reviewer_bots: null,
   repo_remedies: null,
   verification_commands: null,
   executor_sandbox: null,
@@ -1117,11 +1101,6 @@ function loadConfig(root, options = {}) {
     if (key === 'comment_docblocks') {
       const rules = normalizeCommentDocblocks(value, warnings);
       if (rules !== null) cfg.comment_docblocks = rules;
-      continue;
-    }
-    if (key === 'reviewer_bots') {
-      const bots = normalizeReviewerBots(value, warnings);
-      if (bots !== null) cfg.reviewer_bots = bots;
       continue;
     }
     if (key === 'repo_remedies') {
