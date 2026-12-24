@@ -127,6 +127,7 @@ test('public phase builder and native context use the explicit aggregate PR and 
     const graphDir = path.join(f.root,'.planning/graph');
     const graph = JSON.parse(fs.readFileSync(path.join(graphDir,'tickets.json')));
     graph.tickets[TICKET].epic = 'epic/38-codex-arch-review';
+    graph.epics = {38:{branch:graph.tickets[TICKET].epic,phaseDir:'38-codex-arch-review',repos:[null],jira:null}};
     write(f.root,'.planning/graph/tickets.json',JSON.stringify(graph));
     write(f.root,'.planning/phases/38-codex-arch-review/38-01-SUMMARY.md','Original acceptance: installed obligations remain HOLD.');
     write(f.root,'.planning/config.json',JSON.stringify({git:{base_branch:'develop'},delivery_pipeline:{code_review:'report'}}));
@@ -179,6 +180,7 @@ test(`public phase builder and hosts select ${repo ?? 'current project'} from mi
     graph.tickets[TICKET].repo = repo;
     graph.tickets = { foreign: {...graph.tickets[TICKET], repo: repo === null ? 'acme/other' : null, plan: '.planning/phases/38-foreign/38-02-PLAN.md', epic: 'epic/38-codex-arch-review'}, ...graph.tickets };
     graph.tickets[TICKET].epic = 'epic/38-codex-arch-review';
+    graph.epics = {38:{branch:graph.tickets[TICKET].epic,phaseDir:'38-codex-arch-review',repos:[repo, repo === null ? 'acme/other' : null],jira:null}};
     write(f.root,'.planning/graph/tickets.json',JSON.stringify(graph));
     write(f.root,'.planning/phases/38-codex-arch-review/38-01-SUMMARY.md','Original acceptance: installed obligations remain HOLD.');
     write(f.root,'.planning/config.json',JSON.stringify({git:{base_branch:'develop'},delivery_pipeline:{code_review:'report'}}));

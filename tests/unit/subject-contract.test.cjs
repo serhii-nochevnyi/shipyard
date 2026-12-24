@@ -318,6 +318,7 @@ function architectureFixture(name) {
   const graphDir = path.join(root, '.planning/graph');
   const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
   graph.tickets[helpers.TICKET].epic = 'epic/38-codex-arch-review';
+  graph.epics = { 38: { branch: graph.tickets[helpers.TICKET].epic, phaseDir: '38-codex-arch-review', repos: [null], jira: null } };
   helpers.write(root, '.planning/graph/tickets.json', JSON.stringify(graph));
   helpers.write(root, '.planning/phases/38-codex-arch-review/38-01-SUMMARY.md', 'Original acceptance.');
   helpers.write(root, '.planning/config.json', JSON.stringify({ git: { base_branch: 'develop' }, delivery_pipeline: { code_review: 'report' } }));
@@ -392,11 +393,7 @@ test('every architecture-review producer refuses a semicolon path with REPOSITOR
 function codeReviewFixture(name) {
   const f = architectureFixture(name);
   const helpers = require('./helpers/codex-arch-review-fixtures.cjs');
-  f.graph.epics = { 38: { branch: f.pr.headRefName, phaseDir: '38-codex-arch-review', repos: [null], jira: null } };
-  writeFile(f.root, '.planning/graph/tickets.json', JSON.stringify(f.graph));
-  writeFile(f.root, '.planning/config.json', JSON.stringify({ git: { base_branch: 'develop' },
-    delivery_pipeline: { code_review: 'report' } }));
-  helpers.git(f.root, ['add', '.']); helpers.git(f.root, ['commit', '-m', 'code review graph']);
+  helpers.git(f.root, ['commit', '--allow-empty', '-m', 'code review graph']);
   f.pr = { ...f.pr, headRefOid: helpers.git(f.root, ['rev-parse', 'HEAD']) };
   f.args[0] = 'code-review';
   return f;
