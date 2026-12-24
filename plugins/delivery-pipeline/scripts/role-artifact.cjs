@@ -2957,7 +2957,10 @@ function codeReviewManifestFields(source) {
 function codeReviewPlanningContext(packet) {
   const context = packet.role_context;
   const paths = [...new Set(context.ticket_set.map(item => item.row?.plan))];
-  if (!Array.isArray(packet.required_refs) || paths.length !== packet.required_refs.length
+  const adr = new Set(Array.isArray(context.adr_refs) ? context.adr_refs.map(ref => ref?.path) : []);
+  if (!Array.isArray(packet.required_refs)
+      || new Set(packet.required_refs.map(ref => ref.path)).size !== packet.required_refs.length
+      || packet.required_refs.some(ref => !paths.includes(ref.path) && !adr.has(ref.path))
       || paths.some(file => typeof file !== 'string' || !packet.required_refs.some(ref => ref.path === file)))
     fail('REVIEW_NATIVE_INVALID', 'original complete code-review planning inventory differs');
   return { planning_reference: context.planning_reference, selected_refs: paths.map(file => {
@@ -5197,6 +5200,7 @@ function cli(argv) {
 
 module.exports = Object.freeze(Object.assign(Object.create(null), {
   withoutHostTicketSet,
+  codeReviewPlanningContext,
   ROLE_ARTIFACT_SCHEMA,
   ENVELOPE_SCHEMA,
   ENVELOPE_MAX_BYTES,

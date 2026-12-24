@@ -1136,4 +1136,20 @@ test('D35 complete native answer rejects independent semantic and host substitut
   } finally { f.cleanup(); }
 });
 
+test('code-review planning inventory accepts the plans plus the named ADR refs only', () => {
+  const ref = file => ({ path: file, sha256: 'a'.repeat(64), bytes: 1, content: 'x' });
+  const packet = (refs, adr = ['.planning/architecture/ADR-014-test.md']) => ({
+    required_refs: refs.map(ref),
+    role_context: { planning_reference: { id: 'p' }, adr_refs: adr.map(file => ({ path: file })),
+      ticket_set: [{ row: { plan: '.planning/phases/1/1-01-PLAN.md' } }] } });
+  const plan = '.planning/phases/1/1-01-PLAN.md', adr = '.planning/architecture/ADR-014-test.md';
+  const context = roleArtifact.codeReviewPlanningContext(packet([plan, adr]));
+  assert.deepEqual(context.selected_refs.map(item => item.path), [plan]);
+  const refused = refs => assert.throws(() => roleArtifact.codeReviewPlanningContext(packet(refs)),
+    error => error.code === 'REVIEW_NATIVE_INVALID');
+  refused([adr]);
+  refused([plan, adr, '.planning/architecture/ADR-099-other.md']);
+  refused([plan, plan, adr]);
+});
+
 done();

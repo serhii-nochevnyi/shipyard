@@ -2421,6 +2421,86 @@ test('code-review accepts a request that names critical false', async () => {
   } finally { cleanupFixture(fixture); }
 });
 
+async function codeReviewPacket(fixture) {
+  let launched;
+  await runCodeReview(fixture, { onLaunch(prompt) { launched = prompt; } });
+  return packetFromPrompt(launched);
+}
+
+const ADR_PATH = '.planning/architecture/ADR-014-test.md';
+const adrWithLabels = '# ADR-014\n\n## Decision\n\n- R-1 First\n- R-2 Second\n';
+
+test('code-review packet carries the named ADR text, labels and no exclusions', async () => {
+  const fixture = setupCodeReview();
+  try {
+    const packet = await codeReviewPacket(fixture);
+    const ref = packet.required_refs.find(item => item.path === ADR_PATH);
+    assert.equal(ref.content, fs.readFileSync(path.join(fixture.root, ADR_PATH), 'utf8'));
+    assert.deepEqual(packet.role_context.adr_refs.map(item => item.id), ['ADR-014']);
+    assert.equal(packet.role_context.adr_refs[0].sha256, crypto.createHash('sha256').update(ref.content).digest('hex'));
+    assert.deepEqual(packet.role_context.adr_excluded, []);
+    assert.deepEqual(packet.role_context.adr_unresolved, []);
+    assert.deepEqual(packet.role_context.adr_labels, { 'ADR-014': [] });
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review packet labels come from the Decision section', async () => {
+  const fixture = setupCodeReview({ corpus: { adrs: [{ name: 'ADR-014-test.md', content: adrWithLabels }] } });
+  try {
+    assert.deepEqual((await codeReviewPacket(fixture)).role_context.adr_labels['ADR-014'], ['R-1', 'R-2']);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review lists an unresolved ADR and still launches', async () => {
+  const fixture = setupCodeReview({ planExtra: ['See ADR-999 for the old rule.'] });
+  try {
+    assert.deepEqual((await codeReviewPacket(fixture)).role_context.adr_unresolved, ['ADR-999']);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review excludes a superseded record and merges companion labels', async () => {
+  const fixture = setupCodeReview({
+    planExtra: ['See ADR-015 and .planning/architecture/ADR-014-DATA-MODEL.md.'],
+    corpus: { adrs: [
+      { name: 'ADR-014-test.md', content: adrWithLabels },
+      { name: 'ADR-014-DATA-MODEL.md', content: '# Data\n\n## Decision\n\n- R-3 Third\n' },
+      { name: 'ADR-015-old.md', content: '# ADR-015\n\nStatus: superseded\n' },
+    ] } });
+  try {
+    const packet = await codeReviewPacket(fixture);
+    assert.deepEqual(packet.role_context.adr_excluded,
+      [{ id: 'ADR-015', path: '.planning/architecture/ADR-015-old.md', reason: 'superseded' }]);
+    assert.ok(!packet.role_context.adr_refs.some(ref => ref.id === 'ADR-015'));
+    assert.ok(!packet.required_refs.some(ref => ref.path.includes('ADR-015')));
+    assert.deepEqual([...packet.role_context.adr_labels['ADR-014']].sort(), ['R-1', 'R-2', 'R-3']);
+    const host = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
+    assert.equal(typeof host.codeReviewArchitecture, 'function');
+    const direct = host.codeReviewArchitecture(fixture.root, [{ content: fs.readFileSync(path.join(fixture.root, fixture.planPath), 'utf8') }]);
+    assert.deepEqual(direct.refs, packet.role_context.adr_refs);
+    assert.deepEqual(direct.labels, packet.role_context.adr_labels);
+    assert.deepEqual(direct.excluded, packet.role_context.adr_excluded);
+    assert.deepEqual(direct.unresolved, packet.role_context.adr_unresolved);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review refuses a missing, empty or oversize architecture corpus', async () => {
+  const missing = setupCodeReview();
+  const empty = setupCodeReview();
+  const huge = setupCodeReview();
+  try {
+    fs.rmSync(path.join(missing.root, '.planning/architecture'), { recursive: true });
+    codeReviewCommit(missing, ['.planning/architecture']);
+    await assert.rejects(runCodeReview(missing), /architecture corpus is unavailable/);
+    fs.rmSync(path.join(empty.root, ADR_PATH));
+    write(empty.root, '.planning/architecture/keep.txt', 'x\n');
+    codeReviewCommit(empty, ['.planning/architecture']);
+    await assert.rejects(runCodeReview(empty), /architecture corpus has no Markdown records/);
+    write(huge.root, ADR_PATH, `# ADR-014\n${'x'.repeat(769 * 1024)}\n`);
+    codeReviewCommit(huge, [ADR_PATH]);
+    await assert.rejects(runCodeReview(huge), /architecture corpus exceeds the bounded role context|bounded/);
+  } finally { cleanupFixture(missing); cleanupFixture(empty); cleanupFixture(huge); }
+});
+
 for (const field of ['critical', 'contested', 'checkpoint', 'risk'])
 test(`code-review rejects unauthenticated ${field} before launching`, async () => {
   const fixture = setupCodeReview();
