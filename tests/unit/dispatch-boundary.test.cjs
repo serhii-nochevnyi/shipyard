@@ -2677,6 +2677,33 @@ test('repair promotion requires the immediately preceding boundary receipt on th
   }
 });
 
+test('repair sandbox file scope carries the recorded scope extension', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const make = (row) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-repair-scope-'));
+    fs.writeFileSync(path.join(dir, 'tickets.json'), JSON.stringify({ tickets: { 'T-01-01': row } }));
+    return dir;
+  };
+  const code = (dir, ticket = 'T-01-01') => {
+    try { boundaryModule.repairScopeFiles(dir, ticket); } catch (error) { return error.code; }
+    return null;
+  };
+  const dir = make({ files: ['src/a.js'] });
+  try {
+    assert.deepStrictEqual(boundaryModule.repairScopeFiles(dir, 'T-01-01'), ['src/a.js']);
+    addScopeExtension(dir, 'T-01-01', ['src/b.js']);
+    assert.deepStrictEqual(boundaryModule.repairScopeFiles(dir, 'T-01-01'), ['src/a.js', 'src/b.js']);
+    assert.strictEqual(code(dir, 'T-09-09'), 'RUNTIME_CAPABILITY_MISSING');
+    fs.writeFileSync(path.join(dir, 'scope-extensions.json'), '{');
+    assert.strictEqual(code(dir), 'RUNTIME_CAPABILITY_MISSING');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  for (const row of [{}, { files: ['/abs.js'] }, { files: ['../x.js'] }]) {
+    const bad = make(row);
+    try { assert.strictEqual(code(bad), 'RUNTIME_CAPABILITY_MISSING'); }
+    finally { fs.rmSync(bad, { recursive: true, force: true }); }
+  }
+});
+
 // @invariant: kept last — assert-harness runs later sync tests before this async body settles.
 test('file-backed reservation is atomic across concurrent Node processes', async () => {
   const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-boundary-race-'));
