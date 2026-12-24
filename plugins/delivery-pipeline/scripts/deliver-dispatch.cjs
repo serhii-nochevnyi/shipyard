@@ -8,7 +8,7 @@ const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 
 const { computeFront } = require('./front.cjs');
-const { resolveGraphDir, resolveBaseRef } = require('./graph-dir.cjs');
+const { resolveGraphDir, resolveBaseRef, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
 const { ensureDependencies } = require('./worktree-deps.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
@@ -150,8 +150,8 @@ function sentinelRoundPrs(tickets, state, front) {
   });
 }
 
-function buildExecutorPacket({ worktreePath, row, id, planPath, planSha256, planInWorktree, sourceRevision, planText }) {
-  const scope = { files_modified: row.files || [] };
+function buildExecutorPacket({ worktreePath, row, id, planPath, planSha256, planInWorktree, sourceRevision, planText, graphDir }) {
+  const scope = { files_modified: declaredFiles(row, id, graphDir) };
   const roleContext = {
     plan: { path: row.plan, sha256: planSha256 },
     scope,
@@ -435,10 +435,16 @@ async function launch(argv, options = {}) {
   const planInWorktree = isInsidePath(worktreePath, planPath);
   const sourceRevision = git(worktreePath, ['rev-parse', 'HEAD']);
 
-  const packet = buildExecutorPacket({
-    worktreePath, row, id: args.ticket, planPath, planSha256, planInWorktree, sourceRevision,
-    planText: planBytes.toString('utf8'),
-  });
+  let packet;
+  try {
+    packet = buildExecutorPacket({
+      worktreePath, row, id: args.ticket, planPath, planSha256, planInWorktree, sourceRevision, graphDir,
+      planText: planBytes.toString('utf8'),
+    });
+  } catch (error) {
+    if (error && error.code) throw error;
+    fail('GRAPH_UNAVAILABLE', error.message);
+  }
   const hygiene = prHygiene.applies({ root: projectRoot, ref: row.pr_base });
 
   if (args.runtime === 'claude') {
@@ -2805,6 +2811,11 @@ function buildDriftCheckRequest(args, input, signals) {
   return request;
 }
 
+function scopeFiles(input, ticket) {
+  try { return declaredFiles(input.row, ticket, input.graphDir); }
+  catch (error) { return buildFail('files', error.message); }
+}
+
 function claudeFixCandidate(args, input, evidence) {
   const isCi = args.role === 'ci-fix';
   const pr = args.pr || input.stateRow.pr;
@@ -2832,7 +2843,7 @@ function claudeFixCandidate(args, input, evidence) {
         needsReviewFix: !isCi,
         signals: buildSignals(input.row),
         repo: input.row.repo || null,
-        files_modified: input.row.files,
+        files_modified: scopeFiles(input, args.ticket),
         ...(isCi ? { failureEvidence: evidence } : { reviewEvidence: evidence }),
         expected_head: git(input.worktree, ['rev-parse', 'HEAD']),
         plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(input.planPath)).digest('hex'),
@@ -2851,7 +2862,6 @@ function codexCandidate(args, input, evidence) {
       worktreePath: input.worktree,
       branch: input.row.branch,
       repository: input.row.repo || null,
-      files_modified: input.row.files,
       evidence_path: evidence ? evidence.path : null,
       evidence_sha256: evidence ? evidence.sha256 : null,
     },

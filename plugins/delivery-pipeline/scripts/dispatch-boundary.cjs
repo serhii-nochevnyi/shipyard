@@ -991,11 +991,7 @@ function epicNativeSpawn(runtime, run = spawn, { gatedCodex = false } = {}) {
         settings.permissions.allow = [];
         settings.permissions.deny.push('Bash', 'WebFetch', 'WebSearch', 'Agent', 'Task');
         if (fixer) {
-          const files = nativeGraphDocument(epic.graphDir, 'tickets.json').tickets[epic.ticket]?.files;
-          if (!Array.isArray(files) || files.some(file => typeof file !== 'string' || path.isAbsolute(file)
-              || file.split('/').includes('..') || /[\u0000-\u001f()]/.test(file))) {
-            refuse('RUNTIME_CAPABILITY_MISSING', 'Claude cannot enforce the repair PLAN file scope');
-          }
+          const files = repairScopeFiles(epic.graphDir, epic.ticket);
           for (const file of [...files, '.shipyard-repair-evidence.md']) {
             for (const tool of ['Edit', 'Write']) {
               settings.permissions.allow.push(`${tool}(//${path.join(options.cwd, file).replace(/^\/+/, '')})`);
@@ -3711,7 +3707,25 @@ function dispatch(input, options = {}) {
   return createDispatchBoundary(options).dispatch(input, options.context || {});
 }
 
+function repairScopeFiles(graphDir, ticket) {
+  const scopeRefusal = 'Claude cannot enforce the repair PLAN file scope';
+  const row = nativeGraphDocument(graphDir, 'tickets.json').tickets?.[ticket];
+  if (!row || typeof row !== 'object' || !Array.isArray(row.files)) {
+    refuse('RUNTIME_CAPABILITY_MISSING', scopeRefusal);
+  }
+  let files;
+  const { declaredFiles } = require('./graph-dir.cjs');
+  try { files = declaredFiles(row, ticket, graphDir); }
+  catch (error) { refuse('RUNTIME_CAPABILITY_MISSING', `${scopeRefusal}: ${error.message}`); }
+  if (files.some(file => typeof file !== 'string' || path.isAbsolute(file)
+      || file.split('/').includes('..') || /[\u0000-\u001f()]/.test(file))) {
+    refuse('RUNTIME_CAPABILITY_MISSING', scopeRefusal);
+  }
+  return files;
+}
+
 module.exports = Object.freeze({
+  repairScopeFiles,
   OBSERVATION_UNKNOWN,
   GSD_TYPED_ROLES,
   GSD_LAUNCH_MECHANISM,

@@ -19,7 +19,7 @@ const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSp
 const { createRunController } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
-const { resolveBaseRef, resolveGraphDir } = require('./graph-dir.cjs');
+const { resolveBaseRef, resolveGraphDir, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, rootTicketBase } = require('./ticket-base.cjs');
 const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
@@ -295,6 +295,12 @@ function graphTicket(options, ticket, worktree) {
   return row;
 }
 
+function ticketScope(options, row, ticket, worktree) {
+  const dir = graphDirectory(options, worktree);
+  try { return declaredFiles(row, ticket, dir); }
+  catch (error) { return reject(`cannot read the ticket scope: ${error.message}`); }
+}
+
 function canonicalPlan(options, row, entry) {
   const expected = path.resolve(graphDirectory(options, entry && entry.worktreePath), '..', '..', row.plan || '');
   if (typeof row.plan !== 'string' || !row.plan.trim()
@@ -349,6 +355,7 @@ function repairPreflight(options, entry) {
   const base = member?.base || board.base;
   const baseRef = canonicalBase(worktree, entry.base || entry.prBase, base);
   const verification = verificationInput(options, worktree, row);
+  const scope = ticketScope(options, row, entry.id, worktree);
   return Object.freeze({
     ticket: entry.id,
     pr: entry.pr,
@@ -358,8 +365,8 @@ function repairPreflight(options, entry) {
     baseRef,
     expectedBase: git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]),
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
-    files_modified: row.files,
-    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, row.files),
+    files_modified: scope,
+    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, scope),
     repo: member?.slug || row.repo || null,
     ...verification,
     needsReviewFix: entry.needsReviewFix === true,
@@ -642,6 +649,7 @@ function executorCommitInput(options, entry) {
       + `node ${path.join(__dirname, 'base-merge.cjs')} ${entry.id} --worktree ${worktree} --base ${baseRef.replace(/^(?:refs\/remotes\/)?origin\//, '')} (without an open PR: git -C ${worktree} merge ${baseRef})`);
   }
   const verification = verificationInput(options, worktree, row);
+  const scope = ticketScope(options, row, entry.id, worktree);
   return Object.freeze({
     ticket: entry.id,
     worktree,
@@ -651,9 +659,9 @@ function executorCommitInput(options, entry) {
     expectedBase: git(worktree, ['rev-parse', '--verify', `${baseRef}^{commit}`]),
     expectedHead: git(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']),
     expectedSigner: signingFingerprint(worktree),
-    files_modified: row.files,
+    files_modified: scope,
     ...(epic?.kind === 'successor' && { inherited: epic.entry.base.inherited }),
-    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, row.files),
+    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(verification.planText, scope),
     repo: row.repo || null,
     ...verification,
     planDelivery: deliverPlan({ graphDir: graphDirectory(options, worktree), row, worktree }),

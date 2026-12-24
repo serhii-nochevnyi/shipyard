@@ -1,8 +1,16 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const core = require('./code-review-core.cjs');
 const pathOwner = require('./path-owner.cjs');
 const adrIngest = require('./adr-ingest.cjs');
+const architectureTarget = require('./architecture-target.cjs');
+const runController = require('./run-controller.cjs');
+const { parseFrontmatter } = require('./frontmatter.cjs');
+const { verificationBullets } = require('./host-verification.cjs');
+const { subjectViolations } = require('./pr-hygiene.cjs');
 
 // @invariant: Classification fails closed: whatever is not proven in-phase and decision-neutral goes to the human.
 
@@ -12,6 +20,17 @@ const REASONS = Object.freeze([
   'decision_changed', 'decision_unsure', 'adr_unresolved', 'adr_without_labels', 'label_unknown', 'adr_outdated',
   'no_fix_ticket',
 ]);
+const ADMIT_REASONS = Object.freeze(['epic_membership_fixed', 'validation_failed']);
+const HUMAN_REASONS = Object.freeze([...REASONS, ...ADMIT_REASONS]);
+const SCHEMA = 'shipyard.phase-repair.v1';
+const GRAPH_MAX_BYTES = 8 * 1024 * 1024;
+const PLAN_MAX_BYTES = 256 * 1024;
+const SOURCES_MAX_BYTES = 1024 * 1024;
+const BULLETS_MAX = 8;
+const VALIDATOR_TIMEOUT_MS = 120000;
+const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const CLI_FLAGS = Object.freeze(['--phase', '--graph', '--sources', '--repo']);
+const FALLBACK_TITLE = 'Repair the reviewed change';
 const TITLE_MAX_BYTES = 256;
 const SCOPE_MAX_BYTES = 16384;
 const FILES_MAX = 64;
@@ -213,4 +232,358 @@ function classify(fix, context) {
   return { admit: true, reason: null, detail: 'Every file is owned by the phase and no recorded decision changes.' };
 }
 
-module.exports = { SOURCES, REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES, normalizeFiles, collect, adrLabels, classify };
+class ArgumentError extends Error {}
+
+const argumentError = (name, detail) => new ArgumentError(`admit: ${name} ${detail}`);
+const byKey = (left, right) => Number(left.key > right.key) - Number(left.key < right.key);
+const strings = (list) => (Array.isArray(list) ? list.filter((entry) => typeof entry === 'string') : []);
+const touches = (left, right) => left.some((a) => right.some((b) => pathOwner.mayIntersect(a, b)));
+const pad = (number) => String(number).padStart(2, '0');
+
+function directoryOrNull(value) {
+  try {
+    const real = fs.realpathSync(value);
+    return fs.statSync(real).isDirectory() ? real : null;
+  } catch {
+    return null;
+  }
+}
+
+function realDirectory(value, name) {
+  if (!isText(value) || !path.isAbsolute(value)) throw argumentError(name, 'must be an absolute path');
+  const real = directoryOrNull(value);
+  if (real === null) throw argumentError(name, 'must be an existing directory');
+  return real;
+}
+
+function locate({ projectRoot, graphDir, phaseDir, phase, repo }) {
+  const root = realDirectory(projectRoot, 'projectRoot');
+  const graph = realDirectory(graphDir, 'graphDir');
+  if (graph !== path.join(root, '.planning', 'graph')) throw argumentError('graphDir', 'must be the .planning/graph directory of projectRoot');
+  const phaseReal = realDirectory(phaseDir, 'phaseDir');
+  const named = /^(\d+)-[A-Za-z0-9._-]+$/.exec(path.basename(phaseReal));
+  if (!named || path.dirname(phaseReal) !== path.join(root, '.planning', 'phases')) {
+    throw argumentError('phaseDir', 'must be a phase directory directly under .planning/phases');
+  }
+  if (!Number.isSafeInteger(phase) || phase < 1) throw argumentError('phase', 'must be a positive integer');
+  if (Number(named[1]) !== phase) throw argumentError('phase', `must be the number of ${path.basename(phaseReal)}`);
+  if (repo !== null && !(typeof repo === 'string' && REPO_PATTERN.test(repo))) throw argumentError('repo', 'must be null or owner/name');
+  return { root, phaseReal, prefix: named[1] };
+}
+
+function collectSources(sources) {
+  try {
+    return collect(sources);
+  } catch (error) {
+    if (error instanceof TypeError) throw argumentError('sources', `is not usable: ${error.message}`);
+    throw error;
+  }
+}
+
+function defaultReadEpic(graphDir, phase) {
+  return runController.createRunController().readEpic(runController.bindEpic({ graphDir, phase }));
+}
+
+// @invariant: A failed or unclear epic read counts as bound, so a fixed membership never gains a member.
+function epicBound(readEpic, graphDir, phase) {
+  try {
+    const view = readEpic(graphDir, phase);
+    return !(isObject(view) && view.owner === null);
+  } catch {
+    return true;
+  }
+}
+
+function held(fix, reason, detail) {
+  return { key: fix.key, source: fix.source, id: fix.id, reason, summary: sentence(detail) };
+}
+
+function outcome(phase, bound, admitted, human) {
+  return { schema: SCHEMA, phase, bound, admitted, human: [...human].sort(byKey) };
+}
+
+function readGraph(graph) {
+  const file = path.join(graph, 'tickets.json');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size > GRAPH_MAX_BYTES) throw new Error('admit: tickets.json must be a regular file of at most 8 MiB');
+  const original = fs.readFileSync(file);
+  const parsed = JSON.parse(original.toString('utf8'));
+  if (!isObject(parsed)) throw new Error('admit: tickets.json must hold a JSON object');
+  return { file, original, graph: parsed };
+}
+
+function readOptional(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function restore(file, original) {
+  const now = readOptional(file);
+  if (original === null) {
+    if (now !== null) fs.rmSync(file, { force: true });
+    return;
+  }
+  if (now === null || !now.equals(original)) fs.writeFileSync(file, original);
+}
+
+function labelsFor(root, fixes) {
+  const ids = [...new Set(fixes.flatMap((fix) => (fix.decision ? fix.decision.touches.map((entry) => entry.adr) : [])))];
+  if (ids.length === 0) return {};
+  const dir = path.join(root, '.planning', 'architecture');
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+  }
+  return adrLabels(ids, { names, read: (name) => fs.readFileSync(path.join(dir, name), 'utf8') });
+}
+
+function planTextOf(root, row) {
+  if (!isObject(row) || typeof row.plan !== 'string') return null;
+  const file = path.resolve(root, row.plan);
+  const inside = path.relative(path.join(root, '.planning', 'phases'), file);
+  if (inside === '' || inside.split(path.sep)[0] === '..' || path.isAbsolute(inside)) return null;
+  try {
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && stat.size <= PLAN_MAX_BYTES ? fs.readFileSync(file, 'utf8') : null;
+  } catch {
+    return null;
+  }
+}
+
+function requirementsOf(text) {
+  const listed = text === null ? undefined : parseFrontmatter(text).data?.requirements;
+  return Array.isArray(listed) ? listed.filter((entry) => typeof entry === 'string' && ID_PATTERN.test(entry)) : [];
+}
+
+function nextNumber(phaseReal, prefix) {
+  const own = new RegExp(`^${prefix}-(\\d+)-PLAN\\.md$`);
+  const numbers = fs.readdirSync(phaseReal).map((name) => own.exec(name)).filter(Boolean).map((match) => Number(match[1]));
+  return Math.max(0, ...numbers) + 1;
+}
+
+function titleOf(fix) {
+  const flat = fix.title.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/["\\#]/g, '').replace(/\s+/g, ' ').trim();
+  if (flat !== '' && subjectViolations(flat).length === 0) return flat;
+  const [first, ...others] = fix.files;
+  const named = `Repair ${path.posix.basename(first)}${others.length > 0 ? ` and ${others.length} more` : ''}`;
+  return subjectViolations(named).length === 0 ? named : FALLBACK_TITLE;
+}
+
+// @security: reviewer text is block-quoted, so it can never open a plan section, a command or a criterion.
+function blockQuote(text) {
+  return text
+    .replace(/\r\n|[\r\u0085\u2028\u2029\u000b\u000c]/g, '\n')
+    .replace(/[\u0000-\u0009\u000e-\u001f\u007f-\u009f]/g, ' ')
+    .split('\n')
+    .map((line) => (line === '' ? '>' : `> ${line}`));
+}
+
+function renderPlan({ prefix, number, title, dependsOn, files, requirements, ticket, repo, scope, bullets }) {
+  const quoted = (list) => `[${list.map((entry) => `"${entry}"`).join(', ')}]`;
+  const verification = bullets.length > 0 ? ['', '## Verification commands', '', ...bullets.map((bullet) => `- \`${bullet}\``)] : [];
+  return `${[
+    '---', `phase: ${prefix}`, `plan: "${number}"`, `title: "${title}"`, 'type: implementation', `depends_on: ${quoted(dependsOn)}`,
+    'files_modified:', ...files.map((file) => `  - "${file}"`), `requirements: ${quoted(requirements)}`,
+    'delivery:', `  ticket: ${ticket}`, '  risk: low', '  human_checkpoint: false', ...(repo === null ? [] : [`  repo: "${repo}"`]), '---',
+    '## Goal', '', ...blockQuote(scope), '', '## Scope', '', ...files.map((file) => `- \`${file}\``), '',
+    '## Acceptance criteria', '', '- Every file listed in Scope is changed as the Goal describes, and no other file is changed.',
+    ...verification,
+  ].join('\n')}\n`;
+}
+
+function failureDetail(result) {
+  const lines = `${result.stderr || ''}\n${result.stdout || ''}`.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '');
+  const bullet = lines.find((line) => line.startsWith('- '));
+  if (bullet !== undefined) return bullet.slice(2);
+  if (lines.length > 0) return lines[0];
+  return result.error ? result.error.message : 'it exited without a message';
+}
+
+function validateGraph(root) {
+  const result = spawnSync(process.execPath, [path.join(__dirname, 'validate-graph.cjs')], {
+    cwd: root, encoding: 'utf8', timeout: VALIDATOR_TIMEOUT_MS,
+  });
+  return result.status === 0 ? null : `The graph validator refused the new plans: ${failureDetail(result)}`;
+}
+
+function planAdmissions({ fixes, rows, root, phaseReal, prefix, repo, declarations, labels }) {
+  const readText = new Map();
+  const textOf = ([id, row]) => {
+    if (!readText.has(id)) readText.set(id, planTextOf(root, row));
+    return readText.get(id);
+  };
+  const admitted = [];
+  const human = [];
+  let number = nextNumber(phaseReal, prefix);
+  for (const fix of [...fixes].sort(byKey)) {
+    const verdict = classify(fix, { declarations, adrLabels: labels });
+    if (!verdict.admit) {
+      human.push(held(fix, verdict.reason, verdict.detail));
+      continue;
+    }
+    const owners = rows.filter(([, row]) => strings(row.files).some((decl) => fix.files.some((file) => pathOwner.owns(decl, file))));
+    const requirements = [...new Set(owners.flatMap((owner) => requirementsOf(textOf(owner))))].sort();
+    if (requirements.length === 0) {
+      human.push(held(fix, 'validation_failed', 'No requirement could be found for the files of this fix, so no plan was written.'));
+      continue;
+    }
+    const bullets = [...new Set(owners.flatMap((owner) => (textOf(owner) === null ? [] : verificationBullets(textOf(owner)))))].slice(0, BULLETS_MAX);
+    const ticket = `T-${prefix}-${pad(number)}`;
+    const dependsOn = [...new Set([
+      ...fix.depends_on,
+      ...rows.filter(([, row]) => touches(strings(row.files), fix.files)).map(([id]) => id),
+      ...admitted.filter((earlier) => touches(earlier.fix.files, fix.files)).map((earlier) => earlier.ticket),
+    ])].filter((id) => ID_PATTERN.test(id)).sort();
+    const file = path.join(phaseReal, `${prefix}-${pad(number)}-PLAN.md`);
+    const text = renderPlan({
+      prefix, number: pad(number), title: titleOf(fix), dependsOn, files: fix.files, requirements, ticket, repo, scope: fix.scope, bullets,
+    });
+    admitted.push({ fix, ticket, file, text, dependsOn, requirements });
+    number += 1;
+  }
+  return { admitted, human };
+}
+
+function writeAndValidate({ admitted, root, graphFile, graphOriginal }) {
+  const yamlFile = path.join(path.dirname(graphFile), 'tickets.yaml');
+  const yamlOriginal = readOptional(yamlFile);
+  const written = [];
+  const undo = () => {
+    for (const file of written) fs.rmSync(file, { force: true });
+    restore(graphFile, graphOriginal);
+    restore(yamlFile, yamlOriginal);
+  };
+  try {
+    for (const entry of admitted) {
+      fs.writeFileSync(entry.file, entry.text, { flag: 'wx' });
+      written.push(entry.file);
+    }
+    const refusal = validateGraph(root);
+    if (refusal === null) return null;
+    undo();
+    return refusal;
+  } catch (error) {
+    undo();
+    throw error;
+  }
+}
+
+function admit(args, deps = {}) {
+  if (!isObject(args)) throw argumentError('arguments', 'must be an object');
+  const { projectRoot, graphDir, phaseDir, phase, sources } = args;
+  const repo = args.repo === undefined ? null : args.repo;
+  const { root, phaseReal, prefix } = locate({ projectRoot, graphDir, phaseDir, phase, repo });
+  const { fixes, human: collected } = collectSources(sources);
+  const readEpic = isObject(deps) && typeof deps.readEpic === 'function' ? deps.readEpic : defaultReadEpic;
+  if (epicBound(readEpic, graphDir, phase)) {
+    const reason = 'An epic record fixes the members of this run, or it cannot be read, so the fix is not added as a ticket.';
+    return outcome(phase, true, [], [...collected, ...fixes.map((fix) => held(fix, 'epic_membership_fixed', reason))]);
+  }
+  const { file: graphFile, original: graphOriginal, graph } = readGraph(path.join(root, '.planning', 'graph'));
+  const rows = architectureTarget.phaseRows(graph, phase, repo);
+  const planned = planAdmissions({
+    fixes, rows, root, phaseReal, prefix, repo, declarations: rows.flatMap(([, row]) => strings(row.files)), labels: labelsFor(root, fixes),
+  });
+  const human = [...collected, ...planned.human];
+  if (planned.admitted.length === 0) return outcome(phase, false, [], human);
+  const refusal = writeAndValidate({ admitted: planned.admitted, root, graphFile, graphOriginal });
+  if (refusal !== null) {
+    return outcome(phase, false, [], [...human, ...planned.admitted.map((entry) => held(entry.fix, 'validation_failed', refusal))]);
+  }
+  const entries = planned.admitted.map((entry) => ({
+    key: entry.fix.key,
+    ticket: entry.ticket,
+    plan: path.relative(root, entry.file).split(path.sep).join('/'),
+    files: entry.fix.files,
+    depends_on: entry.dependsOn,
+    requirements: entry.requirements,
+  }));
+  return outcome(phase, false, entries, human);
+}
+
+const USAGE = 'usage: phase-repair admit <phase-directory> --phase N --graph <graph-dir> --sources <file> [--repo owner/name]';
+
+function parseFlags(flags) {
+  const values = new Map();
+  for (let index = 0; index < flags.length; index += 2) {
+    const flag = flags[index];
+    const value = flags[index + 1];
+    if (!CLI_FLAGS.includes(flag)) throw new ArgumentError(`unknown argument ${show(flag)}; ${USAGE}`);
+    if (values.has(flag)) throw new ArgumentError(`${flag} is given twice`);
+    if (typeof value !== 'string' || value.startsWith('--')) throw new ArgumentError(`${flag} needs a value`);
+    values.set(flag, value);
+  }
+  for (const flag of ['--phase', '--graph', '--sources']) {
+    if (!values.has(flag)) throw new ArgumentError(`${flag} is required; ${USAGE}`);
+  }
+  return values;
+}
+
+function readSourcesFile(file) {
+  let text;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > SOURCES_MAX_BYTES) throw new ArgumentError(`--sources must be a file of at most ${SOURCES_MAX_BYTES} bytes`);
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error instanceof ArgumentError) throw error;
+    throw new ArgumentError('--sources cannot be read');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new ArgumentError('--sources is not valid JSON');
+  }
+  if (!isObject(parsed)) throw new ArgumentError('--sources must hold a JSON object');
+  return parsed;
+}
+
+function parseCommand(argv) {
+  if (!Array.isArray(argv) || argv[0] !== 'admit') throw new ArgumentError(`the first argument must be admit; ${USAGE}`);
+  const [, phaseDir, ...flags] = argv;
+  if (typeof phaseDir !== 'string' || phaseDir.startsWith('--')) throw new ArgumentError(`the phase directory is required; ${USAGE}`);
+  const values = parseFlags(flags);
+  if (!/^[1-9]\d*$/.test(values.get('--phase')) || !Number.isSafeInteger(Number(values.get('--phase')))) {
+    throw new ArgumentError('--phase must be a positive integer');
+  }
+  const graphDir = path.resolve(values.get('--graph'));
+  if (path.basename(graphDir) !== 'graph' || path.basename(path.dirname(graphDir)) !== '.planning') {
+    throw new ArgumentError('--graph must be the .planning/graph directory of the project');
+  }
+  const repo = values.has('--repo') ? values.get('--repo') : null;
+  if (repo !== null && !REPO_PATTERN.test(repo)) throw new ArgumentError('--repo must be owner/name');
+  return {
+    projectRoot: path.dirname(path.dirname(graphDir)),
+    graphDir,
+    phaseDir: path.resolve(phaseDir),
+    phase: Number(values.get('--phase')),
+    repo,
+    sources: readSourcesFile(path.resolve(values.get('--sources'))),
+  };
+}
+
+function run(argv, io = {}) {
+  const { stdout, stderr, deps } = io;
+  try {
+    const result = admit(parseCommand(argv), deps);
+    stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  } catch (error) {
+    stderr.write(`phase-repair: ${error instanceof Error ? error.message : String(error)}\n`);
+    return error instanceof ArgumentError ? 2 : 1;
+  }
+}
+
+module.exports = {
+  SOURCES, REASONS, ADMIT_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  normalizeFiles, collect, adrLabels, classify, admit, run,
+};
+
+if (require.main === module) process.exitCode = run(process.argv.slice(2), { stdout: process.stdout, stderr: process.stderr });

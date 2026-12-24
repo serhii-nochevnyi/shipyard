@@ -599,6 +599,28 @@ test('Codex arch-review builder delegates context and signals to its trusted hos
   }
 });
 
+test('Claude fix builders carry the recorded scope extension and refuse a corrupt record', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const fixture = builderFixture('T-14-14');
+  const failureFile = path.join(fixture.root, 'failure.log');
+  fs.writeFileSync(failureFile, 'failing test output\n');
+  const run = () => deliverDispatch.build(['ci-fix', fixture.id, '--runtime', 'claude', '--pr', '501',
+    '--failure-file', failureFile], { cwd: fixture.root, graphDir: fixture.graphDir });
+  try {
+    const runCodex = () => deliverDispatch.build(['ci-fix', fixture.id, '--runtime', 'codex', '--pr', '501',
+      '--failure-file', failureFile], { cwd: fixture.root, graphDir: fixture.graphDir });
+    assert.deepStrictEqual(run().args.prs[0].files_modified, ['src/thing.js']);
+    assert.strictEqual('files_modified' in runCodex().context, false);
+    addScopeExtension(fixture.graphDir, fixture.id, ['src/extra.js']);
+    assert.deepStrictEqual(run().args.prs[0].files_modified, ['src/thing.js', 'src/extra.js']);
+    assert.strictEqual('files_modified' in runCodex().context, false);
+    fs.writeFileSync(path.join(fixture.graphDir, 'scope-extensions.json'), '{');
+    assert.throws(run, /scope-extensions\.json/);
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
 test('fix builders emit host-bound requests after checking evidence paths and digests', () => {
   const fixture = builderFixture('T-13-13');
   const failureFile = path.join(fixture.root, 'failure.log');
@@ -748,6 +770,34 @@ test('D-43: a Shipyard-shaped fixture resolves the worktree graph and plan exact
     });
     assert.ok(validated.required_refs.some((ref) => ref.path === '.planning/phases/01-demo/01-01-PLAN.md'));
     assert.ok(validated.required_refs.some((ref) => ref.path === 'src/helper.js'));
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+test('launch carries the recorded scope extension in the packet and refuses a corrupt record', async () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const fixture = shipyardFixture();
+  try {
+    const graphDir = path.join(fixture.root, '.planning', 'graph');
+    addScopeExtension(graphDir, fixture.id, ['src/extra.js']);
+    let captured;
+    const options = {
+      cwd: fixture.root,
+      stateDir: sharedStateDir,
+      spawn(command, spawnArgs) {
+        captured = JSON.parse(fs.readFileSync(spawnArgs[spawnArgs.indexOf('--request-file') + 1], 'utf8'));
+        return { pid: 999999, unref() {}, on() {} };
+      },
+    };
+    await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], options);
+    assert.deepStrictEqual(captured.args.tickets[0].contextPacket.immutable_scope.files_modified,
+      ['src/thing.js', 'src/extra.js']);
+    captured = null;
+    fs.writeFileSync(path.join(graphDir, 'scope-extensions.json'), '{');
+    await assert.rejects(deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'],
+      options), /scope-extensions\.json/);
+    assert.strictEqual(captured, null);
   } finally {
     cleanup(fixture.root);
   }
