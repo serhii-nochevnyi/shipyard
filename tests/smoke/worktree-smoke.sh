@@ -736,7 +736,7 @@ run_pr_epic() {
 for epic in feat/sample-phase feat/second-phase feat/MYD-12-keyed-phase epic/01-demo; do
   if out="$(run_pr_epic pr "$epic" main 2>&1)"; then
     bad "unbound aggregate creation refuses $epic" "$out"
-  elif [[ "$out" == *"require a graph, phase and owner binding"* ]]; then
+  elif [[ "$out" == *"aggregate PR operations require an epic branch and a graph"* ]]; then
     ok "unbound aggregate creation refuses $epic"
   else
     bad "unbound aggregate creation refuses $epic for missing binding" "$out"

@@ -1740,7 +1740,102 @@ function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, r
     : 'aggregate-ready-' + digest([...subject, baseOid]);
 }
 
+const ORDINARY_FLAGS = { create: ['graph-dir', 'phase', 'repo', 'expected-head', 'expected-base'] };
+
+function ordinaryRequested(argv, options) {
+  return argv[0] === 'create' && !argv.includes('--binding') && !effectEnvironment(options).SHIPYARD_EPIC_BINDING;
+}
+
+function ordinaryScope(action, argv, options) {
+  const args = argv.slice(1);
+  const epic = args.shift();
+  const requestedBase = args[0] && !args[0].startsWith('--') ? args.shift() : undefined;
+  const input = exactFlags(args, ORDINARY_FLAGS[action], { '--graph': 'graph-dir' });
+  if ((input['expected-head'] !== undefined || input['expected-base'] !== undefined)
+      && (!validOid(input['expected-head']) || !validOid(input['expected-base']))) {
+    fail('USAGE', 'aggregate create requires both expected commits when either is provided');
+  }
+  if (!epic || !input['graph-dir'] || input.phase !== undefined && !/^\d+$/.test(input.phase)) {
+    fail('USAGE', 'aggregate PR operations require an epic branch and a graph');
+  }
+  const worktree = fs.realpathSync(options.cwd || process.cwd());
+  const graphDir = resolveLaunchGraphDir({ worktree, explicitGraphDir: input['graph-dir'] });
+  const env = effectEnvironment(options);
+  const repo = epicAdmission.repositoryAndRoot(worktree, env);
+  if (!repo.slug) fail('REPO_UNRESOLVED', 'pull request effects require a verified GitHub origin');
+  if (input.repo && input.repo.toLowerCase() !== repo.slug.toLowerCase()) {
+    fail('REPO_UNRESOLVED', 'the aggregate repository differs from the execution origin');
+  }
+  const ctx = { graphDir, env, repo, worktree, options, step: effectStep(worktree, options, env) };
+  const ref = canonicalRef(epic, 'epic branch');
+  const branch = ref.slice('refs/heads/'.length);
+  const graph = readJsonBounded(path.join(graphDir, 'tickets.json'));
+  const slug = repo.slug.toLowerCase();
+  const entries = Object.entries(graph.tickets || {}).filter(([, row]) => row.epic === branch
+    && (!row.repo || row.repo.toLowerCase() === slug));
+  const phases = new Set(entries.map(([, row]) => phaseNumber(row.phase)));
+  if (phases.size !== 1 || input.phase !== undefined && !phases.has(phaseNumber(input.phase))) {
+    fail('EFFECT_HELD', 'the epic branch is not an epic of this graph');
+  }
+  const [phase] = phases;
+  ctx.phase = phase;
+  const rows = entries.map(([, row]) => row);
+  const members = entries.map(([ticket]) => ({ ticket }));
+  const meta = Object.entries(graph.epics || {}).find(([key, value]) => Number(key) === phase && value?.branch === branch)?.[1] || null;
+  const foreign = rows.every(row => row.repo != null);
+  const projectRoot = path.resolve(graphDir, '..', '..');
+  const controller = createRunController();
+  const view = controller.readEpic(bindEpic({ graphDir, phase }));
+  const integration = resolveIntegrationBranch({ projectRoot, repo: foreign ? repo.slug : null,
+    exec: (_file, ghArgs) => ctx.step('gh', ['repo', 'view', repo.slug, ...ghArgs.slice(ghArgs.indexOf('--json'))]) });
+  const target = bindEffectTarget({ worktree, branch, relatedBranches: [integration] });
+  // @security: an unbound effect is allowed only when no epic record and no protection covers the target.
+  if (view.mode !== 'legacy' || view.restart || view.owner !== null
+      || controller.lookupProtectedTarget(target, { includeOutstanding: true }).status !== 'legacy') {
+    fail('EPIC_OWNER_REQUIRED', 'the effect requires a current epic binding');
+  }
+  if (requestedBase && canonicalRef(requestedBase, 'integration base') !== canonicalRef(integration, 'integration base')) {
+    fail('EFFECT_HELD', 'the requested base differs from the canonical integration branch');
+  }
+  const base = integration;
+  const head = exactRemoteRef(ctx.step, branch), baseOid = exactRemoteRef(ctx.step, base);
+  if (!head || !baseOid) fail('REF_UNVERIFIED', 'origin has no verified aggregate head and integration base');
+  if (input['expected-head'] !== undefined && (input['expected-head'] !== head || input['expected-base'] !== baseOid)) {
+    fail('REF_UNVERIFIED', 'the aggregate source or integration base differs from the expected commits');
+  }
+  const details = { repo: repo.slug, repository: repo.repository, common: repo.common, branch, ref,
+    base, baseRef: canonicalRef(base, 'integration base'), head, baseOid,
+    marker: `<!-- integration-publication:${crypto.randomUUID()} -->` };
+  return { ctx, input, branch, ref, base, head, baseOid, rows, members, meta, foreign, projectRoot, details };
+}
+
+async function ordinaryAggregate(argv, options) {
+  const scope = ordinaryScope('create', argv, options);
+  const { ctx, branch, base, head, baseOid, rows, members, meta, projectRoot, details } = scope;
+  const { step, repo, worktree, env } = ctx;
+  const print = (pr, state) => ({ pr: pr?.number || null, draft: pr?.draft ?? null, head, base, state });
+  const existing = aggregateRevision(ctx, details, null);
+  if (existing) return print(existing, 'open');
+  const comparison = effectJson(step, ['api', `repos/${repo.slug}/compare/${baseOid}...${head}`]);
+  if (!Number.isSafeInteger(comparison?.ahead_by) || comparison.ahead_by < 0 || comparison.base_commit?.sha !== baseOid) {
+    fail('REF_UNVERIFIED', 'the aggregate diff could not be verified');
+  }
+  if (comparison.ahead_by === 0) return print(null, 'no-diff');
+  const body = aggregateTitleBody({ ctx, branch, base, projectRoot, rows, members, meta }, details);
+  try {
+    verifyAggregateSubmission({ worktree, repo, details, pr: null, create: true }, step, env);
+    step('gh', ['pr', 'create', '--repo', repo.slug, '--base', base, '--head', branch, '--draft',
+      '--title', body.title, '--body-file', body.file]);
+  } finally { fs.rmSync(body.directory, { recursive: true, force: true }); }
+  const pr = aggregateRevision(ctx, details, null);
+  if (!pr || !pr.draft || (pr.body || '').split('\n').filter(line => line === details.marker).length !== 1) {
+    fail('PR_UNVERIFIED', 'aggregate creation has no verified live result');
+  }
+  return print(pr, 'open');
+}
+
 async function aggregatePr(argv, options = {}) {
+  if (ordinaryRequested(argv, options)) return ordinaryAggregate(argv, options);
   const input = aggregateArgs(argv, options);
   const { ctx, action, branch, ref, base, recheckGraph } = input;
   const { controller, owner, step, repo, worktree } = ctx;

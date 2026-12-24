@@ -2321,26 +2321,25 @@ test('publish old argv cannot publish a protected ticket from another graph', ()
   }
 });
 
-test('aggregate epic PR shell refuses an unbound draft creation', () => {
-  const f = shipyardFixture();
-  const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-gh-'));
+epicDispatchTest('aggregate epic PR shell refuses an unbound draft creation on a protected phase', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-unbound-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
   try {
-    const log = path.join(stub, 'create');
-    fs.writeFileSync(path.join(stub, 'gh'), [
-      '#!/bin/sh', 'case "$1 $2" in',
-      '"pr create") touch "$EFFECT_LOG" ;;',
-      '"pr list") if test -f "$EFFECT_LOG"; then echo 77; fi ;;',
-      '"api "*) echo 1 ;;',
-      'esac', '',
-    ].join('\n'), { mode: 0o755 });
-    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', 'epic/demo', 'main'], {
-      cwd: f.root, encoding: 'utf8',
-      env: { ...process.env, PATH: stub + path.delimiter + process.env.PATH, EFFECT_LOG: log },
+    const f = aggregateFixture(area, true);
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+      '--graph', f.graphDir, '--phase', '1', '--repo', f.repo], {
+      cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined },
     });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /binding|owner/i);
-    assert.equal(fs.existsSync(log), false);
-  } finally { cleanup(f.root, stub); }
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
 });
 
 function publishFixtureClaim(f, area, mode) {
@@ -2723,7 +2722,8 @@ if (path.basename(process.argv[1]) === 'git') {
       const number = Math.max(76, ...data.pulls.map(pr => pr.number)) + 1;
       const ref = branch => ({ ref: branch, sha: data.refs[branch], repo: { full_name: data.repo } });
       row = { number, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/' + data.repo + '/pull/' + number,
-        body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base) };
+        body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base),
+        labels: args.flatMap((arg, i) => arg === '--label' ? [args[i + 1]] : []) };
       data.pulls.push(row);
     } else {
       row = data.pulls.find(row => row.number === Number(args[2]));
@@ -2811,6 +2811,93 @@ for (const fixture of [
     }
   });
 }
+
+function unboundShell(f, action, ...rest) {
+  return spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), action, ...rest], {
+    cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined },
+  });
+}
+
+epicDispatchTest('aggregate epic PR shell opens one draft without an epic record', () => {
+  for (const fixture of [
+    { branch: 'feat/sample-phase', meta: { phaseDir: '01-sample-phase' }, title: 'feat: sample phase' },
+    { branch: 'epic/03-legacy-phase', title: 'epic: 03-legacy-phase integration', legacy: true },
+  ]) {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const f = aggregateFixture(area, true, fixture);
+      const args = ['pr', f.epicA, 'main', '--graph', f.graphDir, '--phase', '1', '--repo', f.repo];
+      const first = unboundShell(f, ...args);
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+      const [pr] = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+      assert.equal(pr.draft, true);
+      assert.equal(pr.title, fixture.title);
+      assert.deepEqual(pr.labels, []);
+      if (!fixture.legacy) assert.match(pr.body, /^- Add search filters\n- Patch a crash on load$/m);
+      const second = unboundShell(f, ...args);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  }
+});
+
+epicDispatchTest('aggregate epic PR shell prints nothing when an unbound epic has no commit ahead', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+      '--graph', f.graphDir, '--phase', '1', '--repo', f.repo], {
+      cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined, AGGREGATE_NO_DIFF: '1' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /no-diff-yet/);
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound call for a branch the graph does not know', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const result = unboundShell(f, 'pr', 'epic/unknown', 'main', '--graph', f.graphDir, '--repo', f.repo);
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound ready', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const result = unboundShell(f, 'ready', f.epicA, '--pr', '77', '--head', f.head, '--graph', f.graphDir, '--phase', '1');
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
 
 async function waitForEffect(predicate, duration = 60000) {
   const until = Date.now() + duration;
