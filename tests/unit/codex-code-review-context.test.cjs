@@ -24,6 +24,7 @@ const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts
 const context = require(path.join(scripts, 'codex-code-review-context.cjs'));
 const artifact = require(path.join(scripts, 'role-artifact.cjs'));
 const target = require(path.join(scripts, 'architecture-target.cjs'));
+const core = require(path.join(scripts, 'code-review-core.cjs'));
 const policy = require(path.join(scripts, 'model-policy.cjs'));
 const packets = require(path.join(scripts, 'context-packet.cjs'));
 const partitions = require(path.join(scripts, 'codex-arch-review-context.cjs'));
@@ -47,6 +48,9 @@ function fixture(label = 'plain', sameRoot = false) {
   row.files = ['src/reviewed.txt'];
   write(project, '.planning/graph/tickets.json', JSON.stringify(graph));
   write(project, 'src/reviewed.txt', Array.from({ length: 120 }, (_, i) => 'const value' + i + ' = ' + i + ';').join('\n') + '\n');
+  const merged = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json')));
+  for (const entry of Object.values(merged)) entry.status = 'merged';
+  write(project, '.planning/graph/delivery-state.json', JSON.stringify(merged));
   git(project, ['add', '.']); git(project, ['commit', '-m', 'phase graph and reviewed source']);
   let root = project;
   if (sameRoot) git(root, ['switch', '-c', row.epic]);
@@ -64,6 +68,19 @@ function fixture(label = 'plain', sameRoot = false) {
     prepare(extra = {}, launch = {}) { return context.prepare(scope(), { role: 'code-review', context: {}, signals: {}, ...launch },
       { ...options, inflightDispatchId: crypto.randomUUID(), ...extra }); },
     commit(change) { change(); git(root, ['add', 'src/reviewed.txt']); git(root, ['commit', '-m', 'fix reviewed source']); pr.headRefOid = git(root, ['rev-parse', 'HEAD']); },
+    setStatuses(statuses) {
+      for (const [id, status] of Object.entries(statuses)) {
+        if (!graph.tickets[id]) {
+          const plan = `.planning/phases/38-codex-arch-review/38-0${id.slice(-1)}-PLAN.md`;
+          graph.tickets[id] = { ...row, branch: `ticket/${id}`, plan };
+          write(project, plan, fs.readFileSync(path.join(project, row.plan)));
+          state[id] = { pr: 300 + Number(id.slice(-1)) };
+        }
+        if (status === undefined) delete state[id].status; else state[id].status = status;
+      }
+      write(project, '.planning/graph/tickets.json', JSON.stringify(graph));
+      write(project, '.planning/graph/delivery-state.json', JSON.stringify(state));
+    },
     cleanup() { fs.rmSync(parent, { recursive: true, force: true }); } };
 }
 
@@ -356,6 +373,116 @@ test('code-review extended round pins that a record removed after prepare makes 
     }), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
     assert.equal(artifact.authenticatedArchivePins(f.root).length, 9);
   } finally { f.cleanup(); }
+});
+
+const sealedSlot = r => [r.value.prepared.round.slot, r.value.prepared.packet.role_context.review_slot,
+  r.result.result.review_slot, JSON.parse(fs.readFileSync(r.result.artifact.ref)).review_slot];
+const extensionKeys = r => [r.value.prepared.packet.role_context, r.result.result, JSON.parse(fs.readFileSync(r.result.artifact.ref))]
+  .filter(value => Object.hasOwn(value, 'review_extension'));
+const extensionStore = () => path.join(home, '.local/state/shipyard/code-review-publications');
+const corruptExtensions = f => {
+  for (const dir of fs.readdirSync(extensionStore()))
+    fs.writeFileSync(path.join(extensionStore(), dir, `${f.pr.number}.extensions.json`), '{');
+};
+
+test('REQ-239 a review of a fully merged ticket set is a final and seals slot one', () => {
+  const f = fixture();
+  try {
+    f.setStatuses({ 'T-38-02': 'merged' });
+    const r = review(f);
+    assert.deepEqual(sealedSlot(r), [1, 1, 1, 1]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-239 a final takes the spent needs-fix rounds plus one as its slot, and three passes spend none', () => {
+  const f = fixture();
+  try {
+    sealThreeRounds(f);
+    f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
+    const extension = grantExtension(f);
+    const fourth = review(f, spendRound(4));
+    assert.deepEqual(sealedSlot(fourth), [4, 4, 4, 4]);
+    assert.deepEqual(fourth.result.result.review_extension, extension);
+  } finally { f.cleanup(); }
+  const g = fixture();
+  try {
+    for (let n = 1; n <= 3; n++) {
+      if (n > 1) g.commit(() => fs.appendFileSync(path.join(g.root, 'src/reviewed.txt'), '\n'));
+      assert.equal(review(g).result.result.verdict, 'pass');
+    }
+    g.commit(() => fs.appendFileSync(path.join(g.root, 'src/reviewed.txt'), '\n'));
+    const next = review(g);
+    assert.equal(next.value.prepared.round.round, 4);
+    assert.deepEqual(sealedSlot(next), [1, 1, 1, 1]);
+  } finally { g.cleanup(); }
+});
+
+for (const [name, statuses] of [
+  ['the only ticket open', { 'T-38-01': 'open' }],
+  ['one of two tickets open', { 'T-38-02': 'open' }],
+  ['one of two tickets without evidence status', { 'T-38-02': undefined }],
+  ['the only ticket without evidence status', { 'T-38-01': undefined }],
+]) test('REQ-238 a review with ' + name + ' is a portion that seals no slot and no extension', () => {
+  const f = fixture();
+  try {
+    f.setStatuses(statuses);
+    const r = review(f);
+    assert.deepEqual(sealedSlot(r), [null, null, null, null]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-238 a portion after three sealed needs-fix finals reads no extension record and seals no slot', () => {
+  const f = fixture();
+  try {
+    sealThreeRounds(f);
+    f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
+    grantExtension(f);
+    corruptExtensions(f);
+    assert.throws(() => f.prepare(), error => error.code !== 'CODE_REVIEW_ROUND_LIMIT');
+    f.setStatuses({ 'T-38-01': 'open' });
+    const r = review(f, spendRound(4));
+    assert.equal(r.value.prepared.round.round, 4);
+    assert.deepEqual(sealedSlot(r), [null, null, null, null]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-238 roundLookup is asked for a portion exactly when the ticket set is not fully merged', () => {
+  const f = fixture();
+  const original = core.roundLookup, seen = [];
+  core.roundLookup = options => { seen.push(options.portion); return original(options); };
+  try {
+    f.prepare();
+    f.setStatuses({ 'T-38-02': 'merged' });
+    f.prepare();
+    f.setStatuses({ 'T-38-02': 'pr-open' });
+    f.prepare();
+    f.setStatuses({ 'T-38-02': undefined });
+    f.prepare();
+    f.setStatuses({ 'T-38-01': 'open', 'T-38-02': 'merged' });
+    f.prepare();
+    assert.deepEqual(seen, [false, false, true, true, true]);
+  } finally { core.roundLookup = original; f.cleanup(); }
+});
+
+test('REQ-240 a lookup that returns limit is refused with the core message for every reason, final or portion', () => {
+  const f = fixture();
+  const original = core.roundLookup, seen = [];
+  try {
+    for (const [portion, statuses] of [[false, {}], [true, { 'T-38-02': 'open' }]]) {
+      f.setStatuses(statuses);
+      for (const [reason, limit] of [['spent', 3], ['spent', 4], ['spent', 5], ['no-record', 3], ['no-delta', 4],
+        ['ceiling', 5], ['incomplete', 3], ['portions', 3], ['lineage', 3]]) {
+        const round = { round: null, state: 'limit', rounds_used: 0, limit, reason };
+        core.roundLookup = options => { seen.push(options.portion); return { countable: [], extension: null, slot: null, spent: 0, ...round }; };
+        assert.throws(() => f.prepare(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT'
+          && error.message === 'codex-code-review-context: ' + core.limitMessage(round));
+        assert.equal(seen.pop(), portion);
+      }
+    }
+  } finally { core.roundLookup = original; f.cleanup(); }
 });
 
 function reverseReviewKeys(value) {
