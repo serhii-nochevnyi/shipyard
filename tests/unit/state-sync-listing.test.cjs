@@ -1360,4 +1360,123 @@ test('a parent merged into main while the epic is not verified merged stays fail
   }
 });
 
+suite('state-sync — --scope limits the published board to the run\'s tickets');
+
+const OUT = 'T-43-02';
+function scopeFixture() {
+  return fixture({ tickets: {
+    [TICKET]: ticket(),
+    [OUT]: ticket({ branch: 'ticket/T-43-02-other', title: 'other' }),
+  } });
+}
+function front(f) {
+  return JSON.parse(fs.readFileSync(path.join(f.graphDir, 'delivery-front.json'), 'utf8'));
+}
+function inAnyBucket(board, id) {
+  return JSON.stringify([board.actionable, board.waiting, board.parked]).includes(id);
+}
+
+test('without the flag both tickets are listed and no scope_by_run key is written', () => {
+  const f = scopeFixture();
+  try {
+    const result = run(f);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET, OUT]);
+    assert.ok(!('scope_by_run' in board));
+    assert.ok(!/outside this run:/.test(result.stdout));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a scope naming every ticket equals the unscoped front but for the scope list and stamps', () => {
+  const plain = scopeFixture();
+  const scoped = scopeFixture();
+  try {
+    assert.equal(run(plain).status, 0);
+    const result = run(scoped, ['--scope', `${TICKET},${OUT}`]);
+    assert.equal(result.status, 0, result.stderr);
+    const drop = ['scope_by_run', 'generated_at', 'observed_at', 'generation', 'dispatches_applied_at'];
+    const strip = (board) => Object.fromEntries(Object.entries(board).filter(([k]) => !drop.includes(k)));
+    assert.deepEqual(strip(front(scoped)), strip(front(plain)));
+    assert.deepEqual(front(scoped).scope_by_run, [TICKET, OUT]);
+  } finally {
+    fs.rmSync(plain.root, { recursive: true, force: true });
+    fs.rmSync(scoped.root, { recursive: true, force: true });
+  }
+});
+
+test('a scope of one ticket keeps the other out of every bucket but not out of the state', () => {
+  const f = scopeFixture();
+  try {
+    const result = run(f, ['--scope', TICKET]);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET]);
+    assert.equal(board.actionable_count, 1);
+    assert.ok(!inAnyBucket(board, OUT));
+    assert.deepEqual(board.scope_by_run, [TICKET]);
+    assert.deepEqual(Object.keys(state(f)).sort(), [TICKET, OUT]);
+    const lines = result.stdout.split('\n');
+    const outside = lines.indexOf(`outside this run: ${OUT}`);
+    assert.ok(outside >= 0, result.stdout);
+    assert.ok(outside < lines.findIndex(l => l.startsWith('front:')));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('the mirror scope publishes the mirror board', () => {
+  const f = scopeFixture();
+  try {
+    assert.equal(run(f, ['--scope', OUT]).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [OUT]);
+    assert.ok(!inAnyBucket(board, TICKET));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a merged in-scope ticket leaves the other ticket outside and listed', () => {
+  const f = fixture({
+    tickets: { [TICKET]: ticket(), [OUT]: ticket({ branch: 'ticket/T-43-02-other', title: 'other' }) },
+    ledger: 301,
+    previousState: { [TICKET]: priorMergedRow(301) },
+  });
+  try {
+    const result = run(f, ['--scope', TICKET]);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.equal(board.actionable_count, 0);
+    assert.ok(!inAnyBucket(board, OUT));
+    assert.match(result.stdout, new RegExp(`outside this run: ${OUT}`));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a bad scope is refused before anything is written', () => {
+  const cases = {
+    unknown: { args: ['--scope', 'T-43-99'], env: {}, text: /T-43-99/ },
+    empty: { args: ['--scope', ''], env: {}, text: /--scope/ },
+    binding: { args: ['--scope', TICKET, '--epic-binding', '{}'], env: {}, text: /--scope/ },
+    inherited: { args: ['--scope', TICKET], env: { SHIPYARD_EPIC_BINDING: '{}' }, text: /--scope/ },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const f = scopeFixture();
+    try {
+      const result = run(f, c.args, c.env);
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, c.text, name);
+      assert.match(result.stderr, /--scope/, name);
+      assert.ok(!fs.existsSync(path.join(f.graphDir, 'delivery-front.json')), name);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('the scope is per call: a later call without the flag restores the full board', () => {
+  const f = scopeFixture();
+  try {
+    assert.equal(run(f, ['--scope', TICKET]).status, 0);
+    assert.equal(run(f).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET, OUT]);
+    assert.ok(!('scope_by_run' in board));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 done();

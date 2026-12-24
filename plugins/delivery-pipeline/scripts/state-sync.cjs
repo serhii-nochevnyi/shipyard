@@ -51,7 +51,7 @@ const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname,
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
-  authenticateEpicObserver, dependencyDigest, readEpicView } = require('./front.cjs');
+  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
 const { createGraphRunStore, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, candidateRevisions, publicationHead,
@@ -263,6 +263,8 @@ const parkedArg = argv.indexOf('--parked');
 const requestedParks = parkedArg === -1
   ? []
   : String(argv[parkedArg + 1] || '').split(',').map((s) => s.trim()).filter(Boolean);
+const scopeArg = argv.indexOf('--scope');
+const scopeTickets = scopeArg === -1 ? null : parseScope(argv[scopeArg + 1]);
 
 // `reviewDecision` is deliberately NOT here. It is the single most expensive
 // field in `gh pr list` — on a monorepo the same 1000 rows cost 41s with it and
@@ -494,6 +496,14 @@ function publicationEpics() {
 function dependencyOwners(records) {
   return digest(records.map(({ identity, membership, mode, owner, requested_mode }) =>
     [identity, membership, mode, owner.epoch, owner.lease_id, requested_mode ?? null]));
+}
+if (scopeTickets) {
+  if (!scopeTickets.length) fail('--scope needs at least one ticket id');
+  if (argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING) {
+    fail('--scope does not combine with an epic binding');
+  }
+  const unknownScope = scopeTickets.filter(id => !(graph.tickets || {})[id]);
+  if (unknownScope.length) fail(`--scope names ticket(s) not in the graph: ${unknownScope.join(', ')}`);
 }
 const publicationOwners = publicationEpics();
 const epicBinding = syncOwner(GRAPH_DIR, argv);
@@ -1790,8 +1800,10 @@ function publishState(runFacts) {
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
   };
+  const protectedOwned = controllerTickets.size ? Object.keys(state).filter(id => !controllerTickets.has(id)) : undefined;
+  const scopedOwned = ownedWithinScope(protectedOwned, scopeTickets);
   const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
-    ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
+    ...(scopedOwned ? { ownedTickets: scopedOwned } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
     front.fixpoint = false;
@@ -1844,7 +1856,7 @@ function publishState(runFacts) {
   // them and the board carries no generation until the next sync. That is fine
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
-  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, ...(scopeTickets ? { scope_by_run: scopeTickets } : {}), auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
   requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
@@ -2067,6 +2079,11 @@ for (const [id, s] of Object.entries(state)) {
 // end. Prose could not hold this rule: runs serialized on a CI watch and called
 // it a fixpoint while a dozen tickets were executable.
 if (runParked.length) console.log(`parked by this run: ${runParked.join(', ')}`);
+if (scopeTickets) {
+  const inScope = new Set(scopeTickets);
+  const outside = Object.keys(state).filter(id => !inScope.has(id) && !controllerTickets.has(id) && state[id].status !== 'merged');
+  if (outside.length) console.log(`outside this run: ${outside.join(', ')}`);
+}
 for (const line of formatFront(front)) console.log(line);
 console.log(
   `wrote .planning/graph/delivery-state.json, delivery-state.yaml, delivery-front.json ` +
@@ -2076,6 +2093,9 @@ console.log(
 }
 
 async function main(argv) {
+  if (argv.includes('--scope') && (argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING)) {
+    throw new Error('--scope does not combine with an epic binding');
+  }
   const graphSelection = require('./gsd-sync.cjs').resolveSyncGraph(argv);
   const owner = syncOwner(graphSelection.dir, argv);
   const inherited = Number(process.env[SYNC_DEADLINE_ENV]);

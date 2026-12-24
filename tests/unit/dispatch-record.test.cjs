@@ -1214,6 +1214,36 @@ test('the refresh inherits the sync\'s facts instead of restamping them', () => 
   assert.equal(front.auto_merge, 'epic');
 });
 
+test('a scoped board stays scoped through a mark, and the gate stays silent over the outside ticket', () => {
+  const { project, graph } = scratch({ 'T-01-01': { ...READY }, 'T-01-02': { ...READY } });
+  board(project, {
+    scope_by_run: ['T-01-01'],
+    actionable_count: 1,
+    actionable: { execute: ['T-01-01'], publish: [], fix: [], finalize: [], merge: [] },
+  });
+  execFileSync('node', [DISPATCH, 'mark', 'T-01-01', 'executor'], { cwd: project });
+  const front = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-front.json'), 'utf8'));
+  assert.deepStrictEqual(front.scope_by_run, ['T-01-01']);
+  assert.equal(front.actionable_count, 0);
+  assert.ok(!JSON.stringify([front.actionable, front.waiting, front.parked]).includes('T-01-02'));
+  const r = gate(project);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trim(), '');
+});
+
+test('without a scope the same refresh still lists the second ticket and the gate blocks', () => {
+  const { project, graph } = scratch({ 'T-01-01': { ...READY }, 'T-01-02': { ...READY } });
+  board(project, {
+    actionable_count: 2,
+    actionable: { execute: ['T-01-01', 'T-01-02'], publish: [], fix: [], finalize: [], merge: [] },
+  });
+  execFileSync('node', [DISPATCH, 'mark', 'T-01-01', 'executor'], { cwd: project });
+  const front = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-front.json'), 'utf8'));
+  assert.ok(!('scope_by_run' in front));
+  assert.deepStrictEqual(front.actionable.execute, ['T-01-02']);
+  assert.equal(JSON.parse(gate(project).stdout).decision, 'block');
+});
+
 suite('dispatch-record — one --graph spelling means one --graph parser');
 
 // The guard dispatches its fixers from inside ticket worktrees, which have no

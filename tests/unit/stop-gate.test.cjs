@@ -37,7 +37,7 @@ const SCRIPT = path.join(
 // gate's own arithmetic and wrong for the one question below — whether the hatch
 // opens over a phase that is merely NUMBERED lower than one that landed. That
 // answer is a collaboration, so the fixture is the real computed front.
-const { computeFront, epicKey } = require(path.join(
+const { computeFront, epicKey, ownedWithinScope } = require(path.join(
   __dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'
 ));
 const epicOf = (phase, over = {}) => ({
@@ -1420,6 +1420,36 @@ test('scoped epic arm governs the ordinary installed Stop session payload', () =
     os.userInfo = original;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+suite('stop-gate — a ticket outside the run\'s scope does not hold the stop');
+
+const SCOPE_TICKETS = { 'T-01-01': {}, 'T-01-02': {} };
+const scopedBoard = (state, scoped) => ({
+  generated_at: fresh(),
+  ...computeFront(SCOPE_TICKETS, state, {
+    maxConcurrentAgents: 4,
+    ...(scoped ? { ownedTickets: ownedWithinScope(undefined, ['T-01-01']) } : {}),
+  }),
+});
+const READY_ROW = { status: 'pending', ready: true };
+const MERGED_ROW = { status: 'merged' };
+
+test('the unscoped front of the same tickets blocks (the negative control)', () => {
+  const v = run(scopedBoard({ 'T-01-01': MERGED_ROW, 'T-01-02': READY_ROW }, false));
+  assert.equal(v.decision, 'block');
+  assert.ok(v.reason.includes('T-01-02'));
+});
+
+test('only an out-of-scope ticket is actionable: the gate allows the stop', () => {
+  assert.equal(run(scopedBoard({ 'T-01-01': MERGED_ROW, 'T-01-02': READY_ROW }, true)), null);
+});
+
+test('an in-scope actionable ticket still blocks, and the reason names it and not the other', () => {
+  const v = run(scopedBoard({ 'T-01-01': READY_ROW, 'T-01-02': READY_ROW }, true));
+  assert.equal(v.decision, 'block');
+  assert.ok(v.reason.includes('T-01-01'));
+  assert.ok(!v.reason.includes('T-01-02'));
 });
 
 done();
