@@ -613,7 +613,7 @@ test('--json carries the numbers the policy reads', () => {
   seed(graph, [attempt('aaaa', 'h1'), attempt('aaaa', 'h2'), attempt('bbbb', 'h3')]);
   const got = verdict(project, ['--signature', 'aaaa', '--head', 'h4']);
   assert.deepEqual(Object.keys(got).sort(),
-    ['depth_spent', 'distinct', 'head', 'k', 'seen', 'signature', 'verdict']);
+    ['depth_spent', 'distinct', 'head', 'k', 'seen', 'shared_cause', 'signature', 'verdict']);
   assert.equal(got.signature, 'aaaa');
   assert.equal(got.head, 'h4');
   assert.equal(got.seen, 2, 'seen = how many prior attempts carried THIS signature');
@@ -1152,7 +1152,8 @@ test('decideCause: sibling, scope extension, base, missing cause, corrupt record
 test('cause CLI: records and decides, never touches the journal or the verdict', () => {
   const { project, graph } = scratch();
   const verdictOf = () => verdict(project, ['--signature', SIG, '--head', HEAD, '--graph', graph]);
-  const before = verdictOf();
+  const sansCause = () => { const { shared_cause, ...rest } = verdictOf(); return rest; };
+  const before = sansCause();
   const r = run(['cause', 'T-20-01', '--signature', SIG, '--head', HEAD, '--file', 'src/a.js',
     '--error-class', 'assertion', '--graph', graph, '--json'], { cwd: project });
   assert.equal(r.status, 0, r.stderr);
@@ -1161,7 +1162,7 @@ test('cause CLI: records and decides, never touches the journal or the verdict',
   assert.equal(out.shared, false);
   assert.ok(fs.existsSync(causeFile(graph)));
   assert.ok(!fs.existsSync(path.join(graph, 'delivery-log.jsonl')), 'the journal is not created');
-  assert.deepEqual(verdictOf(), before);
+  assert.deepEqual(sansCause(), before);
   const u = run(['cause', 'T-20-01', '--signature', 'unknown-0123456789abcdef', '--head', HEAD,
     '--graph', scratch().graph, '--json'], { cwd: project });
   assert.equal(u.status, 0, u.stderr);
@@ -1170,6 +1171,25 @@ test('cause CLI: records and decides, never touches the journal or the verdict',
   assert.equal(uo.reason, 'unknown_signature');
   assert.equal(run(['cause', 'T-20-01', '--head', HEAD, '--graph', graph]).status, 2);
   assert.equal(run(['cause', 'T-20-01', '--signature', SIG, '--graph', graph]).status, 2);
+});
+
+test('verdict --json carries shared_cause: single, base, unknown signature, unreadable record', () => {
+  const { project, graph } = scratch();
+  const args = (sig) => ['--signature', sig, '--head', HEAD, '--graph', graph];
+  const single = { shared: false, reason: 'single', with: [], file: '', repair: null };
+  assert.deepEqual(verdict(project, args(SIG)).shared_cause, single);
+  M.recordCause(graph, { signature: SIG, ticket: null, head: HEAD, file: 'src/a.js', base: { pr: 9, head: HEAD2 } });
+  assert.deepEqual(verdict(project, args(SIG)).shared_cause,
+    { shared: true, reason: 'base', with: [], file: 'src/a.js', repair: null });
+  assert.equal(verdict(project, args('unknown-0123456789abcdef')).shared_cause.reason, 'unknown_signature');
+  fs.writeFileSync(causeFile(graph), '{');
+  const r = run(['verdict', 'T-20-01', ...args(SIG), '--json'], { cwd: project });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).shared_cause.reason, 'record_unreadable');
+  assert.ok(/ci-causes\.json/.test(r.stderr), r.stderr);
+  const plain = run(['verdict', 'T-20-01', ...args(SIG)], { cwd: project });
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(plain.stdout.trim(), 'first');
 });
 }
 

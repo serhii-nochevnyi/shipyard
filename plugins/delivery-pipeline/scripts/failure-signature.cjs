@@ -807,7 +807,13 @@ if (require.main === module) {
         '  on the Workflow path, or `effort_applied=unknown|unsupported` where the spawn could carry no usable effort.\n'
       );
     }
-    console.log(flags.json ? JSON.stringify(got) : got.verdict);
+    let sharedCause = { shared: false, reason: 'record_unreadable', with: [], file: '', repair: null };
+    try {
+      sharedCause = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket });
+    } catch (e) {
+      process.stderr.write(`failure-signature: ${e.message}\n`);
+    }
+    console.log(flags.json ? JSON.stringify({ ...got, shared_cause: sharedCause }) : got.verdict);
     process.exit(0);
   }
 
