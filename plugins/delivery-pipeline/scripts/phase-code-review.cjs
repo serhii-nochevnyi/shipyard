@@ -253,9 +253,26 @@ function fixTickets(input, options = {}) {
   if (current.repair === 'human') (options.stderr || process.stderr).write(
     `The review can no longer re-check a repair; BLOCKERs stay visible on the PR. ${refusal(current.state, current.reason, stored.mode)}\n`);
   if (current.repair !== 'tickets') return [];
-  return stored.current.findings.filter(finding => finding.severity === 'BLOCKER' && finding.blocking).map(finding => ({
-    finding_id: finding.id, title: finding.fix_ticket.title, scope: finding.fix_ticket.scope,
-    files: [...finding.fix_ticket.files], depends_on: [...(finding.fix_ticket.depends_on || [])] }));
+  return stored.current.findings.filter(finding => finding.severity === 'BLOCKER' && finding.blocking).map(finding => {
+    const row = { finding_id: finding.id, title: finding.fix_ticket.title, scope: finding.fix_ticket.scope,
+      files: [...finding.fix_ticket.files], depends_on: [...(finding.fix_ticket.depends_on || [])] };
+    const decision = core.fixDecision(finding.fix_ticket.decision);
+    if (decision) row.decision = decision;
+    return row;
+  });
+}
+
+function repair(input, options = {}) {
+  const current = status(input, options), held = details.get(current);
+  if (held.mode.mode === 'report') throw Object.assign(new Error('repair is not admitted in report mode; list the fixes with fix-tickets'), { code: 'REPAIR_REPORT_MODE' });
+  if (current.state === 'unmatched') throw new Error('repair requires a phase epic PR that matches the graph');
+  const codeReview = fixTickets(input, options);
+  const phaseRepair = require('./phase-repair.cjs');
+  const admit = options.admit || phaseRepair.admit;
+  const result = admit({ projectRoot: held.mode.project_root, graphDir: held.mode.graph_dir,
+    phaseDir: path.join(held.mode.project_root, '.planning', 'phases', held.ctx.match.phase_dir), phase: current.phase,
+    repo: held.ctx.repo ?? null, sources: { codeReview, integrator: input.integratorFindings || [], archReview: input.archFindings || [] } }, options.repair);
+  return { ...result, review: { state: current.state, repair: current.repair } };
 }
 
 const clip = (value, max) => value.slice(0, Math.max(0, max)).replace(/[\ud800-\udbff]$/, '').trimEnd();
@@ -716,25 +733,34 @@ function verifyCodeReview(input, options = {}) {
   return { ...current, ok: gate.ok, reason: gate.ok ? current.reason : gate.message };
 }
 
-module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
+module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, repair, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
 
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2), verb = argv[0];
     const usage = message => { throw Object.assign(new Error(message), { code: 'USAGE', exitCode: 2 }); };
     const extending = verb === 'extend', portioning = verb === 'portion-owed';
-    if (!['status', 'gate', 'fix-tickets', 'publish', 'extend', 'portion-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
-      usage('phase-code-review.cjs <status|gate|fix-tickets|publish|portion-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
+    if (!['status', 'gate', 'fix-tickets', 'repair', 'publish', 'extend', 'portion-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
+      usage('phase-code-review.cjs <status|gate|fix-tickets|repair|publish|portion-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
     const input = extending ? {} : { phaseDirectory: argv[1] }, seen = new Set();
     const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree',
       ...(portioning ? { '--runtime': 'runtime', '--outstanding': 'outstanding' } : {}),
+      ...(verb === 'repair' ? { '--integrator-findings': 'integratorFindings', '--arch-findings': 'archFindings' } : {}),
       ...(extending ? { '--reason': 'reason', '--confirm': 'confirm' } : {}) };
     for (let i = extending ? 1 : 2; i < argv.length; i += 2) {
       const name = names[argv[i]], value = argv[i + 1];
       if (!name || seen.has(name) || !value || value.startsWith('--')) usage(`invalid argument ${argv[i]}`);
       seen.add(name);
       if (name === 'outstanding' && !['yes', 'no'].includes(value)) usage('--outstanding accepts only yes or no');
-      if (['phase', 'pr'].includes(name)) {
+      if (name === 'integratorFindings' || name === 'archFindings') {
+        let stat, parsed;
+        try { stat = fs.statSync(value); } catch { usage(`${argv[i]} file is unreadable`); }
+        if (!stat.isFile() || stat.size > 1048576) usage(`${argv[i]} must be a regular file of at most 1 MiB`);
+        try { parsed = JSON.parse(fs.readFileSync(value, 'utf8')); } catch { usage(`${argv[i]} must hold JSON`); }
+        const list = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.findings) ? parsed.findings : null;
+        if (!list) usage(`${argv[i]} must hold an array of findings or an object with a findings array`);
+        input[name] = list;
+      } else if (['phase', 'pr'].includes(name)) {
         if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) usage(`${argv[i]} requires a positive integer`);
         input[name] = Number(value);
       } else {
@@ -751,7 +777,7 @@ if (require.main === module) {
       const result = publish(input); console.log(JSON.stringify(result));
       process.exitCode = result.status.ok && result.comment.ok ? 0 : 1;
     } else if (extending) console.log(JSON.stringify(extend(input)));
-    else console.log(JSON.stringify(verb === 'status' ? status(input) : fixTickets(input)));
+    else console.log(JSON.stringify(verb === 'status' ? status(input) : verb === 'repair' ? repair(input) : fixTickets(input)));
   } catch (error) {
     process.stderr.write(`${error.code ? error.code + ': ' : ''}${error.message}\n`);
     const hint = hintForError(error); if (hint) process.stderr.write(`${hint}\n`);
