@@ -222,6 +222,55 @@ test('architecture conform/violation results retain every blocker and exact revi
   }
 });
 
+test('an architecture violation may carry a validated fix ticket and an adr-outdated finding may not', () => {
+  const value = fixture('arch-review', 'T-58-26-arch-fix-ticket');
+  try {
+    const result = archResult(value.root, value.boundaryTicket);
+    const opts = {
+      role: 'arch-review',
+      evidencePath: evidence(value.root, '.shipyard-arch-review-evidence.md', 'Command: gh pr diff 404\nPath: x.cjs:44'),
+    };
+    const ticket = {
+      title: 'Repair the violation',
+      scope: 'validate the complete finding index',
+      files: ['plugins/delivery-pipeline/scripts/x.cjs'],
+      decision: { touches: [{ adr: 'ADR-014', label: 'R-4' }], changes: 'none' },
+    };
+    const withTicket = (fixTicket) => ({ ...result, findings: [{ ...result.findings[0], fix_ticket: fixTicket }] });
+    const refuses = (res, code, ...patterns) => assert.throws(
+      () => roleArtifact.seal(sealInput(value, res, opts)),
+      (error) => error && error.code === code && patterns.every((pattern) => pattern.test(error.message)),
+    );
+
+    refuses(withTicket({ ...ticket, files: [] }), 'INCOMPLETE_FINDING', /fix_ticket\.files/);
+    refuses(withTicket({ ...ticket, decision: { touches: [], changes: 'maybe' } }), 'INCOMPLETE_FINDING', /fix_ticket\.decision/);
+    refuses({
+      ...result,
+      verdict: 'adr-outdated',
+      findings: [{
+        id: 'outdated', type: 'adr-outdated', adr: 'ADR-014', decision: '§4', reality: 'the code moved',
+        human_decision: 'amend the ADR?', summary: 'outdated decision', fix_ticket: ticket,
+      }],
+    }, 'INVALID_RESULT', /adr-outdated/, /fix_ticket/);
+    refuses({
+      ...result,
+      verdict: 'conform',
+      blocking_count: 0,
+      findings: [{ id: 'note', type: 'informational', blocking: false, summary: 'a note', fix_ticket: ticket }],
+    }, 'INVALID_RESULT', /only valid on a fix-ticket finding/);
+
+    const sealed = roleArtifact.seal(sealInput(value, withTicket(ticket), opts));
+    const read = roleArtifact.read(sealInput(value, undefined, {
+      role: 'arch-review',
+      artifactPath: sealed.artifact_ref,
+      artifactDigest: sealed.artifact_digest,
+    }));
+    assert.deepEqual(read.findings.findings[0].fix_ticket, ticket);
+  } finally {
+    fs.rmSync(value.root, { recursive: true, force: true });
+  }
+});
+
 test('architecture evidence without the reviewed head or merge-base tree cannot be sealed', () => {
   const value = fixture('arch-review', 'T-33-04-arch-missing-revision');
   try {
