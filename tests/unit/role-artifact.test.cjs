@@ -2752,7 +2752,7 @@ test('code-review carrier freshness authentic canonical lifecycle on both runtim
           const status = flow.status({ worktree: f.root, graphDir: f.graphDir, phase: Number(phase.match(/^\d+/)[0]),
             pr: pr.number, live: pr, defaultBranch: runtime === 'codex' ? 'main' : 'integration' });
           assert.equal(status.reuse, false);
-          assert.equal(status.rounds_used, 1); assert.equal(status.round_cap, 3);
+          assert.equal(status.rounds_used, 0); assert.equal(status.round_cap, 3);
           assert.equal(flow.evaluateGate(status).ok, false);
           assert.deepEqual(prior(), before);
           assert.deepEqual(fs.readFileSync(seal.artifact_ref), original);
