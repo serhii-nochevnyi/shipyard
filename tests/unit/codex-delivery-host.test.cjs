@@ -4067,6 +4067,22 @@ exec gpg "$@"
         }
         return;
       }
+      if (mutation === 'ci-shared-base') {
+        const signals = require('../../plugins/delivery-pipeline/scripts/failure-signature.cjs');
+        const signature = signals.computeSignature(ciLog, 'fixture CI').signature;
+        signals.recordCause(f.graphDir, { signature, ticket: null, head: 'a'.repeat(40), file: 'src/owned.txt',
+          base: { pr: 9, head: 'b'.repeat(40) } });
+        const journalBefore = fs.existsSync(journalFile) ? fs.readFileSync(journalFile) : null;
+        const response = await run();
+        assert.equal(response.ci_outcome.outcome, 'shared_cause');
+        assert.equal(response.status, 'shared_cause');
+        assert.equal(response.ci_outcome.shared_cause.reason, 'base');
+        assert.equal(launches, 0);
+        assert.equal(pushes, 0);
+        assert.equal(signals.readCauses(f.graphDir)[signature].tickets['T-38-04'].head, publishedHead);
+        assert.deepEqual(fs.existsSync(journalFile) ? fs.readFileSync(journalFile) : null, journalBefore);
+        return;
+      }
       if (mutation === 'ci-unknown') {
         const response = await run();
         assert.equal(response.ci_outcome.outcome, 'unknown_signature');
@@ -6635,7 +6651,7 @@ for (const mutation of ['ci-source', 'ci-source-replaced-head', 'ci-repeat', 'ci
   'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-previous-deployment-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
-  'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
+  'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-shared-base', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
 for (const mutation of ['ci-push-before-update', 'ci-published-base-advanced']) {
