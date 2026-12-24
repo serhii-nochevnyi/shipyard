@@ -21,6 +21,9 @@ The orchestrator supplies a `role_context` object:
 | `integration_base` | Integration base supplied by the host |
 | `ticket_set` | Complete phase membership and delivery evidence; review it, the host binds it and you do not return it |
 | `plan_acceptance` | Acceptance criteria of the phase plans; a plan whose body is omitted (`content_omitted`) is judged by these |
+| `adr_refs` | The ADR records the phase plans name, each `{id, path, sha256, bytes}`; read a record by its `path` when you judge what a fix touches |
+| `adr_labels` | Map from ADR id to the decision labels (`R-1`) that record prints; an empty list means the record prints none |
+| `adr_excluded`, `adr_unresolved` | `adr_excluded` lists records left out of `adr_refs` with a reason; `adr_unresolved` lists ADR ids a plan names that match no record. A decision in either is unknown to you |
 | `prior_findings` | Carried findings from `prior_sealed_findings`, with `recorded_disagreements` applied |
 | `review_round` | Integer 1 through 32: the position of this review in the delta lineage; it is not the count of rounds spent, read `review_slot` for that |
 | `review_slot` | Host-owned. `null` for a portion review, a review of an epic whose phase tickets have not all merged. An integer 1 through 5 for a final review: the number of earlier final reviews that ended `needs-fix`, plus one. Never repeat it in the result; the host seals it and refuses a result that carries it |
@@ -59,9 +62,9 @@ cannot also appear in returned findings at the same host identity.
    spending round goes to the human.
 2. `BLOCKER` means incorrect behaviour, a security defect or data loss. Supply
    a relative `path`, one positive integer `line`, a concrete `failure_scenario`
-   and `fix_ticket: {title, scope, files, depends_on}`. `files` is non-empty;
-   `depends_on` is an optional array of whitespace-free ticket ids. The host
-   preserves a complete fix ticket unchanged. Missing evidence demotes a
+   and `fix_ticket: {title, scope, files, depends_on, decision}`. `files` is non-empty;
+   `depends_on` and `decision` are optional; `depends_on` is an array of whitespace-free ticket ids. The host
+   preserves a complete fix ticket unchanged. It may also carry the optional `decision` described under Fix decision. Missing evidence demotes a
    BLOCKER to WARNING. A style or naming observation is a WARNING.
 3. Copy the cited source line into `line_text`. Never report a range for
    `line`. The host reads that line at the reviewed head and compares your
@@ -214,13 +217,30 @@ Example reviewer output before host normalization:
       "title": "Keep pending jobs until acknowledgement",
       "scope": "Delete the job after the acknowledgement returns.",
       "files": ["src/export/queue.js"],
-      "depends_on": []
+      "depends_on": [],
+      "decision": { "touches": [{ "adr": "ADR-014", "label": "R-4" }], "changes": "none" }
     }
   }],
   "dispositions": [],
   "evidence_markdown": "Complete review evidence."
 }
 ```
+
+## Fix decision
+
+A BLOCKER's `fix_ticket` may carry `decision`, which tells the host which locked
+decisions the fix acts on and whether it changes any. The shape is closed:
+`{ "touches": [{ "adr": "ADR-014", "label": "R-4" }], "changes": "none" }`.
+`touches` holds at most 16 entries, each an ADR id from `adr_refs` with a label
+that `adr_labels` lists for that record. `changes` is `none` when the fix leaves
+every listed decision as written, `changed` when it would amend, replace or
+contradict one, and `unsure` when you cannot tell. A fix that touches no recorded
+decision is `{ "touches": [], "changes": "none" }`. Never write a label
+`adr_labels` does not list; a fix that needs a decision from a record that prints
+no label, or from an id in `adr_unresolved`, is `unsure`. Leaving `decision` out means `unsure`.
+The host seals a well-formed `decision` unchanged and drops a malformed one from
+the finding, which then counts as `unsure`. A fix that changes a decision or is
+unsure goes to the human, and a fix that changes none becomes a ticket without one.
 
 ## Evidence
 

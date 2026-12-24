@@ -133,10 +133,10 @@ Neither the declarations nor an empty finding list prove source consumption.
 2. Walk the diff against that constraint list. Judge only conformance to
    recorded decisions — style and bugs belong to other reviewers.
 3. Distinguish three outcomes strictly:
-   - the code violates a decision that is still correct → `violation`
+   - the code violates a decision that is still correct → `violation`; a bounded code change that repairs it may be proposed as a `fix_ticket`
    - the code is right and the DECISION no longer fits reality → `adr-outdated`
      (this is an escalation to the human — changing a locked decision is
-     never the executor's call)
+     never the executor's call); it never carries a `fix_ticket`
    - no conflict → `conform`
 4. Treat an unverified checkable claim as a `violation`. In the finding, name
    the claim's file and line and write `missing command: <the narrowest command
@@ -168,9 +168,9 @@ Neither the declarations nor an empty finding list prove source consumption.
   changed integration head or base requires a fresh authenticated review of
   the exact current PR identity.
 - for `violation`: list each violated ADR/section, the offending hunk
-  (file:line), and the minimal remediation direction
+  (file:line), and the minimal remediation direction, and a `fix_ticket` when a bounded code change repairs it (see the complete judgment artifact)
 - for `adr-outdated`: which decision, what reality contradicts it, and what
-  the human must decide
+  the human must decide; no `fix_ticket`
 
 ## Complete judgment artifact
 
@@ -203,7 +203,14 @@ finding list is long:
       "line": 42,
       "hunk": "path/to/file:42",
       "remediation": "minimal remediation direction",
-      "summary": "why the decision is violated"
+      "summary": "why the decision is violated",
+      "fix_ticket": {
+        "title": "Route the read through the recorded interface",
+        "scope": "what the fix must change and why",
+        "files": ["path/to/file"],
+        "depends_on": [],
+        "decision": { "touches": [{ "adr": "ADR-014", "label": "R-4" }], "changes": "none" }
+      }
     }
   ]
 }
@@ -213,6 +220,17 @@ finding list is long:
 keeps every violating ADR, section, hunk, and remediation. An `adr-outdated`
 finding keeps the decision, the contradictory reality, and the precise human
 decision. Do not collapse these into the summary or add an agent-owned receipt.
+
+Where a bounded code change repairs it, a `violation` may carry a `fix_ticket` `{ title, scope, files, depends_on, decision }`
+(`files` non-empty, `depends_on` optional) and the host seals it unchanged. The decision
+being enforced is the one the violation names, so `touches` lists it and `changes` is
+`none` when the repair brings the code to that decision as written, `changed` when the
+repair would amend or contradict any decision, and `unsure` when you cannot tell. Copy each
+label as the record prints it, and never list a decision whose record prints no label (the
+fix is then `unsure`). Leaving `decision` out means `unsure`. `touches` holds at most 16
+entries. The host refuses a result whose `decision` is malformed. A violation without a
+`fix_ticket`, a fix that changes a decision, an unsure fix and every `adr-outdated` finding
+go to the human. An `adr-outdated` finding that carries `fix_ticket` is refused as `INVALID_RESULT`.
 
 Before the authenticated dispatch, the host clears the evidence scratch file for
 this worktree:
