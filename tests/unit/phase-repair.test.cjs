@@ -2,13 +2,22 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { fixture } = require('./rc55-fixture.cjs');
 
-const modulePath = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/phase-repair.cjs');
+const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts');
+const modulePath = path.join(scripts, 'phase-repair.cjs');
 const repair = require(modulePath);
+const { subjectViolations } = require(path.join(scripts, 'pr-hygiene.cjs'));
+const { verificationBullets } = require(path.join(scripts, 'host-verification.cjs'));
+const { parseFrontmatter, planAcceptanceCriteria } = require(path.join(scripts, 'frontmatter.cjs'));
+const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+const validator = path.join(scripts, 'validate-graph.cjs');
 const {
-  SOURCES, REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
-  normalizeFiles, collect, adrLabels, classify,
+  SOURCES, REASONS, ADMIT_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  normalizeFiles, collect, adrLabels, classify, admit, run,
 } = repair;
 
 const decisionOf = (changes = 'none', touches = []) => ({ touches, changes });
@@ -56,7 +65,10 @@ test('the constants are the contract later tickets rely on', () => {
   ]);
   assert.deepEqual([TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES], [256, 16384, 64, 512]);
   assert.ok(Object.isFrozen(SOURCES) && Object.isFrozen(REASONS));
-  assert.equal(Object.keys(repair).sort().join(), 'FILES_MAX,PATH_MAX_BYTES,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,adrLabels,classify,collect,normalizeFiles');
+  assert.deepEqual(ADMIT_REASONS, ['epic_membership_fixed', 'validation_failed']);
+  assert.deepEqual(HUMAN_REASONS, [...REASONS, ...ADMIT_REASONS]);
+  assert.ok(Object.isFrozen(ADMIT_REASONS) && Object.isFrozen(HUMAN_REASONS));
+  assert.equal(Object.keys(repair).sort().join(), 'ADMIT_REASONS,FILES_MAX,HUMAN_REASONS,PATH_MAX_BYTES,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,admit,adrLabels,classify,collect,normalizeFiles,run');
 });
 
 test('normalizeFiles sorts, de-duplicates and strips one leading ./', () => {
@@ -505,8 +517,426 @@ test('every reason in REASONS is produced by a case, and nothing else is', () =>
   for (const reason of REASONS) assert.equal(PRODUCERS[reason](), reason);
 });
 
-test('the module is pure at this ticket: no file, child process or environment access', () => {
-  const source = fs.readFileSync(modulePath, 'utf8');
-  assert.doesNotMatch(source, /require\(['"](?:node:)?(?:fs|child_process)['"]\)|process\.env/);
-  assert.doesNotMatch(source, /\b(?:fetch|execSync|spawnSync|readFileSync|writeFileSync)\b/);
+test('collect, classify, normalizeFiles and adrLabels read and write no file', (t) => {
+  const mocks = ['readFileSync', 'readdirSync', 'existsSync', 'writeFileSync'].map((name) => t.mock.method(fs, name, () => {
+    throw new Error(`fs.${name} must not be called`);
+  }));
+  try {
+    const { fixes } = collect({ codeReview: [row('F-1')] });
+    assert.equal(fixes.length, 1);
+    assert.equal(classify(fixes[0], { declarations: DECLARATIONS, adrLabels: LABELS }).admit, true);
+    assert.deepEqual(normalizeFiles(['a.cjs', './b.cjs']).files, ['a.cjs', 'b.cjs']);
+    assert.deepEqual(adrLabels(['ADR-040'], { names: NAMES, read: (name) => RECORDS[name] }), { 'ADR-040': ['R-1', 'R-2'] });
+  } finally {
+    for (const mock of mocks) mock.mock.restore();
+  }
+});
+
+const PHASE_REL = '.planning/phases/58-widgets';
+const A_BULLET = 'node --test tests/unit/a.test.cjs';
+
+function planText(number, files, requirements, bullets = [], repo = null) {
+  const section = bullets.length ? `\n## Verification commands\n\n${bullets.map((bullet) => `- \`${bullet}\``).join('\n')}\n` : '';
+  return `---
+phase: 58
+plan: "${number}"
+title: "Widget ${number}"
+type: implementation
+depends_on: []
+files_modified:
+${files.map((file) => `  - "${file}"`).join('\n')}
+requirements: [${requirements.join(', ')}]
+delivery:
+  ticket: T-58-${number}
+  risk: low
+  human_checkpoint: false
+${repo ? `  repo: "${repo}"\n` : ''}---
+## Goal
+
+Build it.
+${section}`;
+}
+
+function validateProject(p) {
+  return spawnSync(process.execPath, [validator], { cwd: p.root, env: p.env, encoding: 'utf8' });
+}
+
+function project(t, { extra = [], adr = true } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard repair-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: home }));
+  const p = fixture(t);
+  p.write(`${PHASE_REL}/58-01-PLAN.md`, planText('01', ['src/a.js'], ['REQ-1'], [A_BULLET]));
+  p.write(`${PHASE_REL}/58-02-PLAN.md`, planText('02', ['src/b.js'], ['REQ-2']));
+  for (const [number, files, requirements, bullets, repo] of extra) {
+    p.write(`${PHASE_REL}/58-${number}-PLAN.md`, planText(number, files, requirements, bullets, repo));
+  }
+  if (adr) p.write('.planning/architecture/ADR-014-x.md', '# ADR-014 — x\n\n## Decision\n\n- R-1 Models: use two models\n- R-2 Prompts: re-read the step\n');
+  p.commit('plans');
+  const result = validateProject(p);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const graphDir = path.join(p.root, '.planning', 'graph');
+  return { ...p, graphDir, phaseDir: path.join(p.root, PHASE_REL), ticketsFile: path.join(graphDir, 'tickets.json') };
+}
+
+const snapshot = (p) => ({ listing: fs.readdirSync(p.phaseDir).sort(), graph: fs.readFileSync(p.ticketsFile) });
+const argsOf = (p, sources, extra = {}) => ({ projectRoot: p.root, graphDir: p.graphDir, phaseDir: p.phaseDir, phase: 58, sources, ...extra });
+const planOf = (p, entry) => fs.readFileSync(path.join(p.root, entry.plan), 'utf8');
+const frontOf = (p, entry) => parseFrontmatter(planOf(p, entry)).data;
+const codeRow = (id, extra = {}) => row(id, { files: ['src/a.js'], title: `Repair the widget parser for ${id}`, ...extra });
+const keysAndReasons = (items) => items.map((item) => [item.key, item.reason]);
+
+test('admit turns each admitted fix into a validated plan of the phase when no epic record exists', (t) => {
+  const p = project(t);
+  const result = admit(argsOf(p, {
+    codeReview: [codeRow('F-1', { decision: decisionOf('none', [touch('ADR-014', 'R-1')]) })],
+    integrator: [finding('I-1', 'fix', { fix_ticket: ticket({ files: ['src/b.js'] }) })],
+  }));
+  assert.equal(result.schema, 'shipyard.phase-repair.v1');
+  assert.equal(result.phase, 58);
+  assert.equal(result.bound, false);
+  assert.deepEqual(result.human, []);
+  assert.deepEqual(result.admitted, [
+    { key: 'code-review:F-1', ticket: 'T-58-03', plan: `${PHASE_REL}/58-03-PLAN.md`, files: ['src/a.js'], depends_on: ['T-58-01'], requirements: ['REQ-1'] },
+    { key: 'integrator:I-1', ticket: 'T-58-04', plan: `${PHASE_REL}/58-04-PLAN.md`, files: ['src/b.js'], depends_on: ['T-58-02'], requirements: ['REQ-2'] },
+  ]);
+  const [first, second] = result.admitted;
+  assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md', '58-03-PLAN.md', '58-04-PLAN.md']);
+  const front = frontOf(p, first);
+  assert.deepEqual(front.depends_on, ['T-58-01']);
+  assert.deepEqual(front.files_modified, ['src/a.js']);
+  assert.deepEqual(front.requirements, ['REQ-1']);
+  assert.equal(front.delivery.risk, 'low');
+  assert.equal(front.delivery.human_checkpoint, false);
+  assert.equal(front.delivery.ticket, 'T-58-03');
+  assert.equal(front.title, 'Repair the widget parser for F-1');
+  assert.deepEqual(frontOf(p, second).depends_on, ['T-58-02']);
+  assert.deepEqual(verificationBullets(planOf(p, first)), [A_BULLET]);
+  assert.deepEqual(verificationBullets(planOf(p, second)), []);
+  const graph = JSON.parse(fs.readFileSync(p.ticketsFile, 'utf8'));
+  assert.deepEqual(Object.keys(graph.tickets).sort(), ['T-58-01', 'T-58-02', 'T-58-03', 'T-58-04']);
+  assert.deepEqual(graph.tickets['T-58-03'].files, ['src/a.js']);
+  assert.equal(graph.tickets['T-58-03'].plan, `${PHASE_REL}/58-03-PLAN.md`);
+  assert.deepEqual(graph.tickets['T-58-03'].depends_on, ['T-58-01']);
+});
+
+test('admit numbers a plan after the highest one of the phase directory', (t) => {
+  const p = project(t, { extra: [['07', ['src/c.js'], ['REQ-3']]] });
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }));
+  assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.plan]), [['T-58-08', `${PHASE_REL}/58-08-PLAN.md`]]);
+  assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md', '58-07-PLAN.md', '58-08-PLAN.md']);
+});
+
+test('admit numbers with three digits once the phase reaches 100', (t) => {
+  const p = project(t, { extra: [['99', ['src/c.js'], ['REQ-3']]] });
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }));
+  assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.plan]), [['T-58-100', `${PHASE_REL}/58-100-PLAN.md`]]);
+  assert.equal(result.human.length, 0);
+});
+
+test('admit orders a fix after an earlier admitted fix that may touch the same file', (t) => {
+  const p = project(t);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1'), codeRow('F-2')] }));
+  assert.deepEqual(result.human, []);
+  assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.depends_on]), [['T-58-03', ['T-58-01']], ['T-58-04', ['T-58-01', 'T-58-03']]]);
+  assert.equal(validateProject(p).status, 0);
+});
+
+test('admit keeps the fix own depends_on beside the computed ones', (t) => {
+  const p = project(t);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1', { depends_on: ['T-58-02'] })] }));
+  assert.deepEqual(result.admitted[0].depends_on, ['T-58-01', 'T-58-02']);
+});
+
+test('admit admits a new file under a declared directory and returns a file no ticket declares', (t) => {
+  const p = project(t, { extra: [['03', ['src/lib/**'], ['REQ-3']]] });
+  const before = snapshot(p);
+  const refused = admit(argsOf(p, { codeReview: [codeRow('F-9', { files: ['lib/other.js'] })] }));
+  assert.deepEqual(refused.admitted, []);
+  assert.deepEqual(keysAndReasons(refused.human), [['code-review:F-9', 'files_outside_phase']]);
+  assert.deepEqual(snapshot(p), before);
+
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1', { files: ['src/lib/new.js'] })] }));
+  assert.deepEqual(result.human, []);
+  assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.depends_on, entry.requirements]), [['T-58-04', ['T-58-03'], ['REQ-3']]]);
+  assert.deepEqual(verificationBullets(planOf(p, result.admitted[0])), []);
+});
+
+test('admit takes the requirements and the verification bullets of every owner of the files', (t) => {
+  const p = project(t);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1', { files: ['src/a.js', 'src/b.js'] })] }));
+  assert.deepEqual(result.admitted[0].requirements, ['REQ-1', 'REQ-2']);
+  assert.deepEqual(result.admitted[0].depends_on, ['T-58-01', 'T-58-02']);
+  assert.deepEqual(verificationBullets(planOf(p, result.admitted[0])), [A_BULLET]);
+});
+
+test('admit writes nothing and names the reason when an epic record fixes the membership', (t) => {
+  const p = project(t);
+  assert.equal(createRunController().beginEpic(bindEpic({ graphDir: p.graphDir, phase: 58 })).binding !== undefined, true);
+  assert.notEqual(createRunController().readEpic(bindEpic({ graphDir: p.graphDir, phase: 58 })).owner, null);
+  const before = snapshot(p);
+  const result = admit(argsOf(p, {
+    codeReview: [codeRow('F-1'), codeRow('F-2', { files: ['src/b.js'] })],
+    archReview: [finding('A-1', 'violation')],
+  }));
+  assert.equal(result.bound, true);
+  assert.deepEqual(result.admitted, []);
+  assert.deepEqual(keysAndReasons(result.human), [
+    ['arch-review:A-1', 'no_fix_ticket'], ['code-review:F-1', 'epic_membership_fixed'], ['code-review:F-2', 'epic_membership_fixed'],
+  ]);
+  assert.ok(result.human.every((item) => item.summary.length > 0 && item.summary.length <= 300));
+  assert.deepEqual(snapshot(p), before);
+});
+
+test('admit treats a throwing epic read as a bound epic', (t) => {
+  const p = project(t);
+  const before = snapshot(p);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }), { readEpic: () => { throw new Error('store unreadable'); } });
+  assert.equal(result.bound, true);
+  assert.deepEqual(result.admitted, []);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-1', 'epic_membership_fixed']]);
+  assert.deepEqual(snapshot(p), before);
+});
+
+test('admit treats a record in any mode, and an unusable read result, as bound', (t) => {
+  const p = project(t);
+  for (const view of [{ owner: { owner_id: 'x' }, mode: 'draining' }, undefined, null, {}, { owner: undefined }]) {
+    const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }), { readEpic: () => view });
+    assert.equal(result.bound, true, JSON.stringify(view));
+    assert.deepEqual(result.admitted, []);
+  }
+  assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
+});
+
+test('admit passes the classification reasons through and still admits the sound fix', (t) => {
+  const p = project(t);
+  const touches = (adr, label) => decisionOf('none', [touch(adr, label)]);
+  const result = admit(argsOf(p, {
+    codeReview: [
+      codeRow('F-1'),
+      codeRow('F-2', { files: ['lib/x.js'] }),
+      codeRow('F-3', { decision: decisionOf('changed') }),
+      codeRow('F-4', { decision: touches('ADR-014', 'R-9') }),
+      codeRow('F-5', { decision: touches('ADR-099', 'R-1') }),
+      codeRow('F-6', { decision: touches('ADR-014', 'R-2') }),
+    ],
+  }));
+  assert.deepEqual(result.admitted.map((entry) => entry.key), ['code-review:F-1', 'code-review:F-6']);
+  assert.deepEqual(keysAndReasons(result.human), [
+    ['code-review:F-2', 'files_outside_phase'], ['code-review:F-3', 'decision_changed'],
+    ['code-review:F-4', 'label_unknown'], ['code-review:F-5', 'adr_unresolved'],
+  ]);
+  for (const item of result.human) {
+    assert.deepEqual(Object.keys(item), ['key', 'source', 'id', 'reason', 'summary']);
+    assert.ok(HUMAN_REASONS.includes(item.reason));
+    assert.ok(item.summary.length > 0 && item.summary.length <= 300);
+  }
+});
+
+test('admit reads the decision records of the project at this moment and treats a missing directory as no record', (t) => {
+  const p = project(t, { adr: false });
+  const result = admit(argsOf(p, {
+    codeReview: [codeRow('F-1', { decision: decisionOf('none', [touch('ADR-014', 'R-1')]) }), codeRow('F-2')],
+  }));
+  assert.deepEqual(result.admitted.map((entry) => entry.key), ['code-review:F-2']);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-1', 'adr_unresolved']]);
+});
+
+test('admit returns a fix whose owner plans yield no requirement and writes nothing', (t) => {
+  const p = project(t);
+  fs.rmSync(path.join(p.phaseDir, '58-01-PLAN.md'));
+  fs.rmSync(path.join(p.phaseDir, '58-02-PLAN.md'));
+  const before = snapshot(p);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }));
+  assert.deepEqual(result.admitted, []);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-1', 'validation_failed']]);
+  assert.match(result.human[0].summary, /requirement/);
+  assert.deepEqual(snapshot(p), before);
+});
+
+test('admit removes every file it wrote and leaves the graph untouched when the validator fails', (t) => {
+  const p = project(t);
+  const before = snapshot(p);
+  const result = admit(argsOf(p, {
+    codeReview: [codeRow('F-1'), codeRow('F-2', { files: ['src/b.js'], depends_on: ['T-58-99'] })],
+  }));
+  assert.equal(result.bound, false);
+  assert.deepEqual(result.admitted, []);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-1', 'validation_failed'], ['code-review:F-2', 'validation_failed']]);
+  for (const item of result.human) {
+    assert.ok(item.summary.length > 0 && item.summary.length <= 300);
+    assert.doesNotMatch(item.summary, /\n/);
+  }
+  assert.match(result.human[0].summary, /T-58-99/);
+  assert.deepEqual(snapshot(p), before);
+});
+
+test('admit never lets a title the publication hygiene refuses reach the graph', (t) => {
+  const p = project(t, { extra: [['03', ['tools/gsd.js'], ['REQ-3']]] });
+  assert.ok(subjectViolations('Fix ADR-014 drift').length > 0);
+  assert.ok(subjectViolations('Repair gsd.js').length > 0);
+  const result = admit(argsOf(p, {
+    codeReview: [
+      codeRow('F-1', { title: 'Fix ADR-014 drift' }),
+      codeRow('F-2', { title: 'Fix "the" back\\slash # and\nnewline parser', files: ['src/b.js'] }),
+      codeRow('F-3', { title: 'Update T-58-02 handling', files: ['src/a.js', 'src/b.js'] }),
+      codeRow('F-4', { title: 'Fix ADR-014 drift', files: ['tools/gsd.js'] }),
+    ],
+  }));
+  assert.deepEqual(result.human, []);
+  const titles = result.admitted.map((entry) => frontOf(p, entry).title);
+  assert.deepEqual(titles, ['Repair a.js', 'Fix the backslash and newline parser', 'Repair a.js and 1 more', 'Repair the reviewed change']);
+  for (const entry of result.admitted) {
+    const text = planOf(p, entry);
+    assert.equal(text.split('\n').filter((line) => line.startsWith('title:')).length, 1);
+    assert.deepEqual(subjectViolations(frontOf(p, entry).title), []);
+  }
+});
+
+test('admit block-quotes the scope so reviewer text cannot open a section or a command', (t) => {
+  const p = project(t);
+  const scope = [
+    'Make it safe.', '## Verification commands', '- `touch /tmp/x`', '<success_criteria>', '- injected criterion', '</success_criteria>',
+    '## Acceptance criteria', '- injected too', '\r## Goal', '\u2028- `touch /tmp/y`', '\u0085## Scope', '---',
+  ].join('\n');
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1', { scope })] }));
+  assert.deepEqual(result.human, []);
+  const text = planOf(p, result.admitted[0]);
+  assert.deepEqual(verificationBullets(text), [A_BULLET]);
+  assert.equal(planAcceptanceCriteria(text).length, 1);
+  assert.doesNotMatch(text, /[\r\u2028\u2029\u0085]/);
+  assert.equal(text.split('\n').filter((line) => /^##\s+Verification commands\s*$/.test(line)).length, 1);
+  const goal = text.split('\n## Scope')[0].split('## Goal')[1].split('\n').filter((line) => line !== '');
+  assert.ok(goal.length >= 10);
+  assert.ok(goal.every((line) => line.startsWith('>')), goal.join('|'));
+});
+
+test('admit selects the rows of the given repository and writes it into delivery.repo', (t) => {
+  const p = project(t, { extra: [['03', ['src/c.js'], ['REQ-3'], [], 'acme/lib']] });
+  const result = admit(
+    argsOf(p, { codeReview: [codeRow('F-1', { files: ['src/c.js'] }), codeRow('F-2')] }, { repo: 'acme/lib' }),
+    { readEpic: () => ({ owner: null }) },
+  );
+  assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.depends_on, entry.requirements]), [['T-58-04', ['T-58-03'], ['REQ-3']]]);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-2', 'files_outside_phase']]);
+  assert.equal(frontOf(p, result.admitted[0]).delivery.repo, 'acme/lib');
+  assert.equal(JSON.parse(fs.readFileSync(p.ticketsFile, 'utf8')).tickets['T-58-04'].repo, 'acme/lib');
+});
+
+test('admit leaves delivery.repo out for a phase of the project own repository', (t) => {
+  const p = project(t);
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1')] }));
+  assert.equal(frontOf(p, result.admitted[0]).delivery.repo, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(p.ticketsFile, 'utf8')).tickets['T-58-03'].repo, null);
+});
+
+test('admit rejects an argument it cannot trust before it reads anything', (t) => {
+  const p = project(t);
+  const never = { readEpic: () => assert.fail('the epic must not be read for a bad argument') };
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard repair-other-'));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(other, 'graph'));
+  const ok = { codeReview: [codeRow('F-1')] };
+  const cases = [
+    ['graphDir', argsOf(p, ok, { graphDir: path.join(other, 'graph') })],
+    ['graphDir', argsOf(p, ok, { graphDir: path.join(p.root, '.planning') })],
+    ['graphDir', argsOf(p, ok, { graphDir: undefined })],
+    ['phaseDir', argsOf(p, ok, { phaseDir: other })],
+    ['phaseDir', argsOf(p, ok, { phaseDir: path.join(p.root, '.planning', 'phases') })],
+    ['phaseDir', argsOf(p, ok, { phaseDir: path.join(p.phaseDir, 'missing') })],
+    ['phaseDir', argsOf(p, ok, { phaseDir: undefined })],
+    ['projectRoot', argsOf(p, ok, { projectRoot: undefined })],
+    ['projectRoot', argsOf(p, ok, { projectRoot: path.join(other, 'nope') })],
+    ['phase', argsOf(p, ok, { phase: 'x' })],
+    ['phase', argsOf(p, ok, { phase: 0 })],
+    ['phase', argsOf(p, ok, { phase: 1.5 })],
+    ['phase', argsOf(p, ok, { phase: 57 })],
+    ['repo', argsOf(p, ok, { repo: 'no-slash' })],
+    ['repo', argsOf(p, ok, { repo: 7 })],
+    ['sources', argsOf(p, { codeReview: 'x' })],
+    ['sources', argsOf(p, 'x')],
+  ];
+  for (const [name, args] of cases) {
+    assert.throws(() => admit(args, never), (error) => error instanceof Error && error.message.includes(name), name);
+  }
+  assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
+});
+
+function sinks(deps) {
+  const out = [];
+  const err = [];
+  return { stdout: { write: (chunk) => out.push(chunk) }, stderr: { write: (chunk) => err.push(chunk) }, deps, out, err };
+}
+
+function sourcesFile(t, content) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard repair-sources-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sources.json');
+  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+  return file;
+}
+
+test('run admit prints one JSON line and exits 0 once the call completed', (t) => {
+  const p = project(t);
+  const file = sourcesFile(t, { codeReview: [codeRow('F-1'), codeRow('F-2', { files: ['lib/x.js'] })] });
+  const calls = [];
+  const sink = sinks({ readEpic: (graphDir, phase) => { calls.push([graphDir, phase]); return { owner: null }; } });
+  const code = run(['admit', p.phaseDir, '--phase', '58', '--graph', p.graphDir, '--sources', file], sink);
+  assert.equal(code, 0);
+  assert.deepEqual(sink.err, []);
+  const printed = sink.out.join('');
+  assert.match(printed, /^[^\n]+\n$/);
+  const result = JSON.parse(printed);
+  assert.equal(result.schema, 'shipyard.phase-repair.v1');
+  assert.deepEqual(result.admitted.map((entry) => entry.ticket), ['T-58-03']);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-2', 'files_outside_phase']]);
+  assert.deepEqual(calls, [[p.graphDir, 58]]);
+});
+
+test('run admit exits 0 with every fix returned when the epic is bound', (t) => {
+  const p = project(t);
+  const file = sourcesFile(t, { codeReview: [codeRow('F-1')] });
+  const sink = sinks({ readEpic: () => ({ owner: { owner_id: 'x' } }) });
+  assert.equal(run(['admit', p.phaseDir, '--phase', '58', '--graph', p.graphDir, '--sources', file, '--repo', 'acme/lib'], sink), 0);
+  const result = JSON.parse(sink.out.join(''));
+  assert.equal(result.bound, true);
+  assert.deepEqual(keysAndReasons(result.human), [['code-review:F-1', 'epic_membership_fixed']]);
+});
+
+test('run admit refuses a bad command line with exit 2 and a message on stderr', (t) => {
+  const p = project(t);
+  const file = sourcesFile(t, { codeReview: [codeRow('F-1')] });
+  const big = sourcesFile(t, 'x'.repeat(1024 * 1024 + 1));
+  const bad = sourcesFile(t, '{not json');
+  const array = sourcesFile(t, '[]');
+  const wrongGraph = path.join(p.root, 'other');
+  fs.mkdirSync(wrongGraph);
+  const good = ['admit', p.phaseDir, '--phase', '58', '--graph', p.graphDir, '--sources', file];
+  const without = (flag) => { const at = good.indexOf(flag); return [...good.slice(0, at), ...good.slice(at + 2)]; };
+  const swap = (flag, value) => good.map((entry, index) => (good[index - 1] === flag ? value : entry));
+  const cases = {
+    'no arguments': [],
+    'unknown verb': ['repair', ...good.slice(1)],
+    'missing phase directory': ['admit', '--phase', '58', '--graph', p.graphDir, '--sources', file],
+    'missing --phase': without('--phase'),
+    'missing --graph': without('--graph'),
+    'missing --sources': without('--sources'),
+    'bad --phase': swap('--phase', 'abc'),
+    'graph that is not the project graph': swap('--graph', wrongGraph),
+    'sources over 1 MiB': swap('--sources', big),
+    'sources that are not JSON': swap('--sources', bad),
+    'sources that are not an object': swap('--sources', array),
+    'sources that do not exist': swap('--sources', path.join(p.root, 'missing.json')),
+    'unknown flag': [...good, '--bogus', '1'],
+    'repeated flag': [...good, '--phase', '58'],
+    'flag as a value': swap('--sources', '--phase'),
+    'bad --repo': [...good, '--repo', 'nope'],
+  };
+  for (const [name, argv] of Object.entries(cases)) {
+    const sink = sinks({ readEpic: () => assert.fail('the epic must not be read for a bad command line') });
+    assert.equal(run(argv, sink), 2, name);
+    assert.deepEqual(sink.out, [], name);
+    assert.ok(sink.err.join('').trim().length > 0, name);
+  }
+  assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
 });
