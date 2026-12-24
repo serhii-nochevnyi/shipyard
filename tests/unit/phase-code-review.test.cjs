@@ -999,7 +999,7 @@ for (const jira of shapes) test('D37 fatal ancestry preserves refusal across an 
   try {
     let priorHead = null;
     for (let round = 1; round <= 3; round++) {
-      artifact.sealJudgment(artifactInput(f, f.advance(round), raw(), round, priorHead));
+      artifact.sealJudgment(artifactInput(f, f.advance(round), raw(true, [blocker]), round, priorHead));
       priorHead = f.live().headRefOid;
     }
     f.advance(4);
