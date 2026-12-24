@@ -1231,10 +1231,10 @@ for (const jira of [null, 'PRJ-42']) test(`verify prints code_review and follows
     config(root, mode); config(linked, mode === 'hold' ? 'report' : 'hold');
     for (const worktree of [linked, unrelated]) {
       const result = run(worktree);
-      assert.strictEqual(result.status, mode === 'hold' ? 1 : 0, result.stderr);
+      assert.strictEqual(result.status, 1, result.stderr);
       const state = JSON.parse(result.stdout).code_review;
       assert.strictEqual(state.state, 'owed'); assert.strictEqual(state.mode, mode);
-      assert.strictEqual(state.ok, mode === 'report');
+      assert.strictEqual(state.ok, false);
       const unmatched = run(worktree, { headRefName: 'unknown' });
       assert.strictEqual(unmatched.status, mode === 'hold' ? 1 : 0, unmatched.stderr);
       assert.strictEqual(JSON.parse(unmatched.stdout).code_review.state, 'unmatched');

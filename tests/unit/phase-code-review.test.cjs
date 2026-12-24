@@ -226,7 +226,7 @@ for (const jira of shapes) {
       const status = flow.status(f.input());
       assert.equal(status.state, 'limit'); assert.equal(status.rounds_used, 3); assert.equal(status.round, null);
       const gate = flow.evaluateGate(f.input());
-      assert.equal(gate.ok, mode === 'report'); assert.match(gate.message, /three rounds.*extend.*delivery_pipeline.code_review.*report.*whole project/);
+      assert.equal(gate.ok, false); assert.match(gate.message, /three rounds.*extend.*delivery_pipeline.code_review.*report.*whole project/);
       f.mode('hold');
       const held = flow.evaluateGate(f.input());
       assert.equal(held.ok, false);
@@ -250,6 +250,69 @@ for (const jira of shapes) {
     } finally { f.cleanup(); }
   });
 }
+
+const READINESS_ROWS = [
+  ['no sealed review', 'owed', [false, false], () => {}],
+  ['incomplete review', 'owed', [false, false], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw(false))); }],
+  ['current pass', 'current', [true, true], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw())); }],
+  ['current needs-fix', 'current', [false, true], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw(true, [blocker]))); }],
+  ['portion verdict', 'owed', [false, false], f => sealSlots(f, [[null, []]])],
+  ['limit state', 'limit', [false, false], f => atLimit(f)],
+  ['moved head', 'owed', [false, false], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw())); f.advance(2); }],
+];
+
+for (const [name, state, expectations, setup] of READINESS_ROWS) test('readiness needs a complete final review of the head in both modes: ' + name, () => {
+  for (const [mode, expected] of [['hold', expectations[0]], ['report', expectations[1]]]) {
+    const f = fixture(null);
+    try {
+      f.mode(mode);
+      setup(f);
+      const status = flow.status(f.input()), gate = flow.evaluateGate(f.input());
+      assert.equal(status.state, state, `${name} ${mode}`);
+      assert.equal(gate.state, state, `${name} ${mode}`);
+      assert.equal(gate.ok, expected, `${name} ${mode}`);
+      assert.equal(flow.verifyCodeReview(f.input()).ok, expected, `${name} ${mode}`);
+      if (mode === 'hold' && expected) assert.equal(gate.message, `phase code review is current: ${gate.reason}`);
+      if (mode === 'hold' && !expected) assert.match(gate.message, /delivery_pipeline\.code_review/);
+      if (mode === 'report' && expected) assert.equal(gate.message, `phase code review is current: ${gate.reason}; nothing is held in report mode`);
+      if (mode === 'report' && !expected) {
+        assert.ok(gate.message.startsWith(`phase code review is ${state}: ${gate.reason}; report mode holds no findings, but`), gate.message);
+        assert.match(gate.message, /not ready until a complete final review of this head is current$/);
+        if (state !== 'limit') assert.doesNotMatch(gate.message, /set delivery_pipeline\.code_review/);
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test('readiness refuses an unmatched PR in hold mode and keeps it open in report mode', () => {
+  const f = fixture(null);
+  try {
+    const unknown = { ...f.input(), live: { ...f.live(), headRefName: 'unknown' } };
+    for (const [mode, expected] of [['hold', false], ['report', true]]) {
+      f.mode(mode);
+      assert.equal(flow.status(unknown).state, 'unmatched');
+      assert.equal(flow.evaluateGate(unknown).ok, expected, mode);
+      assert.equal(flow.verifyCodeReview(unknown).ok, expected, mode);
+    }
+    assert.match(flow.evaluateGate(unknown).message, /nothing is held in report mode/);
+  } finally { f.cleanup(); }
+});
+
+test('the gate verb agrees with the gate in report mode: a review owed exits 1, a sealed verdict exits 0', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    f.mode('report');
+    const gate = () => cli.run([f.phase, '--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir], {}, 'gate');
+    const owed = gate();
+    assert.equal(owed.status, 1, owed.stderr); assert.equal(owed.stderr.trim().split('\n').length, 1);
+    assert.match(owed.stderr, /^phase code review is owed: .*; report mode holds no findings, but the epic is not ready until a complete final review of this head is current\n$/);
+    assert.doesNotMatch(owed.stderr, /set delivery_pipeline\.code_review/);
+    artifact.sealJudgment(artifactInput(f, f.advance(1), raw(true, [blocker])));
+    const sealed = gate();
+    assert.equal(sealed.status, 0, sealed.stderr); assert.equal(sealed.stderr.trim().split('\n').length, 1);
+    assert.match(sealed.stderr, /needs-fix.*nothing is held in report mode/);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
 
 function currentBinding(f) {
   return target.phaseBinding({ graph: f.graph, state: f.state, phase: 52, repository: target.repositoryIdentity(f.root),
@@ -514,7 +577,7 @@ test('R-14 wording: the owed refusal names report as project-wide and no extend 
   } finally { f.cleanup(); }
 });
 
-test('R-14 wording: the gate verb prints both exits on one line at the limit and nothing is held in report mode', () => {
+test('R-14 wording: the gate verb prints both exits on one line at the limit and report mode still refuses the limit', () => {
   const f = fixture(null), cli = extendCli(f);
   try {
     atLimit(f);
@@ -526,8 +589,8 @@ test('R-14 wording: the gate verb prints both exits on one line at the limit and
     assert.doesNotMatch(held.stderr, OLD_CLAIMS);
     f.mode('report');
     const report = gate();
-    assert.equal(report.status, 0, report.stderr); assert.equal(report.stderr.trim().split('\n').length, 1);
-    assert.match(report.stderr, /nothing is held in report mode/);
+    assert.equal(report.status, 1, report.stderr); assert.equal(report.stderr.trim().split('\n').length, 1);
+    assert.match(report.stderr, /three rounds.*not ready until a complete final review of this head is current/);
   } finally { f.cleanup(); cli.cleanup(); }
 });
 
@@ -939,8 +1002,9 @@ for (const jira of shapes) test('every mode consumer follows the project graph a
         assert.equal(resolved.config_path, path.join(f.root, '.planning/config.json'));
         assert.equal(flow.status(input).mode, mode);
         const gate = flow.evaluateGate(input);
-        assert.equal(gate.ok, mode === 'report');
-        assert.equal(flow.verifyCodeReview(input).ok, mode === 'report');
+        assert.equal(gate.state, 'owed'); assert.equal(gate.ok, false);
+        assert.match(gate.message, mode === 'hold' ? /delivery_pipeline\.code_review.*whole project/ : /report mode holds no findings/);
+        assert.equal(flow.verifyCodeReview(input).ok, false);
         assert.equal(builder.build(f.args('arch-review'), options).role, 'arch-review');
       }
     }
@@ -1011,9 +1075,10 @@ for (const jira of shapes) test('CLI status, gate, repair and usage exits are st
       const status = run('status');
       assert.equal(status.status, 0, status.stderr); assert.equal(JSON.parse(status.stdout).state, 'owed');
       const gate = run('gate');
-      assert.equal(gate.status, mode === 'hold' ? 1 : 0, gate.stderr);
+      assert.equal(gate.status, 1, gate.stderr);
       assert.equal(gate.stderr.trim().split('\n').length, 1);
-      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report.*whole project/ : /nothing is held/);
+      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report.*whole project/
+        : /build code-review first; report mode holds no findings, but the epic is not ready until a complete final review/);
       const unknown = run('status', { headRefName: 'unknown' });
       assert.equal(unknown.status, 0, unknown.stderr); assert.equal(JSON.parse(unknown.stdout).state, 'unmatched');
       const unknownGate = run('gate', { headRefName: 'unknown' });
@@ -1260,8 +1325,8 @@ for (const mode of ['hold', 'report']) test('D35 completed normalization control
       baseName: 'main', baseCommit: f.base, graphDir: f.graphDir }), null);
     const owed = flow.status(f.input());
     assert.equal(owed.state, 'owed'); assert.equal(owed.reuse, false); assert.equal(owed.rounds_used, 0);
-    assert.equal(flow.verifyCodeReview(f.input()).ok, mode === 'report');
-    assert.equal(flow.evaluateGate(f.input()).ok, mode === 'report');
+    assert.equal(flow.verifyCodeReview(f.input()).ok, false);
+    assert.equal(flow.evaluateGate(f.input()).ok, false);
     assert.throws(() => artifact.validateJudgmentManifest({ ...input, artifactPath: sealed.artifact_ref,
       artifactDigest: sealed.artifact_digest }), /authenticated complete current material coverage/);
     fs.writeFileSync(receipt.selection_evidence.transcript.path, original);
@@ -1357,7 +1422,7 @@ for (const mode of d37Modes) test('D37 frozen original survives real membership,
     f.advance(4);
     assert.equal(flow.status(f.input()).state, 'limit'); assert.equal(flow.status(f.input()).rounds_used, 3);
     assert.equal(flow.fixTickets(f.input(), { stderr: { write() {} } }).length, 0);
-    f.mode('report'); assert.equal(flow.evaluateGate(f.input()).ok, true);
+    f.mode('report'); assert.equal(flow.evaluateGate(f.input()).ok, false);
     assert.ok(d37Prior(f).every(entry => entry.answer_authenticated && entry.coverage_range));
   } finally { f.cleanup(); }
 });
