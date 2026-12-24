@@ -106,17 +106,19 @@ function remoteOid(repo, branch, env) {
   return oid;
 }
 
-function ghProbe(cwd, args) {
+function ghProbe(cwd, args, maxBuffer = 16 * 1024 * 1024) {
   const env = { ...process.env, GH_HOST: 'github.com' };
   delete env.GH_REPO;
-  const result = spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+  const result = spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer });
   requireFact(!result.error && result.status === 0, `GitHub evidence unavailable: ${result.error?.message || result.stderr?.trim()}`);
   return result.stdout.trim();
 }
 
+const FULL_HISTORY_BUFFER = 256 * 1024 * 1024;
+
 function listPulls(cwd, repo) {
   const pages = JSON.parse(ghProbe(cwd, ['api', '--method', 'GET', `repos/${repo}/pulls`, '--raw-field', 'state=all',
-    '--raw-field', 'per_page=100', '--paginate', '--slurp']));
+    '--raw-field', 'per_page=100', '--paginate', '--slurp'], FULL_HISTORY_BUFFER));
   requireFact(Array.isArray(pages) && pages.length && pages.every(Array.isArray), 'complete PR discovery is unavailable');
   const pulls = pages.flat();
   requireFact(new Set(pulls.map(row => row?.number)).size === pulls.length && pulls.every(row =>
