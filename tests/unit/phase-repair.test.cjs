@@ -14,10 +14,11 @@ const { subjectViolations } = require(path.join(scripts, 'pr-hygiene.cjs'));
 const { verificationBullets } = require(path.join(scripts, 'host-verification.cjs'));
 const { parseFrontmatter, planAcceptanceCriteria } = require(path.join(scripts, 'frontmatter.cjs'));
 const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+const { computeSignature, isUnknownSignature, readCauses, recordCause, recordRepair } = require(path.join(scripts, 'failure-signature.cjs'));
 const validator = path.join(scripts, 'validate-graph.cjs');
 const {
-  SOURCES, REASONS, ADMIT_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
-  normalizeFiles, collect, adrLabels, classify, admit, run,
+  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  normalizeFiles, collect, adrLabels, classify, admit, ciFiles, ghFailure, ciCauses, run,
 } = repair;
 
 const decisionOf = (changes = 'none', touches = []) => ({ touches, changes });
@@ -66,9 +67,10 @@ test('the constants are the contract later tickets rely on', () => {
   assert.deepEqual([TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES], [256, 16384, 64, 512]);
   assert.ok(Object.isFrozen(SOURCES) && Object.isFrozen(REASONS));
   assert.deepEqual(ADMIT_REASONS, ['epic_membership_fixed', 'validation_failed']);
-  assert.deepEqual(HUMAN_REASONS, [...REASONS, ...ADMIT_REASONS]);
-  assert.ok(Object.isFrozen(ADMIT_REASONS) && Object.isFrozen(HUMAN_REASONS));
-  assert.equal(Object.keys(repair).sort().join(), 'ADMIT_REASONS,FILES_MAX,HUMAN_REASONS,PATH_MAX_BYTES,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,admit,adrLabels,classify,collect,normalizeFiles,run');
+  assert.deepEqual(CI_REASONS, ['epic_ci_unreadable', 'unknown_signature', 'no_file', 'attempts_exhausted']);
+  assert.deepEqual(HUMAN_REASONS, [...REASONS, ...ADMIT_REASONS, ...CI_REASONS]);
+  assert.ok(Object.isFrozen(ADMIT_REASONS) && Object.isFrozen(CI_REASONS) && Object.isFrozen(HUMAN_REASONS));
+  assert.equal(Object.keys(repair).sort().join(), 'ADMIT_REASONS,CI_REASONS,FILES_MAX,HUMAN_REASONS,PATH_MAX_BYTES,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,admit,adrLabels,ciCauses,ciFiles,classify,collect,ghFailure,normalizeFiles,run');
 });
 
 test('normalizeFiles sorts, de-duplicates and strips one leading ./', () => {
@@ -1033,4 +1035,627 @@ test('run admit refuses a bad command line with exit 2 and a message on stderr',
     assert.ok(sink.err.join('').trim().length > 0, name);
   }
   assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
+});
+
+const E1 = 'e1'.repeat(20);
+const E2 = 'e2'.repeat(20);
+const H1 = 'a1'.repeat(20);
+const H2 = 'b2'.repeat(20);
+const STALE = 'c3'.repeat(20);
+const EPIC_LOG = 'AssertionError: expected 1\n    at src/c.js:3:1\n';
+const EPIC_SIG = computeSignature(EPIC_LOG, 'build').signature;
+const LOCK_LOG = 'npm error in package-lock.json\nProcess completed with exit code 1.';
+const LOCK_SIG = computeSignature(LOCK_LOG, 'build').signature;
+const checksOf = (extra = {}) => ({ total: 2, failing: 1, pending: 0, none_reported: false, unavailable: false, ...extra });
+const epicProof = (head, checks, extra = {}) => ({
+  number: 400, branch: 'epic/demo', state: 'OPEN', base: 'main', landed: false,
+  ...(head ? { head } : {}), ...(checks ? { checks } : {}), ...extra,
+});
+const mergedRow = (epic) => ({ status: 'merged', merged_into: 'epic/demo', ...(epic ? { epic_pr: epic } : {}) });
+const boardOf = (epic, extra = {}) => ({
+  'T-58-01': mergedRow(epic), 'T-58-02': mergedRow(epic), 'T-58-03': mergedRow(epic), ...extra,
+});
+const liveRow = (head, failing = 1) => ({ status: 'pr-open', head_sha: head, checks: checksOf({ failing }) });
+const RED = () => boardOf(epicProof(E1, checksOf()));
+const GREEN = () => epicProof(E1, checksOf({ failing: 0 }));
+
+function readerOf(answer) {
+  const calls = [];
+  const read = (args) => {
+    calls.push(args);
+    return typeof answer === 'function' ? answer(args) : answer;
+  };
+  read.calls = calls;
+  return read;
+}
+
+const epicLog = () => readerOf({ job: 'build', log: EPIC_LOG });
+const never = (what) => () => assert.fail(`${what} must not be called`);
+
+function ciRoute(t, { board = RED(), config = null, files = [LOCK, CI_FILE] } = {}) {
+  const p = project(t, { extra: [['03', ['src/c.js'], ['REQ-3']]], files });
+  if (config !== null) p.write('.planning/config.json', JSON.stringify(config));
+  const setBoard = (rows) => fs.writeFileSync(path.join(p.graphDir, 'delivery-state.json'), JSON.stringify(rows));
+  setBoard(board);
+  return { ...p, setBoard, causesFile: path.join(p.graphDir, 'ci-causes.json') };
+}
+
+const causeCall = (p, deps = {}, extra = {}) => ciCauses(
+  { projectRoot: p.root, graphDir: p.graphDir, phaseDir: p.phaseDir, phase: 58, ...extra },
+  { readEpic: () => ({ owner: null }), ...deps },
+);
+const planFiles = (p) => fs.readdirSync(p.phaseDir).sort();
+const BASE_PLANS = ['58-01-PLAN.md', '58-02-PLAN.md', '58-03-PLAN.md'];
+
+const checkRow = (name, bucket, run, job) => ({
+  name, state: bucket === 'fail' ? 'FAILURE' : 'SUCCESS', bucket, workflow: 'ci',
+  link: ['https:', '', 'github.com', 'acme', 'demo', 'actions', 'runs', run, 'job', job].join('/'),
+});
+const withExit = (stdout) => Object.assign(new Error('Command failed: gh pr checks'), { stdout });
+
+function ghRun({ list, log = 'log text', viewError = false }) {
+  const calls = [];
+  const runner = (file, args) => {
+    calls.push([file, args]);
+    if (args[0] === 'pr') {
+      if (list instanceof Error) throw list;
+      return list;
+    }
+    if (viewError) throw new Error('gh run view failed');
+    return log;
+  };
+  runner.calls = calls;
+  return runner;
+}
+
+describe('phase-repair — the CI cause route: ciFiles', () => {
+  test('ciFiles keeps the lock and CI files the log names and the repository contains', () => {
+    const present = new Set([LOCK, CI_FILE, 'src/a.js']);
+    const log = `npm error in ${LOCK}\n  see "${LOCK}" and (${CI_FILE}:12:3).\n  at src/a.js:1:1\nmissing-lock/yarn.lock\n`;
+    assert.deepEqual(ciFiles(log, { exists: (token) => present.has(token) }), [CI_FILE, LOCK]);
+  });
+
+  test('ciFiles returns at most four files, sorted, and nothing for an empty log', () => {
+    const names = ['a/package-lock.json', 'b/package-lock.json', 'c/package-lock.json', 'd/package-lock.json', 'e/package-lock.json'];
+    assert.deepEqual(ciFiles([...names].reverse().join('\n'), { exists: () => true }), names.slice(0, 4));
+    assert.deepEqual(ciFiles('', { exists: () => true }), []);
+    assert.deepEqual(ciFiles('nothing to see here', { exists: () => true }), []);
+  });
+
+  test('ciFiles never names a path that leaves the repository or is not exact', () => {
+    const log = '../package-lock.json ../../x/package-lock.json a/../package-lock.json /abs/package-lock.json ./package-lock.json';
+    assert.deepEqual(ciFiles(log, { exists: () => true }), [LOCK]);
+  });
+
+  test('ciFiles asks the repository about a bounded number of names', () => {
+    const asked = [];
+    const log = Array.from({ length: 500 }, (_, index) => `.github/workflows/w${index}.yml`).join(' ');
+    ciFiles(log, { exists: (token) => { asked.push(token); return false; } });
+    assert.ok(asked.length > 0 && asked.length <= 64, `asked ${asked.length}`);
+  });
+
+  test('ciFiles requires a function to ask the repository with', () => {
+    const refusal = (error) => error instanceof TypeError && /^ciFiles: exists must be a function$/.test(error.message);
+    assert.throws(() => ciFiles(LOCK), refusal);
+    assert.throws(() => ciFiles(LOCK, { exists: true }), refusal);
+  });
+});
+
+describe('phase-repair — the CI cause route: ghFailure', () => {
+  test('ghFailure reads the failing job log from the checks of the pull request', () => {
+    const runner = ghRun({ list: withExit(JSON.stringify([checkRow('lint', 'pass', 55, 70), checkRow('build', 'fail', 55, 77)])) });
+    assert.deepEqual(ghFailure({ pr: 400, repo: 'acme/demo' }, runner), { job: 'build', log: 'log text' });
+    assert.deepEqual(runner.calls, [
+      ['gh', ['pr', 'checks', '400', '--repo', 'acme/demo', '--json', 'name,state,bucket,link,workflow']],
+      ['gh', ['run', 'view', '55', '--job', '77', '--log-failed', '--repo', 'acme/demo']],
+    ]);
+  });
+
+  test('ghFailure leaves out --repo when the project has no other repository', () => {
+    const runner = ghRun({ list: JSON.stringify([checkRow('build', 'fail', 55, 77)]) });
+    assert.deepEqual(ghFailure({ pr: 400, repo: null }, runner), { job: 'build', log: 'log text' });
+    assert.deepEqual(runner.calls.map(([, args]) => args.includes('--repo')), [false, false]);
+    const second = runner.calls[1][1];
+    for (const part of ['55', '--job', '77', '--log-failed']) assert.ok(second.includes(part), part);
+  });
+
+  test('ghFailure answers null for every answer it cannot use', () => {
+    const noLink = { ...checkRow('build', 'fail', 55, 77), link: 'https://example.invalid/x' };
+    const cases = {
+      'a failing row without a recognizable link': ghRun({ list: JSON.stringify([noLink]) }),
+      'a row with no link at all': ghRun({ list: JSON.stringify([{ name: 'build', bucket: 'fail' }]) }),
+      'an empty list': ghRun({ list: '[]' }),
+      'a list of passing rows': ghRun({ list: JSON.stringify([checkRow('build', 'pass', 55, 77)]) }),
+      'a thrown error without stdout': ghRun({ list: new Error('gh: not found') }),
+      'output that is not JSON': ghRun({ list: 'HTTP 502' }),
+      'output that is not a list': ghRun({ list: '{"message":"rate limited"}' }),
+      'a failing run view': ghRun({ list: JSON.stringify([checkRow('build', 'fail', 55, 77)]), viewError: true }),
+    };
+    for (const [name, runner] of Object.entries(cases)) assert.equal(ghFailure({ pr: 400, repo: null }, runner), null, name);
+  });
+
+  test('ghFailure keeps the last 200000 characters of the log', () => {
+    const runner = ghRun({ list: JSON.stringify([checkRow('build', 'fail', 55, 77)]), log: `${'a'.repeat(100000)}${'b'.repeat(200000)}` });
+    const result = ghFailure({ pr: 400, repo: null }, runner);
+    assert.equal(result.log, 'b'.repeat(200000));
+  });
+
+  test('ghFailure reads the first failing row by name and never the pdf-review row', () => {
+    const rows = [checkRow('zeta', 'fail', 56, 78), checkRow('pdf-review', 'fail', 50, 60), checkRow('build', 'fail', 55, 77)];
+    const runner = ghRun({ list: JSON.stringify(rows) });
+    assert.deepEqual(ghFailure({ pr: 400, repo: null }, runner), { job: 'build', log: 'log text' });
+    const view = runner.calls[1][1];
+    assert.ok(view.includes('55') && !view.includes('50'));
+    const only = ghRun({ list: JSON.stringify([checkRow('PDF-Review', 'fail', 50, 60), checkRow('lint', 'pass', 55, 70)]) });
+    assert.equal(ghFailure({ pr: 400, repo: null }, only), null);
+    assert.equal(only.calls.length, 1);
+  });
+
+  test('ghFailure refuses a pull request number or repository it cannot pass to gh', () => {
+    for (const bad of [{ pr: 0, repo: null }, { pr: 'x', repo: null }, { pr: 1.5, repo: null }, { pr: 4, repo: '--json' }, { pr: 4, repo: 'no-slash' }]) {
+      assert.throws(
+        () => ghFailure(bad, ghRun({ list: '[]' })),
+        (error) => error instanceof TypeError && /^ghFailure: (pr|repo) must be /.test(error.message),
+        JSON.stringify(bad),
+      );
+    }
+  });
+});
+
+describe('phase-repair — the CI cause route: ciCauses', () => {
+  test('a red epic pull request becomes one repair ticket for the failing file', (t) => {
+    const p = ciRoute(t);
+    const reader = epicLog();
+    const result = causeCall(p, { readFailure: reader });
+    assert.equal(result.schema, 'shipyard.phase-repair.v1');
+    assert.equal(result.phase, 58);
+    assert.deepEqual(result.epic, { state: 'red', pr: 400, head: E1 });
+    assert.deepEqual(reader.calls, [{ pr: 400, repo: null }]);
+    assert.deepEqual([result.human, result.waiting], [[], []]);
+    assert.deepEqual(
+      result.admitted.map((entry) => [entry.key, entry.ticket, entry.files, entry.depends_on, entry.requirements]),
+      [[`epic-ci:${EPIC_SIG}`, 'T-58-04', ['src/c.js'], ['T-58-03'], ['REQ-3']]],
+    );
+    assert.equal(result.admitted[0].plan, `${PHASE_REL}/58-04-PLAN.md`);
+    assert.deepEqual(frontOf(p, result.admitted[0]).files_modified, ['src/c.js']);
+    assert.equal(frontOf(p, result.admitted[0]).title, `Repair CI ${EPIC_SIG.slice(0, 8)} attempt 1 in c.js`);
+    assert.match(planOf(p, result.admitted[0]), /AssertionError/);
+    assert.match(planOf(p, result.admitted[0]), /epic pull request/);
+    assert.deepEqual(readCauses(p.graphDir)[EPIC_SIG], {
+      file: 'src/c.js', error_class: 'AssertionError', base: { pr: 400, head: E1 }, tickets: {}, repair: { attempts: 1, tickets: ['T-58-04'] },
+    });
+    assert.equal(validateProject(p).status, 0);
+  });
+
+  test('while the repair ticket of a cause is not merged nothing is read and nothing is opened', (t) => {
+    const p = ciRoute(t);
+    causeCall(p, { readFailure: epicLog() });
+    const listing = planFiles(p);
+    for (const [name, board] of [['pr-open', { ...RED(), 'T-58-04': { status: 'pr-open' } }], ['no state row', RED()]]) {
+      p.setBoard(board);
+      const result = causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+      assert.deepEqual(result.admitted, [], name);
+      assert.deepEqual(result.human, [], name);
+      assert.deepEqual(result.waiting, [{ key: `epic-ci:${EPIC_SIG}`, reason: 'repair_in_flight' }], name);
+      assert.deepEqual(result.epic, { state: 'red', pr: 400, head: E1 }, name);
+      assert.deepEqual(planFiles(p), listing, name);
+      assert.equal(readCauses(p.graphDir)[EPIC_SIG].repair.attempts, 1, name);
+    }
+  });
+
+  test('a repair that merged and left the epic red opens the next one and counts it', (t) => {
+    const p = ciRoute(t);
+    causeCall(p, { readFailure: epicLog() });
+    const second = epicProof(E2, checksOf());
+    p.setBoard(boardOf(second, { 'T-58-04': mergedRow(second) }));
+    const reader = epicLog();
+    const result = causeCall(p, { readFailure: reader });
+    assert.deepEqual(result.epic, { state: 'red', pr: 400, head: E2 });
+    assert.equal(reader.calls.length, 1);
+    assert.deepEqual(result.admitted.map((entry) => [entry.ticket, entry.depends_on]), [['T-58-05', ['T-58-03', 'T-58-04']]]);
+    assert.equal(frontOf(p, result.admitted[0]).title, `Repair CI ${EPIC_SIG.slice(0, 8)} attempt 2 in c.js`);
+    const cause = readCauses(p.graphDir)[EPIC_SIG];
+    assert.deepEqual(cause.base, { pr: 400, head: E2 });
+    assert.deepEqual(cause.repair, { attempts: 2, tickets: ['T-58-04', 'T-58-05'] });
+    const checked = validateProject(p);
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  });
+
+  test('at the attempt bound the cause goes to the human and nothing is written', (t) => {
+    const p = ciRoute(t);
+    causeCall(p, { readFailure: epicLog() });
+    const second = epicProof(E2, checksOf());
+    p.setBoard(boardOf(second, { 'T-58-04': mergedRow(second) }));
+    const listing = planFiles(p);
+    const result = causeCall(p, { readFailure: epicLog() }, { maxAttempts: 1 });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${EPIC_SIG}`, 'attempts_exhausted']]);
+    const [item] = result.human;
+    assert.deepEqual(Object.keys(item).sort(), ['id', 'key', 'reason', 'source', 'summary']);
+    assert.deepEqual([item.source, item.id], ['epic-ci', EPIC_SIG]);
+    assert.match(item.summary, /^[^\n]{1,300}$/);
+    assert.ok(HUMAN_REASONS.includes(item.reason));
+    assert.deepEqual(planFiles(p), listing);
+    assert.equal(readCauses(p.graphDir)[EPIC_SIG].repair.attempts, 1);
+  });
+
+  test('the attempt budget is read from max_attempts of the project config when none is given', (t) => {
+    const p = ciRoute(t, { config: { pipeline: { max_attempts: 1 } } });
+    causeCall(p, { readFailure: epicLog() });
+    const second = epicProof(E2, checksOf());
+    p.setBoard(boardOf(second, { 'T-58-04': mergedRow(second) }));
+    const result = causeCall(p, { readFailure: epicLog() });
+    assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${EPIC_SIG}`, 'attempts_exhausted']]);
+    assert.deepEqual(result.admitted, []);
+  });
+
+  test('without a config the budget is five repair tickets per cause', (t) => {
+    const p = ciRoute(t);
+    const mergedRepairs = [];
+    for (let round = 1; round <= 6; round += 1) {
+      const proof = epicProof(String(round).repeat(40), checksOf());
+      p.setBoard(boardOf(proof, Object.fromEntries(mergedRepairs.map((id) => [id, mergedRow(proof)]))));
+      const result = causeCall(p, { readFailure: epicLog() });
+      if (round <= 5) {
+        assert.equal(result.admitted.length, 1, `round ${round}`);
+        mergedRepairs.push(result.admitted[0].ticket);
+      } else {
+        assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${EPIC_SIG}`, 'attempts_exhausted']]);
+        assert.deepEqual(result.admitted, []);
+      }
+    }
+    assert.equal(readCauses(p.graphDir)[EPIC_SIG].repair.attempts, 5);
+  });
+
+  test('a failure that names a lock file the repository holds is repaired through that file', (t) => {
+    const p = ciRoute(t);
+    const result = causeCall(p, { readFailure: readerOf({ job: 'build', log: LOCK_LOG }) });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.key, entry.files]), [[`epic-ci:${LOCK_SIG}`, [LOCK]]]);
+    assert.deepEqual(frontOf(p, result.admitted[0]).files_modified, [LOCK]);
+    assert.equal(validateProject(p).status, 0);
+  });
+
+  test('the failing source file and the lock and CI files the log names are repaired together', (t) => {
+    const p = ciRoute(t);
+    const log = `${EPIC_LOG}npm error in ${LOCK}\nsee ${CI_FILE} and missing/yarn.lock\n`;
+    const signature = computeSignature(log, 'build').signature;
+    const result = causeCall(p, { readFailure: readerOf({ job: 'build', log }) });
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.key, entry.files]), [[`epic-ci:${signature}`, [CI_FILE, LOCK, 'src/c.js']]]);
+  });
+
+  test('a lock file the repository does not hold is never named', (t) => {
+    const p = ciRoute(t, { files: [] });
+    const result = causeCall(p, { readFailure: readerOf({ job: 'build', log: `${EPIC_LOG}npm error in ${LOCK}\n` }) });
+    assert.deepEqual(result.admitted.map((entry) => entry.files), [['src/c.js']]);
+  });
+
+  test('a known failure that names no usable file goes to the human and opens nothing', (t) => {
+    const p = ciRoute(t, { files: [] });
+    fs.symlinkSync(path.join(p.root, 'app.js'), path.join(p.root, LOCK));
+    fs.mkdirSync(path.join(p.root, '.github', 'workflows'), { recursive: true });
+    const logs = [
+      'AssertionError: boom without any file\n',
+      `${LOCK_LOG}\nmissing-lock/yarn.lock\n`,
+      `${LOCK_LOG}\nsee .github/workflows\n`,
+    ];
+    for (const log of logs) {
+      const signature = computeSignature(log, 'build').signature;
+      assert.equal(isUnknownSignature(signature), false);
+      const result = causeCall(p, { readFailure: readerOf({ job: 'build', log }) });
+      assert.deepEqual(result.admitted, [], log);
+      assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${signature}`, 'no_file']], log);
+      assert.equal(readCauses(p.graphDir)[signature].repair.attempts, 0, log);
+    }
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('a failure nobody could read is returned to the human and recorded nowhere', (t) => {
+    const p = ciRoute(t);
+    const unreadable = (what, reader) => {
+      const result = causeCall(p, { readFailure: reader });
+      assert.deepEqual(result.admitted, [], what);
+      assert.deepEqual(keysAndReasons(result.human), [['epic-ci:400', 'epic_ci_unreadable']], what);
+      assert.deepEqual(result.epic, { state: 'red', pr: 400, head: E1 }, what);
+      assert.equal(fs.existsSync(p.causesFile), false, what);
+    };
+    unreadable('null', readerOf(null));
+    unreadable('a throwing reader', readerOf(() => { throw new Error('gh is gone'); }));
+    unreadable('an answer without a log', readerOf({ job: 'build' }));
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('a log that signs as unknown is returned to the human and recorded nowhere', (t) => {
+    const p = ciRoute(t);
+    const log = 'something odd happened\n';
+    assert.ok(isUnknownSignature(computeSignature(log, 'build').signature));
+    const result = causeCall(p, { readFailure: readerOf({ job: 'build', log }) });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [['epic-ci:400', 'unknown_signature']]);
+    assert.equal(fs.existsSync(p.causesFile), false);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('checks that are unavailable, still running or missing open no repair and say so', (t) => {
+    const p = ciRoute(t);
+    const cases = [
+      ['unavailable', epicProof(E1, checksOf({ failing: 0, unavailable: true })), 'unreadable', E1, 'epic_checks_unavailable'],
+      ['no checks key', epicProof(E1, null), 'unreadable', E1, 'epic_checks_unavailable'],
+      ['no head', epicProof(null, checksOf()), 'unreadable', null, 'epic_checks_unavailable'],
+      ['pending', epicProof(E1, checksOf({ failing: 0, pending: 1 })), 'running', E1, 'epic_checks_running'],
+      ['failing while pending', epicProof(E1, checksOf({ failing: 1, pending: 1 })), 'running', E1, 'epic_checks_running'],
+    ];
+    for (const [name, proof, state, head, reason] of cases) {
+      p.setBoard(boardOf(proof));
+      const result = causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+      assert.deepEqual(result.epic, { state, pr: 400, head }, name);
+      assert.deepEqual(result.waiting, [{ key: 'epic-ci:400', reason }], name);
+      assert.deepEqual([result.admitted, result.human], [[], []], name);
+    }
+    assert.equal(fs.existsSync(p.causesFile), false);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('a green epic or no open epic opens no repair and calls nothing', (t) => {
+    const p = ciRoute(t);
+    const cases = [
+      ['green', boardOf(GREEN()), { state: 'green', pr: 400, head: E1 }],
+      ['no checks reported', boardOf(epicProof(E1, checksOf({ total: 0, failing: 0, none_reported: true }))), { state: 'green', pr: 400, head: E1 }],
+      ['no epic proof', boardOf(null), { state: 'none', pr: null, head: null }],
+      ['merged epic', boardOf(epicProof(null, null, { state: 'MERGED', landed: true })), { state: 'none', pr: null, head: null }],
+    ];
+    for (const [name, board, epic] of cases) {
+      p.setBoard(board);
+      const result = causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+      assert.deepEqual(result.epic, epic, name);
+      assert.deepEqual([result.admitted, result.human, result.waiting], [[], [], []], name);
+    }
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('the epic is the open pull request with the highest number, and the smaller ticket on a tie', (t) => {
+    const p = ciRoute(t);
+    const older = epicProof(E2, checksOf({ failing: 0 }), { number: 399 });
+    p.setBoard({ 'T-58-01': mergedRow(older), 'T-58-02': mergedRow(epicProof(E1, checksOf())), 'T-58-03': mergedRow() });
+    assert.deepEqual(causeCall(p, { readFailure: epicLog() }, { maxAttempts: 1 }).epic, { state: 'red', pr: 400, head: E1 });
+    const tied = epicProof(E2, checksOf({ failing: 0 }));
+    p.setBoard({ 'T-58-01': mergedRow(tied), 'T-58-02': mergedRow(epicProof(E1, checksOf())), 'T-58-03': mergedRow() });
+    assert.deepEqual(causeCall(p, { readFailure: never('readFailure') }).epic, { state: 'green', pr: 400, head: E2 });
+  });
+
+  test('a green epic and an absent epic retire the recorded base failure and keep the rest', (t) => {
+    const p = ciRoute(t);
+    const base = (head) => recordCause(p.graphDir, {
+      signature: SIGNATURE, ticket: 'T-58-01', head: H1, file: 'src/c.js', error_class: 'AssertionError', base: { pr: 400, head },
+    });
+    for (const [name, board] of [['green', boardOf(GREEN())], ['absent', boardOf(null)]]) {
+      base(E1);
+      recordRepair(p.graphDir, { signature: SIGNATURE, ticket: 'T-58-09' });
+      p.setBoard(board);
+      causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+      const cause = readCauses(p.graphDir)[SIGNATURE];
+      assert.equal(cause.base, null, name);
+      assert.deepEqual(Object.keys(cause.tickets), ['T-58-01'], name);
+      assert.deepEqual(cause.repair, { attempts: 1, tickets: ['T-58-09'] }, name);
+    }
+  });
+
+  test('a running or unreadable epic keeps the recorded base failure', (t) => {
+    const p = ciRoute(t, { board: boardOf(epicProof(E1, checksOf({ failing: 0, pending: 1 }))) });
+    recordCause(p.graphDir, { signature: SIGNATURE, ticket: null, head: null, file: 'src/c.js', error_class: 'AssertionError', base: { pr: 400, head: E1 } });
+    causeCall(p, { readFailure: never('readFailure') });
+    assert.deepEqual(readCauses(p.graphDir)[SIGNATURE].base, { pr: 400, head: E1 });
+  });
+
+  test('a red epic at another head replaces the base failure of an older cause', (t) => {
+    const p = ciRoute(t, { board: boardOf(epicProof(E2, checksOf())) });
+    recordCause(p.graphDir, { signature: SIGNATURE, ticket: 'T-58-01', head: H1, file: 'src/c.js', error_class: 'AssertionError', base: { pr: 400, head: E1 } });
+    const result = causeCall(p, { readFailure: epicLog() });
+    const causes = readCauses(p.graphDir);
+    assert.equal(causes[SIGNATURE].base, null);
+    assert.deepEqual(causes[EPIC_SIG].base, { pr: 400, head: E2 });
+    assert.equal(result.admitted.length, 1);
+  });
+
+  test('a base failure at the epic head that the new read does not confirm opens nothing', (t) => {
+    const p = ciRoute(t);
+    recordCause(p.graphDir, { signature: SIGNATURE, ticket: null, head: null, file: 'src/c.js', error_class: 'AssertionError', base: { pr: 400, head: E1 } });
+    const result = causeCall(p, { readFailure: epicLog() });
+    assert.deepEqual(result.admitted.map((entry) => entry.key), [`epic-ci:${EPIC_SIG}`]);
+    assert.equal(readCauses(p.graphDir)[SIGNATURE].repair.attempts, 0);
+  });
+
+  const recordSiblings = (p, signature = EPIC_SIG) => {
+    for (const [id, head] of [['T-58-01', H1], ['T-58-02', H2]]) {
+      recordCause(p.graphDir, { signature, ticket: id, head, file: 'src/c.js', error_class: 'AssertionError', base: null });
+    }
+  };
+  const siblingBoard = (extra = {}) => ({ 'T-58-01': liveRow(H1), 'T-58-02': liveRow(H2), 'T-58-03': mergedRow(GREEN()), ...extra });
+
+  test('tickets that fail with one recorded shared cause get one repair ticket for the failing file', (t) => {
+    const p = ciRoute(t, { board: siblingBoard() });
+    recordSiblings(p);
+    const reader = readerOf(() => assert.fail('the epic log must not be read for a green epic'));
+    const result = causeCall(p, { readFailure: reader });
+    assert.deepEqual(result.epic, { state: 'green', pr: 400, head: E1 });
+    assert.deepEqual(reader.calls, []);
+    assert.deepEqual(result.human, []);
+    assert.deepEqual(result.admitted.map((entry) => [entry.key, entry.ticket, entry.files]), [[`shared-cause:${EPIC_SIG}`, 'T-58-04', ['src/c.js']]]);
+    assert.match(planOf(p, result.admitted[0]), /2 tickets/);
+    const cause = readCauses(p.graphDir)[EPIC_SIG];
+    assert.deepEqual(cause.repair, { attempts: 1, tickets: ['T-58-04'] });
+    assert.equal(cause.base, null);
+    const again = causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+    assert.deepEqual(again.admitted, []);
+    assert.deepEqual(again.waiting, [{ key: `shared-cause:${EPIC_SIG}`, reason: 'repair_in_flight' }]);
+    assert.equal(readCauses(p.graphDir)[EPIC_SIG].repair.attempts, 1);
+    assert.deepEqual(planFiles(p), [...BASE_PLANS, '58-04-PLAN.md']);
+  });
+
+  test('a ticket whose head moved is not live, and one live ticket is enough', (t) => {
+    const p = ciRoute(t, { board: siblingBoard({ 'T-58-01': liveRow(STALE), 'T-58-02': liveRow(H2, 0) }) });
+    recordSiblings(p);
+    const none = causeCall(p, { readFailure: never('readFailure'), readEpic: never('readEpic') });
+    assert.deepEqual([none.admitted, none.human, none.waiting], [[], [], []]);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+    p.setBoard(siblingBoard({ 'T-58-01': liveRow(STALE) }));
+    const one = causeCall(p, { readFailure: never('readFailure') });
+    assert.deepEqual(one.admitted.map((entry) => entry.key), [`shared-cause:${EPIC_SIG}`]);
+  });
+
+  test('a shared cause is bounded by the same attempt budget', (t) => {
+    const p = ciRoute(t, { board: siblingBoard() });
+    recordSiblings(p);
+    causeCall(p, { readFailure: never('readFailure') });
+    p.setBoard(siblingBoard({ 'T-58-04': mergedRow() }));
+    const result = causeCall(p, { readFailure: never('readFailure') }, { maxAttempts: 1 });
+    assert.deepEqual(keysAndReasons(result.human), [[`shared-cause:${EPIC_SIG}`, 'attempts_exhausted']]);
+    assert.deepEqual(result.admitted, []);
+  });
+
+  test('a bound epic returns the repair as the admission reason and counts nothing', (t) => {
+    const p = ciRoute(t);
+    const result = causeCall(p, { readFailure: epicLog(), readEpic: () => ({ owner: {} }) });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${EPIC_SIG}`, 'epic_membership_fixed']]);
+    assert.deepEqual(readCauses(p.graphDir)[EPIC_SIG].repair, { attempts: 0, tickets: [] });
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('a file no ticket of the phase owns is returned by admission and counts nothing', (t) => {
+    const p = ciRoute(t);
+    const log = 'AssertionError: expected 1\n    at src/other.js:3:1\n';
+    const signature = computeSignature(log, 'build').signature;
+    const result = causeCall(p, { readFailure: readerOf({ job: 'build', log }) });
+    assert.deepEqual(result.admitted, []);
+    assert.deepEqual(keysAndReasons(result.human), [[`epic-ci:${signature}`, 'files_outside_phase']]);
+    assert.deepEqual(readCauses(p.graphDir)[signature].repair, { attempts: 0, tickets: [] });
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('every reason a human item carries is one the module names', (t) => {
+    const p = ciRoute(t);
+    const reasons = new Set();
+    for (const reader of [readerOf(null), readerOf({ job: 'build', log: 'something odd happened\n' }), readerOf({ job: 'build', log: 'AssertionError: x\n' })]) {
+      for (const item of causeCall(p, { readFailure: reader }).human) reasons.add(item.reason);
+    }
+    assert.deepEqual([...reasons].sort(), ['epic_ci_unreadable', 'no_file', 'unknown_signature']);
+    for (const reason of reasons) assert.ok(CI_REASONS.includes(reason) && HUMAN_REASONS.includes(reason));
+  });
+
+  test('ciCauses rejects an argument it cannot trust before it reads anything', (t) => {
+    const p = ciRoute(t);
+    const deps = { readFailure: never('readFailure'), readEpic: never('readEpic') };
+    const cases = [
+      ['arguments', null],
+      ['projectRoot', { projectRoot: 'relative' }],
+      ['graphDir', { graphDir: path.join(p.root, 'elsewhere') }],
+      ['phaseDir', { phaseDir: p.root }],
+      ['phase', { phase: 57 }],
+      ['phase', { phase: 0 }],
+      ['repo', { repo: 'no-slash' }],
+      ['maxAttempts', { maxAttempts: 0 }],
+      ['maxAttempts', { maxAttempts: 1.5 }],
+      ['maxAttempts', { maxAttempts: '3' }],
+    ];
+    for (const [name, extra] of cases) {
+      const args = extra === null ? null : { projectRoot: p.root, graphDir: p.graphDir, phaseDir: p.phaseDir, phase: 58, ...extra };
+      assert.throws(() => ciCauses(args, deps), (error) => error instanceof Error && error.message.includes(name) && error.message.startsWith('ci-causes:'), name);
+    }
+    assert.equal(fs.existsSync(p.causesFile), false);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('ciCauses refuses to guess when a record cannot be read', (t) => {
+    const p = ciRoute(t);
+    fs.writeFileSync(p.causesFile, '{');
+    assert.throws(() => causeCall(p, { readFailure: epicLog() }), /ci-causes\.json/);
+    fs.rmSync(p.causesFile);
+    fs.writeFileSync(path.join(p.graphDir, 'delivery-state.json'), '[');
+    assert.throws(() => causeCall(p, { readFailure: never('readFailure') }), /delivery-state\.json/);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('a repair counted for an admitted ticket survives a second reader of the record', (t) => {
+    const p = ciRoute(t);
+    const result = causeCall(p, { readFailure: epicLog() });
+    const [entry] = result.admitted;
+    assert.deepEqual(recordRepair(p.graphDir, { signature: EPIC_SIG, ticket: entry.ticket }), { attempts: 1, tickets: [entry.ticket] });
+  });
+});
+
+describe('phase-repair — the CI cause route: the ci-causes verb', () => {
+  const verb = (p, ...rest) => ['ci-causes', p.phaseDir, '--phase', '58', '--graph', p.graphDir, ...rest];
+
+  test('run ci-causes prints one JSON line and exits 0 once the call completed', (t) => {
+    const p = ciRoute(t);
+    const reader = epicLog();
+    const sink = sinks({ readEpic: () => ({ owner: null }), readFailure: reader });
+    assert.equal(run(verb(p, '--max-attempts', '2'), sink), 0);
+    assert.deepEqual(sink.err, []);
+    const printed = sink.out.join('');
+    assert.match(printed, /^[^\n]+\n$/);
+    const result = JSON.parse(printed);
+    assert.equal(result.schema, 'shipyard.phase-repair.v1');
+    assert.deepEqual(result.epic, { state: 'red', pr: 400, head: E1 });
+    assert.deepEqual(result.admitted.map((entry) => entry.ticket), ['T-58-04']);
+    assert.deepEqual(reader.calls, [{ pr: 400, repo: null }]);
+  });
+
+  test('run ci-causes exits 0 with the item returned when nothing could be done', (t) => {
+    const p = ciRoute(t);
+    const sink = sinks({ readEpic: () => ({ owner: null }), readFailure: readerOf(null) });
+    assert.equal(run(verb(p), sink), 0);
+    assert.deepEqual(keysAndReasons(JSON.parse(sink.out.join('')).human), [['epic-ci:400', 'epic_ci_unreadable']]);
+  });
+
+  test('run ci-causes refuses a bad command line with exit 2 and a message on stderr', (t) => {
+    const p = ciRoute(t);
+    const wrongGraph = path.join(p.root, 'other');
+    fs.mkdirSync(wrongGraph);
+    const good = verb(p);
+    const without = (flag) => { const at = good.indexOf(flag); return [...good.slice(0, at), ...good.slice(at + 2)]; };
+    const swap = (flag, value) => good.map((entry, index) => (good[index - 1] === flag ? value : entry));
+    const cases = {
+      'missing phase directory': ['ci-causes', '--phase', '58', '--graph', p.graphDir],
+      'missing --phase': without('--phase'),
+      'missing --graph': without('--graph'),
+      'bad --phase': swap('--phase', 'abc'),
+      'graph that is not the project graph': swap('--graph', wrongGraph),
+      'zero --max-attempts': [...good, '--max-attempts', '0'],
+      'fractional --max-attempts': [...good, '--max-attempts', '1.5'],
+      'text --max-attempts': [...good, '--max-attempts', 'many'],
+      'flag as a value': [...good, '--max-attempts', '--repo'],
+      'bad --repo': [...good, '--repo', 'nope'],
+      'a flag of the other verb': [...good, '--sources', 'x.json'],
+      'unknown flag': [...good, '--bogus', '1'],
+      'repeated flag': [...good, '--phase', '58'],
+    };
+    for (const [name, argv] of Object.entries(cases)) {
+      const sink = sinks({ readEpic: never('readEpic'), readFailure: never('readFailure') });
+      assert.equal(run(argv, sink), 2, name);
+      assert.deepEqual(sink.out, [], name);
+      assert.ok(sink.err.join('').trim().length > 0, name);
+    }
+    assert.equal(fs.existsSync(p.causesFile), false);
+    assert.deepEqual(planFiles(p), BASE_PLANS);
+  });
+
+  test('run ci-causes exits 1 with a message naming the record it could not read', (t) => {
+    const p = ciRoute(t);
+    fs.writeFileSync(p.causesFile, '{');
+    const sink = sinks({ readEpic: () => ({ owner: null }), readFailure: epicLog() });
+    assert.equal(run(verb(p), sink), 1);
+    assert.deepEqual(sink.out, []);
+    assert.match(sink.err.join(''), /^phase-repair: .*ci-causes\.json/);
+  });
+
+  test('run still refuses an unknown verb and names both verbs', (t) => {
+    const p = ciRoute(t);
+    const sink = sinks({});
+    assert.equal(run(['repair', ...verb(p).slice(1)], sink), 2);
+    assert.match(sink.err.join(''), /admit/);
+    assert.match(sink.err.join(''), /ci-causes/);
+  });
 });
