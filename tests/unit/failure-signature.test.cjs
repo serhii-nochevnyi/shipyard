@@ -1321,4 +1321,149 @@ test('clearBase: a malformed head throws and writes nothing; an absent record is
 });
 }
 
+suite('failure signature — recorded cause fields are validated before the write');
+
+{
+const M = require(SCRIPT);
+const SIG = '0123456789abcdef';
+const SIG2 = 'fedcba9876543210';
+const HEAD = 'a'.repeat(40);
+const causeFile = (graph) => path.join(graph, 'ci-causes.json');
+const hand = (graph, c) => fs.writeFileSync(causeFile(graph),
+  JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: { [SIG]: c } }));
+const baseCause = (over = {}) => ({
+  file: 'src/a.js', error_class: 'assertion', base: null,
+  tickets: { 'T-1-1': { head: HEAD, at: '2026-01-01T00:00:00.000Z' } },
+  repair: { attempts: 0, tickets: [] }, ...over,
+});
+const valid = (graph) => M.recordCause(graph, { signature: SIG, ticket: 'T-1-1', head: HEAD, file: 'src/a.js', error_class: 'assertion' });
+
+const REFUSED = [
+  ['ticket', { ticket: 'T 1', head: HEAD }], ['ticket', { ticket: '-T', head: HEAD }],
+  ['ticket', { ticket: 'a/b', head: HEAD }], ['ticket', { ticket: 7, head: HEAD }],
+  ['ticket', { ticket: {}, head: HEAD }],
+  ['head', { ticket: 'T-2', head: 'zz' }], ['head', { ticket: 'T-2', head: 'abcdef' }],
+  ['head', { ticket: 'T-2', head: 'a'.repeat(65) }], ['head', { ticket: 'T-2', head: 'a'.repeat(39) + 'g' }],
+  ['head', { ticket: 'T-2', head: '' }], ['head', { ticket: 'T-2', head: null }],
+  ['head', { ticket: 'T-2', head: undefined }], ['head', { ticket: 'T-2', head: 7 }],
+  ['file', { file: 'x'.repeat(513) }], ['file', { file: 7 }], ['file', { file: {} }],
+  ['error_class', { error_class: 'x'.repeat(65) }], ['error_class', { error_class: 7 }],
+  ['base\\.pr', { base: { pr: 0, head: HEAD } }], ['base\\.pr', { base: { pr: -1, head: HEAD } }],
+  ['base\\.pr', { base: { pr: 1.5, head: HEAD } }], ['base\\.pr', { base: { pr: '7', head: HEAD } }],
+  ['base\\.pr', { base: { head: HEAD } }], ['base\\.head', { base: { pr: 7 } }],
+  ['base\\.head', { base: { pr: 7, head: 'zz' } }],
+  ['base', { base: 'x' }], ['base', { base: [] }], ['base', { base: 7 }], ['base', { base: false }],
+];
+
+test('every refused input throws a field message and leaves the record untouched', () => {
+  for (const [field, input] of REFUSED) {
+    const { graph } = scratch();
+    valid(graph);
+    const before = fs.readFileSync(causeFile(graph), 'utf8');
+    const rows = M.readCauses(graph);
+    let err;
+    try { M.recordCause(graph, { signature: SIG, ...input }); } catch (e) { err = e; }
+    assert.ok(err instanceof Error, `${field} ${JSON.stringify(input)} must throw`);
+    assert.ok(/ci-causes\.json/.test(err.message), err.message);
+    assert.ok(new RegExp(field).test(err.message), `${field}: ${err.message}`);
+    assert.ok(!/is invalid/.test(err.message), err.message);
+    assert.equal(fs.readFileSync(causeFile(graph), 'utf8'), before);
+    assert.deepEqual(M.readCauses(graph), rows);
+    const fresh = scratch().graph;
+    assert.throws(() => M.recordCause(fresh, { signature: SIG, ...input }));
+    assert.ok(!fs.existsSync(causeFile(fresh)), 'no record is created');
+  }
+});
+
+test('the check runs before the lock and the read', () => {
+  const { graph } = scratch();
+  fs.writeFileSync(causeFile(graph), 'garbage');
+  assert.throws(() => M.recordCause(graph, { signature: SIG, ticket: 'T 1', head: HEAD }), /ticket/);
+  assert.equal(fs.readFileSync(causeFile(graph), 'utf8'), 'garbage');
+  assert.throws(() => M.recordCause(graph, { signature: SIG, ticket: 'T-2', head: HEAD }), /is invalid/);
+});
+
+test('after a refused input every other operation still works', () => {
+  for (const [, input] of REFUSED) {
+    const { graph } = scratch();
+    valid(graph);
+    assert.throws(() => M.recordCause(graph, { signature: SIG, ...input }));
+    M.recordCause(graph, { signature: SIG, ticket: 'T-2', head: HEAD });
+    M.recordRepair(graph, { signature: SIG, ticket: 'R-1' });
+    M.clearBase(graph, { head: null });
+    assert.equal(Object.keys(M.readCauses(graph)[SIG].tickets).length, 2);
+  }
+});
+
+test('the reader refuses every value the writer refuses', () => {
+  const t = (id) => ({ tickets: { [id]: { head: HEAD, at: '2026-01-01T00:00:00.000Z' } } });
+  const bad = (c) => { const { graph } = scratch(); hand(graph, baseCause(c)); assert.throws(() => M.readCauses(graph), /is invalid/); };
+  bad(t('T 1')); bad(t('-T'));
+  for (const h of ['zz', 'abcdef', 'a'.repeat(65), 'a'.repeat(39) + 'g']) bad({ tickets: { 'T-1': { head: h, at: '2026-01-01T00:00:00.000Z' } } });
+  bad({ file: 'x'.repeat(513) }); bad({ error_class: 'x'.repeat(65) });
+  bad({ base: { pr: 0, head: HEAD } }); bad({ base: { pr: -1, head: HEAD } }); bad({ base: { pr: 1.5, head: HEAD } });
+  bad({ base: { pr: 7, head: 'zz' } });
+});
+
+test('boundary values are accepted by the writer and the reader alike', () => {
+  const cases = [
+    { ticket: 'T-2', head: 'a'.repeat(7) }, { ticket: 'T-2', head: 'a'.repeat(64) },
+    { ticket: 'T-2', head: 'ABCDEF1' }, { file: 'x'.repeat(512) }, { error_class: 'x'.repeat(64) },
+    { base: { pr: 1, head: HEAD } }, { ticket: 'T-1-1', head: HEAD }, { ticket: '0', head: HEAD },
+  ];
+  for (const input of cases) {
+    const { graph } = scratch();
+    M.recordCause(graph, { signature: SIG, ...input });
+    assert.ok(M.readCauses(graph)[SIG]);
+  }
+});
+
+test('absent fields and base-only records keep working', () => {
+  const { graph } = scratch();
+  M.recordCause(graph, { signature: SIG, ticket: null, base: { pr: 7, head: HEAD } });
+  assert.deepEqual(M.readCauses(graph)[SIG].base, { pr: 7, head: HEAD });
+  M.recordCause(graph, { signature: SIG2, ticket: 'T-2', head: HEAD, file: '', error_class: '' });
+  M.recordCause(graph, { signature: SIG2, file: undefined });
+  const c = M.readCauses(graph)[SIG2];
+  assert.equal(c.file, ''); assert.equal(c.error_class, '');
+});
+
+test('cause CLI refuses a bad base pair with exit 2 and writes nothing', () => {
+  const args = (extra) => ['cause', 'T-20-01', '--signature', SIG, '--head', HEAD, ...extra];
+  const cases = [
+    [['--base-pr', '0', '--base-head', HEAD], /--base-pr/], [['--base-pr', '-3', '--base-head', HEAD], /--base-pr/],
+    [['--base-pr', 'abc', '--base-head', HEAD], /--base-pr/], [['--base-pr', '1.5', '--base-head', HEAD], /--base-pr/],
+    [['--base-pr', '7x', '--base-head', HEAD], /--base-pr/], [['--base-pr', '', '--base-head', HEAD], /--base-pr/],
+    [['--base-pr', '7', '--base-head', 'zz'], /--base-head/],
+    [['--base-pr', '7'], /both|together/], [['--base-head', HEAD], /both|together/],
+  ];
+  for (const [extra, re] of cases) {
+    const { project, graph } = scratch();
+    const r = run(args([...extra, '--graph', graph]), { cwd: project });
+    assert.equal(r.status, 2, `${extra.join(' ')}: ${r.stderr}`);
+    assert.ok(re.test(r.stderr), r.stderr);
+    assert.ok(!fs.existsSync(causeFile(graph)));
+  }
+  const { project, graph } = scratch();
+  const ok = run(args(['--base-pr', '7', '--base-head', HEAD, '--graph', graph]), { cwd: project });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(M.readCauses(graph)[SIG].base, { pr: 7, head: HEAD });
+});
+
+test('cause CLI refuses a bad head, file or error class with exit 1 and writes nothing', () => {
+  const cases = [
+    ['--head', 'zz'], ['--file', 'x'.repeat(513)], ['--error-class', 'x'.repeat(65)],
+  ];
+  for (const [flag, val] of cases) {
+    const { project, graph } = scratch();
+    const base = ['cause', 'T-20-01', '--signature', SIG, '--head', HEAD];
+    if (flag === '--head') base.splice(base.indexOf('--head'), 2);
+    const r = run([...base, flag, val, '--graph', graph], { cwd: project });
+    assert.equal(r.status, 1, `${flag}: ${r.stderr}`);
+    assert.ok(/ci-causes\.json/.test(r.stderr), r.stderr);
+    assert.ok(!fs.existsSync(causeFile(graph)));
+  }
+});
+}
+
 done();
