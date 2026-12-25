@@ -7709,7 +7709,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-repair.cjs, tests/unit/phase-repair.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/phase-repair.cjs, tests/unit/phase-repair.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
