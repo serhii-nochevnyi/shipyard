@@ -5,7 +5,7 @@
 > Target scenario:
 > **deep investigation → decomposition into tickets with dependencies → implementation
 > of each ticket in a separate git worktree → PR per ticket → automatic driving of the PR
-> to green with reviewer re-initialization (CodeRabbit, Copilot).**
+> to green, then phase-level code, integration and architecture review with unattended repair.**
 
 ---
 
@@ -22,15 +22,16 @@
    - tracks PR state via git/GitHub (`gh`);
    - drives the PR to a **green state**: CI checks + a fix cycle based on
      reviewer comments;
-   - after each push **re-initializes the reviewers**: CodeRabbit
-     (`@coderabbitai full review`) and Copilot (re-request review via API).
+   - after each push requests no reviewer bot: a review counts as fresh or as an approval
+     only when a person's account wrote it.
    - with `delivery_pipeline.cross_phase_contention: merge-on-land`, lets two
      phases touch the same path: Gate 2 warns with a landing order, and when the
      earlier epic lands, `epic-branch.sh refresh` merges it into the later epic,
      whose PRs, CI and phase reviews then run on the merged head; a merge
      conflict still stops for a person;
-   - never runs pdf-review without the user's explicit permission; every PR
-     into an epic or onto a ticket branch is labeled `pdf-review:skip`.
+   - runs pdf-review only once per epic, on the epic pull request, under the
+     user's standing permission; every PR onto a ticket branch or into an epic
+     is labeled `pdf-review:skip`.
 
 ---
 
@@ -52,7 +53,7 @@ GSD should not be duplicated. The verified boundary:
 | UAT | `/gsd-verify-work` (conversational UAT) | Mechanical verification lives in CI + babysit loop |
 | PR / ship | `/gsd-ship <phase>` — one PR per phase | **PR-per-ticket + babysit to green** |
 | Native GSD state after delivery | GSD reads `STATE.md`, summaries, UAT, and verification artifacts | **`gsd-sync.cjs` projects the validated delivery graph and integration evidence** |
-| Running the review cycle | — | **Reviewer re-init + fix loop (CodeRabbit/Copilot)** |
+| Running the review cycle | — | **Review and fix loop (phase code, integration and architecture review)** |
 
 The conclusion is the same as in v1, but with a more precise boundary:
 
@@ -446,8 +447,8 @@ for each ticket T from the selected scope in topological order:
   4. local check: verification commands from the ticket
   5. commit → push → gh pr create --base <base> --draft (first line of the body:
      machine-readable "Ticket: <T>"); a PR into its epic branch or onto a
-     same-epic parent's branch carries the pdf-review:skip label, and
-     pdf-review runs only with the user's consent
+     same-epic parent's branch carries the pdf-review:skip label; pdf-review
+     runs once, on the epic pull request
   6. babysit loop (6.2) until green — owned by the PR sentinel (6.2a), which runs
      alongside the main loop rather than in front of it
   7. green → the sentinel merges it into ITS OWN base (epic/the parent's branch)
@@ -561,9 +562,7 @@ loop:
 
   2. Reviews: collect actionable comments — ALL of them, in one call:
                 reviewers.cjs feedback <pr>
-              (unresolved threads + the bots' PR-level comments + verdicts +
-               engagement. CodeRabbit files most of its findings as issue
-               comments, not threads, so `unresolved` alone is half the story)
+              (unresolved threads + the reviews of people with their verdicts)
               has unresolved → fix agent:
                 ! receiving-code-review discipline: a comment is first
                   verified against the code; an unfounded one gets a
@@ -571,7 +570,7 @@ loop:
                 edits → commit + push
               → step 4
 
-  2b. Arch-review (CodeRabbit/Copilot do NOT know our ADRs — this is a separate agent):
+  2b. Arch-review (a separate agent that reads our ADRs):
               reads the PR diff + architecture/ (ADR, INTERFACES, DATA-MODEL)
               + the ticket contract; verdict:
                 conform     → proceed
@@ -584,31 +583,19 @@ loop:
   3. The green state is reached if:
               - all checks passed
               - no unresolved actionable comments
-              - CodeRabbit: last review without blocking issues
-              - Copilot: review comments addressed
               - arch-review: verdict conform
               - approvals per branch protection (a human — for human_checkpoint)
               → status: green, exit the loop
 
-  4. Reviewer re-initialization after EACH push:
-              # CodeRabbit — full re-review
-              gh pr comment <pr> --body "@coderabbitai full review"
-              # Copilot — re-request review (does not re-review a push automatically)
-              gh api -X POST repos/{o}/{r}/pulls/<pr>/requested_reviewers \
-                 -f 'reviewers[]=copilot-pull-request-reviewer[bot]'
+  4. After EACH push:
               attempts += 1
               attempts > MAX (default 5) → status: blocked, escalation to a human
               → step 1
 ```
 
-Notes on the reviewers' mechanics:
+Notes on the review mechanics:
 
-- **CodeRabbit**: `@coderabbitai review` — incremental review of the new commits,
-  `@coderabbitai full review` — a full one from scratch (this is the "re-initialization");
-  `@coderabbitai resolve` — close the addressed threads after a push with fixes.
-- **Copilot code review**: after a push you must explicitly re-request via the
-  `requested_reviewers` API (or `gh pr edit --add-reviewer` where supported);
-  on its own it does not re-review.
+- No reviewer bot is asked to review a push. A review counts as fresh or as an approval only when a person's account wrote it, and a request recorded before the upgrade is settled as not applied without a new one.
 - Before every pipeline push, `comment-policy.cjs check` measures added lines in
   supported code/config files. Publication allows only required directives,
   licence/generated markers, and one-line `@invariant:`, `@security:`,
@@ -773,7 +760,7 @@ commit", the delivery loop (loop 3) is the wrong tool: it assumes ticket
 preparation, isolated branches, cascading PRs, review, and merge/ship. For that
 case there is `/shipyard:bench`: a direct implementation mode that writes code
 and tests and runs verification locally, but **never** creates branches or
-worktrees, opens PRs, re-inits reviewers, merges, ships, or touches
+worktrees, opens PRs, merges, ships, or touches
 `.planning/graph/` state — and does **not commit unless explicitly asked**. It is
 strictly off-conveyor: it produces no tickets, no delivery state, and reads none.
 When the work genuinely needs to ship, bench stops and routes to
@@ -1067,7 +1054,7 @@ Dependency slice, Test evidence, Rollout/Rollback).
 #    cold start: resync from GitHub + drift gate → ticket board
 #    → you choose what to take into work (multiselect)
 #    worktree per ticket → PR per ticket → babysit to green
-#    with CodeRabbit/Copilot re-initialization after each push [Gate 3: auto]
+#    with phase-level review and repair afterwards [Gate 3: auto]
 /deliver                 # the next batch, whenever convenient
 
 # 4. Integration — /deliver proposes it itself when the phase is closed
@@ -1101,8 +1088,8 @@ git operations, validation, and GitHub state):
 4. delivery orchestrator    — sections 6–7; worktree/branch/PR lifecycle + babysit loop
 5. scripts/validate-graph   — Gate 2: cycles, references, file conflicts,
                               generation of graph/tickets.yaml from frontmatter
-6. scripts/reviewers        — re-init: coderabbit comment + copilot re-request;
-                              collecting unresolved threads
+6. scripts/reviewers        — collecting unresolved threads and the reviews
+                              of people
 7. scripts/state            — resync delivery-state.yaml from the actual GitHub state
 ```
 
@@ -1234,4 +1221,4 @@ The greatest value comes from: locked decisions as the investigation contract;
 ticket = a GSD plan with delivery frontmatter (a single source of truth for dependencies);
 the worktree + stacked-PR model that gives true parallelism without file conflicts;
 the babysit loop that automatically drives each PR to green and keeps
-CodeRabbit/Copilot in the loop after each push.
+reviews by people in the loop after each push.
