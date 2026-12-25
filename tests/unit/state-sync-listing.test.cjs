@@ -1479,4 +1479,54 @@ test('the scope is per call: a later call without the flag restores the full boa
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+suite('state-sync - --scope keeps the repair of a held shared failure');
+
+function repairScopeFixture(withCauses = true) {
+  const mk = (n, extra = {}) => ticket({ branch: `ticket/T-43-0${n}-x`, title: `t${n}`, ...extra });
+  const f = fixture({ tickets: {
+    'T-43-01': mk(1), 'T-43-02': mk(2), 'T-43-03': mk(3, { depends_on: ['T-43-04'] }),
+    'T-43-04': mk(4), 'T-43-05': mk(5),
+  } });
+  if (withCauses) {
+    const head = 'd'.repeat(40);
+    const at = '2026-01-01T00:00:00.000Z';
+    fs.writeFileSync(path.join(f.graphDir, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+      '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { 'T-43-01': { head, at }, 'T-43-02': { head, at } },
+        repair: { attempts: 0, tickets: ['T-43-03'] } },
+    } }));
+  }
+  return f;
+}
+
+test('a listed ticket with a recorded cause brings its repair and that repair\'s dependencies', () => {
+  const f = repairScopeFixture();
+  try {
+    const result = run(f, ['--scope', 'T-43-01']);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.scope_by_run, ['T-43-01', 'T-43-03', 'T-43-04']);
+    assert.ok(board.actionable.execute.includes('T-43-04'));
+    assert.ok(!inAnyBucket(board, 'T-43-02'));
+    assert.ok(!inAnyBucket(board, 'T-43-05'));
+    assert.match(result.stdout, /outside this run: T-43-02, T-43-05/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('without the flag, a parked repair or no cause record the scope is the list as given', () => {
+  const plain = repairScopeFixture();
+  const parked = repairScopeFixture();
+  const none = repairScopeFixture(false);
+  try {
+    assert.equal(run(plain).status, 0);
+    assert.ok(!('scope_by_run' in front(plain)));
+    assert.equal(run(parked, ['--scope', 'T-43-01', '--parked', 'T-43-03']).status, 0);
+    assert.deepEqual(front(parked).scope_by_run, ['T-43-01']);
+    assert.equal(run(none, ['--scope', 'T-43-01']).status, 0);
+    assert.deepEqual(front(none).scope_by_run, ['T-43-01']);
+  } finally {
+    for (const f of [plain, parked, none]) fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 done();
