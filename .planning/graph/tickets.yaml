@@ -6851,7 +6851,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/epic-runtime.cjs, plugins/delivery-pipeline/scripts/epic-restart.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/epic-coordinator.test.cjs, tests/unit/epic-restart.test.cjs, tests/unit/phase57-installed-epic.test.cjs, tests/unit/run-controller.test.cjs, tests/unit/base-merge.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/epic-runtime.cjs, plugins/delivery-pipeline/scripts/epic-restart.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/epic-coordinator.test.cjs, tests/unit/epic-restart.test.cjs, tests/unit/phase57-installed-epic.test.cjs, tests/unit/run-controller.test.cjs, tests/unit/base-merge.test.cjs, tests/unit/independent-epic-pilot.test.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null
@@ -6873,7 +6873,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/codex-runtime-host.test.cjs, tests/unit/codex-delivery-host.test.cjs]
     risk: low
     human_checkpoint: false
     checkpoint: null
@@ -6917,7 +6917,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/code-review-core.cjs, tests/unit/code-review-core.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/code-review-core.cjs, tests/unit/code-review-core.test.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/claude-role-host.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
@@ -6926,28 +6926,6 @@ tickets:
     epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
     primary_parent: T-58-09
     pr_base: ticket/T-58-09-seal-a-review-slot-on-each-code-review-v
-    jira: null
-  T-58-11:
-    title: Classify a Claude code review as a final or a portion and seal its slot
-    plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-11-PLAN.md'
-    phase: '58'
-    repo: null
-    wave: 6
-    declared_depends_on: [T-58-10, T-58-07, T-58-02]
-    depends_on: [T-58-10, T-58-07, T-58-02]
-    dependency_mode: legacy
-    dependency_epoch: null
-    cross_phase_deps: []
-    cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/portion-review-spike-claude.test.cjs]
-    risk: high
-    human_checkpoint: true
-    checkpoint: merge
-    preauthorized: true
-    branch: ticket/T-58-11-classify-a-claude-code-review-as-a-final
-    epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
-    primary_parent: T-58-10
-    pr_base: ticket/T-58-10-count-only-a-final-needs-fix-review-agai
     jira: null
   T-58-12:
     title: Classify a Codex code review as a final or a portion and seal its slot
@@ -6971,41 +6949,63 @@ tickets:
     primary_parent: T-58-10
     pr_base: ticket/T-58-10-count-only-a-final-needs-fix-review-agai
     jira: null
+  T-58-11:
+    title: Classify a Claude code review as a final or a portion and seal its slot
+    plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-11-PLAN.md'
+    phase: '58'
+    repo: null
+    wave: 7
+    declared_depends_on: [T-58-10, T-58-07, T-58-02, T-58-12]
+    depends_on: [T-58-10, T-58-07, T-58-02, T-58-12]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/portion-review-spike-claude.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: true
+    branch: ticket/T-58-11-classify-a-claude-code-review-as-a-final
+    epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
+    primary_parent: T-58-12
+    pr_base: ticket/T-58-12-classify-a-codex-code-review-as-a-final
+    jira: null
   T-58-13:
     title: 'Report review status, repair and extension by spent rounds'
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-13-PLAN.md'
     phase: '58'
     repo: null
-    wave: 6
-    declared_depends_on: [T-58-10]
-    depends_on: [T-58-10]
+    wave: 8
+    declared_depends_on: [T-58-10, T-58-11, T-58-12]
+    depends_on: [T-58-10, T-58-11, T-58-12]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/role-artifact.test.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null
     preauthorized: false
     branch: ticket/T-58-13-report-review-status-repair-and-extensio
     epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
-    primary_parent: T-58-10
-    pr_base: ticket/T-58-10-count-only-a-final-needs-fix-review-agai
+    primary_parent: T-58-11
+    pr_base: ticket/T-58-11-classify-a-claude-code-review-as-a-final
     jira: null
   T-58-14:
     title: Let the architecture review run without waiting for the code review
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-14-PLAN.md'
     phase: '58'
     repo: null
-    wave: 7
+    wave: 9
     declared_depends_on: [T-58-13, T-58-07, T-58-05]
     depends_on: [T-58-13, T-58-07, T-58-05]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/deliver-builders-contract.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/deliver-builders-contract.test.cjs, tests/unit/subject-contract.test.cjs, tests/unit/codex-arch-review-context.test.cjs, tests/unit/architecture-target.test.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null
@@ -7020,14 +7020,14 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-15-PLAN.md'
     phase: '58'
     repo: null
-    wave: 8
+    wave: 10
     declared_depends_on: [T-58-14]
     depends_on: [T-58-14]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/trailer.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
@@ -7049,7 +7049,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/reviewers.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/sentinel.test.cjs, tests/unit/reviewers.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/run-controller.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/reviewers.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, tests/unit/sentinel.test.cjs, tests/unit/reviewers.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/run-controller.test.cjs, tests/unit/epic-restart.test.cjs, plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/references/pr-sentinel.md]
     risk: medium
     human_checkpoint: false
     checkpoint: null
@@ -7071,7 +7071,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/commands/bench.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, '.shipyard/generated/gsd-delivery-rules/SKILL.md', plugins/delivery-pipeline/references/pr-sentinel.md, plugins/delivery-pipeline/references/arch-review.md, plugins/delivery-pipeline/references/review-fix.md, plugins/delivery-pipeline/references/integrator.md, plugins/delivery-pipeline/scripts/auto-route.cjs, plugins/delivery-pipeline/workflows/fix-round.mjs, tests/unit/auto-route.test.cjs, tests/unit/reviewer-bot-text.test.cjs]
+    files: [plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/commands/bench.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, '.shipyard/generated/gsd-delivery-rules/SKILL.md', plugins/delivery-pipeline/references/pr-sentinel.md, plugins/delivery-pipeline/references/arch-review.md, plugins/delivery-pipeline/references/review-fix.md, plugins/delivery-pipeline/references/integrator.md, plugins/delivery-pipeline/scripts/auto-route.cjs, plugins/delivery-pipeline/workflows/fix-round.mjs, tests/unit/auto-route.test.cjs, tests/unit/reviewer-bot-text.test.cjs, tests/unit/repair-artifacts.test.cjs]
     risk: low
     human_checkpoint: false
     checkpoint: null
@@ -7108,14 +7108,14 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-20-PLAN.md'
     phase: '58'
     repo: null
-    wave: 8
+    wave: 10
     declared_depends_on: [T-58-14]
     depends_on: [T-58-14]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs, tests/smoke/worktree-smoke.sh]
     risk: medium
     human_checkpoint: false
     checkpoint: null
@@ -7130,7 +7130,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-21-PLAN.md'
     phase: '58'
     repo: null
-    wave: 9
+    wave: 11
     declared_depends_on: [T-58-20, T-58-15]
     depends_on: [T-58-20, T-58-15]
     dependency_mode: legacy
@@ -7152,7 +7152,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-22-PLAN.md'
     phase: '58'
     repo: null
-    wave: 9
+    wave: 11
     declared_depends_on: [T-58-15, T-58-02]
     depends_on: [T-58-15, T-58-02]
     dependency_mode: legacy
@@ -7174,7 +7174,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-23-PLAN.md'
     phase: '58'
     repo: null
-    wave: 10
+    wave: 12
     declared_depends_on: [T-58-18, T-58-22, T-58-21, T-58-11, T-58-12]
     depends_on: [T-58-18, T-58-22, T-58-21, T-58-11, T-58-12]
     dependency_mode: legacy
@@ -7218,7 +7218,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-25-PLAN.md'
     phase: '58'
     repo: null
-    wave: 10
+    wave: 12
     declared_depends_on: [T-58-22, T-58-11]
     depends_on: [T-58-22, T-58-11]
     dependency_mode: legacy
@@ -7240,7 +7240,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-26-PLAN.md'
     phase: '58'
     repo: null
-    wave: 11
+    wave: 13
     declared_depends_on: [T-58-25]
     depends_on: [T-58-25]
     dependency_mode: legacy
@@ -7262,29 +7262,29 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-27-PLAN.md'
     phase: '58'
     repo: null
-    wave: 11
-    declared_depends_on: [T-58-25, T-58-24]
-    depends_on: [T-58-25, T-58-24]
+    wave: 14
+    declared_depends_on: [T-58-25, T-58-24, T-58-26]
+    depends_on: [T-58-25, T-58-24, T-58-26]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, tests/unit/claude-role-host.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, tests/unit/claude-role-host.test.cjs, plugins/delivery-pipeline/scripts/role-artifact.cjs, tests/unit/judgment-artifacts.test.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null
     preauthorized: false
     branch: ticket/T-58-27-give-the-claude-code-review-the-text-of
     epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
-    primary_parent: T-58-25
-    pr_base: ticket/T-58-25-seal-the-adr-decisions-a-proposed-fix-to
+    primary_parent: T-58-26
+    pr_base: ticket/T-58-26-let-an-architecture-violation-carry-a-pr
     jira: null
   T-58-28:
     title: Give the Codex code review the text of the ADRs the phase plans name
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-28-PLAN.md'
     phase: '58'
     repo: null
-    wave: 12
+    wave: 15
     declared_depends_on: [T-58-12, T-58-27]
     depends_on: [T-58-12, T-58-27]
     dependency_mode: legacy
@@ -7306,7 +7306,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-29-PLAN.md'
     phase: '58'
     repo: null
-    wave: 12
+    wave: 14
     declared_depends_on: [T-58-23, T-58-19, T-58-26]
     depends_on: [T-58-23, T-58-19, T-58-26]
     dependency_mode: legacy
@@ -7328,7 +7328,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-30-PLAN.md'
     phase: '58'
     repo: null
-    wave: 11
+    wave: 13
     declared_depends_on: [T-58-25, T-58-24]
     depends_on: [T-58-25, T-58-24]
     dependency_mode: legacy
@@ -7350,7 +7350,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-31-PLAN.md'
     phase: '58'
     repo: null
-    wave: 12
+    wave: 14
     declared_depends_on: [T-58-30]
     depends_on: [T-58-30]
     dependency_mode: legacy
@@ -7372,7 +7372,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-32-PLAN.md'
     phase: '58'
     repo: null
-    wave: 13
+    wave: 15
     declared_depends_on: [T-58-31, T-58-22, T-58-26]
     depends_on: [T-58-31, T-58-22, T-58-26]
     dependency_mode: legacy
@@ -7394,7 +7394,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-33-PLAN.md'
     phase: '58'
     repo: null
-    wave: 14
+    wave: 16
     declared_depends_on: [T-58-32, T-58-23]
     depends_on: [T-58-32, T-58-23]
     dependency_mode: legacy
@@ -7482,7 +7482,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-46-PLAN.md'
     phase: '58'
     repo: null
-    wave: 12
+    wave: 14
     declared_depends_on: [T-58-05, T-58-30]
     depends_on: [T-58-05, T-58-30]
     dependency_mode: legacy
@@ -7614,7 +7614,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-36-PLAN.md'
     phase: '58'
     repo: null
-    wave: 10
+    wave: 12
     declared_depends_on: [T-58-35, T-58-21, T-58-51]
     depends_on: [T-58-35, T-58-21, T-58-51]
     dependency_mode: legacy
@@ -7636,7 +7636,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-38-PLAN.md'
     phase: '58'
     repo: null
-    wave: 11
+    wave: 13
     declared_depends_on: [T-58-37, T-58-36]
     depends_on: [T-58-37, T-58-36]
     dependency_mode: legacy
@@ -7658,14 +7658,14 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-41-PLAN.md'
     phase: '58'
     repo: null
-    wave: 11
+    wave: 13
     declared_depends_on: [T-58-36, T-58-40]
     depends_on: [T-58-36, T-58-40]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, tests/unit/deliver-dispatch.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
@@ -7680,7 +7680,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-42-PLAN.md'
     phase: '58'
     repo: null
-    wave: 13
+    wave: 15
     declared_depends_on: [T-58-38, T-58-31]
     depends_on: [T-58-38, T-58-31]
     dependency_mode: legacy
@@ -7702,14 +7702,14 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-43-PLAN.md'
     phase: '58'
     repo: null
-    wave: 14
+    wave: 16
     declared_depends_on: [T-58-42, T-58-40]
     depends_on: [T-58-42, T-58-40]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-repair.cjs, tests/unit/phase-repair.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/phase-repair.cjs, tests/unit/phase-repair.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
@@ -7724,7 +7724,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-52-PLAN.md'
     phase: '58'
     repo: null
-    wave: 14
+    wave: 16
     declared_depends_on: [T-58-32, T-58-41, T-58-16]
     depends_on: [T-58-32, T-58-41, T-58-16]
     dependency_mode: legacy
@@ -7746,7 +7746,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-53-PLAN.md'
     phase: '58'
     repo: null
-    wave: 15
+    wave: 17
     declared_depends_on: [T-58-43]
     depends_on: [T-58-43]
     dependency_mode: legacy
@@ -7768,14 +7768,14 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-55-PLAN.md'
     phase: '58'
     repo: null
-    wave: 14
+    wave: 16
     declared_depends_on: [T-58-42, T-58-27, T-58-38, T-58-06, T-58-18, T-58-51]
     depends_on: [T-58-42, T-58-27, T-58-38, T-58-06, T-58-18, T-58-51]
     dependency_mode: legacy
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/attempt-history.cjs, plugins/delivery-pipeline/scripts/drift-needed.cjs, plugins/delivery-pipeline/scripts/escalation-record.cjs, plugins/delivery-pipeline/scripts/failure-signature.cjs, plugins/delivery-pipeline/scripts/gsd-tune.cjs, plugins/delivery-pipeline/workflows/drift-gate.mjs, plugins/delivery-pipeline/workflows/executors.mjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/dispatch-boundary.cjs, tests/unit/reviewer-bot-text.test.cjs, tests/unit/claude-role-host.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/attempt-history.cjs, plugins/delivery-pipeline/scripts/drift-needed.cjs, plugins/delivery-pipeline/scripts/escalation-record.cjs, plugins/delivery-pipeline/scripts/failure-signature.cjs, plugins/delivery-pipeline/scripts/gsd-tune.cjs, plugins/delivery-pipeline/workflows/drift-gate.mjs, plugins/delivery-pipeline/workflows/executors.mjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/dispatch-boundary.cjs, plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/delivery-pipeline/scripts/state-sync.cjs, tests/unit/reviewer-bot-text.test.cjs, tests/unit/claude-role-host.test.cjs]
     risk: low
     human_checkpoint: false
     checkpoint: null
@@ -7812,7 +7812,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-45-PLAN.md'
     phase: '58'
     repo: null
-    wave: 15
+    wave: 17
     declared_depends_on: [T-58-33, T-58-43, T-58-41, T-58-56, T-58-39]
     depends_on: [T-58-33, T-58-43, T-58-41, T-58-56, T-58-39]
     dependency_mode: legacy
@@ -7834,7 +7834,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-54-PLAN.md'
     phase: '58'
     repo: null
-    wave: 16
+    wave: 18
     declared_depends_on: [T-58-52, T-58-53, T-58-45, T-58-18]
     depends_on: [T-58-52, T-58-53, T-58-45, T-58-18]
     dependency_mode: legacy
@@ -7856,7 +7856,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-47-PLAN.md'
     phase: '58'
     repo: null
-    wave: 17
+    wave: 19
     declared_depends_on: [T-58-45, T-58-44, T-58-46, T-58-39, T-58-29, T-58-28, T-58-54, T-58-55]
     depends_on: [T-58-45, T-58-44, T-58-46, T-58-39, T-58-29, T-58-28, T-58-54, T-58-55]
     dependency_mode: legacy
@@ -7878,7 +7878,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-48-PLAN.md'
     phase: '58'
     repo: null
-    wave: 18
+    wave: 20
     declared_depends_on: [T-58-47]
     depends_on: [T-58-47]
     dependency_mode: legacy
@@ -7900,7 +7900,7 @@ tickets:
     plan: '.planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-49-PLAN.md'
     phase: '58'
     repo: null
-    wave: 19
+    wave: 21
     declared_depends_on: [T-58-48]
     depends_on: [T-58-48]
     dependency_mode: legacy
@@ -7911,7 +7911,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-58-49-record-dispatch-receipts-for-each-change
     epic: epic/58-cover-every-epic-with-review-and-repair-it-unattended
     primary_parent: T-58-48
