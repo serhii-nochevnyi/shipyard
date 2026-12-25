@@ -1,0 +1,112 @@
+{
+  "schema": "shipyard.release-pair-evidence.v1",
+  "policy_version": "adr-014.v10",
+  "source_head": "c0baff7f92d693c1089e7f0a044ad111063fba54",
+  "pairs": [
+    {
+      "key": "sonnet-low",
+      "model": "claude-sonnet-5-6",
+      "effort": "low",
+      "role": "pr-sentinel",
+      "dispatch_id": "pair-sonnet-low-fb2fcb3d-02fe-4c0b-bbe1-fced3bef6f26",
+      "receipt_file": "record-1a35fdf6885a3b96e4ee610d34b46082de359ebcf32ce29adb9352e03d13e022.json",
+      "compliance": "verified",
+      "requested": {
+        "model": "claude-sonnet-5-6",
+        "effort": "low"
+      },
+      "applied": {
+        "model": "claude-sonnet-5-6",
+        "effort": "low"
+      },
+      "observed": {
+        "model": "claude-sonnet-5-6",
+        "effort": "low"
+      }
+    },
+    {
+      "key": "sonnet-medium",
+      "model": "claude-sonnet-5-6",
+      "effort": "medium",
+      "role": "executor",
+      "dispatch_id": "pair-sonnet-medium-4776f461-f089-4265-ae1f-b4d6a795b779",
+      "receipt_file": "record-67985faa1637ed9520a71ab0a7200c3ca4bc364fd3212ea03acfd6167d607e34.json",
+      "compliance": "verified",
+      "requested": {
+        "model": "claude-sonnet-5-6",
+        "effort": "medium"
+      },
+      "applied": {
+        "model": "claude-sonnet-5-6",
+        "effort": "medium"
+      },
+      "observed": {
+        "model": "claude-sonnet-5-6",
+        "effort": "medium"
+      }
+    },
+    {
+      "key": "sonnet-high",
+      "model": "claude-sonnet-5-6",
+      "effort": "high",
+      "role": "ci-fix",
+      "dispatch_id": "pair-sonnet-high-b282918b-8aaf-484a-9387-a475a67a5096",
+      "receipt_file": "record-bd10baa53daa61e53119b61eedc754b3f288e6f3c40e990f8827128743c96a2c.json",
+      "compliance": "verified",
+      "requested": {
+        "model": "claude-sonnet-5-6",
+        "effort": "high"
+      },
+      "applied": {
+        "model": "claude-sonnet-5-6",
+        "effort": "high"
+      },
+      "observed": {
+        "model": "claude-sonnet-5-6",
+        "effort": "high"
+      }
+    },
+    {
+      "key": "sonnet-xhigh",
+      "model": "claude-sonnet-5-6",
+      "effort": "xhigh",
+      "role": "executor",
+      "dispatch_id": "pair-sonnet-xhigh-ac701d00-f38e-41c3-8952-52dad64f8350",
+      "receipt_file": "record-99376a953fe47cc215acf916387dbddca350fd8da7c873015ac23ed81d6784ec.json",
+      "compliance": "verified",
+      "requested": {
+        "model": "claude-sonnet-5-6",
+        "effort": "xhigh"
+      },
+      "applied": {
+        "model": "claude-sonnet-5-6",
+        "effort": "xhigh"
+      },
+      "observed": {
+        "model": "claude-sonnet-5-6",
+        "effort": "xhigh"
+      }
+    },
+    {
+      "key": "opus-high",
+      "model": "claude-opus-5-6",
+      "effort": "high",
+      "role": "arch-review",
+      "dispatch_id": "pair-opus-high-c659999a-bbfb-4812-99e8-bf1359018484",
+      "receipt_file": "record-8e3c7100a5d587e761658496f74a30d6a3af50f797d1209ce08c5e7b1b778f72.json",
+      "compliance": "verified",
+      "requested": {
+        "model": "claude-opus-5-6",
+        "effort": "high"
+      },
+      "applied": {
+        "model": "claude-opus-5-6",
+        "effort": "high"
+      },
+      "observed": {
+        "model": "claude-opus-5-6",
+        "effort": "high"
+      }
+    }
+  ]
+}
