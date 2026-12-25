@@ -148,13 +148,6 @@ const verificationFailureLines = (failure) => {
   ]
 }
 
-// The ONLY place an agent's raw reply is read. Only `status` and `summary`
-// are consulted — nothing else the agent returns can cross this boundary,
-// which is what makes "summary never exceeds 500 characters" a property of
-// the script rather than of agent good behavior (Copilot review on PR #49:
-// `prBodyPath`/`evidencePath` carry NO such cap — they are `worktreePath`
-// plus a fixed suffix, so their length follows the worktree's own path,
-// which this script neither controls nor needs to bound).
 const toResult = (t, r, receipt, artifact) => {
   const committed = !!r && r.status === 'committed'
   const validated = committed && artifact && typeof (artifact.artifact_ref || artifact.artifact_path) === 'string'
@@ -390,18 +383,6 @@ const results = await parallel(
   })
 )
 
-// Every dispatch above resolves to exactly one object — a dead or throwing
-// executor becomes a verdict of its own rather than a gap — so an id that is
-// missing here, or present twice, can only come from the fan-out itself. A
-// silently shorter list is indistinguishable from a shorter wave, which is the
-// whole failure: a ticket that never reported is a FAILED run, not a smaller
-// one. Counted by id, so the order the results come back in does not matter.
-// The check runs BOTH directions: a dispatched id absent or duplicated in the
-// results, AND a result id the fan-out never dispatched. Checking only the
-// first direction would let a surplus/foreign id ride along silently — every
-// requested ticket present exactly once, plus one more the caller never asked
-// for — which is still a broken 1:1 contract and a ticket status downstream
-// code has no dispatch record for (Copilot review on PR #36).
 const dispatchedIds = new Set(tickets.map((t) => t && t.id))
 const accounted = new Map()
 for (const r of Array.isArray(results) ? results : []) {

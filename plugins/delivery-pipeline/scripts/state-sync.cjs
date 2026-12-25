@@ -1745,14 +1745,6 @@ function publishState(runFacts) {
   if (transitions.length) {
     fs.appendFileSync(JOURNAL, transitions.map((t) => JSON.stringify(t)).join('\n') + '\n');
   }
-  // Computed AFTER the append, in the SAME locked section, so THIS run's own
-  // newly observed status_change events (a ticket that just reached `merged`,
-  // say) feed ciEstimates immediately. Reading the journal before the append
-  // (the original placement) made the front's ordering lag one sync behind
-  // what a fresh `front.cjs --json` would compute right after this write —
-  // state, yaml and front still land in one locked section, so a concurrent
-  // reader still never catches the trio half-updated. Found by Copilot's
-  // review of this PR.
   const scheduling = {
     autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
     configInvalid: !CFG_VALID,

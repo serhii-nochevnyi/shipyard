@@ -109,26 +109,6 @@ function parkReason(park) {
   return park.kind === 'plan_defect' ? PLAN_DEFECT_PREFIX + park.reason : park.reason;
 }
 
-/**
- * The whole park message for one ticket, given the PARK RECORD `activeParks`
- * returned for it — `{kind, reason}`. Both renderers assign this verbatim; their
- * remaining job is placement, not wording.
- *
- * The kind comes from the record and from nowhere else. It used to be recovered
- * by testing the reason against PLAN_DEFECT_PREFIX, which made free text a
- * control channel: `mark <T> "plan_defect — re-decompose: …"` — a human pasting a
- * board line back into the ordinary command — was then told that re-planning
- * lifts a park that a PR move actually lifts, i.e. the exact falsehood this whole
- * ticket exists to delete, one indirection further down. Found by Copilot on
- * PR #8.
- *
- * An unknown or absent kind falls back to the ordinary-escalation sentence, and
- * now does so structurally: `activeParks` reports the rule that ACTUALLY expired
- * the park, so a record written before kinds existed reports `escalation` because
- * it was expired by the fingerprint rule — the sentence and the expiry cannot
- * disagree. A bare string (the flat `activeEscalations` view, which has already
- * discarded the kind) is accepted as that same legacy shape.
- */
 function escalationWhy(id, park) {
   const p = typeof park === 'string' ? { reason: park } : (park || {});
   const kind = LIFTS[p.kind] ? p.kind : 'escalation';
@@ -285,29 +265,10 @@ function activeParks(cwd = process.cwd(), state = null) {
   return out;
 }
 
-// A reason is the ENTIRE inheritance of the next session: it reads this string
-// and nothing else, so a park without one is the defect this store exists to
-// prevent. Checked on the JOINED, TRIMMED string, never on the argument count —
-// `mark T-01-01 ""` hands the parser a non-empty array holding nothing a human
-// can read, and so does `mark T-01-01 "" "  "`. That distinction was found by
-// Copilot's review of the PR that added `mark-plan-defect`, and only that call
-// site received it; the older, more-used `mark` kept `!reason.length` and
-// accepted the empty string for another epic. The condition lives here, once,
-// because a copy is exactly how the two came to disagree. The MESSAGE stays with
-// the caller: the two address different readers, one unblocking a PR and one
-// deciding how to re-plan.
 function requireReason(words, message) {
   if (!words.join(' ').trim().length) fail(message);
 }
 
-/**
- * The same parks as a flat {ticket: reason} map — the shape `list`/`list --json`
- * prints and the one any external consumer already reads. It is a VIEW: the kind
- * survives only as the rendered prefix, which is why a renderer must not take its
- * kind from here (that inference is the defect Copilot found on PR #8). Renderers
- * take `activeParks`; this stays for the CLI and for callers that only ever
- * wanted the sentence a human reads.
- */
 function activeEscalations(cwd = process.cwd(), state = null) {
   const out = {};
   for (const [id, park] of Object.entries(activeParks(cwd, state))) out[id] = parkReason(park);
@@ -324,9 +285,6 @@ function takeSignatures(args) {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--signature') {
       const v = args[++i];
-      // A following flag (e.g. `--signature --signature abc123`) is not a value:
-      // consuming it would record the literal string "--signature" as evidence.
-      // Found by Copilot's review of this PR.
       if (!v || v.startsWith('--')) fail('--signature needs a value — it is the evidence the verdict rests on');
       sigs.push(v);
       continue;
@@ -341,12 +299,6 @@ function takeSignatures(args) {
 if (require.main === module) {
   const argv = process.argv.slice(2);
   const gIdx = argv.indexOf('--graph');
-  // A `--graph` with no value, or one immediately followed by another flag, is
-  // not a directory: resolving it anyway (the old `|| ''` fallback resolved to
-  // TWO levels above cwd) would read/write escalations.json in a directory
-  // nobody asked for, silently. Same class of bug already fixed this round in
-  // failure-signature.cjs and attempt-history.cjs; found here by Copilot's
-  // review of this PR.
   if (gIdx !== -1) {
     const val = argv[gIdx + 1];
     if (val === undefined || val.startsWith('--')) {

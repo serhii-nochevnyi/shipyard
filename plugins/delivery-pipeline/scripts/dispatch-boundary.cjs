@@ -619,7 +619,7 @@ function epicCapacity(env, graphDir, now) {
 }
 
 const NATIVE_GUARD_DUTIES = new Set(['ci-fix', 'review-fix', 'arch-review']);
-const GUARD_ACTIONS = new Set([...NATIVE_GUARD_DUTIES, 'base-merge', 'undraft', 'merge', 'rerun', 'rerequest', 'retarget']);
+const GUARD_ACTIONS = new Set([...NATIVE_GUARD_DUTIES, 'base-merge', 'undraft', 'merge', 'rerun', 'retarget']);
 
 async function guardNativeResult(epic, admitted, evidence, options) {
   const { graphDir } = epic;
