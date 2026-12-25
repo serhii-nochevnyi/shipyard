@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 
-const { computeFront, noCiHold, NO_CI_WHY } = require('./front.cjs');
+const { computeFront, boardHolds, noCiHold, NO_CI_WHY } = require('./front.cjs');
 const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require('./check-state.cjs');
 const { resolveGraphDir, resolveBaseRef, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
@@ -362,7 +362,8 @@ async function launch(argv, options = {}) {
     successor = epicAdmission.inspectNative({ ...args, graphDir, worktree: worktreePath }, options);
   } else if (!protectedTarget) {
     if (args.claim) fail('CLAIM_REFUSED', 'the selected target has no protected successor scope');
-    front = (options.computeFront || computeFront)(graph.tickets, state, options.frontOptions || {});
+    front = (options.computeFront || computeFront)(graph.tickets, state,
+      { ...boardHolds(graphDir, graph.tickets), ...(options.frontOptions || {}) });
     if (!buckets.some((bucket) => (front.actionable[bucket] || []).includes(args.ticket))) {
       fail('NOT_ACTIONABLE', `${args.ticket} is not actionable for role ${args.role}`);
     }

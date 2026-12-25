@@ -3326,4 +3326,29 @@ test('--scope is refused when empty, unknown, or combined with a binding or a ru
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+suite('front - every board carries the shared-cause hold');
+
+const { boardHolds } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'));
+
+test('boardHolds reads the record and computeFront files the red ticket under waiting.parent', () => {
+  const { dir, fs } = repairCli();
+  try {
+    const g = path.join(dir, '.planning', 'graph');
+    const tickets = JSON.parse(fs.readFileSync(path.join(g, 'tickets.json'), 'utf8')).tickets;
+    const state = JSON.parse(fs.readFileSync(path.join(g, 'delivery-state.json'), 'utf8'));
+    const holds = boardHolds(g, tickets);
+    assert.deepStrictEqual(Object.keys(holds.sharedCauses).sort(), ['T-01-01', 'T-01-02']);
+    assert.strictEqual(holds.sharedCauses['T-01-01'].repair, 'T-01-03');
+    const f = computeFront(tickets, state, { maxConcurrentAgents: 4, ...holds });
+    assert.ok(f.waiting.parent.includes('T-01-01'));
+    assert.ok(!f.actionable.fix.includes('T-01-01'));
+    const bare = computeFront(tickets, state, { maxConcurrentAgents: 4 });
+    assert.ok(bare.actionable.fix.includes('T-01-01'));
+    fs.rmSync(path.join(g, 'ci-causes.json'));
+    assert.deepStrictEqual(boardHolds(g, tickets), { sharedCauses: {} });
+    fs.writeFileSync(path.join(g, 'ci-causes.json'), '{');
+    assert.deepStrictEqual(boardHolds(g, tickets), { sharedCauses: {} });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 done();

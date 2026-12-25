@@ -1532,7 +1532,7 @@ function refreshFront(cwd) {
   // Required lazily and ON PURPOSE: front.cjs requires THIS file at load time for
   // `dispatchWhy`, so a top-level require here would hand it a half-built module.
   // By the time this function runs, both are fully loaded.
-  const { computeFront, ciEstimates, ownedWithinScope } = require(path.join(__dirname, 'front.cjs'));
+  const { computeFront, ciEstimates, ownedWithinScope, boardHolds } = require(path.join(__dirname, 'front.cjs'));
   const { activeDrift } = require(path.join(__dirname, 'drift-record.cjs'));
   const { activeParks } = require(path.join(__dirname, 'escalation-record.cjs'));
   const { config, valid, error } = loadConfig(cwd);
@@ -1580,6 +1580,7 @@ function refreshFront(cwd) {
         trackerStatuses,
         trackerRecords: trackerRecordsForFront(),
         ci_estimates: ciEstimates(dir, tickets),
+        ...boardHolds(dir, tickets),
       });
       if (configRefusal) {
         front.config_invalid = configRefusal;

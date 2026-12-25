@@ -1529,4 +1529,77 @@ test('without the flag, a parked repair or no cause record the scope is the list
   }
 });
 
+suite('state-sync - the published board holds a shared failure behind its repair');
+
+const REPAIR = 'T-43-02';
+const REPAIR_BRANCH = 'ticket/T-43-02-repair';
+function heldFixture(withRecord, extra = {}) {
+  const repairPr = pr(302, 'OPEN', REPAIR_BRANCH);
+  const f = fixture({
+    tickets: { [TICKET]: ticket(), [REPAIR]: ticket({ branch: REPAIR_BRANCH, title: 'repair' }) },
+    responses: {
+      open: [pr(301, 'OPEN'), repairPr], all: [pr(301, 'OPEN'), repairPr],
+      branches: ['main', EPIC, BRANCH, REPAIR_BRANCH],
+      checks: {
+        301: [{ name: 'build', state: 'FAILURE', bucket: 'fail' }],
+        302: [{ name: 'build', state: 'PENDING', bucket: 'pending' }],
+      },
+      ...extra,
+    },
+  });
+  if (withRecord) {
+    const head = 'b'.repeat(40);
+    fs.writeFileSync(path.join(f.graphDir, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+      '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { [TICKET]: { head, at: '2026-01-01T00:00:00.000Z' } },
+        repair: { attempts: 0, tickets: [REPAIR] } } } }));
+  }
+  return f;
+}
+function cleanEnv(f, extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/^(?:SHIPYARD_|GSD_|CLAUDE_|CODEX_)/.test(key)) delete env[key];
+  return { ...env, HOME: path.join(f.root, 'home'), ...extra };
+}
+function cliFront(f, script, args) {
+  const r = spawnSync(process.execPath, [script, ...args], { cwd: f.root, encoding: 'utf8', env: cleanEnv(f) });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test('the published file, front.cjs and ci-wait agree on a held red ticket', () => {
+  const f = heldFixture(true);
+  try {
+    assert.equal(run(f).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.fix, []);
+    assert.ok(board.waiting.parent.includes(TICKET));
+    assert.equal(board.parent_of[TICKET], REPAIR);
+    assert.equal(board.actionable_count, 0);
+    const FRONT = path.join(path.dirname(SCRIPT), 'front.cjs');
+    const live = cliFront(f, FRONT, ['--json']);
+    assert.deepEqual(live.waiting.parent, board.waiting.parent);
+    assert.equal(live.parent_of[TICKET], REPAIR);
+    assert.equal(run(f, ['--scope', TICKET]).status, 0);
+    assert.deepEqual(front(f).scope_by_run, [TICKET, REPAIR]);
+    assert.deepEqual(cliFront(f, FRONT, ['--json', '--scope', TICKET]).scope_by_run, [TICKET, REPAIR]);
+    assert.equal(run(f).status, 0);
+    const wait = spawnSync(process.execPath, [path.join(path.dirname(SCRIPT), 'ci-wait.cjs'), '--json', '--timeout', '2', '--interval', '1'], {
+      cwd: f.root, encoding: 'utf8', env: cleanEnv(f, { PATH: f.bin + path.delimiter + process.env.PATH,
+        STATE_SYNC_GH_FIXTURE: f.responseFile, STATE_SYNC_GH_CALLS: f.callsFile }) });
+    assert.equal(wait.status, 0, wait.stdout + wait.stderr);
+    assert.ok(JSON.stringify(JSON.parse(wait.stdout).watched).includes('302'));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('without a record, or with the repair parked, the red ticket stays under fix', () => {
+  for (const [record, args] of [[false, []], [true, ['--parked', REPAIR]]]) {
+    const f = heldFixture(record);
+    try {
+      assert.equal(run(f, args).status, 0);
+      assert.deepEqual(front(f).actionable.fix, [TICKET]);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
 done();

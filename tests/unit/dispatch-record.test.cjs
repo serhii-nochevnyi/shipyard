@@ -2203,4 +2203,35 @@ test('epic guard rejects a prior round receipt and keeps a mixed clear atomic', 
   }
 });
 
+suite('dispatch-record - the refreshed board keeps the shared-cause hold');
+
+test('mark republishes a held red ticket under waiting.parent, not fix', () => {
+  const head = 'c'.repeat(40);
+  const seed = () => scratch({
+    'T-01-01': { ...OPEN_PR, draft: false, head_sha: head, checks: { total: 2, failing: 1, pending: 0 } },
+    'T-01-02': { ...READY },
+    'T-01-03': { ...READY },
+  });
+  const at = '2026-01-01T00:00:00.000Z';
+  const record = { schema: 'shipyard.ci-causes.v1', causes: { '0123456789abcdef': {
+    file: 'x.js', error_class: 'e', base: { pr: 9, head },
+    tickets: { 'T-01-01': { head, at } }, repair: { attempts: 0, tickets: ['T-01-02'] } } } };
+  const held = seed();
+  try {
+    fs.writeFileSync(path.join(held.graph, 'ci-causes.json'), JSON.stringify(record));
+    board(held.project, { actionable: { fix: ['T-01-01'] }, waiting: {} });
+    assert.equal(run(['mark', 'T-01-03', 'executor'], held.project).status, 0);
+    const front = JSON.parse(fs.readFileSync(path.join(held.graph, 'delivery-front.json'), 'utf8'));
+    assert.deepStrictEqual(front.actionable.fix, []);
+    assert.ok(front.waiting.parent.includes('T-01-01'));
+  } finally { fs.rmSync(held.dir, { recursive: true, force: true }); }
+  const free = seed();
+  try {
+    board(free.project, { actionable: { fix: ['T-01-01'] }, waiting: {} });
+    assert.equal(run(['mark', 'T-01-03', 'executor'], free.project).status, 0);
+    const front = JSON.parse(fs.readFileSync(path.join(free.graph, 'delivery-front.json'), 'utf8'));
+    assert.deepStrictEqual(front.actionable.fix, ['T-01-01']);
+  } finally { fs.rmSync(free.dir, { recursive: true, force: true }); }
+});
+
 done();
