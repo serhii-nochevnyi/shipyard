@@ -3195,6 +3195,80 @@ test('a scope removes a ticket outside it from every bucket and from the count',
   assert.deepStrictEqual(plain.actionable.execute, ['T-01-01', 'T-01-02']);
 });
 
+suite('front - a scope keeps the repair of a held shared failure');
+
+const { scopeWithRepairs } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'));
+const repairWorld = () => {
+  const h = 'a'.repeat(40);
+  const tickets = { A: {}, R: { depends_on: ['D', 'M'] }, D: {}, M: {}, B: {} };
+  const state = {
+    A: { status: 'pr-open', pr: 1, draft: false, checks: checks(1), head_sha: h },
+    R: { status: 'pending', ready: true },
+    D: { status: 'pending', ready: true },
+    M: { status: 'merged' },
+    B: { status: 'pending', ready: true },
+  };
+  const causes = { A: { signature: 's', reason: 'base', head: h, repair: 'R' } };
+  return { tickets, state, causes };
+};
+
+test('scopeWithRepairs adds a live repair and its unmerged dependencies', () => {
+  const w = repairWorld();
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, parked: [] }), ['A', 'R', 'D']);
+  const widened = scopeWithRepairs(['A'], { ...w, parked: [] });
+  const f = computeFront(w.tickets, w.state, { maxConcurrentAgents: 4, sharedCauses: w.causes,
+    ownedTickets: ownedWithinScope(undefined, widened) });
+  assert.ok(f.actionable.execute.includes('R'));
+  assert.deepStrictEqual(f.waiting.parent, ['A']);
+  const bare = computeFront(w.tickets, w.state, { maxConcurrentAgents: 4, sharedCauses: w.causes,
+    ownedTickets: ownedWithinScope(undefined, ['A']) });
+  assert.ok(!JSON.stringify([bare.actionable, bare.waiting, bare.parked]).includes('"R"'));
+});
+
+test('scopeWithRepairs adds nothing for a parked, merged, absent or unrelated repair', () => {
+  const w = repairWorld();
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, parked: ['R'] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, state: { ...w.state, R: { status: 'merged' } }, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, causes: {}, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, causes: { A: { repair: 'ZZ' } }, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['B'], { ...w, parked: [] }), ['B']);
+  assert.strictEqual(scopeWithRepairs(undefined, { ...w, parked: [] }), undefined);
+  assert.deepStrictEqual(scopeWithRepairs([], { ...w, parked: [] }), []);
+});
+
+function repairCli() {
+  const made = scopeCli();
+  const g = path.join(made.dir, '.planning', 'graph');
+  const h = 'c'.repeat(40);
+  made.fs.writeFileSync(path.join(g, 'tickets.json'), JSON.stringify({ tickets: { 'T-01-01': {}, 'T-01-02': {}, 'T-01-03': {} } }));
+  made.fs.writeFileSync(path.join(g, 'delivery-state.json'), JSON.stringify({
+    'T-01-01': { status: 'pr-open', pr: 1, draft: false, checks: checks(1), head_sha: h, branch: 'ticket/T-01-01-x' },
+    'T-01-02': { status: 'pr-open', pr: 2, draft: false, checks: checks(1), head_sha: h, branch: 'ticket/T-01-02-y' },
+    'T-01-03': { status: 'pending', ready: true, branch: 'ticket/T-01-03-z' },
+  }));
+  const at = '2026-01-01T00:00:00.000Z';
+  made.fs.writeFileSync(path.join(g, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+    '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head: h },
+      tickets: { 'T-01-01': { head: h, at }, 'T-01-02': { head: h, at } },
+      repair: { attempts: 0, tickets: ['T-01-03'] } },
+  } }));
+  return made;
+}
+
+test('the standalone CLI widens --scope by the repair and only with the flag', () => {
+  const { dir, cli, fs } = repairCli();
+  try {
+    const scoped = cli(['--json', '--scope', 'T-01-01']);
+    assert.strictEqual(scoped.status, 0, scoped.stderr);
+    assert.deepStrictEqual(JSON.parse(scoped.stdout).scope_by_run, ['T-01-01', 'T-01-03']);
+    assert.deepStrictEqual(JSON.parse(scoped.stdout).actionable.execute, ['T-01-03']);
+    const plain = JSON.parse(cli(['--json']).stdout);
+    assert.ok(!('scope_by_run' in plain));
+    const parked = cli(['--json', '--scope', 'T-01-01', '--parked', 'T-01-03']);
+    assert.deepStrictEqual(JSON.parse(parked.stdout).scope_by_run, ['T-01-01']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 suite('front — the standalone CLI honours --scope');
 
 function scopeCli() {

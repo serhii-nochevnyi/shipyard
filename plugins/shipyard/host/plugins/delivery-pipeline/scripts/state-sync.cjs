@@ -51,7 +51,7 @@ const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname,
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
-  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope } = require('./front.cjs');
+  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope, sharedCausesOf, scopeWithRepairs } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
 const { createGraphRunStore, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, candidateRevisions, publicationHead,
@@ -1634,6 +1634,7 @@ const DRIFTED = activeDrift(ROOT);
 // rendered; this was the one caller that still did.
 const ESCALATED = Object.fromEntries(Object.entries(activeParks(ROOT, state))
   .filter(([id]) => !controllerTickets.has(id)));
+let runScope = null;
 for (const id of controllerTickets) {
   if (!state[id]) continue;
   const ticket = tickets[id];
@@ -1793,7 +1794,10 @@ function publishState(runFacts) {
     epics: epicInfo,
   };
   const protectedOwned = controllerTickets.size ? Object.keys(state).filter(id => !controllerTickets.has(id)) : undefined;
-  const scopedOwned = ownedWithinScope(protectedOwned, scopeTickets);
+  runScope = scopeTickets ? scopeWithRepairs(scopeTickets, { tickets, state,
+    causes: sharedCausesOf(GRAPH_DIR, tickets),
+    parked: new Set([...runParked, ...Object.keys(DRIFTED), ...Object.keys(ESCALATED)]) }) : null;
+  const scopedOwned = ownedWithinScope(protectedOwned, runScope);
   const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
     ...(scopedOwned ? { ownedTickets: scopedOwned } : {}) });
   if (CONFIG_REFUSAL) {
@@ -1848,7 +1852,7 @@ function publishState(runFacts) {
   // them and the board carries no generation until the next sync. That is fine
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
-  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, ...(scopeTickets ? { scope_by_run: scopeTickets } : {}), auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, ...(runScope ? { scope_by_run: runScope } : {}), auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
   requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
@@ -2071,8 +2075,8 @@ for (const [id, s] of Object.entries(state)) {
 // end. Prose could not hold this rule: runs serialized on a CI watch and called
 // it a fixpoint while a dozen tickets were executable.
 if (runParked.length) console.log(`parked by this run: ${runParked.join(', ')}`);
-if (scopeTickets) {
-  const inScope = new Set(scopeTickets);
+if (runScope) {
+  const inScope = new Set(runScope);
   const outside = Object.keys(state).filter(id => !inScope.has(id) && !controllerTickets.has(id) && state[id].status !== 'merged');
   if (outside.length) console.log(`outside this run: ${outside.join(', ')}`);
 }

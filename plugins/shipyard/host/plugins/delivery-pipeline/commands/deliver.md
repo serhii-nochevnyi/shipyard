@@ -714,7 +714,12 @@ each result. A refusal still holds the intent and completion.
   recomputed from the graph before each `state-sync.cjs` so that the expandable scope
   above is always inside it. A scope of "everything reachable" or "all ready" has no
   list and passes no --scope; a run bound to an epic never passes it, because the
-  script refuses the pair.
+  script refuses the pair. Add every ticket that `phase-repair.cjs ci-causes`,
+  `phase-code-review.cjs repair` or `phase-repair.cjs admit --pdf-review-report`
+  prints under `admitted` to `RUN_TICKETS` as soon as it is printed: a repair
+  outside the list is filtered from the board and nothing would dispatch it. A
+  shared CI failure of a ticket in the list brings its live repair and that
+  repair's unmerged dependencies onto the board by itself.
 - A chosen blocked ticket → clarify AT THAT POINT. In epic-stacked "blocked" means
   the parent has no branch yet — usually adding the parent suffices. In
   direct-to-main it means the parent is not merged.
@@ -1654,7 +1659,7 @@ the front below.
    (add `--repo owner/name` for a foreign repository). It reads the epic pull
    request's recorded checks and every recorded shared cause and opens at most one
    repair ticket per cause, and no more than `max_attempts` for a cause. Show its
-   JSON. `admitted` tickets are ordinary new work for the next refresh; quote every
+   JSON. `admitted` tickets are added to `RUN_TICKETS` on an ordinary run and are ordinary new work for the next refresh; quote every
    `human` entry in the summary as a blocker with its `reason`
    (`attempts_exhausted`, `epic_ci_unreadable`, `unknown_signature`, `no_file`,
    `files_outside_phase`, `epic_membership_fixed`); `waiting` needs nothing. A cause

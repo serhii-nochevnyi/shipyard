@@ -92,7 +92,7 @@ const { dispatchWhy, activeDispatches, agentIdOf } = require('./dispatch-record.
 // round, on a real phase.
 const {
   movingParentOf, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy,
-  causeHoldOf, causeHoldWhy,
+  causeHoldOf, causeHoldWhy, repairIsLive,
 } = require('./parent-moving.cjs');
 // The trailer's classification comes from its own module — the board and the
 // guard (sentinel.cjs) must never disagree about whether a verdict counts.
@@ -2074,12 +2074,40 @@ function ownedWithinScope(owned, scope) {
   return owned.filter(id => wanted.has(id));
 }
 
+function scopeWithRepairs(scope, ctx = {}) {
+  if (!Array.isArray(scope) || !scope.length) return scope;
+  const { tickets, state, causes, parked } = ctx;
+  const out = [...scope];
+  const seen = new Set(out);
+  const add = (id) => { if (!seen.has(id)) { seen.add(id); out.push(id); } };
+  for (const id of scope) {
+    const repair = causes && causes[id] && causes[id].repair;
+    if (!repairIsLive(repair, { self: id, tickets, state, parked })) continue;
+    add(repair);
+    const pending = [repair];
+    const walked = new Set();
+    while (pending.length) {
+      const cur = pending.shift();
+      if (walked.has(cur)) continue;
+      walked.add(cur);
+      const row = tickets[cur] || {};
+      const deps = [...(Array.isArray(row.depends_on) ? row.depends_on : []), ...(row.primary_parent ? [row.primary_parent] : [])];
+      for (const dep of deps) {
+        if (!tickets[dep] || !state || !state[dep] || state[dep].status === 'merged') continue;
+        add(dep);
+        pending.push(dep);
+      }
+    }
+  }
+  return out;
+}
+
 function parseScope(value) {
   return [...new Set(String(value || '').split(',').map(s => s.trim()).filter(Boolean))];
 }
 
 module.exports = {
-  ownedWithinScope, parseScope,
+  ownedWithinScope, parseScope, scopeWithRepairs,
   sharedCausesOf, computeFront, readEpicView, authenticateEpicBinding, authenticateEpicObserver, requiresEpicBinding, graphEpicRecords,
   updateEpicWait, maintainEpicWaitLease, epicWaitTargets, dependencyDigest, successorHandoffDigest, formatFront, ciEstimates, needsHuman, checkpointParentOf, noCiHold, NO_CI_WHY,
   // Shared with state-sync.cjs, which BUILDS the `epics` records computeFront
@@ -2239,17 +2267,22 @@ if (require.main === module) {
         }
         const trackerRecords = valid ? activeTrackerSnapshotLocked(dir, trackerStatuses) : {};
         const protectedOwned = protectedTickets.size ? Object.keys(state).filter(id => !protectedTickets.has(id)) : undefined;
-        const scopedOwned = ownedWithinScope(protectedOwned, scope);
+        const drifted = activeDrift(root);
+        const escalated = activeParks(root, state);
+        const sharedCauses = sharedCausesOf(dir, tickets);
+        const runScope = scope ? scopeWithRepairs(scope, { tickets, state, causes: sharedCauses,
+          parked: new Set([...(parked || []), ...Object.keys(drifted), ...Object.keys(escalated)]) }) : scope;
+        const scopedOwned = ownedWithinScope(protectedOwned, runScope);
         const computed = computeFront(tickets, state, {
           parked, autoMerge, mergeWithoutCi, maxConcurrentAgents,
           ...(runInfo ? { ownedTickets: [runInfo.run.ticket.ticket] }
             : scopedOwned ? { ownedTickets: scopedOwned } : {}),
           configInvalid: !valid,
-          drifted: activeDrift(root), escalated: activeParks(root, state),
+          drifted, escalated,
           trackerStatuses,
           trackerRecords,
           dispatched: activeDispatches(root, state),
-          sharedCauses: sharedCausesOf(dir, tickets),
+          sharedCauses,
           ci_estimates: ciEstimates(dir, tickets),
         });
         if (runInfo) {
@@ -2266,7 +2299,7 @@ if (require.main === module) {
           const derived = stateDerivedAt(dir);
           computed.source_generated_at = derived === null ? null : new Date(derived).toISOString();
         }
-        if (scope) computed.scope_by_run = scope;
+        if (scope) computed.scope_by_run = runScope;
         return computed;
 
       },

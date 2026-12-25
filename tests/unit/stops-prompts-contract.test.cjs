@@ -74,6 +74,15 @@ test('loop-back opens one repair ticket per cause', () => {
   }
 });
 
+test('an admitted repair ticket joins the run list', () => {
+  const rule = deliver.slice(deliver.indexOf('**Run list.**'), deliver.indexOf('A chosen blocked ticket'));
+  for (const phrase of ['phase-repair.cjs ci-causes', 'phase-code-review.cjs repair', '--pdf-review-report',
+    'as soon as it is printed', 'filtered from the board', 'onto the board by itself']) {
+    assert.ok(rule.includes(phrase), phrase);
+  }
+  assert.ok(loopBack.includes('on an ordinary run and are ordinary new work'));
+});
+
 test('work outside the run is filtered, never parked', () => {
   assert.ok(deliver.includes('filtered, never parked'));
   assert.ok(deliver.includes('Outside this run:'));
