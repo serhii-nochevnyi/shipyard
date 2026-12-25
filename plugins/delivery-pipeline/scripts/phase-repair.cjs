@@ -17,7 +17,7 @@ const { loadConfig } = require('./pipeline-config.cjs');
 
 // @invariant: Classification fails closed: whatever is not proven in-phase and decision-neutral goes to the human.
 
-const SOURCES = Object.freeze(['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause']);
+const SOURCES = Object.freeze(['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause', 'pdf-review']);
 const REASONS = Object.freeze([
   'fix_ticket_incomplete', 'fix_ticket_too_large', 'files_invalid', 'files_outside_phase', 'decision_missing',
   'decision_changed', 'decision_unsure', 'adr_unresolved', 'adr_without_labels', 'label_unknown', 'adr_outdated',
@@ -25,16 +25,18 @@ const REASONS = Object.freeze([
 ]);
 const ADMIT_REASONS = Object.freeze(['epic_membership_fixed', 'validation_failed']);
 const CI_REASONS = Object.freeze(['epic_ci_unreadable', 'unknown_signature', 'no_file', 'attempts_exhausted']);
-const HUMAN_REASONS = Object.freeze([...REASONS, ...ADMIT_REASONS, ...CI_REASONS]);
+const PDF_REASONS = Object.freeze(['pdf_review_unknown_id', 'pdf_review_degraded', 'pdf_review_report_invalid']);
+const HUMAN_REASONS = Object.freeze([...REASONS, ...ADMIT_REASONS, ...CI_REASONS, ...PDF_REASONS]);
 const SCHEMA = 'shipyard.phase-repair.v1';
 const GRAPH_MAX_BYTES = 8 * 1024 * 1024;
 const PLAN_MAX_BYTES = 256 * 1024;
 const SOURCES_MAX_BYTES = 1024 * 1024;
+const PDF_REPORT_MAX_BYTES = 4 * 1024 * 1024;
 const BULLETS_MAX = 8;
 const VALIDATOR_TIMEOUT_MS = 120000;
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const VERBS = Object.freeze({
-  admit: Object.freeze({ flags: ['--phase', '--graph', '--sources', '--repo'], required: ['--phase', '--graph', '--sources'] }),
+  admit: Object.freeze({ flags: ['--phase', '--graph', '--sources', '--repo', '--pdf-review-report'], required: ['--phase', '--graph', '--sources'] }),
   'ci-causes': Object.freeze({ flags: ['--phase', '--graph', '--repo', '--max-attempts'], required: ['--phase', '--graph'] }),
 });
 const CI_VERB = 'ci-causes';
@@ -60,7 +62,7 @@ const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CI_SOURCES = Object.freeze(['epic-ci', 'shared-cause']);
 const SOURCE_ARGUMENTS = Object.freeze([
   ['code-review', 'codeReview'], ['integrator', 'integrator'], ['arch-review', 'archReview'],
-  ['epic-ci', 'epicCi'], ['shared-cause', 'sharedCause'],
+  ['epic-ci', 'epicCi'], ['shared-cause', 'sharedCause'], ['pdf-review', 'pdfReview'],
 ]);
 
 const bytes = (value) => Buffer.byteLength(value);
@@ -182,6 +184,29 @@ const EXTRACTORS = Object.freeze({
   'shared-cause': fromCi('shared-cause'),
 });
 
+const isCount = (value) => Number.isSafeInteger(value) && value > 0;
+
+// @invariant: a report counts as complete only when every expected source reported and none is listed as degraded.
+function pdfReportState(report) {
+  if (!isObject(report) || !Array.isArray(report.findings)) return 'invalid';
+  const { sources } = report;
+  if (!isObject(sources) || !isCount(sources.expected) || sources.expected !== sources.reported) return 'degraded';
+  const listed = sources.degraded === undefined ? [] : sources.degraded;
+  return Array.isArray(listed) && listed.length === 0 ? 'valid' : 'degraded';
+}
+
+function pdfExtractor(report) {
+  const state = pdfReportState(report);
+  const ids = state === 'valid' ? new Set(report.findings.filter(isObject).map((entry) => entry.id)) : null;
+  return (item) => {
+    const id = isObject(item) ? item.id : undefined;
+    if (state === 'invalid') return refuse('pdf-review', id, 'pdf_review_report_invalid', `The pdf-review report is not usable, so item ${show(id)} was not turned into a repair ticket.`);
+    if (state === 'degraded') return refuse('pdf-review', id, 'pdf_review_degraded', `The pdf-review run was incomplete, so item ${show(id)} was not turned into a repair ticket.`);
+    if (isText(id) && !ids.has(id)) return refuse('pdf-review', id, 'pdf_review_unknown_id', `The pdf-review report has no finding ${show(id)}, so no repair ticket was opened for it.`);
+    return build('pdf-review', id, isObject(item) ? item.fix_ticket : undefined, null);
+  };
+}
+
 function collect(inputs) {
   const given = inputs === undefined ? {} : inputs;
   if (!isObject(given)) throw new TypeError('collect: the argument must be an object of source arrays');
@@ -193,9 +218,10 @@ function collect(inputs) {
   const fixes = [];
   const human = [];
   const seen = new Set();
+  const extractors = { ...EXTRACTORS, 'pdf-review': pdfExtractor(given.pdfReviewReport) };
   for (const [source, list] of lists) {
     for (const item of list) {
-      const outcome = EXTRACTORS[source](item);
+      const outcome = extractors[source](item);
       if (!outcome) continue;
       const entry = outcome.fix || outcome.human;
       if (entry.id !== '') {
@@ -831,7 +857,7 @@ function ciCauses(args, deps = {}) {
 }
 
 const USAGE = 'usage: phase-repair admit <phase-directory> --phase N --graph <graph-dir> --sources <file> [--repo owner/name]'
-  + ' | phase-repair ci-causes <phase-directory> --phase N --graph <graph-dir> [--repo owner/name] [--max-attempts N]';
+  + ' [--pdf-review-report <file>] | phase-repair ci-causes <phase-directory> --phase N --graph <graph-dir> [--repo owner/name] [--max-attempts N]';
 
 function parseFlags(flags, { flags: allowed, required }) {
   const values = new Map();
@@ -869,6 +895,23 @@ function readSourcesFile(file) {
   return parsed;
 }
 
+function readPdfReport(file) {
+  let text;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > PDF_REPORT_MAX_BYTES) throw new ArgumentError(`--pdf-review-report must be a regular file of at most ${PDF_REPORT_MAX_BYTES} bytes`);
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error instanceof ArgumentError) throw error;
+    throw new ArgumentError('--pdf-review-report cannot be read');
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ArgumentError('--pdf-review-report is not valid JSON');
+  }
+}
+
 function positiveInteger(flag, text) {
   if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) throw new ArgumentError(`${flag} must be a positive integer`);
   return Number(text);
@@ -891,7 +934,12 @@ function parseCommand(argv) {
   if (verb === CI_VERB) {
     return { verb, args: values.has('--max-attempts') ? { ...common, maxAttempts: positiveInteger('--max-attempts', values.get('--max-attempts')) } : common };
   }
-  return { verb, args: { ...common, sources: readSourcesFile(path.resolve(values.get('--sources'))) } };
+  const sources = readSourcesFile(path.resolve(values.get('--sources')));
+  if (values.has('--pdf-review-report')) {
+    if (Object.hasOwn(sources, 'pdfReviewReport')) throw new ArgumentError('the pdf-review report is named both by --pdf-review-report and in --sources');
+    sources.pdfReviewReport = readPdfReport(path.resolve(values.get('--pdf-review-report')));
+  }
+  return { verb, args: { ...common, sources } };
 }
 
 function run(argv, io = {}) {
@@ -908,7 +956,7 @@ function run(argv, io = {}) {
 }
 
 module.exports = {
-  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, PDF_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
   normalizeFiles, collect, adrLabels, classify, admit, ciFiles, ghFailure, ciCauses, run,
 };
 
