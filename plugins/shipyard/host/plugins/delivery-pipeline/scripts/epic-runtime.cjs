@@ -895,7 +895,7 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
 
   function reviewAggregate(action, live, context) {
     const { artifacts, phaseReview } = seams;
-    if (!exact(artifacts, ['currentArchitectureVerdict', 'authenticatedArchivePins']) || !exact(phaseReview, ['status', 'evaluateGate'])) {
+    if (!exact(artifacts, ['currentArchitectureVerdict', 'authenticatedArchivePins']) || !exact(phaseReview, ['status', 'evaluateGate', 'pdfReviewOwed'])) {
       throw aggregateRefusal('aggregate_review_boundary_unavailable', action);
     }
     const worktree = aggregateWorktree(action, context);
@@ -921,6 +921,8 @@ function productionRuntime(info, controller, grant, seams = productionSeams()) {
     if (architecture?.authenticated !== true || architecture.verdict !== 'conform' || architecture.subject !== binding.subject
         || architecture.pr !== action.pr || architecture.head !== action.head || architecture.base_commit !== action.base
         || !architecture.dispatch_id) throw aggregateRefusal('aggregate_architecture_review_unverified', action);
+    const pdf = phaseReview.pdfReviewOwed({ worktree, repo: info.repository || null, pr: action.pr });
+    if (!['not_applicable', 'done'].includes(pdf?.state)) throw aggregateRefusal('aggregate_pdf_review_owed', action);
     const confirmed = readPr(action, context);
     if (confirmed.state !== 'open' || confirmed.head.ref !== aggregateBranch || confirmed.draft !== live.draft
         || confirmed.merge_commit_sha !== live.merge || !sameAggregateRefs(aggregateSubject(context), action) || !ttl(context)) {

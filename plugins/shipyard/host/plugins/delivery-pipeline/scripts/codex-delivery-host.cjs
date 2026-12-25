@@ -9,7 +9,7 @@ const { createInterface } = require('node:readline');
 const { createCodexRuntimeHost, isNativeSpawnFailure, normalizeScope, parseCodexStream, probeCodexRuntime } =
   require('./codex-runtime-host.cjs');
 const { launchAgent, ROLE_ALIASES } = require('./codex-agent.cjs');
-const { repoRootOf, resolveBaseRef, resolveOriginRef } = require('./graph-dir.cjs');
+const { repoRootOf, resolveBaseRef, resolveOriginRef, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, mergedParentBase, retiredEpicBase, rootTicketBase } = require('./ticket-base.cjs');
 const policy = require('./model-policy.cjs');
 const archReviewContext = require('./codex-arch-review-context.cjs');
@@ -19,7 +19,7 @@ const { currentRepairInventory, repairWorkContext } = require('./repair-work-con
 const roleArtifact = require('./role-artifact.cjs');
 const { recordedPolicyFor, ciFixAstraPilot } = require('./runtime-adapters.cjs');
 const ciContext = require('./ci-fix-context.cjs');
-const { computeVerdict, isUnknownSignature } = require('./failure-signature.cjs');
+const { computeVerdict, isUnknownSignature, recordCause, decideCause } = require('./failure-signature.cjs');
 const { sealResearch, researchLineFailure, verifySealedLine, assertContained, captureContainmentBaseline } = require('./planning-result-sealer.cjs');
 const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-target.cjs');
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
@@ -1359,6 +1359,11 @@ function ticketDelivery(options, worktree, ticket, expectedPlanSha256, bindBranc
   return deliverPlan({ graphDir: path.dirname(file), row, worktree, expectedSha256: expectedPlanSha256 });
 }
 
+function declaredScope(row, ticket, graphDir) {
+  try { return declaredFiles(row, ticket, graphDir); }
+  catch (error) { return fail('GRAPH_UNAVAILABLE', `cannot read the ticket scope: ${error.message}`); }
+}
+
 function executorPreflight(options, scope, expectedPlanSha256, ci) {
   if (!/^T-\d{2}-\d{2}$/.test(scope.ticket)) fail('SCOPE_MISMATCH', 'executor needs a ticket scope');
   const worktree = fs.realpathSync(scope.worktree);
@@ -1387,6 +1392,7 @@ function executorPreflight(options, scope, expectedPlanSha256, ci) {
     fail('BASE_MISMATCH', 'executor PLAN and tracking ref must match the prepared successor');
   }
   const delivery = deliverPlan({ graphDir: path.dirname(file), row: snapshot.row, worktree });
+  const ticketFiles = declaredScope(snapshot.row, scope.ticket, path.dirname(file));
   const verificationAllowList = configuredAllowList({ graphFile: file, repo: snapshot.row.repo || null }, options);
   let assignedCommands;
   try { assignedCommands = hostVerification.assignPlan(plan.text, verificationAllowList); }
@@ -1403,9 +1409,9 @@ function executorPreflight(options, scope, expectedPlanSha256, ci) {
     expectedBase: readGit(['rev-parse', '--verify', `${baseRef}^{commit}`]),
     expectedHead: readGit(['rev-parse', '--verify', 'HEAD^{commit}']),
     expectedSigner: signerFingerprint(worktree),
-    files_modified: Object.freeze([...snapshot.row.files]),
+    files_modified: Object.freeze([...ticketFiles]),
     ...(epic?.kind === 'successor' && { inherited: epic.entry.base.inherited }),
-    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(plan.text, snapshot.row.files),
+    caseOnlyRenames: require('./delivery-commit-finalizer.cjs').caseOnlyRenamesFromPlan(plan.text, ticketFiles),
   });
   if (ci && (commit.expectedBase !== ci.subject.base_head || commit.expectedHead !== ci.subject.head
       || snapshot.sha256 !== ci.subject.graph_sha256))
@@ -3226,6 +3232,15 @@ function ciPriorReceipt(attempt, stateRoot, key, { scope, historical = false }) 
   return { recorder, receipt: original.receipt };
 }
 
+function sharedCauseOf(graphDir, subject, failure) {
+  try {
+    recordCause(graphDir, { signature: failure.signature, ticket: subject.ticket, head: subject.head, file: failure.file || '' });
+    return decideCause({ graphDir, signature: failure.signature, ticket: subject.ticket });
+  } catch {
+    return { shared: false, reason: 'record_unreadable', with: [], file: '', repair: null };
+  }
+}
+
 function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot, key) {
   const failure = subject.failure;
   const attempts = ledger.attempts;
@@ -3276,6 +3291,8 @@ function ciDecision(subject, lineage, ledger, journal, configuration, stateRoot,
   if (verdict === 'flake_candidate') {
     return { ...result, outcome: 'flake_candidate' };
   }
+  const shared = sharedCauseOf(lineage.scope.graph_dir, subject, failure);
+  if (shared.shared) return { ...result, outcome: 'shared_cause', shared_cause: shared };
   const otherAttempts = journal.rows.filter(({ row }) => (row.pr == null || row.pr === subject.pr)
     && (row.event === 'remedy_dispatch' || (row.event === 'attempt' && row.outcome !== 'flake'
       && !attempts.some(attempt => attempt.dispatch_id === row.dispatch_id)))).length;
