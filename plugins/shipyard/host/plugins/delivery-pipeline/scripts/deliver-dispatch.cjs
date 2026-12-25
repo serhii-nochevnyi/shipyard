@@ -7,8 +7,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
 
-const { computeFront } = require('./front.cjs');
-const { resolveGraphDir, resolveBaseRef } = require('./graph-dir.cjs');
+const { computeFront, noCiHold, NO_CI_WHY } = require('./front.cjs');
+const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require('./check-state.cjs');
+const { resolveGraphDir, resolveBaseRef, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, mergedParentBase, rootTicketBase, resolveTicketBase } = require('./ticket-base.cjs');
 const { ensureDependencies } = require('./worktree-deps.cjs');
 const { assertCanonicalGraph } = require('./plan-delivery.cjs');
@@ -37,7 +38,7 @@ const { hintForError } = require('./refusal-hints.cjs');
 const DELIVERY_HOSTS = Object.freeze({ codex: 'codex-delivery-host.cjs', claude: 'claude-delivery-host.cjs' });
 // @contract: epic-flow PRs (base is the epic or a same-epic parent branch) carry pdf-review:skip, ensured pre-push.
 const PDF_REVIEW_SKIP = 'pdf-review:skip';
-const PDF_REVIEW_SKIP_DESCRIPTION = 'Shipyard epic-flow PR: pdf-review runs only with the operator\'s consent';
+const PDF_REVIEW_SKIP_DESCRIPTION = 'Epic-flow PR: pdf-review runs on the epic PR';
 const epicFlowBase = (base, row, graph) => typeof row.epic === 'string' && row.epic !== '' && (base === row.epic
   || Object.values(object(graph) && object(graph.tickets) ? graph.tickets : {}).some((t) => object(t) && t.epic === row.epic && t.branch === base));
 
@@ -150,8 +151,8 @@ function sentinelRoundPrs(tickets, state, front) {
   });
 }
 
-function buildExecutorPacket({ worktreePath, row, id, planPath, planSha256, planInWorktree, sourceRevision, planText }) {
-  const scope = { files_modified: row.files || [] };
+function buildExecutorPacket({ worktreePath, row, id, planPath, planSha256, planInWorktree, sourceRevision, planText, graphDir }) {
+  const scope = { files_modified: declaredFiles(row, id, graphDir) };
   const roleContext = {
     plan: { path: row.plan, sha256: planSha256 },
     scope,
@@ -435,10 +436,16 @@ async function launch(argv, options = {}) {
   const planInWorktree = isInsidePath(worktreePath, planPath);
   const sourceRevision = git(worktreePath, ['rev-parse', 'HEAD']);
 
-  const packet = buildExecutorPacket({
-    worktreePath, row, id: args.ticket, planPath, planSha256, planInWorktree, sourceRevision,
-    planText: planBytes.toString('utf8'),
-  });
+  let packet;
+  try {
+    packet = buildExecutorPacket({
+      worktreePath, row, id: args.ticket, planPath, planSha256, planInWorktree, sourceRevision, graphDir,
+      planText: planBytes.toString('utf8'),
+    });
+  } catch (error) {
+    if (error && error.code) throw error;
+    fail('GRAPH_UNAVAILABLE', error.message);
+  }
   const hygiene = prHygiene.applies({ root: projectRoot, ref: row.pr_base });
 
   if (args.runtime === 'claude') {
@@ -1708,6 +1715,51 @@ function aggregateTitleBody({ ctx, branch, base, projectRoot, rows, members, met
   }
 }
 
+function aggregateChecks(ctx, pr) {
+  const argv = ['pr', 'checks', String(pr.number), '--repo', ctx.repo.slug, '--json', CHECK_FIELDS];
+  const text = value => value == null ? '' : String(value);
+  let answer;
+  // @invariant: the rows gh pr checks prints are the answer; its non-zero exit on red or pending is not.
+  try {
+    const stdout = (ctx.options.run || ctx.options.read || execStep)('gh', argv, ctx.worktree, ctx.env);
+    answer = { stdout: text(stdout), stderr: '', status: 0 };
+  } catch (error) {
+    answer = { stdout: text(error.stdout), stderr: text(error.stderr), status: error.status ?? null,
+      ...(error.status == null && { error }) };
+  }
+  let rows = null;
+  try {
+    const parsed = JSON.parse(answer.stdout);
+    if (Array.isArray(parsed)) rows = parsed;
+  } catch { rows = null; }
+  const checks = classify(withoutPdfReview(rows));
+  if (checks.unavailable) {
+    fail('CI_UNVERIFIED', `aggregate ready: the epic checks cannot be read (${unavailableNote(answer)})`);
+  }
+  if (checks.failing > 0) {
+    fail('CI_UNVERIFIED', `aggregate ready: the epic pull request has ${checks.failing} failing check(s)`);
+  }
+  if (checks.cancelled > 0) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${checks.cancelled} check run(s) of the epic pull request were cancelled`);
+  }
+  if (!isGreen(checks)) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${checks.pending} check(s) of the epic pull request are still running`);
+  }
+  if (noCiHold(checks, { autoMerge: true,
+    mergeWithoutCi: () => pipelineConfig.loadConfig(path.resolve(ctx.graphDir, '..', '..')).config.merge_without_ci })) {
+    fail('CI_UNVERIFIED', `aggregate ready: ${NO_CI_WHY}`);
+  }
+}
+
+function aggregatePdfReview(ctx, pr) {
+  const reviews = require('./phase-code-review.cjs');
+  const owed = (ctx.options.pdfReviewOwed || reviews.pdfReviewOwed)({ worktree: ctx.worktree, repo: ctx.repo.slug, pr: pr.number },
+    { execFileSync });
+  if (!['not_applicable', 'done'].includes(owed?.state)) {
+    fail('REVIEW_UNVERIFIED', `aggregate ready: the pdf-review of the epic pull request is ${owed?.state ?? 'unknown'} (${owed?.reason ?? 'pdf_review_unreadable'})`);
+  }
+}
+
 function aggregateReview(ctx, input, pr) {
   const live = { number: pr.number, state: 'OPEN', headRefName: pr.head.ref, headRefOid: pr.head.sha,
     baseRefName: pr.base.ref, baseRefOid: pr.base.sha };
@@ -1715,6 +1767,7 @@ function aggregateReview(ctx, input, pr) {
     repo: input.foreign ? ctx.repo.slug : null, pr: pr.number, live };
   if (ctx.options.aggregateReview) {
     if (ctx.options.aggregateReview(args) !== true) fail('REVIEW_UNVERIFIED', 'aggregate current-head review evidence is missing');
+    aggregatePdfReview(ctx, pr);
     return;
   }
   const reviews = require('./phase-code-review.cjs');
@@ -1731,6 +1784,8 @@ function aggregateReview(ctx, input, pr) {
       || verdict.head !== live.headRefOid || verdict.base_commit !== live.baseRefOid || verdict.pr !== pr.number) {
     fail('REVIEW_UNVERIFIED', 'aggregate ready requires current phase code and architecture review evidence');
   }
+  aggregatePdfReview(ctx, pr);
+  aggregateChecks(ctx, pr);
 }
 
 function aggregateReadyIntent({ repository, ref, baseRef, pr, head, baseOid }, readEffect) {
@@ -2805,6 +2860,11 @@ function buildDriftCheckRequest(args, input, signals) {
   return request;
 }
 
+function scopeFiles(input, ticket) {
+  try { return declaredFiles(input.row, ticket, input.graphDir); }
+  catch (error) { return buildFail('files', error.message); }
+}
+
 function claudeFixCandidate(args, input, evidence) {
   const isCi = args.role === 'ci-fix';
   const pr = args.pr || input.stateRow.pr;
@@ -2832,7 +2892,7 @@ function claudeFixCandidate(args, input, evidence) {
         needsReviewFix: !isCi,
         signals: buildSignals(input.row),
         repo: input.row.repo || null,
-        files_modified: input.row.files,
+        files_modified: scopeFiles(input, args.ticket),
         ...(isCi ? { failureEvidence: evidence } : { reviewEvidence: evidence }),
         expected_head: git(input.worktree, ['rev-parse', 'HEAD']),
         plan_sha256: crypto.createHash('sha256').update(fs.readFileSync(input.planPath)).digest('hex'),
@@ -2851,7 +2911,6 @@ function codexCandidate(args, input, evidence) {
       worktreePath: input.worktree,
       branch: input.row.branch,
       repository: input.row.repo || null,
-      files_modified: input.row.files,
       evidence_path: evidence ? evidence.path : null,
       evidence_sha256: evidence ? evidence.sha256 : null,
     },
@@ -3145,6 +3204,7 @@ module.exports = Object.freeze({
   verifyAggregateSubmission,
   verifyPublicationSubmission,
   PDF_REVIEW_SKIP,
+  PDF_REVIEW_SKIP_DESCRIPTION,
   pidLive,
   dispatchStateDir,
   main,

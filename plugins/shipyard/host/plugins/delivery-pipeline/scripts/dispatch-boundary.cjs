@@ -121,7 +121,7 @@ function nativeRole(role) {
 function ciPreflightEvidence(entry, result) {
   const outcome = result?.ci_outcome;
   if (entry?.kind !== 'duty' || entry.action !== 'ci-fix' || entry.native_dispatch || entry.runtime
-      || !['already_observed', 'base_refresh', 'escalate', 'flake', 'flake_candidate', 'plan_defect', 'unknown_signature'].includes(result?.status)
+      || !['already_observed', 'base_refresh', 'escalate', 'flake', 'flake_candidate', 'plan_defect', 'shared_cause', 'unknown_signature'].includes(result?.status)
       || !isObject(outcome) || result.status !== outcome.outcome || Object.keys(result).length !== 2
       || outcome.head !== entry.member.head_oid || outcome.pr !== entry.member.pr || outcome.repo !== entry.member.slug
       || outcome.outcome === 'base_refresh' && (outcome.base !== entry.member.base || outcome.base_head !== entry.member.base_oid)) return null;
@@ -619,7 +619,7 @@ function epicCapacity(env, graphDir, now) {
 }
 
 const NATIVE_GUARD_DUTIES = new Set(['ci-fix', 'review-fix', 'arch-review']);
-const GUARD_ACTIONS = new Set([...NATIVE_GUARD_DUTIES, 'base-merge', 'undraft', 'merge', 'rerun', 'rerequest', 'retarget']);
+const GUARD_ACTIONS = new Set([...NATIVE_GUARD_DUTIES, 'base-merge', 'undraft', 'merge', 'rerun', 'retarget']);
 
 async function guardNativeResult(epic, admitted, evidence, options) {
   const { graphDir } = epic;
@@ -991,11 +991,7 @@ function epicNativeSpawn(runtime, run = spawn, { gatedCodex = false } = {}) {
         settings.permissions.allow = [];
         settings.permissions.deny.push('Bash', 'WebFetch', 'WebSearch', 'Agent', 'Task');
         if (fixer) {
-          const files = nativeGraphDocument(epic.graphDir, 'tickets.json').tickets[epic.ticket]?.files;
-          if (!Array.isArray(files) || files.some(file => typeof file !== 'string' || path.isAbsolute(file)
-              || file.split('/').includes('..') || /[\u0000-\u001f()]/.test(file))) {
-            refuse('RUNTIME_CAPABILITY_MISSING', 'Claude cannot enforce the repair PLAN file scope');
-          }
+          const files = repairScopeFiles(epic.graphDir, epic.ticket);
           for (const file of [...files, '.shipyard-repair-evidence.md']) {
             for (const tool of ['Edit', 'Write']) {
               settings.permissions.allow.push(`${tool}(//${path.join(options.cwd, file).replace(/^\/+/, '')})`);
@@ -3711,7 +3707,26 @@ function dispatch(input, options = {}) {
   return createDispatchBoundary(options).dispatch(input, options.context || {});
 }
 
+function repairScopeFiles(graphDir, ticket) {
+  const scopeRefusal = 'Claude cannot enforce the repair PLAN file scope';
+  const row = nativeGraphDocument(graphDir, 'tickets.json').tickets?.[ticket];
+  if (!row || typeof row !== 'object' || !Array.isArray(row.files)) {
+    refuse('RUNTIME_CAPABILITY_MISSING', scopeRefusal);
+  }
+  let files;
+  const { declaredFiles } = require('./graph-dir.cjs');
+  try { files = declaredFiles(row, ticket, graphDir); }
+  catch (error) { refuse('RUNTIME_CAPABILITY_MISSING', `${scopeRefusal}: ${error.message}`); }
+  if (files.some(file => typeof file !== 'string' || path.isAbsolute(file)
+      || file.split('/').includes('..') || /[\u0000-\u001f()]/.test(file))) {
+    refuse('RUNTIME_CAPABILITY_MISSING', scopeRefusal);
+  }
+  return files;
+}
+
 module.exports = Object.freeze({
+  repairScopeFiles,
+  ciPreflightEvidence,
   OBSERVATION_UNKNOWN,
   GSD_TYPED_ROLES,
   GSD_LAUNCH_MECHANISM,

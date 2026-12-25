@@ -923,7 +923,10 @@ const record = effect => {
   fs.appendFileSync(${JSON.stringify(effects)}, effect + '\\n');
   if (process.env.FIXTURE_LOST === effect) process.exit(65);
 };
-if (endpoint === 'repos/acme/demo/pulls') reply(process.env.FIXTURE_UNREADABLE_PULLS ? null : args.includes('--slurp') ? [data.pulls] : data.pulls);
+const history = () => process.env.FIXTURE_LARGE_HISTORY ? [{ number: 1, state: 'closed', title: 'earlier work',
+  body: 'x'.repeat(17 * 1024 * 1024), head: { ref: 'earlier' }, base: { ref: 'main', repo: { full_name: 'acme/demo' } } }] : [];
+if (endpoint === 'repos/acme/demo/pulls') reply(process.env.FIXTURE_UNREADABLE_PULLS ? null
+  : args.includes('--slurp') ? [[...data.pulls, ...history()]] : data.pulls);
 else if (endpoint === 'repos/acme/demo/pulls/77/files') reply([[{ filename: 'owned.js' }]]);
 else if (endpoint === 'repos/acme/demo/issues/77/comments') reply(process.env.FIXTURE_UNREADABLE_COMMENTS ? null : [data.comments]);
 else if (endpoint === 'repos/acme/demo/pulls/77/reviews') reply([data.reviews]);
@@ -989,6 +992,14 @@ else if (args[0] === 'label') {
     carrierHead, settlePreUpgrade, recovery, reserveReview, review, stage, publish: extra => launch(args, extra),
     claim: () => scoped(() => controller.readEffect(scope, intent).claim) };
 }
+
+test('pre-PR fallback publishes when the full pull request history exceeds 16 MiB', t => {
+  const f = prePrDispatchFixture(t, { diamond: true });
+  const { spawnSync } = require('node:child_process');
+  const invocation = f.publish({ FIXTURE_LARGE_HISTORY: '1' });
+  const publication = spawnSync(process.execPath, invocation.args, invocation.options);
+  assert.equal(publication.status, 0, publication.stderr);
+});
 
 test('protected pre-PR fallback publishes a child retaining its renamed carrier', t => {
   const f = prePrDispatchFixture(t, { diamond: true });

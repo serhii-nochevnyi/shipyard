@@ -309,18 +309,6 @@ const results = await parallel(
   })
 )
 
-// Every dispatch above resolves to exactly one object — a dead or throwing
-// judge becomes a verdict of its own rather than a gap — so an id that is
-// missing here, or present twice, can only come from the fan-out itself. A
-// silently shorter list is indistinguishable from a shorter wave, which is the
-// whole failure: a ticket that never reported is a FAILED run, not a smaller
-// one. Counted by id, so the order the results come back in does not matter.
-// The check runs BOTH directions: a dispatched id absent or duplicated in the
-// results, AND a result id the fan-out never dispatched. Checking only the
-// first direction would let a surplus/foreign id ride along silently — every
-// requested ticket present exactly once, plus one more the caller never asked
-// for — which is still a broken 1:1 contract and a verdict downstream code has
-// no dispatch record for (Copilot review on PR #36).
 const dispatchedIds = new Set(tickets.map((t) => t && t.id))
 const accounted = new Map()
 for (const r of Array.isArray(results) ? results : []) {

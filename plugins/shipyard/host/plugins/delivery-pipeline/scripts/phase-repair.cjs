@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const core = require('./code-review-core.cjs');
 const pathOwner = require('./path-owner.cjs');
 const adrIngest = require('./adr-ingest.cjs');
@@ -11,25 +11,46 @@ const runController = require('./run-controller.cjs');
 const { parseFrontmatter } = require('./frontmatter.cjs');
 const { verificationBullets } = require('./host-verification.cjs');
 const { subjectViolations } = require('./pr-hygiene.cjs');
+const { ciOrLockPath } = require('./graph-dir.cjs');
+const { isGreen, isPdfReviewCheck, stateBucket } = require('./check-state.cjs');
+const { loadConfig } = require('./pipeline-config.cjs');
 
 // @invariant: Classification fails closed: whatever is not proven in-phase and decision-neutral goes to the human.
 
-const SOURCES = Object.freeze(['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause']);
+const SOURCES = Object.freeze(['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause', 'pdf-review']);
 const REASONS = Object.freeze([
   'fix_ticket_incomplete', 'fix_ticket_too_large', 'files_invalid', 'files_outside_phase', 'decision_missing',
   'decision_changed', 'decision_unsure', 'adr_unresolved', 'adr_without_labels', 'label_unknown', 'adr_outdated',
   'no_fix_ticket',
 ]);
 const ADMIT_REASONS = Object.freeze(['epic_membership_fixed', 'validation_failed']);
-const HUMAN_REASONS = Object.freeze([...REASONS, ...ADMIT_REASONS]);
+const CI_REASONS = Object.freeze(['epic_ci_unreadable', 'unknown_signature', 'no_file', 'attempts_exhausted']);
+const PDF_REASONS = Object.freeze(['pdf_review_unknown_id', 'pdf_review_degraded', 'pdf_review_report_invalid']);
+const HUMAN_REASONS = Object.freeze([...REASONS, ...ADMIT_REASONS, ...CI_REASONS, ...PDF_REASONS]);
 const SCHEMA = 'shipyard.phase-repair.v1';
 const GRAPH_MAX_BYTES = 8 * 1024 * 1024;
 const PLAN_MAX_BYTES = 256 * 1024;
 const SOURCES_MAX_BYTES = 1024 * 1024;
+const PDF_REPORT_MAX_BYTES = 4 * 1024 * 1024;
 const BULLETS_MAX = 8;
 const VALIDATOR_TIMEOUT_MS = 120000;
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const CLI_FLAGS = Object.freeze(['--phase', '--graph', '--sources', '--repo']);
+const VERBS = Object.freeze({
+  admit: Object.freeze({ flags: ['--phase', '--graph', '--sources', '--repo', '--pdf-review-report'], required: ['--phase', '--graph', '--sources'] }),
+  'ci-causes': Object.freeze({ flags: ['--phase', '--graph', '--repo', '--max-attempts'], required: ['--phase', '--graph'] }),
+});
+const CI_VERB = 'ci-causes';
+const DEFAULT_MAX_ATTEMPTS = 5;
+const GH_TIMEOUT_MS = 60000;
+const GH_MAX_BUFFER = 8 * 1024 * 1024;
+const GH_LOG_KEEP = 200000;
+const GH_CHECK_FIELDS = 'name,state,bucket,link,workflow';
+const JOB_LINK = /actions\/runs\/(\d+)\/job\/(\d+)/;
+const CI_FILES_MAX = 4;
+const CI_FILES_ASKED_MAX = 64;
+const CAUSE_CLASS_MAX = 64;
+const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+const LOG_TOKEN_SEPARATORS = /[\s"'`<>()[\]{},;:|]+/;
 const FALLBACK_TITLE = 'Repair the reviewed change';
 const TITLE_MAX_BYTES = 256;
 const SCOPE_MAX_BYTES = 16384;
@@ -38,9 +59,10 @@ const PATH_MAX_BYTES = 512;
 const SUMMARY_MAX = 300;
 const PATH_PATTERN = /^[A-Za-z0-9._@+=~%-]+(?:\/[A-Za-z0-9._@+=~%-]+)*$/;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CI_SOURCES = Object.freeze(['epic-ci', 'shared-cause']);
 const SOURCE_ARGUMENTS = Object.freeze([
   ['code-review', 'codeReview'], ['integrator', 'integrator'], ['arch-review', 'archReview'],
-  ['epic-ci', 'epicCi'], ['shared-cause', 'sharedCause'],
+  ['epic-ci', 'epicCi'], ['shared-cause', 'sharedCause'], ['pdf-review', 'pdfReview'],
 ]);
 
 const bytes = (value) => Buffer.byteLength(value);
@@ -162,6 +184,29 @@ const EXTRACTORS = Object.freeze({
   'shared-cause': fromCi('shared-cause'),
 });
 
+const isCount = (value) => Number.isSafeInteger(value) && value > 0;
+
+// @invariant: a report counts as complete only when every expected source reported and none is listed as degraded.
+function pdfReportState(report) {
+  if (!isObject(report) || !Array.isArray(report.findings)) return 'invalid';
+  const { sources } = report;
+  if (!isObject(sources) || !isCount(sources.expected) || sources.expected !== sources.reported) return 'degraded';
+  const listed = sources.degraded === undefined ? [] : sources.degraded;
+  return Array.isArray(listed) && listed.length === 0 ? 'valid' : 'degraded';
+}
+
+function pdfExtractor(report) {
+  const state = pdfReportState(report);
+  const ids = state === 'valid' ? new Set(report.findings.filter(isObject).map((entry) => entry.id)) : null;
+  return (item) => {
+    const id = isObject(item) ? item.id : undefined;
+    if (state === 'invalid') return refuse('pdf-review', id, 'pdf_review_report_invalid', `The pdf-review report is not usable, so item ${show(id)} was not turned into a repair ticket.`);
+    if (state === 'degraded') return refuse('pdf-review', id, 'pdf_review_degraded', `The pdf-review run was incomplete, so item ${show(id)} was not turned into a repair ticket.`);
+    if (isText(id) && !ids.has(id)) return refuse('pdf-review', id, 'pdf_review_unknown_id', `The pdf-review report has no finding ${show(id)}, so no repair ticket was opened for it.`);
+    return build('pdf-review', id, isObject(item) ? item.fix_ticket : undefined, null);
+  };
+}
+
 function collect(inputs) {
   const given = inputs === undefined ? {} : inputs;
   if (!isObject(given)) throw new TypeError('collect: the argument must be an object of source arrays');
@@ -173,9 +218,10 @@ function collect(inputs) {
   const fixes = [];
   const human = [];
   const seen = new Set();
+  const extractors = { ...EXTRACTORS, 'pdf-review': pdfExtractor(given.pdfReviewReport) };
   for (const [source, list] of lists) {
     for (const item of list) {
-      const outcome = EXTRACTORS[source](item);
+      const outcome = extractors[source](item);
       if (!outcome) continue;
       const entry = outcome.fix || outcome.human;
       if (entry.id !== '') {
@@ -234,7 +280,7 @@ function classify(fix, context) {
 
 class ArgumentError extends Error {}
 
-const argumentError = (name, detail) => new ArgumentError(`admit: ${name} ${detail}`);
+const argumentError = (name, detail, verb = 'admit') => new ArgumentError(`${verb}: ${name} ${detail}`);
 const byKey = (left, right) => Number(left.key > right.key) - Number(left.key < right.key);
 const strings = (list) => (Array.isArray(list) ? list.filter((entry) => typeof entry === 'string') : []);
 const touches = (left, right) => left.some((a) => right.some((b) => pathOwner.mayIntersect(a, b)));
@@ -249,25 +295,27 @@ function directoryOrNull(value) {
   }
 }
 
-function realDirectory(value, name) {
-  if (!isText(value) || !path.isAbsolute(value)) throw argumentError(name, 'must be an absolute path');
+function realDirectory(value, name, verb) {
+  if (!isText(value) || !path.isAbsolute(value)) throw argumentError(name, 'must be an absolute path', verb);
   const real = directoryOrNull(value);
-  if (real === null) throw argumentError(name, 'must be an existing directory');
+  if (real === null) throw argumentError(name, 'must be an existing directory', verb);
   return real;
 }
 
-function locate({ projectRoot, graphDir, phaseDir, phase, repo }) {
-  const root = realDirectory(projectRoot, 'projectRoot');
-  const graph = realDirectory(graphDir, 'graphDir');
-  if (graph !== path.join(root, '.planning', 'graph')) throw argumentError('graphDir', 'must be the .planning/graph directory of projectRoot');
-  const phaseReal = realDirectory(phaseDir, 'phaseDir');
+function locate({ projectRoot, graphDir, phaseDir, phase, repo }, verb = 'admit') {
+  const root = realDirectory(projectRoot, 'projectRoot', verb);
+  const graph = realDirectory(graphDir, 'graphDir', verb);
+  if (graph !== path.join(root, '.planning', 'graph')) {
+    throw argumentError('graphDir', 'must be the .planning/graph directory of projectRoot', verb);
+  }
+  const phaseReal = realDirectory(phaseDir, 'phaseDir', verb);
   const named = /^(\d+)-[A-Za-z0-9._-]+$/.exec(path.basename(phaseReal));
   if (!named || path.dirname(phaseReal) !== path.join(root, '.planning', 'phases')) {
-    throw argumentError('phaseDir', 'must be a phase directory directly under .planning/phases');
+    throw argumentError('phaseDir', 'must be a phase directory directly under .planning/phases', verb);
   }
-  if (!Number.isSafeInteger(phase) || phase < 1) throw argumentError('phase', 'must be a positive integer');
-  if (Number(named[1]) !== phase) throw argumentError('phase', `must be the number of ${path.basename(phaseReal)}`);
-  if (repo !== null && !(typeof repo === 'string' && REPO_PATTERN.test(repo))) throw argumentError('repo', 'must be null or owner/name');
+  if (!Number.isSafeInteger(phase) || phase < 1) throw argumentError('phase', 'must be a positive integer', verb);
+  if (Number(named[1]) !== phase) throw argumentError('phase', `must be the number of ${path.basename(phaseReal)}`, verb);
+  if (repo !== null && !(typeof repo === 'string' && REPO_PATTERN.test(repo))) throw argumentError('repo', 'must be null or owner/name', verb);
   return { root, phaseReal, prefix: named[1] };
 }
 
@@ -302,13 +350,13 @@ function outcome(phase, bound, admitted, human) {
   return { schema: SCHEMA, phase, bound, admitted, human: [...human].sort(byKey) };
 }
 
-function readGraph(graph) {
+function readGraph(graph, verb = 'admit') {
   const file = path.join(graph, 'tickets.json');
   const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.size > GRAPH_MAX_BYTES) throw new Error('admit: tickets.json must be a regular file of at most 8 MiB');
+  if (!stat.isFile() || stat.size > GRAPH_MAX_BYTES) throw new Error(`${verb}: tickets.json must be a regular file of at most 8 MiB`);
   const original = fs.readFileSync(file);
   const parsed = JSON.parse(original.toString('utf8'));
-  if (!isObject(parsed)) throw new Error('admit: tickets.json must hold a JSON object');
+  if (!isObject(parsed)) throw new Error(`${verb}: tickets.json must hold a JSON object`);
   return { file, original, graph: parsed };
 }
 
@@ -422,13 +470,16 @@ function planAdmissions({ fixes, rows, root, phaseReal, prefix, repo, declaratio
   const human = [];
   let number = nextNumber(phaseReal, prefix);
   for (const fix of [...fixes].sort(byKey)) {
-    const verdict = classify(fix, { declarations, adrLabels: labels });
+    // @security: only a CI source may name a lock or CI file outside the phase, file by file; the item cannot widen it.
+    const extraOwned = CI_SOURCES.includes(fix.source) ? fix.files.filter((file) => ciOrLockPath(file)) : [];
+    const verdict = classify(fix, { declarations, adrLabels: labels, extraOwned });
     if (!verdict.admit) {
       human.push(held(fix, verdict.reason, verdict.detail));
       continue;
     }
     const owners = rows.filter(([, row]) => strings(row.files).some((decl) => fix.files.some((file) => pathOwner.owns(decl, file))));
-    const requirements = [...new Set(owners.flatMap((owner) => requirementsOf(textOf(owner))))].sort();
+    const requirementRows = owners.length > 0 ? owners : rows;
+    const requirements = [...new Set(requirementRows.flatMap((owner) => requirementsOf(textOf(owner))))].sort();
     if (requirements.length === 0) {
       human.push(held(fix, 'validation_failed', 'No requirement could be found for the files of this fix, so no plan was written.'));
       continue;
@@ -507,19 +558,318 @@ function admit(args, deps = {}) {
   return outcome(phase, false, entries, human);
 }
 
-const USAGE = 'usage: phase-repair admit <phase-directory> --phase N --graph <graph-dir> --sources <file> [--repo owner/name]';
+const failureSignature = () => require('./failure-signature.cjs');
 
-function parseFlags(flags) {
+function trimDots(token) {
+  let end = token.length;
+  while (end > 0 && token[end - 1] === '.') end -= 1;
+  return token.slice(0, end);
+}
+
+// @security: a name read from a log is asked about only once it is an exact in-repo path with no dot segment.
+function ciFiles(log, { exists } = {}) {
+  if (typeof exists !== 'function') throw new TypeError('ciFiles: exists must be a function');
+  const names = new Set();
+  for (const raw of String(log).split(LOG_TOKEN_SEPARATORS)) {
+    const token = trimDots(raw.startsWith('./') ? raw.slice(2) : raw);
+    if (validPath(token) && ciOrLockPath(token)) names.add(token);
+  }
+  const found = [];
+  let asked = 0;
+  for (const name of [...names].sort()) {
+    if (found.length === CI_FILES_MAX || asked === CI_FILES_ASKED_MAX) break;
+    asked += 1;
+    if (exists(name)) found.push(name);
+  }
+  return found;
+}
+
+function repoFile(root) {
+  return (name) => {
+    try {
+      const full = path.join(root, name);
+      if (!fs.lstatSync(full).isFile()) return false;
+      const inside = path.relative(root, fs.realpathSync(full));
+      return inside !== '' && inside.split(path.sep)[0] !== '..' && !path.isAbsolute(inside);
+    } catch {
+      return false;
+    }
+  };
+}
+
+function execGh(file, args) {
+  return execFileSync(file, args, { encoding: 'utf8', timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+const textOf = (value) => (typeof value === 'string' ? value : Buffer.isBuffer(value) ? value.toString('utf8') : null);
+
+function checkRows(run, args) {
+  let text;
+  try {
+    text = textOf(run('gh', args));
+  } catch (error) {
+    text = isObject(error) || error instanceof Error ? textOf(error.stdout) : null;
+  }
+  if (text === null) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function ghFailure(args, run = execGh) {
+  if (!isObject(args)) throw new TypeError('ghFailure: the argument must be an object');
+  const repo = args.repo === undefined ? null : args.repo;
+  if (!Number.isSafeInteger(args.pr) || args.pr < 1) throw new TypeError('ghFailure: pr must be a positive integer');
+  if (repo !== null && !(typeof repo === 'string' && REPO_PATTERN.test(repo))) throw new TypeError('ghFailure: repo must be null or owner/name');
+  if (typeof run !== 'function') throw new TypeError('ghFailure: run must be a function');
+  const scope = repo === null ? [] : ['--repo', repo];
+  const rows = checkRows(run, ['pr', 'checks', String(args.pr), ...scope, '--json', GH_CHECK_FIELDS]);
+  if (rows === null) return null;
+  const [failing] = rows
+    .filter((row) => isObject(row) && typeof row.name === 'string' && stateBucket(row) === 'fail' && !isPdfReviewCheck(row))
+    .sort((left, right) => Number(left.name > right.name) - Number(left.name < right.name));
+  const link = failing !== undefined && typeof failing.link === 'string' ? JOB_LINK.exec(failing.link) : null;
+  if (link === null) return null;
+  let log;
+  try {
+    log = textOf(run('gh', ['run', 'view', link[1], '--job', link[2], '--log-failed', ...scope]));
+  } catch {
+    return null;
+  }
+  return log === null ? null : { job: failing.name, log: log.slice(-GH_LOG_KEEP).replace(/^[\udc00-\udfff]/, '') };
+}
+
+const boardRow = (board, id) => (Object.hasOwn(board, id) && isObject(board[id]) ? board[id] : null);
+
+function readBoard(graph) {
+  const file = path.join(graph, 'delivery-state.json');
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+  if (!stat.isFile() || stat.size > GRAPH_MAX_BYTES) throw new Error(`${CI_VERB}: delivery-state.json must be a regular file of at most 8 MiB`);
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`${CI_VERB}: delivery-state.json is not valid JSON: ${error.message}`);
+  }
+  const rows = isObject(parsed) && parsed.tickets ? parsed.tickets : parsed;
+  if (!isObject(rows)) throw new Error(`${CI_VERB}: delivery-state.json must hold a JSON object`);
+  return rows;
+}
+
+function selectEpic(rows, board) {
+  const open = [];
+  for (const [id] of rows) {
+    const row = boardRow(board, id);
+    const proof = row === null ? null : row.epic_pr;
+    if (isObject(proof) && proof.state === 'OPEN' && Number.isSafeInteger(proof.number) && proof.number > 0) open.push(proof);
+  }
+  const highest = (list) => list.reduce((chosen, proof) => (chosen === null || proof.number > chosen.number ? proof : chosen), null);
+  const headed = highest(open.filter((proof) => typeof proof.head === 'string' && HEAD_PATTERN.test(proof.head)));
+  if (headed !== null) return headed;
+  const unheaded = highest(open);
+  return unheaded === null ? null : { number: unheaded.number, head: null, checks: null };
+}
+
+function tally(checks, name) {
+  const value = checks[name] === undefined ? 0 : checks[name];
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function epicOf(proof) {
+  if (proof === null) return { state: 'none', pr: null, head: null };
+  const { number: pr, head, checks } = proof;
+  if (head === null || !isObject(checks) || checks.unavailable) return { state: 'unreadable', pr, head };
+  const counts = ['failing', 'pending', 'cancelled'].map((name) => tally(checks, name));
+  if (counts.includes(null)) return { state: 'unreadable', pr, head };
+  if (isGreen(checks)) return { state: 'green', pr, head };
+  const [failing, pending, cancelled] = counts;
+  return { state: failing > 0 && pending === 0 && cancelled === 0 ? 'red' : 'running', pr, head };
+}
+
+function configuredAttempts(root) {
+  const value = loadConfig(root).config.max_attempts;
+  return Number.isSafeInteger(value) && value > 0 ? value : DEFAULT_MAX_ATTEMPTS;
+}
+
+const hold = (source, id, reason, summary) => refuse(source, id, reason, summary).human;
+const bySignature = ([left], [right]) => Number(left > right) - Number(left < right);
+
+function readLogged(readFailure, query) {
+  let failure;
+  try {
+    failure = readFailure(query);
+  } catch {
+    return null;
+  }
+  return isObject(failure) && typeof failure.job === 'string' && typeof failure.log === 'string' ? failure : null;
+}
+
+function liveSiblings(holds, board) {
+  const live = new Map();
+  for (const [id, entry] of Object.entries(holds)) {
+    const row = boardRow(board, id);
+    const checks = row === null ? null : row.checks;
+    const standing = entry.reason === 'siblings' && row !== null && row.status === 'pr-open'
+      && isObject(checks) && Number.isSafeInteger(checks.failing) && checks.failing > 0
+      && typeof row.head_sha === 'string' && row.head_sha.toLowerCase() === entry.head.toLowerCase();
+    if (standing) live.set(entry.signature, (live.get(entry.signature) || 0) + 1);
+  }
+  return live;
+}
+
+function scopeOf({ cause, job, reporter }) {
+  const kind = cause.error_class === '' ? 'unclassified' : cause.error_class;
+  const check = job === null ? 'a CI check' : `the ${sentence(job)} check`;
+  return `${reporter} a ${kind} failure in ${check}; repair its cause in the listed files.`;
+}
+
+function readEpicFailure({ epic, repo, root, graph, readFailure, signatures }) {
+  const { computeSignature, isUnknownSignature, recordCause } = signatures;
+  const id = String(epic.pr);
+  const failure = readLogged(readFailure, { pr: epic.pr, repo });
+  if (failure === null) {
+    return { human: hold('epic-ci', id, 'epic_ci_unreadable', `The failing check log of epic pull request ${id} could not be read, so no repair ticket was opened.`) };
+  }
+  const signed = computeSignature(failure.log, failure.job);
+  if (isUnknownSignature(signed.signature)) {
+    return { human: hold('epic-ci', id, 'unknown_signature', `The failing check log of epic pull request ${id} matches no known failure signature, so no repair ticket was opened.`) };
+  }
+  recordCause(graph, {
+    signature: signed.signature, ticket: null, head: epic.head, file: validPath(signed.file) ? signed.file : '',
+    error_class: signed.error_class.slice(0, CAUSE_CLASS_MAX), base: { pr: epic.pr, head: epic.head },
+  });
+  return { signature: signed.signature, job: failure.job, files: ciFiles(failure.log, { exists: repoFile(root) }) };
+}
+
+// @invariant: a cause is repaired only while none of its repair tickets is open and its attempts are under the bound.
+function ciCauses(args, deps = {}) {
+  if (!isObject(args)) throw argumentError('arguments', 'must be an object', CI_VERB);
+  const { projectRoot, graphDir, phaseDir, phase } = args;
+  const repo = args.repo === undefined ? null : args.repo;
+  const { root } = locate({ projectRoot, graphDir, phaseDir, phase, repo }, CI_VERB);
+  const maxAttempts = args.maxAttempts === undefined ? configuredAttempts(root) : args.maxAttempts;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw argumentError('maxAttempts', 'must be a positive integer', CI_VERB);
+  const given = isObject(deps) ? deps : {};
+  const readFailure = typeof given.readFailure === 'function' ? given.readFailure : (query) => ghFailure(query);
+  const signatures = failureSignature();
+  const { causeHolds, clearBase, readCauses, recordRepair } = signatures;
+  const graph = path.join(root, '.planning', 'graph');
+  const { graph: document } = readGraph(graph, CI_VERB);
+  const rows = architectureTarget.phaseRows(document, phase, repo);
+  const tickets = isObject(document.tickets) ? document.tickets : {};
+  const board = readBoard(graph);
+  const epic = epicOf(selectEpic(rows, board));
+  const epicKey = `epic-ci:${epic.pr}`;
+  const human = [];
+  const waiting = [];
+  const jobs = new Map();
+  const logFiles = new Map();
+  const epicCauses = new Set();
+  const open = (cause) => {
+    const last = cause.repair.tickets.at(-1);
+    if (last === undefined || !Object.hasOwn(tickets, last)) return false;
+    const row = boardRow(board, last);
+    return row === null || row.status !== 'merged';
+  };
+
+  if (epic.state === 'green' || epic.state === 'none') clearBase(graph, { head: null });
+  if (epic.state === 'running') waiting.push({ key: epicKey, reason: 'epic_checks_running' });
+  if (epic.state === 'unreadable') waiting.push({ key: epicKey, reason: 'epic_checks_unavailable' });
+  if (epic.state === 'red') {
+    clearBase(graph, { head: epic.head });
+    const standing = Object.entries(readCauses(graph))
+      .filter(([, cause]) => cause.base !== null && cause.base.head.toLowerCase() === epic.head && open(cause))
+      .map(([signature]) => signature);
+    for (const signature of standing) epicCauses.add(signature);
+    if (standing.length === 0) {
+      const read = readEpicFailure({ epic, repo, root, graph, readFailure, signatures });
+      if (read.human) {
+        human.push(read.human);
+      } else {
+        epicCauses.add(read.signature);
+        jobs.set(read.signature, read.job);
+        logFiles.set(read.signature, read.files);
+      }
+    }
+  }
+
+  const live = liveSiblings(causeHolds(graph, tickets), board);
+  const causes = Object.entries(readCauses(graph))
+    .filter(([signature]) => epicCauses.has(signature) || live.has(signature)).sort(bySignature);
+  const fixes = [];
+  for (const [signature, cause] of causes) {
+    const source = epicCauses.has(signature) ? 'epic-ci' : 'shared-cause';
+    if (open(cause)) {
+      waiting.push({ key: `${source}:${signature}`, reason: 'repair_in_flight' });
+    } else if (cause.repair.attempts >= maxAttempts) {
+      human.push(hold(source, signature, 'attempts_exhausted', `This failure was repaired ${cause.repair.attempts} times and is still reported, so a person has to look at it.`));
+    } else {
+      const { files } = normalizeFiles([cause.file, ...(logFiles.get(signature) || [])].filter((name) => name !== ''));
+      if (files.length === 0) {
+        human.push(hold(source, signature, 'no_file', 'The failure names no file this repository holds, so no repair ticket can say what to change.'));
+        continue;
+      }
+      const count = live.get(signature) || 0;
+      const reporter = source === 'epic-ci' ? 'The epic pull request reports' : `${count} ${count === 1 ? 'ticket reports' : 'tickets report'}`;
+      // @invariant: a repair title leads with its cause and attempt; a branch keeps only 40 slug characters.
+      fixes.push({
+        source,
+        id: signature,
+        title: `Repair CI ${signature.slice(0, 8)} attempt ${cause.repair.attempts + 1} in ${path.posix.basename(files[0])}`,
+        scope: scopeOf({ cause, job: jobs.has(signature) ? jobs.get(signature) : null, reporter }),
+        files,
+        depends_on: [],
+        decision: { touches: [], changes: 'none' },
+        signature,
+      });
+    }
+  }
+
+  const planned = fixes.length === 0
+    ? { admitted: [], human: [] }
+    : admit({
+      projectRoot, graphDir, phaseDir, phase, repo,
+      sources: {
+        epicCi: fixes.filter((fix) => fix.source === 'epic-ci'),
+        sharedCause: fixes.filter((fix) => fix.source === 'shared-cause'),
+      },
+    }, { readEpic: given.readEpic });
+  for (const entry of planned.admitted) {
+    const { signature } = fixes.find((fix) => `${fix.source}:${fix.id}` === entry.key);
+    try {
+      recordRepair(graph, { signature, ticket: entry.ticket });
+    } catch (error) {
+      throw new Error(`${CI_VERB}: ticket ${entry.ticket} was written but its repair could not be counted: ${error.message}`);
+    }
+  }
+  return {
+    schema: SCHEMA, phase, epic, admitted: planned.admitted, human: [...human, ...planned.human].sort(byKey), waiting: waiting.sort(byKey),
+  };
+}
+
+const USAGE = 'usage: phase-repair admit <phase-directory> --phase N --graph <graph-dir> --sources <file> [--repo owner/name]'
+  + ' [--pdf-review-report <file>] | phase-repair ci-causes <phase-directory> --phase N --graph <graph-dir> [--repo owner/name] [--max-attempts N]';
+
+function parseFlags(flags, { flags: allowed, required }) {
   const values = new Map();
   for (let index = 0; index < flags.length; index += 2) {
     const flag = flags[index];
     const value = flags[index + 1];
-    if (!CLI_FLAGS.includes(flag)) throw new ArgumentError(`unknown argument ${show(flag)}; ${USAGE}`);
+    if (!allowed.includes(flag)) throw new ArgumentError(`unknown argument ${show(flag)}; ${USAGE}`);
     if (values.has(flag)) throw new ArgumentError(`${flag} is given twice`);
     if (typeof value !== 'string' || value.startsWith('--')) throw new ArgumentError(`${flag} needs a value`);
     values.set(flag, value);
   }
-  for (const flag of ['--phase', '--graph', '--sources']) {
+  for (const flag of required) {
     if (!values.has(flag)) throw new ArgumentError(`${flag} is required; ${USAGE}`);
   }
   return values;
@@ -545,34 +895,58 @@ function readSourcesFile(file) {
   return parsed;
 }
 
+function readPdfReport(file) {
+  let text;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > PDF_REPORT_MAX_BYTES) throw new ArgumentError(`--pdf-review-report must be a regular file of at most ${PDF_REPORT_MAX_BYTES} bytes`);
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error instanceof ArgumentError) throw error;
+    throw new ArgumentError('--pdf-review-report cannot be read');
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ArgumentError('--pdf-review-report is not valid JSON');
+  }
+}
+
+function positiveInteger(flag, text) {
+  if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) throw new ArgumentError(`${flag} must be a positive integer`);
+  return Number(text);
+}
+
 function parseCommand(argv) {
-  if (!Array.isArray(argv) || argv[0] !== 'admit') throw new ArgumentError(`the first argument must be admit; ${USAGE}`);
+  const verb = Array.isArray(argv) ? argv[0] : undefined;
+  if (typeof verb !== 'string' || !Object.hasOwn(VERBS, verb)) throw new ArgumentError(`the first argument must be admit or ci-causes; ${USAGE}`);
   const [, phaseDir, ...flags] = argv;
   if (typeof phaseDir !== 'string' || phaseDir.startsWith('--')) throw new ArgumentError(`the phase directory is required; ${USAGE}`);
-  const values = parseFlags(flags);
-  if (!/^[1-9]\d*$/.test(values.get('--phase')) || !Number.isSafeInteger(Number(values.get('--phase')))) {
-    throw new ArgumentError('--phase must be a positive integer');
-  }
+  const values = parseFlags(flags, VERBS[verb]);
+  const phase = positiveInteger('--phase', values.get('--phase'));
   const graphDir = path.resolve(values.get('--graph'));
   if (path.basename(graphDir) !== 'graph' || path.basename(path.dirname(graphDir)) !== '.planning') {
     throw new ArgumentError('--graph must be the .planning/graph directory of the project');
   }
   const repo = values.has('--repo') ? values.get('--repo') : null;
   if (repo !== null && !REPO_PATTERN.test(repo)) throw new ArgumentError('--repo must be owner/name');
-  return {
-    projectRoot: path.dirname(path.dirname(graphDir)),
-    graphDir,
-    phaseDir: path.resolve(phaseDir),
-    phase: Number(values.get('--phase')),
-    repo,
-    sources: readSourcesFile(path.resolve(values.get('--sources'))),
-  };
+  const common = { projectRoot: path.dirname(path.dirname(graphDir)), graphDir, phaseDir: path.resolve(phaseDir), phase, repo };
+  if (verb === CI_VERB) {
+    return { verb, args: values.has('--max-attempts') ? { ...common, maxAttempts: positiveInteger('--max-attempts', values.get('--max-attempts')) } : common };
+  }
+  const sources = readSourcesFile(path.resolve(values.get('--sources')));
+  if (values.has('--pdf-review-report')) {
+    if (Object.hasOwn(sources, 'pdfReviewReport')) throw new ArgumentError('the pdf-review report is named both by --pdf-review-report and in --sources');
+    sources.pdfReviewReport = readPdfReport(path.resolve(values.get('--pdf-review-report')));
+  }
+  return { verb, args: { ...common, sources } };
 }
 
 function run(argv, io = {}) {
   const { stdout, stderr, deps } = io;
   try {
-    const result = admit(parseCommand(argv), deps);
+    const { verb, args } = parseCommand(argv);
+    const result = verb === CI_VERB ? ciCauses(args, deps) : admit(args, deps);
     stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
   } catch (error) {
@@ -582,8 +956,8 @@ function run(argv, io = {}) {
 }
 
 module.exports = {
-  SOURCES, REASONS, ADMIT_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
-  normalizeFiles, collect, adrLabels, classify, admit, run,
+  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, PDF_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  normalizeFiles, collect, adrLabels, classify, admit, ciFiles, ghFailure, ciCauses, run,
 };
 
 if (require.main === module) process.exitCode = run(process.argv.slice(2), { stdout: process.stdout, stderr: process.stderr });

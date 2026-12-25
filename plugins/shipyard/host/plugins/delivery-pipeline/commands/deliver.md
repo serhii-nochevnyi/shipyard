@@ -108,7 +108,11 @@ and summarize (Step 5).
 was opened): pick it up at Step 3 (did-work gate, then open the PR).
 
 Pass back only what the SESSION knows: `state-sync.cjs --parked T-04-01,T-05-07`
-for tickets parked this run. Anything you expect to still be true tomorrow is
+for tickets parked this run. A ticket that is only outside this run's scope is not
+parked; it is filtered, never parked, and listed in the summary. Pass the run's
+tickets as a scope, never as parked; every `state-sync.cjs` of an ordinary run takes
+`--scope "$RUN_TICKETS"`, because the flag belongs to the call and a call without
+it publishes a board that lists every ticket again. Anything you expect to still be true tomorrow is
 recorded, and the front reads it back itself:
 - `escalation-record.cjs mark <T> <reason...>` — this PR needs a human. Lifts when
   the PR moves (push, review answer, undraft) or on `clear`.
@@ -155,15 +159,34 @@ its own merge depends on. A single
 (high-risk approval, adr-outdated, merge) are parking "on a human": mark
 "awaiting human", continue, and tally at the end.
 
-## Reviews: shipyard and GitHub, never pdf-review without consent
+## Reviews: shipyard, and pdf-review once per epic pull request
 
-Never run pdf-review (`/pdf-review:run`, `$pdf-review…` or any pdf-review skill)
-without the user's explicit permission in this session. Every PR `publish`
-opens into its epic branch (`epic/<phase>`, or `feat/<slug>` in a target
-project) or onto the branch of a parent ticket in the same epic carries `pdf-review:skip`,
-which turns the pdf-review merge gate green without a review; a PR into the
-default branch gets no label. Review with shipyard's own roles (code-review,
-arch-review, integrator, review-fix) and your runtime's review tools.
+pdf-review (`/pdf-review:run`, `$pdf-review…` or any pdf-review skill) is run
+only as the step below. The user's standing permission covers that one run and
+nothing else. Every PR `publish` opens into its epic branch (`epic/<phase>`, or
+`feat/<slug>` in a target project) or onto the branch of a parent ticket in the
+same epic carries `pdf-review:skip`, which turns the pdf-review merge gate green
+without a review; a PR into the default branch gets no label. Review with
+shipyard's own roles (code-review, arch-review, integrator, review-fix) and your
+runtime's review tools.
+
+### pdf-review on the epic pull request (once)
+
+Where the loop makes the epic ready (Step 5, before `phase-code-review.cjs gate`),
+in this order:
+
+a. Start only after the code review, integration review and architecture review of the epic pull request pass on its current head and the epic checks are green.
+b. Run `phase-code-review.cjs pdf-review-owed <phase-directory> --phase <N> --pr <P> --worktree <epic worktree> --runtime <runtime> [--repo owner/name] [--graph "$GRAPH"]` and act on `state`: `not_applicable` and `done` go straight to ready; `unavailable_runtime`, `human` and `unknown` stop at the human with the `reason` named (`pdf_review_degraded`, `pdf_review_revmux_missing`, `pdf_review_tree_dirty`, `pdf_review_branch_not_at_head`, an unreadable pull request); `owed` continues.
+c. Check the preferences with `prefs.js get duo`, `prefs.js get viewer` and `prefs.js get lang` of the installed plugin; exit 3 means unset: name the missing key and stop at the human.
+d. From the epic worktree run the `pdf-review:run` skill once, opening no viewer and applying nothing inside the skill.
+e. Read `<run dir>/report.json`; the run is degraded unless `sources.expected` equals `sources.reported` (positive integers) and `sources.degraded` is `[]`.
+f. Write `decisions.json` with `{ id, decision, reason }` for every item of `findings`, `open_questions`, `pre_existing` and `immaterial`: a finding that is wrong against the code is `declined` with a one-sentence reason, a finding that is right is `no_action` with the reason `repaired separately`, every other item is `no_action`; publish the decisions at once.
+g. For a degraded run admit nothing and hand the epic to the human (the published result carries `Partial review —`).
+h. For each right finding write `{ source: 'pdf-review', id, fix_ticket: { title, scope, files, depends_on, decision } }` into a `sources.json` as `pdfReview` and run `phase-repair.cjs admit <phase-directory> --phase <N> --graph "$GRAPH" --sources sources.json --pdf-review-report <run dir>/report.json`; admitted tickets run through the ordinary rounds, human items go to the human.
+i. When the repair tickets are merged into the epic, the internal reviews run again on the repaired head and the epic is made ready; pdf-review is not run again.
+
+A red `pdf-review` check on the epic pull request means this review is owed,
+never a CI failure to repair.
 
 ## The PR sentinel (вартовий) — leave a guard, take the next work
 
@@ -640,7 +663,7 @@ each result. A refusal still holds the intent and completion.
    return from `/shipyard:deliver` and resume after a later Gate 2 passes), and with
    none route to `/shipyard:decompose`. NEVER construct tickets.json by hand,
    bypassing validate-graph.
-2. `state-sync.cjs --graph "$GRAPH"` (with `--epic-binding "$BINDING"` when bound) rebuilds delivery-state from GitHub (the local file
+2. `state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS"` (a bound run passes `--epic-binding "$BINDING"` instead and never `--scope`; before Step 1 has chosen a list, pass neither) rebuilds delivery-state from GitHub (the local file
    is a cache). It also publishes the native GSD read model via `gsd-sync.cjs`
    (honours `delivery_pipeline.gsd_sync: false`; otherwise a projection refusal is
    a delivery error).
@@ -686,6 +709,12 @@ each result. A refusal still holds the intent and completion.
   become ready once the chosen ones advance; after each state-sync pick up new
   ready tickets and execute them (Step 3). "Everything reachable" is the closure
   of the graph from roots to leaves — drive it to the fixpoint without re-asking.
+- **Run list.** Keep the run's tickets as a comma list in `RUN_TICKETS`: the chosen
+  tickets plus every ticket that depends on one of them, directly or through others,
+  recomputed from the graph before each `state-sync.cjs` so that the expandable scope
+  above is always inside it. A scope of "everything reachable" or "all ready" has no
+  list and passes no --scope; a run bound to an epic never passes it, because the
+  script refuses the pair.
 - A chosen blocked ticket → clarify AT THAT POINT. In epic-stacked "blocked" means
   the parent has no branch yet — usually adding the parent suffices. In
   direct-to-main it means the parent is not merged.
@@ -1037,8 +1066,19 @@ prints `0 agents` the project config does not parse: fix the file.
    parent), PR hygiene, the `pdf-review:skip` label (base is the ticket's epic or a
    same-epic parent's branch: listed, created if missing, before the push), `publish-gate.cjs`,
    `git push`, `gh pr create --draft` (with that label), the ledger entry. On a refusal:
-   - scope: a decision, never a retry — revert the stray edit and escalate, or
-     re-plan with the path declared;
+   - scope: a decision, never a retry — revert a stray edit. When the ticket
+     really needs a file its plan did not declare, record a small exception:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/scope-gate.cjs extend <T> --worktree <worktree> --base <state[T].base> --graph <project-root>/.planning/graph
+     ```
+
+     It accepts up to three exact files that no unfinished ticket owns and that are
+     not planning, lock or CI files, records them outside the plan so no digest
+     changes, and refuses with a reason per path. After it records, run the
+     ticket's attempt again, because only a new attempt reads the extension. When it
+     refuses, or a fourth file is needed, re-plan with the path declared or
+     escalate;
    - comment policy: `comment-policy.cjs clean <T> --worktree <worktree> --base
      <state[T].base> --json` previews, review the lines, `clean --apply --json`
      (full-line additions only), rerun the ticket Verification, amend the commit and
@@ -1178,8 +1218,10 @@ and `base_head` fields to the same pinned command. Resync if the live PR differs
 from the delivery board or cannot be verified. For
 `flake_candidate`, request a single rerun and record the observed red or green
 result with the host's signature and head. A red result needs a fresh locator
-from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
-request and uncertain publication as holds. Reconcile a pending signed
+from the new attempt. Treat `unknown_signature`, `already_observed`, `shared_cause`, a refused
+request and uncertain publication as holds. A `shared_cause` outcome means one
+repair already covers this failure: dispatch nothing, charge nothing and continue
+the front. Reconcile a pending signed
 publication through its candidate before dispatching again. When a verified
 no-source repair leaves its checked job red, use the same one-shot rerun
 procedure. An explicit `repair_result.status=escalate` follows the human path.
@@ -1208,7 +1250,7 @@ stops the repair decision.
 
 ```text
 loop:
-  a. state-sync.cjs → this PR's checks
+  a. state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS" → this PR's checks
      failing on Codex → follow Codex CI duty above.
      failing on Claude → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
        the right move. Never dispatch straight off a red check.
@@ -1216,11 +1258,22 @@ loop:
              | failure-signature.cjs compute --job <check name> --json
            → {signature, error_class, test_id, file}. It never fails (an
              unreadable log signs as `unknown`) and runs in the worktree.
+       a1b. failure-signature.cjs cause <T> --signature <sig> --head <head sha>
+             --file <file> --error-class <error_class> --json
+           → {shared, reason, with, file, repair}. It records this ticket's
+             observation; a failure that signs as unknown is never shared.
        a2. failure-signature.cjs verdict <T> --signature <sig> --head <head sha>
              --k <pipeline.plan_defect_signatures> --json
            → one of: first | progress | repeat | repeat_exhausted |
              flake_candidate | flake | plan_defect
        a3. branch on it. The last three do NOT dispatch a fixer:
+
+       shared — `shared: true`: one repair covers this failure (it already fails on
+         the base, or fails the same way on other tickets whose changes do not touch
+         the failing file). No fixer, do NOT CHARGE THE ATTEMPT, log nothing as an
+         attempt, and CONTINUE the front: the CI cause route opens the single repair
+         ticket, the board holds this ticket behind it, and the hold ends when that
+         ticket merges or this ticket's head changes.
 
        flake — already quarantined. No fixer and do NOT CHARGE THE ATTEMPT: log
          `log-event.cjs attempt … n=<next_n> outcome=flake signature=<sig>
@@ -1576,10 +1629,28 @@ onto the attempt event. Continue until each PR is green or parked, then recomput
 the front below.
 
 **Loop-back to the fixpoint (after each round/merge — mandatory).**
-1. `state-sync.cjs` — fresh state and board, with the native GSD projection from
+1. `state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS"` — fresh state and board, with the native GSD projection from
    the same snapshot. Then, as a SEPARATE act from the project directory, run the
    tracker projection ("Tracker projection — the acting half"): it is neither
    actionable nor a reason to block.
+   Once per round, after the refresh, run the CI cause route:
+
+   ```sh
+   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-repair.cjs ci-causes <phase-directory> --phase <N> --graph <project-root>/.planning/graph
+   ```
+
+   (add `--repo owner/name` for a foreign repository). It reads the epic pull
+   request's recorded checks and every recorded shared cause and opens at most one
+   repair ticket per cause, and no more than `max_attempts` for a cause. Show its
+   JSON. `admitted` tickets are ordinary new work for the next refresh; quote every
+   `human` entry in the summary as a blocker with its `reason`
+   (`attempts_exhausted`, `epic_ci_unreadable`, `unknown_signature`, `no_file`,
+   `files_outside_phase`, `epic_membership_fixed`); `waiting` needs nothing. The
+   repair ticket of a CI cause is the only ticket that may edit a lock file or CI
+   configuration the phase does not own. The epic pull request becomes ready only
+   with green checks (`epic-branch.sh ready` refuses failing, running, cancelled,
+   unreadable or unreported checks with `CI_UNVERIFIED`), so a red epic is never
+   readied by hand.
 2. For active delivery, select from the scoped front and keep the three-stage Jira contract. For legacy delivery, repeat the tracker eligibility pass for every pending/ready ticket in
    the expanded scope, especially tickets newly unblocked by the round. Take one
    issue read per pending candidate per loop-back round/generation, record
@@ -1602,6 +1673,10 @@ the front below.
    node "$SCRIPTS/ci-wait.cjs" --graph "$GRAPH" --epic-binding "$BINDING" --json
    node "$SCRIPTS/state-sync.cjs" --graph "$GRAPH" --epic-binding "$BINDING"
    ```
+
+   On an ordinary run the `state-sync.cjs` of that pair takes `--scope "$RUN_TICKETS"`
+   in place of `--epic-binding`, and `ci-wait.cjs` keeps the scope of the board it
+   reads, so it takes no flag.
 
    The active waiter keeps its checkpoint under the bound epic. The upgraded
    legacy waiter observes the bound phase. Route any retry through the exact
@@ -1646,10 +1721,14 @@ lists actionable work; where it does not, the rule is yours alone. Two consequen
 - **Do not treat a summary as an ending.** Post it if it helps, then keep going.
   Run `stop-gate.cjs` yourself — pipe it `{"session_id":"<this session id>"}` — to
   check whether stopping here is legitimate.
-- **If work must NOT be taken, park it — do not leave it listed.**
-  `escalation-record.cjs mark` when a human must decide, `drift-record.cjs mark`
-  when the plan predates what shipped. A parked item leaves the front; an ignored
-  one does not.
+- **Work outside this run is filtered, never parked.** A ticket outside the run's
+  scope is not a blocker: `state-sync.cjs --scope` leaves it out of the board the
+  stop gate reads and prints it on an `outside this run:` line, so do not
+  `escalation-record.cjs mark` it, do not pass it to `--parked`, and do not
+  `drift-record.cjs mark` it for being out of scope; list it in the summary. Work
+  that is in scope but must not be taken is parked: `escalation-record.cjs mark`
+  when a human must decide, `drift-record.cjs mark` when the plan predates what
+  shipped; a parked item leaves the front, an ignored one does not.
 
 The gate is deliberately narrow (one refusal per cascade round, capped by
 `SHIPYARD_STOP_GATE_MAX_BLOCKS`, silent over a ticket an agent holds, a phase
@@ -1712,6 +1791,10 @@ driving PRs hands the user a half-truth.
    `merged:` line, quote it) / **green, awaiting human** (checkpoint approval, an
    integration-branch merge) / **blockers** (park-blocked with a reason and what
    would unblock it) / **still moving** (anything the guard handed back mid-CI).
+   List the tickets outside the run's scope on one line, `Outside this run: <ids>`,
+   copying the ids from the `outside this run:` line `state-sync.cjs` printed, with no
+   reason beyond the scope; they are not blockers and are not counted in the four
+   buckets; omit the line when there are none.
    State explicitly that autonomous motion is exhausted and why each blocker
    remained. Fold in the guard's report verbatim where it is more specific than
    your own view (`sentinel.cjs report`). Add a metrics summary:
@@ -1800,11 +1883,11 @@ driving PRs hands the user a half-truth.
      epic while they run (Step 2a refresh) and push nothing, because either
      moves the head and re-owes all three; fix tickets are created once the
      three verdicts are sealed, not between them. A `needs-fix` final review
-     spends a round. `repair: tickets` (the first and second spent round) feeds
-     `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
-     --pr <integration-pr> --graph <project-root>/.planning/graph` into decompose
-     Step 4 and the next delivery loop together with the other two reviews' fix
-     tickets; in `report`, show them without injecting and continue.
+     spends a round. `repair: tickets` (the first and second spent round) means the
+     BLOCKER fixes of this review join the batch repair below; in `report` list
+     them with `phase-code-review.cjs fix-tickets <phase-directory> --phase <N>
+     --pr <integration-pr> --graph <project-root>/.planning/graph` instead,
+     admit nothing and continue.
      `repair: human` (the third or later spent round), `incomplete` and `limit`
      stop for the operator with the printed reason. The host names the reason:
      spent rounds, the ceiling of eight final reviews, two incomplete reviews of
@@ -1958,9 +2041,16 @@ driving PRs hands the user a half-truth.
      there is no validated artifact, project no result and create no fix tickets.
      Finish the last reads first: validation, the `gsd-sync.cjs` write and
      `--check` runs above when they execute in the epic worktree, and, for
-     `needs-fix`, copy the `fix-ticket` findings out of the validated artifact
-     with `role-artifact.cjs read`. Those findings come from the sealed evidence,
-     not the live file. Then clear exactly the role-owned live file:
+     `needs-fix`, read the `fix-ticket` findings from the sealed evidence, never
+     from the live file, into a findings file outside the repository (for
+     example under the system temporary directory), because the batch repair
+     below reads it and nothing commits it:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs read --role integrator --ticket <phase-subject> --worktree <worktree> --phase <phase> --base <default-branch> --boundary-store <receipt-store> --dispatch-id <dispatch-id> --ticket-set-file <ticket-set.json> --artifact <artifact-ref> --artifact-digest <artifact-digest> --findings-out <integrator-findings-file>
+     ```
+
+     Then clear exactly the role-owned live file:
 
      ```sh
      node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs prepare --worktree <epic-worktree> --role integrator --phase <phase-directory-name>
@@ -1989,9 +2079,9 @@ driving PRs hands the user a half-truth.
      re-owed code review after `needs-fix` in the next loop, and the review after
      an operator resolves a `human-review-required` stop or a refused launch.
    - Act on the integrator outcome only after restore:
-     `needs-fix` → hold its fix tickets until the phase architecture review of the
-     same head is sealed, then fix tickets as new plans in the same phase (their
-     base — the epic) → /shipyard:decompose Step 4 → the next /shipyard:deliver.
+     `needs-fix` → fix tickets as new plans in the same phase, admitted by the
+     batch repair below once the phase architecture review of the same head is
+     sealed; keep the findings file for it and create no ticket yet.
      `human-review-required` stops for the operator; a launch, seal or validation
      refusal parks the phase with its captured text verbatim. `passed` continues
      to the phase architecture review below, without removing the draft here.
@@ -2007,9 +2097,43 @@ driving PRs hands the user a half-truth.
 
      Add `--repo owner/name` to both commands for a foreign repository. The
      builder's hold-mode refusal and the verifier's exit are gates. Apply the
-     existing architecture verdict handling: only `conform` continues; faults
-     or refusal park with their reason. Any push re-owes the code review, the
-     integrator and the architecture review on the new head.
+     architecture verdict handling: `conform` continues to the batch repair
+     check below; a `violation` goes to the batch repair (read its findings the
+     way the integrator's were read, with its own `--artifact` and
+     `--artifact-digest` from the sealed result):
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/role-artifact.cjs read --role arch-review --ticket <phase-subject> --worktree <worktree> --phase <phase> --base <default-branch> --boundary-store <receipt-store> --dispatch-id <dispatch-id> --artifact <artifact-ref> --artifact-digest <artifact-digest> --findings-out <arch-findings-file>
+     ```
+
+     `adr-outdated`, faults and refusals
+     park with their reason, because a decision that no longer fits is the
+     operator's to change. Any push re-owes the code review, the integrator and
+     the architecture review on the new head.
+   - **Batch repair (once the code review, the integrator and the phase
+     architecture review of the head are sealed).** Run once for the head, from
+     the epic worktree:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-code-review.cjs repair <phase-directory> --phase <N> --pr <integration-pr> --graph <project-root>/.planning/graph --integrator-findings <integrator-findings-file> --arch-findings <arch-findings-file>
+     ```
+
+     Omit an option when that review reported no findings, and add `--repo
+     owner/name` for a foreign repository. The command admits every fix that
+     stays inside the phase's files and changes no recorded decision as a new
+     ticket of the same phase, runs the mechanical Gate 2 itself and admits
+     without a human approval. It prints one
+     JSON line: `admitted` lists the new tickets, `human` lists each fix it
+     returned with a `reason` and a `summary`, and `review` repeats the
+     code-review state. Show every `human` entry. When `admitted` is not empty,
+     run the next `/shipyard:deliver` loop for those tickets (the next
+     state-sync publishes the rows and they branch from the epic). When
+     `admitted` is empty and a `human` entry remains, stop for the operator. A
+     `reason` of `epic_membership_fixed` means an operator fixed the epic's
+     members, so the fix cannot join this run and the operator decides. In
+     `report` the command refuses, so list the fixes of all three reviews
+     without admitting them (the code review's with `fix-tickets`, the others
+     from their findings files) and continue.
    - Recheck the conform phase architecture verdict and a complete final code
      review of the confirmed aggregate PR and its reviewed head (a passing one in
      `hold` mode) with `phase-code-review.cjs gate <phase-directory> --phase <N>
