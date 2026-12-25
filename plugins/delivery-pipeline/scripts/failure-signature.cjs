@@ -759,7 +759,30 @@ function readTicketRows(graphDir) {
   } catch { return {}; }
 }
 
-function decideCause({ graphDir, signature, ticket }) {
+function readBoardRows(graphDir) {
+  const file = path.join(graphDir, 'delivery-state.json');
+  let stat;
+  try { stat = fs.statSync(file); } catch { return {}; }
+  if (!stat.isFile() || stat.size > CAUSE_ROWS_MAX_BYTES) return {};
+  try {
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {};
+  } catch { return {}; }
+}
+
+function parkedSet(graphDir, board, parked) {
+  const out = new Set();
+  const list = parked instanceof Set ? [...parked] : (Array.isArray(parked) ? parked : []);
+  for (const id of list) out.add(id);
+  const root = path.resolve(graphDir, '..', '..');
+  const { activeParks } = require('./escalation-record.cjs');
+  const { activeDrift } = require('./drift-record.cjs');
+  for (const id of Object.keys(activeParks(root, board) || {})) out.add(id);
+  for (const id of Object.keys(activeDrift(root) || {})) out.add(id);
+  return out;
+}
+
+function decideCause({ graphDir, signature, ticket, parked }) {
   if (!signature || isUnknownSignature(signature)) {
     return { shared: false, reason: 'unknown_signature', with: [], file: '', repair: null };
   }
@@ -771,7 +794,21 @@ function decideCause({ graphDir, signature, ticket }) {
     signature, file: cause.file, declared: declaredFiles(rows[ticket], ticket, graphDir),
     others: causeOthers(cause, ticket, rows, graphDir), base: cause.base !== null,
   });
-  return { ...got, file: cause.file, repair: cause.repair.tickets.at(-1) ?? null };
+  const repair = cause.repair.tickets.at(-1) ?? null;
+  if (got.shared) {
+    const { repairIsLive } = require('./parent-moving.cjs');
+    const board = readBoardRows(graphDir);
+    const live = repairIsLive(repair, {
+      self: ticket, tickets: rows, state: board, parked: parkedSet(graphDir, board, parked),
+    });
+    if (!live) return { shared: false, reason: 'no_live_repair', with: [], file: cause.file, repair };
+  }
+  return { ...got, file: cause.file, repair };
+}
+
+function parkedFlag(flags) {
+  return typeof flags.parked === 'string'
+    ? flags.parked.split(',').map((x) => x.trim()).filter(Boolean) : [];
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -780,7 +817,7 @@ function decideCause({ graphDir, signature, ticket }) {
 // `--key value` parser eats the token after `--json` and silently loses a
 // positional argument.
 const VALUE_FLAGS = new Set(['--log', '--job', '--signature', '--head', '--outcome', '--k',
-  '--file', '--error-class', '--base-pr', '--base-head']);
+  '--file', '--error-class', '--base-pr', '--base-head', '--parked']);
 
 function parseArgs(args) {
   const flags = {};
@@ -847,7 +884,7 @@ if (require.main === module) {
   }
 
   if (cmd === 'verdict') {
-    if (!ticket) usage('usage: failure-signature.cjs verdict <ticket> --signature <sig> --head <sha> [--k <n>] [--json]');
+    if (!ticket) usage('usage: failure-signature.cjs verdict <ticket> --signature <sig> --head <sha> [--k <n>] [--parked T,T] [--json]');
     if (!flags.signature) usage('verdict needs --signature <sig> — compute it first');
     if (!flags.head) usage('verdict needs --head <sha>: "same failure, unchanged tree" is the flake test');
     const k = Number(flags.k);
@@ -873,7 +910,7 @@ if (require.main === module) {
     }
     let sharedCause = { shared: false, reason: 'record_unreadable', with: [], file: '', repair: null };
     try {
-      sharedCause = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket });
+      sharedCause = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket, parked: parkedFlag(flags) });
     } catch (e) {
       process.stderr.write(`failure-signature: ${e.message}\n`);
     }
@@ -920,7 +957,7 @@ if (require.main === module) {
   }
 
   if (cmd === 'cause') {
-    if (!ticket) usage('usage: failure-signature.cjs cause <ticket> --signature <sig> --head <sha> [--file <path>] [--error-class <word>] [--base-pr <n> --base-head <sha>] [--json]');
+    if (!ticket) usage('usage: failure-signature.cjs cause <ticket> --signature <sig> --head <sha> [--file <path>] [--error-class <word>] [--base-pr <n> --base-head <sha>] [--parked T,T] [--json]');
     if (!flags.signature) usage('cause needs --signature <sig>');
     if (!flags.head) usage('cause needs --head <sha>');
     const hasPr = flags['base-pr'] !== undefined;
@@ -943,7 +980,7 @@ if (require.main === module) {
           base,
         });
       }
-      const got = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket });
+      const got = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket, parked: parkedFlag(flags) });
       const out = { ticket, signature: flags.signature, shared: got.shared, reason: got.reason,
         with: got.with, file: got.file, repair: got.repair };
       console.log(flags.json ? JSON.stringify(out) : (got.shared ? 'shared' : 'single'));

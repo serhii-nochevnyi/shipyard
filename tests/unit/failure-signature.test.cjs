@@ -992,6 +992,7 @@ const goodCause = (over = {}) => ({
   tickets: { 'T-1-1': { head: HEAD, at: '2026-01-01T00:00:00.000Z' } },
   repair: { attempts: 0, tickets: [] }, ...over,
 });
+const writeBoard = (graph, rows) => fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify(rows));
 function projectWith(rows) {
   const s = scratch();
   fs.writeFileSync(path.join(s.graph, 'tickets.json'), JSON.stringify({ tickets: rows }));
@@ -1132,9 +1133,11 @@ test('causeHolds: base holds everyone recorded, empty repair is null, latest win
 });
 
 test('decideCause: sibling, scope extension, base, missing cause, corrupt record', () => {
-  const rows = { 'T-1-1': { files: ['docs/b.md'] }, 'T-1-2': { files: ['docs/a.md'] } };
+  const rows = { 'T-1-1': { files: ['docs/b.md'] }, 'T-1-2': { files: ['docs/a.md'] }, 'T-1-9': { files: ['x'] } };
   const { graph } = projectWith(rows);
-  writeCauses(graph, { [SIG]: goodCause({ tickets: {
+  writeBoard(graph, { 'T-1-9': { status: 'pr-open' } });
+  const live = { repair: { attempts: 1, tickets: ['T-1-9'] } };
+  writeCauses(graph, { [SIG]: goodCause({ ...live, tickets: {
     'T-1-1': { head: HEAD, at: at(1) }, 'T-1-2': { head: HEAD, at: at(1) } } }) });
   const d = M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' });
   assert.equal(d.reason, 'siblings');
@@ -1142,11 +1145,67 @@ test('decideCause: sibling, scope extension, base, missing cause, corrupt record
   require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'graph-dir.cjs'))
     .addScopeExtension(graph, 'T-1-2', ['src/a.js']);
   assert.equal(M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }).reason, 'single');
-  writeCauses(graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD } }) });
+  writeCauses(graph, { [SIG]: goodCause({ ...live, base: { pr: 7, head: HEAD } }) });
   assert.equal(M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }).reason, 'base');
   assert.equal(M.decideCause({ graphDir: graph, signature: SIG2, ticket: 'T-1-1' }).reason, 'single');
   fs.writeFileSync(causeFile(graph), 'garbage');
   assert.throws(() => M.decideCause({ graphDir: graph, signature: SIG, ticket: 'T-1-1' }), /ci-causes\.json/);
+});
+
+function liveFixture() {
+  const s = projectWith({ A: { files: ['docs/a.md'] }, R: { files: ['x'] } });
+  writeBoard(s.graph, { R: { status: 'pr-open' } });
+  writeCauses(s.graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD },
+    tickets: { A: { head: HEAD, at: at(1) } }, repair: { attempts: 1, tickets: ['R'] } }) });
+  return s;
+}
+const decideA = (graph, parked) => M.decideCause({ graphDir: graph, signature: SIG, ticket: 'A', parked });
+
+test('decideCause: shared only while the named repair is live', () => {
+  let { graph } = liveFixture();
+  assert.equal(decideA(graph).shared, true);
+  assert.equal(decideA(graph, ['Z']).shared, true);
+  for (const parked of [['R'], new Set(['R'])]) assert.equal(decideA(graph, parked).reason, 'no_live_repair');
+  writeBoard(graph, { R: { status: 'merged' } });
+  assert.equal(decideA(graph).reason, 'no_live_repair');
+  writeBoard(graph, {});
+  assert.equal(decideA(graph).reason, 'no_live_repair');
+  writeBoard(graph, { R: { status: 'pr-open' } });
+  fs.writeFileSync(path.join(graph, 'escalations.json'), JSON.stringify({ tickets: { R: { reason: 'needs a human' } } }));
+  assert.equal(decideA(graph).reason, 'no_live_repair');
+  fs.rmSync(path.join(graph, 'escalations.json'));
+  assert.equal(decideA(graph).shared, true);
+  ({ graph } = liveFixture());
+  writeCauses(graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD }, tickets: { A: { head: HEAD, at: at(1) } } }) });
+  const none = decideA(graph);
+  assert.deepEqual([none.shared, none.reason, none.repair, none.with], [false, 'no_live_repair', null, []]);
+  writeCauses(graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD }, tickets: { A: { head: HEAD, at: at(1) } },
+    repair: { attempts: 1, tickets: ['Q'] } }) });
+  assert.equal(decideA(graph).repair, 'Q');
+  assert.equal(decideA(graph).shared, false);
+  writeCauses(graph, { [SIG]: goodCause({ base: { pr: 7, head: HEAD }, tickets: { A: { head: HEAD, at: at(1) } },
+    repair: { attempts: 1, tickets: ['A'] } }) });
+  assert.equal(decideA(graph).shared, false);
+});
+
+test('decideCause: an unreadable board never holds and never throws', () => {
+  const { graph } = liveFixture();
+  const board = path.join(graph, 'delivery-state.json');
+  for (const body of ['', 'not json', '[]', ' '.repeat(M.CAUSE_ROWS_MAX_BYTES + 1)]) {
+    fs.writeFileSync(board, body);
+    assert.equal(decideA(graph).reason, 'no_live_repair');
+  }
+  fs.rmSync(board);
+  assert.equal(decideA(graph).reason, 'no_live_repair');
+});
+
+test('cause CLI --parked flips a live shared answer', () => {
+  const { project, graph } = liveFixture();
+  const go = (extra) => JSON.parse(run(['cause', 'A', '--signature', SIG, '--head', HEAD, '--graph', graph, '--json', ...extra],
+    { cwd: project }).stdout);
+  assert.equal(go([]).shared, true);
+  assert.equal(go(['--parked', 'R']).reason, 'no_live_repair');
+  assert.equal(run(['cause', 'A', '--signature', SIG, '--head', HEAD, '--graph', graph, '--parked'], { cwd: project }).status, 2);
 });
 
 test('cause CLI: records and decides, never touches the journal or the verdict', () => {
@@ -1180,7 +1239,13 @@ test('verdict --json carries shared_cause: single, base, unknown signature, unre
   assert.deepEqual(verdict(project, args(SIG)).shared_cause, single);
   M.recordCause(graph, { signature: SIG, ticket: null, head: HEAD, file: 'src/a.js', base: { pr: 9, head: HEAD2 } });
   assert.deepEqual(verdict(project, args(SIG)).shared_cause,
-    { shared: true, reason: 'base', with: [], file: 'src/a.js', repair: null });
+    { shared: false, reason: 'no_live_repair', with: [], file: 'src/a.js', repair: null });
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: { 'T-20-01': { phase: '20' }, 'T-20-09': { phase: '20' } } }));
+  writeBoard(graph, { 'T-20-09': { status: 'pr-open' } });
+  M.recordRepair(graph, { signature: SIG, ticket: 'T-20-09' });
+  assert.deepEqual(verdict(project, args(SIG)).shared_cause,
+    { shared: true, reason: 'base', with: [], file: 'src/a.js', repair: 'T-20-09' });
+  assert.equal(verdict(project, [...args(SIG), '--parked', 'T-20-09']).shared_cause.reason, 'no_live_repair');
   assert.equal(verdict(project, args('unknown-0123456789abcdef')).shared_cause.reason, 'unknown_signature');
   fs.writeFileSync(causeFile(graph), '{');
   const r = run(['verdict', 'T-20-01', ...args(SIG), '--json'], { cwd: project });
