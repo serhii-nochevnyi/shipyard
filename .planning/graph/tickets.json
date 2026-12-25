@@ -4410,7 +4410,7 @@
       "cross_phase_deps": [],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": true,
+      "missing_paths": false,
       "files": [
         ".planning/phases/35-gsd-and-shipyard-workflow-loop/35-03-PLAN.md",
         ".planning/PROJECT.md",
@@ -12255,7 +12255,8 @@
         "tests/unit/epic-restart.test.cjs",
         "tests/unit/phase57-installed-epic.test.cjs",
         "tests/unit/run-controller.test.cjs",
-        "tests/unit/base-merge.test.cjs"
+        "tests/unit/base-merge.test.cjs",
+        "tests/unit/independent-epic-pilot.test.cjs"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12295,7 +12296,9 @@
         "plugins/delivery-pipeline/scripts/codex-code-review-context.cjs",
         "tests/unit/deliver-dispatch.test.cjs",
         "tests/unit/claude-role-host.test.cjs",
-        "tests/unit/codex-code-review-context.test.cjs"
+        "tests/unit/codex-code-review-context.test.cjs",
+        "tests/unit/codex-runtime-host.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
       ],
       "risk": "low",
       "type": "implementation",
@@ -12368,7 +12371,11 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/code-review-core.cjs",
-        "tests/unit/code-review-core.test.cjs"
+        "tests/unit/code-review-core.test.cjs",
+        "tests/unit/phase-code-review.test.cjs",
+        "tests/unit/phase-code-review-publish.test.cjs",
+        "tests/unit/codex-code-review-context.test.cjs",
+        "tests/unit/claude-role-host.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",
@@ -12379,44 +12386,6 @@
       "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
       "primary_parent": "T-58-09",
       "pr_base": "ticket/T-58-09-seal-a-review-slot-on-each-code-review-v",
-      "jira": null
-    },
-    "T-58-11": {
-      "title": "Classify a Claude code review as a final or a portion and seal its slot",
-      "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-11-PLAN.md",
-      "phase": "58",
-      "repo": null,
-      "wave": 6,
-      "declared_depends_on": [
-        "T-58-10",
-        "T-58-07",
-        "T-58-02"
-      ],
-      "depends_on": [
-        "T-58-10",
-        "T-58-07",
-        "T-58-02"
-      ],
-      "dependency_mode": "legacy",
-      "dependency_epoch": null,
-      "cross_phase_deps": [],
-      "cross_repo_deps": [],
-      "unreachable_paths": false,
-      "missing_paths": true,
-      "files": [
-        "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
-        "tests/unit/claude-role-host.test.cjs",
-        "tests/unit/portion-review-spike-claude.test.cjs"
-      ],
-      "risk": "high",
-      "type": "implementation",
-      "human_checkpoint": true,
-      "checkpoint": "merge",
-      "preauthorized": true,
-      "branch": "ticket/T-58-11-classify-a-claude-code-review-as-a-final",
-      "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
-      "primary_parent": "T-58-10",
-      "pr_base": "ticket/T-58-10-count-only-a-final-needs-fix-review-agai",
       "jira": null
     },
     "T-58-12": {
@@ -12457,17 +12426,62 @@
       "pr_base": "ticket/T-58-10-count-only-a-final-needs-fix-review-agai",
       "jira": null
     },
+    "T-58-11": {
+      "title": "Classify a Claude code review as a final or a portion and seal its slot",
+      "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-11-PLAN.md",
+      "phase": "58",
+      "repo": null,
+      "wave": 7,
+      "declared_depends_on": [
+        "T-58-10",
+        "T-58-07",
+        "T-58-02",
+        "T-58-12"
+      ],
+      "depends_on": [
+        "T-58-10",
+        "T-58-07",
+        "T-58-02",
+        "T-58-12"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
+        "tests/unit/claude-role-host.test.cjs",
+        "tests/unit/codex-code-review-context.test.cjs",
+        "tests/unit/portion-review-spike-claude.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": true,
+      "branch": "ticket/T-58-11-classify-a-claude-code-review-as-a-final",
+      "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
+      "primary_parent": "T-58-12",
+      "pr_base": "ticket/T-58-12-classify-a-codex-code-review-as-a-final",
+      "jira": null
+    },
     "T-58-13": {
       "title": "Report review status, repair and extension by spent rounds",
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-13-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 6,
+      "wave": 8,
       "declared_depends_on": [
-        "T-58-10"
+        "T-58-10",
+        "T-58-11",
+        "T-58-12"
       ],
       "depends_on": [
-        "T-58-10"
+        "T-58-10",
+        "T-58-11",
+        "T-58-12"
       ],
       "dependency_mode": "legacy",
       "dependency_epoch": null,
@@ -12478,7 +12492,9 @@
       "files": [
         "plugins/delivery-pipeline/scripts/phase-code-review.cjs",
         "tests/unit/phase-code-review.test.cjs",
-        "tests/unit/phase-code-review-publish.test.cjs"
+        "tests/unit/phase-code-review-publish.test.cjs",
+        "tests/unit/codex-code-review-context.test.cjs",
+        "tests/unit/role-artifact.test.cjs"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12487,8 +12503,8 @@
       "preauthorized": false,
       "branch": "ticket/T-58-13-report-review-status-repair-and-extensio",
       "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
-      "primary_parent": "T-58-10",
-      "pr_base": "ticket/T-58-10-count-only-a-final-needs-fix-review-agai",
+      "primary_parent": "T-58-11",
+      "pr_base": "ticket/T-58-11-classify-a-claude-code-review-as-a-final",
       "jira": null
     },
     "T-58-14": {
@@ -12496,7 +12512,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-14-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 7,
+      "wave": 9,
       "declared_depends_on": [
         "T-58-13",
         "T-58-07",
@@ -12517,7 +12533,10 @@
         "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
         "tests/unit/deliver-dispatch.test.cjs",
         "tests/unit/phase-code-review.test.cjs",
-        "tests/unit/deliver-builders-contract.test.cjs"
+        "tests/unit/deliver-builders-contract.test.cjs",
+        "tests/unit/subject-contract.test.cjs",
+        "tests/unit/codex-arch-review-context.test.cjs",
+        "tests/unit/architecture-target.test.cjs"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12535,7 +12554,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-15-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 8,
+      "wave": 10,
       "declared_depends_on": [
         "T-58-14"
       ],
@@ -12550,7 +12569,8 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/phase-code-review.cjs",
-        "tests/unit/phase-code-review.test.cjs"
+        "tests/unit/phase-code-review.test.cjs",
+        "tests/unit/trailer.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",
@@ -12591,7 +12611,10 @@
         "tests/unit/sentinel.test.cjs",
         "tests/unit/reviewers.test.cjs",
         "tests/unit/claude-delivery-host.test.cjs",
-        "tests/unit/run-controller.test.cjs"
+        "tests/unit/run-controller.test.cjs",
+        "tests/unit/epic-restart.test.cjs",
+        "plugins/delivery-pipeline/commands/deliver.md",
+        "plugins/delivery-pipeline/references/pr-sentinel.md"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12636,7 +12659,8 @@
         "plugins/delivery-pipeline/scripts/auto-route.cjs",
         "plugins/delivery-pipeline/workflows/fix-round.mjs",
         "tests/unit/auto-route.test.cjs",
-        "tests/unit/reviewer-bot-text.test.cjs"
+        "tests/unit/reviewer-bot-text.test.cjs",
+        "tests/unit/repair-artifacts.test.cjs"
       ],
       "risk": "low",
       "type": "implementation",
@@ -12689,7 +12713,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-20-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 8,
+      "wave": 10,
       "declared_depends_on": [
         "T-58-14"
       ],
@@ -12704,7 +12728,8 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
-        "tests/unit/deliver-dispatch.test.cjs"
+        "tests/unit/deliver-dispatch.test.cjs",
+        "tests/smoke/worktree-smoke.sh"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12722,7 +12747,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-21-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 9,
+      "wave": 11,
       "declared_depends_on": [
         "T-58-20",
         "T-58-15"
@@ -12757,7 +12782,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-22-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 9,
+      "wave": 11,
       "declared_depends_on": [
         "T-58-15",
         "T-58-02"
@@ -12794,7 +12819,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-23-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 10,
+      "wave": 12,
       "declared_depends_on": [
         "T-58-18",
         "T-58-22",
@@ -12869,7 +12894,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-25-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 10,
+      "wave": 12,
       "declared_depends_on": [
         "T-58-22",
         "T-58-11"
@@ -12909,7 +12934,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-26-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 11,
+      "wave": 13,
       "declared_depends_on": [
         "T-58-25"
       ],
@@ -12942,14 +12967,16 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-27-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 11,
+      "wave": 14,
       "declared_depends_on": [
         "T-58-25",
-        "T-58-24"
+        "T-58-24",
+        "T-58-26"
       ],
       "depends_on": [
         "T-58-25",
-        "T-58-24"
+        "T-58-24",
+        "T-58-26"
       ],
       "dependency_mode": "legacy",
       "dependency_epoch": null,
@@ -12959,7 +12986,9 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
-        "tests/unit/claude-role-host.test.cjs"
+        "tests/unit/claude-role-host.test.cjs",
+        "plugins/delivery-pipeline/scripts/role-artifact.cjs",
+        "tests/unit/judgment-artifacts.test.cjs"
       ],
       "risk": "medium",
       "type": "implementation",
@@ -12968,8 +12997,8 @@
       "preauthorized": false,
       "branch": "ticket/T-58-27-give-the-claude-code-review-the-text-of",
       "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
-      "primary_parent": "T-58-25",
-      "pr_base": "ticket/T-58-25-seal-the-adr-decisions-a-proposed-fix-to",
+      "primary_parent": "T-58-26",
+      "pr_base": "ticket/T-58-26-let-an-architecture-violation-carry-a-pr",
       "jira": null
     },
     "T-58-28": {
@@ -12977,7 +13006,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-28-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 12,
+      "wave": 15,
       "declared_depends_on": [
         "T-58-12",
         "T-58-27"
@@ -13012,7 +13041,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-29-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 12,
+      "wave": 14,
       "declared_depends_on": [
         "T-58-23",
         "T-58-19",
@@ -13051,7 +13080,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-30-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 11,
+      "wave": 13,
       "declared_depends_on": [
         "T-58-25",
         "T-58-24"
@@ -13087,7 +13116,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-31-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 12,
+      "wave": 14,
       "declared_depends_on": [
         "T-58-30"
       ],
@@ -13121,7 +13150,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-32-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 13,
+      "wave": 15,
       "declared_depends_on": [
         "T-58-31",
         "T-58-22",
@@ -13158,7 +13187,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-33-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 14,
+      "wave": 16,
       "declared_depends_on": [
         "T-58-32",
         "T-58-23"
@@ -13290,7 +13319,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-46-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 12,
+      "wave": 14,
       "declared_depends_on": [
         "T-58-05",
         "T-58-30"
@@ -13524,7 +13553,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-36-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 10,
+      "wave": 12,
       "declared_depends_on": [
         "T-58-35",
         "T-58-21",
@@ -13567,7 +13596,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-38-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 11,
+      "wave": 13,
       "declared_depends_on": [
         "T-58-37",
         "T-58-36"
@@ -13606,7 +13635,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-41-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 11,
+      "wave": 13,
       "declared_depends_on": [
         "T-58-36",
         "T-58-40"
@@ -13623,7 +13652,8 @@
       "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
-        "tests/unit/deliver-dispatch.test.cjs"
+        "tests/unit/deliver-dispatch.test.cjs",
+        "tests/unit/phase-code-review-publish.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",
@@ -13641,7 +13671,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-42-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 13,
+      "wave": 15,
       "declared_depends_on": [
         "T-58-38",
         "T-58-31"
@@ -13678,7 +13708,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-43-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 14,
+      "wave": 16,
       "declared_depends_on": [
         "T-58-42",
         "T-58-40"
@@ -13695,7 +13725,8 @@
       "missing_paths": true,
       "files": [
         "plugins/delivery-pipeline/scripts/phase-repair.cjs",
-        "tests/unit/phase-repair.test.cjs"
+        "tests/unit/phase-repair.test.cjs",
+        "tests/unit/phase-code-review-publish.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",
@@ -13713,7 +13744,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-52-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 14,
+      "wave": 16,
       "declared_depends_on": [
         "T-58-32",
         "T-58-41",
@@ -13754,7 +13785,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-53-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 15,
+      "wave": 17,
       "declared_depends_on": [
         "T-58-43"
       ],
@@ -13787,7 +13818,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-55-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 14,
+      "wave": 16,
       "declared_depends_on": [
         "T-58-42",
         "T-58-27",
@@ -13820,6 +13851,8 @@
         "plugins/delivery-pipeline/workflows/executors.mjs",
         "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
         "plugins/delivery-pipeline/scripts/dispatch-boundary.cjs",
+        "plugins/delivery-pipeline/scripts/sentinel.cjs",
+        "plugins/delivery-pipeline/scripts/state-sync.cjs",
         "tests/unit/reviewer-bot-text.test.cjs",
         "tests/unit/claude-role-host.test.cjs"
       ],
@@ -13881,7 +13914,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-45-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 15,
+      "wave": 17,
       "declared_depends_on": [
         "T-58-33",
         "T-58-43",
@@ -13922,7 +13955,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-54-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 16,
+      "wave": 18,
       "declared_depends_on": [
         "T-58-52",
         "T-58-53",
@@ -13967,7 +14000,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-47-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 17,
+      "wave": 19,
       "declared_depends_on": [
         "T-58-45",
         "T-58-44",
@@ -14017,7 +14050,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-48-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 18,
+      "wave": 20,
       "declared_depends_on": [
         "T-58-47"
       ],
@@ -14049,7 +14082,7 @@
       "plan": ".planning/phases/58-cover-every-epic-with-review-and-repair-it-unattended/58-49-PLAN.md",
       "phase": "58",
       "repo": null,
-      "wave": 19,
+      "wave": 21,
       "declared_depends_on": [
         "T-58-48"
       ],
@@ -14071,7 +14104,7 @@
       "type": "implementation",
       "human_checkpoint": true,
       "checkpoint": "merge",
-      "preauthorized": false,
+      "preauthorized": true,
       "branch": "ticket/T-58-49-record-dispatch-receipts-for-each-change",
       "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
       "primary_parent": "T-58-48",
