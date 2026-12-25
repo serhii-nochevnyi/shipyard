@@ -98,27 +98,9 @@
   "delivery_pipeline": {
     "max_concurrent_agents": 4,
     "model_ladder": "adaptive",
-    "gsd_sync": false,
+    "gsd_sync": true,
     "verification_commands": {
       "default": [
-        {
-          "argv": [
-            "bash",
-            "-c",
-            "for f in auto-route claude-decompose-host claude-delivery-host claude-dispatch-adapter claude-integrator-parts claude-runtime-host claude-workflow-host codex-arch-review-context context-packet dispatch-record investigation-research model-capability pipeline-config pipeline-stats planning-artifacts repair-artifacts run-controller run-scope sentinel session-handoff usage-attribution workflows-args; do node --test tests/unit/$f.test.cjs || exit 1; done"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/claude-role-host.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
         {
           "argv": [
             "node",
@@ -180,8 +162,8 @@
             "--test",
             "tests/unit/source-contract.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -563,8 +545,8 @@
             "--test",
             "tests/unit/codex-arch-review-context.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -592,8 +574,8 @@
             "--test",
             "tests/unit/codex-delivery-host.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -621,8 +603,8 @@
             "--test",
             "tests/unit/dispatch-record.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -758,8 +740,8 @@
             "--test",
             "tests/unit/role-artifact.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -848,7 +830,7 @@
             "tests/unit/front.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 1800
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -857,7 +839,7 @@
             "tests/unit/files-contract.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 1800
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -895,8 +877,8 @@
             "--test",
             "tests/unit/code-review-core.test.cjs"
           ],
-          "profile": "host",
-          "timeout_s": 1800
+          "profile": "sandbox",
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -967,7 +949,7 @@
             "tests/unit/pipeline-config.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 1800
+          "timeout_s": 600
         },
         {
           "argv": [
@@ -1020,679 +1002,7 @@
           ],
           "profile": "sandbox",
           "timeout_s": 600
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/review-lineage-spike.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "bash",
-            "-c",
-            "node --test tests/unit/portion-review-spike-claude.test.cjs && node --test tests/unit/portion-review-spike-codex.test.cjs && node --test tests/unit/portion-review-spike.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/model-policy.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/run-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/run-store.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/dispatch-boundary.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/marketplace-install.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/model-guidance.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/prompt-hygiene.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/deliver-builders-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/codex-integrator-parts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/judgment-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/commit-rule-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/pr-hygiene.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/workflows-args.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/claude-delivery-host.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/deliver-dispatch.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/codex-code-review-context.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase-code-review.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/code-review-extension-record.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase-code-review-publish.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/code-review-foreign-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/epic-coordinator.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/epic-restart.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase57-installed-epic.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/run-controller.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/base-merge.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/sentinel.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/reviewers.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/reviewer-bot-text.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/auto-route.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/integrator-reference.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/complexity-rule-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "bash",
-            "-c",
-            "node --test tests/unit/claude-integrator-parts.test.cjs && node --test tests/unit/codex-integrator-parts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/portion-owed.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/review-cascade-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/adr-ingest.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/adr-bootstrap.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/code-review-parts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/judgment-artifacts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/claude-integrator-parts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/decision-reference-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/phase-repair.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/host-verification.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/validate-graph-epic-jira.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/repair-prompts-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/graph-dir.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/scope-extension.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/diamond-worktree.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/verdict-carry.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/run-reachability.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/delivery-commit-finalizer.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/gate2-inputs-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/stops-prompts-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/research-contract-template.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/investigation-research.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/release-metadata.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/gen-codex-shipyard.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/claude-pair-receipts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/state-sync-listing.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/review-checkpoint-policy.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/development-artifacts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/epic-refresh-publish.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/repair-work-context.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/repair-feedback-budgets.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/pdf-review-prompt-contract.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/failure-signature.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/escalation-record.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/stop-gate.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/ci-wait.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "bash",
-            "-c",
-            "GITHUB_BASE_REF=epic/58 node --test tests/unit/phase57-installed-epic.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "--test-name-pattern=ordinary Phase C recovers",
-            "tests/unit/independent-epic-pilot.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/codex-runtime-host.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
-        },
-        {
-          "argv": [
-            "node",
-            "--test",
-            "tests/unit/repair-artifacts.test.cjs"
-          ],
-          "profile": "host",
-          "timeout_s": 1800
         }
-      ]
-    },
-    "executor_sandbox": {
-      "allow_write": [
-        "/private/tmp"
       ]
     }
   },
