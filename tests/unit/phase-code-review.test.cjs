@@ -1648,3 +1648,273 @@ for (const jira of shapes) test('REQ-245 repair CLI rejects bad finding files: '
     assert.equal(run(['--arch-findings']).status, 2);
   } finally { f.cleanup(); fs.rmSync(temporary, { recursive: true, force: true }); }
 });
+
+const PDF_HEAD = 'a'.repeat(40), PDF_OLD_HEAD = 'b'.repeat(40);
+const pdfComplete = '<!-- pdf-review:result -->\n## PDF review\nNo blocking findings.';
+const pdfOlder = '<!-- crit-review:result -->\n## Review\nNo blocking findings.';
+const pdfPartial = '<!-- pdf-review:result -->\nPartial review — 2 of 5 sections were read.';
+
+function pdfFixture({ configured = true, view = {}, raw = null, ghError = null, dirty = false, worktreeHead = PDF_HEAD, revmux = true, link = false } = {}) {
+  const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-')));
+  const bin = path.join(top, 'bin');
+  fs.mkdirSync(bin);
+  if (revmux) fs.writeFileSync(path.join(bin, 'revmux'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  if (configured) {
+    fs.mkdirSync(path.join(top, '.revmux'));
+    const file = path.join(top, '.revmux', 'pdf-review.json');
+    if (link) { fs.writeFileSync(path.join(top, 'target.json'), '{}'); fs.symlinkSync(path.join(top, 'target.json'), file); }
+    else fs.writeFileSync(file, '{}');
+  }
+  const calls = [];
+  const body = raw ?? { state: 'OPEN', headRefOid: PDF_HEAD, labels: [], comments: [], ...view };
+  const exec = (file, args, opts = {}) => {
+    calls.push({ file, args, cwd: opts.cwd });
+    if (file === 'git' && args.includes('--show-toplevel')) return top + '\n';
+    if (file === 'git' && args.includes('status')) return dirty ? ' M tracked.txt\n' : '';
+    if (file === 'git' && args.includes('rev-parse')) return worktreeHead + '\n';
+    if (file === 'gh') {
+      if (ghError) throw new Error(ghError);
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    }
+    throw new Error('unexpected ' + file + ' ' + args.join(' '));
+  };
+  const run = (extra = {}, options = {}) => flow.pdfReviewOwed({ worktree: top, repo: 'acme/demo', pr: 52, ...extra },
+    { execFileSync: exec, env: { PATH: bin }, ...options });
+  return { top, calls, run, ghCalls: () => calls.filter(call => call.file === 'gh'),
+    cleanup: () => fs.rmSync(top, { recursive: true, force: true }) };
+}
+
+const pdfComment = body => ({ body, createdAt: '2026-01-01T00:00:00Z' });
+
+test('REQ-256 pdf-review-owed: no connection file is not applicable and makes no GitHub call', () => {
+  const f = pdfFixture({ configured: false });
+  try {
+    const answer = f.run();
+    assert.deepEqual({ ...answer }, { state: 'not_applicable', reason: 'pdf_review_not_configured', pr: 52, head: '' });
+    assert.equal(Object.isFrozen(answer), true);
+    assert.deepEqual(f.ghCalls(), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the skip label is not applicable and carries the pull request head', () => {
+  const f = pdfFixture({ view: { labels: [{ name: 'other' }, { name: 'pdf-review:skip' }] } });
+  try {
+    assert.deepEqual({ ...f.run() }, { state: 'not_applicable', reason: 'pdf_review_skipped', pr: 52, head: PDF_HEAD });
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: a near-match label does not skip the review', () => {
+  const f = pdfFixture({ view: { labels: [{ name: 'pdf-review:skip-old' }, { name: 'pdf-review' }] } });
+  try {
+    assert.equal(f.run().state, 'owed');
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the newest marker comment decides done or degraded', () => {
+  const cases = [
+    [[pdfComplete], 'done', 'pdf_review_result_found'],
+    [[pdfOlder], 'done', 'pdf_review_result_found'],
+    [[pdfPartial], 'human', 'pdf_review_degraded'],
+    [[pdfComplete, pdfPartial], 'human', 'pdf_review_degraded'],
+    [[pdfPartial, pdfComplete], 'done', 'pdf_review_result_found'],
+    [[pdfComplete, 'a later unrelated remark about pdf-review'], 'done', 'pdf_review_result_found'],
+    [['Partial review — mentioned in a comment without the marker'], 'owed', 'pdf_review_owed'],
+    [['pdf-review:result without the comment syntax', 'plain remark'], 'owed', 'pdf_review_owed'],
+    [[], 'owed', 'pdf_review_owed'],
+  ];
+  for (const [bodies, state, reason] of cases) {
+    const f = pdfFixture({ view: { comments: bodies.map(pdfComment) } });
+    try {
+      assert.deepEqual({ ...f.run() }, { state, reason, pr: 52, head: PDF_HEAD }, JSON.stringify(bodies));
+    } finally { f.cleanup(); }
+  }
+});
+
+test('REQ-256 pdf-review-owed: the state is not bound to a head', () => {
+  const written = `<!-- pdf-review:result -->\nReviewed ${PDF_OLD_HEAD}\nNo blocking findings.`;
+  const f = pdfFixture({ view: { comments: [pdfComment(written)] } });
+  try {
+    assert.notEqual(PDF_OLD_HEAD, PDF_HEAD);
+    assert.deepEqual({ ...f.run() }, { state: 'done', reason: 'pdf_review_result_found', pr: 52, head: PDF_HEAD });
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: Codex has no runtime for the review, but a recorded result still counts', () => {
+  const f = pdfFixture();
+  try {
+    assert.deepEqual({ ...f.run({ runtime: 'codex' }) }, { state: 'unavailable_runtime', reason: 'pdf_review_runtime_unavailable', pr: 52, head: PDF_HEAD });
+    assert.equal(f.run({ runtime: 'claude' }).state, 'owed');
+    assert.equal(f.run({}).state, 'owed');
+  } finally { f.cleanup(); }
+  const done = pdfFixture({ view: { comments: [pdfComment(pdfComplete)] } });
+  try { assert.equal(done.run({ runtime: 'codex' }).state, 'done'); } finally { done.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: an owed review on Claude is human when the checkout cannot run it', () => {
+  const missing = pdfFixture({ revmux: false });
+  const dirty = pdfFixture({ dirty: true });
+  const moved = pdfFixture({ worktreeHead: PDF_OLD_HEAD });
+  try {
+    assert.deepEqual({ ...missing.run() }, { state: 'human', reason: 'pdf_review_revmux_missing', pr: 52, head: PDF_HEAD });
+    assert.deepEqual({ ...dirty.run() }, { state: 'human', reason: 'pdf_review_tree_dirty', pr: 52, head: PDF_HEAD });
+    assert.deepEqual({ ...moved.run() }, { state: 'human', reason: 'pdf_review_branch_not_at_head', pr: 52, head: PDF_HEAD });
+    assert.equal(missing.run({}, { env: { PATH: '' } }).reason, 'pdf_review_revmux_missing');
+    assert.equal(dirty.run().state, 'human');
+    assert.equal(pdfFixture({ revmux: true }).run().state, 'owed');
+  } finally { missing.cleanup(); dirty.cleanup(); moved.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the checkout checks do not apply once a result exists or the review is skipped', () => {
+  const done = pdfFixture({ revmux: false, dirty: true, worktreeHead: PDF_OLD_HEAD, view: { comments: [pdfComment(pdfComplete)] } });
+  const skipped = pdfFixture({ revmux: false, dirty: true, view: { labels: [{ name: 'pdf-review:skip' }] } });
+  try {
+    assert.equal(done.run().state, 'done');
+    assert.equal(skipped.run().state, 'not_applicable');
+  } finally { done.cleanup(); skipped.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: anything unreadable is unknown, never done', () => {
+  const comment = { createdAt: 'x' };
+  const cases = [
+    [{ ghError: 'HTTP 502' }, 'pdf_review_unreadable'],
+    [{ raw: 'not json' }, 'pdf_review_unreadable'],
+    [{ raw: 'null' }, 'pdf_review_unreadable'],
+    [{ raw: '[]' }, 'pdf_review_unreadable'],
+    [{ view: { comments: 'nope' } }, 'pdf_review_unreadable'],
+    [{ view: { comments: { 0: pdfComment(pdfComplete) } } }, 'pdf_review_unreadable'],
+    [{ view: { comments: [comment] } }, 'pdf_review_unreadable'],
+    [{ view: { comments: [null] } }, 'pdf_review_unreadable'],
+    [{ view: { labels: 'pdf-review:skip' } }, 'pdf_review_unreadable'],
+    [{ view: { labels: [{ title: 'pdf-review:skip' }] } }, 'pdf_review_unreadable'],
+    [{ view: { labels: [null] } }, 'pdf_review_unreadable'],
+    [{ view: { headRefOid: 'short' } }, 'pdf_review_unreadable'],
+    [{ view: { state: 'CLOSED', comments: [pdfComment(pdfComplete)] } }, 'pdf_review_pr_not_open'],
+    [{ view: { state: 'MERGED' } }, 'pdf_review_pr_not_open'],
+  ];
+  for (const [spec, reason] of cases) {
+    const f = pdfFixture(spec);
+    try {
+      const answer = f.run();
+      assert.equal(answer.state, 'unknown', JSON.stringify(spec));
+      assert.equal(answer.reason, reason, JSON.stringify(spec));
+      assert.equal(answer.pr, 52);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('REQ-256 pdf-review-owed: a link or a missing git top level is unknown, not applicable only when the file is absent', () => {
+  const link = pdfFixture({ link: true });
+  const noRoot = pdfFixture();
+  try {
+    assert.deepEqual({ ...link.run() }, { state: 'unknown', reason: 'pdf_review_unreadable', pr: 52, head: '' });
+    assert.deepEqual(link.ghCalls(), []);
+    const failing = (file, args) => { if (file === 'git') throw new Error('not a git repository'); return '{}'; };
+    assert.deepEqual({ ...noRoot.run({}, { execFileSync: failing }) }, { state: 'unknown', reason: 'pdf_review_unreadable', pr: 52, head: '' });
+  } finally { link.cleanup(); noRoot.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: a bad request is unknown and reads nothing', () => {
+  const f = pdfFixture();
+  try {
+    for (const extra of [{ pr: 0 }, { pr: '52' }, { pr: 1.5 }, { repo: '--json' }, { repo: 'no-slash' }, { runtime: 'gemini' }]) {
+      const answer = f.run(extra);
+      assert.equal(answer.state, 'unknown', JSON.stringify(extra));
+      assert.equal(answer.reason, 'pdf_review_unreadable', JSON.stringify(extra));
+    }
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.run({ repo: null }).state, 'owed');
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the pull request is read once, in the checkout, by number', () => {
+  const f = pdfFixture();
+  try {
+    f.run();
+    const [view] = f.ghCalls();
+    assert.equal(f.ghCalls().length, 1);
+    assert.deepEqual(view.args, ['pr', 'view', '52', '--repo', 'acme/demo', '--json', 'state,headRefOid,labels,comments']);
+    assert.equal(view.cwd, f.top);
+    f.calls.length = 0;
+    f.run({ repo: null });
+    assert.deepEqual(f.ghCalls()[0].args, ['pr', 'view', '52', '--json', 'state,headRefOid,labels,comments']);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the verb is exported and nothing is written under the worktree', () => {
+  assert.equal(typeof flow.pdfReviewOwed, 'function');
+  const f = pdfFixture();
+  try {
+    const before = fs.readdirSync(f.top).sort();
+    f.run();
+    assert.deepEqual(fs.readdirSync(f.top).sort(), before);
+  } finally { f.cleanup(); }
+});
+
+function pdfCli(args, { env = {}, cwd } = {}) {
+  return spawnSync(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), ...args],
+    { cwd, encoding: 'utf8', env: { ...process.env, HOME: home, ...env } });
+}
+
+test('REQ-256 pdf-review-owed CLI: no arguments is a usage error naming the verb', () => {
+  const result = pdfCli(['pdf-review-owed']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /USAGE: .*pdf-review-owed/);
+  const bare = pdfCli([]);
+  assert.equal(bare.status, 2);
+  assert.match(bare.stderr, /pdf-review-owed/);
+});
+
+test('REQ-256 pdf-review-owed CLI: argument errors are usage errors', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-cli-')));
+  try {
+    const base = ['--phase', '1', '--pr', '5', '--worktree', dir];
+    for (const [argv, message] of [[[...base, '--runtime', 'gemini'], /--runtime accepts only claude or codex/],
+      [[...base, '--runtime'], /invalid argument --runtime/], [[...base, '--unknown', 'x'], /invalid argument --unknown/],
+      [['--phase', '1', '--pr', '0', '--worktree', dir], /--pr requires a positive integer/],
+      [[...base, '--repo', 'bad'], /--repo requires owner\/name/], [[...base, '--runtime', 'codex', '--runtime', 'claude'], /invalid argument --runtime/]]) {
+      const result = pdfCli(['pdf-review-owed', 'phase-dir', ...argv]);
+      assert.equal(result.status, 2, argv.join(' ') + result.stderr);
+      assert.match(result.stderr, message);
+    }
+    assert.equal(pdfCli(['pdf-review-owed', 'phase-dir', '--phase', '1', '--worktree', dir]).status, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('REQ-256 pdf-review-owed CLI: prints the state as JSON and exits 0 for every state', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-cli-')));
+  const git = (...argv) => execFileSync('git', ['-C', dir, ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+    const run = (extra, env) => pdfCli(['pdf-review-owed', 'phase-dir', '--phase', '1', '--pr', '5', '--worktree', dir, ...extra], { env, cwd: dir });
+    const none = run([], {});
+    assert.equal(none.status, 0, none.stderr);
+    assert.deepEqual(JSON.parse(none.stdout), { state: 'not_applicable', reason: 'pdf_review_not_configured', pr: 5, head: '' });
+
+    fs.mkdirSync(path.join(dir, '.revmux'));
+    fs.writeFileSync(path.join(dir, '.revmux', 'pdf-review.json'), '{}');
+    git('add', '.revmux/pdf-review.json');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'connect');
+    const connected = git('rev-parse', 'HEAD');
+    const bin = path.join(dir, '..', path.basename(dir) + '-bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'revmux'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}\nprocess.stdout.write(process.env.FAKE_VIEW);\n`, { mode: 0o755 });
+    const env = view => ({ PATH: bin + path.delimiter + process.env.PATH, FAKE_VIEW: JSON.stringify({ state: 'OPEN', headRefOid: connected,
+      labels: [], comments: [], ...view }) });
+    const owed = run([], env({}));
+    assert.equal(owed.status, 0, owed.stderr);
+    assert.deepEqual(JSON.parse(owed.stdout), { state: 'owed', reason: 'pdf_review_owed', pr: 5, head: connected });
+    const codex = run(['--runtime', 'codex'], env({}));
+    assert.equal(codex.status, 0, codex.stderr);
+    assert.equal(JSON.parse(codex.stdout).state, 'unavailable_runtime');
+    const behind = run([], env({ headRefOid: head }));
+    assert.equal(behind.status, 0, behind.stderr);
+    assert.equal(JSON.parse(behind.stdout).reason, 'pdf_review_branch_not_at_head');
+    const done = run([], env({ comments: [pdfComment(pdfComplete)] }));
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(JSON.parse(done.stdout).state, 'done');
+    fs.rmSync(bin, { recursive: true, force: true });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

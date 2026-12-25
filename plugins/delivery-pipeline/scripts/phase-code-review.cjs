@@ -733,18 +733,85 @@ function verifyCodeReview(input, options = {}) {
   return { ...current, ok: gate.ok, reason: gate.ok ? current.reason : gate.message };
 }
 
-module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, repair, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview };
+const PDF_REVIEW_CONNECTION = path.join('.revmux', 'pdf-review.json');
+const PDF_REVIEW_SKIP_LABEL = 'pdf-review:skip';
+const PDF_REVIEW_MARKERS = ['<!-- pdf-review:result -->', '<!-- crit-review:result -->'];
+const PDF_REVIEW_DEGRADED = 'Partial review —';
+const PDF_REVIEW_VIEW_FIELDS = 'state,headRefOid,labels,comments';
+
+function pdfReviewOnPath(env) {
+  return String(env.PATH || '').split(path.delimiter).some(directory => {
+    if (!directory) return false;
+    try {
+      const candidate = path.join(directory, 'revmux');
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return fs.statSync(candidate).isFile();
+    } catch { return false; }
+  });
+}
+
+// @contract: the state is read from the live PR on every call and is not bound to any head
+function pdfReviewOwed(input = {}, options = {}) {
+  const pr = Number.isSafeInteger(input.pr) && input.pr > 0 ? input.pr : 0;
+  const answer = (state, reason, head = '') => Object.freeze({ state, reason, pr, head });
+  const repo = input.repo ?? null, runtime = input.runtime ?? 'claude';
+  if (!pr || !['claude', 'codex'].includes(runtime)
+      || (repo !== null && (typeof repo !== 'string' || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repo)
+        || repo.split('/').some(part => part === '.' || part === '..')))) return answer('unknown', 'pdf_review_unreadable');
+  const exec = options.execFileSync || execFileSync, env = options.env || process.env;
+  const worktree = input.worktree || input.worktreePath || process.cwd();
+  const gitEnv = { ...process.env };
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete gitEnv[name];
+  const run = (file, argv, cwd) => String(exec(file, argv, { cwd, env: file === 'git' ? gitEnv : process.env, encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 16 * 1024 * 1024 }));
+  let top;
+  try {
+    top = run('git', ['-C', worktree, 'rev-parse', '--show-toplevel'], worktree).trim();
+    if (!path.isAbsolute(top)) return answer('unknown', 'pdf_review_unreadable');
+    const connection = fs.lstatSync(path.join(top, PDF_REVIEW_CONNECTION), { throwIfNoEntry: false });
+    if (!connection) return answer('not_applicable', 'pdf_review_not_configured');
+    if (!connection.isFile()) return answer('unknown', 'pdf_review_unreadable');
+  } catch (error) {
+    return error && ['ENOENT', 'ENOTDIR'].includes(error.code) && top
+      ? answer('not_applicable', 'pdf_review_not_configured') : answer('unknown', 'pdf_review_unreadable');
+  }
+  let view;
+  try {
+    view = JSON.parse(run('gh', ['pr', 'view', String(pr), ...(repo ? ['--repo', repo] : []), '--json', PDF_REVIEW_VIEW_FIELDS], top));
+  } catch { return answer('unknown', 'pdf_review_unreadable'); }
+  const head = view && typeof view.headRefOid === 'string' ? view.headRefOid : '';
+  if (!view || typeof view !== 'object' || typeof view.state !== 'string' || !/^[0-9a-f]{40,64}$/.test(head)
+      || !Array.isArray(view.labels) || !Array.isArray(view.comments)
+      || view.labels.some(label => !label || typeof label !== 'object' || typeof label.name !== 'string')
+      || view.comments.some(comment => !comment || typeof comment !== 'object' || typeof comment.body !== 'string'))
+    return answer('unknown', 'pdf_review_unreadable');
+  if (view.state !== 'OPEN') return answer('unknown', 'pdf_review_pr_not_open', head);
+  if (view.labels.some(label => label.name === PDF_REVIEW_SKIP_LABEL)) return answer('not_applicable', 'pdf_review_skipped', head);
+  const newest = view.comments.findLast(comment => PDF_REVIEW_MARKERS.some(marker => comment.body.includes(marker)));
+  if (newest) return newest.body.includes(PDF_REVIEW_DEGRADED)
+    ? answer('human', 'pdf_review_degraded', head) : answer('done', 'pdf_review_result_found', head);
+  if (runtime === 'codex') return answer('unavailable_runtime', 'pdf_review_runtime_unavailable', head);
+  if (!pdfReviewOnPath(env)) return answer('human', 'pdf_review_revmux_missing', head);
+  try {
+    if (run('git', ['-C', top, 'status', '--porcelain'], top).trim()) return answer('human', 'pdf_review_tree_dirty', head);
+    if (run('git', ['-C', top, 'rev-parse', 'HEAD'], top).trim() !== head) return answer('human', 'pdf_review_branch_not_at_head', head);
+  } catch { return answer('unknown', 'pdf_review_unreadable', head); }
+  return answer('owed', 'pdf_review_owed', head);
+}
+
+module.exports = { publish, extend, publicationsRoot, readExtensions, appendExtension, statusDescription, status, portionStatus, evaluateGate, fixTickets, repair, matchEpicPullRequest, refusalText: refusal, resolveCodeReviewMode, verifyCodeReview, pdfReviewOwed };
 
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2), verb = argv[0];
     const usage = message => { throw Object.assign(new Error(message), { code: 'USAGE', exitCode: 2 }); };
-    const extending = verb === 'extend', portioning = verb === 'portion-owed';
-    if (!['status', 'gate', 'fix-tickets', 'repair', 'publish', 'extend', 'portion-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
-      usage('phase-code-review.cjs <status|gate|fix-tickets|repair|publish|portion-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path]');
+    const extending = verb === 'extend', portioning = verb === 'portion-owed', pdfOwed = verb === 'pdf-review-owed';
+    if (!['status', 'gate', 'fix-tickets', 'repair', 'publish', 'extend', 'portion-owed', 'pdf-review-owed'].includes(verb) || (!extending && (!argv[1] || argv[1].startsWith('--'))))
+      usage('phase-code-review.cjs <status|gate|fix-tickets|repair|publish|portion-owed|pdf-review-owed> <phase-directory> --phase N --pr P [--repo owner/name] [--graph dir] [--worktree path] [--runtime claude|codex]');
     const input = extending ? {} : { phaseDirectory: argv[1] }, seen = new Set();
     const names = { '--phase': 'phase', '--pr': 'pr', '--repo': 'repo', '--graph': 'graphDir', '--worktree': 'worktree',
       ...(portioning ? { '--runtime': 'runtime', '--outstanding': 'outstanding' } : {}),
+      ...(pdfOwed ? { '--runtime': 'runtime' } : {}),
       ...(verb === 'repair' ? { '--integrator-findings': 'integratorFindings', '--arch-findings': 'archFindings' } : {}),
       ...(extending ? { '--reason': 'reason', '--confirm': 'confirm' } : {}) };
     for (let i = extending ? 1 : 2; i < argv.length; i += 2) {
@@ -752,6 +819,7 @@ if (require.main === module) {
       if (!name || seen.has(name) || !value || value.startsWith('--')) usage(`invalid argument ${argv[i]}`);
       seen.add(name);
       if (name === 'outstanding' && !['yes', 'no'].includes(value)) usage('--outstanding accepts only yes or no');
+      if (pdfOwed && name === 'runtime' && !['claude', 'codex'].includes(value)) usage('--runtime accepts only claude or codex');
       if (name === 'integratorFindings' || name === 'archFindings') {
         let stat, parsed;
         try { stat = fs.statSync(value); } catch { usage(`${argv[i]} file is unreadable`); }
@@ -771,6 +839,7 @@ if (require.main === module) {
     }
     if (!input.phase || (!input.pr && !portioning)) usage('--phase and --pr are required');
     if (portioning) console.log(JSON.stringify(portionStatus(input)));
+    else if (pdfOwed) console.log(JSON.stringify(pdfReviewOwed(input)));
     else if (verb === 'gate') {
       const gate = evaluateGate(input); process.stderr.write(`${gate.message}\n`); process.exitCode = gate.ok ? 0 : 1;
     } else if (verb === 'publish') {
