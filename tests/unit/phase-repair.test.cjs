@@ -17,7 +17,7 @@ const { bindEpic, createRunController } = require(path.join(scripts, 'run-contro
 const { computeSignature, isUnknownSignature, readCauses, recordCause, recordRepair } = require(path.join(scripts, 'failure-signature.cjs'));
 const validator = path.join(scripts, 'validate-graph.cjs');
 const {
-  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
+  SOURCES, REASONS, ADMIT_REASONS, CI_REASONS, PDF_REASONS, HUMAN_REASONS, TITLE_MAX_BYTES, SCOPE_MAX_BYTES, FILES_MAX, PATH_MAX_BYTES,
   normalizeFiles, collect, adrLabels, classify, admit, ciFiles, ghFailure, ciCauses, run,
 } = repair;
 
@@ -58,7 +58,7 @@ const fixOf = (extra = {}) => ({
 const verdict = (fix, extra = {}) => classify(fix, { declarations: DECLARATIONS, adrLabels: LABELS, ...extra });
 
 test('the constants are the contract later tickets rely on', () => {
-  assert.deepEqual(SOURCES, ['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause']);
+  assert.deepEqual(SOURCES, ['code-review', 'integrator', 'arch-review', 'epic-ci', 'shared-cause', 'pdf-review']);
   assert.deepEqual(REASONS, [
     'fix_ticket_incomplete', 'fix_ticket_too_large', 'files_invalid', 'files_outside_phase', 'decision_missing',
     'decision_changed', 'decision_unsure', 'adr_unresolved', 'adr_without_labels', 'label_unknown', 'adr_outdated',
@@ -68,9 +68,10 @@ test('the constants are the contract later tickets rely on', () => {
   assert.ok(Object.isFrozen(SOURCES) && Object.isFrozen(REASONS));
   assert.deepEqual(ADMIT_REASONS, ['epic_membership_fixed', 'validation_failed']);
   assert.deepEqual(CI_REASONS, ['epic_ci_unreadable', 'unknown_signature', 'no_file', 'attempts_exhausted']);
-  assert.deepEqual(HUMAN_REASONS, [...REASONS, ...ADMIT_REASONS, ...CI_REASONS]);
+  assert.deepEqual(PDF_REASONS, ['pdf_review_unknown_id', 'pdf_review_degraded', 'pdf_review_report_invalid']);
+  assert.deepEqual(HUMAN_REASONS, [...REASONS, ...ADMIT_REASONS, ...CI_REASONS, ...PDF_REASONS]);
   assert.ok(Object.isFrozen(ADMIT_REASONS) && Object.isFrozen(CI_REASONS) && Object.isFrozen(HUMAN_REASONS));
-  assert.equal(Object.keys(repair).sort().join(), 'ADMIT_REASONS,CI_REASONS,FILES_MAX,HUMAN_REASONS,PATH_MAX_BYTES,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,admit,adrLabels,ciCauses,ciFiles,classify,collect,ghFailure,normalizeFiles,run');
+  assert.equal(Object.keys(repair).sort().join(), 'ADMIT_REASONS,CI_REASONS,FILES_MAX,HUMAN_REASONS,PATH_MAX_BYTES,PDF_REASONS,REASONS,SCOPE_MAX_BYTES,SOURCES,TITLE_MAX_BYTES,admit,adrLabels,ciCauses,ciFiles,classify,collect,ghFailure,normalizeFiles,run');
 });
 
 test('normalizeFiles sorts, de-duplicates and strips one leading ./', () => {
@@ -1657,5 +1658,163 @@ describe('phase-repair — the CI cause route: the ci-causes verb', () => {
     assert.equal(run(['repair', ...verb(p).slice(1)], sink), 2);
     assert.match(sink.err.join(''), /admit/);
     assert.match(sink.err.join(''), /ci-causes/);
+  });
+});
+
+describe('phase-repair — the pdf-review source', () => {
+  const cleanReport = (ids = ['P-1']) => ({
+    findings: ids.map((id) => ({ id, file: 'src/a.js', line: 1, title: `finding ${id}` })),
+    open_questions: [], pre_existing: [], immaterial: [], sources: { expected: 3, reported: 3, degraded: [] },
+  });
+  const item = (id, extra = {}) => ({ id, fix_ticket: ticket({ files: ['src/a.js'], title: `Repair the widget parser for ${id}`, ...extra }) });
+  const gather = (items, report) => collect({ pdfReview: items, pdfReviewReport: report });
+  const reasonsOf = (result) => result.human.map((entry) => [entry.key, entry.reason]);
+
+  test('an item whose id is in the report becomes a pdf-review fix', () => {
+    const result = gather([item('P-1')], cleanReport());
+    assert.deepEqual(result.human, []);
+    assert.equal(result.fixes.length, 1);
+    const [fix] = result.fixes;
+    assert.deepEqual([fix.source, fix.key, fix.id, fix.signature], ['pdf-review', 'pdf-review:P-1', 'P-1', null]);
+    assert.deepEqual(fix.files, ['src/a.js']);
+  });
+
+  test('an id missing from the findings is a human item and no fix', () => {
+    const result = gather([item('P-9')], cleanReport());
+    assert.deepEqual(result.fixes, []);
+    assert.deepEqual(reasonsOf(result), [['pdf-review:P-9', 'pdf_review_unknown_id']]);
+    assert.match(result.human[0].summary, /P-9/);
+  });
+
+  test('a degraded run turns every item into pdf_review_degraded', () => {
+    const states = [
+      { expected: 3, reported: 2, degraded: ['gemini'] }, { expected: 3, reported: 3, degraded: ['x'] },
+      { expected: 0, reported: 0, degraded: [] }, { expected: '3', reported: '3', degraded: [] },
+      { expected: -1, reported: -1, degraded: [] }, { expected: 3, reported: 3, degraded: 'x' }, null,
+    ];
+    for (const sources of states) {
+      const report = { ...cleanReport(['P-1', 'P-2']), sources };
+      const result = gather([item('P-1'), item('P-2')], report);
+      assert.deepEqual(result.fixes, [], JSON.stringify(sources));
+      assert.deepEqual(reasonsOf(result), [['pdf-review:P-1', 'pdf_review_degraded'], ['pdf-review:P-2', 'pdf_review_degraded']]);
+    }
+  });
+
+  test('a report that is not an object or has no findings array is invalid for each item', () => {
+    for (const report of [null, [], 'x', {}, { findings: {} }, undefined]) {
+      const result = gather([item('P-1')], report);
+      assert.deepEqual(result.fixes, []);
+      assert.deepEqual(reasonsOf(result), [['pdf-review:P-1', 'pdf_review_report_invalid']]);
+    }
+  });
+
+  test('no items yields nothing for any report', () => {
+    for (const report of [null, cleanReport(), { sources: null }]) assert.deepEqual(gather([], report), { fixes: [], human: [] });
+    assert.deepEqual(collect({}), { fixes: [], human: [] });
+  });
+
+  test('an incomplete or oversized fix_ticket gives the earlier reasons', () => {
+    const report = cleanReport(['P-1', 'P-2', 'P-3']);
+    const result = gather([
+      { id: 'P-1', fix_ticket: ticket({ title: '' }) },
+      item('P-2', { scope: 'x'.repeat(SCOPE_MAX_BYTES + 1) }),
+      item('P-3', { files: ['../x'] }),
+    ], report);
+    assert.deepEqual(result.fixes, []);
+    assert.deepEqual(reasonsOf(result), [
+      ['pdf-review:P-1', 'fix_ticket_incomplete'], ['pdf-review:P-2', 'fix_ticket_too_large'], ['pdf-review:P-3', 'files_invalid'],
+    ]);
+  });
+
+  test('a repeated id keeps the first, and a non-array list throws', () => {
+    const result = gather([item('P-1', { title: 'First repair title' }), item('P-1', { title: 'Second repair title' })], cleanReport());
+    assert.deepEqual(result.fixes.map((fix) => fix.title), ['First repair title']);
+    assert.throws(() => collect({ pdfReview: {} }), TypeError);
+  });
+
+  test('admit writes a plan for a clean report and sends the rest to the human', (t) => {
+    const p = project(t);
+    const sources = {
+      pdfReviewReport: cleanReport(['P-1', 'P-2', 'P-3']),
+      pdfReview: [
+        item('P-1', { decision: decisionOf('none') }),
+        item('P-2', { decision: decisionOf('unsure') }),
+        item('P-3', { files: ['lib/x.js'] }),
+      ],
+    };
+    const result = admit(argsOf(p, sources), { readEpic: () => ({ owner: null }) });
+    assert.deepEqual(result.admitted.map((entry) => entry.key), ['pdf-review:P-1']);
+    assert.deepEqual(keysAndReasons(result.human), [['pdf-review:P-2', 'decision_unsure'], ['pdf-review:P-3', 'files_outside_phase']]);
+    const [entry] = result.admitted;
+    assert.deepEqual(entry.files, ['src/a.js']);
+    assert.deepEqual(entry.requirements, ['REQ-1']);
+    assert.ok(fs.existsSync(path.join(p.root, entry.plan)));
+  });
+
+  test('admit returns epic_membership_fixed for a pdf-review fix when the epic is bound', (t) => {
+    const p = project(t);
+    const sources = { pdfReviewReport: cleanReport(), pdfReview: [item('P-1')] };
+    const result = admit(argsOf(p, sources), { readEpic: () => ({ owner: { owner_id: 'x' } }) });
+    assert.equal(result.bound, true);
+    assert.deepEqual(keysAndReasons(result.human), [['pdf-review:P-1', 'epic_membership_fixed']]);
+  });
+
+  describe('the command line', () => {
+    const reportFile = (t, content) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard repair-pdf-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const file = path.join(dir, 'report.json');
+      fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+      return { dir, file };
+    };
+    const argvOf = (p, sources, report) => ['admit', p.phaseDir, '--phase', '58', '--graph', p.graphDir, '--sources', sources, '--pdf-review-report', report];
+
+    test('run admit takes the report from --pdf-review-report', (t) => {
+      const p = project(t);
+      const sources = sourcesFile(t, { pdfReview: [item('P-1'), item('P-7')] });
+      const { file } = reportFile(t, cleanReport());
+      const sink = sinks({ readEpic: () => ({ owner: null }) });
+      assert.equal(run(argvOf(p, sources, file), sink), 0);
+      assert.deepEqual(sink.err, []);
+      const result = JSON.parse(sink.out.join(''));
+      assert.deepEqual(result.admitted.map((entry) => entry.key), ['pdf-review:P-1']);
+      assert.deepEqual(keysAndReasons(result.human), [['pdf-review:P-7', 'pdf_review_unknown_id']]);
+    });
+
+    test('run admit refuses an unusable report file with exit 2 and writes nothing', (t) => {
+      const p = project(t);
+      const sources = sourcesFile(t, { pdfReview: [item('P-1')] });
+      const big = reportFile(t, 'x'.repeat(4 * 1024 * 1024 + 1));
+      const bad = reportFile(t, '{not json');
+      const good = reportFile(t, cleanReport());
+      const link = path.join(good.dir, 'link.json');
+      fs.symlinkSync(good.file, link);
+      const both = sourcesFile(t, { pdfReview: [item('P-1')], pdfReviewReport: cleanReport() });
+      const cases = {
+        'over 4 MiB': argvOf(p, sources, big.file),
+        'a directory': argvOf(p, sources, good.dir),
+        'a symbolic link': argvOf(p, sources, link),
+        'invalid JSON': argvOf(p, sources, bad.file),
+        'missing file': argvOf(p, sources, path.join(good.dir, 'none.json')),
+        'named in both places': argvOf(p, both, good.file),
+      };
+      for (const [name, argv] of Object.entries(cases)) {
+        const sink = sinks({ readEpic: () => assert.fail('the epic must not be read') });
+        assert.equal(run(argv, sink), 2, name);
+        assert.deepEqual(sink.out, [], name);
+        assert.ok(sink.err.join('').trim().length > 0, name);
+      }
+      assert.deepEqual(fs.readdirSync(p.phaseDir).sort(), ['58-01-PLAN.md', '58-02-PLAN.md']);
+    });
+  });
+
+  test('every pdf reason is produced by a case', () => {
+    const produced = new Set();
+    for (const [items, report] of [
+      [[item('P-9')], cleanReport()],
+      [[item('P-1')], { ...cleanReport(), sources: { expected: 3, reported: 2, degraded: [] } }],
+      [[item('P-1')], null],
+    ]) for (const entry of gather(items, report).human) produced.add(entry.reason);
+    assert.deepEqual([...produced].sort(), [...PDF_REASONS].sort());
   });
 });
