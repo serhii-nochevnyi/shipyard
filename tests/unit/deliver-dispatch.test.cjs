@@ -2729,8 +2729,19 @@ function aggregateFixture(area, tracked, { branch, meta, config, targetProject }
       const review = require.resolve(data + '/phase-code-review.cjs');
       const archive = require.resolve(data + '/role-artifact.cjs');
       require(review); require(archive);
+      const realOwed = require.cache[review].exports.pdfReviewOwed;
       require.cache[review].exports = { ...require.cache[review].exports,
-        status: () => ({}), evaluateGate: () => ({ ok: !process.env.AGGREGATE_GATE_HELD }) };
+        status: () => ({}), evaluateGate: () => ({ ok: !process.env.AGGREGATE_GATE_HELD }),
+        pdfReviewOwed: function (input, options) {
+          const states = (process.env.AGGREGATE_PDF_STATES || '').split(',').filter(Boolean);
+          if (!states.length) return realOwed(input, options);
+          const fs = require('node:fs');
+          const counter = process.env.AGGREGATE_PDF_COUNTER;
+          const seen = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
+          fs.writeFileSync(counter, String(seen + 1));
+          const state = states[Math.min(seen, states.length - 1)];
+          return { state, reason: 'pdf_review_' + state, pr: input.pr, head: '' };
+        } };
       require.cache[archive].exports = { ...require.cache[archive].exports,
         currentArchitectureVerdict: args => process.env.AGGREGATE_VERDICT_HELD ? null : ({ authenticated: true, verdict: 'conform',
           head: args.head, base_commit: args.baseCommit, pr: args.pr }) };
@@ -2804,6 +2815,12 @@ if (path.basename(process.argv[1]) === 'git') {
       process.stdout.write(process.env.AGGREGATE_CHECKS || '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]');
       process.exitCode = Number(process.env.AGGREGATE_CHECKS_EXIT || 0);
     }
+  } else if (args[0] === 'pr' && args[1] === 'view') {
+    fs.appendFileSync(process.env.AGGREGATE_EFFECTS + '.reads', 'view ' + args[2] + '\\n');
+    const row = data.pulls.find(row => row.number === Number(args[2]));
+    if (!row) process.exit(1);
+    reply({ state: row.state.toUpperCase(), headRefOid: row.head.sha, labels: (row.labels || []).map(name => ({ name })),
+      comments: (data.comments || {})[row.number] || [] });
   } else process.exit(7);
 }
 `;
@@ -3119,6 +3136,112 @@ epicDispatchTest('aggregate epic PR shell does not count a pdf-review check', ()
     const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['pdf-review', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1' });
     assertEpicKeptDraft({ result, log, pulls }, /no CI checks were reported/);
   });
+});
+
+const pdfEnv = (f, states) => ({ AGGREGATE_PDF_STATES: states, AGGREGATE_PDF_COUNTER: f.effects + '.pdf-count' });
+const pdfReads = f => fs.existsSync(f.effects + '.reads') ? fs.readFileSync(f.effects + '.reads', 'utf8') : '';
+
+for (const state of ['owed', 'human', 'unknown', 'unavailable_runtime']) {
+  epicDispatchTest(`aggregate epic PR shell keeps an unbound epic PR draft while the pdf-review is ${state}`, () => {
+    withUnboundEpic(({ f, ready, log, pulls }) => {
+      const result = ready(undefined, pdfEnv(f, state));
+      assertEpicKeptDraft({ result, log, pulls }, new RegExp(`pdf-review of the epic pull request is ${state} \\(pdf_review_${state}\\)`));
+    });
+  });
+}
+
+for (const state of ['not_applicable', 'done']) {
+  epicDispatchTest(`aggregate epic PR shell readies an unbound epic PR whose pdf-review is ${state}`, () => {
+    withUnboundEpic(({ f, ready, log, pulls }) => {
+      const result = ready(undefined, pdfEnv(f, state));
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(log(), 'create 77\nready 77\n');
+      assert.equal(pulls()[0].draft, false);
+    });
+  });
+}
+
+epicDispatchTest('aggregate epic PR shell reads no pull request for the pdf-review when the repository has no connection file', () => {
+  withUnboundEpic(({ f, ready, log, pulls }) => {
+    const result = ready();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+    assert.equal(pdfReads(f), '');
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell asks the real pdf-review state once a connection file exists', () => {
+  withUnboundEpic(({ f, ready, log, pulls }) => {
+    fs.mkdirSync(path.join(f.root, '.revmux'));
+    fs.writeFileSync(path.join(f.root, '.revmux', 'pdf-review.json'), '{}');
+    fs.appendFileSync(path.join(f.root, '.git', 'info', 'exclude'), '\n.revmux/\n');
+    const held = ready();
+    assert.notEqual(held.status, 0);
+    assert.match(held.stderr, /pdf-review of the epic pull request is human \(pdf_review_(revmux_missing|branch_not_at_head)\)/);
+    assert.match(pdfReads(f), /^view 77\n/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+    const model = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8'));
+    writeJson(f.env.AGGREGATE_MODEL, { ...model, comments: { 77: [{ body: '<!-- pdf-review:result -->\nPartial review — 1 of 4 sections.' }] } });
+    const partial = ready();
+    assert.notEqual(partial.status, 0);
+    assert.match(partial.stderr, /pdf-review of the epic pull request is human \(pdf_review_degraded\)/);
+    assert.equal(pulls()[0].draft, true);
+    writeJson(f.env.AGGREGATE_MODEL, { ...model, comments: { 77: [{ body: '<!-- pdf-review:result -->\nNo blocking findings.' }] } });
+    const done = ready();
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps a bound epic PR draft while the pdf-review is owed, and readies it once it is done', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-bound-pdf-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    const { binding } = createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const flags = ['--graph', f.graphDir, '--phase', '1', '--binding', binding.lease_id, '--repo', f.repo];
+    const run = (args, env) => spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), ...args], { cwd: f.root, encoding: 'utf8',
+      timeout: 60000, env: { ...f.env, ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) } });
+    const log = () => fs.existsSync(f.effects) ? fs.readFileSync(f.effects, 'utf8') : '';
+    const draft = () => JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls[0].draft;
+    const opened = run(['pr', f.epicA, 'main', ...flags], { AGGREGATE_SCRIPTS: undefined });
+    assert.equal(opened.status, 0, opened.stderr);
+    const ready = env => run(['ready', f.epicA, '--pr', '77', '--head', f.head, ...flags], env);
+    const first = ready(pdfEnv(f, 'owed'));
+    assert.notEqual(first.status, 0);
+    assert.match(first.stderr, /pdf-review of the epic pull request is owed \(pdf_review_owed\)/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(draft(), true);
+    fs.rmSync(f.effects + '.pdf-count', { force: true });
+    const second = ready(pdfEnv(f, 'not_applicable,owed'));
+    assert.notEqual(second.status, 0, second.stderr);
+    assert.match(second.stderr, /pdf-review of the epic pull request is owed \(pdf_review_owed\)/);
+    assert.equal(Number(fs.readFileSync(f.effects + '.pdf-count', 'utf8')), 2);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(draft(), true);
+    fs.rmSync(f.effects + '.pdf-count', { force: true });
+    const done = ready(pdfEnv(f, 'done'));
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(draft(), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+test('aggregate readiness consults the pdf-review term on every path that reaches the review check', () => {
+  const source = fs.readFileSync(path.join(scripts, 'deliver-dispatch.cjs'), 'utf8');
+  const term = source.slice(source.indexOf('function aggregatePdfReview('), source.indexOf('function aggregateReview('));
+  const review = source.slice(source.indexOf('function aggregateReview('), source.indexOf('function aggregateReadyIntent('));
+  assert.match(term, /\(ctx\.options\.pdfReviewOwed \|\| reviews\.pdfReviewOwed\)\(/);
+  assert.equal((review.match(/aggregatePdfReview\(/g) || []).length, 2);
+  assert.equal((source.match(/(?<!function )aggregateReview\(ctx, /g) || []).length, 3);
 });
 
 async function waitForEffect(predicate, duration = 60000) {
