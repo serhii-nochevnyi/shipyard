@@ -1193,4 +1193,132 @@ test('verdict --json carries shared_cause: single, base, unknown signature, unre
 });
 }
 
+suite('failure signature — repair accounting');
+
+{
+const M = require(SCRIPT);
+const SIG = '0123456789abcdef';
+const SIG2 = 'fedcba9876543210';
+const HEAD = 'a'.repeat(40);
+const HEAD2 = 'b'.repeat(40);
+const causeFile = (graph) => path.join(graph, 'ci-causes.json');
+const readRaw = (graph) => fs.readFileSync(causeFile(graph), 'utf8');
+const causeWith = (over = {}) => ({
+  file: 'src/a.js', error_class: 'assertion', base: null,
+  tickets: { 'T-1-1': { head: HEAD, at: '2026-01-01T00:00:00.000Z' } },
+  repair: { attempts: 0, tickets: [] }, ...over,
+});
+const store = (graph, causes) => fs.writeFileSync(causeFile(graph),
+  JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes }));
+function recorded() {
+  const s = scratch();
+  M.recordCause(s.graph, { signature: SIG, ticket: 'T-1-1', head: HEAD, file: 'src/a.js', error_class: 'assertion' });
+  return s;
+}
+
+test('recordRepair: counts one attempt per ticket, once, and touches nothing else', () => {
+  const { graph } = recorded();
+  const before = M.readCauses(graph)[SIG];
+  assert.deepEqual(M.recordRepair(graph, { signature: SIG, ticket: 'T-1-9' }), { attempts: 1, tickets: ['T-1-9'] });
+  assert.deepEqual(M.readCauses(graph)[SIG].repair, { attempts: 1, tickets: ['T-1-9'] });
+  const bytes = readRaw(graph);
+  assert.deepEqual(M.recordRepair(graph, { signature: SIG, ticket: 'T-1-9' }), { attempts: 1, tickets: ['T-1-9'] });
+  assert.equal(readRaw(graph), bytes, 'a repeated ticket is not a second attempt and rewrites nothing');
+  assert.deepEqual(M.recordRepair(graph, { signature: SIG, ticket: 'T-1-10' }), { attempts: 2, tickets: ['T-1-9', 'T-1-10'] });
+  const after = M.readCauses(graph)[SIG];
+  assert.deepEqual({ ...after, repair: null }, { ...before, repair: null }, 'the other fields of the cause are untouched');
+});
+
+test('recordRepair: the ticket list stays at 16 while attempts keeps counting', () => {
+  const { graph } = scratch();
+  const ids = Array.from({ length: 16 }, (_, i) => `T-1-${i + 10}`);
+  store(graph, { [SIG]: causeWith({ repair: { attempts: 16, tickets: ids } }) });
+  const got = M.recordRepair(graph, { signature: SIG, ticket: 'T-1-99' });
+  assert.equal(got.attempts, 17);
+  assert.equal(got.tickets.length, 16);
+  assert.deepEqual(got.tickets, [...ids.slice(1), 'T-1-99'], 'the oldest entry is the one dropped');
+  assert.deepEqual(M.readCauses(graph)[SIG].repair, got);
+});
+
+test('recordRepair: attempts above 1000 throw and the record is byte-identical', () => {
+  const { graph } = scratch();
+  store(graph, { [SIG]: causeWith({ repair: { attempts: 1000, tickets: ['T-1-9'] } }) });
+  const bytes = readRaw(graph);
+  assert.throws(() => M.recordRepair(graph, { signature: SIG, ticket: 'T-1-10' }), /ci-causes\.json/);
+  assert.equal(readRaw(graph), bytes);
+  assert.deepEqual(M.recordRepair(graph, { signature: SIG, ticket: 'T-1-9' }), { attempts: 1000, tickets: ['T-1-9'] });
+});
+
+test('recordRepair: a bad signature, a missing cause or a bad ticket id throws and writes nothing', () => {
+  const { graph } = recorded();
+  const bytes = readRaw(graph);
+  for (const [signature, ticket] of [
+    ['unknown-0123456789abcdef', 'T-1-9'], ['unknown', 'T-1-9'], ['', 'T-1-9'], [undefined, 'T-1-9'], ['ABCDEF0123456789', 'T-1-9'],
+    ['0123456789abcde', 'T-1-9'], [SIG2, 'T-1-9'], [SIG, 'T 1'], [SIG, ''], [SIG, undefined], [SIG, 7], [SIG, '-T'],
+  ]) {
+    assert.throws(() => M.recordRepair(graph, { signature, ticket }), Error, JSON.stringify([signature, ticket]));
+  }
+  assert.equal(readRaw(graph), bytes);
+  const fresh = scratch().graph;
+  assert.throws(() => M.recordRepair(fresh, { signature: SIG, ticket: 'T-1-9' }), /ci-causes\.json/);
+  assert.ok(!fs.existsSync(causeFile(fresh)), 'no record is created for a cause nobody recorded');
+});
+
+test('recordRepair: an unreadable record is refused, not replaced', () => {
+  const { graph } = scratch();
+  fs.writeFileSync(causeFile(graph), 'garbage');
+  assert.throws(() => M.recordRepair(graph, { signature: SIG, ticket: 'T-1-9' }), /ci-causes\.json/);
+  assert.equal(readRaw(graph), 'garbage');
+});
+
+test('clearBase: the same head changes nothing; another head retires the base and keeps the rest', () => {
+  const { graph } = scratch();
+  store(graph, {
+    [SIG]: causeWith({ base: { pr: 7, head: HEAD }, repair: { attempts: 2, tickets: ['T-1-8', 'T-1-9'] } }),
+    [SIG2]: causeWith({ base: { pr: 7, head: HEAD2 } }),
+  });
+  const bytes = readRaw(graph);
+  assert.deepEqual(M.clearBase(graph, { head: HEAD.toUpperCase() }), [SIG2], 'a head that differs only in case is the same head');
+  const mid = M.readCauses(graph);
+  assert.deepEqual(mid[SIG].base, { pr: 7, head: HEAD });
+  assert.equal(mid[SIG2].base, null);
+  assert.deepEqual(mid[SIG2].tickets, causeWith().tickets);
+  assert.deepEqual(M.clearBase(graph, { head: HEAD }), [], 'nothing left to clear for this head');
+  assert.notEqual(readRaw(graph), bytes);
+  const stable = readRaw(graph);
+  assert.deepEqual(M.clearBase(graph, { head: HEAD }), []);
+  assert.equal(readRaw(graph), stable, 'a call that clears nothing writes nothing');
+  assert.deepEqual(M.clearBase(graph, { head: 'c'.repeat(40) }), [SIG]);
+  const end = M.readCauses(graph)[SIG];
+  assert.equal(end.base, null);
+  assert.deepEqual(end.repair, { attempts: 2, tickets: ['T-1-8', 'T-1-9'] });
+  assert.deepEqual(Object.keys(end.tickets), ['T-1-1']);
+});
+
+test('clearBase: a null head clears every base and the list comes back sorted', () => {
+  const { graph } = scratch();
+  store(graph, {
+    [SIG2]: causeWith({ base: { pr: 7, head: HEAD } }),
+    [SIG]: causeWith({ base: { pr: 8, head: HEAD2 } }),
+    '1111111111111111': causeWith(),
+  });
+  assert.deepEqual(M.clearBase(graph, { head: null }), [SIG, SIG2]);
+  for (const cause of Object.values(M.readCauses(graph))) assert.equal(cause.base, null);
+});
+
+test('clearBase: a malformed head throws and writes nothing; an absent record is empty and stays absent', () => {
+  const { graph } = scratch();
+  store(graph, { [SIG]: causeWith({ base: { pr: 7, head: HEAD } }) });
+  const bytes = readRaw(graph);
+  for (const head of ['zz', 'abc', 'a'.repeat(65), '', undefined, 7, {}, 'a'.repeat(39) + 'g']) {
+    assert.throws(() => M.clearBase(graph, { head }), Error, JSON.stringify(head));
+  }
+  assert.equal(readRaw(graph), bytes);
+  const fresh = scratch().graph;
+  assert.deepEqual(M.clearBase(fresh, { head: HEAD }), []);
+  assert.deepEqual(M.clearBase(fresh, { head: null }), []);
+  assert.ok(!fs.existsSync(causeFile(fresh)));
+});
+}
+
 done();
