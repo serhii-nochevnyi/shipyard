@@ -545,6 +545,8 @@ const CAUSE_TICKETS_MAX = 64;
 const CAUSE_SIG = /^[0-9a-f]{16}$/;
 const CAUSE_HEAD = /^[0-9a-fA-F]{7,64}$/;
 const CAUSE_TICKET = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CAUSE_FILE_MAX = 512;
+const CAUSE_ERROR_CLASS_MAX = 64;
 const CAUSE_ROWS_MAX_BYTES = 8 * 1024 * 1024;
 
 function touches(declarations, file) {
@@ -584,8 +586,8 @@ function readCauses(graphDir) {
     if (!CAUSE_SIG.test(sig)) throw bad(`signature ${JSON.stringify(sig)} is not 16 lowercase hex digits`);
     const c = doc.causes[sig];
     if (!isObj(c)) throw bad(`${sig} must be an object`);
-    if (typeof c.file !== 'string' || c.file.length > 512) throw bad(`${sig}.file must be a string of at most 512 characters`);
-    if (typeof c.error_class !== 'string' || c.error_class.length > 64) throw bad(`${sig}.error_class must be a string of at most 64 characters`);
+    if (typeof c.file !== 'string' || c.file.length > CAUSE_FILE_MAX) throw bad(`${sig}.file must be a string of at most 512 characters`);
+    if (typeof c.error_class !== 'string' || c.error_class.length > CAUSE_ERROR_CLASS_MAX) throw bad(`${sig}.error_class must be a string of at most 64 characters`);
     if (c.base !== null) {
       if (!isObj(c.base) || !Number.isInteger(c.base.pr) || c.base.pr < 1) throw bad(`${sig}.base.pr must be a positive integer`);
       if (typeof c.base.head !== 'string' || !CAUSE_HEAD.test(c.base.head)) throw bad(`${sig}.base.head is not a commit sha`);
@@ -609,10 +611,27 @@ function readCauses(graphDir) {
   return doc.causes;
 }
 
+function checkCauseRequest({ ticket, head, file, error_class: errorClass, base }) {
+  const refuse = (field, why) => new Error(`${CAUSE_FILE}: ${field} ${why}`);
+  const absent = (v) => v === undefined || v === null || v === '';
+  if (!absent(ticket) && !(typeof ticket === 'string' && CAUSE_TICKET.test(ticket))) throw refuse('ticket', 'must be a ticket id');
+  if (!absent(ticket) && !(typeof head === 'string' && CAUSE_HEAD.test(head))) throw refuse('head', 'must be a commit sha of 7 to 64 hex digits');
+  if (!absent(file) && !(typeof file === 'string' && file.length <= CAUSE_FILE_MAX)) throw refuse('file', `must be a string of at most ${CAUSE_FILE_MAX} characters`);
+  if (!absent(errorClass) && !(typeof errorClass === 'string' && errorClass.length <= CAUSE_ERROR_CLASS_MAX)) {
+    throw refuse('error_class', `must be a string of at most ${CAUSE_ERROR_CLASS_MAX} characters`);
+  }
+  if (base !== undefined && base !== null) {
+    if (typeof base !== 'object' || Array.isArray(base)) throw refuse('base', 'must be an object');
+    if (!Number.isInteger(base.pr) || base.pr < 1) throw refuse('base.pr', 'must be a positive integer');
+    if (typeof base.head !== 'string' || !CAUSE_HEAD.test(base.head)) throw refuse('base.head', 'must be a commit sha of 7 to 64 hex digits');
+  }
+}
+
 function recordCause(graphDir, { signature, ticket, head, file, error_class: errorClass, base }) {
   if (!signature || isUnknownSignature(signature) || !CAUSE_SIG.test(signature)) {
     throw new Error(`${CAUSE_FILE}: ${JSON.stringify(signature)} is not a known signature and cannot be recorded`);
   }
+  checkCauseRequest({ ticket, head, file, error_class: errorClass, base });
   const { writeAtomic } = require('./lock.cjs');
   const target = path.join(graphDir, CAUSE_FILE);
   return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
@@ -904,15 +923,24 @@ if (require.main === module) {
     if (!ticket) usage('usage: failure-signature.cjs cause <ticket> --signature <sig> --head <sha> [--file <path>] [--error-class <word>] [--base-pr <n> --base-head <sha>] [--json]');
     if (!flags.signature) usage('cause needs --signature <sig>');
     if (!flags.head) usage('cause needs --head <sha>');
+    const hasPr = flags['base-pr'] !== undefined;
+    const hasBaseHead = flags['base-head'] !== undefined;
+    if (hasPr !== hasBaseHead) usage('cause needs --base-pr and --base-head together');
+    let base;
+    if (hasPr) {
+      if (!/^[0-9]+$/.test(flags['base-pr']) || !Number.isSafeInteger(Number(flags['base-pr'])) || Number(flags['base-pr']) < 1) {
+        usage('--base-pr must be a positive integer');
+      }
+      if (!CAUSE_HEAD.test(flags['base-head'])) usage('--base-head must be a commit sha of 7 to 64 hex digits');
+      base = { pr: Number(flags['base-pr']), head: flags['base-head'] };
+    }
     requireGraph();
     try {
       if (!isUnknownSignature(flags.signature)) {
-        const basePr = Number(flags['base-pr']);
         recordCause(GRAPH_DIR, {
           signature: flags.signature, ticket, head: flags.head, file: flags.file,
           error_class: flags['error-class'],
-          base: flags['base-pr'] && flags['base-head'] && Number.isInteger(basePr)
-            ? { pr: basePr, head: flags['base-head'] } : undefined,
+          base,
         });
       }
       const got = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket });
