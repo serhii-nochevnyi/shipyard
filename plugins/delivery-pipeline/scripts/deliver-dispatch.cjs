@@ -1751,6 +1751,15 @@ function aggregateChecks(ctx, pr) {
   }
 }
 
+function aggregatePdfReview(ctx, pr) {
+  const reviews = require('./phase-code-review.cjs');
+  const owed = (ctx.options.pdfReviewOwed || reviews.pdfReviewOwed)({ worktree: ctx.worktree, repo: ctx.repo.slug, pr: pr.number },
+    { execFileSync });
+  if (!['not_applicable', 'done'].includes(owed?.state)) {
+    fail('REVIEW_UNVERIFIED', `aggregate ready: the pdf-review of the epic pull request is ${owed?.state ?? 'unknown'} (${owed?.reason ?? 'pdf_review_unreadable'})`);
+  }
+}
+
 function aggregateReview(ctx, input, pr) {
   const live = { number: pr.number, state: 'OPEN', headRefName: pr.head.ref, headRefOid: pr.head.sha,
     baseRefName: pr.base.ref, baseRefOid: pr.base.sha };
@@ -1758,6 +1767,7 @@ function aggregateReview(ctx, input, pr) {
     repo: input.foreign ? ctx.repo.slug : null, pr: pr.number, live };
   if (ctx.options.aggregateReview) {
     if (ctx.options.aggregateReview(args) !== true) fail('REVIEW_UNVERIFIED', 'aggregate current-head review evidence is missing');
+    aggregatePdfReview(ctx, pr);
     return;
   }
   const reviews = require('./phase-code-review.cjs');
@@ -1774,6 +1784,7 @@ function aggregateReview(ctx, input, pr) {
       || verdict.head !== live.headRefOid || verdict.base_commit !== live.baseRefOid || verdict.pr !== pr.number) {
     fail('REVIEW_UNVERIFIED', 'aggregate ready requires current phase code and architecture review evidence');
   }
+  aggregatePdfReview(ctx, pr);
   aggregateChecks(ctx, pr);
 }
 
