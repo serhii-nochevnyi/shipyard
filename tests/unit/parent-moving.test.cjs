@@ -24,7 +24,7 @@ const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harne
 const SCRIPTS = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts');
 const SENTINEL = path.join(SCRIPTS, 'sentinel.cjs');
 const {
-  movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, causeHoldOf,
+  movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, causeHoldOf, repairIsLive,
 } = require(path.join(SCRIPTS, 'parent-moving.cjs'));
 const { computeFront, formatFront, sharedCausesOf } = require(path.join(SCRIPTS, 'front.cjs'));
 
@@ -420,6 +420,49 @@ test('a corrupt ci-causes.json holds nothing and names the file', () => {
   assert.ok(err.includes('ci-causes.json'), err);
   assert.strictEqual(bucketOf(computeFront(fx.t, fx.st, { sharedCauses: causes }), 'A'), 'actionable.fix');
   assert.strictEqual(duty(fx.root).byId.A.action, 'ci-fix');
+});
+
+test('repairIsLive answers directly', () => {
+  const ctx = (over = {}) => ({ self: 'A', tickets: { R: {} }, state: { R: { status: 'pr-open' } }, ...over });
+  assert.strictEqual(repairIsLive('R', ctx()), true);
+  for (const bad of [undefined, null, '', 7]) assert.strictEqual(repairIsLive(bad, ctx()), false);
+  assert.strictEqual(repairIsLive('A', ctx({ tickets: { A: {} }, state: { A: { status: 'pr-open' } } })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ tickets: {} })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ state: {} })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ state: { R: { status: 'merged' } } })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ parked: ['R'] })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ parked: new Set(['R']) })), false);
+  assert.strictEqual(repairIsLive('R', ctx({ parked: ['Z'] })), true);
+  assert.strictEqual(repairIsLive('R'), false);
+});
+
+test('the board, the guard and decideCause agree on every liveness variant', () => {
+  const { decideCause } = require(path.join(SCRIPTS, 'failure-signature.cjs'));
+  const variants = {
+    live: { shared: true },
+    merged: { shared: false, mut: (fx) => { fx.st.R.status = 'merged'; } },
+    sessionPark: { shared: false, parked: ['R'] },
+    durablePark: { shared: false, mut: (fx) => {
+      spawnSync(process.execPath, [path.join(SCRIPTS, 'escalation-record.cjs'), 'mark', 'R', 'needs a human', '--graph', fx.graph], { encoding: 'utf8' });
+    } },
+    missingTicket: { shared: false, mut: (fx) => { delete fx.t.R; } },
+    noBoardRow: { shared: false, mut: (fx) => { delete fx.st.R; } },
+    self: { shared: false, repair: ['A'] },
+  };
+  for (const [name, v] of Object.entries(variants)) {
+    const fx = causeFixture({ repair: v.repair });
+    if (v.mut) v.mut(fx);
+    fs.writeFileSync(path.join(fx.graph, 'tickets.json'), JSON.stringify({ tickets: fx.t, epics: {} }));
+    fs.writeFileSync(path.join(fx.graph, 'delivery-state.json'), JSON.stringify(fx.st));
+    const parked = v.parked || [];
+    const decided = decideCause({ graphDir: fx.graph, signature: SIG, ticket: 'A', parked }).shared;
+    const boardParked = name === 'durablePark' ? ['R'] : parked;
+    const board = bucketOf(boardOf(fx, { parked: boardParked }), 'A') === 'waiting.parent';
+    const guard = duty(fx.root, parked.length ? ['--parked', parked.join(',')] : []).byId.A.action === 'wait-parent';
+    assert.strictEqual(decided, v.shared, `${name}: decideCause`);
+    assert.strictEqual(board, v.shared, `${name}: board`);
+    assert.strictEqual(guard, v.shared, `${name}: guard`);
+  }
 });
 
 test('causeHoldOf answers directly', () => {
