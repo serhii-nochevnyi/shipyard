@@ -14,7 +14,7 @@ const { repositoryAndRoot } = require('./epic-admission.cjs');
 const { runScoped, scopedChildActive } = require('./command-runner.cjs');
 const { activeParks, fingerprint, parkFingerprint } = require('./escalation-record.cjs');
 const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
-const { computeFront, dependencyDigest, authenticateEpicObserver, readEpicView } = require('./front.cjs');
+const { computeFront, dependencyDigest, authenticateEpicObserver, readEpicView, boardHolds } = require('./front.cjs');
 const { projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { normalizeObservation } = require('./tracker-eligibility.cjs');
 const { createCapacityCoordinator } = require('./capacity-lease.cjs');
@@ -1015,13 +1015,13 @@ function validateRebuilt(direction, reference, graphDir, tickets, members, facts
   }
   if (independent) return null;
   const checkpoint = store.epics[epicKey(reference)].checkpoint;
-  return legacyFront(tickets, facts, members.map(member => member.ticket), checkpoint.parks);
+  return legacyFront(tickets, facts, members.map(member => member.ticket), checkpoint.parks, graphDir);
 }
 
-function legacyFront(tickets, facts, ids, parks) {
+function legacyFront(tickets, facts, ids, parks, graphDir) {
   const eligible = new Set(ids);
   const front = computeFront(tickets, facts.state, { ...facts.observation.scheduling,
-    ownedTickets: ids, parked: Object.keys(parks) });
+    ownedTickets: ids, parked: Object.keys(parks), ...boardHolds(graphDir, tickets) });
   for (const section of ['actionable', 'waiting', 'parked']) {
     for (const [key, rows] of Object.entries(front[section])) {
       if (Array.isArray(rows)) front[section][key] = rows.filter(ticket => eligible.has(ticket));
@@ -1073,7 +1073,7 @@ function coordinatorView({ graphDir, phase, reference }) {
       relatedBranches: [observed.pr_base, row.epic].filter(Boolean) })).status === 'legacy';
   });
   const parked = Object.fromEntries((facts.front.parked_by_run || []).filter(ticket => authorizedIds.includes(ticket)).map(ticket => [ticket, {}]));
-  const front = legacyFront(tickets, facts, authorizedIds, { ...parked, ...view.checkpoint?.parks });
+  const front = legacyFront(tickets, facts, authorizedIds, { ...parked, ...view.checkpoint?.parks }, graphDir);
   return { mode: 'legacy', authorizedIds, front, outstanding: [] };
 }
 

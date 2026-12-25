@@ -51,7 +51,7 @@ const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname,
 const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
-  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope, sharedCausesOf, scopeWithRepairs } = require('./front.cjs');
+  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope, boardHolds, scopeWithRepairs } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
 const { createGraphRunStore, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, candidateRevisions, publicationHead,
@@ -1795,10 +1795,10 @@ function publishState(runFacts) {
   };
   const protectedOwned = controllerTickets.size ? Object.keys(state).filter(id => !controllerTickets.has(id)) : undefined;
   runScope = scopeTickets ? scopeWithRepairs(scopeTickets, { tickets, state,
-    causes: sharedCausesOf(GRAPH_DIR, tickets),
+    causes: scopeTickets ? boardHolds(GRAPH_DIR, tickets).sharedCauses : {},
     parked: new Set([...runParked, ...Object.keys(DRIFTED), ...Object.keys(ESCALATED)]) }) : null;
   const scopedOwned = ownedWithinScope(protectedOwned, runScope);
-  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked, ...boardHolds(GRAPH_DIR, tickets),
     ...(scopedOwned ? { ownedTickets: scopedOwned } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
