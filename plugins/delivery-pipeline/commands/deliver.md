@@ -108,7 +108,11 @@ and summarize (Step 5).
 was opened): pick it up at Step 3 (did-work gate, then open the PR).
 
 Pass back only what the SESSION knows: `state-sync.cjs --parked T-04-01,T-05-07`
-for tickets parked this run. Anything you expect to still be true tomorrow is
+for tickets parked this run. A ticket that is only outside this run's scope is not
+parked; it is filtered, never parked, and listed in the summary. Pass the run's
+tickets as a scope, never as parked; every `state-sync.cjs` of an ordinary run takes
+`--scope "$RUN_TICKETS"`, because the flag belongs to the call and a call without
+it publishes a board that lists every ticket again. Anything you expect to still be true tomorrow is
 recorded, and the front reads it back itself:
 - `escalation-record.cjs mark <T> <reason...>` — this PR needs a human. Lifts when
   the PR moves (push, review answer, undraft) or on `clear`.
@@ -640,7 +644,7 @@ each result. A refusal still holds the intent and completion.
    return from `/shipyard:deliver` and resume after a later Gate 2 passes), and with
    none route to `/shipyard:decompose`. NEVER construct tickets.json by hand,
    bypassing validate-graph.
-2. `state-sync.cjs --graph "$GRAPH"` (with `--epic-binding "$BINDING"` when bound) rebuilds delivery-state from GitHub (the local file
+2. `state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS"` (a bound run passes `--epic-binding "$BINDING"` instead and never `--scope`; before Step 1 has chosen a list, pass neither) rebuilds delivery-state from GitHub (the local file
    is a cache). It also publishes the native GSD read model via `gsd-sync.cjs`
    (honours `delivery_pipeline.gsd_sync: false`; otherwise a projection refusal is
    a delivery error).
@@ -686,6 +690,12 @@ each result. A refusal still holds the intent and completion.
   become ready once the chosen ones advance; after each state-sync pick up new
   ready tickets and execute them (Step 3). "Everything reachable" is the closure
   of the graph from roots to leaves — drive it to the fixpoint without re-asking.
+- **Run list.** Keep the run's tickets as a comma list in `RUN_TICKETS`: the chosen
+  tickets plus every ticket that depends on one of them, directly or through others,
+  recomputed from the graph before each `state-sync.cjs` so that the expandable scope
+  above is always inside it. A scope of "everything reachable" or "all ready" has no
+  list and passes no --scope; a run bound to an epic never passes it, because the
+  script refuses the pair.
 - A chosen blocked ticket → clarify AT THAT POINT. In epic-stacked "blocked" means
   the parent has no branch yet — usually adding the parent suffices. In
   direct-to-main it means the parent is not merged.
@@ -1037,8 +1047,19 @@ prints `0 agents` the project config does not parse: fix the file.
    parent), PR hygiene, the `pdf-review:skip` label (base is the ticket's epic or a
    same-epic parent's branch: listed, created if missing, before the push), `publish-gate.cjs`,
    `git push`, `gh pr create --draft` (with that label), the ledger entry. On a refusal:
-   - scope: a decision, never a retry — revert the stray edit and escalate, or
-     re-plan with the path declared;
+   - scope: a decision, never a retry — revert a stray edit. When the ticket
+     really needs a file its plan did not declare, record a small exception:
+
+     ```sh
+     node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/scope-gate.cjs extend <T> --worktree <worktree> --base <state[T].base> --graph <project-root>/.planning/graph
+     ```
+
+     It accepts up to three exact files that no unfinished ticket owns and that are
+     not planning, lock or CI files, records them outside the plan so no digest
+     changes, and refuses with a reason per path. After it records, run the
+     ticket's attempt again, because only a new attempt reads the extension. When it
+     refuses, or a fourth file is needed, re-plan with the path declared or
+     escalate;
    - comment policy: `comment-policy.cjs clean <T> --worktree <worktree> --base
      <state[T].base> --json` previews, review the lines, `clean --apply --json`
      (full-line additions only), rerun the ticket Verification, amend the commit and
@@ -1178,8 +1199,10 @@ and `base_head` fields to the same pinned command. Resync if the live PR differs
 from the delivery board or cannot be verified. For
 `flake_candidate`, request a single rerun and record the observed red or green
 result with the host's signature and head. A red result needs a fresh locator
-from the new attempt. Treat `unknown_signature`, `already_observed`, a refused
-request and uncertain publication as holds. Reconcile a pending signed
+from the new attempt. Treat `unknown_signature`, `already_observed`, `shared_cause`, a refused
+request and uncertain publication as holds. A `shared_cause` outcome means one
+repair already covers this failure: dispatch nothing, charge nothing and continue
+the front. Reconcile a pending signed
 publication through its candidate before dispatching again. When a verified
 no-source repair leaves its checked job red, use the same one-shot rerun
 procedure. An explicit `repair_result.status=escalate` follows the human path.
@@ -1208,7 +1231,7 @@ stops the repair decision.
 
 ```text
 loop:
-  a. state-sync.cjs → this PR's checks
+  a. state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS" → this PR's checks
      failing on Codex → follow Codex CI duty above.
      failing on Claude → SIGN THE FAILURE FIRST; the verdict decides whether a fixer is even
        the right move. Never dispatch straight off a red check.
@@ -1216,11 +1239,22 @@ loop:
              | failure-signature.cjs compute --job <check name> --json
            → {signature, error_class, test_id, file}. It never fails (an
              unreadable log signs as `unknown`) and runs in the worktree.
+       a1b. failure-signature.cjs cause <T> --signature <sig> --head <head sha>
+             --file <file> --error-class <error_class> --json
+           → {shared, reason, with, file, repair}. It records this ticket's
+             observation; a failure that signs as unknown is never shared.
        a2. failure-signature.cjs verdict <T> --signature <sig> --head <head sha>
              --k <pipeline.plan_defect_signatures> --json
            → one of: first | progress | repeat | repeat_exhausted |
              flake_candidate | flake | plan_defect
        a3. branch on it. The last three do NOT dispatch a fixer:
+
+       shared — `shared: true`: one repair covers this failure (it already fails on
+         the base, or fails the same way on other tickets whose changes do not touch
+         the failing file). No fixer, do NOT CHARGE THE ATTEMPT, log nothing as an
+         attempt, and CONTINUE the front: the CI cause route opens the single repair
+         ticket, the board holds this ticket behind it, and the hold ends when that
+         ticket merges or this ticket's head changes.
 
        flake — already quarantined. No fixer and do NOT CHARGE THE ATTEMPT: log
          `log-event.cjs attempt … n=<next_n> outcome=flake signature=<sig>
@@ -1576,10 +1610,28 @@ onto the attempt event. Continue until each PR is green or parked, then recomput
 the front below.
 
 **Loop-back to the fixpoint (after each round/merge — mandatory).**
-1. `state-sync.cjs` — fresh state and board, with the native GSD projection from
+1. `state-sync.cjs --graph "$GRAPH" --scope "$RUN_TICKETS"` — fresh state and board, with the native GSD projection from
    the same snapshot. Then, as a SEPARATE act from the project directory, run the
    tracker projection ("Tracker projection — the acting half"): it is neither
    actionable nor a reason to block.
+   Once per round, after the refresh, run the CI cause route:
+
+   ```sh
+   node ${SHIPYARD_SCRIPTS:-${CLAUDE_PLUGIN_ROOT}/scripts}/phase-repair.cjs ci-causes <phase-directory> --phase <N> --graph <project-root>/.planning/graph
+   ```
+
+   (add `--repo owner/name` for a foreign repository). It reads the epic pull
+   request's recorded checks and every recorded shared cause and opens at most one
+   repair ticket per cause, and no more than `max_attempts` for a cause. Show its
+   JSON. `admitted` tickets are ordinary new work for the next refresh; quote every
+   `human` entry in the summary as a blocker with its `reason`
+   (`attempts_exhausted`, `epic_ci_unreadable`, `unknown_signature`, `no_file`,
+   `files_outside_phase`, `epic_membership_fixed`); `waiting` needs nothing. The
+   repair ticket of a CI cause is the only ticket that may edit a lock file or CI
+   configuration the phase does not own. The epic pull request becomes ready only
+   with green checks (`epic-branch.sh ready` refuses failing, running, cancelled,
+   unreadable or unreported checks with `CI_UNVERIFIED`), so a red epic is never
+   readied by hand.
 2. For active delivery, select from the scoped front and keep the three-stage Jira contract. For legacy delivery, repeat the tracker eligibility pass for every pending/ready ticket in
    the expanded scope, especially tickets newly unblocked by the round. Take one
    issue read per pending candidate per loop-back round/generation, record
@@ -1602,6 +1654,10 @@ the front below.
    node "$SCRIPTS/ci-wait.cjs" --graph "$GRAPH" --epic-binding "$BINDING" --json
    node "$SCRIPTS/state-sync.cjs" --graph "$GRAPH" --epic-binding "$BINDING"
    ```
+
+   On an ordinary run the `state-sync.cjs` of that pair takes `--scope "$RUN_TICKETS"`
+   in place of `--epic-binding`, and `ci-wait.cjs` keeps the scope of the board it
+   reads, so it takes no flag.
 
    The active waiter keeps its checkpoint under the bound epic. The upgraded
    legacy waiter observes the bound phase. Route any retry through the exact
@@ -1646,10 +1702,14 @@ lists actionable work; where it does not, the rule is yours alone. Two consequen
 - **Do not treat a summary as an ending.** Post it if it helps, then keep going.
   Run `stop-gate.cjs` yourself — pipe it `{"session_id":"<this session id>"}` — to
   check whether stopping here is legitimate.
-- **If work must NOT be taken, park it — do not leave it listed.**
-  `escalation-record.cjs mark` when a human must decide, `drift-record.cjs mark`
-  when the plan predates what shipped. A parked item leaves the front; an ignored
-  one does not.
+- **Work outside this run is filtered, never parked.** A ticket outside the run's
+  scope is not a blocker: `state-sync.cjs --scope` leaves it out of the board the
+  stop gate reads and prints it on an `outside this run:` line, so do not
+  `escalation-record.cjs mark` it, do not pass it to `--parked`, and do not
+  `drift-record.cjs mark` it for being out of scope; list it in the summary. Work
+  that is in scope but must not be taken is parked: `escalation-record.cjs mark`
+  when a human must decide, `drift-record.cjs mark` when the plan predates what
+  shipped; a parked item leaves the front, an ignored one does not.
 
 The gate is deliberately narrow (one refusal per cascade round, capped by
 `SHIPYARD_STOP_GATE_MAX_BLOCKS`, silent over a ticket an agent holds, a phase
@@ -1712,6 +1772,10 @@ driving PRs hands the user a half-truth.
    `merged:` line, quote it) / **green, awaiting human** (checkpoint approval, an
    integration-branch merge) / **blockers** (park-blocked with a reason and what
    would unblock it) / **still moving** (anything the guard handed back mid-CI).
+   List the tickets outside the run's scope on one line, `Outside this run: <ids>`,
+   copying the ids from the `outside this run:` line `state-sync.cjs` printed, with no
+   reason beyond the scope; they are not blockers and are not counted in the four
+   buckets; omit the line when there are none.
    State explicitly that autonomous motion is exhausted and why each blocker
    remained. Fold in the guard's report verbatim where it is more specific than
    your own view (`sentinel.cjs report`). Add a metrics summary:
