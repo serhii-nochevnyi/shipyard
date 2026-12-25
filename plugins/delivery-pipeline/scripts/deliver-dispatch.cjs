@@ -38,7 +38,7 @@ const { hintForError } = require('./refusal-hints.cjs');
 const DELIVERY_HOSTS = Object.freeze({ codex: 'codex-delivery-host.cjs', claude: 'claude-delivery-host.cjs' });
 // @contract: epic-flow PRs (base is the epic or a same-epic parent branch) carry pdf-review:skip, ensured pre-push.
 const PDF_REVIEW_SKIP = 'pdf-review:skip';
-const PDF_REVIEW_SKIP_DESCRIPTION = 'Shipyard epic-flow PR: pdf-review runs only with the operator\'s consent';
+const PDF_REVIEW_SKIP_DESCRIPTION = 'Epic-flow PR: pdf-review runs on the epic PR';
 const epicFlowBase = (base, row, graph) => typeof row.epic === 'string' && row.epic !== '' && (base === row.epic
   || Object.values(object(graph) && object(graph.tickets) ? graph.tickets : {}).some((t) => object(t) && t.epic === row.epic && t.branch === base));
 
@@ -3204,6 +3204,7 @@ module.exports = Object.freeze({
   verifyAggregateSubmission,
   verifyPublicationSubmission,
   PDF_REVIEW_SKIP,
+  PDF_REVIEW_SKIP_DESCRIPTION,
   pidLive,
   dispatchStateDir,
   main,

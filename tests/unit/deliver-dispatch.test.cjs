@@ -2214,6 +2214,8 @@ test('a PR into its epic or onto a same-epic parent branch is created with pdf-r
       assert.equal(p.publish().pr, 77);
       const labelCalls = p.calls.filter((c) => c.key === 'gh label').map((c) => c.args.slice(0, 3));
       assert.deepEqual(labelCalls, [['label', 'list', '--json'], ['label', 'create', 'pdf-review:skip']]);
+      assert.equal(deliverDispatch.PDF_REVIEW_SKIP_DESCRIPTION, 'Epic-flow PR: pdf-review runs on the epic PR');
+      assert.equal(p.calls.find((c) => c.key === 'gh label' && c.args[1] === 'create').args[p.calls.find((c) => c.key === 'gh label' && c.args[1] === 'create').args.indexOf('--description') + 1], 'Epic-flow PR: pdf-review runs on the epic PR');
       assert.ok(p.keys().lastIndexOf('gh label') < p.keys().indexOf('git push'), 'the label exists before anything is pushed');
       assert.equal(p.arg('gh pr', '--label'), 'pdf-review:skip');
       assert.equal(p.arg('gh pr', '--base'), base);

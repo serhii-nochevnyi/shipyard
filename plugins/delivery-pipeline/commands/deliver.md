@@ -159,15 +159,34 @@ its own merge depends on. A single
 (high-risk approval, adr-outdated, merge) are parking "on a human": mark
 "awaiting human", continue, and tally at the end.
 
-## Reviews: shipyard and GitHub, never pdf-review without consent
+## Reviews: shipyard, and pdf-review once per epic pull request
 
-Never run pdf-review (`/pdf-review:run`, `$pdf-review…` or any pdf-review skill)
-without the user's explicit permission in this session. Every PR `publish`
-opens into its epic branch (`epic/<phase>`, or `feat/<slug>` in a target
-project) or onto the branch of a parent ticket in the same epic carries `pdf-review:skip`,
-which turns the pdf-review merge gate green without a review; a PR into the
-default branch gets no label. Review with shipyard's own roles (code-review,
-arch-review, integrator, review-fix) and your runtime's review tools.
+pdf-review (`/pdf-review:run`, `$pdf-review…` or any pdf-review skill) is run
+only as the step below. The user's standing permission covers that one run and
+nothing else. Every PR `publish` opens into its epic branch (`epic/<phase>`, or
+`feat/<slug>` in a target project) or onto the branch of a parent ticket in the
+same epic carries `pdf-review:skip`, which turns the pdf-review merge gate green
+without a review; a PR into the default branch gets no label. Review with
+shipyard's own roles (code-review, arch-review, integrator, review-fix) and your
+runtime's review tools.
+
+### pdf-review on the epic pull request (once)
+
+Where the loop makes the epic ready (Step 5, before `phase-code-review.cjs gate`),
+in this order:
+
+a. Start only after the code review, integration review and architecture review of the epic pull request pass on its current head and the epic checks are green.
+b. Run `phase-code-review.cjs pdf-review-owed <phase-directory> --phase <N> --pr <P> --worktree <epic worktree> --runtime <runtime> [--repo owner/name] [--graph "$GRAPH"]` and act on `state`: `not_applicable` and `done` go straight to ready; `unavailable_runtime`, `human` and `unknown` stop at the human with the `reason` named (`pdf_review_degraded`, `pdf_review_revmux_missing`, `pdf_review_tree_dirty`, `pdf_review_branch_not_at_head`, an unreadable pull request); `owed` continues.
+c. Check the preferences with `prefs.js get duo`, `prefs.js get viewer` and `prefs.js get lang` of the installed plugin; exit 3 means unset: name the missing key and stop at the human.
+d. From the epic worktree run the `pdf-review:run` skill once, opening no viewer and applying nothing inside the skill.
+e. Read `<run dir>/report.json`; the run is degraded unless `sources.expected` equals `sources.reported` (positive integers) and `sources.degraded` is `[]`.
+f. Write `decisions.json` with `{ id, decision, reason }` for every item of `findings`, `open_questions`, `pre_existing` and `immaterial`: a finding that is wrong against the code is `declined` with a one-sentence reason, a finding that is right is `no_action` with the reason `repaired separately`, every other item is `no_action`; publish the decisions at once.
+g. For a degraded run admit nothing and hand the epic to the human (the published result carries `Partial review —`).
+h. For each right finding write `{ source: 'pdf-review', id, fix_ticket: { title, scope, files, depends_on, decision } }` into a `sources.json` as `pdfReview` and run `phase-repair.cjs admit <phase-directory> --phase <N> --graph "$GRAPH" --sources sources.json --pdf-review-report <run dir>/report.json`; admitted tickets run through the ordinary rounds, human items go to the human.
+i. When the repair tickets are merged into the epic, the internal reviews run again on the repaired head and the epic is made ready; pdf-review is not run again.
+
+A red `pdf-review` check on the epic pull request means this review is owed,
+never a CI failure to repair.
 
 ## The PR sentinel (вартовий) — leave a guard, take the next work
 
