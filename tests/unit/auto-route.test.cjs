@@ -52,7 +52,7 @@ suite('auto-route — shouldInject classification');
 test('both runtimes forbid pdf-review without permission and name the reviews to run instead', () => {
   for (const text of [claudePolicy(), codexBlock(1), codexBlock(2), codexBlock(2, true)]) {
     const flat = text.replace(/\s+/g, ' ');
-    assert.match(flat, /Never run pdf-review .* without the user's explicit permission\./);
+    assert.match(flat, /Never run pdf-review .* without the user's explicit permission, except the one run the delivery conveyor makes on an epic pull request/);
     assert.match(flat, /shipyard's own review roles and your own review tools\./);
   }
 });
