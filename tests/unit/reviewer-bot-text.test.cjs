@@ -50,6 +50,33 @@ for (const file of promptFiles()) {
   });
 }
 
+function walk(dir, out) {
+  if (!fs.existsSync(dir)) return out;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name === 'node_modules') continue;
+    const f = path.join(dir, e.name);
+    if (e.isDirectory()) walk(f, out);
+    else if (e.isFile()) out.push(f);
+  }
+  return out;
+}
+
+for (const sub of ['scripts', 'workflows', 'hooks']) {
+  for (const file of walk(path.join(PLUGIN, sub), [])) {
+    if (path.basename(file) === 'reviewer-bot-text.test.cjs') continue;
+    test(`${path.relative(PLUGIN, file)} names no reviewer product`, () => {
+      const text = fs.readFileSync(file, 'utf8');
+      assert.ok(!/coderabbit|copilot/i.test(text), `${path.relative(PLUGIN, file)} names a reviewer product`);
+    });
+  }
+}
+
+for (const f of ['claude-role-host.cjs', 'dispatch-boundary.cjs']) {
+  test(`${f} lists no rerequest action`, () => {
+    assert.ok(!/\brerequest\b/.test(fs.readFileSync(path.join(PLUGIN, 'scripts', f), 'utf8')));
+  });
+}
+
 test('review-fix still services threads from every reviewer alike', () => {
   assert.match(flatText(path.join(PLUGIN, 'references', 'review-fix.md')), /from every reviewer alike/);
 });

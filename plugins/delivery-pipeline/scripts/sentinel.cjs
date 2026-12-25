@@ -1702,12 +1702,6 @@ function dutyItems(handoffs = epicView ? handoffCheckpoint() : {}) {
       item.action = 'human-merge';
       item.why = NO_CI_WHY;
     } else if (AUTO_MERGE && s.merge_scope === 'stacked') {
-      // One arm, one `limbBaseOf` call — folded together per Copilot review on
-      // #66: the limb check and the plain merge used to be two branches each
-      // re-scanning `tickets` via `limbBaseOf`'s `Object.entries().find()`.
-      // Ready in every other respect; `mergeOne` refuses a limb base (PR #52's
-      // shape) against LIVE GitHub regardless, so say so first here rather than
-      // hand the guard an action its own gate will decline every round.
       const limbId = limbBaseOf(id, base);
       if (limbId) {
         item.action = 'human-merge';

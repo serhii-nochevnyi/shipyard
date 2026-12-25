@@ -949,7 +949,7 @@ function prepareSentinel(options, request, canonical, graph) {
     'Inspect only the open PR members and observations in this packet.',
     'Return JSON with requested_duties as an array of {ticket,duty,evidence?}. Evidence is a relative path to an existing scoped failure or review file.',
     'The host checks and applies each requested duty.',
-    'Use ci-fix, review-fix, arch-review, base-merge, undraft, merge, rerun, rerequest or retarget for eligible members.',
+    'Use ci-fix, review-fix, arch-review, base-merge, undraft, merge, rerun or retarget for eligible members.',
     'Omit members that need to wait.',
     JSON.stringify(packet),
   ].join('\n\n') : makePrompt('pr-sentinel', subject, packet, reference, readOnlySmoke);
@@ -1113,7 +1113,7 @@ function resultFrom(output) {
 const FINDING_TICKET_SCHEMA = Object.freeze({ type: ['string', 'null'] });
 
 const SENTINEL_DUTIES = Object.freeze(['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-  'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke']);
+  'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke']);
 
 function SENTINEL_DUTY_SCHEMA(kind) {
   return {

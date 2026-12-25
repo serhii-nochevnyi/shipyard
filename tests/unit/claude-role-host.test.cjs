@@ -1126,7 +1126,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['complete', 'handed-back'] },
             duty_id: { type: 'string' },
           },
@@ -1136,7 +1136,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['refused'] },
             reason: { type: 'string' },
             duty_id: { type: 'string' },

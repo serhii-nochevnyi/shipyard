@@ -59,13 +59,6 @@ function usage(msg) {
 // there would be the exact defect this record exists to prevent, dressed as a
 // clean slate.
 const graphFlagAt = argvAll.indexOf('--graph');
-// `--graph` immediately followed by another flag (e.g. `--graph --json`) must
-// not be read as an explicit value: the flag-stripping loop below skips
-// exactly one token after `--graph` unconditionally, so `--json` would be
-// silently consumed as the "directory", disabling JSON mode AND resolving
-// GRAPH_DIR to a nonexistent path outside cwd/.planning — which reads back as
-// an empty history from nowhere rather than the refusal it should be. Found
-// by Copilot's review of this PR.
 if (graphFlagAt !== -1) {
   const val = argvAll[graphFlagAt + 1];
   if (val === undefined || val.startsWith('--')) {
