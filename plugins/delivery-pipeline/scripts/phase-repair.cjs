@@ -11,6 +11,7 @@ const runController = require('./run-controller.cjs');
 const { parseFrontmatter } = require('./frontmatter.cjs');
 const { verificationBullets } = require('./host-verification.cjs');
 const { subjectViolations } = require('./pr-hygiene.cjs');
+const { ciOrLockPath } = require('./graph-dir.cjs');
 
 // @invariant: Classification fails closed: whatever is not proven in-phase and decision-neutral goes to the human.
 
@@ -38,6 +39,7 @@ const PATH_MAX_BYTES = 512;
 const SUMMARY_MAX = 300;
 const PATH_PATTERN = /^[A-Za-z0-9._@+=~%-]+(?:\/[A-Za-z0-9._@+=~%-]+)*$/;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CI_SOURCES = Object.freeze(['epic-ci', 'shared-cause']);
 const SOURCE_ARGUMENTS = Object.freeze([
   ['code-review', 'codeReview'], ['integrator', 'integrator'], ['arch-review', 'archReview'],
   ['epic-ci', 'epicCi'], ['shared-cause', 'sharedCause'],
@@ -422,13 +424,16 @@ function planAdmissions({ fixes, rows, root, phaseReal, prefix, repo, declaratio
   const human = [];
   let number = nextNumber(phaseReal, prefix);
   for (const fix of [...fixes].sort(byKey)) {
-    const verdict = classify(fix, { declarations, adrLabels: labels });
+    // @security: only a CI source may name a lock or CI file outside the phase, file by file; the item cannot widen it.
+    const extraOwned = CI_SOURCES.includes(fix.source) ? fix.files.filter((file) => ciOrLockPath(file)) : [];
+    const verdict = classify(fix, { declarations, adrLabels: labels, extraOwned });
     if (!verdict.admit) {
       human.push(held(fix, verdict.reason, verdict.detail));
       continue;
     }
     const owners = rows.filter(([, row]) => strings(row.files).some((decl) => fix.files.some((file) => pathOwner.owns(decl, file))));
-    const requirements = [...new Set(owners.flatMap((owner) => requirementsOf(textOf(owner))))].sort();
+    const requirementRows = owners.length > 0 ? owners : rows;
+    const requirements = [...new Set(requirementRows.flatMap((owner) => requirementsOf(textOf(owner))))].sort();
     if (requirements.length === 0) {
       human.push(held(fix, 'validation_failed', 'No requirement could be found for the files of this fix, so no plan was written.'));
       continue;
