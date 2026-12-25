@@ -1221,7 +1221,12 @@ result with the host's signature and head. A red result needs a fresh locator
 from the new attempt. Treat `unknown_signature`, `already_observed`, `shared_cause`, a refused
 request and uncertain publication as holds. A `shared_cause` outcome means one
 repair already covers this failure: dispatch nothing, charge nothing and continue
-the front. Reconcile a pending signed
+the front. The host answers `shared_cause` only while that repair exists, is not
+merged and is not parked, and otherwise runs the ordinary repair and charges the
+attempt, so a failure with no repair is repaired or escalated and never held. A
+repair ticket a human must see is parked with `escalation-record.cjs mark`,
+because the host reads lasting parks and not this session's `--parked` list.
+Reconcile a pending signed
 publication through its candidate before dispatching again. When a verified
 no-source repair leaves its checked job red, use the same one-shot rerun
 procedure. An explicit `repair_result.status=escalate` follows the human path.
@@ -1262,6 +1267,12 @@ loop:
              --file <file> --error-class <error_class> --json
            → {shared, reason, with, file, repair}. It records this ticket's
              observation; a failure that signs as unknown is never shared.
+             `shared` is true only while `repair` names a ticket that is in the
+             graph, not merged and not parked (the script reads the board and the
+             recorded parks). Add `--parked <T,T>`, the list given to
+             `state-sync.cjs --parked`, for tickets this session parked. With no
+             such ticket the answer is `shared: false` with reason
+             `no_live_repair`, and the failure takes the verdict ladder below.
        a2. failure-signature.cjs verdict <T> --signature <sig> --head <head sha>
              --k <pipeline.plan_defect_signatures> --json
            → one of: first | progress | repeat | repeat_exhausted |
@@ -1273,7 +1284,8 @@ loop:
          the failing file). No fixer, do NOT CHARGE THE ATTEMPT, log nothing as an
          attempt, and CONTINUE the front: the CI cause route opens the single repair
          ticket, the board holds this ticket behind it, and the hold ends when that
-         ticket merges or this ticket's head changes.
+         ticket merges or this ticket's head changes. It also ends when that ticket
+         is parked, and the next `cause` call then answers `no_live_repair`.
 
        flake — already quarantined. No fixer and do NOT CHARGE THE ATTEMPT: log
          `log-event.cjs attempt … n=<next_n> outcome=flake signature=<sig>
@@ -1645,7 +1657,9 @@ the front below.
    JSON. `admitted` tickets are ordinary new work for the next refresh; quote every
    `human` entry in the summary as a blocker with its `reason`
    (`attempts_exhausted`, `epic_ci_unreadable`, `unknown_signature`, `no_file`,
-   `files_outside_phase`, `epic_membership_fixed`); `waiting` needs nothing. The
+   `files_outside_phase`, `epic_membership_fixed`); `waiting` needs nothing. A cause
+   with no live repair holds nothing: the tickets that failed on it take the
+   ordinary verdict ladder, which charges the attempt and escalates at the budget. The
    repair ticket of a CI cause is the only ticket that may edit a lock file or CI
    configuration the phase does not own. The epic pull request becomes ready only
    with green checks (`epic-branch.sh ready` refuses failing, running, cancelled,

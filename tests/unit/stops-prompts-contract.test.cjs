@@ -35,6 +35,35 @@ test('codex treats shared_cause as a hold', () => {
   assert.ok(deliver.includes('Treat `unknown_signature`, `already_observed`, `shared_cause`'));
 });
 
+test('a shared failure is held only behind a live repair', () => {
+  const a1b = deliver.indexOf('a1b.');
+  const a2 = deliver.indexOf('a2. failure-signature.cjs verdict');
+  const between = deliver.slice(a1b, a2);
+  for (const phrase of ['not merged and not parked', '`--parked <T,T>`', '`shared: false` with reason `no_live_repair`', 'takes the verdict ladder below']) {
+    assert.ok(between.includes(phrase), phrase);
+  }
+  assert.ok(deliver.slice(a1b).includes('It also ends when that ticket is parked'));
+  const codexAt = deliver.indexOf('Treat `unknown_signature`');
+  const codexEnd = deliver.indexOf('Use the returned verified receipt');
+  assert.ok(codexAt >= 0 && codexEnd > codexAt);
+  const codex = deliver.slice(codexAt, codexEnd);
+  for (const phrase of ['only while that repair exists, is not merged and is not parked', 'runs the ordinary repair and charges the attempt', 'escalation-record.cjs mark']) {
+    assert.ok(codex.includes(phrase), phrase);
+  }
+  for (const phrase of ['holds nothing', 'charges the attempt and escalates at the budget']) {
+    assert.ok(loopBack.includes(phrase), phrase);
+  }
+  for (const phrase of [
+    'failure-signature.cjs cause <T> --signature <sig> --head <head sha> --file <file> --error-class <error_class> --json',
+    'shared: true',
+    'do NOT CHARGE THE ATTEMPT',
+    "the hold ends when that ticket merges or this ticket's head changes",
+    'Treat `unknown_signature`, `already_observed`, `shared_cause`',
+  ]) {
+    assert.ok(deliver.includes(phrase), phrase);
+  }
+});
+
 test('loop-back opens one repair ticket per cause', () => {
   const cmd = 'phase-repair.cjs ci-causes <phase-directory> --phase <N> --graph <project-root>/.planning/graph';
   const at = loopBack.indexOf(cmd);
