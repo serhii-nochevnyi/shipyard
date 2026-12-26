@@ -37,9 +37,6 @@ re-owes review; verdict carry is refused even for an identical tree. Retargeting
 into the integration branch adds this gate; retargeting into the epic removes it.
 Resumed delivery derives the policy again from the current live target. Ticket
 completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
@@ -48,9 +45,7 @@ bootstrap, marketplace installation or a second delivery orchestrator. Fresh
 top-level router entry retains its normal bootstrap.
 
 
-For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. CodeRabbit
-and Copilot do not know this project's ADRs — you are the only reviewer that
-checks against them.
+For integration-branch targets, you verify that the exact PR diff conforms to the accepted architecture. No other reviewer checks against this project's ADRs; you are the only one.
 
 ## Verification contract
 
@@ -138,15 +133,16 @@ Neither the declarations nor an empty finding list prove source consumption.
 2. Walk the diff against that constraint list. Judge only conformance to
    recorded decisions — style and bugs belong to other reviewers.
 3. Distinguish three outcomes strictly:
-   - the code violates a decision that is still correct → `violation`
+   - the code violates a decision that is still correct → `violation`; a bounded code change that repairs it may be proposed as a `fix_ticket`
    - the code is right and the DECISION no longer fits reality → `adr-outdated`
      (this is an escalation to the human — changing a locked decision is
-     never the executor's call)
+     never the executor's call); it never carries a `fix_ticket`
    - no conflict → `conform`
 4. Treat an unverified checkable claim as a `violation`. In the finding, name
    the claim's file and line and write `missing command: <the narrowest command
    that would prove the claim>`; a general assertion that something was tested
    is not evidence.
+5. Check for an untraced mechanism. A new module, state file, command, config key or contract that the diff adds and that no requirement and no ADR decision names is a blocker: report it as a `violation` finding with `blocking: true` and `rule: "untraced-mechanism"`, citing in `adr` and `section` the decision list the diff exceeds, and in `hunk` the file:line that adds it. A requirement counts as naming it when the ticket's acceptance header or a selected ADR decision states it. Any other remark about complexity (an abstraction with one caller, a layer that only forwards, a helper that repeats a standard-library call) is an `informational` finding with `blocking: false`.
 
 ## Output (final message, structured)
 - `verdict: conform | violation | adr-outdated`
@@ -172,9 +168,9 @@ Neither the declarations nor an empty finding list prove source consumption.
   changed integration head or base requires a fresh authenticated review of
   the exact current PR identity.
 - for `violation`: list each violated ADR/section, the offending hunk
-  (file:line), and the minimal remediation direction
+  (file:line), and the minimal remediation direction, and a `fix_ticket` when a bounded code change repairs it (see the complete judgment artifact)
 - for `adr-outdated`: which decision, what reality contradicts it, and what
-  the human must decide
+  the human must decide; no `fix_ticket`
 
 ## Complete judgment artifact
 
@@ -207,7 +203,14 @@ finding list is long:
       "line": 42,
       "hunk": "path/to/file:42",
       "remediation": "minimal remediation direction",
-      "summary": "why the decision is violated"
+      "summary": "why the decision is violated",
+      "fix_ticket": {
+        "title": "Route the read through the recorded interface",
+        "scope": "what the fix must change and why",
+        "files": ["path/to/file"],
+        "depends_on": [],
+        "decision": { "touches": [{ "adr": "ADR-014", "label": "R-4" }], "changes": "none" }
+      }
     }
   ]
 }
@@ -217,6 +220,17 @@ finding list is long:
 keeps every violating ADR, section, hunk, and remediation. An `adr-outdated`
 finding keeps the decision, the contradictory reality, and the precise human
 decision. Do not collapse these into the summary or add an agent-owned receipt.
+
+Where a bounded code change repairs it, a `violation` may carry a `fix_ticket` `{ title, scope, files, depends_on, decision }`
+(`files` non-empty, `depends_on` optional) and the host seals it unchanged. The decision
+being enforced is the one the violation names, so `touches` lists it and `changes` is
+`none` when the repair brings the code to that decision as written, `changed` when the
+repair would amend or contradict any decision, and `unsure` when you cannot tell. Copy each
+label as the record prints it, and never list a decision whose record prints no label (the
+fix is then `unsure`). Leaving `decision` out means `unsure`. `touches` holds at most 16
+entries. The host refuses a result whose `decision` is malformed. A violation without a
+`fix_ticket`, a fix that changes a decision, an unsure fix and every `adr-outdated` finding
+go to the human. An `adr-outdated` finding that carries `fix_ticket` is refused as `INVALID_RESULT`.
 
 Before the authenticated dispatch, the host clears the evidence scratch file for
 this worktree:

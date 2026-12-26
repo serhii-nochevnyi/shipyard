@@ -139,7 +139,6 @@ function ticketRow(overrides = {}) {
     phase: 1,
     risk: 'low',
     human_checkpoint: false,
-    critical: false,
     files: ['src/thing.js'],
     pr_base: 'main',
     repo: null,
@@ -220,6 +219,10 @@ function cleanup(...dirs) {
 
 const sharedStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-deliver-dispatch-state-'));
 process.on('exit', () => fs.rmSync(sharedStateDir, { recursive: true, force: true }));
+
+test('buildSignals ignores a critical flag on the row', () => {
+  assert.deepEqual(deliverDispatch.buildSignals({ ...ticketRow(), critical: true }), { risk: 'low' });
+});
 
 test('Pitfall 1: ticket type never enters signals, and the row shape is accepted by the real resolver', () => {
   const row = ticketRow({ type: 'implementation' });
@@ -596,6 +599,28 @@ test('Codex arch-review builder delegates context and signals to its trusted hos
   }
 });
 
+test('Claude fix builders carry the recorded scope extension and refuse a corrupt record', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const fixture = builderFixture('T-14-14');
+  const failureFile = path.join(fixture.root, 'failure.log');
+  fs.writeFileSync(failureFile, 'failing test output\n');
+  const run = () => deliverDispatch.build(['ci-fix', fixture.id, '--runtime', 'claude', '--pr', '501',
+    '--failure-file', failureFile], { cwd: fixture.root, graphDir: fixture.graphDir });
+  try {
+    const runCodex = () => deliverDispatch.build(['ci-fix', fixture.id, '--runtime', 'codex', '--pr', '501',
+      '--failure-file', failureFile], { cwd: fixture.root, graphDir: fixture.graphDir });
+    assert.deepStrictEqual(run().args.prs[0].files_modified, ['src/thing.js']);
+    assert.strictEqual('files_modified' in runCodex().context, false);
+    addScopeExtension(fixture.graphDir, fixture.id, ['src/extra.js']);
+    assert.deepStrictEqual(run().args.prs[0].files_modified, ['src/thing.js', 'src/extra.js']);
+    assert.strictEqual('files_modified' in runCodex().context, false);
+    fs.writeFileSync(path.join(fixture.graphDir, 'scope-extensions.json'), '{');
+    assert.throws(run, /scope-extensions\.json/);
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
 test('fix builders emit host-bound requests after checking evidence paths and digests', () => {
   const fixture = builderFixture('T-13-13');
   const failureFile = path.join(fixture.root, 'failure.log');
@@ -745,6 +770,34 @@ test('D-43: a Shipyard-shaped fixture resolves the worktree graph and plan exact
     });
     assert.ok(validated.required_refs.some((ref) => ref.path === '.planning/phases/01-demo/01-01-PLAN.md'));
     assert.ok(validated.required_refs.some((ref) => ref.path === 'src/helper.js'));
+  } finally {
+    cleanup(fixture.root);
+  }
+});
+
+test('launch carries the recorded scope extension in the packet and refuses a corrupt record', async () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const fixture = shipyardFixture();
+  try {
+    const graphDir = path.join(fixture.root, '.planning', 'graph');
+    addScopeExtension(graphDir, fixture.id, ['src/extra.js']);
+    let captured;
+    const options = {
+      cwd: fixture.root,
+      stateDir: sharedStateDir,
+      spawn(command, spawnArgs) {
+        captured = JSON.parse(fs.readFileSync(spawnArgs[spawnArgs.indexOf('--request-file') + 1], 'utf8'));
+        return { pid: 999999, unref() {}, on() {} };
+      },
+    };
+    await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'], options);
+    assert.deepStrictEqual(captured.args.tickets[0].contextPacket.immutable_scope.files_modified,
+      ['src/thing.js', 'src/extra.js']);
+    captured = null;
+    fs.writeFileSync(path.join(graphDir, 'scope-extensions.json'), '{');
+    await assert.rejects(deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'executor'],
+      options), /scope-extensions\.json/);
+    assert.strictEqual(captured, null);
   } finally {
     cleanup(fixture.root);
   }
@@ -1997,7 +2050,7 @@ for (const jira of [null, 'PRJ-42']) test(`phase code-review builders use graph 
     graph.epics[1].branch = branch;
     writeJson(path.join(f.graphDir, 'tickets.json'), graph);
     const arch = ['arch-review', ...args.slice(1)];
-    assert.throws(() => deliverDispatch.build(arch, options), /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+    assert.strictEqual(deliverDispatch.build(arch, options).role, 'arch-review');
     writeJson(path.join(f.root, '.planning/config.json'), { git: { base_branch: 'main' }, delivery_pipeline: { code_review: 'report' } });
     assert.strictEqual(deliverDispatch.build(arch, options).role, 'arch-review');
     graph.tickets[f.id].branch = branch; delete graph.epics[1];
@@ -2033,8 +2086,7 @@ for (const jira of [null, 'PRJ-42']) test(`default hold guards phase architectur
     const options = { cwd: f.root, graphDir: f.graphDir, getPullRequest: live };
     const args = ['arch-review', f.phase, '--phase', '52', '--pr', '52'];
     for (const runtime of ['claude', 'codex']) {
-      assert.throws(() => deliverDispatch.build([...args, '--runtime', runtime], options),
-        /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+      assert.strictEqual(deliverDispatch.build([...args, '--runtime', runtime], options).role, 'arch-review');
     }
     const advance = round => {
       fs.writeFileSync(path.join(f.root, 'round.txt'), String(round));
@@ -2059,13 +2111,12 @@ for (const jira of [null, 'PRJ-42']) test(`default hold guards phase architectur
     f.git(['branch', '-m', branch]);
     advance(2);
     for (const runtime of ['claude', 'codex']) {
-      assert.throws(() => deliverDispatch.build([...args, '--runtime', runtime], options),
-        /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+      assert.strictEqual(deliverDispatch.build([...args, '--runtime', runtime], options).role, 'arch-review');
     }
   } finally { f.cleanup(); }
 });
 
-test('R-13 an arch-review build refused at the round limit names the limit hint and no other refusal does', async () => {
+test('an arch-review build is not refused at the code-review round limit', async () => {
   await unreadableAuthorityRun;
   await detachedChildRun;
   const f = withOriginalPlanning(require('../fixtures/code-review/artifact-fixture.cjs').fixture());
@@ -2080,10 +2131,7 @@ test('R-13 an arch-review build refused at the round limit names the limit hint 
       baseRefName: 'main', baseRefOid: f.base });
     const options = { cwd: f.root, graphDir: f.graphDir, getPullRequest: live };
     const args = ['arch-review', f.phase, '--phase', '52', '--pr', '52', '--runtime', 'claude'];
-    const refusal = () => { try { deliverDispatch.build(args, options); } catch (error) { return error; } throw new Error('build was not refused'); };
-    const owed = refusal();
-    assert.match(owed.message, /phase code review is owed/);
-    assert.strictEqual(owed.details, undefined);
+    assert.strictEqual(deliverDispatch.build(args, options).role, 'arch-review');
     const finding = { id: 'fix-source', rule: 'source-error', severity: 'BLOCKER', path: 'source.js', line: 1,
       line_text: fs.readFileSync(path.join(__dirname, '../fixtures/code-review/source.js'), 'utf8').split('\n')[0],
       summary: 'Repair the failing source', failure_scenario: 'A caller receives the wrong result.',
@@ -2096,18 +2144,9 @@ test('R-13 an arch-review build refused at the round limit names the limit hint 
       prior = f.git(['rev-parse', 'HEAD']);
     }
     f.advance(4);
-    const limited = refusal();
-    assert.strictEqual(limited.code, 'BUILD_REFUSED');
-    assert.strictEqual(limited.field, '--pr');
-    assert.deepStrictEqual(limited.details, { hint_code: 'CODE_REVIEW_ROUND_LIMIT' });
-    assert.match(limited.message, /three rounds.*extend.*whole project/);
-    const cli = spawnSync(process.execPath, [path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs'), 'build', ...args],
-      { cwd: f.root, encoding: 'utf8', env: { ...process.env, SHIPYARD_GRAPH_DIR: f.graphDir } });
-    assert.strictEqual(cli.status, 2, cli.stderr);
-    const [message, hint] = cli.stderr.trim().split('\n');
-    assert.match(message, /three rounds.*extend.*whole project/);
-    assert.match(hint, /^hint\[BUILD_REFUSED\]: .* remedy: .*phase-code-review\.cjs extend --phase N --pr P --reason "why" --confirm extend-review-round/);
-    assert.doesNotMatch(cli.stderr, /does not name/);
+    assert.strictEqual(deliverDispatch.build(args, options).role, 'arch-review');
+    const request = deliverDispatch.build(args, options);
+    assert.strictEqual(request.role, 'arch-review');
   } finally { f.cleanup(); }
 });
 
@@ -2145,9 +2184,9 @@ function publishFixture({ row = {}, board = {}, manifestName = 'shipyard', ticke
 }
 
 const PUBLISH_HEAD = ['git symbolic-ref', 'git log', 'scope-gate T-01-01', 'comment-policy check', 'role-artifact validate', 'role-artifact read'];
-const PUBLISH_TAIL = ['publish-gate --worktree', 'install-shipyard-git-hook --worktree', 'git push', 'gh pr', 'reviewers reinit'];
+const PUBLISH_TAIL = ['publish-gate --worktree', 'install-shipyard-git-hook --worktree', 'git push', 'gh pr'];
 
-test('publish runs gates, validation, push, PR, ledger and reinit in order and records the match', () => {
+test('publish runs gates, validation, push, PR and ledger in order, requests no reviewer and records the match', () => {
   const p = publishFixture();
   try {
     assert.equal(p.publish().pr, 77);
@@ -2161,7 +2200,7 @@ test('publish runs gates, validation, push, PR, ledger and reinit in order and r
     assert.equal(p.args('publish-gate --worktree').includes('--working-tree'), false);
     assert.equal(p.arg('publish-gate --worktree', '--head'), 'HEAD');
     assert.equal(p.arg('install-shipyard-git-hook --worktree', '--graph'), fs.realpathSync(p.f.graphDir));
-    assert.equal(p.args('reviewers reinit')[2], '77');
+    assert.equal(p.keys().includes('reviewers reinit'), false);
     assert.equal(p.ledger()[p.f.id].number, 77);
   } finally { cleanup(p.f.root); }
 });
@@ -2175,6 +2214,8 @@ test('a PR into its epic or onto a same-epic parent branch is created with pdf-r
       assert.equal(p.publish().pr, 77);
       const labelCalls = p.calls.filter((c) => c.key === 'gh label').map((c) => c.args.slice(0, 3));
       assert.deepEqual(labelCalls, [['label', 'list', '--json'], ['label', 'create', 'pdf-review:skip']]);
+      assert.equal(deliverDispatch.PDF_REVIEW_SKIP_DESCRIPTION, 'Epic-flow PR: pdf-review runs on the epic PR');
+      assert.equal(p.calls.find((c) => c.key === 'gh label' && c.args[1] === 'create').args[p.calls.find((c) => c.key === 'gh label' && c.args[1] === 'create').args.indexOf('--description') + 1], 'Epic-flow PR: pdf-review runs on the epic PR');
       assert.ok(p.keys().lastIndexOf('gh label') < p.keys().indexOf('git push'), 'the label exists before anything is pushed');
       assert.equal(p.arg('gh pr', '--label'), 'pdf-review:skip');
       assert.equal(p.arg('gh pr', '--base'), base);
@@ -2278,7 +2319,7 @@ test('publish merges the base in only for a primary parent on the epic, and rend
   try {
     p.publish();
     assert.deepEqual(p.keys(), [...PUBLISH_HEAD, 'pr-hygiene format', 'pr-hygiene check', ...PUBLISH_TAIL]);
-    for (const key of ['pr-hygiene format', 'pr-hygiene check', 'gh pr', 'reviewers reinit']) assert.equal(p.arg(key, '--repo'), 'o/r');
+    for (const key of ['pr-hygiene format', 'pr-hygiene check', 'gh pr']) assert.equal(p.arg(key, '--repo'), 'o/r');
     assert.equal([p.arg('pr-hygiene format', '--type'), p.arg('pr-hygiene format', '--jira')].join(), 'fix,PRJ-7');
     assert.equal(p.arg('pr-hygiene check', '--jira'), 'PRJ-7');
     assert.equal([p.arg('pr-hygiene check', '--title'), p.arg('gh pr', '--title')].join(), 'feat: Demo ticket,feat: Demo ticket');
@@ -2332,26 +2373,25 @@ test('publish old argv cannot publish a protected ticket from another graph', ()
   }
 });
 
-test('aggregate epic PR shell refuses an unbound draft creation', () => {
-  const f = shipyardFixture();
-  const stub = fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-gh-'));
+epicDispatchTest('aggregate epic PR shell refuses an unbound draft creation on a protected phase', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-unbound-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
   try {
-    const log = path.join(stub, 'create');
-    fs.writeFileSync(path.join(stub, 'gh'), [
-      '#!/bin/sh', 'case "$1 $2" in',
-      '"pr create") touch "$EFFECT_LOG" ;;',
-      '"pr list") if test -f "$EFFECT_LOG"; then echo 77; fi ;;',
-      '"api "*) echo 1 ;;',
-      'esac', '',
-    ].join('\n'), { mode: 0o755 });
-    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', 'epic/demo', 'main'], {
-      cwd: f.root, encoding: 'utf8',
-      env: { ...process.env, PATH: stub + path.delimiter + process.env.PATH, EFFECT_LOG: log },
+    const f = aggregateFixture(area, true);
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+      '--graph', f.graphDir, '--phase', '1', '--repo', f.repo], {
+      cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined },
     });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /binding|owner/i);
-    assert.equal(fs.existsSync(log), false);
-  } finally { cleanup(f.root, stub); }
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
 });
 
 function publishFixtureClaim(f, area, mode) {
@@ -2549,14 +2589,7 @@ function publishFixtureClaim(f, area, mode) {
       if (script === 'role-artifact.cjs') {
         return execFileSync(file, args, { cwd: worktree, encoding: 'utf8' });
       }
-      if (script === 'reviewers.cjs') {
-        calls.push('reviewers');
-        assert.equal(flag('--effect'), intent);
-        assert.equal(flag('--graph'), graphDir);
-        assert.equal(require(path.join(scripts, 'pr-ledger.cjs')).readLedger(graphDir).entries[child].number, 77);
-        controller.stagedEffect(current, intent, 'ticket-publish', claim => { claim.progress.review = { complete: true }; });
-        return '';
-      }
+      if (script === 'reviewers.cjs') assert.fail('publication must not run reviewers.cjs');
       return '';
     },
   };
@@ -2602,7 +2635,10 @@ for (const interruption of ['none', 'stack-transition', 'lost-repair', 'missing-
       const ledger = require(path.join(scripts, 'pr-ledger.cjs')).readLedger(p.graphDir).entries[f.id];
       assert.deepEqual([ledger.number, ledger.head, ledger.repo], [77, p.branch, 'acme/demo']);
       assert.deepEqual(p.calls, ['pre-pr-merge', ...(['lost-repair', 'missing-result'].includes(interruption) ? ['pre-pr-reconcile'] : []),
-        'label', 'push', 'create', 'reviewers']);
+        'label', 'push', 'create']);
+      const settled = p.controller.readEffect(p.controller.attachEpic(p.graphDir, p.binding, { publication: true }), p.intent).claim;
+      assert.deepEqual(settled.settlement.evidence, { pr: 77, head: settled.progress.head, ledger: true });
+      assert.equal('reinit' in settled.progress, false);
     } finally {
       os.userInfo = originalUserInfo;
       cleanup(f.root, area);
@@ -2695,10 +2731,21 @@ function aggregateFixture(area, tracked, { branch, meta, config, targetProject }
       const review = require.resolve(data + '/phase-code-review.cjs');
       const archive = require.resolve(data + '/role-artifact.cjs');
       require(review); require(archive);
+      const realOwed = require.cache[review].exports.pdfReviewOwed;
       require.cache[review].exports = { ...require.cache[review].exports,
-        status: () => ({}), evaluateGate: () => ({ ok: true }) };
+        status: () => ({}), evaluateGate: () => ({ ok: !process.env.AGGREGATE_GATE_HELD }),
+        pdfReviewOwed: function (input, options) {
+          const states = (process.env.AGGREGATE_PDF_STATES || '').split(',').filter(Boolean);
+          if (!states.length) return realOwed(input, options);
+          const fs = require('node:fs');
+          const counter = process.env.AGGREGATE_PDF_COUNTER;
+          const seen = fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0;
+          fs.writeFileSync(counter, String(seen + 1));
+          const state = states[Math.min(seen, states.length - 1)];
+          return { state, reason: 'pdf_review_' + state, pr: input.pr, head: '' };
+        } };
       require.cache[archive].exports = { ...require.cache[archive].exports,
-        currentArchitectureVerdict: args => ({ authenticated: true, verdict: 'conform',
+        currentArchitectureVerdict: args => process.env.AGGREGATE_VERDICT_HELD ? null : ({ authenticated: true, verdict: 'conform',
           head: args.head, base_commit: args.baseCommit, pr: args.pr }) };
     }
   `);
@@ -2731,19 +2778,27 @@ if (path.basename(process.argv[1]) === 'git') {
     reply({ ahead_by: process.env.AGGREGATE_NO_DIFF ? 0 : 1, base_commit: { sha: data.refs.main } });
   } else if (args[0] === 'pr' && ['create', 'ready'].includes(args[1])) {
     if (flag('--repo') !== data.repo) process.exit(9);
-    const kind = args[1];
+    let kind = args[1];
     let row;
     if (kind === 'create') {
       const head = flag('--head'), base = flag('--base');
       const number = Math.max(76, ...data.pulls.map(pr => pr.number)) + 1;
       const ref = branch => ({ ref: branch, sha: data.refs[branch], repo: { full_name: data.repo } });
       row = { number, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/' + data.repo + '/pull/' + number,
-        body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base) };
+        body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(head), base: ref(base),
+        labels: args.flatMap((arg, i) => arg === '--label' ? [args[i + 1]] : []) };
       data.pulls.push(row);
     } else {
       row = data.pulls.find(row => row.number === Number(args[2]));
-      if (!row?.draft) process.exit(8);
-      row.draft = false;
+      if (args.includes('--undo')) {
+        if (!row || row.draft) process.exit(8);
+        kind = 'undo';
+        row.draft = true;
+      } else {
+        if (!row?.draft) process.exit(8);
+        row.draft = false;
+        if (process.env.AGGREGATE_MOVE_ON_READY) data.refs[row.head.ref] = 'f'.repeat(40);
+      }
     }
     fs.writeFileSync(model + '.next', JSON.stringify(data));
     fs.renameSync(model + '.next', model);
@@ -2754,6 +2809,20 @@ if (path.basename(process.argv[1]) === 'git') {
     }
     if (process.env.AGGREGATE_LOST === kind) process.exit(65);
     process.stdout.write(row.html_url);
+  } else if (args[0] === 'pr' && args[1] === 'checks') {
+    if (process.env.AGGREGATE_CHECKS_FAIL) {
+      process.stderr.write('HTTP 502');
+      process.exitCode = 1;
+    } else {
+      process.stdout.write(process.env.AGGREGATE_CHECKS || '[{"name":"ci","state":"SUCCESS","bucket":"pass"}]');
+      process.exitCode = Number(process.env.AGGREGATE_CHECKS_EXIT || 0);
+    }
+  } else if (args[0] === 'pr' && args[1] === 'view') {
+    fs.appendFileSync(process.env.AGGREGATE_EFFECTS + '.reads', 'view ' + args[2] + '\\n');
+    const row = data.pulls.find(row => row.number === Number(args[2]));
+    if (!row) process.exit(1);
+    reply({ state: row.state.toUpperCase(), headRefOid: row.head.sha, labels: (row.labels || []).map(name => ({ name })),
+      comments: (data.comments || {})[row.number] || [] });
   } else process.exit(7);
 }
 `;
@@ -2826,6 +2895,356 @@ for (const fixture of [
     }
   });
 }
+
+function unboundShell(f, action, ...rest) {
+  return spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), action, ...rest], {
+    cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined },
+  });
+}
+
+epicDispatchTest('aggregate epic PR shell opens one draft without an epic record', () => {
+  for (const fixture of [
+    { branch: 'feat/sample-phase', meta: { phaseDir: '01-sample-phase' }, title: 'feat: sample phase' },
+    { branch: 'epic/03-legacy-phase', title: 'epic: 03-legacy-phase integration', legacy: true },
+  ]) {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try {
+      const f = aggregateFixture(area, true, fixture);
+      const args = ['pr', f.epicA, 'main', '--graph', f.graphDir, '--phase', '1', '--repo', f.repo];
+      const first = unboundShell(f, ...args);
+      assert.equal(first.status, 0, first.stderr);
+      assert.equal(first.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+      const [pr] = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+      assert.equal(pr.draft, true);
+      assert.equal(pr.title, fixture.title);
+      assert.deepEqual(pr.labels, []);
+      if (!fixture.legacy) assert.match(pr.body, /^- Add search filters\n- Patch a crash on load$/m);
+      const second = unboundShell(f, ...args);
+      assert.equal(second.status, 0, second.stderr);
+      assert.equal(second.stdout.trim(), '77');
+      assert.equal(fs.readFileSync(f.effects, 'utf8'), 'create 77\n');
+    } finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  }
+});
+
+epicDispatchTest('aggregate epic PR shell prints nothing when an unbound epic has no commit ahead', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const result = spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), 'pr', f.epicA, 'main',
+      '--graph', f.graphDir, '--phase', '1', '--repo', f.repo], {
+      cwd: f.root, encoding: 'utf8', timeout: 10000, env: { ...f.env, AGGREGATE_SCRIPTS: undefined, AGGREGATE_NO_DIFF: '1' },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /no-diff-yet/);
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound call for a branch the graph does not know', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const result = unboundShell(f, 'pr', 'epic/unknown', 'main', '--graph', f.graphDir, '--repo', f.repo);
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.existsSync(f.effects), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+function withUnboundEpic(body, { create = true, fixture = {} } = {}) {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-ordinary-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true, fixture);
+    const flags = ['--graph', f.graphDir, '--phase', '1', '--repo', f.repo];
+    const run = (action, env, ...rest) => spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), action, ...rest],
+      { cwd: f.root, encoding: 'utf8', timeout: 60000, env: { ...f.env, ...env } });
+    if (create) {
+      const opened = run('pr', { AGGREGATE_SCRIPTS: undefined }, f.epicA, 'main', ...flags);
+      assert.equal(opened.status, 0, opened.stderr);
+      assert.equal(opened.stdout.trim(), '77');
+    }
+    const ready = (head = f.head, env = {}) => run('ready', env, f.epicA, '--pr', '77', '--head', head, ...flags);
+    const log = () => fs.existsSync(f.effects) ? fs.readFileSync(f.effects, 'utf8') : '';
+    const pulls = () => JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls;
+    return body({ f, ready, log, pulls });
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+}
+
+epicDispatchTest('aggregate epic PR shell readies an unbound epic PR on a reviewed head', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const first = ready();
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+    const second = ready();
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(second.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an unbound epic PR draft when the code review term holds', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_GATE_HELD: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /current phase code and architecture review evidence/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an unbound epic PR draft without architecture evidence', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_SCRIPTS: undefined });
+    assert.notEqual(result.status, 0);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+    const held = ready(undefined, { AGGREGATE_VERDICT_HELD: '1' });
+    assert.notEqual(held.status, 0);
+    assert.match(held.stderr, /current phase code and architecture review evidence/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound ready for a stale head', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready('e'.repeat(40));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /current aggregate head/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell refuses an unbound ready for a protected phase', () => {
+  withUnboundEpic(({ f, ready, log }) => {
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const result = ready();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /binding|owner/i);
+    assert.equal(log(), '');
+  }, { create: false });
+});
+
+epicDispatchTest('aggregate epic PR shell returns an unbound epic PR to draft when the head moves during readiness', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_MOVE_ON_READY: '1' });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /returned to draft/);
+    assert.equal(log(), 'create 77\nready 77\nundo 77\n');
+    assert.equal(pulls()[0].draft, true);
+  });
+});
+
+const checkRows = (...rows) => JSON.stringify(rows.map(([name, state, bucket]) => ({ name, state, bucket })));
+
+function assertEpicKeptDraft({ result, log, pulls }, pattern) {
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, pattern);
+  assert.equal(log(), 'create 77\n');
+  assert.equal(pulls()[0].draft, true);
+}
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft while a check fails', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /1 failing check/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft while a check is running', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'IN_PROGRESS', 'pending']), AGGREGATE_CHECKS_EXIT: '8' });
+    assertEpicKeptDraft({ result, log, pulls }, /still running/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft after a cancelled run', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'CANCELLED', 'cancel']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /cancelled/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps an epic PR draft when the checks cannot be read', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS_FAIL: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /cannot be read/);
+    assert.match(result.stderr, /HTTP 502/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell holds an epic PR with no checks reported', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: '[]' });
+    assertEpicKeptDraft({ result, log, pulls }, /no CI checks were reported/);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell readies an epic PR with no checks when the project allows it', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: '[]' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '77');
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  }, { fixture: { config: { pipeline: { merge_without_ci: true } } } });
+});
+
+epicDispatchTest('aggregate epic PR shell readies an epic PR whose checks are green or skipped', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['ci', 'SUCCESS', 'pass'], ['docs', 'SKIPPED', 'skipping']) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell does not count a pdf-review check', () => {
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, {
+      AGGREGATE_CHECKS: checkRows(['ci', 'SUCCESS', 'pass'], ['pdf-review', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+  withUnboundEpic(({ ready, log, pulls }) => {
+    const result = ready(undefined, { AGGREGATE_CHECKS: checkRows(['pdf-review', 'FAILURE', 'fail']), AGGREGATE_CHECKS_EXIT: '1' });
+    assertEpicKeptDraft({ result, log, pulls }, /no CI checks were reported/);
+  });
+});
+
+const pdfEnv = (f, states) => ({ AGGREGATE_PDF_STATES: states, AGGREGATE_PDF_COUNTER: f.effects + '.pdf-count' });
+const pdfReads = f => fs.existsSync(f.effects + '.reads') ? fs.readFileSync(f.effects + '.reads', 'utf8') : '';
+
+for (const state of ['owed', 'human', 'unknown', 'unavailable_runtime']) {
+  epicDispatchTest(`aggregate epic PR shell keeps an unbound epic PR draft while the pdf-review is ${state}`, () => {
+    withUnboundEpic(({ f, ready, log, pulls }) => {
+      const result = ready(undefined, pdfEnv(f, state));
+      assertEpicKeptDraft({ result, log, pulls }, new RegExp(`pdf-review of the epic pull request is ${state} \\(pdf_review_${state}\\)`));
+    });
+  });
+}
+
+for (const state of ['not_applicable', 'done']) {
+  epicDispatchTest(`aggregate epic PR shell readies an unbound epic PR whose pdf-review is ${state}`, () => {
+    withUnboundEpic(({ f, ready, log, pulls }) => {
+      const result = ready(undefined, pdfEnv(f, state));
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(log(), 'create 77\nready 77\n');
+      assert.equal(pulls()[0].draft, false);
+    });
+  });
+}
+
+epicDispatchTest('aggregate epic PR shell reads no pull request for the pdf-review when the repository has no connection file', () => {
+  withUnboundEpic(({ f, ready, log, pulls }) => {
+    const result = ready();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+    assert.equal(pdfReads(f), '');
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell asks the real pdf-review state once a connection file exists', () => {
+  withUnboundEpic(({ f, ready, log, pulls }) => {
+    fs.mkdirSync(path.join(f.root, '.revmux'));
+    fs.writeFileSync(path.join(f.root, '.revmux', 'pdf-review.json'), '{}');
+    fs.appendFileSync(path.join(f.root, '.git', 'info', 'exclude'), '\n.revmux/\n');
+    const held = ready();
+    assert.notEqual(held.status, 0);
+    assert.match(held.stderr, /pdf-review of the epic pull request is human \(pdf_review_(revmux_missing|branch_not_at_head)\)/);
+    assert.match(pdfReads(f), /^view 77\n/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(pulls()[0].draft, true);
+    const model = JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8'));
+    writeJson(f.env.AGGREGATE_MODEL, { ...model, comments: { 77: [{ body: '<!-- pdf-review:result -->\nPartial review — 1 of 4 sections.' }] } });
+    const partial = ready();
+    assert.notEqual(partial.status, 0);
+    assert.match(partial.stderr, /pdf-review of the epic pull request is human \(pdf_review_degraded\)/);
+    assert.equal(pulls()[0].draft, true);
+    writeJson(f.env.AGGREGATE_MODEL, { ...model, comments: { 77: [{ body: '<!-- pdf-review:result -->\nNo blocking findings.' }] } });
+    const done = ready();
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(pulls()[0].draft, false);
+  });
+});
+
+epicDispatchTest('aggregate epic PR shell keeps a bound epic PR draft while the pdf-review is owed, and readies it once it is done', () => {
+  const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aggregate-bound-pdf-')));
+  const originalUserInfo = os.userInfo;
+  os.userInfo = () => ({ homedir: area });
+  try {
+    const f = aggregateFixture(area, true);
+    const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+    const { binding } = createRunController().beginEpic(bindEpic({ graphDir: f.graphDir, phase: 1 }));
+    const flags = ['--graph', f.graphDir, '--phase', '1', '--binding', binding.lease_id, '--repo', f.repo];
+    const run = (args, env) => spawnSync('bash', [path.join(scripts, 'epic-branch.sh'), ...args], { cwd: f.root, encoding: 'utf8',
+      timeout: 60000, env: { ...f.env, ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) } });
+    const log = () => fs.existsSync(f.effects) ? fs.readFileSync(f.effects, 'utf8') : '';
+    const draft = () => JSON.parse(fs.readFileSync(f.env.AGGREGATE_MODEL, 'utf8')).pulls[0].draft;
+    const opened = run(['pr', f.epicA, 'main', ...flags], { AGGREGATE_SCRIPTS: undefined });
+    assert.equal(opened.status, 0, opened.stderr);
+    const ready = env => run(['ready', f.epicA, '--pr', '77', '--head', f.head, ...flags], env);
+    const first = ready(pdfEnv(f, 'owed'));
+    assert.notEqual(first.status, 0);
+    assert.match(first.stderr, /pdf-review of the epic pull request is owed \(pdf_review_owed\)/);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(draft(), true);
+    fs.rmSync(f.effects + '.pdf-count', { force: true });
+    const second = ready(pdfEnv(f, 'not_applicable,owed'));
+    assert.notEqual(second.status, 0, second.stderr);
+    assert.match(second.stderr, /pdf-review of the epic pull request is owed \(pdf_review_owed\)/);
+    assert.equal(Number(fs.readFileSync(f.effects + '.pdf-count', 'utf8')), 2);
+    assert.equal(log(), 'create 77\n');
+    assert.equal(draft(), true);
+    fs.rmSync(f.effects + '.pdf-count', { force: true });
+    const done = ready(pdfEnv(f, 'done'));
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(log(), 'create 77\nready 77\n');
+    assert.equal(draft(), false);
+  } finally {
+    os.userInfo = originalUserInfo;
+    cleanup(area);
+  }
+});
+
+test('aggregate readiness consults the pdf-review term on every path that reaches the review check', () => {
+  const source = fs.readFileSync(path.join(scripts, 'deliver-dispatch.cjs'), 'utf8');
+  const term = source.slice(source.indexOf('function aggregatePdfReview('), source.indexOf('function aggregateReview('));
+  const review = source.slice(source.indexOf('function aggregateReview('), source.indexOf('function aggregateReadyIntent('));
+  assert.match(term, /\(ctx\.options\.pdfReviewOwed \|\| reviews\.pdfReviewOwed\)\(/);
+  assert.equal((review.match(/aggregatePdfReview\(/g) || []).length, 2);
+  assert.equal((source.match(/(?<!function )aggregateReview\(ctx, /g) || []).length, 3);
+});
 
 async function waitForEffect(predicate, duration = 60000) {
   const until = Date.now() + duration;
@@ -2984,7 +3403,8 @@ epicDispatchTest('publish subprocess death after remote creation leaves its exac
       require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });
       const script = path.basename(process.argv[1] || '');
       if (['scope-gate.cjs', 'comment-policy.cjs', 'publish-gate.cjs', 'install-shipyard-git-hook.cjs'].includes(script)) process.exit(0);
-      if (['base-merge.cjs', 'reviewers.cjs'].includes(script)) {
+      if (script === 'reviewers.cjs') process.exit(9);
+      if (script === 'base-merge.cjs') {
         if (script === 'base-merge.cjs' && process.argv.includes('--publish-capabilities')) {
           process.stdout.write(JSON.stringify({ stages: ['pre-pr-merge', 'pre-pr-reconcile'] }));
           process.exit(0);
@@ -3004,12 +3424,6 @@ epicDispatchTest('publish subprocess death after remote creation leaves its exac
           }
           const head = cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: input.worktree, encoding: 'utf8' }).trim();
           controller.recordPublishRepair(owner, id, input, { disposition: 'applied', head, base: receipt.base_oid });
-        } else {
-          controller.stagedEffect(owner, value('--effect'), 'ticket-publish', claim => {
-            if (!claim.progress.ledger || claim.progress.pr !== Number(process.argv[3])) process.exit(3);
-            claim.progress.review = { complete: true };
-            require('node:fs').appendFileSync(process.env.T5512_EFFECTS, 'reviewers\\n');
-          });
         }
         process.exit(0);
       }
@@ -3111,7 +3525,7 @@ if (path.basename(process.argv[1]) === 'git') {
     const published = call(publish);
     assert.equal(published.status, 0, published.stderr);
     assert.equal(JSON.parse(published.stdout).pr, 77);
-    assert.deepEqual(readEffects(), ['repair', 'label', 'push', 'create', 'reviewers']);
+    assert.deepEqual(readEffects(), ['repair', 'label', 'push', 'create']);
     const exact = JSON.parse(fs.readFileSync(ledgerFile)).entries[f.id];
     assert.deepEqual([exact.number, exact.head, exact.repo], [77, p.branch, repo]);
   } finally {
@@ -3121,4 +3535,73 @@ if (path.basename(process.argv[1]) === 'git') {
 });
 
 assert.equal(d37Selected, 2, 'exact dispatch D37 registration');
+test('a held red ticket refuses a pr-sentinel launch', async () => {
+  const head = 'd'.repeat(40);
+  const attempt = async (withRecord) => {
+    const fixture = shipyardFixture();
+    try {
+      const rows = { tickets: { [fixture.id]: ticketRow(), 'T-01-02': ticketRow({ branch: 'ticket/T-01-02-demo' }) } };
+      writeJson(path.join(fixture.graphDir, 'tickets.json'), rows);
+      writeJson(path.join(fixture.graphDir, 'delivery-state.json'), {
+        [fixture.id]: { ready: true, status: 'pr-open', pr: 501, draft: false, head_sha: head, branch: ticketRow().branch,
+          base: 'main', checks: { total: 2, failing: 1, pending: 0 } },
+        'T-01-02': { ready: true, status: 'pending' },
+      });
+      if (withRecord) {
+        writeJson(path.join(fixture.graphDir, 'ci-causes.json'), { schema: 'shipyard.ci-causes.v1', causes: { '0123456789abcdef': {
+          file: 'x.js', error_class: 'e', base: { pr: 9, head },
+          tickets: { [fixture.id]: { head, at: '2026-01-01T00:00:00.000Z' } },
+          repair: { attempts: 0, tickets: ['T-01-02'] } } } });
+      }
+      try {
+        await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'pr-sentinel'], {
+          cwd: fixture.root, stateDir: sharedStateDir,
+          spawn() { return { pid: 999999, unref() {}, on() {} }; },
+        });
+        return null;
+      } catch (error) { return error; }
+    } finally { cleanup(fixture.root); }
+  };
+  const held = await attempt(true);
+  assert.ok(held, 'a held ticket must refuse');
+  assert.equal(held.code, 'NOT_ACTIONABLE');
+  const free = await attempt(false);
+  assert.ok(!free || free.code !== 'NOT_ACTIONABLE', `without the record: ${free && free.message}`);
+});
+
+test('a parked repair releases the hold at launch', async () => {
+  const head = 'd'.repeat(40);
+  const attempt = async (park) => {
+    const fixture = shipyardFixture();
+    try {
+      const rows = { tickets: { [fixture.id]: ticketRow(), 'T-01-02': ticketRow({ branch: 'ticket/T-01-02-demo' }) } };
+      writeJson(path.join(fixture.graphDir, 'tickets.json'), rows);
+      writeJson(path.join(fixture.graphDir, 'delivery-state.json'), {
+        [fixture.id]: { ready: true, status: 'pr-open', pr: 501, draft: false, head_sha: head, branch: ticketRow().branch,
+          base: 'main', checks: { total: 2, failing: 1, pending: 0 } },
+        'T-01-02': { ready: true, status: 'pending' },
+      });
+      writeJson(path.join(fixture.graphDir, 'ci-causes.json'), { schema: 'shipyard.ci-causes.v1', causes: { '0123456789abcdef': {
+        file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { [fixture.id]: { head, at: '2026-01-01T00:00:00.000Z' } },
+        repair: { attempts: 0, tickets: ['T-01-02'] } } } });
+      if (park === 'run') writeJson(path.join(fixture.graphDir, 'delivery-front.json'), { parked_by_run: ['T-01-02'] });
+      if (park === 'escalation') writeJson(path.join(fixture.graphDir, 'escalations.json'), { tickets: { 'T-01-02': { reason: 'needs a human' } } });
+      try {
+        await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'pr-sentinel'], {
+          cwd: fixture.root, stateDir: sharedStateDir,
+          spawn() { return { pid: 999999, unref() {}, on() {} }; },
+        });
+        return null;
+      } catch (error) { return error; }
+    } finally { cleanup(fixture.root); }
+  };
+  const held = await attempt(null);
+  assert.ok(held && held.code === 'NOT_ACTIONABLE', 'the unparked control must refuse');
+  for (const park of ['run', 'escalation']) {
+    const got = await attempt(park);
+    assert.ok(!got || got.code !== 'NOT_ACTIONABLE', `${park}: ${got && got.message}`);
+  }
+});
+
 done();

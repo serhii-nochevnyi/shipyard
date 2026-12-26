@@ -39,7 +39,7 @@ test('mixed changes and moves out of process directories retain product coverage
 test('process-only changes do not require a refreshed review, mixed changes do', () => {
   const { reviewFreshness } = require('../../plugins/delivery-pipeline/scripts/reviewers.cjs');
   const view = { reviewDecision: 'APPROVED', headRefOid: 'new-head', files: [{ path: '.planning/STATE.md' }] };
-  assert.equal(reviewFreshness(view, [], true, []).review_freshness_required, false);
+  assert.equal(reviewFreshness(view, [], true).review_freshness_required, false);
   view.files.push({ path: 'scripts/runtime.cjs' });
-  assert.equal(reviewFreshness(view, [], true, []).review_freshness_required, true);
+  assert.equal(reviewFreshness(view, [], true).review_freshness_required, true);
 });

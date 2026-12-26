@@ -222,6 +222,55 @@ test('architecture conform/violation results retain every blocker and exact revi
   }
 });
 
+test('an architecture violation may carry a validated fix ticket and an adr-outdated finding may not', () => {
+  const value = fixture('arch-review', 'T-58-26-arch-fix-ticket');
+  try {
+    const result = archResult(value.root, value.boundaryTicket);
+    const opts = {
+      role: 'arch-review',
+      evidencePath: evidence(value.root, '.shipyard-arch-review-evidence.md', 'Command: gh pr diff 404\nPath: x.cjs:44'),
+    };
+    const ticket = {
+      title: 'Repair the violation',
+      scope: 'validate the complete finding index',
+      files: ['plugins/delivery-pipeline/scripts/x.cjs'],
+      decision: { touches: [{ adr: 'ADR-014', label: 'R-4' }], changes: 'none' },
+    };
+    const withTicket = (fixTicket) => ({ ...result, findings: [{ ...result.findings[0], fix_ticket: fixTicket }] });
+    const refuses = (res, code, ...patterns) => assert.throws(
+      () => roleArtifact.seal(sealInput(value, res, opts)),
+      (error) => error && error.code === code && patterns.every((pattern) => pattern.test(error.message)),
+    );
+
+    refuses(withTicket({ ...ticket, files: [] }), 'INCOMPLETE_FINDING', /fix_ticket\.files/);
+    refuses(withTicket({ ...ticket, decision: { touches: [], changes: 'maybe' } }), 'INCOMPLETE_FINDING', /fix_ticket\.decision/);
+    refuses({
+      ...result,
+      verdict: 'adr-outdated',
+      findings: [{
+        id: 'outdated', type: 'adr-outdated', adr: 'ADR-014', decision: '§4', reality: 'the code moved',
+        human_decision: 'amend the ADR?', summary: 'outdated decision', fix_ticket: ticket,
+      }],
+    }, 'INVALID_RESULT', /adr-outdated/, /fix_ticket/);
+    refuses({
+      ...result,
+      verdict: 'conform',
+      blocking_count: 0,
+      findings: [{ id: 'note', type: 'informational', blocking: false, summary: 'a note', fix_ticket: ticket }],
+    }, 'INVALID_RESULT', /only valid on a fix-ticket finding/);
+
+    const sealed = roleArtifact.seal(sealInput(value, withTicket(ticket), opts));
+    const read = roleArtifact.read(sealInput(value, undefined, {
+      role: 'arch-review',
+      artifactPath: sealed.artifact_ref,
+      artifactDigest: sealed.artifact_digest,
+    }));
+    assert.deepEqual(read.findings.findings[0].fix_ticket, ticket);
+  } finally {
+    fs.rmSync(value.root, { recursive: true, force: true });
+  }
+});
+
 test('architecture evidence without the reviewed head or merge-base tree cannot be sealed', () => {
   const value = fixture('arch-review', 'T-33-04-arch-missing-revision');
   try {
@@ -703,6 +752,50 @@ test('integrator findings state the ticket and fix_ticket contract with a named 
   }
 });
 
+test('integrator fix_ticket decision seals unchanged when valid and is refused by name when malformed', () => {
+  const tickets = ['T-33-01'];
+  const finding = decision => ({ id: 'F1', type: 'fix-ticket', blocking: true, summary: 'seam summary', ticket: null,
+    fix_ticket: { title: 'Fix title', scope: 'scope text', files: ['a.cjs'], depends_on: [], ...(decision === undefined ? {} : { decision }) } });
+  const sealed = (findings, check) => {
+    const value = fixture('integrator', (root) => phaseSubject(root, tickets));
+    try {
+      const identity = revision(value.root);
+      const integrationPath = evidence(value.root, path.relative(value.root, integrationEvidencePath(value.root)), 'complete integration evidence');
+      const sealOpts = { role: 'integrator', phase: INTEGRATION_PHASE, ticketSet: tickets, evidencePath: integrationPath };
+      const result = {
+        outcome: 'needs-fix', head: identity.head, head_tree: identity.headTree, base: identity.base, base_tree: identity.baseTree,
+        ticket_set: tickets, ticket_set_digest: crypto.createHash('sha256').update(JSON.stringify(tickets)).digest('hex'),
+        blocking_count: 1, summary: 'fix required', findings,
+      };
+      check(() => roleArtifact.seal(sealInput(value, result, sealOpts)),
+        artifact => roleArtifact.read(sealInput(value, undefined, { ...sealOpts, artifactPath: artifact.artifact_ref, artifactDigest: artifact.artifact_digest })));
+    } finally {
+      fs.rmSync(value.root, { recursive: true, force: true });
+    }
+  };
+
+  const valid = { touches: [{ adr: 'ADR-040', label: 'R-12' }], changes: 'changed' };
+  sealed([finding(valid)], (seal, read) => {
+    const artifact = seal();
+    assert.equal(artifact.envelope.blocking_count, 1);
+    assert.deepStrictEqual(read(artifact).findings.findings[0].fix_ticket.decision, valid);
+  });
+  const none = { touches: [], changes: 'none' };
+  sealed([finding(none)], (seal, read) => {
+    assert.deepStrictEqual(read(seal()).findings.findings[0].fix_ticket.decision, none);
+  });
+  sealed([finding()], (seal, read) => {
+    assert.equal(Object.hasOwn(read(seal()).findings.findings[0].fix_ticket, 'decision'), false);
+  });
+
+  for (const bad of [{ touches: [], changes: 'maybe' }, { touches: [], changes: 'none', extra: 1 },
+    { touches: [{ adr: 'adr-1', label: 'R-1' }], changes: 'changed' },
+    { touches: Array(17).fill({ adr: 'ADR-1', label: 'D-1' }), changes: 'changed' }, 'none', null, []]) {
+    sealed([finding(bad)], (seal) => assert.throws(seal,
+      (error) => error && error.code === 'INCOMPLETE_FINDING' && /fix_ticket\.decision/.test(error.message)));
+  }
+});
+
 test('integrator refuses missing or empty complete integration evidence', () => {
   const tickets = [];
   const value = fixture('integrator', (root) => phaseSubject(root, tickets));
@@ -1041,6 +1134,22 @@ test('D35 complete native answer rejects independent semantic and host substitut
     assert.equal(roleArtifact.validateJudgmentManifest({ ...input, artifactPath: sealed.artifact_ref,
       artifactDigest: sealed.artifact_digest }).findings.verdict, 'needs-fix');
   } finally { f.cleanup(); }
+});
+
+test('code-review planning inventory accepts the plans plus the named ADR refs only', () => {
+  const ref = file => ({ path: file, sha256: 'a'.repeat(64), bytes: 1, content: 'x' });
+  const packet = (refs, adr = ['.planning/architecture/ADR-014-test.md']) => ({
+    required_refs: refs.map(ref),
+    role_context: { planning_reference: { id: 'p' }, adr_refs: adr.map(file => ({ path: file })),
+      ticket_set: [{ row: { plan: '.planning/phases/1/1-01-PLAN.md' } }] } });
+  const plan = '.planning/phases/1/1-01-PLAN.md', adr = '.planning/architecture/ADR-014-test.md';
+  const context = roleArtifact.codeReviewPlanningContext(packet([plan, adr]));
+  assert.deepEqual(context.selected_refs.map(item => item.path), [plan]);
+  const refused = refs => assert.throws(() => roleArtifact.codeReviewPlanningContext(packet(refs)),
+    error => error.code === 'REVIEW_NATIVE_INVALID');
+  refused([adr]);
+  refused([plan, adr, '.planning/architecture/ADR-099-other.md']);
+  refused([plan, plan, adr]);
 });
 
 done();

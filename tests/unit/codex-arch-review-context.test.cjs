@@ -309,6 +309,7 @@ for (const scenario of [
     const graphDir = path.join(f.root, '.planning/graph');
     const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
     graph.tickets[member].epic = 'epic/38-codex-arch-review';
+    graph.epics = { 38: { branch: graph.tickets[member].epic, phaseDir: '38-codex-arch-review', repos: [null], jira: null } };
     if (productBytes) assert.deepEqual(Object.keys(graph.tickets).sort(), [member, 'T-38-02']);
     write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
     write(f.root, '.planning/phases/38-codex-arch-review/SUMMARY.md', 'Original native obligations remain HOLD.');
@@ -931,7 +932,7 @@ test('both native profiles deny the entire trusted archive namespace across work
       ['codex', require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs').createCodexCliLauncher,
         { model: 'gpt-6.2-sol', effort: 'low', sandbox_mode: 'read-only' }],
       ['claude', require('../../plugins/delivery-pipeline/scripts/claude-runtime-host.cjs').createClaudeCliLauncher,
-        { model: 'claude-opus-5-5', effort: 'low' }],
+        { model: 'claude-opus-5-6', effort: 'low' }],
     ];
     for (const [runtime, factory, selection] of cases) {
       let args;
@@ -1521,6 +1522,7 @@ async function relocatedAggregate(parentName) {
   const graphDir = path.join(f.root, '.planning/graph');
   const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json')));
   graph.tickets[member].epic = 'epic/38-codex-arch-review';
+  graph.epics = { 38: { branch: graph.tickets[member].epic, phaseDir: '38-codex-arch-review', repos: [null], jira: null } };
   write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
   write(f.root, '.planning/phases/38-codex-arch-review/SUMMARY.md', 'Original native obligations remain HOLD.');
   git(f.root, ['switch', '-c', graph.tickets[member].epic]);

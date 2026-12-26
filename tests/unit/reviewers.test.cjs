@@ -148,8 +148,7 @@ test('an explicit --repo is still pinned onto every call that takes one', () => 
 test('an approved review must name the current head', () => {
   const out = json(run(['unresolved', '27'], {
     STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
-    STUB_REVIEWS: JSON.stringify([review('coderabbitai[bot]', 'APPROVED', AFTER, '1111111111111111111111111111111111111111')]),
-    STUB_RULES_FAIL: '1',
+    STUB_REVIEWS: JSON.stringify([review('alice', 'APPROVED', AFTER, '1111111111111111111111111111111111111111', 'User')]),
   }));
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
   assert.match(out.review_freshness_reason, /current head/);
@@ -158,7 +157,7 @@ test('an approved review must name the current head', () => {
 test('an approved review on the current head is fresh', () => {
   const out = json(run(['unresolved', '27'], {
     STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
-    STUB_REVIEWS: JSON.stringify([review('coderabbitai[bot]', 'APPROVED', AFTER, HEAD_OID)]),
+    STUB_REVIEWS: JSON.stringify([review('alice', 'APPROVED', AFTER, HEAD_OID, 'User')]),
   }));
   assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
 });
@@ -185,109 +184,72 @@ test('an approved decision without readable review evidence is stale', () => {
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
 });
 
-// @contract: only declared stale bots may use positive current-head or branch-rule evidence.
-suite('reviewers — stale approval identity and branch evidence');
-const stale = (login, type = 'Bot') => review(login, 'APPROVED', BEFORE, '1'.repeat(40), type);
+// @contract: only a person's account (type User, no [bot] suffix) counts toward freshness.
+suite('reviewers — account type decides what counts as a review');
+const stale = (login, type = 'User') => review(login, 'APPROVED', BEFORE, '1'.repeat(40), type);
 const headReview = (login, type = 'User') => review(login, 'APPROVED', AFTER, HEAD_OID, type);
 const freshness = (rows, env = {}) => json(run(['unresolved', '27', '--repo', 'acme/demo'], {
   STUB_PR_VIEW: prView({ reviewDecision: 'APPROVED' }),
   STUB_REVIEWS: JSON.stringify(rows), ...env,
 }));
 
-test('declared stale bot plus current human approval is fresh', () => {
-  const out = freshness([stale('coderabbitai[bot]'), headReview('alice')], { STUB_RULES_FAIL: '1' });
-  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
-});
-
-test('declared stale bot on a branch with no rules is fresh', () => {
-  const out = freshness([stale('coderabbitai[bot]')]);
-  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
-});
-
-for (const [name, env] of [
-  ['protected branch', { STUB_BRANCH: '{"protected":true}' }],
-  ['unreadable branch', { STUB_BRANCH_FAIL: '1' }],
-  ['unreadable rules', { STUB_RULES_FAIL: '1' }],
-]) test(`declared stale bot with ${name} stays stale`, () => {
-  const out = freshness([stale('coderabbitai[bot]')], env);
+test('an approval from a Bot account on the head is not fresh', () => {
+  const out = freshness([headReview('reviewer-app[bot]', 'Bot')]);
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
-  assert.strictEqual(out.remedy, 'reviewers.cjs reinit 27 --force');
-  assert.deepStrictEqual(out.stale_authors, ['coderabbitai[bot]']);
+  assert.strictEqual(out.review_freshness_reason, 'the APPROVED review is not bound to the current head commit');
+  assert.strictEqual(out.remedy, 'a person must review the current head commit');
 });
 
-test('stale human approval still blocks despite a head bot approval', () => {
-  const out = freshness([stale('alice', 'User'), headReview('coderabbitai[bot]', 'Bot')]);
+test('a User-typed row whose login ends in [bot] is dropped too', () => {
+  const out = freshness([headReview('reviewer-app[bot]', 'User')]);
   assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
 });
 
-test('unconfigured stale login counts as human', () => {
-  const out = freshness([stale('mystery[bot]')]);
-  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
-});
-
-test('configured bot login is treated as a bot', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-config-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['acme-bot[bot]'] } },
-  }));
-  const out = freshness([stale('acme-bot[bot]')], { TEST_PROJECT_ROOT: root });
+test('a person approval on the head is fresh', () => {
+  const out = freshness([headReview('alice')]);
   assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
-  assert.strictEqual(out.review_freshness_reason, 'stale-bot-ignored');
+  assert.strictEqual(out.remedy, null);
 });
 
-test('configured wildcard matches a prefix and does not declare other logins', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-wildcard-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['acme-*'] } },
-  }));
-  const env = { TEST_PROJECT_ROOT: root };
-  assert.strictEqual(freshness([stale('acme-reviewer[bot]')], env).review_fresh, true);
-  assert.strictEqual(freshness([stale('mystery[bot]')], env).review_fresh, false);
+test('a stale person approval is not fresh and a later bot row changes nothing', () => {
+  const out = freshness([stale('alice'), headReview('reviewer-app[bot]', 'Bot')]);
+  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+  assert.deepStrictEqual(out.stale_authors, ['alice']);
 });
 
-test('freshness and branch probes are exported without running the CLI', () => {
+test('a stale bot approval is no longer waived by a person on the head', () => {
+  const out = freshness([stale('reviewer-app[bot]', 'Bot'), headReview('alice')]);
+  assert.strictEqual(out.review_fresh, true, JSON.stringify(out));
+  assert.deepStrictEqual(out.stale_authors, []);
+  assert.strictEqual(out.stale_bot_only, undefined);
+});
+
+test('the removed bot policy helpers and fields are gone', () => {
   const exported = require(REVIEWERS);
   assert.strictEqual(typeof exported.reviewFreshness, 'function');
-  assert.strictEqual(typeof exported.branchRequiresNoReview, 'function');
-  assert.strictEqual(typeof exported.effectiveBotPolicy, 'function');
-  assert.strictEqual(typeof exported.isHumanHeadApproval, 'function');
+  assert.strictEqual(exported.reviewFreshness.length, 3);
+  assert.strictEqual(exported.isHumanHeadApproval.length, 3);
+  assert.strictEqual(exported.effectiveBotPolicy, undefined);
+  assert.strictEqual(exported.branchRequiresNoReview, undefined);
+  const view = JSON.parse(prView({ reviewDecision: 'CHANGES_REQUESTED' }));
+  const out = exported.reviewFreshness(view, [review('alice', 'CHANGES_REQUESTED', AFTER, HEAD_OID, 'User')], true);
+  assert.ok(!('bot_changes_only' in out) && !('stale_bot_only' in out), JSON.stringify(out));
 });
 
-test('effective bots use the target repository and keep built-ins with an explicit empty list', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-reviewer-target-'));
-  dirs.push(root);
-  fs.mkdirSync(path.join(root, '.planning'));
-  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
-    pipeline: { reviewer_bots: { 'acme/demo': ['alice'], 'foreign/target': [] } },
-  }));
-  const { effectiveBotPolicy, isHumanHeadApproval } = require(REVIEWERS);
-  const bots = effectiveBotPolicy('foreign/target', undefined, root);
-  assert.ok(bots.includes('coderabbitai*') && bots.includes('copilot*'));
-  assert.ok(!bots.includes('alice'), JSON.stringify(bots));
-  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'author', bots), true);
-  assert.strictEqual(isHumanHeadApproval(headReview('coderabbitai[bot]', 'User'), HEAD_OID, 'author', bots), false);
-  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'alice', bots), false);
-  assert.strictEqual(isHumanHeadApproval(headReview('alice', null), HEAD_OID, 'author', bots), false);
+test('isHumanHeadApproval needs a person, the head and a reviewer other than the author', () => {
+  const { isHumanHeadApproval } = require(REVIEWERS);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'author'), true);
+  assert.strictEqual(isHumanHeadApproval(headReview('reviewer-app[bot]', 'User'), HEAD_OID, 'author'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('reviewer-app[bot]', 'Bot'), HEAD_OID, 'author'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice'), HEAD_OID, 'alice'), false);
+  assert.strictEqual(isHumanHeadApproval(headReview('alice', null), HEAD_OID, 'author'), false);
 });
 
-test('unknown target cannot establish a no-review waiver but a verified human head approval can', () => {
+test('an unreadable review timestamp is never fresh', () => {
   const { reviewFreshness } = require(REVIEWERS);
   const view = JSON.parse(prView({ reviewDecision: 'APPROVED', author: { login: 'author' } }));
-  assert.strictEqual(reviewFreshness(view, [stale('coderabbitai[bot]')], true, [], null).review_fresh, false);
-  assert.strictEqual(reviewFreshness(view, [stale('coderabbitai[bot]'), headReview('alice')], true, [], null).review_fresh, true);
-  assert.strictEqual(reviewFreshness(view, [stale('alice', 'User'), headReview('bob')], true, [], null).review_fresh, false);
-  assert.strictEqual(reviewFreshness(view, [{ ...headReview('alice'), submitted_at: 'unreadable' }], true, [], null).review_fresh, false);
-});
-
-test('a head approval with user.type Bot is not human evidence', () => {
-  const out = freshness([stale('coderabbitai[bot]'), headReview('mystery[bot]', 'Bot')], { STUB_RULES_FAIL: '1' });
-  assert.strictEqual(out.review_fresh, false, JSON.stringify(out));
+  assert.strictEqual(reviewFreshness(view, [{ ...headReview('alice'), submitted_at: 'unreadable' }], true).review_fresh, false);
+  assert.strictEqual(reviewFreshness(view, [headReview('alice')], false).review_fresh, false);
 });
 
 test('the guard reads the merge state off the same call, so it costs no extra query', () => {
@@ -312,57 +274,28 @@ test('a decision gh could not answer stays unknown, and unknown is not clean', (
 
 suite('reviewers feedback — the review state SINCE the last push');
 
-const twoRounds = {
-  STUB_COMMENTS: JSON.stringify([
-    comment('coderabbitai[bot]', BEFORE, 'round 1: rename this'),
-    comment('coderabbitai[bot]', AFTER, 'round 4: this null check is unreachable'),
-  ]),
-};
-
-test('a bot comment older than the head commit is not live feedback', () => {
-  const out = json(run(['feedback', '27'], twoRounds));
-  assert.strictEqual(out.since_head, new Date(HEAD_AT).toISOString(), JSON.stringify(out.since_head));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [AFTER],
-    `only the comment filed after the head commit is live: ${JSON.stringify(out.bot_comments)}`);
-  assert.strictEqual(out.bot_comment_count, 1);
-  // Dropping evidence silently is its own defect: say how much was left out.
-  assert.strictEqual(out.bot_comments_before_head, 1);
+test('feedback carries threads, verdicts and the live-slice marker, and no comment list or engagement', () => {
+  const log = logFile('feedback-keys');
+  const out = json(run(['feedback', '27'], {
+    STUB_COMMENTS: JSON.stringify([comment('someone', AFTER, 'a PR-level remark')]), STUB_LOG: log }));
+  for (const key of ['threads', 'reviews', 'current_reviews', 'changes_requested', 'since_head']) {
+    assert.ok(key in out, `${key} is reported`);
+  }
+  for (const key of ['bot_comments', 'bot_comment_count', 'bot_comments_before_head', 'engagement']) {
+    assert.ok(!(key in out), `${key} is gone`);
+  }
+  assert.strictEqual(out.since_head, new Date(HEAD_AT).toISOString());
+  assert.deepStrictEqual(callsIn(log).filter((c) => /issues\/27\/comments/.test(c)), []);
 });
 
-const commandReply = (summary) => '<!-- coderabbit-ai-generated:v1 --> <!-- This is an auto-generated reply by CodeRabbit --> '
-  + '<!-- CodeRabbit review command invocation: v2:3c5dca0faa2ad81e562ee578b26e099bf09aac83d8976dd6bf834866011aaeca --> '
-  + '<details><summary>' + summary + '</summary></details>';
-
-test('CodeRabbit replies to a review command are not feedback, a real CodeRabbit comment still is', () => {
-  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
-    comment('coderabbitai[bot]', AFTER, commandReply('Action performed')),
-    comment('coderabbitai[bot]', AFTER, commandReply('Action not completed')),
-    comment('coderabbitai[bot]', AFTER, '<!-- coderabbit-ai-generated:v1 --> <!-- CodeRabbit review command invocation: v2:1d2373fdfd46b21b8a25c3a0c3ddd3833b3664e258dcee07598ef5c2d6aaf13b --> I received your request.'),
-    comment('coderabbitai[bot]', AFTER, 'round 4: this null check is unreachable'),
-  ]) }));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.body), ['round 4: this null check is unreachable'],
-    JSON.stringify(out.bot_comments));
-});
-
-test('the review command marker from anyone other than CodeRabbit stays feedback', () => {
-  const out = json(run(['feedback', '27'], { STUB_COMMENTS: JSON.stringify([
-    comment('copilot-pull-request-reviewer[bot]', AFTER, commandReply('Action performed')),
-  ]) }));
-  assert.strictEqual(out.bot_comment_count, 1);
-});
-
-test('--no-since-head restores the whole history for a human who asks for it', () => {
-  const out = json(run(['feedback', '27', '--no-since-head'], twoRounds));
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [BEFORE, AFTER]);
-  assert.strictEqual(out.since_head, null, 'and says the filter was not applied');
-});
-
-test('when the head date cannot be read, nothing is hidden', () => {
-  // Fail OPEN here, deliberately: the cost of showing an addressed comment is a
-  // wasted paragraph, the cost of hiding a live one is an unaddressed finding.
-  const out = json(run(['feedback', '27'], { ...twoRounds, STUB_PR_VIEW: 'not json at all' }));
+test('when the head date cannot be read, since_head is null', () => {
+  const out = json(run(['feedback', '27'], { STUB_PR_VIEW: 'not json at all' }));
   assert.strictEqual(out.since_head, null);
-  assert.deepStrictEqual(out.bot_comments.map((c) => c.created_at), [BEFORE, AFTER]);
+});
+
+test('--no-since-head says the filter was not applied', () => {
+  const out = json(run(['feedback', '27', '--no-since-head']));
+  assert.strictEqual(out.since_head, null);
 });
 
 suite('reviewers — a verdict is the reviewer\'s LAST word, not their first');
@@ -398,23 +331,18 @@ test('one reviewer approving does not speak for another still requesting changes
   assert.strictEqual(out.changes_requested, true);
 });
 
-test('status prints the raw history AND the reduced verdicts, so the difference is visible', () => {
-  const rows = [
-    review('coderabbitai[bot]', 'CHANGES_REQUESTED', BEFORE),
-    review('coderabbitai[bot]', 'APPROVED', AFTER),
-  ];
-  const out = json(run(['status', '27', '--json'], verdicts(rows)));
-  assert.deepStrictEqual(out.reviews_raw.map((v) => v.state), ['CHANGES_REQUESTED', 'APPROVED']);
-  assert.deepStrictEqual(out.current_reviews.map((v) => v.state), ['APPROVED']);
-  assert.strictEqual(out.changes_requested, false);
-  const lines = run(['status', '27'], verdicts(rows)).stdout;
-  assert.ok(/CHANGES_REQUESTED/.test(lines), lines);
-  assert.ok(/APPROVED/.test(lines), lines);
+for (const verb of ['reinit', 'request', 'status']) test(`${verb} is not a reviewers verb any more`, () => {
+  const log = logFile('retired-' + verb);
+  const result = run([verb, '27', '--repo', 'acme/demo', '--json'], { STUB_LOG: log });
+  assert.strictEqual(result.status, 2);
+  assert.match(result.stderr, /^usage: reviewers\.cjs/);
+  assert.doesNotMatch(result.stderr, /reinit|request <pr>|status/);
+  assert.deepStrictEqual(callsIn(log), []);
 });
 
 test('epic duty selectors are required to authorize the matching reviewer action', () => {
   const log = logFile('epic-duty');
-  const result = run(['reinit', '27', '--repo', 'acme/demo', '--effect', 'publish-foreign'], { STUB_LOG: log });
+  const result = run(['comment', '27', '--repo', 'acme/demo', '--body', 'x', '--effect', 'publish-foreign'], { STUB_LOG: log });
   assert.notStrictEqual(result.status, 0);
   assert.match(result.stderr, /binding|graph|effect|owner/i);
   assert.deepStrictEqual(callsIn(log), []);
@@ -497,9 +425,12 @@ if (args[1] === 'graphql') {
   return reply({ data: { node: { id: 'Thread1', isResolved: fs.existsSync(process.env.REVIEWER_RESOLVED),
     pullRequest: { number: 27, headRefOid: process.env.REVIEWER_HEAD, repository: { nameWithOwner: 'acme/demo' } } } } });
 }
+if (endpoint.endsWith('/issues/27/comments') && fs.existsSync(process.env.REVIEWER_REQUESTED)) {
+  return reply([[{ id: 30, body: fs.readFileSync(process.env.REVIEWER_REQUESTED, 'utf8') }]]);
+}
 if (args.includes('POST') || ['comment', 'ready'].includes(args[1])) {
+  if (args[1] === 'comment') fs.writeFileSync(process.env.REVIEWER_REQUESTED, args[args.indexOf('--body') + 1]);
   fs.appendFileSync(process.env.REVIEWER_EFFECTS, repo + ' ' + (endpoint ? 'request' : 'comment') + '\\n');
-  if (repo === 'acme/demo') fs.writeFileSync(process.env.REVIEWER_REQUESTED, '');
   if (process.env.REVIEWER_LOST) process.exit(61);
   return reply({});
 }
@@ -512,19 +443,18 @@ process.exit(8);
         SHIPYARD_EPIC_BINDING: reference ? JSON.stringify(reference) : '', REVIEWER_HEAD: HEAD_OID,
         REVIEWER_EFFECTS: effects, REVIEWER_REQUESTED: requested, REVIEWER_REPLIED: replied, REVIEWER_RESOLVED: resolved,
         ...extra }, timeout: 10000 });
-    const checked = ['request', '27', '--repo', a, '--duty', id, '--graph', graph, '--reviewer', 'person'];
+    const checked = ['reply', '27', '--repo', a, '--duty', id, '--graph', graph, '--comment', '21', '--body', 'Fixed first.'];
     const alias = path.join(area, 'alien-graph');
     fs.mkdirSync(alias);
     for (const [command, binding, env] of [
-      [['reinit', '27'], null],
-      [['reinit', '27', '--repo', a], owner],
+      [['comment', '27', '--body', 'Please look.'], null],
+      [['comment', '27', '--repo', a, '--body', 'Please look.'], owner],
       [checked, { ...owner, epoch: owner.epoch + 1 }],
       [checked.map(value => value === graph ? alias : value), owner],
       [checked, owner, { REVIEWER_HEAD: 'b'.repeat(40) }],
       [checked.map(value => value === id ? 'duty-00000000-0000-4000-8000-000000000002' : value), owner],
-    ]) assert.notEqual(call(command, binding, env).status, 0);
+    ]) { const r = call(command, binding, env); assert.notEqual(r.status, 0, JSON.stringify(command) + ' ' + r.stdout + r.stderr); }
     assert.deepEqual(callsIn(effects), []);
-    assert.notEqual(call(checked, owner, { REVIEWER_LOST: 'true' }).status, 0);
     const allowed = call(checked, owner);
     assert.equal(allowed.status, 0, allowed.stderr);
     assert.equal(call(checked, owner).status, 0);
@@ -547,17 +477,17 @@ process.exit(8);
     assert.equal(actions.filter(step => step.complete).length, 3);
     assert.deepEqual(actions.find(action => action.steps.reply).steps.reply.observation, { comment_id: 22 });
     assert.deepEqual(actions.find(action => action.steps.Thread1).steps.Thread1.observation, { thread_id: 'Thread1' });
-    const legacy = call(['reinit', '27', '--repo', b, '--json'], null,
+    const legacy = call(['comment', '27', '--repo', b, '--body', 'Hello.'], null,
       { GH_HOST: 'enterprise.example', GH_REPO: 'enterprise.example/acme/demo' });
     assert.equal(legacy.status, 0, legacy.stderr);
-    assert.deepEqual(callsIn(effects), [`${a} request`, `${a} reply`, `${a} resolve`, `${a} resolve`, `${b} comment`, `${b} request`]);
+    assert.deepEqual(callsIn(effects), [`${a} reply`, `${a} reply`, `${a} resolve`, `${a} resolve`, `${b} comment`]);
     createGraphRunStore(graph).transact(state => {
       const current = state.epics[epicKey(owner)].owner;
       current.expires_at = Date.now() - 1;
       current.acquired_at = current.heartbeat_at = current.expires_at - 1;
     });
     assert.notEqual(call(checked, owner).status, 0);
-    assert.equal(callsIn(effects).length, 6);
+    assert.equal(callsIn(effects).length, 5);
   } finally { os.userInfo = realUserInfo; }
 });
 

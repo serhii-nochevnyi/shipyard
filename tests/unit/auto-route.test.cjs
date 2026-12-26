@@ -23,8 +23,8 @@ test('claudePolicy names both the router and the investigate route', () => {
   const text = claudePolicy();
   assert.match(text, /\/shipyard:route/);
   assert.match(text, /\/shipyard:investigate/);
-  assert.match(text, /claude-sonnet-5-5/);
-  assert.match(text, /claude-opus-5-5/);
+  assert.match(text, /claude-sonnet-5-6/);
+  assert.match(text, /claude-opus-5-6/);
 });
 
 test('codexBlock is marker-delimited and names the investigate route for phase 1 and 2', () => {
@@ -52,8 +52,8 @@ suite('auto-route — shouldInject classification');
 test('both runtimes forbid pdf-review without permission and name the reviews to run instead', () => {
   for (const text of [claudePolicy(), codexBlock(1), codexBlock(2), codexBlock(2, true)]) {
     const flat = text.replace(/\s+/g, ' ');
-    assert.match(flat, /Never run pdf-review .* without the user's explicit permission\./);
-    assert.match(flat, /shipyard's own review roles and your own review tools, plus GitHub's reviewers \(CodeRabbit, Copilot\)/);
+    assert.match(flat, /Never run pdf-review .* without the user's explicit permission, except the one run the delivery conveyor makes on an epic pull request/);
+    assert.match(flat, /shipyard's own review roles and your own review tools\./);
   }
 });
 

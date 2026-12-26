@@ -444,12 +444,12 @@ test('unknown or incomplete review dispositions fail before sealing or external 
   }
 });
 
-test('default review host refuses bot-only findings without a thread action contract', () => {
+test('default review host refuses changes_requested feedback without a thread action contract', () => {
   const fixture = repairFixture({
     needsReviewFix: true,
     hostOptions: {
       fetchReviewFeedback() {
-        return { pr: 303, threads: [], bot_comments: [{ url: 'https://example.test/comment/1', body: 'Change this.' }] };
+        return { pr: 303, threads: [{ id: 'T1', comments: [], comment_count: 0 }], changes_requested: true };
       },
     },
   });
@@ -483,6 +483,38 @@ test('trusted repair host blocks a failed signed finalizer before sealing or pub
     assert.equal(published, 0);
     assert.equal(fs.existsSync(path.join(fixture.worktree, '.shipyard-role-artifacts')), false);
     assert.equal(fs.existsSync(path.join(fixture.worktree, '.shipyard-repair-evidence.md')), true);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+
+test('trusted repair host hands the finalizer the recorded scope extension', async () => {
+  let seen;
+  const fixture = repairFixture({
+    status: 'fixed', changeCode: true,
+    hostOptions: {
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) { seen = input.files_modified; throw new Error('signer unavailable'); },
+      publishRepair() { return { pushed: true }; },
+    },
+  });
+  try {
+    addScopeExtension(fixture.graphDir, 'T-38-03', ['src/extra.txt']);
+    await assert.rejects(() => fixture.host.run('fix-round', fixture.args), /signer unavailable/);
+    assert.deepEqual([...seen], ['src/owned.txt', 'src/extra.txt']);
+  } finally {
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('trusted repair host refuses a corrupt scope extension record before launch', () => {
+  const fixture = repairFixture();
+  try {
+    fs.writeFileSync(path.join(fixture.graphDir, 'scope-extensions.json'), '{');
+    assert.throws(() => fixture.host.run('fix-round', fixture.args), /scope-extensions\.json/);
+    assert.equal(fixture.launches(), 0);
   } finally {
     fs.rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -714,7 +746,7 @@ test('bound CI repair refuses a base merge before dispatch', async () => {
     hostOptions: {
       publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: true };
+        return { pushed: true, commit: commit.commit };
       },
     },
   });
@@ -762,7 +794,7 @@ test('bound CI repair refuses a fast-forward base round before dispatch', async 
     hostOptions: {
       publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: true };
+        return { pushed: true, commit: commit.commit };
       },
     },
   });
@@ -1348,12 +1380,11 @@ test('review repair publishes its signed code before host review actions', async
     }] },
     hostOptions: {
       fetchReviewFeedback() { return { pr: 303, threads: [{ id: 'thread-1', comments: ['Fix the guard.'] }] }; },
-      publishRepair(repair, commit, mode) {
-        assert.equal(mode.deferReinit, true);
+      publishRepair(repair, commit) {
         assert.equal(commit.commit, git(repair.worktree, 'rev-parse', 'HEAD'));
         git(repair.worktree, 'verify-commit', 'HEAD');
         published = true;
-        return { pushed: true, commit: commit.commit, reviewer_reinitialized: false };
+        return { pushed: true, commit: commit.commit };
       },
       applyReviewActions({ dispositions }) {
         assert.equal(published, true);
@@ -1527,17 +1558,20 @@ test('executor and drift-check prompts carry the delivered plan contract; a call
   }
 });
 
-for (const variant of ['success', 'missing-body', 'missing-evidence', 'wrong-ticket', 'files-after-signing', 'head-before-sealing']) {
+for (const variant of ['success', 'missing-body', 'missing-evidence', 'wrong-ticket', 'files-after-signing', 'head-before-sealing', 'extended-scope']) {
 test('Claude executor publication contract: ' + variant, async () => {
   const releaseGpg = await holdGpg();
   const fixture = repairFixture();
   const prompts = [];
   let originalHead;
+  let scopeSeen;
+  if (variant === 'extended-scope') addScopeExtension(fixture.graphDir, 'T-38-03', ['src/extra.txt']);
   fs.writeFileSync(fixture.planPath, '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n');
   const evidence = new WeakMap();
   const host = createClaudeDeliveryHost({
     verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
     finalizeCommit(input) {
+      scopeSeen = [...input.files_modified];
       const result = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs').finalizeDeliveryCommit(input);
       if (variant === 'files-after-signing') fs.appendFileSync(path.join(fixture.worktree, '.shipyard-evidence.md'), 'Substituted evidence.\n');
       if (variant === 'head-before-sealing') git(fixture.worktree, '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'Concurrent unverified HEAD');
@@ -1588,7 +1622,7 @@ test('Claude executor publication contract: ' + variant, async () => {
       }],
       deliveryRulesHint: 'CUSTOM RULES HINT FROM THE CALLER',
     });
-    if (variant !== 'success') {
+    if (variant !== 'success' && variant !== 'extended-scope') {
       await assert.rejects(action, /artifact|identity|ticket|PR body|evidence/i);
       assert.equal(fs.existsSync(path.join(fixture.worktree, '.shipyard-role-artifact.json')), false);
       return;
@@ -1596,6 +1630,7 @@ test('Claude executor publication contract: ' + variant, async () => {
     const completion = await action();
     const produced = completion[0];
     assert.equal(produced.status, 'committed');
+    if (variant === 'extended-scope') assert.deepEqual(scopeSeen, ['src/owned.txt', 'src/extra.txt']);
     assert.ok(produced.artifact_ref);
     assert.equal(produced.artifact.envelope.blocking_count, 0);
     const manifest = JSON.parse(fs.readFileSync(produced.artifact_ref, 'utf8'));
@@ -2027,7 +2062,7 @@ test('bound review repair must run as a dedicated round and takes its model from
       /bound review repair must run as a dedicated round/);
     await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], needsCiFix: true }] }),
       /must run as a dedicated round/);
-    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], model: 'claude-opus-5-5' }] }),
+    await assert.rejects(async () => f.host.run('fix-round', { prs: [{ ...f.args.prs[0], model: 'claude-opus-5-6' }] }),
       /review model or effort differs from native policy/);
     assert.equal(f.launches(), 0);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }

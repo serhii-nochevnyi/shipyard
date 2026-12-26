@@ -82,7 +82,7 @@ bench never creates the conveyor's artifacts and never reads or writes
    then never `push`, never commit onto the default/integration branch beyond
    what was asked, never force anything. An explicit "do not commit" is absolute
    and overrides any later reflex to "just save progress".
-3. **No conveyor actions.** No PRs, no `reviewers.cjs` / reviewer re-init, no
+3. **No conveyor actions.** No PRs, no `reviewers.cjs`, no
    merge/ship, no epic branch, no `state-sync`, no Jira export. If the work will
    later need to ship, say so and point to `/shipyard:deliver` — do not start
    doing it here.

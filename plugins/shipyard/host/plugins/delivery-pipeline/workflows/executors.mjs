@@ -148,13 +148,6 @@ const verificationFailureLines = (failure) => {
   ]
 }
 
-// The ONLY place an agent's raw reply is read. Only `status` and `summary`
-// are consulted — nothing else the agent returns can cross this boundary,
-// which is what makes "summary never exceeds 500 characters" a property of
-// the script rather than of agent good behavior (Copilot review on PR #49:
-// `prBodyPath`/`evidencePath` carry NO such cap — they are `worktreePath`
-// plus a fixed suffix, so their length follows the worktree's own path,
-// which this script neither controls nor needs to bound).
 const toResult = (t, r, receipt, artifact) => {
   const committed = !!r && r.status === 'committed'
   const validated = committed && artifact && typeof (artifact.artifact_ref || artifact.artifact_path) === 'string'
@@ -210,7 +203,7 @@ if (!Array.isArray(argv.tickets)) {
 }
 
 const tickets = argv.tickets
-const rulesHint = (argv && argv.deliveryRulesHint) || 'Work ONLY within files_modified; commit atomically with a (T-id): prefix.'
+const rulesHint = (argv && argv.deliveryRulesHint) || 'Work ONLY within files_modified; do not commit, the host commits your verified diff.'
 const prBodyGuide = (argv && argv.prBodyGuide) || 'PR body: FIRST line must be the machine-readable marker "Ticket: <ticket-id>" (state-sync match anchor), then Problem / Scope / Dependency slice / Test evidence / Rollout-Rollback (risky only).'
 // This path builds prompts deterministically, which means it also BYPASSES the
 // skill's language block — so the artifact-language rule has to be stated here or
@@ -325,9 +318,7 @@ const results = await parallel(
         `4. Run the ticket's Verification commands locally until GREEN. Run exactly those — they are scoped to this ticket on purpose; do NOT widen them to the project's full test suite or its e2e run, which CI owns and which would block your worktree and every executor beside it. If the plan's commands are broken or do not cover your change, narrow/fix them and say so in your evidence. Capture the command and the tail of its output as your evidence.`,
         `   Run one command per Bash call, from the working directory, with literal paths. The sandbox denies chains that use cd, shell variables, or computed paths; split a denied chain instead of giving up on Bash.`,
         `4a. Keep added code comments to required directives, licence/generated markers, or one-line @invariant:, @security:, or @contract: markers of at most 120 characters. Do not add explanatory, historical, ticket, or multi-line comments; remove narration that repeats the code.`,
-        ...(argv.hostFinalizesCommit
-          ? [`5. Do not commit. The trusted host checks the in-scope diff and creates the signed commit after your verification.`]
-          : [`5. Commit atomically in the worktree, message prefixed with the ticket id, e.g. "feat(${t.id}): …".`]),
+        `5. Do not commit. The trusted host checks the in-scope diff and creates the signed commit after your verification.`,
         `6. Do NOT push. Do NOT open a pull request. Do NOT touch reviewers. The main loop verifies the worktree mechanically and publishes.`,
         `7. Write your two documents to the worktree — do NOT put them in your reply. Write the complete, ready-to-use PR body to "${prBodyPath}" (${prBodyGuide}). Write complete verification evidence, including blocking findings and command tails, to "${evidencePath}".`,
         `8. Return only the result fields id "${t.id}", status "committed" or "blocked", summary (at most 500 characters), optional actionable_delta, and blocking_count. Do not return a receipt, file contents, expected hashes, or an alternate path: the trusted host obtains the finalized boundary receipt and seals the fixed files itself.`,
@@ -392,18 +383,6 @@ const results = await parallel(
   })
 )
 
-// Every dispatch above resolves to exactly one object — a dead or throwing
-// executor becomes a verdict of its own rather than a gap — so an id that is
-// missing here, or present twice, can only come from the fan-out itself. A
-// silently shorter list is indistinguishable from a shorter wave, which is the
-// whole failure: a ticket that never reported is a FAILED run, not a smaller
-// one. Counted by id, so the order the results come back in does not matter.
-// The check runs BOTH directions: a dispatched id absent or duplicated in the
-// results, AND a result id the fan-out never dispatched. Checking only the
-// first direction would let a surplus/foreign id ride along silently — every
-// requested ticket present exactly once, plus one more the caller never asked
-// for — which is still a broken 1:1 contract and a ticket status downstream
-// code has no dispatch record for (Copilot review on PR #36).
 const dispatchedIds = new Set(tickets.map((t) => t && t.id))
 const accounted = new Map()
 for (const r of Array.isArray(results) ? results : []) {

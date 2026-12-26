@@ -54,7 +54,7 @@ fs.cpSync(args[2], path.join(process.env.GSD_CAPABILITIES_DIR, 'delivery-pipelin
   const claudeBefore = snapshot(claudeDir);
   const paletteBefore = fs.readFileSync(path.join(source, 'scripts/runtime-adapters.cjs'));
   assert.deepEqual(policy.CLAUDE_MODEL_ALIASES, {
-    sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', fable: 'fable',
+    sonnet: 'claude-sonnet-5-6', opus: 'claude-opus-5-6', fable: 'fable',
   });
   const capabilities = {};
   for (const runtime of policy.SUPPORTED_RUNTIMES) {
@@ -150,7 +150,7 @@ fs.cpSync(args[2], path.join(process.env.GSD_CAPABILITIES_DIR, 'delivery-pipelin
       if (missingEvidence) return undefined;
       const sessionId = 'smoke-' + launches;
       const observedModel = runtime === 'claude'
-        ? selection.model === 'claude-sonnet-5-5' ? 'claude-sonnet-5-5'
+        ? selection.model === 'claude-sonnet-5-6' ? 'claude-sonnet-5-6'
           : selection.model === 'fable' ? 'claude-fable-5-1' : selection.model
         : selection.model;
       return { launch_id: sessionId, applied_model: selection.model, applied_effort: effort,

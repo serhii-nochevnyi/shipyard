@@ -25,9 +25,9 @@ const RESEARCH_STREAM = 'tests/fixtures/captured/claude-stream-research.jsonl';
 const TRANSCRIPT = [
   { type: 'attachment', sessionId: SESSION, model: 'claude-opus-5', effort: 'high' },
   { type: 'assistant', sessionId: SESSION, entrypoint: 'sdk-ts', message: { role: 'assistant', model: 'claude-haiku-4-5-20251001' } },
-  { type: 'assistant', sessionId: '22222222-2222-4222-8222-222222222222', effort: 'high', message: { role: 'assistant', model: 'claude-opus-5-5' } },
-  { type: 'assistant', sessionId: SESSION, effort: 'low', agentSetting: 'gsd-plan-checker', message: { role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'redacted' }] } },
-  { type: 'assistant', sessionId: SESSION, effort: 'low', agentSetting: 'gsd-plan-checker', message: { role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'pwd' } }] } },
+  { type: 'assistant', sessionId: '22222222-2222-4222-8222-222222222222', effort: 'high', message: { role: 'assistant', model: 'claude-opus-5-6' } },
+  { type: 'assistant', sessionId: SESSION, effort: 'low', agentSetting: 'gsd-plan-checker', message: { role: 'assistant', model: 'claude-opus-5-6', content: [{ type: 'text', text: 'redacted' }] } },
+  { type: 'assistant', sessionId: SESSION, effort: 'low', agentSetting: 'gsd-plan-checker', message: { role: 'assistant', model: 'claude-opus-5-6', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'pwd' } }] } },
 ];
 const SCOPE = {
   run_id: 'run-38-02',
@@ -165,9 +165,9 @@ test('the captured result record carries the schema-bound structured_output', ()
 });
 
 test('only matching assistant transcript records establish Opus 5.5 and effort', () => {
-  const selected = observedSelection(fixtureRecords(), SESSION, 'claude-opus-5-5', 'low');
+  const selected = observedSelection(fixtureRecords(), SESSION, 'claude-opus-5-6', 'low');
   assert.deepEqual(selected, {
-    model: 'claude-opus-5-5',
+    model: 'claude-opus-5-6',
     effort: 'low',
     assistant_records: 2,
   });
@@ -195,9 +195,9 @@ test('rolling aliases require a concrete model ID in the session transcript', ()
 test('model and effort from separate incomplete records cannot be combined', () => {
   assert.throws(
     () => observedSelection([
-      { type: 'assistant', sessionId: SESSION, message: { model: 'claude-opus-5-5' } },
+      { type: 'assistant', sessionId: SESSION, message: { model: 'claude-opus-5-6' } },
       { type: 'assistant', sessionId: SESSION, effort: 'low', message: { role: 'assistant' } },
-    ], SESSION, 'claude-opus-5-5', 'low'),
+    ], SESSION, 'claude-opus-5-6', 'low'),
     (error) => error.code === 'RUNTIME_EVIDENCE_MISSING',
   );
 });
@@ -211,7 +211,7 @@ test('does not accept an older Opus ID from an assistant record', () => {
     message: { role: 'assistant', model: 'claude-opus-5' },
   });
   assert.throws(
-    () => observedSelection(records, SESSION, 'claude-opus-5-5', 'low'),
+    () => observedSelection(records, SESSION, 'claude-opus-5-6', 'low'),
     (error) => error.code === 'RUNTIME_EVIDENCE_MISMATCH',
   );
 });
@@ -237,7 +237,7 @@ test('executor sandbox extensions widen writes and network only for writable lau
         },
         runtime_version: '2.1.280',
       });
-      await launch('run the scoped task', { model: 'claude-opus-5-5', effort: 'low', ...(readOnly ? { readOnly } : {}) });
+      await launch('run the scoped task', { model: 'claude-opus-5-6', effort: 'low', ...(readOnly ? { readOnly } : {}) });
       const args = calls[0].args;
       const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
       assert.deepEqual(settings.sandbox.filesystem.allowWrite, readOnly ? [root] : [root, '/opt/shipyard-cache']);
@@ -280,7 +280,7 @@ test('native launcher ignores conflicting stdout model and effort and records tr
       },
       runtime_version: '2.1.280',
     });
-    const result = await launch('run the scoped task', { model: 'claude-opus-5-5', effort: 'low' });
+    const result = await launch('run the scoped task', { model: 'claude-opus-5-6', effort: 'low' });
     const args = calls[0].args;
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
     assert.equal(calls.length, 1);
@@ -290,7 +290,7 @@ test('native launcher ignores conflicting stdout model and effort and records tr
     assert.ok(args.includes('--strict-mcp-config'));
     assert.equal(args[args.indexOf('--permission-mode') + 1], 'dontAsk');
     assert.equal(args[args.indexOf('--permission-prompts') + 1], 'none');
-    assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-5');
+    assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-6');
     assert.equal(args[args.indexOf('--effort') + 1], 'low');
     assert.equal(args[args.indexOf('--allowedTools') + 1], 'Bash,Read,Edit,Write,Glob,Grep');
     assert.equal(args[args.indexOf('--tools') + 1], 'Bash,Read,Edit,Write,Glob,Grep');
@@ -321,9 +321,9 @@ test('native launcher ignores conflicting stdout model and effort and records tr
     assert.equal(calls[0].options.env.CODEX_API_KEY, undefined);
     assert.equal(calls[0].options.env.GITHUB_TOKEN, 'test-token');
     assert.equal(calls[0].options.env.CLAUDE_CODE_OAUTH_TOKEN, 'test-oauth-token');
-    assert.equal(result.applicationEvidence.applied_model, 'claude-opus-5-5');
+    assert.equal(result.applicationEvidence.applied_model, 'claude-opus-5-6');
     assert.equal(result.applicationEvidence.applied_effort, 'low');
-    assert.equal(result.applicationEvidence.observed_model, 'claude-opus-5-5');
+    assert.equal(result.applicationEvidence.observed_model, 'claude-opus-5-6');
     assert.equal(result.applicationEvidence.observed_effort, 'low');
     assert.equal(result.applicationEvidence.process_id, 24038);
     assert.equal(result.applicationEvidence.runtime_version, '2.1.280');
@@ -360,7 +360,7 @@ test('read-only smoke removes shell and edit tools from the Claude launch', asyn
       },
     });
     await launch('run the read-only sentinel smoke', {
-      model: 'claude-opus-5-5', effort: 'low', readOnly: true,
+      model: 'claude-opus-5-6', effort: 'low', readOnly: true,
     });
     const tools = capturedArgs[capturedArgs.indexOf('--tools') + 1];
     assert.equal(tools, 'Read,Write,Glob,Grep');
@@ -391,7 +391,7 @@ async function launchReplay(launchOptions, rel = EXECUTOR_STREAM, transform = un
         return childFor(rel, 0, transform);
       },
     });
-    const result = await launch('return the declared handback', { model: 'claude-opus-5-5', effort: 'low', ...launchOptions });
+    const result = await launch('return the declared handback', { model: 'claude-opus-5-6', effort: 'low', ...launchOptions });
     return { args: capturedArgs, result };
   } catch (error) {
     error.spawned = spawned;
@@ -505,7 +505,7 @@ test('a versioned run scope launches with its ticket, phase and provider', async
         return childFor();
       },
     });
-    await launch('guard the round', { model: 'claude-opus-5-5', effort: 'low' });
+    await launch('guard the round', { model: 'claude-opus-5-6', effort: 'low' });
     assert.equal(spawned, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -531,7 +531,7 @@ test('waits for a flushed transcript and ignores stdout-only model and effort', 
         return childFor();
       },
     });
-    const result = await launch('wait for transcript flush', { model: 'claude-opus-5-5', effort: 'low' });
+    const result = await launch('wait for transcript flush', { model: 'claude-opus-5-6', effort: 'low' });
     assert.equal(result.applicationEvidence.selection_evidence.session_id, SESSION);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -551,7 +551,7 @@ test('missing native transcript refuses even when stdout reports model and effor
       spawn: () => childFor(),
     });
     await assert.rejects(
-      () => launch('missing proof', { model: 'claude-opus-5-5', effort: 'low' }),
+      () => launch('missing proof', { model: 'claude-opus-5-6', effort: 'low' }),
       (error) => error.code === 'RUNTIME_EVIDENCE_MISSING',
     );
   } finally {
@@ -564,8 +564,8 @@ test('contradictory assistant transcript selection refuses a successful process 
   const projects = path.join(root, 'projects');
   try {
     writeSession(projects, [
-      { type: 'assistant', sessionId: SESSION, effort: 'low', message: { model: 'claude-opus-5-5' } },
-      { type: 'assistant', sessionId: SESSION, effort: 'high', message: { model: 'claude-opus-5-5' } },
+      { type: 'assistant', sessionId: SESSION, effort: 'low', message: { model: 'claude-opus-5-6' } },
+      { type: 'assistant', sessionId: SESSION, effort: 'high', message: { model: 'claude-opus-5-6' } },
     ]);
     const launch = createClaudeCliLauncher({
       scope: { ...SCOPE, worktree: root },
@@ -579,7 +579,7 @@ test('contradictory assistant transcript selection refuses a successful process 
       },
     });
     await assert.rejects(
-      () => launch('contradictory proof', { model: 'claude-opus-5-5', effort: 'low' }),
+      () => launch('contradictory proof', { model: 'claude-opus-5-6', effort: 'low' }),
       (error) => error.code === 'RUNTIME_EVIDENCE_MISMATCH',
     );
   } finally {
@@ -609,7 +609,7 @@ test('typed GSD launch applies --agent and proves it in SessionStart and agent-s
       },
     });
     const result = await launch('check the plan', {
-      model: 'claude-opus-5-5', effort: 'low', gsd_role: 'gsd-plan-checker',
+      model: 'claude-opus-5-6', effort: 'low', gsd_role: 'gsd-plan-checker',
     });
     assert.equal(capturedArgs[capturedArgs.indexOf('--agent') + 1], 'gsd-plan-checker');
     assert.equal(capturedArgs.includes('--restricted'), true);
@@ -653,7 +653,7 @@ test('typed GSD launch refuses when the transcript does not name the requested a
       },
     });
     await assert.rejects(() => launch('check the plan', {
-      model: 'claude-opus-5-5', effort: 'low', gsd_role: 'gsd-plan-checker',
+      model: 'claude-opus-5-6', effort: 'low', gsd_role: 'gsd-plan-checker',
     }), (error) => error.code === 'RUNTIME_EVIDENCE_MISMATCH');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -662,7 +662,7 @@ test('typed GSD launch refuses when the transcript does not name the requested a
 
 test('typed GSD evidence requires an exact-session agent-setting record', () => {
   const records = typedFixtureRecords('gsd-plan-checker');
-  const args = [SESSION, 'claude-opus-5-5', 'low', 'gsd-plan-checker'];
+  const args = [SESSION, 'claude-opus-5-6', 'low', 'gsd-plan-checker'];
   assert.throws(() => observedSelection(records.filter((record) => record.type !== 'agent-setting'), ...args),
     (error) => error.code === 'RUNTIME_EVIDENCE_MISSING');
   const foreign = records.map((record) => record.type === 'agent-setting'
@@ -689,7 +689,7 @@ test('typed GSD launch refuses a symlinked agent definition before spawning', as
       spawn: () => { spawned = true; throw new Error('unexpected spawn'); },
     });
     await assert.rejects(() => launch('check', {
-      model: 'claude-opus-5-5', effort: 'low', gsd_role: 'gsd-plan-checker',
+      model: 'claude-opus-5-6', effort: 'low', gsd_role: 'gsd-plan-checker',
     }), (error) => error.code === 'RUNTIME_CAPABILITY_MISSING');
     assert.equal(spawned, false);
   } finally {
@@ -706,13 +706,13 @@ test('Claude capability refusals render a Claude-specific remedy, never the Code
     spawn: () => { throw new Error('unexpected spawn'); },
   });
   try {
-    const missing = await launch('check', { model: 'claude-opus-5-5', effort: 'low', gsd_role: 'gsd-plan-checker' }).catch((error) => error);
+    const missing = await launch('check', { model: 'claude-opus-5-6', effort: 'low', gsd_role: 'gsd-plan-checker' }).catch((error) => error);
     assert.equal(missing.code, 'RUNTIME_CAPABILITY_MISSING');
     const agentHint = hintForError(missing, 'claude-role-host.cjs');
     assert.match(agentHint, /^hint\[RUNTIME_CAPABILITY_MISSING\]: /);
     assert.match(agentHint, /Install or update the GSD plugin/);
     assert.doesNotMatch(agentHint, /SHIPYARD_CODEX_CAPABILITIES_FILE|codex plugin/);
-    for (const bad of [{ model: 'claude-nope-1', effort: 'low' }, { model: 'claude-opus-5-5', effort: 'nope' }]) {
+    for (const bad of [{ model: 'claude-nope-1', effort: 'low' }, { model: 'claude-opus-5-6', effort: 'nope' }]) {
       const refused = await launch('check', bad).catch((error) => error);
       assert.equal(refused.code, 'RUNTIME_CAPABILITY_MISSING');
       const selectionHint = hintForError(refused, 'claude-role-host.cjs');
@@ -822,7 +822,7 @@ test('controller-owned host binds the native assistant transcript evidence', asy
       sessionTranscriptRoot: projects,
       transcriptPollMs: 5,
     });
-    const result = await host.agent('scoped prompt', { model: 'claude-opus-5-5', effort: 'low' });
+    const result = await host.agent('scoped prompt', { model: 'claude-opus-5-6', effort: 'low' });
     const evidence = host.applicationEvidence({ result });
     assert.equal(host.scope.run_id, SCOPE.run_id);
     assert.equal(host.scope.ticket, SCOPE.ticket);

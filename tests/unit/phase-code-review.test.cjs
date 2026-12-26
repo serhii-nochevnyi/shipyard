@@ -171,7 +171,7 @@ for (const jira of shapes) {
       const refusal = flow.evaluateGate(f.input());
       for (const word of ['owed', 'incomplete', 'delivery_pipeline.code_review', 'report', 'whole project', path.join(f.root, '.planning/config.json')])
         assert.ok(refusal.message.includes(word), word);
-      assert.throws(() => builder.build(f.args('arch-review'), f.options), /phase code review is owed/);
+      assert.equal(builder.build(f.args('arch-review'), f.options).role, 'arch-review');
       for (const mode of ['hold', 'report']) {
         f.mode(mode);
         const unknown = { ...f.input(), live: { ...f.live(), headRefName: 'unknown' } };
@@ -226,11 +226,11 @@ for (const jira of shapes) {
       const status = flow.status(f.input());
       assert.equal(status.state, 'limit'); assert.equal(status.rounds_used, 3); assert.equal(status.round, null);
       const gate = flow.evaluateGate(f.input());
-      assert.equal(gate.ok, mode === 'report'); assert.match(gate.message, /three rounds.*extend.*delivery_pipeline.code_review.*report.*whole project/);
+      assert.equal(gate.ok, false); assert.match(gate.message, /three rounds.*extend.*delivery_pipeline.code_review.*report.*whole project/);
       f.mode('hold');
       const held = flow.evaluateGate(f.input());
       assert.equal(held.ok, false);
-      assert.throws(() => builder.build(f.args('arch-review'), f.options), error => error.message.includes(held.message));
+      assert.equal(builder.build(f.args('arch-review'), f.options).role, 'arch-review');
       f.mode('report'); assert.equal(builder.build(f.args('arch-review'), f.options).role, 'arch-review');
     } finally { f.cleanup(); }
   });
@@ -250,6 +250,69 @@ for (const jira of shapes) {
     } finally { f.cleanup(); }
   });
 }
+
+const READINESS_ROWS = [
+  ['no sealed review', 'owed', [false, false], () => {}],
+  ['incomplete review', 'owed', [false, false], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw(false))); }],
+  ['current pass', 'current', [true, true], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw())); }],
+  ['current needs-fix', 'current', [false, true], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw(true, [blocker]))); }],
+  ['portion verdict', 'owed', [false, false], f => sealSlots(f, [[null, []]])],
+  ['limit state', 'limit', [false, false], f => atLimit(f)],
+  ['moved head', 'owed', [false, false], f => { artifact.sealJudgment(artifactInput(f, f.advance(1), raw())); f.advance(2); }],
+];
+
+for (const [name, state, expectations, setup] of READINESS_ROWS) test('readiness needs a complete final review of the head in both modes: ' + name, () => {
+  for (const [mode, expected] of [['hold', expectations[0]], ['report', expectations[1]]]) {
+    const f = fixture(null);
+    try {
+      f.mode(mode);
+      setup(f);
+      const status = flow.status(f.input()), gate = flow.evaluateGate(f.input());
+      assert.equal(status.state, state, `${name} ${mode}`);
+      assert.equal(gate.state, state, `${name} ${mode}`);
+      assert.equal(gate.ok, expected, `${name} ${mode}`);
+      assert.equal(flow.verifyCodeReview(f.input()).ok, expected, `${name} ${mode}`);
+      if (mode === 'hold' && expected) assert.equal(gate.message, `phase code review is current: ${gate.reason}`);
+      if (mode === 'hold' && !expected) assert.match(gate.message, /delivery_pipeline\.code_review/);
+      if (mode === 'report' && expected) assert.equal(gate.message, `phase code review is current: ${gate.reason}; nothing is held in report mode`);
+      if (mode === 'report' && !expected) {
+        assert.ok(gate.message.startsWith(`phase code review is ${state}: ${gate.reason}; report mode holds no findings, but`), gate.message);
+        assert.match(gate.message, /not ready until a complete final review of this head is current$/);
+        if (state !== 'limit') assert.doesNotMatch(gate.message, /set delivery_pipeline\.code_review/);
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test('readiness refuses an unmatched PR in hold mode and keeps it open in report mode', () => {
+  const f = fixture(null);
+  try {
+    const unknown = { ...f.input(), live: { ...f.live(), headRefName: 'unknown' } };
+    for (const [mode, expected] of [['hold', false], ['report', true]]) {
+      f.mode(mode);
+      assert.equal(flow.status(unknown).state, 'unmatched');
+      assert.equal(flow.evaluateGate(unknown).ok, expected, mode);
+      assert.equal(flow.verifyCodeReview(unknown).ok, expected, mode);
+    }
+    assert.match(flow.evaluateGate(unknown).message, /nothing is held in report mode/);
+  } finally { f.cleanup(); }
+});
+
+test('the gate verb agrees with the gate in report mode: a review owed exits 1, a sealed verdict exits 0', () => {
+  const f = fixture(null), cli = extendCli(f);
+  try {
+    f.mode('report');
+    const gate = () => cli.run([f.phase, '--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir], {}, 'gate');
+    const owed = gate();
+    assert.equal(owed.status, 1, owed.stderr); assert.equal(owed.stderr.trim().split('\n').length, 1);
+    assert.match(owed.stderr, /^phase code review is owed: .*; report mode holds no findings, but the epic is not ready until a complete final review of this head is current\n$/);
+    assert.doesNotMatch(owed.stderr, /set delivery_pipeline\.code_review/);
+    artifact.sealJudgment(artifactInput(f, f.advance(1), raw(true, [blocker])));
+    const sealed = gate();
+    assert.equal(sealed.status, 0, sealed.stderr); assert.equal(sealed.stderr.trim().split('\n').length, 1);
+    assert.match(sealed.stderr, /needs-fix.*nothing is held in report mode/);
+  } finally { f.cleanup(); cli.cleanup(); }
+});
 
 function currentBinding(f) {
   return target.phaseBinding({ graph: f.graph, state: f.state, phase: 52, repository: target.repositoryIdentity(f.root),
@@ -510,11 +573,11 @@ test('R-14 wording: the owed refusal names report as project-wide and no extend 
     const gate = flow.evaluateGate(f.input());
     assert.equal(gate.ok, false); assert.match(gate.message, /^phase code review is owed: .*build code-review first\./);
     assert.match(gate.message, WHOLE_PROJECT); assert.doesNotMatch(gate.message, /extend|waiver|override flag|for this PR/);
-    assert.throws(() => builder.build(f.args('arch-review'), f.options), error => error.message.includes(gate.message));
+    assert.equal(builder.build(f.args('arch-review'), f.options).role, 'arch-review');
   } finally { f.cleanup(); }
 });
 
-test('R-14 wording: the gate verb prints both exits on one line at the limit and nothing is held in report mode', () => {
+test('R-14 wording: the gate verb prints both exits on one line at the limit and report mode still refuses the limit', () => {
   const f = fixture(null), cli = extendCli(f);
   try {
     atLimit(f);
@@ -526,8 +589,8 @@ test('R-14 wording: the gate verb prints both exits on one line at the limit and
     assert.doesNotMatch(held.stderr, OLD_CLAIMS);
     f.mode('report');
     const report = gate();
-    assert.equal(report.status, 0, report.stderr); assert.equal(report.stderr.trim().split('\n').length, 1);
-    assert.match(report.stderr, /nothing is held in report mode/);
+    assert.equal(report.status, 1, report.stderr); assert.equal(report.stderr.trim().split('\n').length, 1);
+    assert.match(report.stderr, /three rounds.*not ready until a complete final review of this head is current/);
   } finally { f.cleanup(); cli.cleanup(); }
 });
 
@@ -836,9 +899,64 @@ for (const jira of shapes) test('R-11 publication: the sealed round 4 shows the 
   } finally { f.cleanup(); }
 });
 
-function artifactInput(f, binding, result, round = 1, priorHead = null, extension) {
-  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result, extension));
+function artifactInput(f, binding, result, round = 1, priorHead = null, extension, slot) {
+  return retainPlanningInput(f, f.inputArtifact(binding, round, priorHead, result, extension, slot));
 }
+
+function sealSlots(f, plan) {
+  const heads = [];
+  plan.forEach(([slot, findings], index) => {
+    const round = index + 1;
+    artifact.sealJudgment(artifactInput(f, f.advance(round), raw(true, findings), round, heads.at(-1) || null, undefined, slot));
+    heads.push(f.live().headRefOid);
+  });
+}
+
+test('spent rounds, not lineage length, decide round and repair', () => {
+  const f = fixture(null);
+  try {
+    sealSlots(f, [[1, [blocker]], [2, []], [2, [blocker]]]);
+    const status = flow.status(f.input());
+    assert.equal(status.state, 'current'); assert.equal(status.round, 2); assert.equal(status.slot, 2);
+    assert.equal(status.rounds_used, 2); assert.equal(status.repair, 'tickets'); assert.equal(status.limit_reason, null);
+  } finally { f.cleanup(); }
+  const g = fixture(null);
+  try {
+    sealSlots(g, [[1, [blocker]], [2, [blocker]], [3, [blocker]]]);
+    const status = flow.status(g.input());
+    assert.equal(status.round, 3); assert.equal(status.repair, 'human');
+    const written = []; 
+    assert.deepEqual(flow.fixTickets(g.input(), { ...g.options, stderr: { write: text => written.push(text) } }), []);
+    assert.equal(written.length, 1);
+  } finally { g.cleanup(); }
+});
+
+test('a current portion verdict is owed a final review and never current', () => {
+  const f = fixture(null);
+  try {
+    sealSlots(f, [[null, []]]);
+    const status = flow.status(f.input());
+    assert.equal(status.state, 'owed'); assert.equal(status.retry, false); assert.equal(status.repair, 'none');
+    assert.match(status.reason, /final review is owed/);
+  } finally { f.cleanup(); }
+});
+
+test('non-extendable limit reasons are reported and refused by extend', () => {
+  const f = fixture(null);
+  try {
+    atLimit(f);
+    for (const reason of ['ceiling', 'incomplete', 'portions', 'lineage']) {
+      const stub = { './code-review-core.cjs': { ...core, roundLookup: options => ({ ...core.roundLookup(options), state: 'limit', round: null, slot: null, reason }) } };
+      withFlowDependencies(stub, isolated => {
+        const status = isolated.status(f.input());
+        assert.equal(status.limit_reason, reason);
+        assert.doesNotMatch(status.reason, /extend-review-round/);
+        refusedExtend(f, {}, new RegExp(core.limitMessage({ limit: 3, reason }).slice(0, 30)), isolated);
+      });
+    }
+    assert.equal(flow.status(f.input()).limit_reason, 'spent');
+  } finally { f.cleanup(); }
+});
 
 function assertFixGraph(fix) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-fix-plan-')));
@@ -884,11 +1002,10 @@ for (const jira of shapes) test('every mode consumer follows the project graph a
         assert.equal(resolved.config_path, path.join(f.root, '.planning/config.json'));
         assert.equal(flow.status(input).mode, mode);
         const gate = flow.evaluateGate(input);
-        assert.equal(gate.ok, mode === 'report');
-        assert.equal(flow.verifyCodeReview(input).ok, mode === 'report');
-        if (mode === 'hold') assert.throws(() => builder.build(f.args('arch-review'), options),
-          error => error.message.includes(resolved.config_path));
-        else assert.equal(builder.build(f.args('arch-review'), options).role, 'arch-review');
+        assert.equal(gate.state, 'owed'); assert.equal(gate.ok, false);
+        assert.match(gate.message, mode === 'hold' ? /delivery_pipeline\.code_review.*whole project/ : /report mode holds no findings/);
+        assert.equal(flow.verifyCodeReview(input).ok, false);
+        assert.equal(builder.build(f.args('arch-review'), options).role, 'arch-review');
       }
     }
     const probe = path.join(parent, 'resolve.cjs');
@@ -958,9 +1075,10 @@ for (const jira of shapes) test('CLI status, gate, repair and usage exits are st
       const status = run('status');
       assert.equal(status.status, 0, status.stderr); assert.equal(JSON.parse(status.stdout).state, 'owed');
       const gate = run('gate');
-      assert.equal(gate.status, mode === 'hold' ? 1 : 0, gate.stderr);
+      assert.equal(gate.status, 1, gate.stderr);
       assert.equal(gate.stderr.trim().split('\n').length, 1);
-      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report.*whole project/ : /nothing is held/);
+      assert.match(gate.stderr, mode === 'hold' ? /build code-review.*delivery_pipeline.code_review.*report.*whole project/
+        : /build code-review first; report mode holds no findings, but the epic is not ready until a complete final review/);
       const unknown = run('status', { headRefName: 'unknown' });
       assert.equal(unknown.status, 0, unknown.stderr); assert.equal(JSON.parse(unknown.stdout).state, 'unmatched');
       const unknownGate = run('gate', { headRefName: 'unknown' });
@@ -999,7 +1117,7 @@ for (const jira of shapes) test('D37 fatal ancestry preserves refusal across an 
   try {
     let priorHead = null;
     for (let round = 1; round <= 3; round++) {
-      artifact.sealJudgment(artifactInput(f, f.advance(round), raw(), round, priorHead));
+      artifact.sealJudgment(artifactInput(f, f.advance(round), raw(true, [blocker]), round, priorHead));
       priorHead = f.live().headRefOid;
     }
     f.advance(4);
@@ -1029,11 +1147,10 @@ for (const jira of shapes) test('D37 fatal ancestry preserves refusal across an 
             () => isolated.evaluateGate(f.input()),
             () => isolated.fixTickets(f.input()),
             () => isolated.verifyCodeReview(f.input()),
-            () => builder.build(f.args('arch-review'), f.options),
           ]) assert.throws(run, error => error === failure, failure.message);
         }
       });
-      assert.equal(probes, 10, 'each consumer must refuse at the failed ancestry probe');
+      assert.equal(probes, 8, 'each consumer must refuse at the failed ancestry probe');
       assert.equal(flow.status(f.input()).rounds_used, 3, 'fatal probes must not alter authenticated history');
     }
     let negativeProbes = 0;
@@ -1207,9 +1324,9 @@ for (const mode of ['hold', 'report']) test('D35 completed normalization control
     assert.equal(artifact.currentCodeReviewVerdict({ worktreePath: f.root, pr: 52, head: f.live().headRefOid,
       baseName: 'main', baseCommit: f.base, graphDir: f.graphDir }), null);
     const owed = flow.status(f.input());
-    assert.equal(owed.state, 'owed'); assert.equal(owed.reuse, false); assert.equal(owed.rounds_used, 1);
-    assert.equal(flow.verifyCodeReview(f.input()).ok, mode === 'report');
-    assert.equal(flow.evaluateGate(f.input()).ok, mode === 'report');
+    assert.equal(owed.state, 'owed'); assert.equal(owed.reuse, false); assert.equal(owed.rounds_used, 0);
+    assert.equal(flow.verifyCodeReview(f.input()).ok, false);
+    assert.equal(flow.evaluateGate(f.input()).ok, false);
     assert.throws(() => artifact.validateJudgmentManifest({ ...input, artifactPath: sealed.artifact_ref,
       artifactDigest: sealed.artifact_digest }), /authenticated complete current material coverage/);
     fs.writeFileSync(receipt.selection_evidence.transcript.path, original);
@@ -1305,7 +1422,7 @@ for (const mode of d37Modes) test('D37 frozen original survives real membership,
     f.advance(4);
     assert.equal(flow.status(f.input()).state, 'limit'); assert.equal(flow.status(f.input()).rounds_used, 3);
     assert.equal(flow.fixTickets(f.input(), { stderr: { write() {} } }).length, 0);
-    f.mode('report'); assert.equal(flow.evaluateGate(f.input()).ok, true);
+    f.mode('report'); assert.equal(flow.evaluateGate(f.input()).ok, false);
     assert.ok(d37Prior(f).every(entry => entry.answer_authenticated && entry.coverage_range));
   } finally { f.cleanup(); }
 });
@@ -1449,4 +1566,355 @@ for (const mode of d37Modes) test('D37 foreign mapping and selected references r
       assert.equal(lookup().artifact_digest, sealed.artifact_digest);
     }
   } finally { f.cleanup(); fs.rmSync(coordinator, { recursive: true, force: true }); }
+});
+
+const decided = { ...blocker, fix_ticket: { ...blocker.fix_ticket, decision: { touches: [{ adr: 'ADR-014', label: 'R-1' }], changes: 'none' } } };
+function sealRounds(f, rounds, finding) {
+  const heads = [];
+  for (let round = 1; round <= rounds; round++) {
+    const binding = f.advance(round);
+    artifact.sealJudgment(artifactInput(f, binding, raw(true, [finding]), round, heads.at(-1) || null));
+    heads.push(f.live().headRefOid);
+  }
+}
+const admitStub = calls => args => { calls.push(args); return { schema: 'shipyard.phase-repair.v1', phase: 52, bound: false, admitted: [], human: [] }; };
+
+for (const jira of shapes) test('REQ-246 fixTickets forwards a sealed decision as a fresh copy and adds no key otherwise: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    sealRounds(f, 1, decided);
+    const rows = flow.fixTickets(f.input(), { stderr: { write() {} } });
+    assert.equal(rows.length, 1);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['decision', 'depends_on', 'files', 'finding_id', 'scope', 'title']);
+    assert.deepEqual(rows[0].decision, decided.fix_ticket.decision);
+    assert.notEqual(rows[0].decision, decided.fix_ticket.decision);
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair passes the three sources to admission: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('hold');
+    sealRounds(f, 1, blocker);
+    const calls = [];
+    const integrator = [{ id: 'i-1' }], arch = [{ id: 'a-1' }];
+    const out = flow.repair({ ...f.input(), integratorFindings: integrator, archFindings: arch }, { admit: admitStub(calls), stderr: { write() {} } });
+    assert.equal(calls.length, 1);
+    const call = calls[0];
+    assert.deepEqual(call.sources.codeReview, flow.fixTickets(f.input(), { stderr: { write() {} } }));
+    assert.deepEqual(call.sources.integrator, integrator); assert.deepEqual(call.sources.archReview, arch);
+    assert.ok(call.phaseDir.endsWith(f.phase), call.phaseDir);
+    assert.equal(call.phase, 52); assert.equal(call.repo, null);
+    assert.equal(call.projectRoot, flow.resolveCodeReviewMode(f.input()).project_root);
+    assert.equal(call.graphDir, flow.resolveCodeReviewMode(f.input()).graph_dir);
+    assert.deepEqual(out.review, { state: 'current', repair: 'tickets' });
+    const bare = []; flow.repair(f.input(), { admit: admitStub(bare), stderr: { write() {} } });
+    assert.deepEqual(bare[0].sources.integrator, []); assert.deepEqual(bare[0].sources.archReview, []);
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair leaves code-review rows empty in round 3: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('hold');
+    sealRounds(f, 3, blocker);
+    const calls = [];
+    const out = flow.repair({ ...f.input(), integratorFindings: [{ id: 'i-1' }] }, { admit: admitStub(calls), stderr: { write() {} } });
+    assert.deepEqual(calls[0].sources.codeReview, []);
+    assert.deepEqual(calls[0].sources.integrator, [{ id: 'i-1' }]);
+    assert.equal(out.review.repair, 'human');
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair refuses in report mode: ' + jira, () => {
+  const f = fixture(jira);
+  try {
+    f.mode('report');
+    assert.throws(() => flow.repair(f.input(), { admit: admitStub([]) }), error => error.code === 'REPAIR_REPORT_MODE' && /list the fixes with fix-tickets/.test(error.message));
+  } finally { f.cleanup(); }
+});
+
+for (const jira of shapes) test('REQ-245 repair CLI rejects bad finding files: ' + jira, () => {
+  const f = fixture(jira);
+  const temporary = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'review-repair-cli-')));
+  try {
+    const run = extra => spawnSync(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), 'repair', f.phase,
+      '--phase', '52', '--pr', '52', '--worktree', f.root, '--graph', f.graphDir, ...extra], { cwd: temporary, encoding: 'utf8', env: { ...process.env, HOME: home } });
+    const big = path.join(temporary, 'big.json'); fs.writeFileSync(big, '[' + ' '.repeat(1048577) + ']');
+    const object = path.join(temporary, 'object.json'); fs.writeFileSync(object, '{}');
+    const bad = path.join(temporary, 'bad.json'); fs.writeFileSync(bad, '{nope');
+    for (const file of [big, temporary, object, bad]) assert.equal(run(['--integrator-findings', file]).status, 2, file);
+    assert.equal(run(['--unknown', 'x']).status, 2);
+    assert.equal(run(['--arch-findings']).status, 2);
+  } finally { f.cleanup(); fs.rmSync(temporary, { recursive: true, force: true }); }
+});
+
+const PDF_HEAD = 'a'.repeat(40), PDF_OLD_HEAD = 'b'.repeat(40);
+const pdfComplete = '<!-- pdf-review:result -->\n## PDF review\nNo blocking findings.';
+const pdfOlder = '<!-- crit-review:result -->\n## Review\nNo blocking findings.';
+const pdfPartial = '<!-- pdf-review:result -->\nPartial review — 2 of 5 sections were read.';
+
+function pdfFixture({ configured = true, view = {}, raw = null, ghError = null, dirty = false, worktreeHead = PDF_HEAD, revmux = true, link = false } = {}) {
+  const top = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-')));
+  const bin = path.join(top, 'bin');
+  fs.mkdirSync(bin);
+  if (revmux) fs.writeFileSync(path.join(bin, 'revmux'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  if (configured) {
+    fs.mkdirSync(path.join(top, '.revmux'));
+    const file = path.join(top, '.revmux', 'pdf-review.json');
+    if (link) { fs.writeFileSync(path.join(top, 'target.json'), '{}'); fs.symlinkSync(path.join(top, 'target.json'), file); }
+    else fs.writeFileSync(file, '{}');
+  }
+  const calls = [];
+  const body = raw ?? { state: 'OPEN', headRefOid: PDF_HEAD, labels: [], comments: [], ...view };
+  const exec = (file, args, opts = {}) => {
+    calls.push({ file, args, cwd: opts.cwd });
+    if (file === 'git' && args.includes('--show-toplevel')) return top + '\n';
+    if (file === 'git' && args.includes('status')) return dirty ? ' M tracked.txt\n' : '';
+    if (file === 'git' && args.includes('rev-parse')) return worktreeHead + '\n';
+    if (file === 'gh') {
+      if (ghError) throw new Error(ghError);
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    }
+    throw new Error('unexpected ' + file + ' ' + args.join(' '));
+  };
+  const run = (extra = {}, options = {}) => flow.pdfReviewOwed({ worktree: top, repo: 'acme/demo', pr: 52, ...extra },
+    { execFileSync: exec, env: { PATH: bin }, ...options });
+  return { top, calls, run, ghCalls: () => calls.filter(call => call.file === 'gh'),
+    cleanup: () => fs.rmSync(top, { recursive: true, force: true }) };
+}
+
+const pdfComment = body => ({ body, createdAt: '2026-01-01T00:00:00Z' });
+
+test('REQ-256 pdf-review-owed: no connection file is not applicable and makes no GitHub call', () => {
+  const f = pdfFixture({ configured: false });
+  try {
+    const answer = f.run();
+    assert.deepEqual({ ...answer }, { state: 'not_applicable', reason: 'pdf_review_not_configured', pr: 52, head: '' });
+    assert.equal(Object.isFrozen(answer), true);
+    assert.deepEqual(f.ghCalls(), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the skip label is not applicable and carries the pull request head', () => {
+  const f = pdfFixture({ view: { labels: [{ name: 'other' }, { name: 'pdf-review:skip' }] } });
+  try {
+    assert.deepEqual({ ...f.run() }, { state: 'not_applicable', reason: 'pdf_review_skipped', pr: 52, head: PDF_HEAD });
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: a near-match label does not skip the review', () => {
+  const f = pdfFixture({ view: { labels: [{ name: 'pdf-review:skip-old' }, { name: 'pdf-review' }] } });
+  try {
+    assert.equal(f.run().state, 'owed');
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the newest marker comment decides done or degraded', () => {
+  const cases = [
+    [[pdfComplete], 'done', 'pdf_review_result_found'],
+    [[pdfOlder], 'done', 'pdf_review_result_found'],
+    [[pdfPartial], 'human', 'pdf_review_degraded'],
+    [[pdfComplete, pdfPartial], 'human', 'pdf_review_degraded'],
+    [[pdfPartial, pdfComplete], 'done', 'pdf_review_result_found'],
+    [[pdfComplete, 'a later unrelated remark about pdf-review'], 'done', 'pdf_review_result_found'],
+    [['Partial review — mentioned in a comment without the marker'], 'owed', 'pdf_review_owed'],
+    [['pdf-review:result without the comment syntax', 'plain remark'], 'owed', 'pdf_review_owed'],
+    [[], 'owed', 'pdf_review_owed'],
+  ];
+  for (const [bodies, state, reason] of cases) {
+    const f = pdfFixture({ view: { comments: bodies.map(pdfComment) } });
+    try {
+      assert.deepEqual({ ...f.run() }, { state, reason, pr: 52, head: PDF_HEAD }, JSON.stringify(bodies));
+    } finally { f.cleanup(); }
+  }
+});
+
+test('REQ-256 pdf-review-owed: the state is not bound to a head', () => {
+  const written = `<!-- pdf-review:result -->\nReviewed ${PDF_OLD_HEAD}\nNo blocking findings.`;
+  const f = pdfFixture({ view: { comments: [pdfComment(written)] } });
+  try {
+    assert.notEqual(PDF_OLD_HEAD, PDF_HEAD);
+    assert.deepEqual({ ...f.run() }, { state: 'done', reason: 'pdf_review_result_found', pr: 52, head: PDF_HEAD });
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: Codex has no runtime for the review, but a recorded result still counts', () => {
+  const f = pdfFixture();
+  try {
+    assert.deepEqual({ ...f.run({ runtime: 'codex' }) }, { state: 'unavailable_runtime', reason: 'pdf_review_runtime_unavailable', pr: 52, head: PDF_HEAD });
+    assert.equal(f.run({ runtime: 'claude' }).state, 'owed');
+    assert.equal(f.run({}).state, 'owed');
+  } finally { f.cleanup(); }
+  const done = pdfFixture({ view: { comments: [pdfComment(pdfComplete)] } });
+  try { assert.equal(done.run({ runtime: 'codex' }).state, 'done'); } finally { done.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: an owed review on Claude is human when the checkout cannot run it', () => {
+  const missing = pdfFixture({ revmux: false });
+  const dirty = pdfFixture({ dirty: true });
+  const moved = pdfFixture({ worktreeHead: PDF_OLD_HEAD });
+  try {
+    assert.deepEqual({ ...missing.run() }, { state: 'human', reason: 'pdf_review_revmux_missing', pr: 52, head: PDF_HEAD });
+    assert.deepEqual({ ...dirty.run() }, { state: 'human', reason: 'pdf_review_tree_dirty', pr: 52, head: PDF_HEAD });
+    assert.deepEqual({ ...moved.run() }, { state: 'human', reason: 'pdf_review_branch_not_at_head', pr: 52, head: PDF_HEAD });
+    assert.equal(missing.run({}, { env: { PATH: '' } }).reason, 'pdf_review_revmux_missing');
+    assert.equal(dirty.run().state, 'human');
+    assert.equal(pdfFixture({ revmux: true }).run().state, 'owed');
+  } finally { missing.cleanup(); dirty.cleanup(); moved.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the checkout checks do not apply once a result exists or the review is skipped', () => {
+  const done = pdfFixture({ revmux: false, dirty: true, worktreeHead: PDF_OLD_HEAD, view: { comments: [pdfComment(pdfComplete)] } });
+  const skipped = pdfFixture({ revmux: false, dirty: true, view: { labels: [{ name: 'pdf-review:skip' }] } });
+  try {
+    assert.equal(done.run().state, 'done');
+    assert.equal(skipped.run().state, 'not_applicable');
+  } finally { done.cleanup(); skipped.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: anything unreadable is unknown, never done', () => {
+  const comment = { createdAt: 'x' };
+  const cases = [
+    [{ ghError: 'HTTP 502' }, 'pdf_review_unreadable'],
+    [{ raw: 'not json' }, 'pdf_review_unreadable'],
+    [{ raw: 'null' }, 'pdf_review_unreadable'],
+    [{ raw: '[]' }, 'pdf_review_unreadable'],
+    [{ view: { comments: 'nope' } }, 'pdf_review_unreadable'],
+    [{ view: { comments: { 0: pdfComment(pdfComplete) } } }, 'pdf_review_unreadable'],
+    [{ view: { comments: [comment] } }, 'pdf_review_unreadable'],
+    [{ view: { comments: [null] } }, 'pdf_review_unreadable'],
+    [{ view: { labels: 'pdf-review:skip' } }, 'pdf_review_unreadable'],
+    [{ view: { labels: [{ title: 'pdf-review:skip' }] } }, 'pdf_review_unreadable'],
+    [{ view: { labels: [null] } }, 'pdf_review_unreadable'],
+    [{ view: { headRefOid: 'short' } }, 'pdf_review_unreadable'],
+    [{ view: { state: 'CLOSED', comments: [pdfComment(pdfComplete)] } }, 'pdf_review_pr_not_open'],
+    [{ view: { state: 'MERGED' } }, 'pdf_review_pr_not_open'],
+  ];
+  for (const [spec, reason] of cases) {
+    const f = pdfFixture(spec);
+    try {
+      const answer = f.run();
+      assert.equal(answer.state, 'unknown', JSON.stringify(spec));
+      assert.equal(answer.reason, reason, JSON.stringify(spec));
+      assert.equal(answer.pr, 52);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('REQ-256 pdf-review-owed: a link or a missing git top level is unknown, not applicable only when the file is absent', () => {
+  const link = pdfFixture({ link: true });
+  const noRoot = pdfFixture();
+  try {
+    assert.deepEqual({ ...link.run() }, { state: 'unknown', reason: 'pdf_review_unreadable', pr: 52, head: '' });
+    assert.deepEqual(link.ghCalls(), []);
+    const failing = (file, args) => { if (file === 'git') throw new Error('not a git repository'); return '{}'; };
+    assert.deepEqual({ ...noRoot.run({}, { execFileSync: failing }) }, { state: 'unknown', reason: 'pdf_review_unreadable', pr: 52, head: '' });
+  } finally { link.cleanup(); noRoot.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: a bad request is unknown and reads nothing', () => {
+  const f = pdfFixture();
+  try {
+    for (const extra of [{ pr: 0 }, { pr: '52' }, { pr: 1.5 }, { repo: '--json' }, { repo: 'no-slash' }, { runtime: 'gemini' }]) {
+      const answer = f.run(extra);
+      assert.equal(answer.state, 'unknown', JSON.stringify(extra));
+      assert.equal(answer.reason, 'pdf_review_unreadable', JSON.stringify(extra));
+    }
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.run({ repo: null }).state, 'owed');
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the pull request is read once, in the checkout, by number', () => {
+  const f = pdfFixture();
+  try {
+    f.run();
+    const [view] = f.ghCalls();
+    assert.equal(f.ghCalls().length, 1);
+    assert.deepEqual(view.args, ['pr', 'view', '52', '--repo', 'acme/demo', '--json', 'state,headRefOid,labels,comments']);
+    assert.equal(view.cwd, f.top);
+    f.calls.length = 0;
+    f.run({ repo: null });
+    assert.deepEqual(f.ghCalls()[0].args, ['pr', 'view', '52', '--json', 'state,headRefOid,labels,comments']);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-256 pdf-review-owed: the verb is exported and nothing is written under the worktree', () => {
+  assert.equal(typeof flow.pdfReviewOwed, 'function');
+  const f = pdfFixture();
+  try {
+    const before = fs.readdirSync(f.top).sort();
+    f.run();
+    assert.deepEqual(fs.readdirSync(f.top).sort(), before);
+  } finally { f.cleanup(); }
+});
+
+function pdfCli(args, { env = {}, cwd } = {}) {
+  return spawnSync(process.execPath, [path.join(scripts, 'phase-code-review.cjs'), ...args],
+    { cwd, encoding: 'utf8', env: { ...process.env, HOME: home, ...env } });
+}
+
+test('REQ-256 pdf-review-owed CLI: no arguments is a usage error naming the verb', () => {
+  const result = pdfCli(['pdf-review-owed']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /USAGE: .*pdf-review-owed/);
+  const bare = pdfCli([]);
+  assert.equal(bare.status, 2);
+  assert.match(bare.stderr, /pdf-review-owed/);
+});
+
+test('REQ-256 pdf-review-owed CLI: argument errors are usage errors', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-cli-')));
+  try {
+    const base = ['--phase', '1', '--pr', '5', '--worktree', dir];
+    for (const [argv, message] of [[[...base, '--runtime', 'gemini'], /--runtime accepts only claude or codex/],
+      [[...base, '--runtime'], /invalid argument --runtime/], [[...base, '--unknown', 'x'], /invalid argument --unknown/],
+      [['--phase', '1', '--pr', '0', '--worktree', dir], /--pr requires a positive integer/],
+      [[...base, '--repo', 'bad'], /--repo requires owner\/name/], [[...base, '--runtime', 'codex', '--runtime', 'claude'], /invalid argument --runtime/]]) {
+      const result = pdfCli(['pdf-review-owed', 'phase-dir', ...argv]);
+      assert.equal(result.status, 2, argv.join(' ') + result.stderr);
+      assert.match(result.stderr, message);
+    }
+    assert.equal(pdfCli(['pdf-review-owed', 'phase-dir', '--phase', '1', '--worktree', dir]).status, 2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('REQ-256 pdf-review-owed CLI: prints the state as JSON and exits 0 for every state', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-owed-cli-')));
+  const git = (...argv) => execFileSync('git', ['-C', dir, ...argv], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  try {
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'base');
+    const head = git('rev-parse', 'HEAD');
+    const run = (extra, env) => pdfCli(['pdf-review-owed', 'phase-dir', '--phase', '1', '--pr', '5', '--worktree', dir, ...extra], { env, cwd: dir });
+    const none = run([], {});
+    assert.equal(none.status, 0, none.stderr);
+    assert.deepEqual(JSON.parse(none.stdout), { state: 'not_applicable', reason: 'pdf_review_not_configured', pr: 5, head: '' });
+
+    fs.mkdirSync(path.join(dir, '.revmux'));
+    fs.writeFileSync(path.join(dir, '.revmux', 'pdf-review.json'), '{}');
+    git('add', '.revmux/pdf-review.json');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'connect');
+    const connected = git('rev-parse', 'HEAD');
+    const bin = path.join(dir, '..', path.basename(dir) + '-bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'revmux'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}\nprocess.stdout.write(process.env.FAKE_VIEW);\n`, { mode: 0o755 });
+    const env = view => ({ PATH: bin + path.delimiter + process.env.PATH, FAKE_VIEW: JSON.stringify({ state: 'OPEN', headRefOid: connected,
+      labels: [], comments: [], ...view }) });
+    const owed = run([], env({}));
+    assert.equal(owed.status, 0, owed.stderr);
+    assert.deepEqual(JSON.parse(owed.stdout), { state: 'owed', reason: 'pdf_review_owed', pr: 5, head: connected });
+    const codex = run(['--runtime', 'codex'], env({}));
+    assert.equal(codex.status, 0, codex.stderr);
+    assert.equal(JSON.parse(codex.stdout).state, 'unavailable_runtime');
+    const behind = run([], env({ headRefOid: head }));
+    assert.equal(behind.status, 0, behind.stderr);
+    assert.equal(JSON.parse(behind.stdout).reason, 'pdf_review_branch_not_at_head');
+    const done = run([], env({ comments: [pdfComment(pdfComplete)] }));
+    assert.equal(done.status, 0, done.stderr);
+    assert.equal(JSON.parse(done.stdout).state, 'done');
+    fs.rmSync(bin, { recursive: true, force: true });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

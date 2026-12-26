@@ -222,3 +222,27 @@ test('scopes declared file and glob listings when the full tree exceeds one MiB'
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the CLI proves a recorded scope extension and refuses a corrupt record', () => {
+  const f = fixture();
+  try {
+    const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+    const graph = path.join(f.root, 'graph');
+    fs.mkdirSync(graph, { recursive: true });
+    fs.writeFileSync(path.join(graph, 'tickets.json'),
+      JSON.stringify({ tickets: { 'T-01-01': { files: ['src/existing.txt'] } } }));
+    addScopeExtension(graph, 'T-01-01', ['src/extra.txt']);
+    const script = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'run-reachability.cjs');
+    const args = [script, 'prove', '--repo', f.clone, '--base', 'main', '--branch', 'ticket/T-01-01',
+      '--worktree', path.join(f.root, 'worktree'), '--ticket', 'T-01-01', '--graph', graph];
+    const run = (a) => require('node:child_process').spawnSync(process.execPath, a, { encoding: 'utf8' });
+    const ok = run(args);
+    assert.match(ok.stdout, /src\/extra\.txt/, ok.stdout + ok.stderr);
+    fs.writeFileSync(path.join(graph, 'scope-extensions.json'), '{not json');
+    const bad = run(args);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stdout + bad.stderr, /scope-extensions\.json/);
+  } finally {
+    cleanup(f);
+  }
+});

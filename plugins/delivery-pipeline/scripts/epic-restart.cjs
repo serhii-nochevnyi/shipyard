@@ -14,12 +14,11 @@ const { repositoryAndRoot } = require('./epic-admission.cjs');
 const { runScoped, scopedChildActive } = require('./command-runner.cjs');
 const { activeParks, fingerprint, parkFingerprint } = require('./escalation-record.cjs');
 const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
-const { computeFront, dependencyDigest, authenticateEpicObserver, readEpicView } = require('./front.cjs');
+const { computeFront, dependencyDigest, authenticateEpicObserver, readEpicView, boardHolds } = require('./front.cjs');
 const { projectPhaseDependencies } = require('./phase-dependencies.cjs');
 const { normalizeObservation } = require('./tracker-eligibility.cjs');
 const { createCapacityCoordinator } = require('./capacity-lease.cjs');
 const { validOid } = require('./ticket-pr-match.cjs');
-const { observeReviewRequest } = require('./reviewers.cjs');
 
 const FIVE_MINUTES = 5 * 60_000;
 const MAX_GRACE = 30_000;
@@ -760,10 +759,9 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       { cwd: worktree });
     const claim = controller.readEffect(reference, effect.intent_id).claim;
     if (claim?.status === 'settled') continue;
-    if (result.intent !== effect.intent_id || result.status !== 'pending' || !['repair', 'push', 'create', 'reviewer-reinit'].includes(result.stage)
+    if (result.intent !== effect.intent_id || result.status !== 'pending' || !['repair', 'push', 'create'].includes(result.stage)
         || claim.status !== 'linked' || result.stage === 'repair' && claim.progress?.repair && !claim.progress.repair.result
-        || result.stage === 'create' && claim.progress?.create
-        || claim.progress?.reinit === 'running' && !claim.progress?.review?.complete) {
+        || result.stage === 'create' && claim.progress?.create) {
       hold('RESTART_PUBLISH', 'the previous publish stage has an unresolved outcome', [ticket]);
     }
     continuations[effect.intent_id] = { stage: result.stage, receipt: digest(claim) };
@@ -857,17 +855,13 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
         continue;
       }
       const expected = digest(pair);
-      const retained = controller.restartReviewObservation(reference, id, effect.intent_id, expected);
-      const repository = repositories.find(entry => entry.repository === 'github:' + retained.subject.repo);
-      if (!repository?.slug) hold('RESTART_EFFECT', 'the reviewer PR has no verified repository', [effect.intent_id]);
-      const result = await observeReviewRequest(retained, args => step('gh', args, { cwd: repository.root }));
+      controller.restartReviewObservation(reference, id, effect.intent_id, expected);
       stoppedProcesses(snapshot());
       controller.restartReviewObservation(reference, id, effect.intent_id, expected);
       receipt = observedReceipt({ [effect.intent_id]: {
-        digest: expected, reference: 'review-rerequest-readback',
-        disposition: result.reviewers.length ? 'applied' : 'not_applied',
+        digest: expected, reference: 'review-rerequest-retired', disposition: 'not_applied',
       } }, effect.intent_id, pair);
-      Object.assign(receipt.evidence, result);
+      Object.assign(receipt.evidence, { retired: true, observed: false });
     } else if (pair.claim?.status === 'linked' && claim.operation.action === 'architecture-status' && claim.epoch === null
         && claim.operation.details.status_protocol === 1) {
       const expected = digest(pair);
@@ -1021,13 +1015,13 @@ function validateRebuilt(direction, reference, graphDir, tickets, members, facts
   }
   if (independent) return null;
   const checkpoint = store.epics[epicKey(reference)].checkpoint;
-  return legacyFront(tickets, facts, members.map(member => member.ticket), checkpoint.parks);
+  return legacyFront(tickets, facts, members.map(member => member.ticket), checkpoint.parks, graphDir);
 }
 
-function legacyFront(tickets, facts, ids, parks) {
+function legacyFront(tickets, facts, ids, parks, graphDir) {
   const eligible = new Set(ids);
   const front = computeFront(tickets, facts.state, { ...facts.observation.scheduling,
-    ownedTickets: ids, parked: Object.keys(parks) });
+    ownedTickets: ids, parked: Object.keys(parks), ...boardHolds(graphDir, tickets, facts.state, Object.keys(parks)) });
   for (const section of ['actionable', 'waiting', 'parked']) {
     for (const [key, rows] of Object.entries(front[section])) {
       if (Array.isArray(rows)) front[section][key] = rows.filter(ticket => eligible.has(ticket));
@@ -1079,7 +1073,7 @@ function coordinatorView({ graphDir, phase, reference }) {
       relatedBranches: [observed.pr_base, row.epic].filter(Boolean) })).status === 'legacy';
   });
   const parked = Object.fromEntries((facts.front.parked_by_run || []).filter(ticket => authorizedIds.includes(ticket)).map(ticket => [ticket, {}]));
-  const front = legacyFront(tickets, facts, authorizedIds, { ...parked, ...view.checkpoint?.parks });
+  const front = legacyFront(tickets, facts, authorizedIds, { ...parked, ...view.checkpoint?.parks }, graphDir);
   return { mode: 'legacy', authorizedIds, front, outstanding: [] };
 }
 

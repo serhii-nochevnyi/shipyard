@@ -155,4 +155,30 @@ function diamondHoldWhy(hold, epic) {
     + 'merging now would carry its unreviewed work into this stack. It merges once that parent lands.';
 }
 
-module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy };
+function repairIsLive(repair, ctx) {
+  if (typeof repair !== 'string' || !repair || !ctx || typeof ctx !== 'object') return false;
+  if (repair === ctx.self) return false;
+  if (!ctx.tickets || !ctx.tickets[repair]) return false;
+  const row = ctx.state && ctx.state[repair];
+  if (!row || row.status === 'merged') return false;
+  return !isParked(ctx.parked, repair);
+}
+
+function causeHoldOf(id, ctx = {}) {
+  const hold = ctx.causes && ctx.causes[id];
+  if (!hold || typeof hold !== 'object') return null;
+  if (!repairIsLive(hold.repair, { self: id, tickets: ctx.tickets, state: ctx.state, parked: ctx.parked })) return null;
+  if (((ctx.state || {})[id] || {}).head_sha !== hold.head) return null;
+  return { repair: hold.repair, signature: hold.signature, reason: hold.reason, head: hold.head };
+}
+
+function causeHoldWhy(hold, state, id) {
+  const s = ((state || {})[id]) || {};
+  const pr = s.pr ? `PR #${s.pr}` : 'its PR';
+  const n = (s.checks || {}).failing || 0;
+  const text = hold.reason === 'base' ? 'already failing on the base'
+    : 'failing on other tickets that do not touch the failing file';
+  return `${pr}: ${n} failing check(s) share one cause (${text}) - ${hold.repair} carries the single repair; this follows when it lands`;
+}
+
+module.exports = { movingParentOf, parentIsMoving, movingParentWhy, limbBaseOf, limbRemedy, diamondHoldOf, diamondHoldWhy, causeHoldOf, causeHoldWhy, repairIsLive };

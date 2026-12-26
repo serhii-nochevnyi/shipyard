@@ -5,45 +5,9 @@ description: Delivery-conveyor rules for GSD planner/executor agents — plan fr
 
 # Delivery conveyor rules
 
-## Architecture review follows the live PR target
+Architecture review follows the live PR target; the delivery orchestrator applies it, and `references/arch-review.md` in the Shipyard plugin (`$SHIPYARD_ROOT/references/arch-review.md`, not copied into this project-relative projection) holds the rule, the build command and the verifier.
 
-Architecture review is mandatory only when the live PR base is the repository's
-integration branch: the project's `git.base_branch`, otherwise its repository
-default. A foreign repository uses its own default. Ticket-to-epic and stacked
-ticket-to-ticket PRs report `skipped-by-target`; do not launch architecture
-review, wait for its status/receipt/trailer, or write a synthetic conform verdict.
-Retain genuine reviews and original receipts as history. CI, unresolved feedback,
-conflicts, plan/source scope, current-head checks and human checkpoints still apply.
-
-A direct ticket PR to the integration branch requires its own fresh authenticated
-review. For the phase epic PR, explicitly select the canonical phase directory and
-actual integration PR from the epic worktree:
-
-```sh
-node ${CLAUDE_PLUGIN_ROOT}/scripts/deliver-dispatch.cjs build arch-review <phase-directory> --phase <N> --pr <integration-pr> --runtime <codex|claude> [--repo owner/name]
-node ${CLAUDE_PLUGIN_ROOT}/scripts/gate-trailer.cjs verify <integration-pr> --worktree <epic-worktree> --graph <project-root>/.planning/graph [--repo owner/name]
-```
-
-For a foreign repository phase, pass `--repo owner/name` to both commands to
-select that repository’s phase tickets and integration PR. For a local repository
-phase, omit `--repo` and invoke from its epic worktree as above.
-
-Both hosts derive the aggregate subject from actual phase graph membership,
-repository, PR, exact live head and base. The context includes the entire aggregate
-PR diff, all phase plans/evidence, architecture records, linked decisions and
-available authenticated retained ticket artifacts. Judge the complete ticket set; the host
-binds it and its digest. Do not invent a graph ticket, substitute a ticket/integrator verdict,
-or dispatch a provider/model replacement. The native boundary and durable receipt
-validation remain mandatory. Missing retained/native evidence stays unknown or HOLD.
-
-Run the live verifier before the integration human merge. A moved head or base
-re-owes review; verdict carry is refused even for an identical tree. Retargeting
-into the integration branch adds this gate; retargeting into the epic removes it.
-Resumed delivery derives the policy again from the current live target. Ticket
-completion cannot mark phase completion, installed acceptance or rollout passed.
-Keep the sealed T-47-05 core generation, original receipts and T-47-08's twenty
-installed/native HOLD obligations unchanged. This policy package is a separate
-T-47-16 generation built through the supported package builder.
+## Delegated executors
 
 Delegated executors are already inside the coordinator-owned loop. The coordinator
 owns setup and dispatch; executors implement the delivered plan within its file
@@ -83,11 +47,10 @@ command-backed evidence is not verification.
 ## Reviews and pdf-review
 
 Never run pdf-review (`/pdf-review:run` or any pdf-review skill or command)
-without the user's explicit permission. Shipyard labels every PR into an epic
+without the user's explicit permission, except the one run the delivery conveyor makes on an epic pull request, which the user's standing permission covers. Shipyard labels every PR into an epic
 branch, or onto a parent ticket's branch in the same epic, `pdf-review:skip`;
 do not remove the label.
-Review with shipyard's own review roles and your runtime's review tools, plus
-GitHub's reviewers (CodeRabbit, Copilot).
+Review with shipyard's own review roles and your runtime's review tools.
 
 ## Code comments
 
@@ -256,9 +219,7 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
    evidence — that is a legitimate outcome, silently ignoring it is not. Reuse
    never licenses leaving `files_modified`: if building on it would take you
    outside scope, that is an out-of-scope escalation (§1), not a wider diff.
-3. **Atomic commits.** In a target project use a plain Conventional Commits
-   subject with no ticket id (for example `feat: add search filters`); in
-   the Shipyard repository keep the `feat(T-01-02): …` prefix.
+3. **Commits.** Leave changes uncommitted; the host validates scope and creates the signed commit, and derives its subject from the ticket's title.
 4. **Run the plan's Verification commands locally to green** before
    declaring done; never claim verification without command output. Run those
    commands — do not "be thorough" by widening them to the whole suite (§6): CI

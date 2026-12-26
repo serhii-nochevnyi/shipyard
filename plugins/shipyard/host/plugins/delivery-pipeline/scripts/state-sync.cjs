@@ -48,10 +48,10 @@ const {
   matchPositiveTicketPr, hasPriorPrIdentity, sameRepo, unverifiedPrNumber, validOid, verifiesPriorLandedPr,
 } = require(path.join(__dirname, 'ticket-pr-match.cjs'));
 const { readLedger, STORE_NAME: PR_LEDGER_STORE } = require(path.join(__dirname, 'pr-ledger.cjs'));
-const { loadConfig, repoValue } = require(path.join(__dirname, 'pipeline-config.cjs'));
+const { loadConfig } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { reviewFreshness } = require(path.join(__dirname, 'reviewers.cjs'));
 const { computeFront, formatFront, ciEstimates, epicKey, agentsInFlight, graphEpicRecords,
-  authenticateEpicObserver, dependencyDigest, readEpicView } = require('./front.cjs');
+  authenticateEpicObserver, dependencyDigest, readEpicView, ownedWithinScope, parseScope, boardHolds, scopeWithRepairs } = require('./front.cjs');
 const { projectPhaseDependencies, normalizeTicketId, samePhase } = require('./phase-dependencies.cjs');
 const { createGraphRunStore, digest } = require('./run-store.cjs');
 const { readPublishedUnlocked, candidateRevisions, publicationHead,
@@ -72,7 +72,7 @@ const {
   activeTrackersForPublishLocked, metadataIdentity,
 } = require(path.join(__dirname, 'tracker-record.cjs'));
 const { writeAtomic, lockDirFor, epicProcessLockDir } = require(path.join(__dirname, 'lock.cjs'));
-const { classify, isGreen, unavailableNote, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
+const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require(path.join(__dirname, 'check-state.cjs'));
 const { resolveAndPersistRepository } = require(path.join(__dirname, 'repo-resolve.cjs'));
 // The trailer's parser lives with its writer (gate-trailer.cjs), because a
 // verdict the board and the guard must agree on cannot be held by three copies.
@@ -248,7 +248,6 @@ function observationProjection(state) {
     if (Object.prototype.hasOwnProperty.call(s, 'review_fresh')) {
       projected.author = s.author || null;
       projected.approved_reviews = Array.isArray(s.approved_reviews) ? s.approved_reviews : [];
-      projected.reviewer_bots = Array.isArray(s.reviewer_bots) ? s.reviewer_bots : [];
       projected.review_fresh = s.review_fresh === true;
     }
     tickets[id] = projected;
@@ -264,6 +263,8 @@ const parkedArg = argv.indexOf('--parked');
 const requestedParks = parkedArg === -1
   ? []
   : String(argv[parkedArg + 1] || '').split(',').map((s) => s.trim()).filter(Boolean);
+const scopeArg = argv.indexOf('--scope');
+const scopeTickets = scopeArg === -1 ? null : parseScope(argv[scopeArg + 1]);
 
 // `reviewDecision` is deliberately NOT here. It is the single most expensive
 // field in `gh pr list` — on a monorepo the same 1000 rows cost 41s with it and
@@ -450,6 +451,17 @@ function ghChecks(prNumber, repo) {
   return { rows: null, note: unavailableNote(r) };
 }
 
+function epicPrChecks(prNumber, repo) {
+  const { rows, note } = ghChecks(prNumber, repo);
+  const c = classify(withoutPdfReview(rows));
+  const out = {
+    total: c.total, failing: c.failing, pending: c.pending,
+    none_reported: c.none_reported, unavailable: c.unavailable,
+  };
+  if (note) out.note = note;
+  return out;
+}
+
 // `valid` is the field a WRITER checks (ADR-004 D2): this script writes the board
 // the loop acts on and prints the auto-merge policy the guard enforces, so an
 // unparseable config must not reach either as the DEFAULTS. Absent is a different
@@ -484,6 +496,14 @@ function publicationEpics() {
 function dependencyOwners(records) {
   return digest(records.map(({ identity, membership, mode, owner, requested_mode }) =>
     [identity, membership, mode, owner.epoch, owner.lease_id, requested_mode ?? null]));
+}
+if (scopeTickets) {
+  if (!scopeTickets.length) fail('--scope needs at least one ticket id');
+  if (argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING) {
+    fail('--scope does not combine with an epic binding');
+  }
+  const unknownScope = scopeTickets.filter(id => !(graph.tickets || {})[id]);
+  if (unknownScope.length) fail(`--scope names ticket(s) not in the graph: ${unknownScope.join(', ')}`);
 }
 const publicationOwners = publicationEpics();
 const epicBinding = syncOwner(GRAPH_DIR, argv);
@@ -651,7 +671,6 @@ function reviewCheckpointObservation(pr, repo) {
   const entry = {
     author: pr.author && typeof pr.author.login === 'string' ? { login: pr.author.login } : null,
     approved_reviews: [],
-    reviewer_bots: [],
     review_fresh: false,
     review_freshness_reason: null,
   };
@@ -662,8 +681,6 @@ function reviewCheckpointObservation(pr, repo) {
     entry.review_freshness_reason = 'repository identity could not be read';
     return entry;
   }
-  const configured = repoValue(cfg, 'reviewer_bots', slug);
-  entry.reviewer_bots = Array.isArray(configured) ? configured : [];
   const raw = gh(['api', `${apiBase(repo)}/pulls/${pr.number}/reviews`, '--paginate'], { tolerate: true });
   let reviews = null;
   let readable = false;
@@ -676,7 +693,7 @@ function reviewCheckpointObservation(pr, repo) {
       }
     } catch { /* @contract: A parse failure cannot count as a human approval. */ }
   }
-  const freshness = reviewFreshness(pr, reviews, readable, entry.reviewer_bots, slug);
+  const freshness = reviewFreshness(pr, reviews, readable);
   entry.approved_reviews = Array.isArray(freshness.approved_reviews) ? freshness.approved_reviews : [];
   entry.review_fresh = freshness.review_fresh === true;
   entry.review_freshness_reason = freshness.review_freshness_reason || null;
@@ -1215,7 +1232,10 @@ if (mode === 'epic-stacked') {
           getPullRequest: () => prForNumber(repo, pr.number).find(candidate => candidate.number === pr.number),
         }) : null; } catch {}
       }
+      const epicChecks = pr?.state === 'OPEN' ? epicPrChecks(pr.number, repo) : null;
       epicInfo[epicKey(phase, repo)] = { phase: String(phase), repo, branch: e.branch, base, exists, ahead, pr, landed, landed_reason: landedReason,
+        checks: epicChecks,
+        head: pr?.state === 'OPEN' && validOid(pr.headRefOid) ? pr.headRefOid : null,
         architecture: architectureTarget({ base: pr?.baseRefName || base, integrationBranch: base }),
         authenticated_architecture: admitted?.architecture.verdict || null };
       const retirement = recut !== null && pr && pr.headRefName === e.branch && pr.baseRefName === base
@@ -1246,6 +1266,10 @@ for (const [id, ticket] of Object.entries(tickets)) {
       landed: info.landed === true,
     };
     if (pr.state === 'MERGED' && mergeShaOf(pr)) entry.epic_pr.merge_sha = mergeShaOf(pr);
+    if (pr.state === 'OPEN' && info.checks) {
+      entry.epic_pr.checks = info.checks;
+      if (info.head) entry.epic_pr.head = info.head;
+    }
   } else {
     delete entry.epic_pr;
   }
@@ -1610,6 +1634,7 @@ const DRIFTED = activeDrift(ROOT);
 // rendered; this was the one caller that still did.
 const ESCALATED = Object.fromEntries(Object.entries(activeParks(ROOT, state))
   .filter(([id]) => !controllerTickets.has(id)));
+let runScope = null;
 for (const id of controllerTickets) {
   if (!state[id]) continue;
   const ticket = tickets[id];
@@ -1721,14 +1746,6 @@ function publishState(runFacts) {
   if (transitions.length) {
     fs.appendFileSync(JOURNAL, transitions.map((t) => JSON.stringify(t)).join('\n') + '\n');
   }
-  // Computed AFTER the append, in the SAME locked section, so THIS run's own
-  // newly observed status_change events (a ticket that just reached `merged`,
-  // say) feed ciEstimates immediately. Reading the journal before the append
-  // (the original placement) made the front's ordering lag one sync behind
-  // what a fresh `front.cjs --json` would compute right after this write —
-  // state, yaml and front still land in one locked section, so a concurrent
-  // reader still never catches the trio half-updated. Found by Copilot's
-  // review of this PR.
   const scheduling = {
     autoMerge: AUTO_MERGE, drifted: DRIFTED, escalated: ESCALATED,
     configInvalid: !CFG_VALID,
@@ -1776,8 +1793,14 @@ function publishState(runFacts) {
     // answer; a caller with no such observation gets no left-behind at all.
     epics: epicInfo,
   };
-  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked,
-    ...(controllerTickets.size ? { ownedTickets: Object.keys(state).filter(id => !controllerTickets.has(id)) } : {}) });
+  const protectedOwned = controllerTickets.size ? Object.keys(state).filter(id => !controllerTickets.has(id)) : undefined;
+  const holds = boardHolds(GRAPH_DIR, tickets, state, runParked);
+  runScope = scopeTickets ? scopeWithRepairs(scopeTickets, { tickets, state,
+    causes: scopeTickets ? holds.sharedCauses : {},
+    parked: new Set([...runParked, ...Object.keys(DRIFTED), ...Object.keys(ESCALATED)]) }) : null;
+  const scopedOwned = ownedWithinScope(protectedOwned, runScope);
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked, ...boardHolds(GRAPH_DIR, tickets, state, runParked),
+    ...(scopedOwned ? { ownedTickets: scopedOwned } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;
     front.fixpoint = false;
@@ -1830,7 +1853,7 @@ function publishState(runFacts) {
   // them and the board carries no generation until the next sync. That is fine
   // for a reader and would be fatal for the compare-and-swap above, which is why
   // that reads META and never this.
-  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
+  const frontPayload = JSON.stringify({ generated_at: nowIso, observed_at: OBSERVED_AT, generation, parked_by_run: runParked, ...(runScope ? { scope_by_run: runScope } : {}), auto_merge: AUTO_MERGE ? 'epic' : 'off', dispatches_applied_at: nowIso, ...front }, null, 2) + '\n';
   requireBudget();
   writeAtomic(FRONT, frontPayload);
   failAfterPublish('front');
@@ -2053,6 +2076,11 @@ for (const [id, s] of Object.entries(state)) {
 // end. Prose could not hold this rule: runs serialized on a CI watch and called
 // it a fixpoint while a dozen tickets were executable.
 if (runParked.length) console.log(`parked by this run: ${runParked.join(', ')}`);
+if (runScope) {
+  const inScope = new Set(runScope);
+  const outside = Object.keys(state).filter(id => !inScope.has(id) && !controllerTickets.has(id) && state[id].status !== 'merged');
+  if (outside.length) console.log(`outside this run: ${outside.join(', ')}`);
+}
 for (const line of formatFront(front)) console.log(line);
 console.log(
   `wrote .planning/graph/delivery-state.json, delivery-state.yaml, delivery-front.json ` +
@@ -2062,6 +2090,9 @@ console.log(
 }
 
 async function main(argv) {
+  if (argv.includes('--scope') && (argv.includes('--epic-binding') || process.env.SHIPYARD_EPIC_BINDING)) {
+    throw new Error('--scope does not combine with an epic binding');
+  }
   const graphSelection = require('./gsd-sync.cjs').resolveSyncGraph(argv);
   const owner = syncOwner(graphSelection.dir, argv);
   const inherited = Number(process.env[SYNC_DEADLINE_ENV]);

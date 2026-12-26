@@ -401,6 +401,30 @@ test('rc55 executor consumes the exact reviewed case-only rename from its pinned
   } finally { clean(f); }
 });
 
+test('executor commits the recorded scope extension and refuses a corrupt record before launch', async () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const f = fixture();
+  try {
+    addScopeExtension(f.graphDir, 'T-38-04', ['src/extra.txt']);
+    f.host.launch = (selection, context) => {
+      fs.writeFileSync(path.join(f.root, 'src/owned.txt'), 'changed\n');
+      fs.writeFileSync(path.join(f.root, 'src/extra.txt'), 'extra\n');
+      return application(selection, context);
+    };
+    const result = await delivery(f).run({ role: 'executor', dispatch_id: 'extended-scope',
+      context: { prompt: 'Implement the scoped ticket.' } });
+    assert.equal(result.artifact.status, 'committed');
+    assert.deepEqual([...result.artifact.changed].sort(), ['src/extra.txt', 'src/owned.txt']);
+  } finally { clean(f); }
+  const g = fixture();
+  try {
+    fs.writeFileSync(path.join(g.graphDir, 'scope-extensions.json'), '{');
+    await assert.rejects(() => delivery(g).run({ role: 'executor', context: { prompt: 'Implement.' } }),
+      /scope-extensions\.json/);
+    assert.equal(g.calls.length, 0);
+  } finally { clean(g); }
+});
+
 test('rc55 executor refuses an unauthenticated pre-existing manifest without moving HEAD', async () => {
   const f = fixture();
   try {
@@ -2609,6 +2633,11 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
     git(f.root, 'update-ref', 'refs/remotes/origin/' + parentBranch, f.base);
     fs.writeFileSync(boardFile, JSON.stringify(board));
   }
+  if (mutation?.startsWith('ci-shared-')) {
+    graph.tickets['T-38-90'] = { branch: 'ticket/T-38-90', phase: '38', pr_base: 'main', epic: 'main' };
+    board['T-38-90'] = { branch: 'ticket/T-38-90', status: mutation === 'ci-shared-exhausted' ? 'merged' : 'pr-open', pr: 590 };
+    fs.writeFileSync(boardFile, JSON.stringify(board));
+  }
   fs.writeFileSync(graphFile, JSON.stringify(graph));
   const journalFile = path.join(f.graphDir, 'delivery-log.jsonl');
   if (mutation === 'stale-read-exhausted') fs.writeFileSync(journalFile, JSON.stringify({ ts: '2026-11-03T10:00:00.000Z',
@@ -4043,6 +4072,31 @@ exec gpg "$@"
         }
         return;
       }
+      const sharedRepair = { 'ci-shared-base': 'T-38-90', 'ci-shared-exhausted': 'T-38-90',
+        'ci-shared-parked-repair': 'T-38-90', 'ci-shared-unknown-repair': 'T-38-91' }[mutation];
+      if (mutation?.startsWith('ci-shared-')) {
+        const signals = require('../../plugins/delivery-pipeline/scripts/failure-signature.cjs');
+        const signature = signals.computeSignature(ciLog, 'fixture CI').signature;
+        signals.recordCause(f.graphDir, { signature, ticket: null, head: 'a'.repeat(40), file: 'src/owned.txt',
+          base: { pr: 9, head: 'b'.repeat(40) } });
+        if (sharedRepair) signals.recordRepair(f.graphDir, { signature, ticket: sharedRepair });
+        if (mutation === 'ci-shared-parked-repair') fs.writeFileSync(path.join(f.graphDir, 'escalations.json'),
+          JSON.stringify({ tickets: { 'T-38-90': { reason: 'needs a human' } } }));
+      }
+      if (mutation === 'ci-shared-base') {
+        const signals = require('../../plugins/delivery-pipeline/scripts/failure-signature.cjs');
+        const signature = signals.computeSignature(ciLog, 'fixture CI').signature;
+        const journalBefore = fs.existsSync(journalFile) ? fs.readFileSync(journalFile) : null;
+        const response = await run();
+        assert.equal(response.ci_outcome.outcome, 'shared_cause');
+        assert.equal(response.status, 'shared_cause');
+        assert.equal(response.ci_outcome.shared_cause.reason, 'base');
+        assert.equal(launches, 0);
+        assert.equal(pushes, 0);
+        assert.equal(signals.readCauses(f.graphDir)[signature].tickets['T-38-04'].head, publishedHead);
+        assert.deepEqual(fs.existsSync(journalFile) ? fs.readFileSync(journalFile) : null, journalBefore);
+        return;
+      }
       if (mutation === 'ci-unknown') {
         const response = await run();
         assert.equal(response.ci_outcome.outcome, 'unknown_signature');
@@ -4170,7 +4224,8 @@ exec gpg "$@"
           assert.equal(pushes, mutation === 'ci-foreign-publication' ? 1 : 2);
         }
         assert.equal(launches, 1);
-      } else if (['ci-source', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed'].includes(mutation)) {
+      } else if (['ci-source', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed',
+        'ci-shared-no-repair', 'ci-shared-exhausted', 'ci-shared-parked-repair', 'ci-shared-unknown-repair'].includes(mutation)) {
         if (mutation === 'ci-source-replaced-head') {
           const head = git(f.root, 'rev-parse', 'HEAD');
           const emptyTree = git(f.root, 'mktree');
@@ -4190,6 +4245,7 @@ exec gpg "$@"
           assert.equal(repaired.artifact.gates.pre_commit, 'passed');
           assert.equal(repaired.repair_result.status, 'fixed');
           assert.equal(repaired.publication.status, 'confirmed'); assert.equal(pushes, 1);
+          assert.notEqual(repaired.ci_outcome?.outcome, 'shared_cause'); assert.equal(launches, 1);
           git(f.root, 'verify-commit', 'HEAD');
         }
       } else {
@@ -6365,7 +6421,7 @@ test('code review CLI seals one static phase verdict: ' + JSON.stringify(config)
     assert.equal(output.trim().split('\n').length, 1);
     assert.equal(result.artifact.outcome, config.incomplete ? 'incomplete' : 'pass');
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].selection.agent_file, config.critical || config.checkpoint
+    assert.equal(calls[0].selection.agent_file, config.checkpoint
       ? 'shipyard-code-review-critical.toml' : 'shipyard-code-review.toml');
     assert.equal(calls[0].selection.sandbox_mode, 'read-only');
     assert.equal(calls[0].context.subject_kind, 'phase');
@@ -6611,7 +6667,7 @@ for (const mutation of ['ci-source', 'ci-source-replaced-head', 'ci-repeat', 'ci
   'ci-interrupted-stopped', 'ci-interrupted-accepted', 'ci-rejected-receipt', 'ci-saved-candidate',
   'ci-previous-deployment-candidate',
   'ci-intervening-red-rerun', 'ci-intervening-forged-rerun', 'ci-push-before-update', 'ci-push-retry-exhausted', 'ci-published-base-advanced',
-  'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
+  'ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded', 'ci-unknown', 'ci-shared-base', 'ci-shared-no-repair', 'ci-shared-exhausted', 'ci-shared-parked-repair', 'ci-shared-unknown-repair', 'ci-evidence', 'ci-pr', 'ci-plan', 'ci-head', 'ci-before-launch', 'ci-foreign-callback', 'ci-push-response-loss', 'ci-pending-publication', 'ci-foreign-publication', 'ci-verification-failed'])
   test('bound CI native launch: ' + mutation, () => withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
 
 for (const mutation of ['ci-push-before-update', 'ci-published-base-advanced']) {

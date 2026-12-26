@@ -58,13 +58,14 @@ test('every documented phase review builder explicitly selects the canonical pro
     /deliver-dispatch\.cjs build arch-review <T>\s+--runtime <r> --pr <N> --graph "\$GRAPH"(?:\s|$)/);
 });
 
-test('phase finale orders publication, prelaunch gate, integrator, architecture review and ready', () => {
+test('phase finale orders publication, integrator, architecture review, readiness gate and ready', () => {
   const ready = '`epic-branch.sh ready "$EPIC" --graph "$GRAPH" --phase "$PHASE" --binding "$BINDING" --pr "$PR" --head "$REVIEWED_HEAD"`';
   const finale = step5.replace(/\s+/g, ' ');
   let previous = -1;
   for (const token of ['phase-code-review.cjs status', 'build code-review', 'phase-code-review.cjs publish',
-    'phase-code-review.cjs gate', "role: 'integrator'", 'build arch-review', 'gate-trailer.cjs verify',
-    'Recheck the conform phase architecture verdict and, in hold mode, the complete passing code review against the confirmed aggregate PR and its reviewed head.', ready]) {
+    "role: 'integrator'", 'build arch-review', 'gate-trailer.cjs verify',
+    'Recheck the conform phase architecture verdict and a complete final code review of the confirmed aggregate PR and its reviewed head',
+    'phase-code-review.cjs gate', ready]) {
     const index = finale.indexOf(token);
     assert.ok(index > previous, `${token} must follow the prior finale step`); previous = index;
   }
@@ -104,7 +105,6 @@ test('both supported integrator callers use the part runner and no selector, cap
   assert.match(integration, /every part is its own session with its own dispatch\s+and receipt/);
   assert.match(integration, /fresh final session/);
   assert.match(integration, /STALE_CONTEXT/);
-  assert.match(integration, /R8 INCOMPLETE/);
   assert.match(integration, /human\s+epic-to-main merge/);
 });
 
@@ -195,7 +195,7 @@ test('documented review argv selects project hold policy over a linked epic repo
           const implicit = argv.slice(0, argv.indexOf('--graph'));
           for (const request of [implicit, argv]) {
             if (argv[0] === 'code-review') assert.strictEqual(dispatcher.build(request, options).graph_dir, graphDir);
-            else assert.throws(() => dispatcher.build(request, options), /phase code review is owed.*delivery_pipeline.code_review.*report.*whole project/);
+            else assert.strictEqual(dispatcher.build(request, options).role, 'arch-review');
           }
         }
       }

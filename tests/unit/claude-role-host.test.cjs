@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PHASE, TICKET, POLICY_MD, git, fileSha, write, planText, writeCorpus, setupRepository, livePr, stable, packetFromPrompt, fakeEvidence, hostOptions, cleanupFixture, request } = require('./helpers/claude-role-fixtures.cjs');
+const { PHASE, TICKET, POLICY_MD, git, fileSha, write, planText, writeCorpus, setupRepository, livePr, stable, packetFromPrompt, fakeEvidence, hostOptions, cleanupFixture, request, ticketRow, recordTickets, mergedPr } = require('./helpers/claude-role-fixtures.cjs');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createClaudeRoleHost, parseCli, parseRequest, REQUEST_SCHEMA } = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
@@ -651,7 +651,7 @@ test('request contract accepts only host-owned role selectors and capability pro
   const fixture = setupRepository('arch-review');
   try {
     assert.equal(parseRequest(request(fixture)).role, 'arch-review');
-    assert.throws(() => parseRequest({ ...request(fixture), model: 'claude-opus-5-5' }), /field model is not permitted/);
+    assert.throws(() => parseRequest({ ...request(fixture), model: 'claude-opus-5-6' }), /field model is not permitted/);
     assert.throws(() => parseRequest({ ...request(fixture), promptPath: '/tmp/prompt.md' }), /field promptPath is not permitted/);
     assert.throws(() => parseRequest({ ...request(fixture), signals: { inputTokens: 1 } }), /host-derived or unsupported/);
     await assert.rejects(createClaudeRoleHost(hostOptions(fixture)).run({ ...request(fixture), signals: { checkpoint: false } }), /differs from authenticated/);
@@ -744,7 +744,7 @@ test('arch-review launches through ADR-014 and seals only the matching PR judgme
     assert.match(launched.prompt, /Boundaries of this read-only role are not limitations: say in summary that the review was static/);
     assert.ok(launched.prompt.includes('Return the whole JSON object within 131072 UTF-8 bytes (128 KiB); evidence_markdown is at most 98304 UTF-8 bytes (96 KiB) of it.'));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-opus-5-5');
+    assert.equal(launched.selection.model, 'claude-opus-5-6');
     assert.equal(launched.selection.effort, 'high');
     assert.equal(launched.selection.readOnly, undefined);
     assert.equal(launched.selection.schema.type, 'object');
@@ -859,7 +859,7 @@ test('pr-sentinel derives and records one authenticated round for all live phase
       },
     })).run(request(fixture));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-sonnet-5-5');
+    assert.equal(launched.selection.model, 'claude-sonnet-5-6');
     assert.equal(launched.selection.effort, 'low');
     assert.equal(packet.role_context.ticket_set.length, 2);
     assert.equal(result.subject, `round:${packet.role_context.ticket_set_digest}`);
@@ -941,6 +941,34 @@ test(`${role} result with ${name} ticket_set: the host owns the membership and o
   }
 });
 
+test('integrator launch schema gives fix_ticket a closed optional decision drawn from the core vocabulary', async () => {
+  const core = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
+  const fixture = setupRepository('integrator');
+  let schema;
+  try {
+    await createClaudeRoleHost(hostOptions(fixture, { onLaunch(prompt, selection) { schema = selection.schema; } })).run(request(fixture));
+    const fix = schema.properties.findings.items.properties.fix_ticket;
+    assert.deepEqual(fix.required, ['title', 'scope', 'files']);
+    assert.equal(fix.additionalProperties, false);
+    const decision = fix.properties.decision;
+    assert.equal(decision.type, 'object');
+    assert.equal(decision.additionalProperties, false);
+    assert.deepEqual(decision.required, ['touches', 'changes']);
+    assert.deepEqual(decision.properties.changes.enum, core.FIX_DECISION_CHANGES);
+    assert.equal(decision.properties.touches.type, 'array');
+    assert.equal(decision.properties.touches.maxItems, core.FIX_DECISION_TOUCHES);
+    assert.equal(decision.properties.touches.maxItems, 16);
+    const touch = decision.properties.touches.items;
+    assert.equal(touch.type, 'object');
+    assert.equal(touch.additionalProperties, false);
+    assert.deepEqual(touch.required, ['adr', 'label']);
+    assert.equal(touch.properties.adr.type, 'string');
+    assert.equal(touch.properties.label.type, 'string');
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
 test('pr-sentinel expires a changed member while retaining the rest of the round', async () => {
   const fixture = setupSentinelRepository();
   try {
@@ -996,7 +1024,7 @@ test('integrator authenticates the merged ticket set and seals phase evidence', 
       onLaunch(prompt, selection) { launched = { prompt, selection }; },
     })).run(request(fixture));
     const packet = packetFromPrompt(launched.prompt);
-    assert.equal(launched.selection.model, 'claude-opus-5-5');
+    assert.equal(launched.selection.model, 'claude-opus-5-6');
     assert.equal(launched.selection.effort, 'high');
     assert.equal(packet.role_context.phase, PHASE);
     assert.deepEqual(packet.role_context.ticket_set.map((item) => item.id), [TICKET]);
@@ -1098,7 +1126,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['complete', 'handed-back'] },
             duty_id: { type: 'string' },
           },
@@ -1108,7 +1136,7 @@ test('integrator and arch-review launch schemas declare the finding ticket contr
           properties: {
             ticket: { type: 'string' },
             duty: { type: 'string', enum: ['ci-fix', 'review-fix', 'base-merge', 'arch-review', 'undraft', 'merge',
-              'rerequest', 'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
+              'wait-ci', 'wait-parent', 'wait-human', 'parked', 'read-only-smoke'] },
             status: { type: 'string', enum: ['refused'] },
             reason: { type: 'string' },
             duty_id: { type: 'string' },
@@ -1836,9 +1864,9 @@ test('streamed partial-then-final records of the same message id are max-merged 
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } },
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 40 },
           stop_reason: 'end_turn' } },
       ],
@@ -1862,7 +1890,7 @@ test('a first response with no stop_reason on any of its records is reported unk
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 3 } } },
       ],
       onLaunch() {},
@@ -1884,7 +1912,7 @@ test('a synthetic first record is skipped and the following real response is mea
         { type: 'assistant', message: { role: 'assistant', id: 'msg-synthetic', model: '<synthetic>',
           usage: { input_tokens: 999, cache_read_input_tokens: 999, cache_creation_input_tokens: 999, output_tokens: 999 },
           stop_reason: 'end_turn' } },
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-real', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-real', model: 'claude-opus-5-6',
           usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 },
           stop_reason: 'end_turn' } },
       ],
@@ -1928,7 +1956,7 @@ test('a record without a stable message id or uuid is skipped and reported as no
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', model: 'claude-opus-5-6',
           usage: { input_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 2 },
           stop_reason: 'end_turn' } },
       ],
@@ -1948,7 +1976,7 @@ test('two records sharing one message id but declaring different models report u
   try {
     const result = await createClaudeRoleHost(hostOptions(fixture, {
       firstResponseLines: [
-        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-5',
+        { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-opus-5-6',
           usage: { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } } },
         { type: 'assistant', message: { role: 'assistant', id: 'msg-1', model: 'claude-sonnet-5',
           usage: { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 2 },
@@ -1969,7 +1997,7 @@ test('a transcript whose content no longer matches its recorded digest is refuse
   const usage = { input_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 };
   let transcriptPath;
   try {
-    const evidence = fakeEvidence('claude-opus-5-5', 'high', usage);
+    const evidence = fakeEvidence('claude-opus-5-6', 'high', usage);
     transcriptPath = evidence.transcript.path;
     evidence.transcript.sha256 = 'b'.repeat(64);
     assert.deepEqual(require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs').firstResponseUsage(evidence),
@@ -2238,11 +2266,33 @@ function setupCodeReview(options = {}) {
   fixture.branch = epic;
   const graph = JSON.parse(fs.readFileSync(path.join(fixture.root, '.planning/graph/tickets.json')));
   Object.assign(graph.tickets[TICKET], { branch: fixture.ticketBranch, epic, risk: 'low',
-    human_checkpoint: false, critical: false, ...options.row });
+    human_checkpoint: false, ...options.row });
   write(fixture.root, '.planning/graph/tickets.json', JSON.stringify(graph));
   codeReviewCommit(fixture, ['.planning/graph/tickets.json']);
+  setTicketStatuses(fixture, { [TICKET]: Object.hasOwn(options, 'status') ? options.status : 'merged' });
   if (options.coordinatorGraph) useCoordinatorGraph(fixture);
   return fixture;
+}
+
+function setTicketStatuses(fixture, statuses) {
+  const file = path.join(fixture.root, '.planning/graph/delivery-state.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const [id, status] of Object.entries(statuses)) {
+    if (status === undefined) delete state[id].status; else state[id].status = status;
+  }
+  write(fixture.root, '.planning/graph/delivery-state.json', JSON.stringify(state));
+  codeReviewCommit(fixture, ['.planning/graph/delivery-state.json']);
+}
+
+function addExtraTickets(fixture, statuses) {
+  const entries = statuses.map((status, offset) => {
+    const index = offset + 2;
+    const { id, row } = ticketRow(fixture, index, `ticket/extra-${index}`, fixture.branch);
+    return { id, row, pr: mergedPr(fixture, 101 + index, id, row.branch, fixture.branch, fixture.head, fixture.head), status };
+  });
+  recordTickets(fixture, entries);
+  codeReviewCommit(fixture, ['.planning']);
+  setTicketStatuses(fixture, Object.fromEntries(entries.map(({ id, status }) => [id, status])));
 }
 
 function useCoordinatorGraph(fixture) {
@@ -2274,6 +2324,14 @@ function codeFinding(overrides = {}) {
     line_text: 'reviewed change', summary: 'The pending update can be lost.',
     failure_scenario: 'A retry overwrites a pending update.',
     fix_ticket: { title: 'Preserve updates', scope: 'Persist before acknowledgement.', files: ['src/role.txt'] }, ...overrides };
+}
+
+function spendRound(fixture, round, extra = {}) {
+  return { ...extra, mutateResult(result) {
+    const line_text = fs.readFileSync(path.join(fixture.root, 'src/role.txt'), 'utf8').split('\n')[0];
+    result.findings = [codeFinding({ line_text })];
+    result.dispositions = round === 1 ? [] : [{ ref: 'P-01', disposition: 'resolved' }];
+  } };
 }
 
 async function runCodeReview(fixture, extra = {}, requestExtra = {}) {
@@ -2315,9 +2373,9 @@ test(`code-review authenticates one phase launch and seals its exact identity ${
     const factory = options.createRuntimeHost;
     options.createRuntimeHost = input => { const runtime = factory(input); recorder = runtime.recorder; return runtime; };
     const result = await createClaudeRoleHost(options).run(codeReviewRequest(fixture));
-    const promoted = signals.critical || signals.human_checkpoint;
+    const promoted = signals.human_checkpoint;
     assert.equal(launches, 1);
-    assert.equal(result.context.model, promoted ? 'claude-opus-5-5' : 'claude-sonnet-5-5');
+    assert.equal(result.context.model, promoted ? 'claude-opus-5-6' : 'claude-sonnet-5-6');
     assert.equal(result.context.effort, promoted ? 'high' : 'xhigh');
     assert.equal(launched.selection.readOnly, undefined);
     assert.equal(launched.selection.schema.properties.review_contract.const, reviewCollector.CODE_REVIEW_CONTRACT);
@@ -2352,6 +2410,95 @@ test(`code-review authenticates one phase launch and seals its exact identity ${
     write(fixture.root, 'src/role.txt', 'different head\n'); codeReviewCommit(fixture);
     assert.throws(() => reviewArtifacts.validateJudgmentManifest(common));
   } finally { cleanupFixture(fixture); }
+});
+
+test('code-review accepts a request that names critical false', async () => {
+  const fixture = setupCodeReview();
+  let launches = 0;
+  try {
+    await runCodeReview(fixture, { onLaunch() { launches++; } }, { signals: { critical: false } });
+    assert.equal(launches, 1);
+  } finally { cleanupFixture(fixture); }
+});
+
+async function codeReviewPacket(fixture) {
+  let launched;
+  await runCodeReview(fixture, { onLaunch(prompt) { launched = prompt; } });
+  return packetFromPrompt(launched);
+}
+
+const ADR_PATH = '.planning/architecture/ADR-014-test.md';
+const adrWithLabels = '# ADR-014\n\n## Decision\n\n- R-1 First\n- R-2 Second\n';
+
+test('code-review packet carries the named ADR text, labels and no exclusions', async () => {
+  const fixture = setupCodeReview();
+  try {
+    const packet = await codeReviewPacket(fixture);
+    const ref = packet.required_refs.find(item => item.path === ADR_PATH);
+    assert.equal(ref.content, fs.readFileSync(path.join(fixture.root, ADR_PATH), 'utf8'));
+    assert.deepEqual(packet.role_context.adr_refs.map(item => item.id), ['ADR-014']);
+    assert.equal(packet.role_context.adr_refs[0].sha256, crypto.createHash('sha256').update(ref.content).digest('hex'));
+    assert.deepEqual(packet.role_context.adr_excluded, []);
+    assert.deepEqual(packet.role_context.adr_unresolved, []);
+    assert.deepEqual(packet.role_context.adr_labels, { 'ADR-014': [] });
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review packet labels come from the Decision section', async () => {
+  const fixture = setupCodeReview({ corpus: { adrs: [{ name: 'ADR-014-test.md', content: adrWithLabels }] } });
+  try {
+    assert.deepEqual((await codeReviewPacket(fixture)).role_context.adr_labels['ADR-014'], ['R-1', 'R-2']);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review lists an unresolved ADR and still launches', async () => {
+  const fixture = setupCodeReview({ planExtra: ['See ADR-999 for the old rule.'] });
+  try {
+    assert.deepEqual((await codeReviewPacket(fixture)).role_context.adr_unresolved, ['ADR-999']);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review excludes a superseded record and merges companion labels', async () => {
+  const fixture = setupCodeReview({
+    planExtra: ['See ADR-015 and .planning/architecture/ADR-014-DATA-MODEL.md.'],
+    corpus: { adrs: [
+      { name: 'ADR-014-test.md', content: adrWithLabels },
+      { name: 'ADR-014-DATA-MODEL.md', content: '# Data\n\n## Decision\n\n- R-3 Third\n' },
+      { name: 'ADR-015-old.md', content: '# ADR-015\n\nStatus: superseded\n' },
+    ] } });
+  try {
+    const packet = await codeReviewPacket(fixture);
+    assert.deepEqual(packet.role_context.adr_excluded,
+      [{ id: 'ADR-015', path: '.planning/architecture/ADR-015-old.md', reason: 'superseded' }]);
+    assert.ok(!packet.role_context.adr_refs.some(ref => ref.id === 'ADR-015'));
+    assert.ok(!packet.required_refs.some(ref => ref.path.includes('ADR-015')));
+    assert.deepEqual([...packet.role_context.adr_labels['ADR-014']].sort(), ['R-1', 'R-2', 'R-3']);
+    const host = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
+    assert.equal(typeof host.codeReviewArchitecture, 'function');
+    const direct = host.codeReviewArchitecture(fixture.root, [{ content: fs.readFileSync(path.join(fixture.root, fixture.planPath), 'utf8') }]);
+    assert.deepEqual(direct.refs, packet.role_context.adr_refs);
+    assert.deepEqual(direct.labels, packet.role_context.adr_labels);
+    assert.deepEqual(direct.excluded, packet.role_context.adr_excluded);
+    assert.deepEqual(direct.unresolved, packet.role_context.adr_unresolved);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review refuses a missing, empty or oversize architecture corpus', async () => {
+  const missing = setupCodeReview();
+  const empty = setupCodeReview();
+  const huge = setupCodeReview();
+  try {
+    fs.rmSync(path.join(missing.root, '.planning/architecture'), { recursive: true });
+    codeReviewCommit(missing, ['.planning/architecture']);
+    await assert.rejects(runCodeReview(missing), /architecture corpus is unavailable/);
+    fs.rmSync(path.join(empty.root, ADR_PATH));
+    write(empty.root, '.planning/architecture/keep.txt', 'x\n');
+    codeReviewCommit(empty, ['.planning/architecture']);
+    await assert.rejects(runCodeReview(empty), /architecture corpus has no Markdown records/);
+    write(huge.root, ADR_PATH, `# ADR-014\n${'x'.repeat(769 * 1024)}\n`);
+    codeReviewCommit(huge, [ADR_PATH]);
+    await assert.rejects(runCodeReview(huge), /architecture corpus exceeds the bounded role context|bounded/);
+  } finally { cleanupFixture(missing); cleanupFixture(empty); cleanupFixture(huge); }
 });
 
 for (const field of ['critical', 'contested', 'checkpoint', 'risk'])
@@ -2542,7 +2689,7 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
     let previous = null;
     for (let round = 1; round <= 3; round++) {
       if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
-      const result = await runCodeReview(fixture, { onLaunch(prompt) {
+      const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) {
         launches++;
         const status = require('../../plugins/delivery-pipeline/scripts/conveyor-scratch.cjs')
           .statusIgnoringScratch(fixture.root, { untracked: 'all', forJudge: true });
@@ -2556,8 +2703,8 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
         assert.equal(context.exact_diff.delta_base, previous);
         if (previous) assert.equal(context.exact_diff.base, previous);
         assert.equal(context.integration_base.commit, fixture.base);
-      } });
-      assert.equal(result.artifact.outcome, 'pass');
+      } }));
+      assert.equal(result.artifact.outcome, 'needs-fix');
       assert.equal(reviewArtifacts.authenticatedArchivePins(fixture.root).length, round * 3);
       assert.equal(require('../../plugins/delivery-pipeline/scripts/dispatch-record.cjs')
         .readProvenance(fixture.graphDir, result.dispatch.dispatch_id).role, 'code-review');
@@ -2599,7 +2746,7 @@ test('code-review rounds 2 and 3 authenticate previous sealed archives and refus
 async function sealThreeRounds(fixture, seen = []) {
   for (let round = 1; round <= 3; round++) {
     if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
-    const result = await runCodeReview(fixture, { onLaunch(prompt) { seen.push(packetFromPrompt(prompt).role_context); } });
+    const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) { seen.push(packetFromPrompt(prompt).role_context); } }));
     const manifest = JSON.parse(fs.readFileSync(result.artifact.ref));
     for (const value of [seen.at(-1), result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
   }
@@ -2621,7 +2768,7 @@ test('code-review extended round seals the operator record for rounds 4 and 5 an
       write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture);
       const extension = grantExtension(fixture, { operator, reason: `pass ${round}` });
       let packet;
-      const result = await runCodeReview(fixture, { onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } });
+      const result = await runCodeReview(fixture, spendRound(fixture, round, { onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } }));
       assert.equal(packet.review_round, round);
       assert.deepEqual(packet.review_extension, extension);
       assert.deepEqual(result.result.review_extension, extension);
@@ -2646,7 +2793,7 @@ test('code-review extended round refuses a reviewer-supplied review_extension, n
     write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
     const extension = grantExtension(fixture);
     for (const value of [...supplied, extension]) await refuse(value);
-    assert.deepEqual((await runCodeReview(fixture)).result.review_extension, extension);
+    assert.deepEqual((await runCodeReview(fixture, spendRound(fixture, 4))).result.review_extension, extension);
   } finally { cleanupFixture(fixture); }
 });
 
@@ -2668,15 +2815,162 @@ test('code-review extended round pins that a record removed after prepare still 
     write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
     const extension = grantExtension(fixture);
     const store = path.join(stateHome, '.local/state/shipyard/code-review-publications');
-    const result = await runCodeReview(fixture, { onLaunch() {
+    const result = await runCodeReview(fixture, spendRound(fixture, 4, { onLaunch() {
       for (const dir of fs.readdirSync(store)) fs.rmSync(path.join(store, dir, '101.extensions.json'));
-    } });
+    } }));
     assert.deepEqual(result.result.review_extension, extension);
     const current = reviewArtifacts.currentCodeReviewVerdict({ worktreePath: fixture.root, pr: 101, head: fixture.head,
       baseName: 'main', baseCommit: fixture.base, graphDir: fixture.graphDir });
     assert.deepEqual(current.extension, extension);
     write(fixture.root, 'src/role.txt', 'fixed change 5\n'); codeReviewCommit(fixture);
     await assert.rejects(runCodeReview(fixture), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
+  } finally { cleanupFixture(fixture); }
+});
+
+function watchLookup(stub) {
+  const original = reviewCore.roundLookup, portions = [];
+  reviewCore.roundLookup = options => { portions.push(options.portion); return stub ? stub(options) : original(options); };
+  return { portions, restore() { reviewCore.roundLookup = original; } };
+}
+
+async function launchReview(fixture, extra = {}) {
+  let packet;
+  const result = await runCodeReview(fixture, { ...extra, onLaunch(prompt) { packet = packetFromPrompt(prompt).role_context; } });
+  return { packet, result, manifest: JSON.parse(fs.readFileSync(result.artifact.ref)) };
+}
+
+function assertSealedSlot({ packet, result, manifest }, slot) {
+  assert.equal(packet.review_slot, slot);
+  assert.equal(result.result.review_slot, slot);
+  assert.equal(manifest.review_slot, slot);
+  if (slot === null) for (const value of [packet, result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
+}
+
+test('code-review over a fully merged ticket set is a final and seals slot 1 for its first review', async () => {
+  const fixture = setupCodeReview();
+  const watch = watchLookup();
+  try {
+    const sealed = await launchReview(fixture);
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 1);
+    assert.ok(watch.portions.length > 0 && watch.portions.every(portion => portion === false));
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+test('code-review final slot follows the spent needs-fix finals and the extension rule reads that slot', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    await sealThreeRounds(fixture);
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const extension = grantExtension(fixture);
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assertSealedSlot(sealed, 4);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.deepEqual(sealed.packet.review_extension, extension);
+    assert.deepEqual(sealed.result.result.review_extension, extension);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review final slot is not spent by passing finals', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
+      assertSealedSlot(await launchReview(fixture), 1);
+    }
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const sealed = await launchReview(fixture);
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.equal(Object.hasOwn(sealed.packet, 'review_extension'), false);
+  } finally { cleanupFixture(fixture); }
+});
+
+const NOT_FINAL = [
+  ['one ticket open', fixture => setTicketStatuses(fixture, { [TICKET]: 'pr-open' })],
+  ['evidence.status removed', fixture => setTicketStatuses(fixture, { [TICKET]: undefined })],
+  ['half merged', fixture => addExtraTickets(fixture, ['merged', 'pr-open'])],
+  ['an extra ticket without evidence.status', fixture => addExtraTickets(fixture, ['merged', undefined])],
+];
+
+for (const [name, unmerge] of NOT_FINAL)
+test(`code-review over a ticket set that is not fully merged (${name}) is a portion with no slot and no extension`, async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  const watch = watchLookup();
+  try {
+    await sealThreeRounds(fixture);
+    unmerge(fixture);
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    grantExtension(fixture);
+    watch.portions.length = 0;
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assert.equal(sealed.packet.review_round, 4);
+    assertSealedSlot(sealed, null);
+    assert.ok(watch.portions.length > 0 && watch.portions.every(portion => portion === true));
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+test('code-review portion never reads the extension store that a final of the same history must read', async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  try {
+    await sealThreeRounds(fixture);
+    grantExtension(fixture);
+    const store = path.join(stateHome, '.local/state/shipyard/code-review-publications');
+    for (const dir of fs.readdirSync(store)) fs.writeFileSync(path.join(store, dir, '101.extensions.json'), '{');
+    setTicketStatuses(fixture, { [TICKET]: 'pr-open' });
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    assertSealedSlot(await launchReview(fixture, spendRound(fixture, 4)), null);
+    setTicketStatuses(fixture, { [TICKET]: 'merged' });
+    write(fixture.root, 'src/role.txt', 'fixed change 5\n'); codeReviewCommit(fixture);
+    let launches = 0;
+    await assert.rejects(runCodeReview(fixture, { onLaunch() { launches++; } }), error => error.code !== 'CODE_REVIEW_ROUND_LIMIT');
+    assert.equal(launches, 0);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review portions seal no slot and leave the final budget untouched for the first final', async () => {
+  const fixture = setupCodeReview({ status: 'pr-open', coordinatorGraph: true });
+  try {
+    for (let round = 1; round <= 3; round++) {
+      if (round > 1) { write(fixture.root, 'src/role.txt', `fixed change ${round}\n`); codeReviewCommit(fixture); }
+      const sealed = await launchReview(fixture, spendRound(fixture, round));
+      assert.equal(sealed.result.artifact.outcome, 'needs-fix');
+      assertSealedSlot(sealed, null);
+    }
+    assert.deepEqual(reviewHistory(fixture).map(verdict => verdict.review_slot), [null, null, null]);
+    setTicketStatuses(fixture, { [TICKET]: 'merged' });
+    write(fixture.root, 'src/role.txt', 'fixed change 4\n'); codeReviewCommit(fixture);
+    const sealed = await launchReview(fixture, spendRound(fixture, 4));
+    assertSealedSlot(sealed, 1);
+    assert.equal(sealed.packet.review_round, 4);
+    assert.equal(Object.hasOwn(sealed.packet, 'review_extension'), false);
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const status of ['merged', 'pr-open'])
+for (const reason of ['no-record', 'no-delta', 'ceiling', 'incomplete', 'portions', 'lineage', 'spent'])
+test(`code-review refuses a ${status === 'merged' ? 'final' : 'portion'} lookup that returns limit ${reason} with the core message`, async () => {
+  const fixture = setupCodeReview({ status });
+  const round = { round: null, state: 'limit', rounds_used: 0, limit: 3, reason, extension: null, slot: null, spent: 0,
+    budget: reviewCore.reviewBudget({ countable: [] }) };
+  const watch = watchLookup(() => ({ countable: [], ...round }));
+  let launches = 0;
+  try {
+    await assert.rejects(runCodeReview(fixture, { onLaunch() { launches++; } }), error =>
+      error.code === 'CODE_REVIEW_ROUND_LIMIT' && error.message.endsWith(reviewCore.limitMessage(round)));
+    assert.equal(launches, 0);
+    assert.deepEqual(watch.portions, [status !== 'merged']);
+  } finally { watch.restore(); cleanupFixture(fixture); }
+});
+
+for (const humanCheckpoint of [false, true])
+for (const status of ['merged', 'pr-open'])
+test(`code-review model and effort are unchanged for a ${status === 'merged' ? 'final' : 'portion'} (human_checkpoint ${humanCheckpoint})`, async () => {
+  const fixture = setupCodeReview({ status, row: { human_checkpoint: humanCheckpoint } });
+  try {
+    const { result } = await launchReview(fixture);
+    assert.equal(result.context.model, humanCheckpoint ? 'claude-opus-5-6' : 'claude-sonnet-5-6');
+    assert.equal(result.context.effort, humanCheckpoint ? 'high' : 'xhigh');
   } finally { cleanupFixture(fixture); }
 });
 

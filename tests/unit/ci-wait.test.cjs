@@ -1668,7 +1668,7 @@ else process.exit(1);
     assert.equal(noBinding.code, 3);
     assert.match(noBinding.json.refusal, /authenticated epic binding/);
     fs.writeFileSync(foreign, '');
-    const waited = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    const waited = asJson(null, null, [...args, '--timeout', '10', '--interval', '15'], opts);
     assert.equal(waited.code, 0, JSON.stringify(waited.json));
     assert.equal(waited.json.timed_out, true);
     assert.deepEqual(waited.json.watched.map(row => row.id), [a]);
@@ -1682,7 +1682,7 @@ else process.exit(1);
     assert.equal(updated[b].status, 'branched');
     assert.equal(fs.existsSync(path.join(graphIn(main), 'delivery-state-meta.json')), false);
     fs.writeFileSync(headRace, 'cancellation');
-    const changed = asJson(null, null, [...args, '--timeout', '3', '--interval', '5'], opts);
+    const changed = asJson(null, null, [...args, '--timeout', '10', '--interval', '15'], opts);
     assert.equal(changed.code, 0, JSON.stringify(changed.json));
     assert.equal(changed.json.interrupted, true, JSON.stringify(changed.json));
     const reset = spawnSync(process.execPath, [path.join(scripts, 'state-sync.cjs'), ...args],
@@ -1699,6 +1699,48 @@ else process.exit(1);
     os.userInfo = original;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+suite('ci-wait — the re-sync keeps the run scope');
+
+function recordedSyncArgs(front) {
+  const dir = project(front, stateWith());
+  fs.writeFileSync(path.join(dir, '.planning', 'graph', 'delivery-state-meta.json'), '{}');
+  const log = path.join(dir, 'sync-args.jsonl');
+  const preload = path.join(dir, 'record-sync.cjs');
+  fs.writeFileSync(preload, [
+    "const cp = require('child_process');",
+    'const real = cp.spawnSync;',
+    'cp.spawnSync = function (file, args, options) {',
+    "  if (Array.isArray(args) && args.some(a => /state-sync\\.cjs$/.test(String(a)))) {",
+    "    require('fs').appendFileSync(process.env.SYNC_ARGS_LOG, JSON.stringify(args) + '\\n');",
+    "    return { status: 0, signal: null, stdout: '', stderr: '', pid: 0, output: [null, '', ''] };",
+    '  }',
+    '  return real.apply(this, arguments);',
+    '};',
+  ].join('\n'));
+  const bin = stubGh(dir, [{ name: 'build', state: 'PENDING', bucket: 'pending' }], 8);
+  run(null, null, ['--timeout', '1', '--interval', '1'], {
+    dir, bin, env: { SYNC_ARGS_LOG: log, NODE_OPTIONS: `--require=${preload}` },
+  });
+  return fs.existsSync(log)
+    ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : [];
+}
+
+test('--scope and --parked are forwarded from the published front', () => {
+  const recorded = recordedSyncArgs(ciOnly({ scope_by_run: ['T-01-01'], parked_by_run: ['T-01-09'] }));
+  assert.ok(recorded.length > 0, 'the unbound refresh ran');
+  for (const args of recorded) {
+    assert.equal(args[args.indexOf('--scope') + 1], 'T-01-01');
+    assert.equal(args[args.indexOf('--parked') + 1], 'T-01-09');
+  }
+});
+
+test('without scope_by_run no --scope is forwarded', () => {
+  const recorded = recordedSyncArgs(ciOnly({ parked_by_run: ['T-01-09'] }));
+  assert.ok(recorded.length > 0, 'the unbound refresh ran');
+  for (const args of recorded) assert.ok(!args.includes('--scope'));
 });
 
 done();

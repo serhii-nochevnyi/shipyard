@@ -70,7 +70,7 @@ function fixture(jira = null, mode = 'report', pr = 52) {
     return [comments];
   } };
   const input = () => ({ phase: 52, phaseDirectory: f.phase, pr, worktree: f.root, graphDir: f.graphDir });
-  const seal = (result = raw(), round = 1, priorHead = null, priorFindings = [], scope = round === 1 ? 'full' : 'delta', extension) => {
+  const seal = (result = raw(), round = 1, priorHead = null, priorFindings = [], scope = round === 1 ? 'full' : 'delta', extension, slot) => {
     fs.writeFileSync(path.join(f.root, 'round.txt'), String(round));
     f.git(['add', 'round.txt']); f.git(['commit', '--quiet', '-m', 'round ' + round]);
     if (round > 1) {
@@ -84,8 +84,8 @@ function fixture(jira = null, mode = 'report', pr = 52) {
     if (planningRoot !== f.root) fs.cpSync(f.graphDir, path.join(planningRoot, '.planning/graph'), { recursive: true });
     const binding = target.phaseBinding({ graph: f.graph, state: f.state, phase: 52,
       repository: target.repositoryIdentity(f.root), branch, pr, head: live().headRefOid, base: f.base });
-    const request = f.input(binding, round, priorHead, raw(), extension);
-    Object.assign(request.result, core.normalizeResult(result, { round, scope, extension,
+    const request = f.input(binding, round, priorHead, raw(), extension, slot);
+    Object.assign(request.result, core.normalizeResult(result, { round, slot, scope, extension,
       priorFindings, readSource: file => fs.readFileSync(path.join(f.root, file), 'utf8') }));
     require('../fixtures/code-review/artifact-fixture.cjs').setOriginalReview(request, result, priorFindings);
     return artifact.sealJudgment(retainPlanningInput(f, request, planningRoot));
@@ -191,7 +191,7 @@ for (const jira of [null, 'PRJ-42']) {
       assert.equal(f.writes.length, 0);
       let prior = null;
       for (let round = 1; round <= 3; round++) {
-        f.seal(raw(), round, prior); prior = f.live().headRefOid;
+        f.seal(raw(true, [blocker]), round, prior); prior = f.live().headRefOid;
       }
       fs.writeFileSync(path.join(f.root, 'after.txt'), 'new head');
       f.git(['add', 'after.txt']); f.git(['commit', '--quiet', '-m', 'after cap']);
@@ -509,10 +509,31 @@ test('extended line shows the sealed value, not any record in the store', () => 
   } finally { f.cleanup(); }
 });
 
+test('the extension line and comment name the slot, not the lineage round', () => {
+  const f = fixture(null, 'hold');
+  try {
+    let prior = null;
+    [[1, [blocker]], [2, []], [2, [blocker]], [3, [blocker]]].forEach(([slot, findings], index) => {
+      f.seal(raw(true, findings), index + 1, prior, [], undefined, undefined, slot); prior = f.live().headRefOid;
+    });
+    f.seal(raw(true, [blocker]), 5, prior, [], 'delta', GRANT, 4);
+    flow.appendExtension({ repository: target.repositoryIdentity(f.root), repo: null, pr: 52, worktree: f.root,
+      mode: flow.resolveCodeReviewMode(f.input()) }, { head: f.live().headRefOid, base_commit: f.base,
+      operator: GRANT.operator, created_at: GRANT.at, reason: GRANT.reason });
+    const status = flow.status(f.input(), f.options);
+    assert.equal(status.round, 4); assert.equal(status.slot, 4);
+    flow.publish(f.input(), f.options);
+    assert.equal(f.writes[0].fields.description, BASE_NEEDS_FIX + '; ' + GRANT_LINE);
+    assert.equal(f.comments[0].body.split('\n')[2], GRANT_LINE);
+  } finally { f.cleanup(); }
+});
+
 test('extended line is absent for the limit and owed states, and the limit text is unchanged', () => {
   const f = fixture(null);
   try {
-    sealExtended(f);
+    let prior = null;
+    for (let round = 1; round <= 3; round++) { f.seal(raw(true, [blocker]), round, prior); prior = f.live().headRefOid; }
+    f.seal(raw(true, [blocker]), 4, prior, [], 'delta', GRANT);
     fs.writeFileSync(path.join(f.root, 'after.txt'), 'new head');
     f.git(['add', 'after.txt']); f.git(['commit', '--quiet', '-m', 'after round 4']);
     const limited = flow.status(f.input(), f.options);
@@ -728,9 +749,9 @@ function assertReaderRegistry(sources) {
   // @contract: ci-fix-context reads the rollup only to admit an exact-head, current red job for repair.
   const message = 're-audit the check-rollup readers (plan 52-11)';
   assert.deepEqual(sources.filter(([, source]) => importsCheckState(source))
-    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'epic-runtime.cjs', 'front.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
+    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'deliver-dispatch.cjs', 'epic-runtime.cjs', 'front.cjs', 'phase-repair.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
   assert.deepEqual(sources.filter(([, source]) => /['"]pr['"]\s*,\s*['"]checks['"]\s*,\s*String\(/.test(source))
-    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
+    .map(([file]) => file).sort(), ['ci-fix-context.cjs', 'ci-wait.cjs', 'deliver-dispatch.cjs', 'phase-repair.cjs', 'sentinel.cjs', 'state-sync.cjs'], message);
 }
 
 test('check rollup reader registry requires a new audit for any added reader', () => {

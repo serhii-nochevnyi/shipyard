@@ -124,9 +124,9 @@ test('a duplicated comment identity still refuses', () => {
   assert.equal(error && error.code, 'REPAIR_FEEDBACK_INVALID');
 });
 
-suite('the actionable set — a CodeRabbit reply to a review command needs no disposition');
+suite('the actionable set — a comment carrying a review-command marker is an ordinary comment');
 
-test('CodeRabbit command replies stay in the complete inventory but leave the actionable set', () => {
+test('a comment with a review-command marker keeps its place and needs a disposition', () => {
   const marker = '<!-- CodeRabbit review command invocation: v2:3c5dca0faa2ad81e562ee578b26e099bf09aac83d8976dd6bf834866011aaeca -->';
   const item = (id, kind, author, body) => ({ kind, id, body, body_sha256: 'x', author, author_id: null });
   const inventory = [
@@ -137,7 +137,7 @@ test('CodeRabbit command replies stay in the complete inventory but leave the ac
     item('thread-reply', 'thread-comment', 'coderabbitai', marker),
   ];
   const result = normalizedRepairFeedback({}, { inventory }, { history: [] }, {});
-  assert.deepEqual(result.inventory.map((entry) => entry.id), ['finding', 'spoof', 'thread-reply']);
+  assert.deepEqual(result.inventory.map((entry) => entry.id), ['ack-1', 'ack-2', 'finding', 'spoof', 'thread-reply']);
 });
 
 done();

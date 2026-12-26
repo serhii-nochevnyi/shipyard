@@ -51,10 +51,9 @@ function repairWorkContext(subject, history = null) {
 
 function claudeRepairFeedback(feedback) {
   if (!feedback || Array.isArray(feedback)) return feedback;
-  const { threads, bot_comments, current_reviews, reviews } = feedback;
+  const { threads, current_reviews, reviews } = feedback;
   return { pr: feedback.pr,
     threads,
-    ...(bot_comments ? { bot_comments } : {}),
     ...(current_reviews || reviews ? { current_reviews: current_reviews || reviews } : {}) };
 }
 

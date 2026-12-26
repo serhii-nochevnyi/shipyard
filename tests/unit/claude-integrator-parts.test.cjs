@@ -219,7 +219,7 @@ test('the diff size the integrator reads through git still reaches the measured-
     } finally { cleanupFixture(fixture); }
   }
   assert.deepEqual(selections.map(item => [item.selection.model, item.selection.effort]),
-    [['claude-sonnet-5-5', 'xhigh'], ['claude-opus-5-5', 'high']]);
+    [['claude-sonnet-5-6', 'xhigh'], ['claude-opus-5-6', 'high']]);
   assert.ok(Buffer.byteLength(selections[1].prompt) < 400000, 'the prompt still carries no diff');
 });
 

@@ -57,7 +57,8 @@ if (args[0] === 'pr' && args[1] === 'list') {
 } else if (args[0] === 'pr' && args[1] === 'view') {
   emit((fixture.view || {})[args[2]] || null);
 } else if (args[0] === 'pr' && args[1] === 'checks') {
-  emit([]);
+  if ((fixture.checksFail || []).includes(args[2])) { process.stderr.write('HTTP 502\\n'); process.exit(1); }
+  emit((fixture.checks || {})[args[2]] || []);
 } else if (args[0] === 'api') {
   const endpoint = args[1] || '';
   if (endpoint.endsWith('/branches')) emit((fixture.branches || []).join('\\n') + '\\n');
@@ -553,14 +554,13 @@ test('state-sync publishes current human approval evidence for review checkpoint
   ];
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
-    pipeline: { reviewer_bots: { 'acme/demo': ['review-helper*'] } },
     responses: { open: [approved], review: [approved], pullReviews: { 330: reviewRows } },
   });
   const result = run(f);
   assert.equal(result.status, 0, result.stderr);
   const row = state(f)[TICKET];
   assert.deepEqual(row.author, { login: 'pr-author' });
-  assert.deepEqual(row.reviewer_bots, ['review-helper*']);
+  assert.equal('reviewer_bots' in row, false);
   assert.deepEqual(row.approved_reviews, [{
     author: 'alice', state: 'APPROVED', commit_id: approved.headRefOid,
     submitted_at: '2026-09-02T00:00:00Z', user: { login: 'alice', type: 'User' },
@@ -574,7 +574,7 @@ test('state-sync publishes current human approval evidence for review checkpoint
       state: 'APPROVED', commit_id: approved.headRefOid,
       user: { login: 'review-helper[bot]', type: 'User' },
     }],
-  }), true, 'the state-sync bot configuration prevents a machine reviewer from clearing the gate');
+  }), true, 'an account whose login ends in [bot] cannot clear the gate');
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), {
     ...row,
     approved_reviews: [{
@@ -584,7 +584,7 @@ test('state-sync publishes current human approval evidence for review checkpoint
   }), true, 'the PR author cannot clear their own checkpoint');
   const projected = metadata(f).observation_projection.tickets[TICKET];
   assert.deepEqual(projected.author, row.author);
-  assert.deepEqual(projected.reviewer_bots, row.reviewer_bots);
+  assert.equal('reviewer_bots' in projected, false);
   assert.equal(projected.review_fresh, true);
   assert.deepEqual(projected.approved_reviews, row.approved_reviews);
   assert.equal(calls(f).filter((args) => args[0] === 'api' && /\/pulls\/330\/reviews$/.test(args[1])).length, 1,
@@ -605,7 +605,7 @@ test('unreadable approval history leaves a review checkpoint waiting for a perso
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), true);
 });
 
-test('an explicit empty bot list still recognizes built-ins and a current human', () => {
+test('a stale bot approval is dropped and a current person approval is fresh', () => {
   const approved = { ...pr(335, 'OPEN'), reviewDecision: 'APPROVED' };
   const reviewRows = [
     { user: { login: 'coderabbitai[bot]', type: 'Bot' }, state: 'APPROVED',
@@ -615,17 +615,16 @@ test('an explicit empty bot list still recognizes built-ins and a current human'
   ];
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
-    pipeline: { reviewer_bots: { 'acme/demo': [] } },
     responses: { open: [approved], review: [approved], pullReviews: { 335: reviewRows } },
   });
   assert.equal(run(f).status, 0);
   const row = state(f)[TICKET];
-  assert.deepEqual(row.reviewer_bots, []);
+  assert.equal('reviewer_bots' in row, false);
   assert.equal(row.review_fresh, true);
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), false);
 });
 
-test('stale built-in bot alone cannot use unreadable branch rules as a waiver', () => {
+test('a stale bot approval alone is never fresh and no branch rule is consulted', () => {
   const approved = { ...pr(336, 'OPEN'), reviewDecision: 'APPROVED' };
   const f = fixture({
     ticket: { human_checkpoint: true, checkpoint: 'review' },
@@ -638,8 +637,7 @@ test('stale built-in bot alone cannot use unreadable branch rules as a waiver', 
   const row = state(f)[TICKET];
   assert.equal(row.review_fresh, false);
   assert.equal(needsHuman(ticket({ human_checkpoint: true, checkpoint: 'review' }), row), true);
-  assert.ok(calls(f).some((args) => args[0] === 'api'
-    && args[1].startsWith('repos/acme/demo/rules/branches/')));
+  assert.ok(!calls(f).some((args) => args[0] === 'api' && /\/rules\/branches\//.test(args[1])));
 });
 
 test('a stale human verdict keeps the board aligned with the live guard', () => {
@@ -757,8 +755,86 @@ test('--full refreshes an omitted epic PR from its branch listing instead of his
   assert.ok(calls(f).some((args) => args[0] === 'pr' && args[1] === 'list' && args.includes('--head')
     && args[args.indexOf('--head') + 1] === EPIC));
   assert.deepEqual(state(f)[TICKET].epic_pr, {
-    number: 400, branch: EPIC, state: 'OPEN', base: 'main', landed: false,
+    number: 400, branch: EPIC, state: 'OPEN', base: 'main', landed: false, head: 'b'.repeat(40),
+    checks: { total: 0, failing: 0, pending: 0, none_reported: true, unavailable: false },
   });
+});
+
+function openEpicFixture(responses = {}) {
+  const epicPr = pr(400, 'OPEN', EPIC, 'main');
+  return fixture({
+    ledger: 305,
+    previousState: { [TICKET]: priorMergedRow(305) },
+    responses: {
+      all: [pr(305, 'MERGED')],
+      head: { [EPIC]: [epicPr] },
+      comparisons: { [`main...${EPIC}`]: 1 },
+      ...responses,
+    },
+  });
+}
+
+test('an open epic pull request records its failing checks and its head', () => {
+  const f = openEpicFixture({ checks: { 400: [
+    { name: 'build', state: 'FAILURE', bucket: 'fail' },
+    { name: 'lint', state: 'SUCCESS', bucket: 'pass' },
+  ] } });
+  const result = run(f, ['--full']);
+  assert.equal(result.status, 0, result.stderr);
+  const proof = state(f)[TICKET].epic_pr;
+  assert.deepEqual(proof.checks, { total: 2, failing: 1, pending: 0, none_reported: false, unavailable: false });
+  assert.equal(proof.head, 'b'.repeat(40));
+  assert.equal(calls(f).filter((args) => args[1] === 'checks' && args[2] === '400').length, 1);
+});
+
+test('an unreadable epic check list is unavailable, not green', () => {
+  const f = openEpicFixture({ checksFail: ['400'] });
+  const result = run(f, ['--full']);
+  assert.equal(result.status, 0, result.stderr);
+  const checks = state(f)[TICKET].epic_pr.checks;
+  assert.equal(checks.unavailable, true);
+  assert.equal(checks.none_reported, false);
+  assert.equal(checks.failing, 0);
+  assert.equal(typeof checks.note, 'string');
+  assert.ok(checks.note.length > 0);
+});
+
+test('a pdf-review check row is not part of the epic checks', () => {
+  const only = openEpicFixture({ checks: { 400: [{ name: 'pdf-review', state: 'FAILURE', bucket: 'fail' }] } });
+  assert.equal(run(only, ['--full']).status, 0);
+  assert.deepEqual(state(only)[TICKET].epic_pr.checks, { total: 0, failing: 0, pending: 0, none_reported: true, unavailable: false });
+  const both = openEpicFixture({ checks: { 400: [
+    { name: 'pdf-review', state: 'FAILURE', bucket: 'fail' },
+    { name: 'build', state: 'FAILURE', bucket: 'fail' },
+  ] } });
+  assert.equal(run(both, ['--full']).status, 0);
+  assert.deepEqual(state(both)[TICKET].epic_pr.checks, { total: 1, failing: 1, pending: 0, none_reported: false, unavailable: false });
+});
+
+test('the epic board entry carries the same checks', () => {
+  const f = openEpicFixture({ checks: { 400: [{ name: 'build', state: 'FAILURE', bucket: 'fail' }] } });
+  const captured = path.join(f.root, 'epics.json');
+  const preload = path.join(f.root, 'epics-preload.cjs');
+  const frontTarget = path.join(path.dirname(SCRIPT), 'front.cjs');
+  fs.writeFileSync(preload, `const fs=require('fs'),t=${JSON.stringify(frontTarget)},front=require(t);
+require.cache[require.resolve(t)].exports={...front,computeFront:(...a)=>{fs.writeFileSync(${JSON.stringify(captured)},JSON.stringify(a[2].epics));return front.computeFront(...a);}};`);
+  const result = run(f, ['--full'], { NODE_OPTIONS: '--require=' + preload });
+  assert.equal(result.status, 0, result.stderr);
+  const epics = Object.values(JSON.parse(fs.readFileSync(captured, 'utf8')));
+  assert.deepEqual(epics[0].checks, state(f)[TICKET].epic_pr.checks);
+  assert.equal(epics[0].checks.failing, 1);
+});
+
+test('a merged epic pull request is not asked for checks', () => {
+  const f = fixture({
+    ledger: 308,
+    responses: { all: [pr(308, 'MERGED'), pr(399, 'MERGED', EPIC, 'main')] },
+  });
+  assert.equal(run(f, ['--full']).status, 0);
+  assert.equal(calls(f).filter((args) => args[1] === 'checks' && args[2] === '399').length, 0);
+  const proof = state(f)[TICKET].epic_pr;
+  assert.equal('checks' in proof, false);
+  assert.equal('head' in proof, false);
 });
 
 test('re-derives a ticket while its epic PR is still open', () => {
@@ -1280,6 +1356,248 @@ test('a parent merged into main while the epic is not verified merged stays fail
       assert.equal(grand.base, EPIC, name);
       assert.equal(grand.epic_retired, undefined, name);
       assert.throws(() => grandBase(f), { code: 'BOARD_MISMATCH' }, name);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+suite('state-sync — --scope limits the published board to the run\'s tickets');
+
+const OUT = 'T-43-02';
+function scopeFixture() {
+  return fixture({ tickets: {
+    [TICKET]: ticket(),
+    [OUT]: ticket({ branch: 'ticket/T-43-02-other', title: 'other' }),
+  } });
+}
+function front(f) {
+  return JSON.parse(fs.readFileSync(path.join(f.graphDir, 'delivery-front.json'), 'utf8'));
+}
+function inAnyBucket(board, id) {
+  return JSON.stringify([board.actionable, board.waiting, board.parked]).includes(id);
+}
+
+test('without the flag both tickets are listed and no scope_by_run key is written', () => {
+  const f = scopeFixture();
+  try {
+    const result = run(f);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET, OUT]);
+    assert.ok(!('scope_by_run' in board));
+    assert.ok(!/outside this run:/.test(result.stdout));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a scope naming every ticket equals the unscoped front but for the scope list and stamps', () => {
+  const plain = scopeFixture();
+  const scoped = scopeFixture();
+  try {
+    assert.equal(run(plain).status, 0);
+    const result = run(scoped, ['--scope', `${TICKET},${OUT}`]);
+    assert.equal(result.status, 0, result.stderr);
+    const drop = ['scope_by_run', 'generated_at', 'observed_at', 'generation', 'dispatches_applied_at'];
+    const strip = (board) => Object.fromEntries(Object.entries(board).filter(([k]) => !drop.includes(k)));
+    assert.deepEqual(strip(front(scoped)), strip(front(plain)));
+    assert.deepEqual(front(scoped).scope_by_run, [TICKET, OUT]);
+  } finally {
+    fs.rmSync(plain.root, { recursive: true, force: true });
+    fs.rmSync(scoped.root, { recursive: true, force: true });
+  }
+});
+
+test('a scope of one ticket keeps the other out of every bucket but not out of the state', () => {
+  const f = scopeFixture();
+  try {
+    const result = run(f, ['--scope', TICKET]);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET]);
+    assert.equal(board.actionable_count, 1);
+    assert.ok(!inAnyBucket(board, OUT));
+    assert.deepEqual(board.scope_by_run, [TICKET]);
+    assert.deepEqual(Object.keys(state(f)).sort(), [TICKET, OUT]);
+    const lines = result.stdout.split('\n');
+    const outside = lines.indexOf(`outside this run: ${OUT}`);
+    assert.ok(outside >= 0, result.stdout);
+    assert.ok(outside < lines.findIndex(l => l.startsWith('front:')));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('the mirror scope publishes the mirror board', () => {
+  const f = scopeFixture();
+  try {
+    assert.equal(run(f, ['--scope', OUT]).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [OUT]);
+    assert.ok(!inAnyBucket(board, TICKET));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a merged in-scope ticket leaves the other ticket outside and listed', () => {
+  const f = fixture({
+    tickets: { [TICKET]: ticket(), [OUT]: ticket({ branch: 'ticket/T-43-02-other', title: 'other' }) },
+    ledger: 301,
+    previousState: { [TICKET]: priorMergedRow(301) },
+  });
+  try {
+    const result = run(f, ['--scope', TICKET]);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.equal(board.actionable_count, 0);
+    assert.ok(!inAnyBucket(board, OUT));
+    assert.match(result.stdout, new RegExp(`outside this run: ${OUT}`));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a bad scope is refused before anything is written', () => {
+  const cases = {
+    unknown: { args: ['--scope', 'T-43-99'], env: {}, text: /T-43-99/ },
+    empty: { args: ['--scope', ''], env: {}, text: /--scope/ },
+    binding: { args: ['--scope', TICKET, '--epic-binding', '{}'], env: {}, text: /--scope/ },
+    inherited: { args: ['--scope', TICKET], env: { SHIPYARD_EPIC_BINDING: '{}' }, text: /--scope/ },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const f = scopeFixture();
+    try {
+      const result = run(f, c.args, c.env);
+      assert.equal(result.status, 1, name);
+      assert.match(result.stderr, c.text, name);
+      assert.match(result.stderr, /--scope/, name);
+      assert.ok(!fs.existsSync(path.join(f.graphDir, 'delivery-front.json')), name);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('the scope is per call: a later call without the flag restores the full board', () => {
+  const f = scopeFixture();
+  try {
+    assert.equal(run(f, ['--scope', TICKET]).status, 0);
+    assert.equal(run(f).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.execute, [TICKET, OUT]);
+    assert.ok(!('scope_by_run' in board));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+suite('state-sync - --scope keeps the repair of a held shared failure');
+
+function repairScopeFixture(withCauses = true) {
+  const mk = (n, extra = {}) => ticket({ branch: `ticket/T-43-0${n}-x`, title: `t${n}`, ...extra });
+  const f = fixture({ tickets: {
+    'T-43-01': mk(1), 'T-43-02': mk(2), 'T-43-03': mk(3, { depends_on: ['T-43-04'] }),
+    'T-43-04': mk(4), 'T-43-05': mk(5),
+  } });
+  if (withCauses) {
+    const head = 'd'.repeat(40);
+    const at = '2026-01-01T00:00:00.000Z';
+    fs.writeFileSync(path.join(f.graphDir, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+      '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { 'T-43-01': { head, at }, 'T-43-02': { head, at } },
+        repair: { attempts: 0, tickets: ['T-43-03'] } },
+    } }));
+  }
+  return f;
+}
+
+test('a listed ticket with a recorded cause brings its repair and that repair\'s dependencies', () => {
+  const f = repairScopeFixture();
+  try {
+    const result = run(f, ['--scope', 'T-43-01']);
+    assert.equal(result.status, 0, result.stderr);
+    const board = front(f);
+    assert.deepEqual(board.scope_by_run, ['T-43-01', 'T-43-03', 'T-43-04']);
+    assert.ok(board.actionable.execute.includes('T-43-04'));
+    assert.ok(!inAnyBucket(board, 'T-43-02'));
+    assert.ok(!inAnyBucket(board, 'T-43-05'));
+    assert.match(result.stdout, /outside this run: T-43-02, T-43-05/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('without the flag, a parked repair or no cause record the scope is the list as given', () => {
+  const plain = repairScopeFixture();
+  const parked = repairScopeFixture();
+  const none = repairScopeFixture(false);
+  try {
+    assert.equal(run(plain).status, 0);
+    assert.ok(!('scope_by_run' in front(plain)));
+    assert.equal(run(parked, ['--scope', 'T-43-01', '--parked', 'T-43-03']).status, 0);
+    assert.deepEqual(front(parked).scope_by_run, ['T-43-01']);
+    assert.equal(run(none, ['--scope', 'T-43-01']).status, 0);
+    assert.deepEqual(front(none).scope_by_run, ['T-43-01']);
+  } finally {
+    for (const f of [plain, parked, none]) fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+suite('state-sync - the published board holds a shared failure behind its repair');
+
+const REPAIR = 'T-43-02';
+const REPAIR_BRANCH = 'ticket/T-43-02-repair';
+function heldFixture(withRecord, extra = {}) {
+  const repairPr = pr(302, 'OPEN', REPAIR_BRANCH);
+  const f = fixture({
+    tickets: { [TICKET]: ticket(), [REPAIR]: ticket({ branch: REPAIR_BRANCH, title: 'repair' }) },
+    responses: {
+      open: [pr(301, 'OPEN'), repairPr], all: [pr(301, 'OPEN'), repairPr],
+      branches: ['main', EPIC, BRANCH, REPAIR_BRANCH],
+      checks: {
+        301: [{ name: 'build', state: 'FAILURE', bucket: 'fail' }],
+        302: [{ name: 'build', state: 'PENDING', bucket: 'pending' }],
+      },
+      ...extra,
+    },
+  });
+  if (withRecord) {
+    const head = 'b'.repeat(40);
+    fs.writeFileSync(path.join(f.graphDir, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+      '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { [TICKET]: { head, at: '2026-01-01T00:00:00.000Z' } },
+        repair: { attempts: 0, tickets: [REPAIR] } } } }));
+  }
+  return f;
+}
+function cleanEnv(f, extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/^(?:SHIPYARD_|GSD_|CLAUDE_|CODEX_)/.test(key)) delete env[key];
+  return { ...env, HOME: path.join(f.root, 'home'), ...extra };
+}
+function cliFront(f, script, args) {
+  const r = spawnSync(process.execPath, [script, ...args], { cwd: f.root, encoding: 'utf8', env: cleanEnv(f) });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test('the published file, front.cjs and ci-wait agree on a held red ticket', () => {
+  const f = heldFixture(true);
+  try {
+    assert.equal(run(f).status, 0);
+    const board = front(f);
+    assert.deepEqual(board.actionable.fix, []);
+    assert.ok(board.waiting.parent.includes(TICKET));
+    assert.equal(board.parent_of[TICKET], REPAIR);
+    assert.equal(board.actionable_count, 0);
+    const FRONT = path.join(path.dirname(SCRIPT), 'front.cjs');
+    const live = cliFront(f, FRONT, ['--json']);
+    assert.deepEqual(live.waiting.parent, board.waiting.parent);
+    assert.equal(live.parent_of[TICKET], REPAIR);
+    assert.equal(run(f, ['--scope', TICKET]).status, 0);
+    assert.deepEqual(front(f).scope_by_run, [TICKET, REPAIR]);
+    assert.deepEqual(cliFront(f, FRONT, ['--json', '--scope', TICKET]).scope_by_run, [TICKET, REPAIR]);
+    assert.equal(run(f).status, 0);
+    const wait = spawnSync(process.execPath, [path.join(path.dirname(SCRIPT), 'ci-wait.cjs'), '--json', '--timeout', '2', '--interval', '1'], {
+      cwd: f.root, encoding: 'utf8', env: cleanEnv(f, { PATH: f.bin + path.delimiter + process.env.PATH,
+        STATE_SYNC_GH_FIXTURE: f.responseFile, STATE_SYNC_GH_CALLS: f.callsFile }) });
+    assert.equal(wait.status, 0, wait.stdout + wait.stderr);
+    assert.ok(JSON.stringify(JSON.parse(wait.stdout).watched).includes('302'));
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('without a record, or with the repair parked, the red ticket stays under fix', () => {
+  for (const [record, args] of [[false, []], [true, ['--parked', REPAIR]]]) {
+    const f = heldFixture(record);
+    try {
+      assert.equal(run(f, args).status, 0);
+      assert.deepEqual(front(f).actionable.fix, [TICKET]);
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   }
 });

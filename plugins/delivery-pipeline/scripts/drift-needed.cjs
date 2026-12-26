@@ -324,38 +324,11 @@ let planTimeSource = null;
 const planIso = new Date(planTs * 1000).toISOString();
 const ageDays = Math.round(((Date.now() / 1000) - planTs) / 864) / 100;
 
-// A glob metacharacter makes a `files_modified` entry's OWN directory
-// ambiguous (`src/**/foo.ts`'s dirname is the glob-laden `src/**`, not a real
-// path), and passing that through to `git log -- <path>` mis-measures drift
-// against whatever git's own (version-dependent) pathspec glob rules happen to
-// do with it (Copilot review on PR #48). `scope-gate.cjs`, `validate-graph.cjs`
-// and `base-merge.cjs` already answer "where does this declaration's ownership
-// end" the same way — cut at the first wildcard character — so this reuses
-// that cut rather than trusting git to interpret the glob itself. ADR-004 D1
-// wants ONE such matcher; until that module exists, this is the same rule
-// duplicated a fourth time, not a fifth DIFFERENT one.
 function globPrefix(g) {
   const i = g.search(/[*?[]/);
   return i === -1 ? g : g.slice(0, i);
 }
 
-// ── what the base has taken since ───────────────────────────────────────────
-// The scope is the DIRECTORIES `files_modified` names, not the files: what a
-// drift check is actually looking for is a sibling reorganizing the area the
-// ticket is about, which usually lands in a neighbouring file. The exception is
-// a file at the repository root, whose directory IS the repository — measuring
-// that would report every commit anywhere as drift and the ticket would never be
-// fresh, so a root-level declaration is measured as itself.
-//
-// A ROOT-LEVEL glob (`*.ts`, `**`, validate-graph.cjs already accepts these as
-// declarations) is the one shape `globPrefix` cannot turn into a directory: the
-// cut lands at index 0, so the prefix is `''`. Earlier this fell back to
-// pushing the raw glob itself into `scan_paths`, right back into the git-log
-// pathspec this whole rule exists to keep glob-free (Copilot review on PR #48,
-// round 3 — the case this file's own scanPaths comment had not yet named).
-// There is no directory narrower than "the repository" to express that
-// declaration's scope, so it is not a per-file entry at all: it makes the
-// WHOLE SCAN unrestricted, same as the ticket declaring no files.
 function scanPaths(files) {
   const out = new Set();
   for (const f of files || []) {
@@ -439,14 +412,6 @@ const scope = paths.length
     ? 'the whole repository (a declared file resolves to a root-level glob)'
     : 'the whole repository (the ticket declares no files)');
 
-// `-nLOG_CAP` bounds how much history `git log` walks; hitting that cap means
-// there may be MORE first-parent commits in the `--since` window than were
-// read, and any of the unread ones could be the sibling that touched the
-// scanned paths (Copilot review on PR #48). Nothing was found in what WAS
-// read, but "nothing found in a truncated read" is not "nothing landed" —
-// unknown is not clean, so a hit at the cap answers `needed` rather than
-// `fresh`. Checked only when nothing already forced `needed: true` above;
-// a real move found within the cap is still reported as itself.
 if (movedAt === null && records.length >= LOG_CAP) {
   answer({
     needed: true,

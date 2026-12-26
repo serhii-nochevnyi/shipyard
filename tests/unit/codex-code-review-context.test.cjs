@@ -24,6 +24,7 @@ const scripts = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts
 const context = require(path.join(scripts, 'codex-code-review-context.cjs'));
 const artifact = require(path.join(scripts, 'role-artifact.cjs'));
 const target = require(path.join(scripts, 'architecture-target.cjs'));
+const core = require(path.join(scripts, 'code-review-core.cjs'));
 const policy = require(path.join(scripts, 'model-policy.cjs'));
 const packets = require(path.join(scripts, 'context-packet.cjs'));
 const partitions = require(path.join(scripts, 'codex-arch-review-context.cjs'));
@@ -33,7 +34,8 @@ const admissions = new WeakMap();
 const pinNames = ['codex-code-review-context.cjs', 'codex-delivery-host.cjs', 'codex-runtime-host.cjs',
   'codex-arch-review-context.cjs', 'claude-role-host.cjs', 'code-review-core.cjs', 'role-artifact.cjs',
   'conveyor-scratch.cjs', 'dispatch-record.cjs', 'architecture-target.cjs', 'development-artifacts.cjs',
-  'context-packet.cjs', 'lock.cjs', 'model-policy.cjs', 'model-policy-internal.cjs', 'frontmatter.cjs'];
+  'context-packet.cjs', 'lock.cjs', 'model-policy.cjs', 'model-policy-internal.cjs', 'frontmatter.cjs', 'adr-ingest.cjs'];
+const ADR_PATH = '.planning/architecture/ADR-014-host-bound-review.md';
 
 function fixture(label = 'plain', sameRoot = false) {
   const f = archFixture();
@@ -47,6 +49,9 @@ function fixture(label = 'plain', sameRoot = false) {
   row.files = ['src/reviewed.txt'];
   write(project, '.planning/graph/tickets.json', JSON.stringify(graph));
   write(project, 'src/reviewed.txt', Array.from({ length: 120 }, (_, i) => 'const value' + i + ' = ' + i + ';').join('\n') + '\n');
+  const merged = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-state.json')));
+  for (const entry of Object.values(merged)) entry.status = 'merged';
+  write(project, '.planning/graph/delivery-state.json', JSON.stringify(merged));
   git(project, ['add', '.']); git(project, ['commit', '-m', 'phase graph and reviewed source']);
   let root = project;
   if (sameRoot) git(root, ['switch', '-c', row.epic]);
@@ -64,6 +69,19 @@ function fixture(label = 'plain', sameRoot = false) {
     prepare(extra = {}, launch = {}) { return context.prepare(scope(), { role: 'code-review', context: {}, signals: {}, ...launch },
       { ...options, inflightDispatchId: crypto.randomUUID(), ...extra }); },
     commit(change) { change(); git(root, ['add', 'src/reviewed.txt']); git(root, ['commit', '-m', 'fix reviewed source']); pr.headRefOid = git(root, ['rev-parse', 'HEAD']); },
+    setStatuses(statuses) {
+      for (const [id, status] of Object.entries(statuses)) {
+        if (!graph.tickets[id]) {
+          const plan = `.planning/phases/38-codex-arch-review/38-0${id.slice(-1)}-PLAN.md`;
+          graph.tickets[id] = { ...row, branch: `ticket/${id}`, plan };
+          write(project, plan, fs.readFileSync(path.join(project, row.plan)));
+          state[id] = { pr: 300 + Number(id.slice(-1)) };
+        }
+        if (status === undefined) delete state[id].status; else state[id].status = status;
+      }
+      write(project, '.planning/graph/tickets.json', JSON.stringify(graph));
+      write(project, '.planning/graph/delivery-state.json', JSON.stringify(state));
+    },
     cleanup() { fs.rmSync(parent, { recursive: true, force: true }); } };
 }
 
@@ -172,13 +190,13 @@ for (const launch of [{ role: 'arch-review' }, { context: { prompt: 'injected' }
   const f = fixture(); try { assert.throws(() => f.prepare({}, launch)); } finally { f.cleanup(); }
 });
 
-test('signals derive from every graph row and never route on contested or window pressure', () => {
+test('signals derive from every graph row and a row critical flag is ignored and never route on contested or window pressure', () => {
   const f = fixture();
   try {
     f.graph.tickets['T-38-02'] = { ...f.row, critical: true, human_checkpoint: 'merge' };
     write(f.project, '.planning/graph/tickets.json', JSON.stringify(f.graph));
     const v = f.prepare();
-    assert.equal(v.launch.signals.critical, true); assert.equal(v.launch.signals.checkpoint, true);
+    assert.equal(v.launch.signals.critical, false); assert.equal(v.launch.signals.checkpoint, true);
     assert.deepEqual(Object.keys(v.launch.signals).sort(), ['checkpoint', 'critical', 'inputTokens', 'risk']);
     assert.equal(policy.resolveDispatch({ runtime: 'codex', role: 'code-review', signals: v.launch.signals }).effort, 'xhigh');
   } finally { f.cleanup(); }
@@ -207,6 +225,68 @@ test('product diff excludes development artifacts while complete plans stay in t
     assert.ok(packet.plan_acceptance[0].acceptance.length);
     assert.equal(packet.plan_acceptance[0].content, undefined);
   } finally { f.cleanup(); }
+});
+
+test('the packet carries the named ADR text and the same ADR keys as the Claude host', () => {
+  const f = fixture();
+  try {
+    const v = f.prepare(), role = v.prepared.packet.role_context;
+    assert.deepEqual(role.adr_refs.map(ref => ref.id), ['ADR-014']);
+    assert.deepEqual(role.adr_excluded, []);
+    assert.deepEqual(role.adr_unresolved, []);
+    assert.deepEqual(role.adr_labels, { 'ADR-014': [] });
+    assert.equal(v.prepared.packet.required_refs.find(ref => ref.path === ADR_PATH).content,
+      fs.readFileSync(path.join(f.project, ADR_PATH), 'utf8'));
+    const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8');
+    const claude = require(path.join(scripts, 'claude-role-host.cjs')).codeReviewArchitecture(f.project, [{ content: plan }]);
+    assert.deepEqual([role.adr_refs, role.adr_excluded, role.adr_unresolved, role.adr_labels],
+      [claude.refs, claude.excluded, claude.unresolved, claude.labels]);
+  } finally { f.cleanup(); }
+});
+
+test('ADR labels, unresolved ids and superseded records follow the shared function', () => {
+  const f = fixture();
+  try {
+    write(f.project, ADR_PATH, '# ADR-014: Host-bound review\nStatus: accepted\n\n## Decision\n- R-1 First\n- R-2 Second\n');
+    const plan = path.join(f.project, f.row.plan);
+    fs.appendFileSync(plan, '\nSee ADR-999.\n');
+    let role = f.prepare().prepared.packet.role_context;
+    assert.deepEqual(role.adr_labels['ADR-014'], ['R-1', 'R-2']);
+    assert.deepEqual(role.adr_unresolved, ['ADR-999']);
+    write(f.project, ADR_PATH, '# ADR-014: Host-bound review\nStatus: superseded\n');
+    const v = f.prepare();
+    role = v.prepared.packet.role_context;
+    assert.ok(role.adr_excluded.some(item => item.id === 'ADR-014'));
+    assert.equal(v.prepared.packet.required_refs.some(ref => ref.path === ADR_PATH), false);
+  } finally { f.cleanup(); }
+});
+
+test('a missing or empty architecture corpus refuses the review', () => {
+  const f = fixture();
+  try {
+    const dir = path.join(f.project, '.planning/architecture');
+    fs.rmSync(dir, { recursive: true });
+    assert.throws(() => f.prepare(), /architecture corpus is unavailable/);
+    fs.mkdirSync(dir);
+    assert.throws(() => f.prepare(), /architecture corpus has no Markdown records/);
+  } finally { f.cleanup(); }
+});
+
+test('an ADR file changed while collecting refuses with STALE_CONTEXT', () => {
+  const f = fixture();
+  const original = fs.realpathSync;
+  let armed = false;
+  try {
+    fs.realpathSync = function (file, ...rest) {
+      if (armed && String(file).endsWith('references/code-review.md')) {
+        armed = false;
+        fs.appendFileSync(path.join(f.project, ADR_PATH), 'changed\n');
+      }
+      return original.call(this, file, ...rest);
+    };
+    armed = true;
+    assert.throws(() => f.prepare(), { code: 'STALE_CONTEXT' });
+  } finally { fs.realpathSync = original; f.cleanup(); }
 });
 
 for (const [label, mutate] of [
@@ -246,7 +326,7 @@ test('rounds two and three admit their exact sealed archives and fourth refuses 
   const f = fixture();
   try {
     for (let n = 1; n <= 3; n++) {
-      const r = review(f, raw => { raw.findings = [warning()]; raw.ticket_set = reverseReviewKeys(raw.ticket_set); });
+      const r = review(f, raw => { spendRound(n)(raw); raw.ticket_set = reverseReviewKeys(raw.ticket_set); });
       assert.equal(r.result.result.review_round, n); assert.equal(r.result.result.review_scope, n === 1 ? 'full' : 'delta');
       assert.equal(artifact.authenticatedArchivePins(f.root).length, 3 * n);
       if (n < 3) f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
@@ -281,10 +361,17 @@ function grantExtension(f, overrides) {
   return { operator: record.operator, at: record.created_at, reason: record.reason };
 }
 
+function spendRound(round) {
+  return raw => {
+    raw.findings = round === 1 ? [blocker()] : [];
+    raw.dispositions = round === 1 ? [] : [{ ref: 'P-01', disposition: 'unresolved', justification: 'The failure still reproduces.' }];
+  };
+}
+
 function sealThreeRounds(f) {
   for (let n = 1; n <= 3; n++) {
     if (n > 1) f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
-    const r = review(f);
+    const r = review(f, spendRound(n));
     const manifest = JSON.parse(fs.readFileSync(r.result.artifact.ref));
     for (const value of [r.value.prepared.packet.role_context, r.result.result, manifest]) assert.equal(Object.hasOwn(value, 'review_extension'), false);
   }
@@ -297,7 +384,7 @@ test('code-review extended round seals the operator record for rounds 4 and 5 an
     for (const [round, operator] of [[4, 'Ada'], [5, 'Grace']]) {
       f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
       const extension = grantExtension(f, { operator, reason: `pass ${round}` });
-      const r = review(f);
+      const r = review(f, spendRound(round));
       assert.equal(r.value.prepared.packet.role_context.review_round, round);
       assert.deepEqual(r.value.prepared.packet.role_context.review_extension, extension);
       assert.deepEqual(r.result.result.review_extension, extension);
@@ -322,7 +409,7 @@ test('code-review extended round refuses a reviewer-supplied review_extension, n
     f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
     const extension = grantExtension(f);
     for (const value of [...supplied, extension]) refuse(value);
-    assert.deepEqual(review(f).result.result.review_extension, extension);
+    assert.deepEqual(review(f, spendRound(4)).result.result.review_extension, extension);
   } finally { f.cleanup(); }
 });
 
@@ -343,11 +430,122 @@ test('code-review extended round pins that a record removed after prepare makes 
     f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
     grantExtension(f);
     const store = path.join(home, '.local/state/shipyard/code-review-publications');
-    assert.throws(() => review(f, () => {
+    assert.throws(() => review(f, raw => {
+      spendRound(4)(raw);
       for (const dir of fs.readdirSync(store)) fs.rmSync(path.join(store, dir, `${f.pr.number}.extensions.json`));
     }), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
     assert.equal(artifact.authenticatedArchivePins(f.root).length, 9);
   } finally { f.cleanup(); }
+});
+
+const sealedSlot = r => [r.value.prepared.round.slot, r.value.prepared.packet.role_context.review_slot,
+  r.result.result.review_slot, JSON.parse(fs.readFileSync(r.result.artifact.ref)).review_slot];
+const extensionKeys = r => [r.value.prepared.packet.role_context, r.result.result, JSON.parse(fs.readFileSync(r.result.artifact.ref))]
+  .filter(value => Object.hasOwn(value, 'review_extension'));
+const extensionStore = () => path.join(home, '.local/state/shipyard/code-review-publications');
+const corruptExtensions = f => {
+  for (const dir of fs.readdirSync(extensionStore()))
+    fs.writeFileSync(path.join(extensionStore(), dir, `${f.pr.number}.extensions.json`), '{');
+};
+
+test('REQ-239 a review of a fully merged ticket set is a final and seals slot one', () => {
+  const f = fixture();
+  try {
+    f.setStatuses({ 'T-38-02': 'merged' });
+    const r = review(f);
+    assert.deepEqual(sealedSlot(r), [1, 1, 1, 1]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-239 a final takes the spent needs-fix rounds plus one as its slot, and three passes spend none', () => {
+  const f = fixture();
+  try {
+    sealThreeRounds(f);
+    f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
+    const extension = grantExtension(f);
+    const fourth = review(f, spendRound(4));
+    assert.deepEqual(sealedSlot(fourth), [4, 4, 4, 4]);
+    assert.deepEqual(fourth.result.result.review_extension, extension);
+  } finally { f.cleanup(); }
+  const g = fixture();
+  try {
+    for (let n = 1; n <= 3; n++) {
+      if (n > 1) g.commit(() => fs.appendFileSync(path.join(g.root, 'src/reviewed.txt'), '\n'));
+      assert.equal(review(g).result.result.verdict, 'pass');
+    }
+    g.commit(() => fs.appendFileSync(path.join(g.root, 'src/reviewed.txt'), '\n'));
+    const next = review(g);
+    assert.equal(next.value.prepared.round.round, 4);
+    assert.deepEqual(sealedSlot(next), [1, 1, 1, 1]);
+  } finally { g.cleanup(); }
+});
+
+for (const [name, statuses] of [
+  ['the only ticket open', { 'T-38-01': 'open' }],
+  ['one of two tickets open', { 'T-38-02': 'open' }],
+  ['one of two tickets without evidence status', { 'T-38-02': undefined }],
+  ['the only ticket without evidence status', { 'T-38-01': undefined }],
+]) test('REQ-238 a review with ' + name + ' is a portion that seals no slot and no extension', () => {
+  const f = fixture();
+  try {
+    f.setStatuses(statuses);
+    const r = review(f);
+    assert.deepEqual(sealedSlot(r), [null, null, null, null]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-238 a portion after three sealed needs-fix finals reads no extension record and seals no slot', () => {
+  const f = fixture();
+  try {
+    sealThreeRounds(f);
+    f.commit(() => fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), '\n'));
+    grantExtension(f);
+    corruptExtensions(f);
+    assert.throws(() => f.prepare(), error => error.code !== 'CODE_REVIEW_ROUND_LIMIT');
+    f.setStatuses({ 'T-38-01': 'open' });
+    const r = review(f, spendRound(4));
+    assert.equal(r.value.prepared.round.round, 4);
+    assert.deepEqual(sealedSlot(r), [null, null, null, null]);
+    assert.deepEqual(extensionKeys(r), []);
+  } finally { f.cleanup(); }
+});
+
+test('REQ-238 roundLookup is asked for a portion exactly when the ticket set is not fully merged', () => {
+  const f = fixture();
+  const original = core.roundLookup, seen = [];
+  core.roundLookup = options => { seen.push(options.portion); return original(options); };
+  try {
+    f.prepare();
+    f.setStatuses({ 'T-38-02': 'merged' });
+    f.prepare();
+    f.setStatuses({ 'T-38-02': 'pr-open' });
+    f.prepare();
+    f.setStatuses({ 'T-38-02': undefined });
+    f.prepare();
+    f.setStatuses({ 'T-38-01': 'open', 'T-38-02': 'merged' });
+    f.prepare();
+    assert.deepEqual(seen, [false, false, true, true, true]);
+  } finally { core.roundLookup = original; f.cleanup(); }
+});
+
+test('REQ-240 a lookup that returns limit is refused with the core message for every reason, final or portion', () => {
+  const f = fixture();
+  const original = core.roundLookup, seen = [];
+  try {
+    for (const [portion, statuses] of [[false, {}], [true, { 'T-38-02': 'open' }]]) {
+      f.setStatuses(statuses);
+      for (const [reason, limit] of [['spent', 3], ['spent', 4], ['spent', 5], ['no-record', 3], ['no-delta', 4],
+        ['ceiling', 5], ['incomplete', 3], ['portions', 3], ['lineage', 3]]) {
+        const round = { round: null, state: 'limit', rounds_used: 0, limit, reason };
+        core.roundLookup = options => { seen.push(options.portion); return { countable: [], extension: null, slot: null, spent: 0, ...round }; };
+        assert.throws(() => f.prepare(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT'
+          && error.message === 'codex-code-review-context: ' + core.limitMessage(round));
+        assert.equal(seen.pop(), portion);
+      }
+    }
+  } finally { core.roundLookup = original; f.cleanup(); }
 });
 
 function reverseReviewKeys(value) {
@@ -680,7 +878,7 @@ test('aggregate Codex review stays within the launch bound with a large unrelate
     const packet = packets.decodeUniqueContent(JSON.parse(encoded));
     const legacy = packets.buildContextPacket({ root: f.project, role: 'code-review', subject: f.scope().ticket,
       sourceRevision: f.pr.headRefOid, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
-      scope: packet.immutable_scope, requiredRefs: [f.row.plan], roleContext: packet.role_context,
+      scope: packet.immutable_scope, requiredRefs: [f.row.plan, ADR_PATH], roleContext: packet.role_context,
       tokenCeiling: packet.accounting.soft_ceiling });
     assert.equal(legacy.backlog.selected.length, count);
     assert.ok(Buffer.byteLength(JSON.stringify(packets.encodeUniqueContent(legacy))) > partitions.INPUT_MAX_BYTES);
@@ -700,9 +898,12 @@ test('aggregate Codex review stays within the launch bound with a large unrelate
     const base = git(f.root, ['rev-parse', 'refs/remotes/origin/main']);
     const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8');
     assert.equal(packet.source_revision, head);
-    assert.deepEqual(packet.logical_source_obligations, [{ path: f.row.plan, source_revision: head,
-      sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' }]);
-    assert.equal(packet.required_refs[0].content, plan);
+    const adr = fs.readFileSync(path.join(f.project, ADR_PATH), 'utf8');
+    assert.deepEqual(packet.logical_source_obligations.map(item => item.path).sort(), [f.row.plan, ADR_PATH].sort());
+    assert.deepEqual(packet.logical_source_obligations.find(item => item.path === f.row.plan), { path: f.row.plan, source_revision: head,
+      sha256: hash(plan), bytes: Buffer.byteLength(plan), mandatory: true, purpose: 'required reference', provenance: 'requiredRefs' });
+    assert.equal(packet.required_refs.find(ref => ref.path === f.row.plan).content, plan);
+    assert.equal(packet.required_refs.find(ref => ref.path === ADR_PATH).content, adr);
     assert.equal(packet.role_context.plan_acceptance[0].path, f.row.plan);
     assert.deepEqual(packet.role_context.ticket_set.map(({ id }) => id), Object.keys(f.graph.tickets));
     assert.equal(packet.role_context.focused.ticket_set_digest, value.prepared.binding.membership);
@@ -947,7 +1148,7 @@ for (const incomplete of [false, true])
       assert.equal(prior[0].verdict, incomplete ? 'incomplete' : 'pass');
       assert.equal(f.lookup().artifact_digest, r.result.artifact.digest);
       const status = f.status(), flow = require(path.join(scripts, 'phase-code-review.cjs'));
-      assert.equal(status.rounds_used, incomplete ? 0 : 1);
+      assert.equal(status.rounds_used, 0);
       assert.equal(flow.evaluateGate(status).ok, !incomplete);
       if (incomplete) {
         assert.equal(status.state, 'owed'); assert.equal(status.retry, true);
@@ -1200,7 +1401,7 @@ for(const baselineComplete of [false,true])test('coverage incomplete retry '+bas
   const pins=r5archive(f),history=f.prior(),before=f.status();
   const incomplete=history.find(p=>p.artifact_digest===failed.result.artifact.digest);
   assert.equal(incomplete.review_completeness,'incomplete');assert.equal(incomplete.blocking_count,1);
-  assert.equal(before.state,'owed');assert.equal(before.rounds_used,baselineComplete?1:0);assert.equal(before.retry,true);
+  assert.equal(before.state,'owed');assert.equal(before.rounds_used,0);assert.equal(before.retry,true);
   assert.equal(f.gate().ok,false);
   assert.deepEqual(require(path.join(scripts,'phase-code-review.cjs')).fixTickets(f.input(),{defaultBranch:'main',stderr:{write(){}}}),[]);
   const codex=f.prepare().prepared,claude=f.pureClaude();
@@ -1210,7 +1411,7 @@ for(const baselineComplete of [false,true])test('coverage incomplete retry '+bas
   if(!baselineComplete)assert.deepEqual(codex.packet.role_context.change_metadata.changes.flatMap(change=>change.paths),['src/reviewed.txt']);
   const retry=review(f);
   assert.equal(f.current().verdict,'pass');assert.equal(f.current().blocking_count,0);assert.equal(f.gate().ok,true);
-  assert.equal(f.status().rounds_used,baselineComplete?2:1);
+  assert.equal(f.status().rounds_used,0);
   assert.equal(f.prior().find(p=>p.artifact_digest===failed.result.artifact.digest).blocking_count,1);
   r5archiveUnchanged(f,pins);
  }finally{f.cleanup();}
@@ -1238,7 +1439,7 @@ test('coverage integration base rewind',()=>{
   git(f.root,['update-ref','refs/heads/main',A]);git(f.root,['update-ref','refs/remotes/origin/main',A]);f.pr.baseRefOid=A;
   assert.equal(git(f.root,['rev-parse','HEAD']),H);
   const prior=f.prior();assert.equal(prior.length,1);assert.equal(prior[0].base_commit,B);assert.equal(prior[0].artifact_digest,first.result.artifact.digest);
-  assert.equal(f.current(),null);const owed=f.status();assert.equal(owed.state,'owed');assert.equal(owed.rounds_used,1);assert.equal(f.gate().ok,false);
+  assert.equal(f.current(),null);const owed=f.status();assert.equal(owed.state,'owed');assert.equal(owed.rounds_used,0);assert.equal(f.gate().ok,false);
   assert.throws(()=>context.recheckInstalledLaunch(first.value));
   const fullCurrentDiff=git(f.root,['diff',A,H,'--','src']);
   assert(fullCurrentDiff.includes(marker));assert(fullCurrentDiff.includes('phaseChange'));
@@ -1250,13 +1451,13 @@ test('coverage integration base rewind',()=>{
   assert.equal(claude.round.priorHead,H);assert.equal(claude.packet.role_context.integration_base.commit,A);
   const second=review(f),current=f.current(),after=f.status(),latest=f.prior();
   assert.equal(current.verdict,'pass');assert.equal(current.scope,'full');assert.equal(current.prior_head,H);
-  assert.equal(after.state,'current');assert.equal(after.rounds_used,2);assert.equal(f.gate().ok,true);
+  assert.equal(after.state,'current');assert.equal(after.rounds_used,0);assert.equal(f.gate().ok,true);
   assert.equal(latest.length,2);assert(latest.some(p=>p.base_commit===B&&p.review_scope==='full'));assert(latest.some(p=>p.base_commit===A&&p.review_scope==='full'));
   r5archiveUnchanged(f,pins);
  }finally{f.cleanup();}
 });
 
-test('expanded material preserves own-head disagreement and twin identities in both preparations and spends the cap', () => {
+test('expanded material preserves own-head disagreement and twin identities in both preparations and spends only the needs-fix round', () => {
   const f = r5setup('coverage-twin');
   try {
     const initialBase = f.pr.baseRefOid;
@@ -1301,7 +1502,7 @@ test('expanded material preserves own-head disagreement and twin identities in b
     const pins = r5archive(f);
     move(B);
     assert.equal(f.current(), null);
-    assert.equal(f.status().rounds_used, 2); assert.equal(f.gate().ok, false);
+    assert.equal(f.status().rounds_used, 1); assert.equal(f.gate().ok, false);
     r5archiveUnchanged(f, pins);
     const currentCarrier = fs.readFileSync(path.join(f.project, relative));
     fs.unlinkSync(path.join(f.project, relative));
@@ -1316,11 +1517,10 @@ test('expanded material preserves own-head disagreement and twin identities in b
       assert.equal(prepared.packet.role_context.change_metadata.name_status, '');
     }
     review(f);
-    assert.equal(f.status().rounds_used, 3); assert.equal(f.gate().ok, true);
+    assert.equal(f.status().rounds_used, 1); assert.equal(f.gate().ok, true);
     move(initialBase);
-    assert.equal(f.current(), null); assert.equal(f.status().state, 'limit'); assert.equal(f.gate().ok, false);
-    assert.throws(() => f.prepare(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
-    assert.throws(() => f.pureClaude(), error => error.code === 'CODE_REVIEW_ROUND_LIMIT');
+    assert.equal(f.current(), null); assert.equal(f.status().state, 'owed'); assert.equal(f.gate().ok, false);
+    for (const prepared of [f.prepare().prepared, f.pureClaude()]) assert.equal(prepared.round.slot, 2);
     r5archiveUnchanged(f, pins);
   } finally { f.cleanup(); }
 });
@@ -1365,7 +1565,7 @@ for (const kind of ['needs-fix', 'incomplete']) test('D35 Codex public sealer re
       else { raw.review_completeness = 'incomplete'; raw.limitations = ['Unread source']; }
     });
     const core = require(path.join(scripts, 'code-review-core.cjs'));
-    const { evidence_markdown: _markdown, ...normalized } = core.normalizeResult(d.raw, { round: 1, scope: 'full',
+    const { evidence_markdown: _markdown, ...normalized } = core.normalizeResult(d.raw, { round: 1, slot: value.prepared.round.slot, scope: 'full',
       readSource: file => fs.readFileSync(path.join(f.root, file), 'utf8') });
     const { digest: _digest, ...packet } = value.prepared.packet;
     const forged = { ...normalized, verdict: 'pass', findings: [], dispositions: [], blocking_count: 0, finding_count: 0,

@@ -6,7 +6,7 @@
 
 const path = require('path');
 const { suite, test, done, assert } = require(path.join(__dirname, 'assert-harness.cjs'));
-const { computeFront, formatFront, ciEstimates, needsHuman, checkpointParentOf, epicKey, AGENT_CARDINALITY } = require(path.join(
+const { computeFront, formatFront, ciEstimates, needsHuman, checkpointParentOf, epicKey, AGENT_CARDINALITY, ownedWithinScope } = require(path.join(
   __dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'
 ));
 
@@ -966,7 +966,7 @@ test('a root with more unmerged dependents sorts first, beating id order', () =>
     'Z-k1': held('Z-root'), 'Z-k2': held('Z-root'),
     'Z-k3': held('Z-k1'), 'Z-k4': held('Z-k2'), 'Z-k5': held('Z-k3'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(
     f.actionable.execute, ['Z-root', 'A-root'],
     '5 unmerged dependents outrank 1, whatever the ids say'
@@ -994,7 +994,7 @@ test('a diamond counts the shared descendant once', () => {
     'A-chain': { status: 'pending', ready: true },
     'A-1': held('A-chain'), 'A-2': held('A-1'), 'A-3': held('A-2'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // descendants(Z-dia) is 3, which TIES the plain 3-chain and falls through to
   // the id. Double-counting D would make it 4 and put the diamond first.
   assert.deepStrictEqual(
@@ -1020,7 +1020,7 @@ test('a merged dependent needs no unblocking and is not counted', () => {
     'A-two': { status: 'pending', ready: true },
     'A-1': held('A-two'), 'A-2': held('A-1'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // Z-most has three dependents on paper but only one still needs unblocking.
   assert.deepStrictEqual(
     f.actionable.execute, ['A-two', 'Z-most'],
@@ -1037,7 +1037,7 @@ test('a parent still sorts before its own stacked child', () => {
     'Z-parent': { status: 'pending', ready: true },
     'A-child': { status: 'pending', ready: true },
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   // The parent's descendant set strictly contains its unmerged child's, so
   // "drive the parents first" survives the new leading key by construction.
   assert.deepStrictEqual(f.actionable.execute, ['Z-parent', 'A-child']);
@@ -1084,7 +1084,7 @@ test('with descendants and depth tied, the slower repo starts first', () => {
     f.actionable.execute, ['Z-slow', 'A-fast'],
     'starting the slowest pipeline earliest overlaps its wait with the rest of the front'
   );
-  const none = computeFront(tickets, state, {});
+  const none = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(
     none.actionable.execute, ['A-fast', 'Z-slow'],
     'with no journal data the term falls through to the id, and nothing throws'
@@ -1103,7 +1103,7 @@ test('sentinel.duty inherits the bucket order, not the state key order', () => {
     'Z-many': { status: 'pr-open', pr: 2, draft: true, checks: checks() },
     'Z-k1': held('Z-many'), 'Z-k2': held('Z-many'),
   };
-  const f = computeFront(tickets, state, {});
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4 });
   assert.deepStrictEqual(f.actionable.finalize, ['Z-many', 'A-few']);
   assert.deepStrictEqual(
     f.sentinel.duty, ['Z-many', 'A-few'],
@@ -1607,22 +1607,17 @@ test('review checkpoint waits until the board records a human approval on its he
   assert.deepStrictEqual(approved.waiting.human, []);
 });
 
-test('review checkpoint uses configured and built-in bots without trusting a claimed User type', () => {
+test('review checkpoint accepts only a person account and ignores a claimed User type on a bot login', () => {
   const ticket = { human_checkpoint: true, checkpoint: 'review' };
   const row = { ...landed, repo: 'foreign/target', head_sha: 'head-1',
-    author: { login: 'author' }, review_decision: 'APPROVED', review_fresh: true,
-    reviewer_bots: ['review-helper*'] };
-  for (const login of ['coderabbitai[bot]', 'copilot-pull-request-reviewer[bot]', 'review-helper-1']) {
-    assert.strictEqual(needsHuman(ticket, { ...row, approved_reviews: [
-      { state: 'APPROVED', commit_id: 'head-1', user: { login, type: 'User' } },
-    ] }), true, login);
-  }
-  for (const user of [{ login: 'alice', type: null }, { login: 'author', type: 'User' }]) {
+    author: { login: 'author' }, review_decision: 'APPROVED', review_fresh: true };
+  for (const user of [{ login: 'reviewer-app[bot]', type: 'User' }, { login: 'reviewer-app[bot]', type: 'Bot' },
+    { login: 'alice', type: 'Bot' }, { login: 'alice', type: null }, { login: 'author', type: 'User' }]) {
     assert.strictEqual(needsHuman(ticket, { ...row, approved_reviews: [
       { state: 'APPROVED', commit_id: 'head-1', user },
     ] }), true, JSON.stringify(user));
   }
-  assert.strictEqual(needsHuman(ticket, { ...row, reviewer_bots: [], approved_reviews: [
+  assert.strictEqual(needsHuman(ticket, { ...row, approved_reviews: [
     { state: 'APPROVED', commit_id: 'head-1', user: { login: 'alice', type: 'User' } },
   ] }), false);
 });
@@ -3142,6 +3137,249 @@ test('epic view preserves membership, same-phase evidence, global capacity and c
     os.userInfo = original;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+suite('front — a shared CI failure is waiting behind its one repair, not work for every ticket');
+
+test('two red tickets and one repair: the repair is work, the red ones wait on it', () => {
+  const h = (c) => c.repeat(40);
+  const tickets = { A: {}, B: {}, R: {} };
+  const row = (pr, head) => ({ status: 'pr-open', pr, draft: false, checks: checks(1), head_sha: head });
+  const state = { A: row(1, h('a')), B: row(2, h('b')), R: { status: 'pending', ready: true } };
+  const causes = {
+    A: { signature: 's', reason: 'base', head: h('a'), repair: 'R' },
+    B: { signature: 's', reason: 'siblings', head: h('b'), repair: 'R' },
+  };
+  const f = computeFront(tickets, state, { maxConcurrentAgents: 4, sharedCauses: causes });
+  assert.deepStrictEqual(f.actionable.execute, ['R']);
+  assert.deepStrictEqual(f.waiting.parent.slice().sort(), ['A', 'B']);
+  assert.strictEqual(f.parent_of.A, 'R');
+  assert.strictEqual(f.parent_of.B, 'R');
+  assert.deepStrictEqual(f.sentinel.waiting_parent.slice().sort(), ['A', 'B']);
+  assert.deepStrictEqual(f.actionable.fix, []);
+  assert.ok(formatFront(f).join('\n').includes('A'), 'the held ticket is printed');
+
+  const plain = computeFront(tickets, state, { maxConcurrentAgents: 4 });
+  assert.deepStrictEqual(plain.actionable.fix.slice().sort(), ['A', 'B'], 'no record, today behaviour');
+
+  const stale = computeFront(tickets, state, { maxConcurrentAgents: 4, sharedCauses: { A: { ...causes.A, head: h('z') } } });
+  assert.ok(stale.actionable.fix.includes('A'), 'a hold on another head is ignored');
+});
+
+suite('front — a run scope narrows the ordinary board');
+
+test('ownedWithinScope leaves an absent or empty scope alone and intersects a protected list', () => {
+  assert.strictEqual(ownedWithinScope(undefined, undefined), undefined);
+  assert.strictEqual(ownedWithinScope(undefined, null), undefined);
+  assert.strictEqual(ownedWithinScope(undefined, []), undefined);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B'], []), ['A', 'B']);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B'], null), ['A', 'B']);
+  const scope = ['B', 'C'];
+  const copy = ownedWithinScope(undefined, scope);
+  assert.deepStrictEqual(copy, ['B', 'C']);
+  assert.notStrictEqual(copy, scope);
+  assert.deepStrictEqual(ownedWithinScope(['A', 'B', 'D'], ['D', 'B', 'C']), ['B', 'D']);
+});
+
+test('a scope removes a ticket outside it from every bucket and from the count', () => {
+  const tickets = { 'T-01-01': {}, 'T-01-02': {} };
+  const state = {
+    'T-01-01': { status: 'pending', ready: true },
+    'T-01-02': { status: 'pending', ready: true },
+  };
+  const scoped = computeFront(tickets, state, { ownedTickets: ownedWithinScope(undefined, ['T-01-01']) });
+  assert.deepStrictEqual(scoped.actionable.execute, ['T-01-01']);
+  assert.strictEqual(scoped.actionable_count, 1);
+  assert.ok(!JSON.stringify([scoped.actionable, scoped.waiting, scoped.parked]).includes('T-01-02'));
+  const plain = computeFront(tickets, state, {});
+  assert.deepStrictEqual(plain.actionable.execute, ['T-01-01', 'T-01-02']);
+});
+
+suite('front - a scope keeps the repair of a held shared failure');
+
+const { scopeWithRepairs } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'));
+const repairWorld = () => {
+  const h = 'a'.repeat(40);
+  const tickets = { A: {}, R: { depends_on: ['D', 'M'] }, D: {}, M: {}, B: {} };
+  const state = {
+    A: { status: 'pr-open', pr: 1, draft: false, checks: checks(1), head_sha: h },
+    R: { status: 'pending', ready: true },
+    D: { status: 'pending', ready: true },
+    M: { status: 'merged' },
+    B: { status: 'pending', ready: true },
+  };
+  const causes = { A: { signature: 's', reason: 'base', head: h, repair: 'R' } };
+  return { tickets, state, causes };
+};
+
+test('scopeWithRepairs adds a live repair and its unmerged dependencies', () => {
+  const w = repairWorld();
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, parked: [] }), ['A', 'R', 'D']);
+  const widened = scopeWithRepairs(['A'], { ...w, parked: [] });
+  const f = computeFront(w.tickets, w.state, { maxConcurrentAgents: 4, sharedCauses: w.causes,
+    ownedTickets: ownedWithinScope(undefined, widened) });
+  assert.ok(f.actionable.execute.includes('R'));
+  assert.deepStrictEqual(f.waiting.parent, ['A']);
+  const bare = computeFront(w.tickets, w.state, { maxConcurrentAgents: 4, sharedCauses: w.causes,
+    ownedTickets: ownedWithinScope(undefined, ['A']) });
+  assert.ok(!JSON.stringify([bare.actionable, bare.waiting, bare.parked]).includes('"R"'));
+});
+
+test('scopeWithRepairs adds nothing for a parked, merged, absent or unrelated repair', () => {
+  const w = repairWorld();
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, parked: ['R'] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, state: { ...w.state, R: { status: 'merged' } }, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, causes: {}, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['A'], { ...w, causes: { A: { repair: 'ZZ' } }, parked: [] }), ['A']);
+  assert.deepStrictEqual(scopeWithRepairs(['B'], { ...w, parked: [] }), ['B']);
+  assert.strictEqual(scopeWithRepairs(undefined, { ...w, parked: [] }), undefined);
+  assert.deepStrictEqual(scopeWithRepairs([], { ...w, parked: [] }), []);
+});
+
+function repairCli() {
+  const made = scopeCli();
+  const g = path.join(made.dir, '.planning', 'graph');
+  const h = 'c'.repeat(40);
+  made.fs.writeFileSync(path.join(g, 'tickets.json'), JSON.stringify({ tickets: { 'T-01-01': {}, 'T-01-02': {}, 'T-01-03': {} } }));
+  made.fs.writeFileSync(path.join(g, 'delivery-state.json'), JSON.stringify({
+    'T-01-01': { status: 'pr-open', pr: 1, draft: false, checks: checks(1), head_sha: h, branch: 'ticket/T-01-01-x' },
+    'T-01-02': { status: 'pr-open', pr: 2, draft: false, checks: checks(1), head_sha: h, branch: 'ticket/T-01-02-y' },
+    'T-01-03': { status: 'pending', ready: true, branch: 'ticket/T-01-03-z' },
+  }));
+  const at = '2026-01-01T00:00:00.000Z';
+  made.fs.writeFileSync(path.join(g, 'ci-causes.json'), JSON.stringify({ schema: 'shipyard.ci-causes.v1', causes: {
+    '0123456789abcdef': { file: 'x.js', error_class: 'e', base: { pr: 9, head: h },
+      tickets: { 'T-01-01': { head: h, at }, 'T-01-02': { head: h, at } },
+      repair: { attempts: 0, tickets: ['T-01-03'] } },
+  } }));
+  return made;
+}
+
+test('the standalone CLI widens --scope by the repair and only with the flag', () => {
+  const { dir, cli, fs } = repairCli();
+  try {
+    const scoped = cli(['--json', '--scope', 'T-01-01']);
+    assert.strictEqual(scoped.status, 0, scoped.stderr);
+    assert.deepStrictEqual(JSON.parse(scoped.stdout).scope_by_run, ['T-01-01', 'T-01-03']);
+    assert.deepStrictEqual(JSON.parse(scoped.stdout).actionable.execute, ['T-01-03']);
+    const plain = JSON.parse(cli(['--json']).stdout);
+    assert.ok(!('scope_by_run' in plain));
+    const parked = cli(['--json', '--scope', 'T-01-01', '--parked', 'T-01-03']);
+    assert.deepStrictEqual(JSON.parse(parked.stdout).scope_by_run, ['T-01-01']);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+suite('front — the standalone CLI honours --scope');
+
+function scopeCli() {
+  const fs = require('fs');
+  const os = require('os');
+  const { spawnSync } = require('child_process');
+  const script = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-front-scope-'));
+  const graph = path.join(dir, '.planning', 'graph');
+  fs.mkdirSync(graph, { recursive: true });
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: { 'T-01-01': {}, 'T-01-02': {} } }));
+  fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({
+    'T-01-01': { status: 'pending', ready: true, branch: 'ticket/T-01-01-x' },
+    'T-01-02': { status: 'pending', ready: true, branch: 'ticket/T-01-02-y' },
+  }));
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (/^SHIPYARD_/.test(key)) delete env[key];
+  const cli = (args = [], extra = {}) => spawnSync(process.execPath, [script, ...args], {
+    cwd: dir, encoding: 'utf8', env: { ...env, ...extra },
+  });
+  return { dir, cli, fs };
+}
+
+test('--scope prints only the run board and carries scope_by_run in --json', () => {
+  const { dir, cli, fs } = scopeCli();
+  try {
+    const scoped = cli(['--json', '--scope', 'T-01-01']);
+    assert.strictEqual(scoped.status, 0, scoped.stderr);
+    const board = JSON.parse(scoped.stdout);
+    assert.deepStrictEqual(board.actionable.execute, ['T-01-01']);
+    assert.deepStrictEqual(board.scope_by_run, ['T-01-01']);
+    const text = cli(['--scope', 'T-01-01']);
+    assert.ok(!text.stdout.includes('T-01-02'), text.stdout);
+    const plain = cli(['--json']);
+    assert.deepStrictEqual(JSON.parse(plain.stdout).actionable.execute, ['T-01-01', 'T-01-02']);
+    assert.ok(!('scope_by_run' in JSON.parse(plain.stdout)));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('--scope is refused when empty, unknown, or combined with a binding or a run id', () => {
+  const { dir, cli, fs } = scopeCli();
+  try {
+    const cases = [
+      [['--scope', ''], {}],
+      [['--scope', 'T-01-99'], {}],
+      [['--scope', 'T-01-01', '--epic-binding', '{}'], {}],
+      [['--scope', 'T-01-01', '--run-id', 'x'], {}],
+      [['--scope', 'T-01-01'], { SHIPYARD_EPIC_BINDING: '{}' }],
+    ];
+    for (const [args, env] of cases) {
+      const result = cli(args, env);
+      assert.strictEqual(result.status, 1, args.join(' '));
+      assert.ok(/--scope/.test(result.stderr), result.stderr);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+suite('front - every board carries the shared-cause hold');
+
+const { boardHolds } = require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'front.cjs'));
+
+test('boardHolds reads the record and computeFront files the red ticket under waiting.parent', () => {
+  const { dir, fs } = repairCli();
+  try {
+    const g = path.join(dir, '.planning', 'graph');
+    const tickets = JSON.parse(fs.readFileSync(path.join(g, 'tickets.json'), 'utf8')).tickets;
+    const state = JSON.parse(fs.readFileSync(path.join(g, 'delivery-state.json'), 'utf8'));
+    const holds = boardHolds(g, tickets);
+    assert.deepStrictEqual(Object.keys(holds.sharedCauses).sort(), ['T-01-01', 'T-01-02']);
+    assert.strictEqual(holds.sharedCauses['T-01-01'].repair, 'T-01-03');
+    const f = computeFront(tickets, state, { maxConcurrentAgents: 4, ...holds });
+    assert.ok(f.waiting.parent.includes('T-01-01'));
+    assert.ok(!f.actionable.fix.includes('T-01-01'));
+    const bare = computeFront(tickets, state, { maxConcurrentAgents: 4 });
+    assert.ok(bare.actionable.fix.includes('T-01-01'));
+    fs.rmSync(path.join(g, 'ci-causes.json'));
+    assert.deepStrictEqual(boardHolds(g, tickets), { sharedCauses: {} });
+    fs.writeFileSync(path.join(g, 'ci-causes.json'), '{');
+    assert.deepStrictEqual(boardHolds(g, tickets), { sharedCauses: {} });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+suite('front - a parked repair releases the hold');
+
+test('a listed, escalated, drifted or published-parked repair leaves no hold', () => {
+  const { dir, fs } = repairCli();
+  try {
+    const g = path.join(dir, '.planning', 'graph');
+    const tickets = JSON.parse(fs.readFileSync(path.join(g, 'tickets.json'), 'utf8')).tickets;
+    const state = JSON.parse(fs.readFileSync(path.join(g, 'delivery-state.json'), 'utf8'));
+    const released = (holds) => {
+      assert.deepStrictEqual(holds.sharedCauses, {});
+      const f = computeFront(tickets, state, { maxConcurrentAgents: 4, ...holds });
+      assert.ok(f.actionable.fix.includes('T-01-01'));
+    };
+    assert.deepStrictEqual(Object.keys(boardHolds(g, tickets, state, []).sharedCauses).sort(), ['T-01-01', 'T-01-02']);
+    released(boardHolds(g, tickets, state, ['T-01-03']));
+    fs.writeFileSync(path.join(g, 'delivery-front.json'), JSON.stringify({ parked_by_run: ['T-01-03'] }));
+    released(boardHolds(g, tickets, state));
+    assert.strictEqual(Object.keys(boardHolds(g, tickets, state, []).sharedCauses).length, 2);
+    fs.rmSync(path.join(g, 'delivery-front.json'));
+    fs.writeFileSync(path.join(g, 'escalations.json'), JSON.stringify({ tickets: { 'T-01-03': { reason: 'needs a human' } } }));
+    released(boardHolds(g, tickets, state, []));
+    fs.rmSync(path.join(g, 'escalations.json'));
+    const plan = path.join(dir, 'plan.md');
+    fs.writeFileSync(plan, 'plan');
+    const drift = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'drift-record.cjs');
+    const marked = require('child_process').spawnSync(process.execPath, [drift, 'mark', 'T-01-03', plan, 'landed', '--graph', g], { encoding: 'utf8' });
+    assert.strictEqual(marked.status, 0, marked.stderr);
+    released(boardHolds(g, tickets, state, []));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 done();

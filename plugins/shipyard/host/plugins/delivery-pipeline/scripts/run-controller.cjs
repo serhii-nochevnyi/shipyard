@@ -613,20 +613,6 @@ function aggregateReadinessContinuation(record, claim) {
   return matches && (untouched || digest(observation) === digest(proof.observation)) ? observation : null;
 }
 
-function reviewRequestCanContinue(claim) {
-  const settlement = claim?.settlement;
-  const proof = settlement?.evidence;
-  if (claim?.status !== 'settled' || proof?.reference !== 'review-rerequest-readback'
-      || !object(proof.steps) || !Array.isArray(proof.reviewers)) return false;
-  if (settlement.disposition === 'not_applied') return proof.reviewers.length === 0;
-  if (settlement.disposition !== 'applied' || !proof.reviewers.length) return false;
-  if (proof.complete !== undefined) return proof.complete === false;
-  const retained = claim.progress?.review?.steps;
-  const steps = ['coderabbit', 'request'];
-  return steps.some(step => object(proof.steps[step])) && steps.some(step =>
-    !object(proof.steps[step]) && !(retained?.[step]?.done === true && retained[step].result === false));
-}
-
 function reviewRequestIntent(repo, number, head, predecessor) {
   return 'review-' + digest(predecessor ? [repo.toLowerCase(), number, head, predecessor] : [repo.toLowerCase(), number, head]);
 }
@@ -1755,27 +1741,6 @@ function createRunController(options = {}) {
       fingerprint: digest({ operation, resources: target.resources }), owner_id: session?.owner_id ?? ownerId,
       lease_id: session?.lease_id ?? null, epoch: session?.epoch ?? null,
     };
-    function reviewPredecessor(record, shared) {
-      if (kind !== 'review-rerequest' || operation.details.retry_of === undefined) return null;
-      const { retry_of, ...inputs } = operation.details;
-      const previousKey = intentKey(scope.identity, retry_of);
-      const previous = shared.intents[previousKey];
-      const local = record?.checkpoint.intents[previousKey];
-      const proof = previous?.settlement?.evidence;
-      const pr = target.resources.find(item => item.kind === 'pr');
-      const repo = target.repository.slice('github:'.length);
-      const previousInputs = { ...previous?.operation.details };
-      delete previousInputs.retry_of;
-      if (!pr || id !== reviewRequestIntent(repo, pr.value, operation.head, retry_of)
-          || !sameIntent(local, previous) || local.status !== 'settled' || previous.status !== 'settled'
-          || previous.epoch >= entry.epoch || !reviewRequestCanContinue(previous)
-          || proof?.reference !== 'review-rerequest-readback' || !object(proof.steps)
-          || !Array.isArray(proof.reviewers) || proof.repo !== repo || proof.pr !== pr.value
-          || stable({ ...previous.operation, details: previousInputs }) !== stable({ ...operation, details: inputs })) {
-        refuse('EFFECT_HELD', 'the renewed review request requires verified absence on the same PR revision');
-      }
-      return previous;
-    }
     function checkAdmission(record, current) {
       const compatibleAggregate = record && upgradedLegacy(record) && AGGREGATE_ACTIONS.has(kind) && !target.ticket
         && record.members.some(member => member.repository === target.repository && member.epic === target.graphBranch);
@@ -1803,7 +1768,6 @@ function createRunController(options = {}) {
             refuse('EFFECT_HELD', 'first recovered publication has no exact journal identity');
           }
         }
-        if (kind === 'review-rerequest' && operation.details.retry_of !== undefined) reviewPredecessor(record, effects().read());
         const existing = record.checkpoint.intents[key];
         if (existing && existing.fingerprint !== entry.fingerprint) refuse('EFFECT_HELD', 'intent ID was already used for a different request');
         if (resumePrepared && (RECONCILABLE_PR_ACTIONS.has(kind) || STAGED_ACTIONS.has(kind)) && existing?.status === 'prepared' && existing.epoch !== entry.epoch) {
@@ -1846,20 +1810,6 @@ function createRunController(options = {}) {
             refuse('EFFECT_HELD', 'the original recovered receipt is no longer verified under reservation');
           }
         }
-        const priorRequest = reviewPredecessor(record, shared);
-        const priorReview = priorRequest?.progress?.review;
-        let review;
-        if (priorReview) {
-          review = { digest: priorReview.digest, steps: {} };
-          for (const [step, retained] of Object.entries(priorReview.steps)) {
-            const observation = priorRequest.settlement.evidence.steps[step];
-            if (observation) review.steps[step] = { ...retained, done: true, result: true, observation };
-            else if (retained.done === true && retained.result === false) {
-              if (priorRequest.settlement.disposition === 'applied') review.steps[step] = retained;
-            } else if (retained.marker) review.steps[step] = { before: retained.before, marker: retained.marker,
-              ...(retained.submitted && { submitted: true, tracked: true }) };
-          }
-        }
         if (successor && (!predecessor || !(predecessor.status === 'linked' || predecessor.settlement?.disposition === 'applied')
             || !sameIntent(record.checkpoint.intents[predecessorKey], predecessor)
             || predecessor.operation.action !== 'create' || predecessor.operation.branch !== target.branch
@@ -1871,7 +1821,7 @@ function createRunController(options = {}) {
             || outstandingEffects(shared, target.resources).some(other => other !== predecessor)) {
           refuse('EFFECT_HELD', 'the repository target is protected or held by another intent');
         }
-        const claim = { ...entry, status: record ? 'reserved' : 'linked', ...(review && { progress: { review } }) };
+        const claim = { ...entry, status: record ? 'reserved' : 'linked' };
         shared.intents[key] = claim;
         if (predecessor?.status === 'linked') {
           const settlement = { disposition: 'applied', evidence: { publication: id, dispatch_id: details.dispatch_id } };
@@ -1992,8 +1942,12 @@ function createRunController(options = {}) {
             claim.fingerprint = digest({ resources: claim.resources, operation: claim.operation });
             claim.discovered_pr = number;
           },
-          settle(evidence) {
-            Object.assign(claim, { status: 'settled', settlement: { disposition: 'applied', evidence: checkpointData(evidence) } });
+          settle(evidence, disposition = 'applied') {
+            if (disposition !== 'applied' && !(action === LEGACY_PUBLICATION_REVIEW && disposition === 'not_applied'
+                && object(evidence) && stable(evidence) === stable({ retired: true, observed: false }))) {
+              refuse('EFFECT_HELD', 'only a retired legacy review request may settle as not applied');
+            }
+            Object.assign(claim, { status: 'settled', settlement: { disposition, evidence: checkpointData(evidence) } });
           },
         });
       }));
@@ -2061,12 +2015,8 @@ function createRunController(options = {}) {
 
   function legacyReviewerEffect(record, scope, shared, claim) {
     if (record.mode !== 'legacy' || record.restart?.stage !== 'complete' || record.requested_mode
-        || !['review-fix', 'finalize', 'review-rerequest'].includes(claim.operation.action)
+        || !['review-fix', 'finalize'].includes(claim.operation.action)
         || claim.epoch !== record.owner.epoch || claim.lease_id !== record.owner.lease_id) return false;
-    if (claim.operation.action === 'review-rerequest') {
-      checkLegacyPrEffect(record, scope, shared, claim);
-      return true;
-    }
     const duty = record.checkpoint.recovery.admission?.attempts[claim.intent_id];
     const member = duty?.member;
     if (duty?.fingerprint !== claim.fingerprint || duty.epoch !== claim.epoch || duty.action !== claim.operation.action
@@ -2077,33 +2027,6 @@ function createRunController(options = {}) {
       graphBranch: claim.operation.canonical_branch, resources: claim.resources,
     });
     return true;
-  }
-
-  function sentinelReviewBinding({ repo, number, branch, head, base }) {
-    const shared = effects().read();
-    const id = reviewRequestIntent(repo, number, head);
-    const claims = Object.values(shared.intents).filter(entry => entry.intent_id === id && entry.status === 'linked'
-      && entry.operation.action === 'review-rerequest' && entry.review_helper_group === process.ppid
-      && entry.operation.branch === canonicalRef(branch, 'reviewer branch') && entry.operation.base === base
-      && entry.operation.head === head && entry.epoch !== null
-      && entry.resources.some(item => item.repository === `github:${repo.toLowerCase()}` && item.kind === 'pr' && item.value === number));
-    if (claims.length !== 1) refuse('EFFECT_HELD', 'the reviewer action has no unique inherited Sentinel reservation');
-    const [claim] = claims;
-    return { ...clone(claim.identity), epoch: claim.epoch, lease_id: claim.lease_id };
-  }
-
-  function registerSentinelReviewRunner(binding, id, group) {
-    return stagedEffect(binding, id, 'review-rerequest', (claim, context) => {
-      if (claim.status !== 'linked' || claim.epoch !== context.epoch || claim.submission_epoch !== context.epoch
-          || !Number.isSafeInteger(group) || group <= 1
-          || claim.submitter_pid !== process.pid && effectProcessPresent(claim.submitter_pid)
-          || claim.review_helper_group && effectProcessPresent(-claim.review_helper_group)
-          || claim.runner && (effectProcessPresent(claim.runner.pid) || claim.runner.group && effectProcessPresent(-claim.runner.group))) {
-        refuse('EFFECT_HELD', 'the prior review submitter or a descendant is still active, or its reservation was fenced');
-      }
-      claim.submitter_pid = process.pid;
-      claim.review_helper_group = group;
-    });
   }
 
   function reviewerReservation(binding, { id, action, repo, number, branch, head, base, baseOid }) {
@@ -2125,28 +2048,12 @@ function createRunController(options = {}) {
         refuse('EFFECT_HELD', 'the reviewer action has no exact pull request reservation');
       }
       const kind = claim.operation.action;
-      if (kind === 'ticket-publish') {
-        const { progress, runner, operation } = claim;
-        const details = operation.details;
-        if (action !== 'reinit' || claim.status !== 'linked' || progress?.reinit !== 'running' || progress.pr !== number
-            || progress.ledger !== true || progress.head !== head || details.base !== base || details.base_oid !== baseOid
-            || details.branch !== branch || runner?.group !== process.ppid || runner.epoch !== record.owner.epoch) {
-          refuse('EFFECT_HELD', 'the publish reservation does not grant reviewer reinit on this head');
-        }
-      } else if (kind === 'review-rerequest') {
-        if (action !== 'reinit' || claim.status !== 'linked' || claim.review_helper_group !== process.ppid
-            || id !== reviewRequestIntent(repo, number, head, claim.operation.details.retry_of)
-            || claim.epoch !== record.owner.epoch || claim.lease_id !== record.owner.lease_id
-            || claim.submission_epoch !== record.owner.epoch || claim.operation.head !== head || claim.operation.base !== base
-            || claim.operation.branch !== canonicalRef(branch, 'reviewer branch')
-            || claim.operation.details.base_oid !== undefined && claim.operation.details.base_oid !== baseOid
-            || record.mode === 'legacy' && claim.operation.details.base_oid !== baseOid) {
-          refuse('EFFECT_HELD', 'the Sentinel review reservation does not grant this reinit');
-        }
+      if (kind === 'ticket-publish' || kind === 'review-rerequest') {
+        refuse('EFFECT_HELD', 'no reviewer action is granted on a publication or review-request reservation');
       } else {
         const duty = record.checkpoint.recovery.admission?.attempts[id];
         const member = duty?.member;
-        const accepts = kind === 'review-fix' || kind === 'finalize' && ['reinit', 'request'].includes(action);
+        const accepts = kind === 'review-fix' || kind === 'finalize';
         if (!accepts || duty?.kind !== 'duty' || duty.action !== kind || !['registered', 'native'].includes(duty.status)
             || duty.fingerprint !== local.fingerprint || duty.epoch !== record.owner.epoch && !claim.progress?.review
               && !claim.progress?.review_actions
@@ -2861,8 +2768,6 @@ function createRunController(options = {}) {
     settleLegacyStatus,
     stagedEffect,
     reviewerReservation,
-    registerSentinelReviewRunner,
-    sentinelReviewBinding,
     pendingStagedEffects,
     acquireEffectRunner,
     withEffectRunner,
@@ -3055,7 +2960,7 @@ module.exports = Object.freeze({
   effectProcessPresent,
   runEffectCommand,
   aggregateReadinessContinuation, aggregateReadinessReceipt, guardedPrCanContinue, guardedPrUnsubmitted,
-  reviewRequestCanContinue, reviewRequestIntent, legacyStatusIntent,
+  reviewRequestIntent, legacyStatusIntent,
   statusFor,
   resumeEvidence,
   digest,

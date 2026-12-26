@@ -942,6 +942,8 @@ if (require.main === module) {
     fs.writeFileSync(evidence, 'Fixture integration evidence\n');
     let ambiguousOrder = false;
     let ci, code, architecture;
+    let pdf = { state: 'not_applicable', reason: 'pdf_review_not_configured', pr: 0, head: '' };
+    const pdfCalls = [];
     const currentMerge = () => runtime.digest([head, base]).slice(0, 40);
     const review = {
       ci() { ci = { head, base, merge: currentMerge() }; },
@@ -1004,6 +1006,7 @@ if (require.main === module) {
           return code;
         },
         evaluateGate: () => ({ ok: true }),
+        pdfReviewOwed(input) { pdfCalls.push(input); return { ...pdf }; },
       },
       artifacts: { MANIFEST_NAME: artifacts.MANIFEST_NAME, authenticatedArchivePins: (...args) => {
         const pins = artifacts.authenticatedArchivePins(...args);
@@ -1071,6 +1074,8 @@ if (require.main === module) {
       } },
     });
     return { ...adapter, remote, calls, review, currentPr, id, integrationFiles, tieIntegrationOrder: () => { ambiguousOrder = true; },
+      pdfCalls, worktree, number, repo: info.repository,
+      pdf: (state, reason = 'pdf_review_' + state) => { pdf = { state, reason, pr: number, head }; },
       moveHead: () => { head = moveHead(); }, moveBase: () => { base = f.commit({ updated: true }); } };
   }
 
@@ -1202,6 +1207,75 @@ if (require.main === module) {
     });
   }
 
+  for (const state of ['owed', 'human', 'unknown', 'unavailable_runtime']) {
+    test(`REQ-256 aggregate readiness refuses while the pdf-review is ${state}`, async t => {
+      const f = aggregateFixture(t);
+      f.remote.pr = f.currentPr(false);
+      for (const attest of Object.values(f.review)) attest();
+      f.pdf(state);
+      const refused = await f.iterate();
+      assert.equal(refused.reason, 'aggregate_pdf_review_owed');
+      assert.notEqual(refused.kind, 'human_action');
+      assert.deepEqual(f.pdfCalls.at(-1), { worktree: f.worktree, repo: f.repo, pr: f.number });
+      assert.deepEqual(f.calls, []);
+      f.pdf('not_applicable', 'pdf_review_skipped');
+      assert.equal((await f.iterate()).reason, 'merge_aggregate_via_existing_policy');
+    });
+  }
+
+  for (const state of ['not_applicable', 'done']) {
+    test(`REQ-256 aggregate readiness passes when the pdf-review is ${state}`, async t => {
+      const f = aggregateFixture(t);
+      f.remote.pr = f.currentPr(false);
+      for (const attest of Object.values(f.review)) attest();
+      f.pdf(state);
+      const handoff = await f.iterate();
+      assert.equal(handoff.kind, 'human_action');
+      assert.equal(handoff.reason, 'merge_aggregate_via_existing_policy');
+      assert.ok(f.pdfCalls.length > 0);
+      assert.deepEqual(f.calls, []);
+    });
+  }
+
+  test('REQ-256 a draft aggregate stays draft while the pdf-review is owed and is readied once it is done', async t => {
+    const f = aggregateFixture(t);
+    f.remote.pr = f.currentPr(true);
+    for (const attest of Object.values(f.review)) attest();
+    f.pdf('owed');
+    assert.equal((await f.iterate()).reason, 'aggregate_pdf_review_owed');
+    assert.equal(f.remote.pr.draft, true);
+    assert.deepEqual(f.calls, []);
+    f.pdf('done');
+    const ready = await f.iterate();
+    assert.notEqual(ready.reason, 'aggregate_pdf_review_owed');
+    assert.deepEqual(f.calls, ['ready']);
+    assert.equal(f.remote.pr.draft, false);
+  });
+
+  test('REQ-256 the pdf-review term follows the architecture term and an unreadable answer refuses', async t => {
+    const f = aggregateFixture(t);
+    f.remote.pr = f.currentPr(false);
+    for (const [name, attest] of Object.entries(f.review)) if (name !== 'architecture') attest();
+    f.pdf('owed');
+    assert.equal((await f.iterate()).reason, 'aggregate_architecture_review_unverified');
+    assert.deepEqual(f.pdfCalls, []);
+    f.review.architecture();
+    const answers = [undefined, null, {}, { state: 'maybe' }];
+    for (const answer of answers) {
+      f.seams.phaseReview.pdfReviewOwed = () => answer;
+      assert.equal((await f.iterate()).reason, 'aggregate_pdf_review_owed', JSON.stringify(answer));
+    }
+  });
+
+  test('REQ-256 a review seam without pdfReviewOwed is refused as an unavailable boundary', async t => {
+    const f = aggregateFixture(t);
+    f.remote.pr = f.currentPr(false);
+    for (const attest of Object.values(f.review)) attest();
+    delete f.seams.phaseReview.pdfReviewOwed;
+    assert.equal((await f.iterate()).reason, 'aggregate_review_boundary_unavailable');
+    assert.deepEqual(f.pdfCalls, []);
+  });
+
   test('production publication takes the authenticated head from a branch-only board row and verifies PR readback', async t => {
     const f = fixture(t);
     t.mock.method(os, 'homedir', () => f.dir);
@@ -1260,7 +1334,7 @@ if (require.main === module) {
     const placement = { intent_id: claim, identity: { repository: info.common, graph_dir: f.graph, phase: 57 },
       epoch: 0, fingerprint, status: 'linked' };
     sameEpoch.effects[claim] = takeover.effects[claim] = { local: { ...placement }, claim: { ...placement } };
-    let recoveryCalls = 0, publishCalls = 0, publishedBase = base, liveBase = base;
+    let recoveryCalls = 0, publishCalls = 0, publishedBase = base, liveBase = base, ledgerValue = true;
     let stableBaseReads = Infinity;
     const intent = 'publish-' + claim;
     const pr = 710;
@@ -1270,10 +1344,10 @@ if (require.main === module) {
           details: { ticket, attempt: claim, initial_head: head, initial_ref: entry.branch, base_oid: base, base: declared.epic,
             graph_dir: f.graph, common: info.common, repo: info.repository, worktree, dispatch_id: nativeId,
             boundary_store: receiptStore, owner_epoch: 0, artifact: artifact.artifact_ref, artifact_digest: artifact.artifact_digest } } };
-      if (disposition === 'settled') effect.settlement = { disposition: 'applied', evidence: { pr, head, ledger: true, reviewers: true } };
+      if (disposition === 'settled') effect.settlement = { disposition: 'applied', evidence: { pr, head, ledger: true } };
       adapter.checkpoint.intents[intent] = effect;
       adapter.effects[intent] = { local: effect, claim: { ...effect, ...(disposition === 'settled' &&
-        { fingerprint: sha('2'), original_fingerprint: sha('1'), progress: { pr, head, ledger: true, reinit: 'complete' } }) } };
+        { fingerprint: sha('2'), original_fingerprint: sha('1'), progress: { pr, head, ledger: ledgerValue } }) } };
     }
     function observe(adapter) {
       Object.assign(adapter.seams, {
@@ -1383,6 +1457,11 @@ if (require.main === module) {
     assert.equal((await takeover.iterate()).reason, 'exact_pr_subject_unverified');
     settlePublication(takeover, 'linked');
     publishedBase = base;
+    ledgerValue = false;
+    settlePublication(takeover, 'settled');
+    assert.notEqual((await takeover.iterate()).kind, 'verified');
+    ledgerValue = true;
+    settlePublication(takeover, 'linked');
     const readback = await takeover.iterate();
     assert.equal(readback.kind, 'verified');
     assert.deepEqual(readback.progress.result, { pr, head, base, base_ref: declared.epic });

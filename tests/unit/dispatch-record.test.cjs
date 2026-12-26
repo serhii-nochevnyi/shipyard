@@ -287,7 +287,7 @@ test('boundary receipts reconcile into the existing store and journal without re
     assert.notEqual(missingId.status, 0);
     assert.match(missingId.stderr, /requires both --boundary-store and --dispatch-id/);
     const manualRoute = run([
-      'mark', 'T-01-01', 'executor', '--model', 'claude-sonnet-5-5', '--effort', 'medium',
+      'mark', 'T-01-01', 'executor', '--model', 'claude-sonnet-5-6', '--effort', 'medium',
       '--effort-applied', 'medium', '--route', 'role=executor rung=base model=sonnet signals=base',
     ], project);
     assert.equal(manualRoute.status, 1, 'a routed record cannot bypass the boundary');
@@ -1214,6 +1214,36 @@ test('the refresh inherits the sync\'s facts instead of restamping them', () => 
   assert.equal(front.auto_merge, 'epic');
 });
 
+test('a scoped board stays scoped through a mark, and the gate stays silent over the outside ticket', () => {
+  const { project, graph } = scratch({ 'T-01-01': { ...READY }, 'T-01-02': { ...READY } });
+  board(project, {
+    scope_by_run: ['T-01-01'],
+    actionable_count: 1,
+    actionable: { execute: ['T-01-01'], publish: [], fix: [], finalize: [], merge: [] },
+  });
+  execFileSync('node', [DISPATCH, 'mark', 'T-01-01', 'executor'], { cwd: project });
+  const front = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-front.json'), 'utf8'));
+  assert.deepStrictEqual(front.scope_by_run, ['T-01-01']);
+  assert.equal(front.actionable_count, 0);
+  assert.ok(!JSON.stringify([front.actionable, front.waiting, front.parked]).includes('T-01-02'));
+  const r = gate(project);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trim(), '');
+});
+
+test('without a scope the same refresh still lists the second ticket and the gate blocks', () => {
+  const { project, graph } = scratch({ 'T-01-01': { ...READY }, 'T-01-02': { ...READY } });
+  board(project, {
+    actionable_count: 2,
+    actionable: { execute: ['T-01-01', 'T-01-02'], publish: [], fix: [], finalize: [], merge: [] },
+  });
+  execFileSync('node', [DISPATCH, 'mark', 'T-01-01', 'executor'], { cwd: project });
+  const front = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-front.json'), 'utf8'));
+  assert.ok(!('scope_by_run' in front));
+  assert.deepStrictEqual(front.actionable.execute, ['T-01-02']);
+  assert.equal(JSON.parse(gate(project).stdout).decision, 'block');
+});
+
 suite('dispatch-record — one --graph spelling means one --graph parser');
 
 // The guard dispatches its fixers from inside ticket worktrees, which have no
@@ -1311,7 +1341,7 @@ test('mark-many rejects manual decision fields before one mutation', () => {
   for (let i = 1; i <= 3; i++) state[`T-01-0${i}`] = { ...READY };
   const { project, graph } = scratch(state);
   const payload = [1, 2, 3].map((i) => ({
-    ticket: `T-01-0${i}`, role: 'executor', model: 'claude-sonnet-5-5', effort: 'medium',
+    ticket: `T-01-0${i}`, role: 'executor', model: 'claude-sonnet-5-6', effort: 'medium',
     task_level: 'routine', runtime: 'claude', backend: 'workflow', effort_applied: 'medium', agent_id: `workflow-${i}`,
   }));
   const r = spawnSync('node', [DISPATCH, 'mark-many', '--stdin'], {
@@ -2171,6 +2201,37 @@ test('epic guard rejects a prior round receipt and keeps a mixed clear atomic', 
     os.homedir = homedir;
     fs.rmSync(f.dir, { recursive: true, force: true });
   }
+});
+
+suite('dispatch-record - the refreshed board keeps the shared-cause hold');
+
+test('mark republishes a held red ticket under waiting.parent, not fix', () => {
+  const head = 'c'.repeat(40);
+  const seed = () => scratch({
+    'T-01-01': { ...OPEN_PR, draft: false, head_sha: head, checks: { total: 2, failing: 1, pending: 0 } },
+    'T-01-02': { ...READY },
+    'T-01-03': { ...READY },
+  });
+  const at = '2026-01-01T00:00:00.000Z';
+  const record = { schema: 'shipyard.ci-causes.v1', causes: { '0123456789abcdef': {
+    file: 'x.js', error_class: 'e', base: { pr: 9, head },
+    tickets: { 'T-01-01': { head, at } }, repair: { attempts: 0, tickets: ['T-01-02'] } } } };
+  const held = seed();
+  try {
+    fs.writeFileSync(path.join(held.graph, 'ci-causes.json'), JSON.stringify(record));
+    board(held.project, { actionable: { fix: ['T-01-01'] }, waiting: {} });
+    assert.equal(run(['mark', 'T-01-03', 'executor'], held.project).status, 0);
+    const front = JSON.parse(fs.readFileSync(path.join(held.graph, 'delivery-front.json'), 'utf8'));
+    assert.deepStrictEqual(front.actionable.fix, []);
+    assert.ok(front.waiting.parent.includes('T-01-01'));
+  } finally { fs.rmSync(held.dir, { recursive: true, force: true }); }
+  const free = seed();
+  try {
+    board(free.project, { actionable: { fix: ['T-01-01'] }, waiting: {} });
+    assert.equal(run(['mark', 'T-01-03', 'executor'], free.project).status, 0);
+    const front = JSON.parse(fs.readFileSync(path.join(free.graph, 'delivery-front.json'), 'utf8'));
+    assert.deepStrictEqual(front.actionable.fix, ['T-01-01']);
+  } finally { fs.rmSync(free.dir, { recursive: true, force: true }); }
 });
 
 done();

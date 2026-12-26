@@ -137,7 +137,7 @@ function roleArgs(fixture, extra = {}) {
         planPath: path.join(fixture.root, 'PLAN.md'),
         worktreePath: fixture.root,
         baseRef: 'main',
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         effort: 'medium',
       }],
       driftRefPath: '/plugin/references/drift-check.md',
@@ -154,7 +154,7 @@ function roleArgs(fixture, extra = {}) {
       base: 'main',
       needsCiFix: fixture.role === 'ci-fix',
       needsReviewFix: fixture.role === 'review-fix',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'high',
     }],
     ciFixRefPath: '/plugin/references/ci-fix.md',
@@ -177,7 +177,7 @@ function hostRepairArgs(fixture, extra = {}) {
       base: 'main',
       needsCiFix: true,
       needsReviewFix: true,
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'high',
     }],
     hostFinalizesCommit: true,
@@ -205,7 +205,7 @@ test('trusted-host repair inlines references and fenced feedback without host sc
     assert.match(prompt, /# Approved review repair/);
     assert.match(prompt, /<REVIEW-FEEDBACK>\n\[/);
     assert.match(prompt, /\\u003c\/REVIEW-FEEDBACK\\u003e/);
-    assert.match(prompt, /Do not fetch or merge the base, commit, push, rebase, reply to or resolve threads, reinitialize reviewers, or run plugin scripts/);
+    assert.match(prompt, /Do not fetch or merge the base, commit, push, rebase, reply to or resolve threads, or run plugin scripts/);
     assert.match(prompt, /trusted host validates the evidence, finalizes any in-scope commit/);
     for (const forbidden of ['/plugin/', 'reviewers.cjs', 'base-merge.cjs', 'comment-policy.cjs']) {
       assert.ok(!prompt.includes(forbidden), `${forbidden} must stay with the trusted host`);
@@ -325,7 +325,7 @@ test('artifact identity prefers the live origin base over a stale bare branch', 
           base: 'main',
           needsCiFix: true,
           needsReviewFix: false,
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',
@@ -365,7 +365,7 @@ test('a real fix round returns a bounded, validated artifact reference', async (
           base: 'main',
           needsCiFix: true,
           needsReviewFix: false,
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',
@@ -465,7 +465,7 @@ test('the direct trusted consumer seals and rereads drift evidence with the same
       },
       prompt: 'direct drift result',
       role: 'drift-check',
-      model: 'claude-sonnet-5-5',
+      model: 'claude-sonnet-5-6',
       effort: 'medium',
       context: { ticket },
       capabilities: {
@@ -477,9 +477,9 @@ test('the direct trusted consumer seals and rereads drift evidence with the same
       recorder: fixture.recorder,
       applicationEvidence: ({ result: applied }) => transcriptEvidence({
         launch_id: 'direct-drift-launch',
-        applied_model: 'claude-sonnet-5-5',
+        applied_model: 'claude-sonnet-5-6',
         applied_effort: 'medium',
-        observed_model: 'claude-sonnet-5-5',
+        observed_model: 'claude-sonnet-5-6',
         observed_effort: 'medium',
         result_id: applied.id,
       }),
@@ -800,7 +800,7 @@ test('historical repair evidence survives a legitimate head advance but is not a
           base: 'main',
           needsCiFix: true,
           needsReviewFix: false,
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',
@@ -855,7 +855,7 @@ test('historical repair evidence survives a deleted or moved base ref but never 
         prs: [{
           id: TICKET, pr: 303, branch: `ticket/${TICKET}`, worktreePath: fixture.root,
           planPath: path.join(fixture.root, 'PLAN.md'), base: 'parent-base',
-          needsCiFix: true, needsReviewFix: false, model: 'claude-sonnet-5-5', effort: 'high',
+          needsCiFix: true, needsReviewFix: false, model: 'claude-sonnet-5-6', effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',
         reviewFixRefPath: '/plugin/references/review-fix.md',
@@ -913,7 +913,7 @@ test('wrong PR, receipt, and escaped artifact references fail closed', async () 
           base: 'main',
           needsCiFix: true,
           needsReviewFix: false,
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',
@@ -983,7 +983,7 @@ test('the real journal writer records artifact references and details resolve on
           base: 'main',
           needsCiFix: true,
           needsReviewFix: false,
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           effort: 'high',
         }],
         ciFixRefPath: '/plugin/references/ci-fix.md',

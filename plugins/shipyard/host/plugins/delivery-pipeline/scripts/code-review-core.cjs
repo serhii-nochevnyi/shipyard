@@ -5,6 +5,10 @@ const path = require('node:path');
 const CONTRACT_ID = 'shipyard.phase-code-review.v1';
 const ROUND_CAP = 3;
 const ROUND_CEILING = 5;
+const LINEAGE_BOUND = 32;
+const PORTION_BOUND = 24;
+const FINAL_BOUND = 8;
+const INCOMPLETE_BOUND = 2;
 const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
 const PART_MAX_BYTES = 32 * 1024;
 const PART_LIMITS = Object.freeze({ summaryBytes: 2048, textBytes: 1024, items: 128 });
@@ -46,13 +50,18 @@ function requireText(value, label, max = 1024) {
 }
 // @contract: a part-format refusal names the field, its size and the limit; only these refusals may be retried.
 function partFormat(message) { throw Object.assign(new Error(message), { code: 'INVALID_RESULT', partFormat: true }); }
-function validateReviewExtension(value, round) {
-  if (value === null || value === undefined) {
-    if (round > ROUND_CAP) fail('INVALID_RESULT', 'invalid review extension');
+function validateReviewExtension(value, slot) {
+  const none = value === null || value === undefined;
+  if (slot === null) {
+    if (none) return;
+    fail('INVALID_RESULT', 'invalid review extension');
+  }
+  if (none) {
+    if (slot > ROUND_CAP) fail('INVALID_RESULT', 'invalid review extension');
     return;
   }
   const field = (key, max) => typeof value[key] === 'string' && bounded(value[key], max) && !/[\x00-\x1f\x7f]/.test(value[key]);
-  if (round <= ROUND_CAP || !object(value) || Object.keys(value).sort().join() !== 'at,operator,reason'
+  if (slot <= ROUND_CAP || !object(value) || Object.keys(value).sort().join() !== 'at,operator,reason'
       || !field('operator', 128) || !field('reason', 200) || !field('at', 24)
       || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value.at) || !Number.isFinite(Date.parse(value.at)) || new Date(value.at).toISOString() !== value.at)
     fail('INVALID_RESULT', 'invalid review extension');
@@ -131,14 +140,43 @@ function completeFixTicket(value) {
     && (value.depends_on === undefined || (Array.isArray(value.depends_on) && value.depends_on.length <= 128
       && value.depends_on.every(id => bounded(id) && !/\s/.test(id))));
 }
+const FIX_DECISION_CHANGES = Object.freeze(['none', 'changed', 'unsure']);
+const FIX_DECISION_TOUCHES = 16;
+const hasExactKeys = (value, keys) => { const own = Object.keys(value); return own.length === keys.length && keys.every(key => own.includes(key)); };
+// @contract: a valid decision is a fresh copy; anything else is null, which readers treat as unsure.
+function fixDecision(value) {
+  if (!object(value) || !hasExactKeys(value, ['touches', 'changes'])) return null;
+  const { touches, changes } = value;
+  if (!FIX_DECISION_CHANGES.includes(changes) || !Array.isArray(touches) || touches.length > FIX_DECISION_TOUCHES) return null;
+  const copied = [];
+  for (const touch of touches) {
+    if (!object(touch) || !hasExactKeys(touch, ['adr', 'label'])) return null;
+    const { adr, label } = touch;
+    if (typeof adr !== 'string' || !/^ADR-[0-9]+$/.test(adr) || typeof label !== 'string' || !/^[A-Z][A-Z0-9]*-[0-9]+$/.test(label)) return null;
+    copied.push({ adr, label });
+  }
+  return { touches: copied, changes };
+}
+function sealedFixTicket(fixTicket) {
+  const { decision, ...rest } = fixTicket;
+  const valid = fixDecision(decision);
+  return valid ? { ...rest, decision: valid } : rest;
+}
 function boundedList(value, label) {
   if (!Array.isArray(value) || value.length > 128 || value.some(text => !bounded(text)))
     fail('INVALID_RESULT', `${label} must have at most 128 strings of at most 1024 bytes`);
   return value;
 }
 function changePath(change) { return change.new_path ?? change.old_path; }
+const PORTION_OWED_PERCENT = 75;
+function changeWeight(change) { return 1 + (change.additions ?? 0) + (change.deletions ?? 0); }
+function portionOwed({ changes, budget, outstanding = false }) {
+  const total = changes.reduce((sum, change) => sum + changeWeight(change), 0);
+  const threshold = Math.ceil(budget * PORTION_OWED_PERCENT / 100);
+  const reason = outstanding ? 'outstanding' : changes.length === 0 ? 'no-delta' : total < threshold ? 'below-threshold' : 'owed';
+  return { owed: reason === 'owed', reason, weight: total, threshold };
+}
 function pathGroups(changes, budget) {
-  const weight = change => 1 + (change.additions ?? 0) + (change.deletions ?? 0);
   const directories = new Map();
   for (const change of [...changes].sort((a, b) => changePath(a) < changePath(b) ? -1 : changePath(a) > changePath(b) ? 1 : 0)) {
     const directory = path.posix.dirname(changePath(change));
@@ -147,12 +185,12 @@ function pathGroups(changes, budget) {
   const groups = [];
   let open = null;
   const place = items => {
-    const size = items.reduce((sum, change) => sum + weight(change), 0);
+    const size = items.reduce((sum, change) => sum + changeWeight(change), 0);
     if (open && open.size + size <= budget) { open.changes.push(...items); open.size += size; }
     else groups.push(open = { changes: [...items], size });
   };
   for (const items of directories.values()) {
-    if (items.reduce((sum, change) => sum + weight(change), 0) <= budget) place(items);
+    if (items.reduce((sum, change) => sum + changeWeight(change), 0) <= budget) place(items);
     else for (const change of items) place([change]);
   }
   return groups.map((group, index) => ({ id: 'part-' + (index + 1), ordinal: index + 1, changes: group.changes,
@@ -190,11 +228,11 @@ function normalizePartResult(result, group, integrator) {
     const { id, path: file, line, line_text, summary, failure_scenario, rule, fix_ticket, type, evidence, ticket } = finding;
     if (integrator && typeof finding.blocking !== 'boolean') fail('INVALID_RESULT', 'part finding blocking must be a boolean');
     const blocker = integrator ? finding.blocking : findingSeverity(finding) === 'BLOCKER';
-    const { title, scope, files, depends_on } = object(fix_ticket) ? fix_ticket : {};
+    const { title, scope, files, depends_on, decision } = object(fix_ticket) ? fix_ticket : {};
     return JSON.parse(JSON.stringify({ id, ...(integrator ? { type, blocking: blocker, evidence, ticket }
       : { severity: findingSeverity(finding), path: file, line, line_text, failure_scenario, rule }), summary,
       ...(blocker ? { ref: `PB-${group.ordinal}-${index + 1}` } : {}),
-      fix_ticket: object(fix_ticket) ? { title, scope, files, depends_on } : undefined }));
+      fix_ticket: object(fix_ticket) ? { title, scope, files, depends_on, decision: fixDecision(decision) || undefined } : undefined }));
   });
   const part = { id: group.id, ordinal: group.ordinal, paths: group.paths, review_completeness: result.review_completeness,
     limitations: partList(result.limitations, 'limitations'), unresolved_sources: partList(result.unresolved_sources, 'unresolved_sources'),
@@ -264,11 +302,14 @@ function normalizeFinal(result, parts, options) {
     fail('JUDGMENT_OUTCOME_MISMATCH', 'an unresolved part BLOCKER requires a blocking finding');
   return own.length ? { ...normalized, part_dispositions: own.map(({ ref, disposition, justification }) => ({ ref, disposition, justification })) } : normalized;
 }
-function normalizeResult(result, { round, scope, priorFindings = [], readSource, extension = null } = {}) {
+function normalizeResult(result, { round, slot, scope, priorFindings = [], readSource, extension = null } = {}) {
   if (!object(result) || !Array.isArray(result.findings) || result.findings.length > 128)
     fail('INVALID_RESULT', 'review requires at most 128 findings');
-  if (!positive(round) || round > ROUND_CEILING || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
-  validateReviewExtension(extension, round);
+  if (Object.hasOwn(result, 'review_slot')) fail('INVALID_RESULT', 'review_slot is reserved to the host');
+  if (!positive(round) || round > LINEAGE_BOUND || !['full', 'delta'].includes(scope)) fail('INVALID_RESULT', 'invalid review round or scope');
+  if (slot !== undefined && slot !== null && !(Number.isSafeInteger(slot) && slot >= 1 && slot <= ROUND_CEILING && slot <= round))
+    fail('INVALID_RESULT', 'invalid review slot');
+  validateReviewExtension(extension, slot === undefined ? round : slot);
   const limitations = boundedList(result.limitations, 'limitations');
   const unresolvedSources = boundedList(result.unresolved_sources, 'unresolved_sources');
   if (!['complete', 'incomplete'].includes(result.review_completeness)) fail('INVALID_RESULT', 'review_completeness must be complete or incomplete');
@@ -306,7 +347,7 @@ function normalizeResult(result, { round, scope, priorFindings = [], readSource,
     const prior = citation.identity ? priorByIdentity.get(citation.identity) : null;
     returned.push({ id, rule, severity, path: file, line, summary: finding.summary,
       ...(bounded(finding.failure_scenario) ? { failure_scenario: finding.failure_scenario } : {}),
-      ...(severity === 'BLOCKER' ? { fix_ticket: finding.fix_ticket } : {}),
+      ...(severity === 'BLOCKER' ? { fix_ticket: sealedFixTicket(finding.fix_ticket) } : {}),
       ...citation, classification: prior ? 'prior' : 'new', ...(prior ? { ref: prior.ref } : {}), blocking: severity === 'BLOCKER' });
   }
   const dispositionMap = new Map();
@@ -369,7 +410,8 @@ function normalizeResult(result, { round, scope, priorFindings = [], readSource,
     fail('JUDGMENT_OUTCOME_MISMATCH', 'claimed verdict differs from completeness or blocking findings');
   return { ...result, findings, dispositions: [...dispositionMap.values()], verdict, blocking_count: blockingCount, finding_count: findings.length,
     review_round: round, review_scope: scope, review_completeness: complete ? 'complete' : 'incomplete',
-    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}) };
+    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}),
+    ...(slot !== undefined ? { review_slot: slot } : {}) };
 }
 function countableVerdicts({ priorVerdicts, head, isAncestor }) {
   const countable = [], heads = new Set();
@@ -411,8 +453,8 @@ function coverageComplete({ verdict, priorVerdicts, mergeBase, isAncestor }) {
   return !!root && isAncestor(root, mergeBase) && isAncestor(mergeBase, verdict.head);
 }
 function nextRound(options) {
-  const verdicts = countableVerdicts(options), used = verdicts.length;
-  if (used >= (options.limit ?? ROUND_CAP)) return { round: null, state: 'limit', rounds_used: used, reason: 'spent' };
+  const verdicts = countableVerdicts(options), used = verdicts.length, spent = options.spent ?? used;
+  if (spent >= (options.limit ?? ROUND_CAP)) return { round: null, state: 'limit', rounds_used: used, reason: 'spent' };
   const inherit = used && verdicts.at(-1).answer_authenticated !== false
     && (options.mergeBase === undefined || coverageComplete({ verdict: verdicts.at(-1),
     priorVerdicts: verdicts, mergeBase: options.mergeBase, isAncestor: options.isAncestor }));
@@ -424,20 +466,46 @@ function extensionState({ records, countable, head, baseCommit }) {
   return records.filter(record => record.base_commit === baseCommit && (record.head === head
     || countable.some(verdict => verdict.head === record.head && verdict.sealed_at > record.created_at)));
 }
-// @contract: the record store is read only once the countable verdicts reach ROUND_CAP.
+function finalSet(ticketSet) {
+  return Array.isArray(ticketSet) && ticketSet.length > 0
+    && ticketSet.every(entry => object(entry) && object(entry.evidence) && entry.evidence.status === 'merged');
+}
+function reviewBudget({ countable, prior = [], head }) {
+  const finals = countable.filter(verdict => verdict.review_slot !== null);
+  return { lineage: countable.length, finals: finals.length, portions: countable.length - finals.length,
+    spent: finals.filter(verdict => verdict.verdict === 'needs-fix').length,
+    incompleteOnHead: prior.filter(verdict => verdict.head === head && verdict.review_completeness === 'incomplete'
+      && verdict.review_slot !== null).length };
+}
+function budgetRefusal(budget, portion) {
+  if (budget.lineage >= LINEAGE_BOUND) return 'lineage';
+  if (portion) return budget.portions >= PORTION_BOUND ? 'portions' : null;
+  if (budget.finals >= FINAL_BOUND) return 'ceiling';
+  return budget.incompleteOnHead >= INCOMPLETE_BOUND ? 'incomplete' : null;
+}
+// @contract: the record store is read only once the spent rounds reach ROUND_CAP, and never for a portion.
 function roundLookup(options) {
-  const countable = countableVerdicts(options);
-  const valid = countable.length < ROUND_CAP ? [] : extensionState({ ...options, countable, records: options.readRecords() });
+  const countable = countableVerdicts(options), portion = options.portion === true;
+  const budget = reviewBudget({ countable, prior: options.priorVerdicts, head: options.head });
+  const reason = budgetRefusal(budget, portion);
+  const idle = { countable, limit: portion ? LINEAGE_BOUND : ROUND_CAP, extension: null, slot: null, spent: budget.spent, budget };
+  if (reason) return { ...idle, round: null, state: 'limit', rounds_used: budget.lineage, reason };
+  if (portion) return { ...idle, ...nextRound({ ...options, limit: LINEAGE_BOUND, spent: 0 }) };
+  const valid = budget.spent < ROUND_CAP ? [] : extensionState({ ...options, countable, records: options.readRecords() });
   const limit = Math.min(ROUND_CEILING, ROUND_CAP + valid.length), here = valid.find(record => record.head === options.head);
   const extension = here ? { operator: here.operator, at: here.created_at, reason: here.reason } : null;
-  const next = nextRound({ ...options, limit });
-  const refused = next.state === 'ready' && countable.length >= ROUND_CAP && !(extension && next.scope === 'delta');
-  return { countable, ...(refused ? { round: null, state: 'limit', rounds_used: next.rounds_used,
-    reason: extension ? 'no-delta' : 'no-record' } : next), limit, extension };
+  const next = nextRound({ ...options, limit, spent: budget.spent });
+  const refused = next.state === 'ready' && budget.spent >= ROUND_CAP && !(extension && next.scope === 'delta');
+  const result = refused ? { round: null, state: 'limit', rounds_used: next.rounds_used, reason: extension ? 'no-delta' : 'no-record' } : next;
+  return { countable, ...result, limit, extension, slot: result.state === 'ready' ? budget.spent + 1 : null, spent: budget.spent, budget };
 }
 const LIMIT_REASONS = {
   'no-record': 'no extension record bound to this head exists; no further review can launch',
   'no-delta': 'the extended round must be a delta from the last counted review; the coverage chain does not allow one, so no full review will run',
+  ceiling: 'eight complete final reviews have run; no further review can launch',
+  incomplete: 'two reviews of this head were incomplete; no further review can launch',
+  portions: 'the portion reviews of this epic are used up; no further portion can launch',
+  lineage: 'the review lineage of this epic is at its bound; no further review can launch',
 };
 function limitMessage({ limit, reason }) {
   return LIMIT_REASONS[reason] || `${['three', 'four', 'five'][limit - ROUND_CAP]} rounds are spent; no further review can launch`;
@@ -622,11 +690,12 @@ function assemblePacket({ subject, identity, exactDiff, integrationBase, ticketS
     prior_findings: priorFindings.map(({ identity: _identity, stored_identity: _stored, disagreement_identity: _disagreement, ...finding }) => finding),
     review_round: round.round, review_scope: round.scope, prior_head: round.priorHead || null,
     ...(round.extension ? { review_extension: round.extension } : {}),
+    ...(round.slot !== undefined ? { review_slot: round.slot } : {}),
     change_metadata: changeMetadata, contract_digest: contractDigest(referenceDigest),
     ...(part ? { part: { id: part.id, ordinal: part.ordinal, of: groups.length, paths: part.paths } } : {}), ...(parts?.length ? { parts } : {}) };
 }
 function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(['code-review',head,baseCommit,contract].join('\n')); }
-module.exports = { CONTRACT_ID, ROUND_CAP, ROUND_CEILING, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
+module.exports = { FIX_DECISION_CHANGES, FIX_DECISION_TOUCHES, fixDecision, PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
   assemblePacket, reuseKey };

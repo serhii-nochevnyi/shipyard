@@ -834,22 +834,20 @@ test('a human head approval merges and journals checkpoint review', () => {
   assert.ok(journal.split('\n').some((line) => line && JSON.parse(line).checkpoint === 'review'));
 });
 
-test('a stale built-in bot review does not hide a human approval on the head', () => {
+test('a stale bot review is dropped and a person approval on the head still merges', () => {
   const staleBot = { ...approval('coderabbitai[bot]', 'Bot'), commit_id: 'old-head',
     submitted_at: '2026-09-28T01:00:00Z' };
   const { result } = reviewMerge([staleBot, approval('alice')]);
   assert.strictEqual(result.merged, true, result.blockers.join('; '));
 });
 
-test('foreign checkpoint uses its own empty bot config and keeps live human-head approval', () => {
+test('foreign checkpoint keeps live person-head approval and drops a stale bot row', () => {
   const repo = 'foreign/target';
   const root = project({
     tickets: { A: { human_checkpoint: true, checkpoint: 'review', repo,
       branch: 'ticket/A', epic: 'epic/21-x' } },
     state: { A: { ...openGreen(9, 'ticket/A', 'epic/21-x'), repo } },
-    config: { ...epicConfig, delivery_pipeline: { reviewer_bots: {
-      'acme/demo': ['alice'], [repo]: [],
-    } } },
+    config: epicConfig,
   });
   const log = path.join(root, 'gh-calls.log');
   const staleBot = { ...approval('coderabbitai[bot]', 'Bot'), commit_id: 'old-head',
@@ -862,7 +860,7 @@ test('foreign checkpoint uses its own empty bot config and keeps live human-head
   const staleEnv = onPath(stubGh(), { ...base, STUB_REVIEWS: JSON.stringify([staleBot]) });
   const stale = JSON.parse(run(root, ['duty', '--json'], { env: staleEnv }).stdout).items[0];
   assert.strictEqual(stale.action, 'human', stale.why);
-  assert.ok(fs.readFileSync(log, 'utf8').includes(`api repos/${repo}/rules/branches/`));
+  assert.ok(!fs.readFileSync(log, 'utf8').includes('/rules/branches/'));
 });
 
 test('unreadable live review history never authorizes checkpoint merge', () => {
@@ -925,16 +923,8 @@ for (const [label, reviews, overrides] of [
   });
 }
 
-test('a configured bot login cannot authorize a review checkpoint', () => {
-  const root = project({
-    tickets: { A: { human_checkpoint: true, checkpoint: 'review', branch: 'ticket/A', epic: 'epic/21-x' } },
-    state: { A: openGreen(9, 'ticket/A', 'epic/21-x') },
-    config: { ...epicConfig, delivery_pipeline: { reviewer_bots: { 'acme/demo': ['review-helper*'] } } },
-  });
-  const env = onPath(stubGh(), { STUB_BASE: 'epic/21-x', STUB_HEAD: 'ticket/A',
-    STUB_HEAD_OID: 'head-1', STUB_PR: '9', STUB_REVIEW_DECISION: '"APPROVED"',
-    STUB_REVIEWS: JSON.stringify([approval('review-helper-1')]) });
-  const result = JSON.parse(run(root, ['merge', 'A', '--json'], { env }).stdout).results[0];
+test('a bot approval of the head does not satisfy a review checkpoint', () => {
+  const { result } = reviewMerge([approval('reviewer-app[bot]', 'Bot'), approval('reviewer-app[bot]', 'User')]);
   assert.strictEqual(result.merged, false);
   assert.ok(result.blockers.includes('awaiting human review'), result.blockers.join('; '));
 });
@@ -1885,7 +1875,7 @@ function reachabilityEnv(log, extra = {}) {
   });
 }
 
-test('a local checkout compares declared blobs even when unrelated blobs differ', () => {
+function localCheckoutMerge(prep) {
   const root = project({
     tickets: { 'T-43-04': { repo: 'acme/demo', phase: 43, branch: 'ticket/T-43-04', epic: 'epic/24-x', files: ['src/declared.txt'] } },
     state: { 'T-43-04': { ...openGreen(9, 'ticket/T-43-04', 'epic/24-x'), epic: 'epic/24-x', repo: 'acme/demo' } },
@@ -1918,14 +1908,32 @@ test('a local checkout compares declared blobs even when unrelated blobs differ'
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   config.pipeline.repos = { 'acme/demo': checkout };
   fs.writeFileSync(configFile, JSON.stringify(config));
+  prep(root);
   const log = logFile('reachability-local');
   const r = JSON.parse(run(root, ['merge', 'T-43-04', '--json'], {
     env: reachabilityEnv(log, { STUB_HEAD_OID: headSha, STUB_TRAILER_HEAD: headSha }),
   }).stdout).results[0];
+  return { r, log };
+}
+
+test('a local checkout compares declared blobs even when unrelated blobs differ', () => {
+  const { r, log } = localCheckoutMerge(() => {});
   assert.strictEqual(r.merged, true, (r.blockers || []).join('; '));
   assert.strictEqual(r.reachability.ok, true, r.reachability.why);
   assert.strictEqual(r.reachability.checked, 1);
   assert.ok(!callsIn(log).some((call) => call.includes('/contents/') || call.includes('/git/trees/')), callsIn(log).join('\n'));
+});
+
+test('a recorded scope extension is checked by epic reachability', () => {
+  const { addScopeExtension } = require('../../plugins/delivery-pipeline/scripts/graph-dir.cjs');
+  const { r } = localCheckoutMerge((root) => addScopeExtension(path.join(root, '.planning', 'graph'), 'T-43-04', ['outside.txt']));
+  assert.strictEqual(r.reachability.checked, 2, JSON.stringify(r.reachability));
+});
+
+test('a corrupt scope extension record makes reachability unknown and keeps the merge', () => {
+  const { r } = localCheckoutMerge((root) => fs.writeFileSync(path.join(root, '.planning', 'graph', 'scope-extensions.json'), '{not json'));
+  assert.strictEqual(r.reachability.ok, null);
+  assert.match(r.reachability.why, /scope-extensions\.json/);
 });
 
 test('a truncated path-scoped API tree returns unknown and never requests the full tree', () => {
@@ -2037,20 +2045,30 @@ test('zero unresolved threads → wait-human, with the remedy a person can act o
   assert.strictEqual(d.human_count, 1, 'and it is counted as a PR waiting on a human');
 });
 
-test('a bot verdict with no open thread is asked for again once; a human one is never overridden', () => {
+test('an account verdict with no open thread parks as wait-human on every base and is never requested again', () => {
   const head = 'b'.repeat(40);
   const review = (login, type) => ({ user: { login, type }, state: 'CHANGES_REQUESTED', commit_id: head, submitted_at: '2026-10-01T00:00:00Z' });
-  const duty = (root, ...reviews) => JSON.parse(run(root, ['duty', '--json'], { env: crEnv({
-    STUB_HEAD_OID: head, STUB_REVIEW_DECISION: '"CHANGES_REQUESTED"', STUB_REVIEWS: JSON.stringify(reviews) }) }).stdout);
+  const duty = (root, base, ...reviews) => JSON.parse(run(root, ['duty', '--json'], { env: crEnv({
+    STUB_BASE: base, STUB_HEAD_OID: head, STUB_REVIEW_DECISION: '"CHANGES_REQUESTED"', STUB_REVIEWS: JSON.stringify(reviews) }) }).stdout);
   const bot = review('coderabbitai[bot]', 'Bot');
   const root = crRoot();
-  const first = duty(root, bot);
-  assert.strictEqual(first.items[0].action, 'rerequest', first.items[0].why);
-  assert.strictEqual(first.actionable_count, 1);
-  assert.strictEqual(duty(root, bot, review('alice', 'User')).items[0].action, 'wait-human');
-  const journal = path.join(root, '.planning', 'graph', 'delivery-log.jsonl');
-  fs.writeFileSync(journal, JSON.stringify({ ts: '2026-10-02T00:00:00Z', event: 'review_rerequest', ticket: 'T-CR', pr: 9, head }) + '\n');
-  assert.strictEqual(duty(root, bot).items[0].action, 'wait-human');
+  for (const base of ['epic/24-x', 'main']) {
+    for (const reviews of [[bot], [bot, review('alice', 'User')]]) {
+      const d = duty(root, base, ...reviews);
+      assert.strictEqual(d.items[0].action, 'wait-human', d.items[0].why);
+      assert.ok(/re-review or dismiss/.test(d.items[0].why), d.items[0].why);
+      assert.strictEqual(d.actionable_count, 0);
+      assert.strictEqual(d.human_count, 1);
+    }
+  }
+});
+
+test('the guard knows no rerequest action and refuses one', () => {
+  const duty = JSON.parse(run(crRoot(), ['duty', '--json'], { env: crEnv() }).stdout);
+  assert.ok(!JSON.stringify(duty).includes('rerequest'));
+  const out = run(crRoot(), ['act', 'T-CR', '--action', 'rerequest'], { env: crEnv() });
+  assert.notStrictEqual(out.status, 0);
+  assert.match(String(out.stderr) + String(out.stdout), /unknown Sentinel action/);
 });
 
 test('threads that cannot be read are NOT zero threads — review-fix stands', () => {
@@ -2263,7 +2281,7 @@ const FIX_ARGS = (over = {}) => ({
   prs: [{
     id: 'T-24-06', pr: 42, branch: 'ticket/T-24-06', worktreePath: '/wt/T-24-06',
     planPath: '/proj/.planning/phases/24/24-06-PLAN.md', needsCiFix: true,
-    base: 'epic/24-x', model: 'claude-sonnet-5-5', effort: 'high', ...over,
+    base: 'epic/24-x', model: 'claude-sonnet-5-6', effort: 'high', ...over,
   }],
   ciFixRefPath: '/refs/ci-fix.md',
   reviewFixRefPath: '/refs/review-fix.md',
@@ -2436,37 +2454,16 @@ const staleBotEnv = (extra = {}) => {
 };
 const mergeReview = (root, env) => JSON.parse(run(root, ['merge', 'T-AR', '--json'], { env }).stdout).results[0];
 
-test('one review_rerequest is journalled, then the same head escalates with the command', () => {
+test('a stale bot approval blocks the merge without asking any reviewer', () => {
   const root = arRoot();
-  const log = logFile('review-rerequest');
-  const env = staleBotEnv({ STUB_LOG: log });
-  const first = mergeReview(root, env);
-  assert.match(first.blockers.join('; '), /re-requested/);
-  const second = mergeReview(root, env);
-  assert.match(second.blockers.join('; '), /reviewers\.cjs reinit 9 --force/);
-  assert.match(second.blockers.join('; '), /escalated/);
-  assert.match(mergeReview(root, env).blockers.join('; '), /escalated/);
-  const rows = fs.readFileSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl'), 'utf8')
-    .split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  const requests = rows.filter((row) => row.event === 'review_rerequest');
-  assert.strictEqual(requests.length, 1);
-  assert.strictEqual(rows.filter((row) => row.event === 'escalation').length, 1);
-  assert.strictEqual(requests[0].head, SHA_LIVE);
-  assert.deepStrictEqual(requests[0].reviewers, ['coderabbitai', 'copilot']);
-  assert.strictEqual(callsIn(log).filter((line) => line.startsWith('pr comment ')).length, 1);
-});
-
-test('a rejected re-request is recorded once and the next tick escalates', () => {
-  const root = arRoot();
-  const log = logFile('review-rejected');
-  const env = staleBotEnv({ STUB_LOG: log, STUB_REQUEST_FAIL: '1' });
-  assert.match(mergeReview(root, env).blockers.join('; '), /re-request failed/);
-  assert.match(mergeReview(root, env).blockers.join('; '), /reviewers\.cjs reinit 9 --force/);
-  const rows = fs.readFileSync(path.join(root, '.planning', 'graph', 'delivery-log.jsonl'), 'utf8')
-    .split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  assert.strictEqual(rows.filter((row) => row.event === 'review_rerequest').length, 1);
-  assert.deepStrictEqual(rows.find(row => row.event === 'review_rerequest').reviewers, []);
-  assert.strictEqual(callsIn(log).filter((line) => line.startsWith('pr comment ')).length, 1);
+  const log = logFile('review-stale');
+  const result = mergeReview(root, staleBotEnv({ STUB_LOG: log }));
+  assert.strictEqual(result.merged, false);
+  assert.doesNotMatch(result.blockers.join('; '), /re-request|reinit/);
+  assert.strictEqual(callsIn(log).filter((line) => line.startsWith('pr comment ')).length, 0);
+  assert.strictEqual(callsIn(log).filter((line) => /requested_reviewers/.test(line)).length, 0);
+  const journal = path.join(root, '.planning', 'graph', 'delivery-log.jsonl');
+  assert.strictEqual(fs.existsSync(journal) && /review_rerequest/.test(fs.readFileSync(journal, 'utf8')), false);
 });
 
 test('GitHub BLOCKED still refuses when stale bot evidence is ignorable', () => {
@@ -2728,81 +2725,20 @@ test('merge handoff records a queued submission and releases only after the actu
   assert.ok(f.remote().calls[0].includes(handoffHead));
 });
 
-for (const lostReview of ['accepted', 'absent']) test(`Sentinel resumes an interrupted ${lostReview} reviewer request`, () => {
-  const f = handoffFixture({ childCount: 0 });
-  f.env.STUB_RULES_FAIL = '1';
-  f.change(remote => {
-    Object.assign(remote.prs[9], { draft: false, title: `${handoffParent}: change`, body: `Ticket: ${handoffParent}`,
-      html_url: `https://github.com/${handoffRepo}/pull/9` });
-    remote.prs[9].base.sha = handoffTargetHead;
-    Object.assign(remote, { rerequest: true, lostReview, reviews: [{
-      id: 20, state: 'APPROVED', commit_id: 'f'.repeat(40), submitted_at: '2026-09-07T09:00:00Z',
-      user: { login: 'coderabbitai[bot]', type: 'Bot' },
-    }] });
-  });
-  const act = () => {
-    const response = f.invoke(['act', handoffParent, '--action', 'rerequest']);
-    assert.equal(response.status, 0, response.stderr);
-    return JSON.parse(response.stdout);
-  };
-  assert.ok(act().error);
-  const first = f.remote();
-  assert.deepStrictEqual(first.calls.map(args => args[1]), ['comment']);
-  const body = first.calls[0][first.calls[0].indexOf('--body') + 1];
-  assert.match(body, /^@coderabbitai full review\n\n<!-- shipyard-review:[0-9a-f-]{36} -->$/);
-  assert.deepStrictEqual(first.comments.map(comment => comment.body), lostReview === 'accepted' ? [body] : []);
-  f.change(remote => { remote.prs[9].base.sha = 'e'.repeat(40); });
-  assert.match(act().error, /another PR base/);
-  f.change(remote => { remote.prs[9].base.sha = handoffTargetHead; });
-  assert.deepStrictEqual(act(), { confirmed: true, reviewers: ['coderabbitai', 'copilot'] });
-  assert.deepStrictEqual(act(), { already: true, confirmed: true });
-  assert.deepStrictEqual(f.remote().comments.map(comment => comment.body), [body]);
-  assert.equal(f.remote().calls.filter(args => args[1] === 'comment').length, lostReview === 'accepted' ? 1 : 2);
-  assert.equal(f.remote().calls.filter(args => args.includes('POST')).length, 1);
-  const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepStrictEqual(journal.filter(row => row.event === 'review_rerequest').map(row => row.reviewers), [['coderabbitai', 'copilot']]);
-});
-
-test('review request readback uses the retained marker and only new reviews on the exact head', async () => {
-  const { observeReviewRequest } = require(path.join(path.dirname(SENTINEL), 'reviewers.cjs'));
-  const { digest } = require(path.join(path.dirname(SENTINEL), 'run-controller.cjs'));
-  const branch = 'ticket/parent';
-  const login = 'copilot-pull-request-reviewer[bot]';
-  const subject = { repo: handoffRepo, number: 9, branch, head: handoffHead, base: handoffEpic, baseOid: handoffTargetHead };
-  const pr = { number: 9, state: 'open', html_url: `https://github.com/${handoffRepo}/pull/9`,
-    head: { ref: branch, sha: handoffHead, repo: { full_name: handoffRepo } },
-    base: { ref: handoffEpic, sha: handoffTargetHead, repo: { full_name: handoffRepo } } };
-  const marker = '<!-- shipyard-review:11111111-1111-4111-8111-111111111111 -->';
-  const foreign = '<!-- shipyard-review:22222222-2222-4222-8222-222222222222 -->';
-  const retained = { subject, review: {
-    digest: digest(['reinit', handoffRepo, 9, handoffHead, handoffEpic, handoffTargetHead, [], null, null, null, true]),
-    steps: { coderabbit: { marker, before: { lastRequest: 0, lastBot: 1 }, submitted: true, tracked: true },
-      request: { marker: foreign, before: [19], submitted: true, tracked: true } },
-  } };
-  const before = structuredClone(retained);
-  const apiReview = (id, commit_id = handoffHead) => ({ id, commit_id, user: { login } });
-  let reviews = [apiReview(19), apiReview(20, handoffLanding)];
-  let comments = [{ id: 21, body: `@coderabbitai full review\n\n${foreign}` }];
-  const read = async args => {
-    assert.equal(args[0], 'api');
-    assert.ok(args[1].startsWith('repos/' + handoffRepo + '/'));
-    if (args[1].endsWith('/pulls/9')) return pr;
-    if (args[1].endsWith('/requested_reviewers')) return { users: [] };
-    assert.deepEqual(args.slice(2), ['--paginate', '--slurp']);
-    if (args[1].endsWith('/comments')) return [comments];
-    assert.ok(args[1].endsWith('/reviews'));
-    return [reviews];
-  };
-  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: null });
-  reviews.push(apiReview(22));
-  assert.deepEqual((await observeReviewRequest(retained, read)).steps, { coderabbit: null, request: { review_id: 22 } });
-  reviews.push(apiReview(23));
-  await assert.rejects(observeReviewRequest(retained, read), /exact-head review receipt is ambiguous/);
-  comments = [{ id: 21, body: `someone else quoted ${marker}` }];
-  await assert.rejects(observeReviewRequest(retained, read), /identity, body or parent is unverified/);
-  assert.deepEqual(retained, before);
-  delete retained.review.steps.coderabbit.marker;
-  await assert.rejects(observeReviewRequest(retained, read), /retained reviewer marker/);
+test('the merge check retires an unsettled review request as not_applied and then continues', () => {
+  const src = fs.readFileSync(SENTINEL, 'utf8');
+  const start = src.indexOf('if (pendingReviewRequest(live)) {');
+  assert.ok(start > 0, 'the merge check must look for an unsettled review request');
+  const body = src.slice(start, src.indexOf("if (live.state === 'MERGED')", start));
+  assert.match(body, /would be retired before merging/);
+  assert.match(body, /if \(owner\) retireReviewRequests\(live\)/);
+  assert.ok(src.indexOf('pendingReviewRequest(live)') < src.indexOf("pr.reviewDecision === 'CHANGES_REQUESTED'"),
+    'the retirement runs before the eligibility gates');
+  assert.match(src, /settleObservedEffect\(pending\.id, \{ retired: true, observed: false \}, 'not_applied'\)/);
+  assert.match(src, /readEpic\(epicScope\)\.checkpoint\?\.intents/);
+  for (const dead of ['rerequestReviewOnce', 'currentReviewRequest', 'reviewRequested(', "'reinit'"]) {
+    assert.ok(!src.includes(dead), `${dead} must be gone from the sentinel`);
+  }
 });
 
 test('Sentinel reruns only the selected workflow and refuses another run on the same head', () => {
@@ -3087,8 +3023,10 @@ process.exit(result.status ?? 1);
   assert.strictEqual(gitIn(f.root, ['for-each-ref', 'refs/shipyard/reachability/']), '');
   assert.strictEqual(f.remote().calls.filter(call => call[1] === 'push').length, 1, JSON.stringify(result.cascade));
   assert.strictEqual(result.cascade[0].action, 'wait-ci', JSON.stringify(result.cascade));
-  assert.strictEqual(f.remote().comments.length, 1);
+  assert.strictEqual((f.remote().comments || []).length, 0, 'a base repair asks no reviewer');
+  assert.strictEqual(f.remote().calls.filter(call => call.includes('POST')).length, 0);
   const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.strictEqual(journal.filter(row => row.event === 'review_rerequest').length, 0);
   assert.strictEqual(journal.filter(row => row.event === 'base_merge' && row.ticket === handoffChild).length, 1);
 });
 

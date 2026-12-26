@@ -538,12 +538,286 @@ function journalAppend(entry) {
   }, { label: 'failure-signature' });
 }
 
+const CAUSE_FILE = 'ci-causes.json';
+const CAUSE_SCHEMA = 'shipyard.ci-causes.v1';
+const CAUSE_MAX = 64;
+const CAUSE_TICKETS_MAX = 64;
+const CAUSE_SIG = /^[0-9a-f]{16}$/;
+const CAUSE_HEAD = /^[0-9a-fA-F]{7,64}$/;
+const CAUSE_TICKET = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CAUSE_FILE_MAX = 512;
+const CAUSE_ERROR_CLASS_MAX = 64;
+const CAUSE_ROWS_MAX_BYTES = 8 * 1024 * 1024;
+
+function touches(declarations, file) {
+  const pathOwner = require('./path-owner.cjs');
+  return (declarations || []).some((d) => pathOwner.parse(d).error || pathOwner.owns(d, file));
+}
+
+function sharedCause({ signature, file, declared, others, base }) {
+  if (!signature || isUnknownSignature(signature)) return { shared: false, reason: 'unknown_signature', with: [] };
+  if (base) return { shared: true, reason: 'base', with: [] };
+  if (!file) return { shared: false, reason: 'no_file', with: [] };
+  if (touches(declared, file)) return { shared: false, reason: 'touches_file', with: [] };
+  const siblings = (others || []).filter((o) => !touches(o.declared, file)).map((o) => o.ticket).sort();
+  return siblings.length
+    ? { shared: true, reason: 'siblings', with: siblings }
+    : { shared: false, reason: 'single', with: [] };
+}
+
+function readCauses(graphDir) {
+  const file = path.join(graphDir, CAUSE_FILE);
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return {};
+    throw new Error(`${CAUSE_FILE} cannot be read (${file}): ${e.message}`);
+  }
+  const bad = (why) => new Error(`${CAUSE_FILE} is invalid (${file}): ${why}`);
+  let doc;
+  try { doc = JSON.parse(raw); } catch (e) { throw bad(`not JSON: ${e.message}`); }
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  if (!isObj(doc) || doc.schema !== CAUSE_SCHEMA) throw bad(`schema must be ${CAUSE_SCHEMA}`);
+  if (!isObj(doc.causes)) throw bad('causes must be an object');
+  const sigs = Object.keys(doc.causes);
+  if (sigs.length > CAUSE_MAX) throw bad(`more than ${CAUSE_MAX} causes`);
+  for (const sig of sigs) {
+    if (!CAUSE_SIG.test(sig)) throw bad(`signature ${JSON.stringify(sig)} is not 16 lowercase hex digits`);
+    const c = doc.causes[sig];
+    if (!isObj(c)) throw bad(`${sig} must be an object`);
+    if (typeof c.file !== 'string' || c.file.length > CAUSE_FILE_MAX) throw bad(`${sig}.file must be a string of at most 512 characters`);
+    if (typeof c.error_class !== 'string' || c.error_class.length > CAUSE_ERROR_CLASS_MAX) throw bad(`${sig}.error_class must be a string of at most 64 characters`);
+    if (c.base !== null) {
+      if (!isObj(c.base) || !Number.isInteger(c.base.pr) || c.base.pr < 1) throw bad(`${sig}.base.pr must be a positive integer`);
+      if (typeof c.base.head !== 'string' || !CAUSE_HEAD.test(c.base.head)) throw bad(`${sig}.base.head is not a commit sha`);
+    }
+    if (!isObj(c.tickets)) throw bad(`${sig}.tickets must be an object`);
+    const ids = Object.keys(c.tickets);
+    if (ids.length > CAUSE_TICKETS_MAX) throw bad(`${sig} lists more than ${CAUSE_TICKETS_MAX} tickets`);
+    for (const id of ids) {
+      const t = c.tickets[id];
+      if (!CAUSE_TICKET.test(id)) throw bad(`${sig} has an invalid ticket id ${JSON.stringify(id)}`);
+      if (!isObj(t) || typeof t.head !== 'string' || !CAUSE_HEAD.test(t.head)) throw bad(`${sig}.${id}.head is not a commit sha`);
+      if (typeof t.at !== 'string' || Number.isNaN(Date.parse(t.at))) throw bad(`${sig}.${id}.at is not a date`);
+    }
+    const r = c.repair;
+    if (!isObj(r)) throw bad(`${sig}.repair must be an object`);
+    if (!Number.isInteger(r.attempts) || r.attempts < 0 || r.attempts > 1000) throw bad(`${sig}.repair.attempts must be an integer from 0 to 1000`);
+    if (!Array.isArray(r.tickets) || r.tickets.length > 16 || !r.tickets.every((id) => typeof id === 'string' && CAUSE_TICKET.test(id))) {
+      throw bad(`${sig}.repair.tickets must list at most 16 ticket ids`);
+    }
+  }
+  return doc.causes;
+}
+
+function checkCauseRequest({ ticket, head, file, error_class: errorClass, base }) {
+  const refuse = (field, why) => new Error(`${CAUSE_FILE}: ${field} ${why}`);
+  const absent = (v) => v === undefined || v === null || v === '';
+  if (!absent(ticket) && !(typeof ticket === 'string' && CAUSE_TICKET.test(ticket))) throw refuse('ticket', 'must be a ticket id');
+  if (!absent(ticket) && !(typeof head === 'string' && CAUSE_HEAD.test(head))) throw refuse('head', 'must be a commit sha of 7 to 64 hex digits');
+  if (!absent(file) && !(typeof file === 'string' && file.length <= CAUSE_FILE_MAX)) throw refuse('file', `must be a string of at most ${CAUSE_FILE_MAX} characters`);
+  if (!absent(errorClass) && !(typeof errorClass === 'string' && errorClass.length <= CAUSE_ERROR_CLASS_MAX)) {
+    throw refuse('error_class', `must be a string of at most ${CAUSE_ERROR_CLASS_MAX} characters`);
+  }
+  if (base !== undefined && base !== null) {
+    if (typeof base !== 'object' || Array.isArray(base)) throw refuse('base', 'must be an object');
+    if (!Number.isInteger(base.pr) || base.pr < 1) throw refuse('base.pr', 'must be a positive integer');
+    if (typeof base.head !== 'string' || !CAUSE_HEAD.test(base.head)) throw refuse('base.head', 'must be a commit sha of 7 to 64 hex digits');
+  }
+}
+
+function recordCause(graphDir, { signature, ticket, head, file, error_class: errorClass, base }) {
+  if (!signature || isUnknownSignature(signature) || !CAUSE_SIG.test(signature)) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(signature)} is not a known signature and cannot be recorded`);
+  }
+  checkCauseRequest({ ticket, head, file, error_class: errorClass, base });
+  const { writeAtomic } = require('./lock.cjs');
+  const target = path.join(graphDir, CAUSE_FILE);
+  return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
+    const causes = readCauses(graphDir);
+    let changed = false;
+    let cause = causes[signature];
+    if (!cause) {
+      if (Object.keys(causes).length >= CAUSE_MAX) throw new Error(`${CAUSE_FILE} already holds ${CAUSE_MAX} causes`);
+      cause = { file: '', error_class: '', base: null, tickets: {}, repair: { attempts: 0, tickets: [] } };
+      causes[signature] = cause;
+      changed = true;
+    }
+    if (file && file !== cause.file) { cause.file = file; changed = true; }
+    if (errorClass && errorClass !== cause.error_class) { cause.error_class = errorClass; changed = true; }
+    if (base && (!cause.base || cause.base.pr !== base.pr || cause.base.head !== base.head)) {
+      cause.base = { pr: base.pr, head: base.head };
+      changed = true;
+    }
+    if (ticket && (!cause.tickets[ticket] || cause.tickets[ticket].head !== head)) {
+      if (!cause.tickets[ticket] && Object.keys(cause.tickets).length >= CAUSE_TICKETS_MAX) {
+        throw new Error(`${CAUSE_FILE}: ${signature} already lists ${CAUSE_TICKETS_MAX} tickets`);
+      }
+      cause.tickets[ticket] = { head, at: new Date().toISOString() };
+      changed = true;
+    }
+    if (changed) {
+      fs.mkdirSync(graphDir, { recursive: true });
+      writeAtomic(target, JSON.stringify({ schema: CAUSE_SCHEMA, causes }, null, 2) + '\n');
+    }
+    return cause;
+  }, { label: 'ci-causes' });
+}
+
+const REPAIR_ATTEMPTS_MAX = 1000;
+const REPAIR_TICKETS_MAX = 16;
+
+function recordRepair(graphDir, { signature, ticket }) {
+  if (typeof signature !== 'string' || !CAUSE_SIG.test(signature)) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(signature)} is not a known signature and no repair can be counted for it`);
+  }
+  if (typeof ticket !== 'string' || !CAUSE_TICKET.test(ticket)) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(ticket)} is not a ticket id`);
+  }
+  const { writeAtomic } = require('./lock.cjs');
+  const target = path.join(graphDir, CAUSE_FILE);
+  return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
+    const causes = readCauses(graphDir);
+    const cause = causes[signature];
+    if (!cause) throw new Error(`${CAUSE_FILE}: ${signature} has no recorded cause, so no repair can be counted for it`);
+    const { repair } = cause;
+    // @invariant: a repair id is counted once per cause; the list is a bounded window and attempts is the total.
+    if (!repair.tickets.includes(ticket)) {
+      if (repair.attempts >= REPAIR_ATTEMPTS_MAX) throw new Error(`${CAUSE_FILE}: ${signature} already counts ${REPAIR_ATTEMPTS_MAX} repair attempts`);
+      repair.attempts += 1;
+      repair.tickets.push(ticket);
+      if (repair.tickets.length > REPAIR_TICKETS_MAX) repair.tickets.shift();
+      writeAtomic(target, JSON.stringify({ schema: CAUSE_SCHEMA, causes }, null, 2) + '\n');
+    }
+    return { attempts: repair.attempts, tickets: [...repair.tickets] };
+  }, { label: 'ci-causes' });
+}
+
+function clearBase(graphDir, { head }) {
+  if (head !== null && !(typeof head === 'string' && CAUSE_HEAD.test(head))) {
+    throw new Error(`${CAUSE_FILE}: ${JSON.stringify(head)} is neither null nor a commit sha`);
+  }
+  const { writeAtomic } = require('./lock.cjs');
+  const target = path.join(graphDir, CAUSE_FILE);
+  return withLock(lockDirFor(path.resolve(graphDir, '..', '..')), 'ci-causes', () => {
+    const causes = readCauses(graphDir);
+    const cleared = [];
+    for (const [signature, cause] of Object.entries(causes)) {
+      if (cause.base === null) continue;
+      if (head !== null && cause.base.head.toLowerCase() === head.toLowerCase()) continue;
+      cause.base = null;
+      cleared.push(signature);
+    }
+    if (cleared.length) writeAtomic(target, JSON.stringify({ schema: CAUSE_SCHEMA, causes }, null, 2) + '\n');
+    return cleared.sort();
+  }, { label: 'ci-causes' });
+}
+
+function causeOthers(cause, self, rows, graphDir) {
+  const { declaredFiles } = require('./graph-dir.cjs');
+  return Object.keys(cause.tickets).filter((id) => id !== self && rows[id])
+    .map((id) => ({ ticket: id, declared: declaredFiles(rows[id], id, graphDir) }));
+}
+
+function causeHolds(graphDir, tickets) {
+  const { declaredFiles } = require('./graph-dir.cjs');
+  const rows = tickets || {};
+  const causes = readCauses(graphDir);
+  const best = {};
+  for (const [signature, cause] of Object.entries(causes)) {
+    for (const id of Object.keys(cause.tickets)) {
+      if (!rows[id]) continue;
+      const got = sharedCause({
+        signature, file: cause.file, declared: declaredFiles(rows[id], id, graphDir),
+        others: causeOthers(cause, id, rows, graphDir), base: cause.base !== null,
+      });
+      if (!got.shared) continue;
+      const entry = { signature, reason: got.reason, head: cause.tickets[id].head,
+        at: cause.tickets[id].at, repair: cause.repair.tickets.at(-1) ?? null };
+      const prior = best[id];
+      const later = prior && (Date.parse(entry.at) > Date.parse(prior.at)
+        || (entry.at === prior.at && entry.signature < prior.signature));
+      if (!prior || later) best[id] = entry;
+    }
+  }
+  const out = {};
+  for (const [id, e] of Object.entries(best)) {
+    out[id] = { signature: e.signature, reason: e.reason, head: e.head, repair: e.repair };
+  }
+  return out;
+}
+
+function readTicketRows(graphDir) {
+  const file = path.join(graphDir, 'tickets.json');
+  let stat;
+  try { stat = fs.statSync(file); } catch { return {}; }
+  if (!stat.isFile() || stat.size > CAUSE_ROWS_MAX_BYTES) return {};
+  try {
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return doc && doc.tickets && typeof doc.tickets === 'object' ? doc.tickets : {};
+  } catch { return {}; }
+}
+
+function readBoardRows(graphDir) {
+  const file = path.join(graphDir, 'delivery-state.json');
+  let stat;
+  try { stat = fs.statSync(file); } catch { return {}; }
+  if (!stat.isFile() || stat.size > CAUSE_ROWS_MAX_BYTES) return {};
+  try {
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {};
+  } catch { return {}; }
+}
+
+function parkedSet(graphDir, board, parked) {
+  const out = new Set();
+  const list = parked instanceof Set ? [...parked] : (Array.isArray(parked) ? parked : []);
+  for (const id of list) out.add(id);
+  const root = path.resolve(graphDir, '..', '..');
+  const { activeParks } = require('./escalation-record.cjs');
+  const { activeDrift } = require('./drift-record.cjs');
+  for (const id of Object.keys(activeParks(root, board) || {})) out.add(id);
+  for (const id of Object.keys(activeDrift(root) || {})) out.add(id);
+  return out;
+}
+
+function decideCause({ graphDir, signature, ticket, parked }) {
+  if (!signature || isUnknownSignature(signature)) {
+    return { shared: false, reason: 'unknown_signature', with: [], file: '', repair: null };
+  }
+  const { declaredFiles } = require('./graph-dir.cjs');
+  const cause = readCauses(graphDir)[signature];
+  if (!cause) return { shared: false, reason: 'single', with: [], file: '', repair: null };
+  const rows = readTicketRows(graphDir);
+  const got = sharedCause({
+    signature, file: cause.file, declared: declaredFiles(rows[ticket], ticket, graphDir),
+    others: causeOthers(cause, ticket, rows, graphDir), base: cause.base !== null,
+  });
+  const repair = cause.repair.tickets.at(-1) ?? null;
+  if (got.shared) {
+    const { repairIsLive } = require('./parent-moving.cjs');
+    const board = readBoardRows(graphDir);
+    const live = repairIsLive(repair, {
+      self: ticket, tickets: rows, state: board, parked: parkedSet(graphDir, board, parked),
+    });
+    if (!live) return { shared: false, reason: 'no_live_repair', with: [], file: cause.file, repair };
+  }
+  return { ...got, file: cause.file, repair };
+}
+
+function parkedFlag(flags) {
+  return typeof flags.parked === 'string'
+    ? flags.parked.split(',').map((x) => x.trim()).filter(Boolean) : [];
+}
+
 // ── CLI ─────────────────────────────────────────────────────────────────────
 
 // The value-taking flags are enumerated rather than inferred: a generic
 // `--key value` parser eats the token after `--json` and silently loses a
 // positional argument.
-const VALUE_FLAGS = new Set(['--log', '--job', '--signature', '--head', '--outcome', '--k']);
+const VALUE_FLAGS = new Set(['--log', '--job', '--signature', '--head', '--outcome', '--k',
+  '--file', '--error-class', '--base-pr', '--base-head', '--parked']);
 
 function parseArgs(args) {
   const flags = {};
@@ -552,10 +826,6 @@ function parseArgs(args) {
     const a = args[i];
     if (a === '--json') { flags.json = true; continue; }
     if (VALUE_FLAGS.has(a)) {
-      // A following flag-shaped token (e.g. `--signature --head h1`) is not a
-      // value: consuming it silently used to make `--head` vanish and fail
-      // later with a confusing, unrelated error instead of naming the actual
-      // problem here. Found by Copilot's review of this PR.
       const val = args[i + 1];
       if (val === undefined || val.startsWith('--')) {
         usage(`${a} needs a value (got ${val === undefined ? 'nothing' : `the flag "${val}"`})`);
@@ -614,7 +884,7 @@ if (require.main === module) {
   }
 
   if (cmd === 'verdict') {
-    if (!ticket) usage('usage: failure-signature.cjs verdict <ticket> --signature <sig> --head <sha> [--k <n>] [--json]');
+    if (!ticket) usage('usage: failure-signature.cjs verdict <ticket> --signature <sig> --head <sha> [--k <n>] [--parked T,T] [--json]');
     if (!flags.signature) usage('verdict needs --signature <sig> — compute it first');
     if (!flags.head) usage('verdict needs --head <sha>: "same failure, unchanged tree" is the flake test');
     const k = Number(flags.k);
@@ -638,7 +908,13 @@ if (require.main === module) {
         '  on the Workflow path, or `effort_applied=unknown|unsupported` where the spawn could carry no usable effort.\n'
       );
     }
-    console.log(flags.json ? JSON.stringify(got) : got.verdict);
+    let sharedCause = { shared: false, reason: 'record_unreadable', with: [], file: '', repair: null };
+    try {
+      sharedCause = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket, parked: parkedFlag(flags) });
+    } catch (e) {
+      process.stderr.write(`failure-signature: ${e.message}\n`);
+    }
+    console.log(flags.json ? JSON.stringify({ ...got, shared_cause: sharedCause }) : got.verdict);
     process.exit(0);
   }
 
@@ -680,12 +956,48 @@ if (require.main === module) {
     process.exit(0);
   }
 
-  usage('usage: failure-signature.cjs <compute|verdict|rerun|lift> … [--graph <dir>]');
+  if (cmd === 'cause') {
+    if (!ticket) usage('usage: failure-signature.cjs cause <ticket> --signature <sig> --head <sha> [--file <path>] [--error-class <word>] [--base-pr <n> --base-head <sha>] [--parked T,T] [--json]');
+    if (!flags.signature) usage('cause needs --signature <sig>');
+    if (!flags.head) usage('cause needs --head <sha>');
+    const hasPr = flags['base-pr'] !== undefined;
+    const hasBaseHead = flags['base-head'] !== undefined;
+    if (hasPr !== hasBaseHead) usage('cause needs --base-pr and --base-head together');
+    let base;
+    if (hasPr) {
+      if (!/^[0-9]+$/.test(flags['base-pr']) || !Number.isSafeInteger(Number(flags['base-pr'])) || Number(flags['base-pr']) < 1) {
+        usage('--base-pr must be a positive integer');
+      }
+      if (!CAUSE_HEAD.test(flags['base-head'])) usage('--base-head must be a commit sha of 7 to 64 hex digits');
+      base = { pr: Number(flags['base-pr']), head: flags['base-head'] };
+    }
+    requireGraph();
+    try {
+      if (!isUnknownSignature(flags.signature)) {
+        recordCause(GRAPH_DIR, {
+          signature: flags.signature, ticket, head: flags.head, file: flags.file,
+          error_class: flags['error-class'],
+          base,
+        });
+      }
+      const got = decideCause({ graphDir: GRAPH_DIR, signature: flags.signature, ticket, parked: parkedFlag(flags) });
+      const out = { ticket, signature: flags.signature, shared: got.shared, reason: got.reason,
+        with: got.with, file: got.file, repair: got.repair };
+      console.log(flags.json ? JSON.stringify(out) : (got.shared ? 'shared' : 'single'));
+    } catch (e) {
+      fail(e.message);
+    }
+    process.exit(0);
+  }
+
+  usage('usage: failure-signature.cjs <compute|verdict|rerun|lift|cause> … [--graph <dir>]');
 }
 
 module.exports = {
+  CAUSE_FILE, CAUSE_SCHEMA, CAUSE_MAX, CAUSE_TICKETS_MAX,
+  sharedCause, readCauses, recordCause, recordRepair, clearBase, decideCause, causeHolds,
   computeSignature, computeVerdict, normalize, relativize,
   isUnknownSignature, UNKNOWN_PREFIX, VERDICTS, DEFAULT_K,
   EXHAUSTED_PRIOR_REPEATS, UNMEASURED_EFFORTS,
-  resourceState,
+  resourceState, parkedSet,
 };

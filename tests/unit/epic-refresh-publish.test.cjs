@@ -206,8 +206,8 @@ function reviewFor(head, reviewedHead) {
   return reviewFreshness({
     number: 42, reviewDecision: 'APPROVED', headRefOid: head,
     author: { login: 'author' }, baseRefName: 'main', files: [{ path: 'consumer.cjs' }],
-  }, [{ state: 'APPROVED', user: { login: 'reviewer' }, commit_id: reviewedHead, submitted_at: '2026-01-01T00:00:00Z' }],
-  true, [], 'acme/app');
+  }, [{ state: 'APPROVED', user: { login: 'reviewer', type: 'User' }, commit_id: reviewedHead, submitted_at: '2026-01-01T00:00:00Z' }],
+  true);
 }
 
 for (const [first, later] of [[EPIC, EPIC_B], [EPIC_B, EPIC]]) {

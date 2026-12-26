@@ -910,7 +910,7 @@ test('executor preserves canonical risk/checkpoint facts and rejects contradicto
   const inert = await run('executors', DISPATCH[0].args({ risk: 'high' }));
   assert.strictEqual(inert.calls.length, 1, 'high risk alone must retain the canonical base tuple');
   for (const facts of [
-    { risk: 'high', model: 'claude-opus-5-5', effort: 'high' },
+    { risk: 'high', model: 'claude-opus-5-6', effort: 'high' },
     { checkpoint: true, signals: { checkpoint: false } },
     { risk: 'high', signals: { risk: 'low' } },
     { signals: [] },
@@ -974,7 +974,7 @@ test('workflow agent options and context cannot bypass selection checks or reser
   for (const invalid of [
     { inherit: true }, { inline: true }, { session_inherited: true }, { session: { inherit: true } },
     { requested_effort: 'high' }, { applied_effort: 'high' },
-    { model: 'claude-opus-5-5' }, { effort: 'xhigh' }, [],
+    { model: 'claude-opus-5-6' }, { effort: 'xhigh' }, [],
   ]) {
     for (const field of ['agentOptions', 'context']) {
       const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-workflow-options-'));
@@ -1154,7 +1154,7 @@ test('workflow dispatch has no implicit host resources and rejects self-attested
       recorder,
       applicationEvidence: () => ({
         launch_id: 'host-launch',
-        applied_model: 'claude-opus-5-5',
+        applied_model: 'claude-opus-5-6',
         applied_effort: 'medium',
       }),
     }),
@@ -1320,7 +1320,7 @@ test('missing capabilities, launch methods, and application evidence fail closed
 test('Claude rejects contradictory, inherited, and stale launch selections', () => {
   const f = claudeFixture();
   for (const context of [
-    { model: 'claude-opus-5-5' },
+    { model: 'claude-opus-5-6' },
     { effort: 'xhigh' },
     { launch_arguments: { model: 'fable' } },
     { session: { inherit: true } },
