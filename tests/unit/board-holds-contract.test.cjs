@@ -38,3 +38,31 @@ test('every computeFront call carries the board holds', () => {
   assert.ok(calls.length >= 6, `expected at least six computeFront calls, found ${calls.length}`);
   for (const call of calls) assert.ok(call.body.includes('boardHolds('), `${call.name}: a computeFront call omits boardHolds(`);
 });
+
+test('every boardHolds call carries the state and parks', () => {
+  let found = 0;
+  for (const name of fs.readdirSync(SCRIPTS).filter(f => f.endsWith('.cjs')).sort()) {
+    const src = stripComments(fs.readFileSync(path.join(SCRIPTS, name), 'utf8'));
+    const re = /boardHolds\(/g;
+    let m;
+    while ((m = re.exec(src))) {
+      if (/function\s+$/.test(src.slice(0, m.index))) continue;
+      let depth = 0;
+      let args = 1;
+      let end = m.index + m[0].length - 1;
+      let empty = true;
+      for (; end < src.length; end++) {
+        const c = src[end];
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if (c === ')' || c === ']' || c === '}') { if (--depth === 0) break; }
+        else if (c === ',' && depth === 1) args++;
+        else if (depth === 1 && !/\s/.test(c)) empty = false;
+      }
+      if (empty) args = 0;
+      const need = name === 'deliver-dispatch.cjs' ? 3 : 4;
+      found++;
+      assert.ok(args >= need, `${name}: boardHolds call has ${args} argument(s), needs ${need}: ${src.slice(m.index, end + 1)}`);
+    }
+  }
+  assert.ok(found >= 6, `expected at least six boardHolds calls, found ${found}`);
+});

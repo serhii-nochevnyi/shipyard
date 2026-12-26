@@ -1794,11 +1794,12 @@ function publishState(runFacts) {
     epics: epicInfo,
   };
   const protectedOwned = controllerTickets.size ? Object.keys(state).filter(id => !controllerTickets.has(id)) : undefined;
+  const holds = boardHolds(GRAPH_DIR, tickets, state, runParked);
   runScope = scopeTickets ? scopeWithRepairs(scopeTickets, { tickets, state,
-    causes: scopeTickets ? boardHolds(GRAPH_DIR, tickets).sharedCauses : {},
+    causes: scopeTickets ? holds.sharedCauses : {},
     parked: new Set([...runParked, ...Object.keys(DRIFTED), ...Object.keys(ESCALATED)]) }) : null;
   const scopedOwned = ownedWithinScope(protectedOwned, runScope);
-  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked, ...boardHolds(GRAPH_DIR, tickets),
+  const front = computeFront(tickets, state, { ...scheduling, epics: scheduling.epics, parked: runParked, ...boardHolds(GRAPH_DIR, tickets, state, runParked),
     ...(scopedOwned ? { ownedTickets: scopedOwned } : {}) });
   if (CONFIG_REFUSAL) {
     front.config_invalid = CONFIG_REFUSAL;

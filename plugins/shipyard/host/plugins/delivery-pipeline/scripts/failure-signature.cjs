@@ -999,5 +999,5 @@ module.exports = {
   computeSignature, computeVerdict, normalize, relativize,
   isUnknownSignature, UNKNOWN_PREFIX, VERDICTS, DEFAULT_K,
   EXHAUSTED_PRIOR_REPEATS, UNMEASURED_EFFORTS,
-  resourceState,
+  resourceState, parkedSet,
 };

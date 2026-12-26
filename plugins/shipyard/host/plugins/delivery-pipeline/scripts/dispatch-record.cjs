@@ -1580,7 +1580,7 @@ function refreshFront(cwd) {
         trackerStatuses,
         trackerRecords: trackerRecordsForFront(),
         ci_estimates: ciEstimates(dir, tickets),
-        ...boardHolds(dir, tickets),
+        ...boardHolds(dir, tickets, state, previous.parked_by_run || []),
       });
       if (configRefusal) {
         front.config_invalid = configRefusal;

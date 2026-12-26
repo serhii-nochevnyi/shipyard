@@ -2015,7 +2015,7 @@ function readEpicView({ graphDir, epicBinding, published, scope, stateLocked = f
     const front = computeFront(projection.tickets, legacy ? facts.state : state, { ...scheduling,
       ...(legacy ? { dispatched: activeDispatches(root, facts.state) } : schedulingOverrides),
       parked: parks.map(([id]) => id), ownedTickets: authorizedIds, heldSuccessors,
-      ...boardHolds(graphDir, projection.tickets) });
+      ...boardHolds(graphDir, projection.tickets, legacy ? facts.state : state, parks.map(([id]) => id)) });
     const targetKeys = new Set(record.targets.map(target => digest(target)));
     const pendingReruns = Object.entries(shared.reruns || {}).filter(([, claim]) => claim.status === 'claimed'
       && claim.scope && storeEpicKey(claim.scope) === context.key && authorizedIds.includes(claim.ticket));
@@ -2067,8 +2067,23 @@ function sharedCausesOf(graphDir, tickets) {
   }
 }
 
-function boardHolds(graphDir, tickets) {
-  return { sharedCauses: sharedCausesOf(graphDir, tickets) };
+function publishedParked(graphDir) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(path.join(graphDir, 'delivery-front.json'), 'utf8'));
+    return Array.isArray(doc && doc.parked_by_run) ? doc.parked_by_run.filter(id => typeof id === 'string') : [];
+  } catch { return []; }
+}
+
+function boardHolds(graphDir, tickets, state, parked) {
+  const holds = sharedCausesOf(graphDir, tickets);
+  let parks;
+  try {
+    parks = require('./failure-signature.cjs').parkedSet(graphDir, state || {},
+      parked === undefined ? publishedParked(graphDir) : parked);
+  } catch { return { sharedCauses: holds }; }
+  const out = {};
+  for (const [id, hold] of Object.entries(holds)) if (!(hold.repair && parks.has(hold.repair))) out[id] = hold;
+  return { sharedCauses: out };
 }
 
 function ownedWithinScope(owned, scope) {
@@ -2273,7 +2288,8 @@ if (require.main === module) {
         const protectedOwned = protectedTickets.size ? Object.keys(state).filter(id => !protectedTickets.has(id)) : undefined;
         const drifted = activeDrift(root);
         const escalated = activeParks(root, state);
-        const sharedCauses = boardHolds(dir, tickets).sharedCauses;
+        const holds = boardHolds(dir, tickets, state, parked);
+        const sharedCauses = holds.sharedCauses;
         const runScope = scope ? scopeWithRepairs(scope, { tickets, state, causes: sharedCauses,
           parked: new Set([...(parked || []), ...Object.keys(drifted), ...Object.keys(escalated)]) }) : scope;
         const scopedOwned = ownedWithinScope(protectedOwned, runScope);
@@ -2286,7 +2302,7 @@ if (require.main === module) {
           trackerStatuses,
           trackerRecords,
           dispatched: activeDispatches(root, state),
-          ...boardHolds(dir, tickets),
+          ...boardHolds(dir, tickets, state, parked),
           ci_estimates: ciEstimates(dir, tickets),
         });
         if (runInfo) {

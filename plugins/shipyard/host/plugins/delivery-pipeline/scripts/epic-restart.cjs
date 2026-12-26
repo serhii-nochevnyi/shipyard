@@ -1021,7 +1021,7 @@ function validateRebuilt(direction, reference, graphDir, tickets, members, facts
 function legacyFront(tickets, facts, ids, parks, graphDir) {
   const eligible = new Set(ids);
   const front = computeFront(tickets, facts.state, { ...facts.observation.scheduling,
-    ownedTickets: ids, parked: Object.keys(parks), ...boardHolds(graphDir, tickets) });
+    ownedTickets: ids, parked: Object.keys(parks), ...boardHolds(graphDir, tickets, facts.state, Object.keys(parks)) });
   for (const section of ['actionable', 'waiting', 'parked']) {
     for (const [key, rows] of Object.entries(front[section])) {
       if (Array.isArray(rows)) front[section][key] = rows.filter(ticket => eligible.has(ticket));

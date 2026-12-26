@@ -3569,4 +3569,39 @@ test('a held red ticket refuses a pr-sentinel launch', async () => {
   assert.ok(!free || free.code !== 'NOT_ACTIONABLE', `without the record: ${free && free.message}`);
 });
 
+test('a parked repair releases the hold at launch', async () => {
+  const head = 'd'.repeat(40);
+  const attempt = async (park) => {
+    const fixture = shipyardFixture();
+    try {
+      const rows = { tickets: { [fixture.id]: ticketRow(), 'T-01-02': ticketRow({ branch: 'ticket/T-01-02-demo' }) } };
+      writeJson(path.join(fixture.graphDir, 'tickets.json'), rows);
+      writeJson(path.join(fixture.graphDir, 'delivery-state.json'), {
+        [fixture.id]: { ready: true, status: 'pr-open', pr: 501, draft: false, head_sha: head, branch: ticketRow().branch,
+          base: 'main', checks: { total: 2, failing: 1, pending: 0 } },
+        'T-01-02': { ready: true, status: 'pending' },
+      });
+      writeJson(path.join(fixture.graphDir, 'ci-causes.json'), { schema: 'shipyard.ci-causes.v1', causes: { '0123456789abcdef': {
+        file: 'x.js', error_class: 'e', base: { pr: 9, head },
+        tickets: { [fixture.id]: { head, at: '2026-01-01T00:00:00.000Z' } },
+        repair: { attempts: 0, tickets: ['T-01-02'] } } } });
+      if (park === 'run') writeJson(path.join(fixture.graphDir, 'delivery-front.json'), { parked_by_run: ['T-01-02'] });
+      if (park === 'escalation') writeJson(path.join(fixture.graphDir, 'escalations.json'), { tickets: { 'T-01-02': { reason: 'needs a human' } } });
+      try {
+        await deliverDispatch.launch(['--runtime', 'claude', '--ticket', fixture.id, '--role', 'pr-sentinel'], {
+          cwd: fixture.root, stateDir: sharedStateDir,
+          spawn() { return { pid: 999999, unref() {}, on() {} }; },
+        });
+        return null;
+      } catch (error) { return error; }
+    } finally { cleanup(fixture.root); }
+  };
+  const held = await attempt(null);
+  assert.ok(held && held.code === 'NOT_ACTIONABLE', 'the unparked control must refuse');
+  for (const park of ['run', 'escalation']) {
+    const got = await attempt(park);
+    assert.ok(!got || got.code !== 'NOT_ACTIONABLE', `${park}: ${got && got.message}`);
+  }
+});
+
 done();

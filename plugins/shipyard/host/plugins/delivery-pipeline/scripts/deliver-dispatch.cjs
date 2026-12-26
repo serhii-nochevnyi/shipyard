@@ -363,7 +363,7 @@ async function launch(argv, options = {}) {
   } else if (!protectedTarget) {
     if (args.claim) fail('CLAIM_REFUSED', 'the selected target has no protected successor scope');
     front = (options.computeFront || computeFront)(graph.tickets, state,
-      { ...boardHolds(graphDir, graph.tickets), ...(options.frontOptions || {}) });
+      { ...boardHolds(graphDir, graph.tickets, state), ...(options.frontOptions || {}) });
     if (!buckets.some((bucket) => (front.actionable[bucket] || []).includes(args.ticket))) {
       fail('NOT_ACTIONABLE', `${args.ticket} is not actionable for role ${args.role}`);
     }
