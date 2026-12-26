@@ -3351,4 +3351,35 @@ test('boardHolds reads the record and computeFront files the red ticket under wa
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+suite('front - a parked repair releases the hold');
+
+test('a listed, escalated, drifted or published-parked repair leaves no hold', () => {
+  const { dir, fs } = repairCli();
+  try {
+    const g = path.join(dir, '.planning', 'graph');
+    const tickets = JSON.parse(fs.readFileSync(path.join(g, 'tickets.json'), 'utf8')).tickets;
+    const state = JSON.parse(fs.readFileSync(path.join(g, 'delivery-state.json'), 'utf8'));
+    const released = (holds) => {
+      assert.deepStrictEqual(holds.sharedCauses, {});
+      const f = computeFront(tickets, state, { maxConcurrentAgents: 4, ...holds });
+      assert.ok(f.actionable.fix.includes('T-01-01'));
+    };
+    assert.deepStrictEqual(Object.keys(boardHolds(g, tickets, state, []).sharedCauses).sort(), ['T-01-01', 'T-01-02']);
+    released(boardHolds(g, tickets, state, ['T-01-03']));
+    fs.writeFileSync(path.join(g, 'delivery-front.json'), JSON.stringify({ parked_by_run: ['T-01-03'] }));
+    released(boardHolds(g, tickets, state));
+    assert.strictEqual(Object.keys(boardHolds(g, tickets, state, []).sharedCauses).length, 2);
+    fs.rmSync(path.join(g, 'delivery-front.json'));
+    fs.writeFileSync(path.join(g, 'escalations.json'), JSON.stringify({ tickets: { 'T-01-03': { reason: 'needs a human' } } }));
+    released(boardHolds(g, tickets, state, []));
+    fs.rmSync(path.join(g, 'escalations.json'));
+    const plan = path.join(dir, 'plan.md');
+    fs.writeFileSync(plan, 'plan');
+    const drift = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'drift-record.cjs');
+    const marked = require('child_process').spawnSync(process.execPath, [drift, 'mark', 'T-01-03', plan, 'landed', '--graph', g], { encoding: 'utf8' });
+    assert.strictEqual(marked.status, 0, marked.stderr);
+    released(boardHolds(g, tickets, state, []));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 done();
