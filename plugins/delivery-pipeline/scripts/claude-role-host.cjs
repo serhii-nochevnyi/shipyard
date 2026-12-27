@@ -502,7 +502,7 @@ function prepareArch(options, request, canonical, graph, rows) {
   const sources = { plans, files: [...new Set(rows.flatMap(({ row }) => row.files))].sort(),
     requiredRefs: [...focused.refs.map(ref => ref.path), ...(binding ? ['.planning/graph/delivery-state.json'] : [])], architecture: {
       refs: focused.inventory.filter(ref => ref.selected), excluded: focused.inventory.filter(ref => !ref.selected && ref.reasons.includes('superseded')).map(ref => ({
-        id: /ADR-\d{3}/.exec(path.basename(ref.path))?.[0], path: ref.path, reason: 'superseded' })), unresolved: [] } };
+        id: /ADR-\d{3}/.exec(path.basename(ref.path))?.[0], path: ref.path, reason: 'superseded' })), unresolved: focused.unresolved } };
   const sourceAuthority = roleArtifact.authenticateArchitectureSources(canonical.worktree, canonical.projectRoot, focused.authorityRefs);
   const reference = loadClaudeReferenceContent('arch-review');
   const plan = sources.plans[0];

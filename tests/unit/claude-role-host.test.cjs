@@ -2037,6 +2037,28 @@ test('Claude architecture selection includes an uncited governing ADR without im
   } finally { cleanupFixture(fixture); }
 });
 
+test('unresolved id quoted as code launches the Claude architecture review and is listed', async () => {
+  const missing = 'ADR-' + (900 + 99);
+  const fixture = setupRepository('arch-review', { planExtra: ['An example id: `' + missing + '`.'] });
+  try {
+    let unresolved;
+    const reviewed = await createClaudeRoleHost(hostOptions(fixture, { onLaunch(prompt) {
+      unresolved = packetFromPrompt(prompt).role_context.adr_unresolved;
+    } })).run(request(fixture));
+    assert.deepEqual(unresolved, [missing]);
+    assert.equal(reviewed.artifact.outcome, 'conform');
+  } finally { cleanupFixture(fixture); }
+});
+
+test('unresolved id written plainly still refuses the Claude architecture review', async () => {
+  const missing = 'ADR-' + (900 + 99);
+  const fixture = setupRepository('arch-review', { planExtra: ['Follows `' + missing + '` and ' + missing + '.'] });
+  try {
+    await assert.rejects(createClaudeRoleHost(hostOptions(fixture)).run(request(fixture)),
+      new RegExp('required architecture record is missing: ' + missing));
+  } finally { cleanupFixture(fixture); }
+});
+
 test('integrator subject for a space-path worktree is accepted by the authority modules and round-trips inflight', () => {
   const fixture = setupRepository('integrator', { spaced: true });
   const targets = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
