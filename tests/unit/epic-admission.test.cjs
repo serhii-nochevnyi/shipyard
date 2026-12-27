@@ -172,7 +172,8 @@ test('the production publisher preserves one A claim across B publishes and fenc
   const first = publish();
   assert.equal(first.status, 0, first.stderr);
   assert.ok(first.stdout.includes(`--graph '${graphDir}' --phase 1 --binding`), first.stdout);
-  assert.ok(first.stdout.includes(`from '${foreign}' run epic-branch.sh pr 'epic/a' 'main'`), first.stdout);
+  assert.ok(first.stdout.includes(`from '${foreign}' run '${path.resolve(__dirname,
+    '../../plugins/delivery-pipeline/scripts/epic-branch.sh')}' pr 'epic/a' 'main'`), first.stdout);
   assert.ok(first.stdout.includes("--repo 'acme/foreign'"), first.stdout);
   assert.ok(!first.stdout.includes('epic-branch.sh pr epic/a'));
   const ticket = 'T-01-01';
@@ -432,3 +433,129 @@ for (const crash of [null, 'worktree moved', 'branch archived']) {
     assert.equal(fs.readFileSync(path.join(archived, 'a.txt'), 'utf8'), 'executor work\n');
   });
 }
+
+const hintScript = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/epic-branch.sh');
+const quotedHintScript = `'${hintScript}'`;
+
+function hintFixture(t, { protect, missingRepo = false }) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'epic-hint-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'Shipyard Unit Tests'], ['user.email', 'unit-tests@shipyard.invalid'],
+    ['commit.gpgsign', 'false']]) git('config', key, value);
+  const graphDir = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graphDir, { recursive: true });
+  fs.mkdirSync(path.join(root, 'bin'));
+  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
+    git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
+    pipeline: { integration_mode: 'epic-stacked', max_concurrent_agents: 1,
+      ...(missingRepo && { repos: { 'acme/missing': path.join(root, 'absent') } }) },
+  }));
+  const row = { phase: '1', title: 'a', branch: 'ticket/a', epic: 'epic/a', pr_base: 'epic/a',
+    depends_on: [], files: ['a.txt'], plan: '.planning/a.md' };
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({
+    tickets: { 'T-01-01': row, ...(missingRepo && { 'T-01-02': { ...row, branch: 'ticket/b', repo: 'acme/missing' } }) },
+    epics: { 1: { branch: 'epic/a', base: 'main', repos: missingRepo ? [null, 'acme/missing'] : [null] } },
+  }));
+  fs.writeFileSync(path.join(root, '.planning', 'a.md'), 'A plan\n');
+  git('add', '.planning');
+  git('commit', '-qm', 'seed planning sources');
+  const base = git('rev-parse', 'HEAD');
+  const head = git('commit-tree', base + '^{tree}', '-p', base, '-m', 'ticket work');
+  git('branch', 'epic/a', head);
+  const origin = path.join(root, 'origin.git');
+  git('init', '--bare', '-q', origin);
+  git('remote', 'add', 'origin', origin);
+  git('push', '-q', 'origin', 'main', 'epic/a');
+  git('remote', 'set-url', 'origin', 'git@github.com:acme/demo.git');
+  const preload = path.join(root, 'authority-home.cjs');
+  const ssh = path.join(root, 'offline-ssh');
+  const store = path.join(root, 'pull.json');
+  fs.writeFileSync(ssh, '#!/bin/sh\nexec git upload-pack "$T5507_TEST_ORIGIN"\n', { mode: 0o755 });
+  fs.writeFileSync(preload, "require('node:os').userInfo = () => ({ homedir: " + JSON.stringify(root) + " });\n");
+  fs.writeFileSync(path.join(root, 'bin', 'gh'), [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    'const argv = process.argv.slice(2);',
+    "const line = argv.join(' ');",
+    `const store = ${JSON.stringify(store)}, base = ${JSON.stringify(base)}, head = ${JSON.stringify(head)};`,
+    "const pull = fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, 'utf8')) : null;",
+    'const flag = name => argv[argv.indexOf(name) + 1];',
+    "const out = value => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));",
+    "const repo = { full_name: 'acme/demo' };",
+    "const live = () => ({ number: 7, state: 'open', draft: true, merged_at: null, merge_commit_sha: null,",
+    "  title: pull.title, body: pull.body, html_url: 'https://github.com/acme/demo/pull/7',",
+    "  head: { ref: 'epic/a', sha: head, repo }, base: { ref: 'main', sha: base, repo } });",
+    "if (line.startsWith('pr create')) {",
+    "  fs.writeFileSync(store, JSON.stringify({ title: flag('--title'), body: fs.readFileSync(flag('--body-file'), 'utf8') }));",
+    "  out('https://github.com/acme/demo/pull/7\\n');",
+    "} else if (line.startsWith('repo view')) out(line.includes('--jq') ? 'main\\n' : { owner: { login: 'acme' }, name: 'demo' });",
+    "else if (/^api \\S+\\/branches /.test(line)) out('main\\t' + base + '\\nepic/a\\t' + head + '\\n');",
+    "else if (line.includes('/compare/')) out(line.includes('--jq') ? '1\\n' : { ahead_by: 1, base_commit: { sha: base } });",
+    "else if (line.startsWith('api --method GET')) out(pull ? [live()] : []);",
+    "else if (line.startsWith('api repos/acme/demo/pulls/7')) out(live());",
+    "else out('[]');",
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const env = {
+    ...process.env, PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
+    NODE_OPTIONS: '--require=' + preload, GIT_SSH_COMMAND: ssh, GIT_SSH_VARIANT: 'ssh', T5507_TEST_ORIGIN: origin,
+    SHIPYARD_WORKTREE_ROOT: path.join(root, 'worktrees'), SHIPYARD_CAPACITY_STORE: path.join(root, 'capacity'),
+    SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'test',
+  };
+  for (const key of ['SHIPYARD_EPIC_BINDING', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS']) delete env[key];
+  if (protect) {
+    const { binding } = createRunController({ leaseTtlMs: 120_000 }).beginEpic(bindEpic({ graphDir, phase: 1 }));
+    assert.equal(transitionGitGuard(root, facts => ({
+      ...facts, intakeClosed: true, inventoryComplete: true, processes: [],
+    })).mode, 'active');
+    env.SHIPYARD_EPIC_BINDING = JSON.stringify(binding);
+  }
+  const script = path.resolve(__dirname, '../../plugins/delivery-pipeline/scripts/state-sync.cjs');
+  const publish = (overrides = {}) => {
+    const result = spawnSync(process.execPath, [script, '--graph', graphDir],
+      { cwd: root, env: { ...env, ...overrides }, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const runPrinted = stdout => {
+    const printed = /no PR into main — .*?from (.+?) run (.+)$/m.exec(stdout);
+    assert.ok(printed, stdout);
+    return spawnSync('bash', ['-c', `cd ${printed[1]} && ${printed[2]}`], { env, encoding: 'utf8', timeout: 60_000 });
+  };
+  return { root, graphDir, env, store, publish, runPrinted };
+}
+
+for (const protect of [false, true]) {
+  test(`the printed epic PR command of ${protect ? 'a protected' : 'an unprotected'} phase runs unchanged`, t => {
+    const fixture = hintFixture(t, { protect });
+    const stdout = fixture.publish();
+    const line = stdout.split('\n').find(text => text.includes('but no PR into'));
+    assert.ok(line.includes(`from '${fixture.root}' run ${quotedHintScript} pr 'epic/a' 'main' --graph '${fixture.graphDir}' --phase 1`), line);
+    assert.equal(line.includes('--binding "${SHIPYARD_EPIC_BINDING:?current epic owner binding required}"'), protect, line);
+    for (const attempt of ['creates', 'returns']) {
+      const result = fixture.runPrinted(stdout);
+      assert.equal(result.status, 0, attempt + ': ' + result.stderr);
+      assert.match(result.stdout, /\b7\b/);
+    }
+    assert.ok(fs.existsSync(fixture.store));
+  });
+}
+
+test('a protected phase synced without its owner never prints the unprotected command', t => {
+  const fixture = hintFixture(t, { protect: true });
+  const stdout = fixture.publish({ SHIPYARD_EPIC_BINDING: '' });
+  const line = stdout.split('\n').find(text => text.includes('but no PR into'));
+  assert.ok(line.includes('recover the current epic owner'), line);
+  assert.ok(!line.includes('epic-branch.sh'), line);
+});
+
+test('an unknown sibling checkout is named instead of printing an incomplete command', t => {
+  const fixture = hintFixture(t, { protect: false, missingRepo: true });
+  const stdout = fixture.publish();
+  const line = stdout.split('\n').find(text => text.includes('[acme/missing]') && text.includes('but no PR into'));
+  assert.ok(line.includes('a local checkout of acme/missing'), stdout);
+  assert.ok(!line.includes('epic-branch.sh'), line);
+});
