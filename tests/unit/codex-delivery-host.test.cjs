@@ -6454,7 +6454,7 @@ test('code review CLI refuses a part whose receipt carries another launch bindin
 
 test('code review CLI refuses a final that cannot fit its parts before the first part launches', () => withGraphDirEnv(undefined, () =>
   codeReviewEntryFixture(async ({ run, calls }) => {
-    await assert.rejects(run({}, { partBudget: 1 }), { code: 'CONTEXT_OVER_BOUND' });
+    await assert.rejects(run({}, { partBudget: 1 }), { code: 'CONTEXT_PACKET_OVER_BOUND' });
     assert.equal(calls.length, 0);
   }, { parts: true, many: true })));
 
