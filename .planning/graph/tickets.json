@@ -14528,7 +14528,8 @@
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/unit/role-artifact-omitted-plans.test.cjs",
         "tests/unit/claude-role-host.test.cjs",
-        "tests/unit/codex-code-review-context.test.cjs"
+        "tests/unit/codex-code-review-context.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
       ],
       "risk": "high",
       "type": "implementation",

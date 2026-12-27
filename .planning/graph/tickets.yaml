@@ -8132,7 +8132,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/role-artifact-omitted-plans.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/role-artifact-omitted-plans.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/codex-delivery-host.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
