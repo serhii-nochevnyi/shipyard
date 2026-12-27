@@ -234,6 +234,22 @@
 - [ ] **REQ-255**: Release evidence: before the release each changed Claude pair has a dispatch receipt whose requested, applied and observed model and effort agree: Sonnet at low, medium, high and xhigh, and Opus at high. (ADR-040 R-21).
 - [ ] **REQ-256**: pdf-review: in a repository connected through `.revmux/pdf-review.json`, the conveyor runs the installed `pdf-review:run` skill once per epic PR, without asking, after the internal reviews pass on its head. The findings enter the one repair path of R-11 and R-12. A script reports the review as owed until its result is on the PR, and the epic stays draft while it is owed. When the skill cannot run or its result is degraded, the work goes to the human. The label `pdf-review:skip` on the epic PR opts out. A red pdf-review check is an owed review, never a CI failure to repair. Ticket PRs keep `pdf-review:skip`. (ADR-040 R-22).
 
+### Phase 59: sandbox opt-in and unattended defects (ADR-041)
+
+- [ ] **REQ-257**: Opt-in: a project grants a repository named cache reads, loopback TCP and unix sockets by an entry keyed `owner/repo`. The entry is read from the project root, is never inherited from `default` and is never given to read-only roles. When set it is part of the pinned allow-list digest, so access cannot widen between dispatch and verification; when unset it is omitted from normalized config and digests, and both sandboxes behave as before (ADR-041 R-1).
+- [ ] **REQ-258**: Both layers: the grant applies to the Claude executor settings, the Codex permission profile and the host verification sandbox. Because the host verifier redirects `HOME`, a cache grant also sets the tool's cache environment, such as `COREPACK_HOME`, for wrapped commands as well as direct ones. This amends the no-widening rule of ADR-020 for opted-in repositories only (ADR-041 R-2).
+- [ ] **REQ-259**: Limits: outbound network stays denied. A read entry must be a directory below a tool cache root: the home directory, `~/.cache` and other whole cache roots, and credential files or directories are refused. A Codex launch with a grant sets the network proxy feature and refuses to run when the effective sandbox allows outbound access (ADR-041 R-3).
+- [ ] **REQ-260**: Sockets: unix sockets are granted only under the worktree and a temporary directory created for that run, which the host sets as `TMPDIR` for Codex and `CLAUDE_CODE_TMPDIR` for Claude, short enough for the socket path limit. The shared runtime temporary directory is not granted. On Linux a socket grant is refused with a reason; cache reads and loopback on Linux are accepted only with a CI fixture that proves them (ADR-041 R-4).
+- [ ] **REQ-261**: Loopback reach: a loopback grant may reach other local services. The verification record names the grant in an optional field that is omitted without a grant, and the README says what is reachable (ADR-041 R-5).
+- [ ] **REQ-262**: Output: a failed verification keeps stdout and stderr in private host files referenced by the recorded hashes, at most 1 MiB each, pruned after 14 days on the next write. Output never enters the record (ADR-041 R-6).
+- [ ] **REQ-263**: Excerpt: redaction is extended to the secret shapes it misses today, and only then does the repair executor receive a redacted excerpt of at most 2 KiB, labelled as data. Kept output is never copied to a public surface (ADR-041 R-7).
+- [ ] **REQ-264**: Large review: a plan body left out of a code review packet stays as path and digest, the reviewer is required to read the file, and the sealer accepts the omission only when the digest verifies. A packet still over the bound after omission is refused before launch on both runtimes (ADR-041 R-8).
+- [ ] **REQ-265**: Decision ids: in architecture review an id written as code with no record is reported as unresolved. A plain reference to a missing record still refuses (ADR-041 R-9).
+- [ ] **REQ-266**: (deferred from phase 59 to a follow-up, 2026-12-27) Base merge: the base is verified against the remote tip, a claim is settled when nothing was published, and a leftover `AUTO_MERGE` with no merge in progress no longer blocks. Declared merge conflicts stay with a human (former ADR-041 R-10).
+- [ ] **REQ-267**: Epic PR: the printed command to open an epic PR is one that succeeds for that phase. Its base check accepts a reported base commit that trails the remote tip of the base branch and refuses one outside the tip's history. (ADR-041 R-11).
+- [ ] **REQ-268**: Public name: the public review status and comment no longer name the operator. The stored extension record keeps it. This amends R-7 of ADR-035 (ADR-041 R-12).
+- [ ] **REQ-269**: Acceptance: before decomposition the operator's list is frozen outside this repository with at least one cache command for each of the four repositories and one socket or listen command for each repository where that cause was observed. Before release the operator runs the list on the real host from a dogfood install with the opt-in set (ADR-041 R-13).
+
 ## Out of Scope
 
 | Feature | Reason |
@@ -470,6 +486,19 @@
 | REQ-254 | Phase 58 | Pending |
 | REQ-255 | Phase 58 | Pending |
 | REQ-256 | Phase 58 | Pending |
+| REQ-257 | Phase 59 | Pending |
+| REQ-258 | Phase 59 | Pending |
+| REQ-259 | Phase 59 | Pending |
+| REQ-260 | Phase 59 | Pending |
+| REQ-261 | Phase 59 | Pending |
+| REQ-262 | Phase 59 | Pending |
+| REQ-263 | Phase 59 | Pending |
+| REQ-264 | Phase 59 | Pending |
+| REQ-265 | Phase 59 | Pending |
+| REQ-266 | Follow-up | Deferred |
+| REQ-267 | Phase 59 | Pending |
+| REQ-268 | Phase 59 | Pending |
+| REQ-269 | Phase 59 | Pending |
 
 **Coverage:**
 - v1 requirements: 225 total
