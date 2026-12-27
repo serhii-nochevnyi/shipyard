@@ -1018,3 +1018,27 @@ Plans:
 Plans:
 
 - [ ] TBD — decomposed from ADR-040 decisions R-1…R-22 under the `fine` granularity and `--tdd`; order: models and prompts, then reviews, then repairs and stops.
+
+### Phase 59: Sandbox opt-in and unattended delivery defects
+
+**Status**: operator-approved scope from accepted ADR-041 (INV-026 Gate 1, 2026-12-26); decomposition in progress
+**Goal**: a repository can opt in to the sandbox access its verification needs; failed output is kept; a large review is not refused after the model ran; and the printed epic pull request command succeeds (base merge repair is deferred to a follow-up).
+**Requirements**: REQ-257, REQ-258, REQ-259, REQ-260, REQ-261, REQ-262, REQ-263, REQ-264, REQ-265, REQ-267, REQ-268, REQ-269
+**Depends on**: none declared; base `main` at `468adb688` (v1.4.0)
+**Plans**: 13 plans; at most 15
+
+Plans:
+
+- [ ] 59-01-PLAN.md — keep the operator name out of public review text
+- [ ] 59-02-PLAN.md — report code-quoted record ids without a record as unresolved
+- [ ] 59-04-PLAN.md — print an epic pull request command that succeeds
+- [ ] 59-05-PLAN.md — seal large code reviews that omit plan bodies
+- [ ] 59-06-PLAN.md — add the per-repository sandbox grant config and resolver
+- [ ] 59-07-PLAN.md — apply the sandbox grant to Claude executor launches
+- [ ] 59-08-PLAN.md — apply the sandbox grant to Codex launches and prove outbound stays denied
+- [ ] 59-09-PLAN.md — apply the sandbox grant to the host verification sandbox
+- [ ] 59-10-PLAN.md — pin the grant in digests and records and document its reach
+- [ ] 59-11-PLAN.md — keep the output of failed verification in private host files
+- [ ] 59-12-PLAN.md — redact more secret shapes and build a bounded failure excerpt
+- [ ] 59-13-PLAN.md — give the repair executor a labelled excerpt of the failed output
+- [ ] 59-14-PLAN.md — record the operator acceptance run from a dogfood install

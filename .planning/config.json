@@ -96,6 +96,7 @@
     "agent_overrides": {}
   },
   "delivery_pipeline": {
+    "cross_phase_contention": "merge-on-land",
     "max_concurrent_agents": 4,
     "model_ladder": "adaptive",
     "gsd_sync": true,

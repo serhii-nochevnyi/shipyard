@@ -253,6 +253,15 @@
       "phaseDir": "58-cover-every-epic-with-review-and-repair-it-unattended",
       "jira": null
     },
+    "59": {
+      "branch": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "base": null,
+      "repos": [
+        null
+      ],
+      "phaseDir": "59-sandbox-opt-in-and-unattended-delivery-defects",
+      "jira": null
+    },
     "33-reduce-orchestration-context-and-transfer-sessions-safely": {
       "branch": "epic/33-reduce-orchestration-context-and-transfer-sessions-safely",
       "base": null,
@@ -4410,7 +4419,7 @@
       "cross_phase_deps": [],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": false,
+      "missing_paths": true,
       "files": [
         ".planning/phases/35-gsd-and-shipyard-workflow-loop/35-03-PLAN.md",
         ".planning/PROJECT.md",
@@ -14373,6 +14382,527 @@
       "epic": "epic/58-cover-every-epic-with-review-and-repair-it-unattended",
       "primary_parent": "T-58-61",
       "pr_base": "ticket/T-58-61-hold-a-shared-ci-failure-in-every-board",
+      "jira": null
+    },
+    "T-59-01": {
+      "title": "keep the operator name out of public review text",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-01-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 1,
+      "declared_depends_on": [],
+      "depends_on": [],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/phase-code-review.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/phase-code-review.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/phase-code-review-publish.test.cjs",
+        "tests/unit/phase-code-review.test.cjs"
+      ],
+      "risk": "low",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-59-01-keep-the-operator-name-out-of-public-rev",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": null,
+      "pr_base": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "jira": null
+    },
+    "T-59-02": {
+      "title": "report code-quoted record ids without a record as unresolved",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-02-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 2,
+      "declared_depends_on": [
+        "T-59-01"
+      ],
+      "depends_on": [
+        "T-59-01"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs",
+        "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
+        "plugins/delivery-pipeline/scripts/role-artifact.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-arch-review-context.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/codex-arch-review-context.test.cjs",
+        "tests/unit/claude-role-host.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-59-02-report-code-quoted-record-ids-without-a",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-01",
+      "pr_base": "ticket/T-59-01-keep-the-operator-name-out-of-public-rev",
+      "jira": null
+    },
+    "T-59-04": {
+      "title": "print an epic pull request command that succeeds",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-04-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 3,
+      "declared_depends_on": [
+        "T-59-02"
+      ],
+      "depends_on": [
+        "T-59-02"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "plugins/delivery-pipeline/scripts/state-sync.cjs",
+        "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/state-sync.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/epic-admission.test.cjs",
+        "tests/unit/deliver-dispatch-aggregate-base.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-59-04-print-an-epic-pull-request-command-that",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-02",
+      "pr_base": "ticket/T-59-02-report-code-quoted-record-ids-without-a",
+      "jira": null
+    },
+    "T-59-05": {
+      "title": "seal large code reviews that omit plan bodies",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-05-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 4,
+      "declared_depends_on": [
+        "T-59-04"
+      ],
+      "depends_on": [
+        "T-59-04"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "plugins/delivery-pipeline/scripts/role-artifact.cjs",
+        "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
+        "plugins/delivery-pipeline/scripts/codex-code-review-context.cjs",
+        "plugins/delivery-pipeline/references/code-review.md",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/role-artifact-omitted-plans.test.cjs",
+        "tests/unit/claude-role-host.test.cjs",
+        "tests/unit/codex-code-review-context.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-05-seal-large-code-reviews-that-omit-plan-b",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-04",
+      "pr_base": "ticket/T-59-04-print-an-epic-pull-request-command-that",
+      "jira": null
+    },
+    "T-59-06": {
+      "title": "add the per-repository sandbox grant config and resolver",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-06-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 5,
+      "declared_depends_on": [
+        "T-59-05"
+      ],
+      "depends_on": [
+        "T-59-05"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/executor-sandbox.cjs",
+        "plugins/delivery-pipeline/scripts/pipeline-config.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/executor-sandbox.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/pipeline-config.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/executor-sandbox.test.cjs",
+        "tests/unit/pipeline-config.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-06-add-the-per-repository-sandbox-grant-con",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-05",
+      "pr_base": "ticket/T-59-05-seal-large-code-reviews-that-omit-plan-b",
+      "jira": null
+    },
+    "T-59-07": {
+      "title": "apply the sandbox grant to Claude executor launches",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-07-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 6,
+      "declared_depends_on": [
+        "T-59-06"
+      ],
+      "depends_on": [
+        "T-59-06"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/claude-runtime-host.cjs",
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-runtime-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/claude-runtime-host.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-07-apply-the-sandbox-grant-to-claude-execut",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-06",
+      "pr_base": "ticket/T-59-06-add-the-per-repository-sandbox-grant-con",
+      "jira": null
+    },
+    "T-59-08": {
+      "title": "apply the sandbox grant to Codex launches and prove outbound stays denied",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-08-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 7,
+      "declared_depends_on": [
+        "T-59-07"
+      ],
+      "depends_on": [
+        "T-59-07"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/executor-sandbox.cjs",
+        "plugins/delivery-pipeline/scripts/codex-runtime-host.cjs",
+        "plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs",
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/executor-sandbox.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-runtime-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/codex-runtime-host.test.cjs",
+        "tests/unit/codex-dispatch-adapter.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-08-apply-the-sandbox-grant-to-codex-launche",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-07",
+      "pr_base": "ticket/T-59-07-apply-the-sandbox-grant-to-claude-execut",
+      "jira": null
+    },
+    "T-59-09": {
+      "title": "apply the sandbox grant to the host verification sandbox",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-09-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 8,
+      "declared_depends_on": [
+        "T-59-08"
+      ],
+      "depends_on": [
+        "T-59-08"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/command-runner.test.cjs",
+        "tests/unit/host-verification.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-09-apply-the-sandbox-grant-to-the-host-veri",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-08",
+      "pr_base": "ticket/T-59-08-apply-the-sandbox-grant-to-codex-launche",
+      "jira": null
+    },
+    "T-59-10": {
+      "title": "pin the grant in digests and records and document its reach",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-10-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 9,
+      "declared_depends_on": [
+        "T-59-09"
+      ],
+      "depends_on": [
+        "T-59-09"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "README.md",
+        "tests/unit/codex-delivery-host.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs",
+        "tests/unit/host-verification.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": true,
+      "branch": "ticket/T-59-10-pin-the-grant-in-digests-and-records-and",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-09",
+      "pr_base": "ticket/T-59-09-apply-the-sandbox-grant-to-the-host-veri",
+      "jira": null
+    },
+    "T-59-11": {
+      "title": "keep the output of failed verification in private host files",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-11-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 10,
+      "declared_depends_on": [
+        "T-59-10"
+      ],
+      "depends_on": [
+        "T-59-10"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/command-runner.test.cjs",
+        "tests/unit/host-verification.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-59-11-keep-the-output-of-failed-verification-i",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-10",
+      "pr_base": "ticket/T-59-10-pin-the-grant-in-digests-and-records-and",
+      "jira": null
+    },
+    "T-59-12": {
+      "title": "redact more secret shapes and build a bounded failure excerpt",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-12-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 11,
+      "declared_depends_on": [
+        "T-59-11"
+      ],
+      "depends_on": [
+        "T-59-11"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/command-runner.test.cjs",
+        "tests/unit/host-verification.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-59-12-redact-more-secret-shapes-and-build-a-bo",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-11",
+      "pr_base": "ticket/T-59-11-keep-the-output-of-failed-verification-i",
+      "jira": null
+    },
+    "T-59-13": {
+      "title": "give the repair executor a labelled excerpt of the failed output",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-13-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 12,
+      "declared_depends_on": [
+        "T-59-12"
+      ],
+      "depends_on": [
+        "T-59-12"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/delivery-pipeline/workflows/executors.mjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/workflows/executors.mjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/codex-delivery-host.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs",
+        "tests/unit/workflows-args.test.cjs"
+      ],
+      "risk": "high",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": true,
+      "branch": "ticket/T-59-13-give-the-repair-executor-a-labelled-exce",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-12",
+      "pr_base": "ticket/T-59-12-redact-more-secret-shapes-and-build-a-bo",
+      "jira": null
+    },
+    "T-59-14": {
+      "title": "record the operator acceptance run from a dogfood install",
+      "plan": ".planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-14-PLAN.md",
+      "phase": "59",
+      "repo": null,
+      "wave": 13,
+      "declared_depends_on": [
+        "T-59-13"
+      ],
+      "depends_on": [
+        "T-59-13"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "docs/audits/phase59/acceptance.md"
+      ],
+      "risk": "medium",
+      "type": "implementation",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-59-14-record-the-operator-acceptance-run-from",
+      "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
+      "primary_parent": "T-59-13",
+      "pr_base": "ticket/T-59-13-give-the-repair-executor-a-labelled-exce",
       "jira": null
     }
   }
