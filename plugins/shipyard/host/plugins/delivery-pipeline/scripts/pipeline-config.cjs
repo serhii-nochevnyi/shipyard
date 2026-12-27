@@ -543,7 +543,7 @@ function repoValue(cfg, key, repo) {
   const map = source && source[key];
   if (!map || typeof map !== 'object' || Array.isArray(map)) return null;
   if (Object.prototype.hasOwnProperty.call(map, repo) && map[repo] !== undefined) return map[repo] ?? null;
-  if (key === 'repo_remedies') return null;
+  if (key === 'repo_remedies' || key === 'sandbox_grants') return null;
   if (Object.prototype.hasOwnProperty.call(map, 'default')) return map.default ?? null;
   return null;
 }
@@ -669,7 +669,7 @@ const DEFAULTS = {
   jira_todo_statuses: [],
 };
 
-const KNOWN_KEYS = new Set(Object.keys(DEFAULTS));
+const KNOWN_KEYS = new Set([...Object.keys(DEFAULTS), 'sandbox_grants']);
 const KNOWN_JIRA_KEYS = new Set(['enabled', 'project', 'issue_type', 'epic_issue_type']);
 const COMPATIBILITY_ROLES = Object.freeze(['integrator', 'arch-review', 'code-review', 'executor', 'ci-fix', 'review-fix', 'drift-check', 'research', 'pr-sentinel']);
 // Existing board/recorder consumers use ROLES with their compatibility tables.
@@ -1117,6 +1117,11 @@ function loadConfig(root, options = {}) {
       const sandbox = executorSandbox.normalizeConfig(value);
       if (sandbox.ok) cfg.executor_sandbox = sandbox.value;
       else warnings.push(`delivery_pipeline.executor_sandbox ${sandbox.error} — ignored`);
+      continue;
+    }
+    if (key === 'sandbox_grants') {
+      const grants = executorSandbox.normalizeSandboxGrants(value, (message) => warnings.push(message));
+      if (grants) cfg.sandbox_grants = grants;
       continue;
     }
     if (key === 'effort') {

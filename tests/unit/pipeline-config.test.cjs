@@ -2019,6 +2019,69 @@ test('code_review defaults to hold, accepts report and warns on unknown values',
   assert.ok(/hold/.test(key.description) && /project root/.test(key.description));
 });
 
+suite('sandbox_grants — the per-repository opt-in (ADR-041 R-1)');
+
+const GRANT = { cache_read: ['~/.cache/node/corepack'], loopback: true, unix_sockets: true };
+
+test('unset sandbox_grants leaves the normalized config without the property', () => {
+  const today = [...Object.keys(DEFAULTS), 'gsd', 'sub_repos', 'routed', 'policy_version', 'policy_hash', 'dispatch_context'].sort();
+  assert.ok(!('sandbox_grants' in DEFAULTS));
+  for (const result of [withConfig(undefined), withRaw({ delivery_pipeline: { sandbox_grants: {} } })]) {
+    assert.deepStrictEqual(Object.keys(result.config).sort(), today);
+    assert.deepStrictEqual(result.warnings, []);
+  }
+});
+
+test('sandbox_grants is a known key in both namespaces and fills the fields an entry omits', () => {
+  for (const namespace of ['delivery_pipeline', 'pipeline']) {
+    const { config, warnings } = withRaw({ [namespace]: { sandbox_grants: {
+      'Acme/Widgets': GRANT, 'acme/gadgets': { loopback: true },
+    } } });
+    assert.deepStrictEqual(config.sandbox_grants, {
+      'Acme/Widgets': GRANT,
+      'acme/gadgets': { cache_read: [], loopback: true, unix_sockets: false },
+    });
+    assert.deepStrictEqual(warnings, [], namespace);
+  }
+});
+
+test('sandbox_grants drops a default key and an invalid entry whole, with a warning naming it', () => {
+  const { config, warnings } = withRaw({ delivery_pipeline: { sandbox_grants: {
+    default: GRANT,
+    'not-a-slug': GRANT,
+    'acme/extra': { ...GRANT, allowed_domains: ['npmjs.org'] },
+    'acme/typed': { loopback: 'yes' },
+    'acme/list': ['~/.cache/pnpm'],
+    'acme/widgets': GRANT,
+  } } });
+  assert.deepStrictEqual(config.sandbox_grants, { 'acme/widgets': GRANT });
+  assert.strictEqual(warnings.length, 5, warnings.join('; '));
+  for (const key of ['default', 'not-a-slug', 'acme/extra', 'acme/typed', 'acme/list']) {
+    assert.ok(warnings.some((warning) => warning.includes(`sandbox_grants."${key}"`)), key);
+  }
+});
+
+test('sandbox_grants with no surviving entry, or not a map, leaves no property', () => {
+  for (const bad of [{ default: GRANT }, 'acme/widgets', ['acme/widgets'], null]) {
+    const { config, warnings } = withRaw({ delivery_pipeline: { sandbox_grants: bad } });
+    assert.ok(!('sandbox_grants' in config), JSON.stringify(bad));
+    assert.strictEqual(warnings.length, 1, warnings.join('; '));
+    assert.ok(/^delivery_pipeline\.sandbox_grants/.test(warnings[0]), warnings[0]);
+  }
+});
+
+test('sandbox_grants keeps both keys that differ only by case, for the resolver to refuse', () => {
+  const { config, warnings } = withRaw({ delivery_pipeline: { sandbox_grants: { 'acme/widgets': GRANT, 'Acme/Widgets': GRANT } } });
+  assert.deepStrictEqual(Object.keys(config.sandbox_grants), ['acme/widgets', 'Acme/Widgets']);
+  assert.deepStrictEqual(warnings, []);
+});
+
+test('repoValue never falls back to default for sandbox_grants', () => {
+  const cfg = { sandbox_grants: { 'acme/widgets': GRANT, default: GRANT } };
+  assert.deepStrictEqual(repoValue(cfg, 'sandbox_grants', 'acme/widgets'), GRANT);
+  assert.strictEqual(repoValue(cfg, 'sandbox_grants', 'other/repo'), null);
+});
+
 suite('epic_jira - an epic\'s own Jira key');
 
 const { normalizeEpicJira, epicJiraFor } = require(mod);
