@@ -849,6 +849,306 @@ test('unavailable probe is reported to the controller and refuses launch', () =>
   assert.equal(unavailable[0][0], SCOPE.run_id);
 });
 
+suite('claude-runtime-host — per-repository sandbox grant');
+
+function grantFixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-claude-grant-')));
+  const worktree = path.join(root, 'worktree');
+  const tempRoot = path.join(root, 'rt');
+  const cache = path.join(root, 'cache');
+  for (const directory of [worktree, tempRoot, cache]) fs.mkdirSync(directory);
+  const transcript = writeSession(path.join(root, 'claude', 'projects'), fixtureRecords());
+  return { root, worktree, tempRoot, cache, transcript };
+}
+
+function grantOf(fixture, overrides = {}) {
+  return {
+    repo: 'acme/app',
+    cacheRead: [fixture.cache],
+    cacheEnv: { COREPACK_HOME: fixture.cache, npm_config_cache: fixture.cache },
+    loopback: true,
+    unixSockets: true,
+    ...overrides,
+  };
+}
+
+const NO_CACHE = Object.freeze({ cacheRead: [], cacheEnv: {} });
+
+async function grantLaunch(fixture, { grant, readOnly, extensions, runTempRoot = fixture.tempRoot, spawnError } = {}) {
+  const evidenceFile = path.join(fixture.root, 'evidence', 'session-start.json');
+  fs.rmSync(evidenceFile, { force: true });
+  let captured;
+  const launch = createClaudeCliLauncher({
+    scope: { ...SCOPE, worktree: fixture.worktree },
+    transcriptDir: path.join(fixture.root, 'stream-transcripts'),
+    startEvidenceFile: evidenceFile,
+    transcriptPollMs: 5,
+    uuid: () => SESSION,
+    env: { CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude') },
+    ...(runTempRoot === null ? {} : { runTempRoot }),
+    ...(extensions ? { sandboxExtensions: extensions } : {}),
+    spawn: (_executable, args, options) => {
+      const settingsText = args[args.indexOf('--settings') + 1];
+      const settings = JSON.parse(settingsText);
+      const sockets = settings.sandbox.network?.allowUnixSockets;
+      const runTemp = sockets ? options.env.CLAUDE_CODE_TMPDIR : undefined;
+      captured = {
+        args, env: options.env, settingsText, settings, runTemp,
+        mode: runTemp ? fs.statSync(runTemp).mode & 0o777 : undefined,
+        listing: fs.readdirSync(fixture.tempRoot),
+      };
+      if (spawnError) throw spawnError(captured);
+      captureConfiguredSessionStart(args, fixture.transcript);
+      return childFor();
+    },
+  });
+  try {
+    await launch('run the scoped task', {
+      model: 'claude-opus-5-6', effort: 'low',
+      ...(grant === undefined ? {} : { sandboxGrant: grant }),
+      ...(readOnly ? { readOnly } : {}),
+    });
+  } catch (error) {
+    error.captured = captured;
+    throw error;
+  }
+  return captured;
+}
+
+async function withGrantFixture(body) {
+  const fixture = grantFixture();
+  try { await body(fixture); }
+  finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+}
+
+function environmentChanges(before, after) {
+  return Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((name) => before[name] !== after[name]).map((name) => [name, after[name]]));
+}
+
+function withSandbox(settings, { filesystem = {}, network } = {}) {
+  return {
+    ...settings,
+    sandbox: {
+      ...settings.sandbox,
+      filesystem: { ...settings.sandbox.filesystem, ...filesystem },
+      ...(network ? { network } : {}),
+    },
+  };
+}
+
+test('a full grant renders cache reads, loopback, two socket paths and a private run temp directory', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture);
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture) });
+  assert.equal(path.dirname(granted.runTemp), fixture.tempRoot);
+  assert.equal(granted.mode, 0o700);
+  assert.deepEqual(granted.settings, withSandbox(plain.settings, {
+    filesystem: { allowRead: [fixture.cache] },
+    network: { allowLocalBinding: true, allowUnixSockets: [fixture.worktree, granted.runTemp] },
+  }));
+  assert.equal(granted.settingsText.includes('allowedDomains'), false);
+  assert.deepEqual(environmentChanges(plain.env, granted.env), {
+    COREPACK_HOME: fixture.cache, npm_config_cache: fixture.cache, CLAUDE_CODE_TMPDIR: granted.runTemp,
+  });
+  assert.equal(fs.existsSync(granted.runTemp), false);
+  assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+  const settingsAt = plain.args.indexOf('--settings') + 1;
+  assert.deepEqual(granted.args.filter((_, index) => index !== settingsAt),
+    plain.args.filter((_, index) => index !== settingsAt));
+}));
+
+test('a socket grant gets its own run temp directory on every launch', () => withGrantFixture(async (fixture) => {
+  const first = await grantLaunch(fixture, { grant: grantOf(fixture) });
+  const second = await grantLaunch(fixture, { grant: grantOf(fixture) });
+  assert.notEqual(first.runTemp, second.runTemp);
+  assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+}));
+
+test('the run temp directory is removed when the launch fails', () => withGrantFixture(async (fixture) => {
+  await assert.rejects(() => grantLaunch(fixture, {
+    grant: grantOf(fixture), spawnError: () => new Error('fixture spawn refused'),
+  }), (error) => error.code === 'RUNTIME_UNAVAILABLE' && /fixture spawn refused/.test(error.message)
+    && path.dirname(error.captured.runTemp) === fixture.tempRoot && fs.existsSync(error.captured.runTemp) === false);
+  assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+}));
+
+test('the default run-temp root is the resolved /tmp with a directory name of at most 16 characters', () => withGrantFixture(async (fixture) => {
+  const system = fs.realpathSync('/tmp');
+  const original = fs.mkdtempSync;
+  const requested = [];
+  fs.mkdtempSync = (prefix, ...rest) => {
+    if (path.dirname(prefix) !== system || path.basename(prefix).length > 10) return original(prefix, ...rest);
+    requested.push(path.basename(prefix));
+    return original(path.join(fixture.tempRoot, path.basename(prefix)), ...rest);
+  };
+  try {
+    const granted = await grantLaunch(fixture, { grant: grantOf(fixture), runTempRoot: null });
+    assert.equal(requested.length, 1);
+    assert.ok(path.basename(granted.runTemp).length <= 16, path.basename(granted.runTemp));
+    assert.equal(granted.mode, 0o700);
+    assert.equal(fs.existsSync(granted.runTemp), false);
+  } finally { fs.mkdtempSync = original; }
+}));
+
+test('a cache-only grant adds only cache reads and the cache environment', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture);
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture, { loopback: false, unixSockets: false }) });
+  assert.deepEqual(granted.settings, withSandbox(plain.settings, { filesystem: { allowRead: [fixture.cache] } }));
+  assert.equal(Object.hasOwn(granted.settings.sandbox, 'network'), false);
+  assert.deepEqual(environmentChanges(plain.env, granted.env), { COREPACK_HOME: fixture.cache, npm_config_cache: fixture.cache });
+  assert.deepEqual(granted.listing, []);
+}));
+
+test('a loopback-only grant adds only local binding', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture);
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture, { ...NO_CACHE, unixSockets: false }) });
+  assert.deepEqual(granted.settings, withSandbox(plain.settings, { network: { allowLocalBinding: true } }));
+  assert.deepEqual(environmentChanges(plain.env, granted.env), {});
+  assert.deepEqual(granted.listing, []);
+}));
+
+test('cache reads with loopback render no socket list', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture);
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture, { unixSockets: false }) });
+  assert.deepEqual(granted.settings, withSandbox(plain.settings, {
+    filesystem: { allowRead: [fixture.cache] }, network: { allowLocalBinding: true },
+  }));
+  assert.deepEqual(granted.listing, []);
+}));
+
+test('a socket-only grant adds only the socket list and the run temp directory', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture);
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture, { ...NO_CACHE, loopback: false }) });
+  assert.deepEqual(granted.settings, withSandbox(plain.settings, {
+    network: { allowUnixSockets: [fixture.worktree, granted.runTemp] },
+  }));
+  assert.deepEqual(environmentChanges(plain.env, granted.env), { CLAUDE_CODE_TMPDIR: granted.runTemp });
+}));
+
+test('a grant adds no allowed domain beside the host extensions', () => withGrantFixture(async (fixture) => {
+  const extensions = { allowedDomains: ['registry.npmjs.org'] };
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture, { ...NO_CACHE, unixSockets: false }), extensions });
+  assert.deepEqual(granted.settings.sandbox.network, { allowedDomains: ['registry.npmjs.org'], allowLocalBinding: true });
+}));
+
+test('a read-only launch ignores a grant passed to it', () => withGrantFixture(async (fixture) => {
+  const plain = await grantLaunch(fixture, { readOnly: true });
+  const granted = await grantLaunch(fixture, { readOnly: true, grant: grantOf(fixture) });
+  assert.deepEqual(granted.args, plain.args);
+  assert.deepEqual(granted.env, plain.env);
+  assert.deepEqual(granted.listing, []);
+}));
+
+test('a launch without a grant keeps the previous settings, arguments and environment', () => withGrantFixture(async (fixture) => {
+  const expectedEnvironment = {
+    ...process.env, CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', SHIPYARD_ROLE_CHILD: '1',
+  };
+  delete expectedEnvironment.OPENAI_API_KEY;
+  delete expectedEnvironment.CODEX_API_KEY;
+  const plain = await grantLaunch(fixture);
+  assert.deepEqual(plain.env, expectedEnvironment);
+  assert.deepEqual(Object.keys(plain.settings), ['sandbox', 'permissions', 'hooks']);
+  assert.deepEqual(Object.keys(plain.settings.sandbox),
+    ['enabled', 'failIfUnavailable', 'allowUnsandboxedCommands', 'autoAllowBashIfSandboxed', 'filesystem', 'credentials']);
+  assert.deepEqual(Object.keys(plain.settings.sandbox.filesystem), ['allowWrite', 'denyRead', 'denyWrite']);
+  assert.deepEqual(plain.settings.sandbox.filesystem.allowWrite, [fixture.worktree]);
+  assert.deepEqual(plain.args, [
+    '--print', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--model', 'claude-opus-5-6', '--effort', 'low', '--session-id', SESSION, '--restricted', '--strict-mcp-config',
+    '--tools', 'Bash,Read,Edit,Write,Glob,Grep', '--allowedTools', 'Bash,Read,Edit,Write,Glob,Grep',
+    '--permission-mode', 'dontAsk', '--permission-prompts', 'none', '--setting-sources', '', '--settings', plain.settingsText,
+  ]);
+  for (const grant of [null, grantOf(fixture, { ...NO_CACHE, loopback: false, unixSockets: false })]) {
+    const same = await grantLaunch(fixture, { grant });
+    assert.equal(same.settingsText, plain.settingsText);
+    assert.deepEqual(same.args, plain.args);
+    assert.deepEqual(same.env, plain.env);
+    assert.deepEqual(same.listing, []);
+  }
+}));
+
+test('a malformed grant is refused before launch', () => withGrantFixture(async (fixture) => {
+  const malformed = [
+    'all',
+    grantOf(fixture, { cacheRead: ['relative/cache'] }),
+    grantOf(fixture, { cacheRead: fixture.cache }),
+    grantOf(fixture, { cacheEnv: { HOME: fixture.cache } }),
+    grantOf(fixture, { cacheEnv: { COREPACK_HOME: 'relative' } }),
+    grantOf(fixture, { cacheEnv: null }),
+    grantOf(fixture, { loopback: 'yes' }),
+    grantOf(fixture, { unixSockets: 1 }),
+  ];
+  for (const grant of malformed) {
+    await assert.rejects(() => grantLaunch(fixture, { grant }),
+      (error) => error.code === 'INVALID_INPUT' && /sandboxGrant/.test(error.message) && error.captured === undefined,
+      JSON.stringify(grant));
+  }
+  assert.throws(() => createClaudeCliLauncher({ scope: SCOPE, runTempRoot: 'relative' }),
+    (error) => error.code === 'INVALID_INPUT' && /runTempRoot/.test(error.message));
+  assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+}));
+
+test('the runtime host passes its run-temp root and the grant to the launch', () => withGrantFixture(async (fixture) => {
+  const projects = path.join(fixture.root, 'claude', 'projects');
+  let runTemp;
+  const host = createClaudeRuntimeHost({
+    scope: { ...SCOPE, worktree: fixture.worktree },
+    probe: probe(),
+    controller: { assertOwner() {} },
+    recorder: { record() {} },
+    uuid: () => SESSION,
+    runTempRoot: fixture.tempRoot,
+    spawn: (_executable, args, options) => {
+      runTemp = options.env.CLAUDE_CODE_TMPDIR;
+      captureConfiguredSessionStart(args, path.join(projects, 'project-a', `${SESSION}.jsonl`));
+      return childFor();
+    },
+    transcriptDir: null,
+    sessionTranscriptRoot: projects,
+    transcriptPollMs: 5,
+  });
+  await host.agent('scoped prompt', { model: 'claude-opus-5-6', effort: 'low', sandboxGrant: grantOf(fixture) });
+  assert.equal(path.dirname(runTemp), fixture.tempRoot);
+}));
+
+function admissionBoundary() {
+  const Module = require('node:module');
+  const file = require.resolve('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
+  const copy = new Module(file, module);
+  copy.filename = file;
+  copy.paths = Module._nodeModulePaths(path.dirname(file));
+  copy._compile(`${fs.readFileSync(file, 'utf8')}\nmodule.exports = { ...module.exports, admitFixture: (value) => epicAuthorities.add(value) };\n`, file);
+  return copy.exports;
+}
+
+test('epic admission keeps the grant network for an executor and removes it from a repair duty', () => withGrantFixture(async (fixture) => {
+  const boundary = admissionBoundary();
+  const graphDir = path.join(fixture.root, '.planning', 'graph');
+  fs.mkdirSync(graphDir, { recursive: true });
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'),
+    JSON.stringify({ tickets: { 'T-38-02': { files: ['src/owned.txt'] } } }));
+  const granted = await grantLaunch(fixture, { grant: grantOf(fixture) });
+  const admitted = (kind) => {
+    const authority = {
+      kind, graphDir, ticket: 'T-38-02', entry: { worktree: fixture.worktree }, env: {},
+      link: { role: kind === 'successor' ? 'executor' : 'review-fix' },
+      receiptDirectory: () => path.join(fixture.root, 'receipts'),
+      beforeSpawn() {},
+      child() {},
+    };
+    boundary.admitFixture(authority);
+    let rewritten;
+    const spawn = boundary.epicNativeSpawn('claude', (_executable, args) => { rewritten = args; });
+    boundary.withEpicAdmission(authority, () => spawn('claude', granted.args, { cwd: fixture.worktree, env: {} }));
+    return JSON.parse(rewritten[rewritten.indexOf('--settings') + 1]).sandbox;
+  };
+  const executor = admitted('successor');
+  assert.deepEqual(executor.network, granted.settings.sandbox.network);
+  assert.deepEqual(executor.filesystem.allowRead, [fixture.cache]);
+  assert.deepEqual(admitted('duty').network, { allowedDomains: [] });
+}));
+
 suite('claude-runtime-host — shared Claude home rule');
 
 test('config roots come from resolveClaudeHome, never a private expression, and CLAUDE_HOME is inert', () => {
