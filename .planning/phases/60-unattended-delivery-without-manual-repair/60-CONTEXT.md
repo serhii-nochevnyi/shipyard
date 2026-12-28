@@ -32,6 +32,9 @@ its installer, its tests and its documentation. The executor sandbox is not wide
 - **D-11** (refines D-06): preflight tolerance for projection drift is added only if the reproduction shows that a run still stops after the projection fix.
 - **D-12** (refines D-07): `codex plugin list` gets 300 s in both installer scripts and the hook total rises to 600 s.
 
+- **D-13** (refines D-05): the plans settle a never-dispatched repair claim also after a lost epic coordinator: restart accepts positive evidence that nothing was published, without operator-supplied receipts.
+- **D-14** (refines D-09): a cache folder that does not yet exist in a nested `node_modules` may stay unwritable; existing ones are writable. The limit is stated in the README.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: about 12 work tickets and one release ticket.

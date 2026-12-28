@@ -1049,8 +1049,21 @@ Plans:
 **Goal**: cache-class verification passes on the host, a sandbox limit does not end a ticket, and delivery needs no manual git, publish or planning-state repair.
 **Requirements**: REQ-270, REQ-271, REQ-272, REQ-273, REQ-274, REQ-275, REQ-276
 **Depends on**: none declared; base `main` at `64b036844` (v1.5.0)
-**Plans**: at most 15
+**Plans**: 14 plans
 
 Plans:
 
-- [ ] TBD (run /shipyard:decompose)
+- [ ] 60-01-PLAN.md — repair from the remote base tip and clear a stale auto-merge ref
+- [ ] 60-02-PLAN.md — settle a base repair claim that published nothing
+- [ ] 60-03-PLAN.md — let a run owner recover its own expired lease after verification
+- [ ] 60-04-PLAN.md — raise the verification time limit to one hour
+- [ ] 60-05-PLAN.md — add a writable worktree with protected paths to the verification sandbox
+- [ ] 60-06-PLAN.md — let host verification write in the worktree around git data and dependencies
+- [ ] 60-07-PLAN.md — give the legacy codex verifier the same write policy and pin the verifier environment
+- [ ] 60-08-PLAN.md — tell claude executors which checks the host runs after them
+- [ ] 60-09-PLAN.md — tell codex executors that a sandbox limit is not a blocked result
+- [ ] 60-10-PLAN.md — publish a child whose parent was squash merged
+- [ ] 60-11-PLAN.md — keep finished requirements and merged plan records in the planning projection
+- [ ] 60-12-PLAN.md — keep recorded branch names when the graph is validated again
+- [ ] 60-13-PLAN.md — let the codex plugin list cover a cold profile
+- [ ] 60-14-PLAN.md — release shipyard 1.6.0 with unattended delivery fixes
