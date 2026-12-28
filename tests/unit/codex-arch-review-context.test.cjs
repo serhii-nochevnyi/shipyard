@@ -951,8 +951,9 @@ test('both native profiles deny the entire trusted archive namespace across work
       } else {
         const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
         assert.equal(args[args.indexOf('--setting-sources') + 1], '');
-        assert.deepEqual(settings.sandbox.filesystem.denyRead, [namespace]);
-        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace, publications]);
+        const keptOutput = path.join(testAuthorityHome, '.local', 'state', 'shipyard', 'verification-output');
+        assert.deepEqual(settings.sandbox.filesystem.denyRead, [namespace, keptOutput]);
+        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace, publications, keptOutput]);
         assert.deepEqual(settings.sandbox.filesystem.allowWrite, [second.root]);
         assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
         const glob = '//' + namespace.split(path.sep).filter(Boolean).join('/') + '/**';
