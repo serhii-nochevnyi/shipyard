@@ -834,11 +834,52 @@ test('a megabyte of adversarial input redacts within 3 seconds', () => {
   const inputs = ['a.', 'a', 'eyJ', 'eyJ.', '://', 'key', 'KEY_', 'token ', 'sk-', 'ghp_', 'AKIA', '-----BEGIN ',
     'A KEY="', 'password=', 'Bearer '].map(fill);
   inputs.push(`://a:${fill('b')}`, `://a:${fill('@')}`, `token${fill(' ')}`, `KEY=${fill(' ')}`,
-    `-----BEGIN PRIVATE KEY-----${fill('-----END ')}`, `-----BEGIN ${fill('A ')}`);
+    `-----BEGIN PRIVATE KEY-----${fill('-----END ')}`, `-----BEGIN ${fill('A ')}`,
+    `-----BEGIN ${fill('PRIVATE KEY ')}`, `-----BEGIN PRIVATE KEY-----${fill('-----END PRIVATE KEY ')}`,
+    fill('-eyJ'), fill('.eyJ'), fill('xeyJ.'), fill('\x1b['), fill('\x1b]'), fill('\x1b'));
   for (const input of inputs) {
     const started = process.hrtime.bigint();
     redact(input);
     const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
     assert.ok(elapsed < 3000, `${JSON.stringify(input.slice(0, 24))} took ${elapsed}ms`);
+  }
+});
+
+test('terminal color codes do not hide a secret from redaction', () => {
+  const key = joined('s', 'k-', mixed);
+  assert.equal(redact(`\x1b[33m${key}\x1b[0m`), '[REDACTED]');
+  assert.equal(redact('\x1b[33mDB_PASSWORD\x1b[39m: hunter2value'), 'DB_PASSWORD: [REDACTED]');
+  assert.equal(redact('\x1b]8;;https://example.com\x07docs\x1b]8;;\x1b\\ \x1b(Bok'), 'docs ok');
+});
+
+test('a URL password is removed when the user name holds an @', () => {
+  assert.equal(redact(joined('smtp://bot@corp.example:', 'pass-word', '@host')),
+    'smtp://bot@corp.example:[REDACTED]@host');
+});
+
+test('eyJ inside a word stays readable unless a JSON payload follows the header', () => {
+  for (const text of ['tests/surveyJson.spec.ts failed', 'monkeyJar.test.cjs', 'surveyJson.eyeTest.cjs']) {
+    assert.equal(redact(text), text);
+  }
+  const token = joined('ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl');
+  for (const lead of ['', 'a_', 'a.', 'a-', '%3D', 'surveyJson-']) {
+    assert.equal(redact(lead + token), `${lead}[REDACTED]`, lead);
+  }
+});
+
+test('a diagnostic redacts each stream before it cuts', () => {
+  const secret = joined('gh', 'p_', mixed);
+  for (const stream of ['stderr', 'stdout']) {
+    for (const after of [2010, 2030, 2045]) {
+      const out = diagnostic({ status: 1, [stream]: `head ${secret} ${'z'.repeat(after)}` });
+      assert.doesNotMatch(out, /a1B2|c3D4|ghp_/, `${stream} ${after}`);
+      assert.ok(out.endsWith('z'.repeat(after)));
+    }
+  }
+});
+
+test('one token as long as the largest diagnostic buffer redacts without a stack overflow', () => {
+  for (const lead of [joined('s', 'k-'), joined('gh', 'p_')]) {
+    assert.equal(redact(lead + 'a'.repeat(8 * 1024 * 1024)), '[REDACTED]');
   }
 });

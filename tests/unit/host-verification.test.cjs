@@ -511,6 +511,19 @@ test('a record names the grant with home-relative cache entries and reads back',
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a record of verification that did not run names no grant', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-unused-grant-')));
+  try {
+    const grant = Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: true, unixSockets: false });
+    const sealed = verifyPlan({ planText: '# Plan\n', worktree: root, stateRoot: path.join(root, 'state'),
+      ticket: 'T-1', planSha256: 'a'.repeat(64), grant });
+    const record = readEvidence(sealed.path, sealed.digest);
+    assert.equal(record.verification, 'not-configured');
+    assert.deepEqual(record.results, []);
+    assert.equal(Object.hasOwn(record, 'grant'), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a granted directory with no home-relative form is never written to a record', () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-outside-')));
   try {
@@ -782,4 +795,47 @@ test('the excerpt is no part of the failure context, retry reason or record', (t
   assert.equal(excerptOf(ran), 'private-marker');
   assert.doesNotMatch(ran.bytes + JSON.stringify(failureContext(ran.failure, assert.fail)) + failureReason(ran.failure),
     /private-marker/);
+});
+
+const MIB = 1024 * 1024;
+const cutSecret = () => ['https://deploy:', 'p4ssw0rd-cut'].join('');
+const filled = (head, bytes) => head + 'z'.repeat(bytes - head.length - cutSecret().length) + cutSecret();
+
+test('a stream cut at the kept bound loses its partial last line before redaction', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const bytes of [MIB - 3, MIB]) {
+    const excerpt = excerptOf(attempt({ name: `full-${bytes}`, result: failing(filled('first\nwhole-line\n', bytes)) }));
+    assert.equal(excerpt, 'first\nwhole-line', String(bytes));
+  }
+  assert.equal(excerptOf(attempt({ name: 'one-line', result: failing(filled('', MIB), 'other') })), null);
+  assert.match(excerptOf(attempt({ name: 'under', result: failing(filled('kept\n', MIB - 4)) })), /p4ssw0rd-cut$/);
+});
+
+test('a stream cut by the shared buffer limit or a timeout loses its partial last line', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const [name, stopped] of [['buffer', { error_code: 'ENOBUFS' }], ['timeout', { timed_out: true }]]) {
+    const ran = attempt({ name, result: { ...failing(`${name}-out\n${cutSecret()}`, `${name}-err\n`), ...stopped } });
+    assert.equal(excerptOf(ran), `${name}-out\n${name}-err`);
+  }
+});
+
+const UNPRINTABLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+test('the excerpt of coloured output is plain text with a coloured key redacted', (t) => {
+  const { attempt } = keptFixture(t);
+  const key = ['s', 'k-', 'a1B2c3D4'.repeat(5)].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `\x1b[31mFAIL\x1b[0m\tsum\r\nkey \x1b[33m${key}\x1b[0m\n`, '\x1b]8;;file:///w\x07\x1b[1mexpected 1\x1b[22m\x1b]8;;\x07\n') }));
+  assert.equal(excerpt, 'FAIL\tsum\nkey [REDACTED]\nexpected 1');
+});
+
+test('the excerpt drops bare control bytes before redaction and keeps line breaks as boundaries', (t) => {
+  const { attempt } = keptFixture(t);
+  const tail = 'a1B2c3D4'.repeat(5);
+  const split = ['s', 'k-', '\x00', tail].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `be\x07ll\x00 back\x08 del\x7f c1\u0085\nsplit ${split}\nprogress\r${['s', 'k-', tail].join('')}\x0cpage\x0bend\n`) }));
+  assert.doesNotMatch(excerpt, UNPRINTABLE);
+  assert.equal(excerpt, 'bell back del c1\nsplit [REDACTED]\nprogress\n[REDACTED]\npage\nend');
+  assert.equal(excerptOf(attempt({ name: 'controls', result: failing('\x00\x1b[0m\x07\r\n') })), null);
 });

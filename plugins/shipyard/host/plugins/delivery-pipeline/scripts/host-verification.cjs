@@ -397,7 +397,7 @@ function evidence(results, meta) {
   const payload = { schema: 'shipyard.host-verification.v1', ticket: meta.ticket || null,
     plan_sha256: meta.plan_sha256 || null,
     verification: meta.configured === false ? 'not-configured' : 'configured', results,
-    ...(meta.grant && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
+    ...(meta.grant && meta.configured !== false && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
   const envelope = { format: 'shipyard.host-authenticated.v1', payload,
     integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key).update(canonical(payload)).digest('hex') } };
   const digest = sha256(canonical(envelope));
@@ -454,12 +454,18 @@ function failureExcerpt(stateRoot, evidenceDigest) {
   catch { return null; }
   const failed = record?.results?.find((result) => result.outcome === 'failed');
   if (!failed) return null;
+  const stopped = failed.timed_out || failed.signal || failed.error_code === 'ENOBUFS';
   const texts = [];
   for (const digest of [failed.stdout_sha256, failed.stderr_sha256]) {
     if (digest === sha256('')) continue;
-    const text = readKeptOutput(digest);
+    let text = readKeptOutput(digest);
     if (text === null) return null;
-    const redacted = commandRunner.redact(text).trimEnd();
+    // @security: a capped or stopped stream can end inside a secret, so its partial last line is dropped.
+    if (stopped || Buffer.byteLength(text, 'utf8') >= MAX_OUTPUT - 3) {
+      if (!text.includes('\n')) return null;
+      text = text.slice(0, text.lastIndexOf('\n') + 1);
+    }
+    const redacted = commandRunner.redact(commandRunner.plainText(text)).trimEnd();
     if (redacted) texts.push(redacted);
   }
   if (!texts.length) return null;
