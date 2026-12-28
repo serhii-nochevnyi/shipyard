@@ -14956,6 +14956,7 @@
         "plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs",
         "plugins/shipyard/package-build.json",
         "tests/unit/claude-runtime-host.test.cjs",
+        "tests/unit/codex-arch-review-context.test.cjs",
         "tests/unit/codex-delivery-host.test.cjs",
         "tests/unit/command-runner.test.cjs"
       ],
