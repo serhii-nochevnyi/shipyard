@@ -98,6 +98,16 @@ Outcomes read "with grant (without grant)".
 | 6 | D | loopback | macOS | Claude | fail (fail) | pass (fail) | In the executor a test reads the real host state directory, which the sandbox denies. |
 | 6 | D | loopback | macOS | Codex | not run | pass (fail) | Executor not run. |
 
+## Rerun after T-59-15
+
+T-59-15 added the store of raw verification output to the paths the Claude executor cannot read or write. The Claude executor entries were run again, with the grant only, from a Claude dogfood install of `61bdec5b5d57bfd0dc1ee843c9876218a71f1412` (`dirty`: false), by the delegated agent on 2026-12-28.
+
+| Entry | 1 | 2 | 3 | 4 | 5 | 6 |
+|-------|---|---|---|---|---|---|
+| Executor outcome with grant | pass | pass | pass | pass | pass | fail |
+
+The outcomes equal the rows above. Runs without the grant, host verification and the Codex rows were not repeated: they keep the outcomes of `485d99933fe2e45eac32eea6f4703466b597aedf`.
+
 ## Open failures
 
 - Entries 1, 3 and 5 fail under host verification on both runtimes, with and without the grant. The verifier sandbox allows no write inside the worktree apart from one tool directory at its root. The grant does not address this, so the cache entries of repositories A, B and C do not pass host verification.
