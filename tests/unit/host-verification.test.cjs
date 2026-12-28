@@ -783,3 +783,25 @@ test('the excerpt is no part of the failure context, retry reason or record', (t
   assert.doesNotMatch(ran.bytes + JSON.stringify(failureContext(ran.failure, assert.fail)) + failureReason(ran.failure),
     /private-marker/);
 });
+
+const MIB = 1024 * 1024;
+const cutSecret = () => ['https://deploy:', 'p4ssw0rd-cut'].join('');
+const filled = (head, bytes) => head + 'z'.repeat(bytes - head.length - cutSecret().length) + cutSecret();
+
+test('a stream cut at the kept bound loses its partial last line before redaction', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const bytes of [MIB - 3, MIB]) {
+    const excerpt = excerptOf(attempt({ name: `full-${bytes}`, result: failing(filled('first\nwhole-line\n', bytes)) }));
+    assert.equal(excerpt, 'first\nwhole-line', String(bytes));
+  }
+  assert.equal(excerptOf(attempt({ name: 'one-line', result: failing(filled('', MIB), 'other') })), null);
+  assert.match(excerptOf(attempt({ name: 'under', result: failing(filled('kept\n', MIB - 4)) })), /p4ssw0rd-cut$/);
+});
+
+test('a stream cut by the shared buffer limit or a timeout loses its partial last line', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const [name, stopped] of [['buffer', { error_code: 'ENOBUFS' }], ['timeout', { timed_out: true }]]) {
+    const ran = attempt({ name, result: { ...failing(`${name}-out\n${cutSecret()}`, `${name}-err\n`), ...stopped } });
+    assert.equal(excerptOf(ran), `${name}-out\n${name}-err`);
+  }
+});

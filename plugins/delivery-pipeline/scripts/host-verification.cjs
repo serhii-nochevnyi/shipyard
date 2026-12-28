@@ -454,11 +454,17 @@ function failureExcerpt(stateRoot, evidenceDigest) {
   catch { return null; }
   const failed = record?.results?.find((result) => result.outcome === 'failed');
   if (!failed) return null;
+  const stopped = failed.timed_out || failed.signal || failed.error_code === 'ENOBUFS';
   const texts = [];
   for (const digest of [failed.stdout_sha256, failed.stderr_sha256]) {
     if (digest === sha256('')) continue;
-    const text = readKeptOutput(digest);
+    let text = readKeptOutput(digest);
     if (text === null) return null;
+    // @security: a capped or stopped stream can end inside a secret, so its partial last line is dropped.
+    if (stopped || Buffer.byteLength(text, 'utf8') >= MAX_OUTPUT - 3) {
+      if (!text.includes('\n')) return null;
+      text = text.slice(0, text.lastIndexOf('\n') + 1);
+    }
     const redacted = commandRunner.redact(text).trimEnd();
     if (redacted) texts.push(redacted);
   }
