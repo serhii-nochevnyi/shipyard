@@ -465,7 +465,7 @@ function failureExcerpt(stateRoot, evidenceDigest) {
       if (!text.includes('\n')) return null;
       text = text.slice(0, text.lastIndexOf('\n') + 1);
     }
-    const redacted = commandRunner.redact(text).trimEnd();
+    const redacted = commandRunner.redact(commandRunner.plainText(text)).trimEnd();
     if (redacted) texts.push(redacted);
   }
   if (!texts.length) return null;

@@ -61,6 +61,14 @@ function redactWebToken(run) {
   return [...parts.slice(0, index), `${parts[index].slice(0, start)}[REDACTED]`].join('.');
 }
 
+// @security: removes control characters before redaction so that none can split a secret; line breaks stay boundaries.
+function plainText(value) {
+  return String(value || '')
+    .replace(TERMINAL_ESCAPE, '')
+    .replace(/\r\n?|[\u000b\u000c]/g, '\n')
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '');
+}
+
 // @security: every pattern here must stay linear on large untrusted text.
 function redact(value) {
   return String(value || '')
@@ -646,6 +654,7 @@ module.exports = {
   deadlineError,
   displayCommand,
   redact,
+  plainText,
   runBounded,
   armGroupDeadline,
   runScoped,

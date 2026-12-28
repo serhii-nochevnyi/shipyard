@@ -805,3 +805,24 @@ test('a stream cut by the shared buffer limit or a timeout loses its partial las
     assert.equal(excerptOf(ran), `${name}-out\n${name}-err`);
   }
 });
+
+const UNPRINTABLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+test('the excerpt of coloured output is plain text with a coloured key redacted', (t) => {
+  const { attempt } = keptFixture(t);
+  const key = ['s', 'k-', 'a1B2c3D4'.repeat(5)].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `\x1b[31mFAIL\x1b[0m\tsum\r\nkey \x1b[33m${key}\x1b[0m\n`, '\x1b]8;;file:///w\x07\x1b[1mexpected 1\x1b[22m\x1b]8;;\x07\n') }));
+  assert.equal(excerpt, 'FAIL\tsum\nkey [REDACTED]\nexpected 1');
+});
+
+test('the excerpt drops bare control bytes before redaction and keeps line breaks as boundaries', (t) => {
+  const { attempt } = keptFixture(t);
+  const tail = 'a1B2c3D4'.repeat(5);
+  const split = ['s', 'k-', '\x00', tail].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `be\x07ll\x00 back\x08 del\x7f c1\u0085\nsplit ${split}\nprogress\r${['s', 'k-', tail].join('')}\x0cpage\x0bend\n`) }));
+  assert.doesNotMatch(excerpt, UNPRINTABLE);
+  assert.equal(excerpt, 'bell back del c1\nsplit [REDACTED]\nprogress\n[REDACTED]\npage\nend');
+  assert.equal(excerptOf(attempt({ name: 'controls', result: failing('\x00\x1b[0m\x07\r\n') })), null);
+});
