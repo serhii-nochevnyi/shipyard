@@ -822,6 +822,62 @@ only `allow_write`, keeps executor network access off, and prints a notice.
 Read-only review roles never receive these extensions. The configuration is
 always read from the project root, never from the ticket worktree.
 
+### Per-repository sandbox grants
+
+A repository can opt in to limited extra access for the runs that change and
+verify its code. Declare it in the project root's `.planning/config.json`, keyed
+by `owner/repo`:
+
+```json
+{
+  "delivery_pipeline": {
+    "sandbox_grants": {
+      "owner/repo": {
+        "cache_read": ["~/.cache/node/corepack", "~/.npm/_cacache"],
+        "loopback": true,
+        "unix_sockets": true
+      }
+    }
+  }
+}
+```
+
+The key is per repository. There is no default entry, and a read-only role never
+receives a grant. A ticket without its own `repo` value uses the repository of the
+worktree's `origin`. Every field is optional. As with the extensions above, the
+configuration is read from the project root, never from the ticket worktree.
+
+What a grant can reach:
+
+- `cache_read` makes a directory below `~/.cache`, `~/Library/Caches` or `~/.npm`
+  readable. A granted cache directory is readable with everything in it, files
+  that look like credentials included, so name the narrowest directory. For the
+  corepack and npm caches the host also sets `COREPACK_HOME` or
+  `npm_config_cache`, so a cache read with its environment variable replaces
+  granting write access to a tool cache. The host refuses a missing directory,
+  the home directory, a whole cache root, a known credential path and host-owned
+  or ticket paths, and stops the run.
+- `loopback` reaches any service listening on the machine, including databases,
+  containers and proxies.
+- `unix_sockets` allows sockets only under the worktree and the run directory.
+- Outbound network access stays denied.
+
+On Linux the Claude and Codex executors launch with their ordinary sandbox and
+receive no part of a grant; the host prints a warning that names the layer and the
+reason. No layer is granted unix sockets there. Only the host verification sandbox
+is granted cache reads and loopback, proven by the CI fixture.
+
+The grant in force at dispatch is the one host verification applies and records.
+Editing, adding or removing it afterwards refuses the run at the next check, so
+dispatch again. The host verification record names the repository, the granted
+cache directories in `~/` form, and whether loopback and sockets were granted.
+
+Codex host verification honours the grant for a repository with
+`verification_commands` configured. Without it a Codex delivery or recovery can
+take the legacy verification runner, which applies no grant, keeps no failed
+output and gives a repair no excerpt, so an opted-in repository configures
+`verification_commands`.
+
 ### Session scope and Jira configuration
 
 Use `front.cjs --run-id RUN --store-dir STORE --graph GRAPH --json` and

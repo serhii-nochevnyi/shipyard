@@ -450,6 +450,70 @@ test('verifyPlan hands a grant to the default sandbox runner only', () => {
   }
 });
 
+const pinnedRecord = (root, extra = {}) => {
+  const state = path.join(root, 'state');
+  fs.mkdirSync(path.join(state, 'verification'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(state, 'verification', 'hmac.key'), Buffer.alloc(32, 7), { mode: 0o600 });
+  const sealed = verifyPlan({ planText: '## Verification commands\n- `node check.cjs`', worktree: root, stateRoot: state,
+    ticket: 'T-43-16', planSha256: 'a'.repeat(64), allowList: null, treeDigest: () => 'stable',
+    sandboxRunner: { run: () => ({ status: 0, stdout: '', stderr: '' }) }, ...extra });
+  return { sealed, bytes: fs.readFileSync(sealed.path, 'utf8'), record: readEvidence(sealed.path, sealed.digest) };
+};
+
+const UNGRANTED_DIGEST = '82fa11dcf42bd99e249d7bb7b0ed854dbb9518739639033eb99b8ba5d64285e3';
+const UNGRANTED_BYTES = `${JSON.stringify({ format: 'shipyard.host-authenticated.v1',
+  payload: { schema: 'shipyard.host-verification.v1', ticket: 'T-43-16', plan_sha256: 'a'.repeat(64),
+    verification: 'configured', results: [{ argv: ['node', 'check.cjs'], profile: 'sandbox', timeout_ms: 600000,
+      backend: null, backend_digest: null, profile_sha256: null, status: 0, signal: null, timed_out: false,
+      error_code: null, stdout_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      stderr_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', tree_before: 'stable',
+      tree_after: 'stable', outcome: 'passed' }] },
+  integrity: { algorithm: 'hmac-sha256', mac: '135b3b7260631f63eea3e1ba55fe6d4147d61f3e440b4dc2316426c351812ba7' } })}\n`;
+
+test('without a grant the verification record keeps its pinned bytes', () => {
+  for (const extra of [{}, { grant: null }]) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-ungranted-')));
+    try {
+      const { sealed, bytes, record } = pinnedRecord(root, extra);
+      assert.equal(sealed.digest, UNGRANTED_DIGEST);
+      assert.equal(bytes, UNGRANTED_BYTES);
+      assert.equal(Object.hasOwn(record, 'grant'), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test('a record names the grant with home-relative cache entries and reads back', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-record-')));
+  try {
+    const home = path.join(root, 'home');
+    const linked = path.join(root, 'volume', 'cache');
+    const cacache = path.join(home, '.npm', '_cacache');
+    const corepack = path.join(linked, 'node', 'corepack');
+    for (const directory of [cacache, corepack]) fs.mkdirSync(directory, { recursive: true });
+    fs.symlinkSync(linked, path.join(home, '.cache'));
+    const grant = Object.freeze({ repo: 'acme/app', cacheRead: [cacache, corepack], cacheEnv: {},
+      loopback: true, unixSockets: false });
+    const { sealed, bytes, record } = pinnedRecord(root, { grant, home });
+    assert.notEqual(sealed.digest, UNGRANTED_DIGEST);
+    assert.deepEqual(record.grant, { repo: 'acme/app', cache_read: ['~/.cache/node/corepack', '~/.npm/_cacache'],
+      loopback: true, unix_sockets: false });
+    assert.equal(bytes.includes(root), false, 'no absolute home path reaches the record');
+    fs.writeFileSync(sealed.path, bytes.replace('"loopback":true', '"loopback":false'));
+    assert.equal(readEvidence(sealed.path, sealed.digest), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a granted directory with no home-relative form is never written to a record', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-outside-')));
+  try {
+    const home = path.join(root, 'home');
+    const outside = path.join(root, 'elsewhere');
+    for (const directory of [home, outside]) fs.mkdirSync(directory, { recursive: true });
+    const grant = { repo: 'acme/app', cacheRead: [outside], cacheEnv: {}, loopback: false, unixSockets: false };
+    assert.throws(() => pinnedRecord(root, { grant, home }), /no home-relative form/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a granted PLAN command finds its cache through a shell wrapper in a real OS sandbox', (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-granted-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -468,6 +532,6 @@ test('a granted PLAN command finds its cache through a shell wrapper in a real O
     treeDigest: () => 'stable', planText: '## Verification commands\n- `bash -c \'test -r "$npm_config_cache/_cacache/entry"\'`' };
   const grant = { repo: 'acme/app', cacheRead: [cache], cacheEnv: { npm_config_cache: path.dirname(cache) },
     loopback: false, unixSockets: false };
-  assert.equal(verifyPlan({ ...base, grant }).outcome, 'passed');
+  assert.equal(verifyPlan({ ...base, grant, home: path.join(root, 'home') }).outcome, 'passed');
   assert.throws(() => verifyPlan(base), (error) => error.status === 'verification_failed');
 });

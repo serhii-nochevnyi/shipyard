@@ -746,8 +746,9 @@ test('a Linux executor launches as an ungranted one and the warning names the co
     assert.deepEqual(after.launch.args, before.launch.args);
     assert.deepEqual(after.launch.env, before.launch.env);
     assert.deepEqual(probe.checked, []);
-    assert.equal(probe.warnings.length, 1);
-    assert.match(probe.warnings[0], /layer codex .* on linux: .*no CI fixture/);
+    assert.equal(probe.warnings.length, 2, probe.warnings.join('\n'));
+    assert.match(probe.warnings[0], /layer verifier is not granted unix_sockets on linux/);
+    assert.match(probe.warnings[1], /layer codex .* on linux: .*no CI fixture/);
   }));
 
 test('a refused cache path stops the run before launch', () => withGrantDelivery(async (f) => {
@@ -924,6 +925,174 @@ test('verification grant: the executor delivery flow verifies with the grant', (
   }).run({ role: 'executor', context: { prompt: 'Implement.' } }), /stop after evidence/));
   assert.deepEqual(grants, [verifierGrant(probe)]);
 }));
+
+suite('codex-delivery-host — pinned sandbox grant');
+
+const { readEvidence } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+const PINNED_ALLOW_LIST = Object.freeze([{ argv: ['node', 'check.cjs'], profile: 'host' }]);
+const UNGRANTED_DIGESTS = Object.freeze({
+  list: 'f06c4df891a8afaccc961b181c527d4257d605198257b513a87fc281e4464a86',
+  none: '74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b',
+});
+const EDITED_GRANT = Object.freeze({ ...FULL_GRANT, loopback: false });
+const GRANT_CHANGES = Object.freeze([
+  ['edited', ['acme/widgets', FULL_GRANT], ['acme/widgets', EDITED_GRANT]],
+  ['removed', ['acme/widgets', FULL_GRANT], ['other/repo', FULL_GRANT]],
+  ['added', ['other/repo', FULL_GRANT], ['acme/widgets', FULL_GRANT]],
+]);
+const passingRunner = { run: () => ({ status: 0, stdout: '', stderr: '' }) };
+
+function hostVerified(probe, overrides = {}) {
+  return { ...probe.options, verification: undefined, verificationRunner: undefined,
+    hostVerificationRunner: passingRunner, ...overrides };
+}
+
+function watchLaunch(f, duringRun = () => {}) {
+  const launched = [];
+  const launch = f.host.launch;
+  f.host.launch = (selection, context) => {
+    launched.push(context.sandboxGrant ?? null);
+    duringRun();
+    return launch(selection, context);
+  };
+  return launched;
+}
+
+function sealedCandidate(f, id) {
+  const candidate = JSON.parse(fs.readFileSync(candidatePath(f, id), 'utf8')).payload;
+  const digest = candidate.verification.evidence_digest;
+  const file = path.join(stateRoot(f), 'verification', digest + '.json');
+  return { candidate, bytes: fs.readFileSync(file, 'utf8'), record: readEvidence(file, digest) };
+}
+
+async function deliverVerified(f, probe, overrides = {}) {
+  let result;
+  const grants = await verifierGrants(async () => {
+    result = await delivery(f, hostVerified(probe, overrides)).run(executorRequest('pinned-' + path.basename(f.root)));
+  });
+  return { grants, result, ...sealedCandidate(f, result.artifact.candidate_id),
+    assignment: f.calls[0].context.verification_assignment };
+}
+
+async function refusesChangedGrant(f, probe) {
+  const grants = await verifierGrants(() => assert.rejects(
+    () => delivery(f, hostVerified(probe)).run(executorRequest('changed-' + path.basename(f.root))),
+    { code: 'VERIFICATION_FAILED', message: /verification sandbox grant changed after host command assignment/ }));
+  assert.deepEqual(grants, [], 'no verification command runs after a changed grant');
+  assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
+}
+
+for (const [label, allowList, digest] of [['an allow list', PINNED_ALLOW_LIST, UNGRANTED_DIGESTS.list],
+  ['no allow list', null, UNGRANTED_DIGESTS.none]]) {
+  test('without a grant the digests and record keep their pinned form with ' + label, () =>
+    withGrantDelivery(async (f) => {
+      approvedPlan(f, ['node check.cjs']);
+      writeGrant(f.project, 'other/repo', FULL_GRANT);
+      const run = await deliverVerified(f, grantProbe(f), { verificationAllowList: allowList });
+      assert.equal(run.assignment.allow_list_sha256, digest);
+      assert.equal(run.candidate.verification.allow_list_sha256, digest);
+      assert.equal(Object.hasOwn(run.record, 'grant'), false);
+    }));
+}
+
+test('a granted native ticket pins the grant in the digest and names it in the record', () =>
+  withGrantDelivery(async (f) => {
+    approvedPlan(f, ['node check.cjs']);
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f);
+    const run = await deliverVerified(f, probe);
+    assert.deepEqual(run.grants, [verifierGrant(probe)]);
+    assert.notEqual(run.assignment.allow_list_sha256, UNGRANTED_DIGESTS.none);
+    assert.equal(run.candidate.verification.allow_list_sha256, run.assignment.allow_list_sha256);
+    assert.deepEqual(run.record.grant, { repo: 'acme/widgets', cache_read: ['~/.npm/_cacache'],
+      loopback: true, unix_sockets: true });
+    assert.equal(run.bytes.includes(probe.options.home), false, 'no absolute home path reaches the record');
+  }));
+
+for (const [change, before, after] of GRANT_CHANGES) {
+  test('a grant entry ' + change + ' after dispatch refuses a native ticket before verification', () =>
+    withGrantDelivery(async (f) => {
+      approvedPlan(f, ['node check.cjs']);
+      writeGrant(f.project, ...before);
+      const probe = grantProbe(f);
+      watchLaunch(f, () => writeGrant(f.project, ...after));
+      await refusesChangedGrant(f, probe);
+    }));
+}
+
+test('a Linux executor launches ungranted while verification and the record carry the verifier grant', () =>
+  withGrantDelivery(async (f) => {
+    approvedPlan(f, ['node check.cjs']);
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f, 'linux');
+    const launched = watchLaunch(f);
+    const run = await deliverVerified(f, probe);
+    assert.deepEqual(launched, [null]);
+    assert.equal(probe.warnings.filter((message) => message.includes('layer codex')).length, 1,
+      probe.warnings.join('\n'));
+    assert.equal(probe.warnings.filter((message) => message.includes('layer verifier')).length, 1,
+      probe.warnings.join('\n'));
+    assert.deepEqual(run.grants, [verifierGrant(probe, { unixSockets: false })]);
+    assert.deepEqual(run.record.grant, { repo: 'acme/widgets', cache_read: ['~/.npm/_cacache'],
+      loopback: true, unix_sockets: false });
+  }));
+
+test('a Linux grant entry edited after dispatch refuses verification', () => withGrantDelivery(async (f) => {
+  approvedPlan(f, ['node check.cjs']);
+  writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+  const probe = grantProbe(f, 'linux');
+  const launched = watchLaunch(f, () => writeGrant(f.project, 'acme/widgets', EDITED_GRANT));
+  await refusesChangedGrant(f, probe);
+  assert.deepEqual(launched, [null]);
+}));
+
+for (const [change, , after] of GRANT_CHANGES.slice(0, 2)) {
+  test('finalization recovery refuses a grant ' + change + ' after dispatch and accepts the dispatched one', () =>
+    withGrantDelivery(async (f) => {
+      approvedPlan(f, ['node check.cjs']);
+      writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+      const probe = grantProbe(f);
+      let captured;
+      await verifierGrants(() => assert.rejects(() => delivery(f, hostVerified(probe, {
+        finalizeCommit() { throw Object.assign(new Error('signing failed'), { code: 'SIGNING_FAILED' }); },
+      })).run(executorRequest('recovered-' + path.basename(f.root))), (error) => { captured = error; return true; }));
+      assert.equal(captured.code, 'SIGNING_FAILED', captured.stack);
+      const resume = () => recovery(f, { ...probe.options, verification: undefined })
+        .resumeFinalization(captured.candidate_id, liveScope(f));
+      writeGrant(f.project, ...after);
+      await assert.rejects(resume, (refusal) => refusal.code === 'IDENTITY_CHANGED'
+        && refusal.invalidated.includes('verification-allow-list') && /sandbox grant/.test(refusal.message));
+      assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
+      writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+      assert.equal((await resume()).artifact.status, 'committed');
+    }));
+}
+
+for (const [role, mutation, expected] of [
+  ['review-fix', undefined, { code: 'REPAIR_SUBJECT_CHANGED', message: /repair sandbox grant changed/ }],
+  ['ci-fix', 'ci-sandbox-grant', { code: 'VERIFICATION_FAILED', message: /verification sandbox grant changed/ }],
+]) {
+  test('a grant entry edited after a ' + role + ' dispatch refuses the repair', async () => {
+    const state = fixerGrant();
+    const prepare = state.hooks.prepare;
+    state.hooks.prepare = (f) => {
+      const probe = prepare(f);
+      const launched = probe.launched;
+      probe.launched = (args, env) => {
+        launched(args, env);
+        const file = path.join(f.project, '.planning', 'config.json');
+        const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+        config.delivery_pipeline.sandbox_grants = { 'fixture/repository': EDITED_GRANT };
+        fs.writeFileSync(file, JSON.stringify(config));
+      };
+      return probe;
+    };
+    await assert.rejects(() => withGraphDirEnv(undefined,
+      () => originalFixerFixture('source', mutation, null, null, false, state.hooks)), expected);
+    assert.equal(state.result, null);
+    assert.equal(state.probe.launches.length, 1);
+  });
+}
 
 suite('codex-delivery-host — scoped production dispatch');
 
@@ -5685,7 +5854,7 @@ exec gpg "$@"
       const signedCandidate = JSON.parse(fs.readFileSync(path.join(stateRoot(f), 'candidates', result.artifact.candidate_id + '.json'))).payload;
       assert.equal(signedCandidate.expected_role, 'review-fix');
       const recoveryHost = createFinalizationRecoveryHost({ ...cliOptions(f), getPullRequest: live, execFileSync: transport,
-        verification: undefined, verificationAllowList, hostVerificationRunner: hostRunner() });
+        verification: undefined, verificationAllowList, hostVerificationRunner: hostRunner(), ...grantLaunches?.options });
       await assert.rejects(() => recoveryHost.resumeFinalization(result.artifact.candidate_id, { ...f.scope, role: 'executor' }),
         error => error.code === 'IDENTITY_CHANGED' && error.invalidated.includes('role'));
       const resumed = await recoveryHost.resumeFinalization(result.artifact.candidate_id, f.scope);
