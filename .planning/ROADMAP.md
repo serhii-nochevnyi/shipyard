@@ -1042,3 +1042,15 @@ Plans:
 - [ ] 59-12-PLAN.md — redact more secret shapes and build a bounded failure excerpt
 - [ ] 59-13-PLAN.md — give the repair executor a labelled excerpt of the failed output
 - [ ] 59-14-PLAN.md — record the operator acceptance run from a dogfood install
+
+### Phase 60: Unattended delivery without manual repair
+
+**Status**: operator-approved scope from accepted ADR-042 (INV-027 Gate 1, 2026-12-28), first of two phases (R-19)
+**Goal**: cache-class verification passes on the host, a sandbox limit does not end a ticket, and delivery needs no manual git, publish or planning-state repair.
+**Requirements**: REQ-270, REQ-271, REQ-272, REQ-273, REQ-274, REQ-275, REQ-276
+**Depends on**: none declared; base `main` at `64b036844` (v1.5.0)
+**Plans**: at most 15
+
+Plans:
+
+- [ ] TBD (run /shipyard:decompose)
