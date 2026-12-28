@@ -24,6 +24,14 @@ its installer, its tests and its documentation. The executor sandbox is not wide
 - **D-06** (ADR-042 R-13, REQ-275): Publication and planning state: a child of a merged parent can be published, the projection never unchecks a finished requirement or rewrites the record of a merged plan without new facts, and graph validation keeps the branch names already recorded.
 - **D-07** (ADR-042 R-14, REQ-276): Installer: the `codex plugin list` limit covers a cold profile.
 
+## Answers to the research open questions (operator, 2026-12-28)
+
+- **D-08** (refines D-01): the protected set is what exists at launch: the root `.git` entry, the common Git directory, existing nested `.git` entries, every `node_modules`, and a `core.hooksPath` directory inside the worktree. `.git` or `node_modules` folders a command creates itself are writable. The same on macOS and Linux.
+- **D-09** (refines D-01): the cache folders are `.cache`, `.vite` and `.vite-temp` directly under any `node_modules`.
+- **D-10** (refines D-04): the verification limit is 3600 s, both as the default for every project and in this repository's entries that need it; a ticket may edit `.planning/config.json` for them.
+- **D-11** (refines D-06): preflight tolerance for projection drift is added only if the reproduction shows that a run still stops after the projection fix.
+- **D-12** (refines D-07): `codex plugin list` gets 300 s in both installer scripts and the hook total rises to 600 s.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: about 12 work tickets and one release ticket.
