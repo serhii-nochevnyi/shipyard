@@ -1,7 +1,7 @@
 ---
 status: closed          # open | closed — Gate 1 sets `closed`
 closed: 2026-12-28    # YYYY-MM-DD, filled in at Gate 1
-adr: .planning/architecture/ADR-042-criterion-gate-and-unattended-delivery.md # path to .planning/architecture/ADR-NNN-*.md, filled in at Gate 1
+adr: .planning/architecture/ADR-042-criterion-gate-and-unattended-delivery.md
 ---
 
 # Problem
