@@ -502,7 +502,7 @@ function prepareArch(options, request, canonical, graph, rows) {
   const sources = { plans, files: [...new Set(rows.flatMap(({ row }) => row.files))].sort(),
     requiredRefs: [...focused.refs.map(ref => ref.path), ...(binding ? ['.planning/graph/delivery-state.json'] : [])], architecture: {
       refs: focused.inventory.filter(ref => ref.selected), excluded: focused.inventory.filter(ref => !ref.selected && ref.reasons.includes('superseded')).map(ref => ({
-        id: /ADR-\d{3}/.exec(path.basename(ref.path))?.[0], path: ref.path, reason: 'superseded' })), unresolved: [] } };
+        id: /ADR-\d{3}/.exec(path.basename(ref.path))?.[0], path: ref.path, reason: 'superseded' })), unresolved: focused.unresolved } };
   const sourceAuthority = roleArtifact.authenticateArchitectureSources(canonical.worktree, canonical.projectRoot, focused.authorityRefs);
   const reference = loadClaudeReferenceContent('arch-review');
   const plan = sources.plans[0];
@@ -1008,6 +1008,19 @@ function focusedEcho(packet) {
   return echo;
 }
 
+function omittedReferences(packet) {
+  return [...packet.required_refs || [], ...packet.optional_refs || []].filter(ref => ref.content_omitted);
+}
+
+// @contract: a reviewer reads each omitted reference under the planning root and checks its sealed digest.
+function omittedPlanDirections(packet) {
+  const omitted = omittedReferences(packet);
+  return omitted.length ? ['The packet omits the bodies of the files below. Read each one and check its SHA-256 before relying on it. '
+    + 'If a file cannot be read or its SHA-256 differs, do not guess: report it as a BLOCKER finding, list it in unresolved_sources '
+    + 'and return review_completeness incomplete.\n'
+    + omitted.map(ref => `- ${path.join(packet.canonical_root, ref.path)} sha256 ${ref.sha256}`).join('\n')] : [];
+}
+
 function makePrompt(role, subject, packet, reference, readOnlySmoke = false, refusal = undefined) {
   if (typeof packet?.schema === 'string' && packet.schema.startsWith('shipyard.semantic-content.'))
     packet = decodeUniqueContent(packet);
@@ -1038,6 +1051,7 @@ function makePrompt(role, subject, packet, reference, readOnlySmoke = false, ref
     instruction,
     ...(range ? [core.readGit(range.base, range.head)] : []),
     ...core.partDirections({ parts, integrator: !codeReview }),
+    ...(codeReview ? omittedPlanDirections(packet) : []),
     ...(!part && (role === 'arch-review' || codeReview) && packet.role_context?.focused ? [
       'Echo these focused subject fields: ' + JSON.stringify({ ...focusedEcho(packet), context_digest: sha(canonicalJson(packet)),
         launch_digest: sha(canonicalJson({ packet_digest: sha(canonicalJson(packet)), reference_digest: packet.role_context.reference_digest })) }),
@@ -1297,10 +1311,30 @@ function storageDirectory(options, runId, worktree) {
   return directory;
 }
 
+// @security: each directory added to read an omitted plan is also denied to sandboxed writes, Edit and Write.
+function omittedPlanAccess(prepared, run) {
+  const directories = prepared.role !== 'code-review' ? [] : [...new Set(omittedReferences(prepared.packet)
+    .map(ref => path.dirname(path.join(prepared.packet.canonical_root, ref.path))))]
+    .filter(directory => path.relative(prepared.canonical.worktree, directory).split(path.sep)[0] === '..');
+  if (!directories.length) return run;
+  return (executable, args, spawnOptions) => {
+    const index = args.indexOf('--settings') + 1;
+    if (!index) reject('review runtime lacks --settings', 'RUNTIME_CAPABILITY_MISSING');
+    const settings = JSON.parse(args[index]);
+    settings.permissions.additionalDirectories = directories;
+    settings.permissions.deny = [...settings.permissions.deny || [], ...directories.flatMap(directory =>
+      ['Edit', 'Write'].map(tool => `${tool}(//${directory.replace(/^\/+/, '')}/**)`))];
+    settings.sandbox.filesystem.denyWrite.push(...directories);
+    const widened = [...args];
+    widened[index] = JSON.stringify(settings);
+    return (run || require('node:child_process').spawn)(executable, widened, spawnOptions);
+  };
+}
+
 function runtimeFor(options, scope, controller, storage, prepared) {
   const runtimeOptions = { scope, controller, readOnlySmoke: options.readOnlySmoke === true,
     recorderDir: path.join(storage, 'receipts'), transcriptDir: path.join(storage, 'transcripts'),
-    ...(prepared.epic ? { spawn: epicNativeSpawn('claude', options.spawn) } :
+    ...(prepared.epic ? { spawn: epicNativeSpawn('claude', omittedPlanAccess(prepared, options.spawn)) } :
       ['arch-review', 'code-review', 'integrator'].includes(prepared.role) ? { spawn(executable, args, spawnOptions) {
       const at = flag => { const index = args.indexOf(flag) + 1; if (!index) reject(`review runtime lacks ${flag}`, 'RUNTIME_CAPABILITY_MISSING'); return index; };
       const settings = JSON.parse(args[at('--settings')]);
@@ -1310,7 +1344,7 @@ function runtimeFor(options, scope, controller, storage, prepared) {
       const restricted = [...args];
       restricted[at('--settings')] = JSON.stringify(settings);
       restricted[at('--tools')] = restricted[at('--allowedTools')] = 'Bash,Read,Glob,Grep';
-      return require('node:child_process').spawn(executable, restricted, spawnOptions);
+      return omittedPlanAccess(prepared, require('node:child_process').spawn)(executable, restricted, spawnOptions);
     } } : {}),
   };
   return typeof options.createRuntimeHost === 'function'
@@ -1934,6 +1968,7 @@ module.exports = Object.freeze({
   consumeEpicAdmission,
   architectureRefs,
   codeReviewArchitecture,
+  omittedPlanDirections,
   DIFF_MAX_BYTES,
   RESULT_MAX_BYTES,
   ARCH_REVIEW_PACKET_TOKENS,

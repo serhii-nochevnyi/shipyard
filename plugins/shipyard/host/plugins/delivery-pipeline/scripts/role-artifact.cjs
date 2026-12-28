@@ -2995,6 +2995,20 @@ function historicalCodeReviewRoot(worktree, original) {
   return current.root;
 }
 
+// @security: an omitted plan is accepted only as the exact regular file its sealed reference pins.
+function verifyOmittedPlanReference(root, ref, historical) {
+  const label = `omitted plan ${ref.path}`, sealed = ref.content_ref;
+  const file = typeof ref.path === 'string' && ref.path ? path.resolve(root, ref.path) : null;
+  if (ref.content_omitted !== true || ref.content !== undefined || !object(sealed) || sealed.path !== ref.path
+      || sealed.sha256 !== ref.sha256 || sealed.bytes !== ref.bytes || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0
+      || !/^[a-f0-9]{64}$/.test(ref.sha256 || '') || !file || path.relative(root, file) !== ref.path
+      || ref.path === '..' || ref.path.startsWith('..' + path.sep))
+    fail('REVIEW_NATIVE_INVALID', `${label} reference differs from its sealed digest`);
+  if (historical) return;
+  if (digest(readImmutableFile(fs, file, label, ref.bytes, ref.bytes)) !== ref.sha256)
+    fail('ARTIFACT_MUTATED', `${label} changed from its sealed digest`);
+}
+
 function currentCodeReviewContract() {
   return require('./code-review-core.cjs').contractDigest(digest(readImmutableFile(fs,
     path.join(__dirname, '../references/code-review.md'), 'code-review reference', 1024 * 1024)));
@@ -3118,7 +3132,8 @@ function authenticateCodeReviewAnswer({ trusted, result, evidence, identity, ret
   if (!object(context.planning_reference) || packet.canonical_root !== planningRoot)
     fail('REVIEW_NATIVE_INVALID', 'original code-review planning association differs');
   for (const ref of packet.required_refs || []) {
-    if (typeof ref.content !== 'string' || Buffer.byteLength(ref.content) !== ref.bytes || digest(ref.content) !== ref.sha256)
+    if (ref.content_omitted) verifyOmittedPlanReference(planningRoot, ref, replay === HISTORICAL_CODE_REVIEW_REPLAY);
+    else if (typeof ref.content !== 'string' || Buffer.byteLength(ref.content) !== ref.bytes || digest(ref.content) !== ref.sha256)
       fail('REVIEW_NATIVE_INVALID', 'original code-review planning material differs');
   }
   const planningContext = codeReviewPlanningContext(packet);

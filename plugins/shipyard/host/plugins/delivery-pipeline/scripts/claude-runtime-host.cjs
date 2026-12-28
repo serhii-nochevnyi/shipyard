@@ -10,6 +10,8 @@ const { spawn, spawnSync } = require('node:child_process');
 const { CLAUDE_MODEL_ALIASES } = require('./runtime-adapters.cjs');
 const { createDurableRecorder } = require('./dispatch-boundary.cjs');
 const { registerClaudeWorkflowHost } = require('./claude-workflow-host.cjs');
+const { CACHE_ENV_NAMES } = require('./executor-sandbox.cjs');
+const { keptOutputDenyPath } = require('./command-runner.cjs');
 
 const SCHEMA = 'shipyard.claude-runtime-host.v1';
 const VERSION = 1;
@@ -713,6 +715,35 @@ function sandboxExtensions(value) {
   return { allowWrite, allowedDomains: list('allowedDomains') };
 }
 
+// @security: a grant carries only absolute paths, the known cache variable names and two booleans.
+function sandboxGrant(value) {
+  if (value === undefined || value === null) return null;
+  const absolute = (items) => items.every((item) => typeof item === 'string' && path.isAbsolute(item));
+  if (!object(value) || !Array.isArray(value.cacheRead) || !absolute(value.cacheRead)
+      || !object(value.cacheEnv) || !absolute(Object.values(value.cacheEnv))
+      || Object.keys(value.cacheEnv).some((name) => !CACHE_ENV_NAMES.includes(name))
+      || typeof value.loopback !== 'boolean' || typeof value.unixSockets !== 'boolean') {
+    fail('INVALID_INPUT', 'sandboxGrant needs absolute cacheRead paths, known cacheEnv names and boolean loopback and unixSockets');
+  }
+  return {
+    cacheRead: value.cacheRead.slice(),
+    cacheEnv: value.cacheRead.length ? { ...value.cacheEnv } : {},
+    loopback: value.loopback,
+    unixSockets: value.unixSockets,
+  };
+}
+
+// @security: each grant gets its own mode 0700 directory with a short name, so socket paths stay within the limit.
+function createRunTemp(root) {
+  try {
+    const directory = fs.mkdtempSync(path.join(fs.realpathSync(root || '/tmp'), 'sy-'));
+    fs.chmodSync(directory, 0o700);
+    return directory;
+  } catch (error) {
+    return fail('RUNTIME_UNAVAILABLE', `Claude run temp directory could not be created: ${error.message}`);
+  }
+}
+
 function createClaudeCliLauncher(options = {}) {
   const scope = normalizeScope(options.scope || {});
   const executable = typeof options.executable === 'string' && options.executable.trim()
@@ -726,6 +757,10 @@ function createClaudeCliLauncher(options = {}) {
   const archiveAuthority = require('./role-artifact.cjs').archiveAuthorityNamespace(true);
   const publications = require('./phase-code-review.cjs').publicationsRoot();
   const extensions = sandboxExtensions(options.sandboxExtensions);
+  const runTempRoot = options.runTempRoot;
+  if (runTempRoot !== undefined && (typeof runTempRoot !== 'string' || !path.isAbsolute(runTempRoot))) {
+    fail('INVALID_INPUT', 'runTempRoot must be an absolute path');
+  }
 
   return async function launch(prompt, launchOptions = {}) {
     if (typeof prompt !== 'string' || prompt.trim() === '') fail('INVALID_INPUT', 'Claude prompt must be non-empty text');
@@ -759,6 +794,8 @@ function createClaudeCliLauncher(options = {}) {
       try { schemaJson = JSON.stringify(schema); } catch { schemaJson = undefined; }
       if (typeof schemaJson !== 'string') fail('INVALID_INPUT', 'schema must be serializable JSON');
     }
+    const validGrant = sandboxGrant(launchOptions.sandboxGrant);
+    const grant = launchOptions.readOnly === true ? null : validGrant;
     const agentDefinition = gsdRole ? gsdAgentDefinition(gsdRole, childEnvironment, options.gsdAgentRoot, schema) : null;
     const persistentEvidence = typeof options.startEvidenceFile === 'string';
     const evidenceDirectory = persistentEvidence ? path.dirname(path.resolve(options.startEvidenceFile))
@@ -769,7 +806,16 @@ function createClaudeCliLauncher(options = {}) {
     }
     const evidenceFile = persistentEvidence ? path.resolve(options.startEvidenceFile)
       : path.join(evidenceDirectory, 'session-start.json');
+    let runTemp;
     try {
+      if (grant?.unixSockets) runTemp = createRunTemp(runTempRoot);
+      const network = {
+        ...(launchOptions.readOnly !== true && extensions.allowedDomains.length
+          ? { allowedDomains: extensions.allowedDomains } : {}),
+        ...(grant?.loopback ? { allowLocalBinding: true } : {}),
+        ...(runTemp ? { allowUnixSockets: [path.resolve(scope.worktree), runTemp] } : {}),
+      };
+      const keptOutput = keptOutputDenyPath();
       const evidenceGlob = `//${evidenceDirectory.split(path.sep).filter(Boolean).join('/')}/**`;
       const archiveGlob = `//${archiveAuthority.split(path.sep).filter(Boolean).join('/')}/**`;
       const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
@@ -780,9 +826,9 @@ function createClaudeCliLauncher(options = {}) {
           allowUnsandboxedCommands: false,
           autoAllowBashIfSandboxed: true,
           filesystem: { allowWrite: [path.resolve(scope.worktree), ...(launchOptions.readOnly === true ? [] : extensions.allowWrite)],
-            denyRead: [archiveAuthority], denyWrite: [archiveAuthority, publications] },
-          ...(launchOptions.readOnly !== true && extensions.allowedDomains.length
-            ? { network: { allowedDomains: extensions.allowedDomains } } : {}),
+            ...(grant?.cacheRead.length ? { allowRead: grant.cacheRead } : {}),
+            denyRead: [archiveAuthority, keptOutput], denyWrite: [archiveAuthority, publications, keptOutput] },
+          ...(Object.keys(network).length ? { network } : {}),
           credentials: { envVars: SENSITIVE_SUBPROCESS_ENV.map((name) => ({ name, mode: 'deny' })) },
         },
         permissions: {
@@ -823,7 +869,8 @@ function createClaudeCliLauncher(options = {}) {
       try {
         child = spawnImpl(executable, args, {
           cwd: path.resolve(scope.worktree),
-          env: childEnvironment,
+          env: grant ? { ...childEnvironment, ...grant.cacheEnv, ...(runTemp ? { CLAUDE_CODE_TMPDIR: runTemp } : {}) }
+            : childEnvironment,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (error) {
@@ -941,6 +988,7 @@ function createClaudeCliLauncher(options = {}) {
       if (error && error.name === 'ClaudeRuntimeHostError') throw error;
       fail('RUNTIME_EVIDENCE_INVALID', error.message);
     } finally {
+      if (runTemp) try { fs.rmSync(runTemp, { recursive: true, force: true }); } catch (_) {}
       if (!persistentEvidence) fs.rmSync(evidenceDirectory, { recursive: true, force: true });
     }
   };
@@ -988,6 +1036,7 @@ function createClaudeRuntimeHost(options = {}) {
     sessionTranscriptRoot: options.sessionTranscriptRoot,
     gsdAgentRoot: options.gsdAgentRoot,
     sandboxExtensions: options.sandboxExtensions,
+    runTempRoot: options.runTempRoot,
     transcriptTimeoutMs: options.transcriptTimeoutMs,
     transcriptPollMs: options.transcriptPollMs,
     now: options.now,

@@ -386,7 +386,7 @@ function collect(scope, options) {
   for (const name of decisionEdges.keys()) visitDecision(name);
   if (refs.length + 2 > FILE_LIMITS.assets) fail('complete context asset inventory exceeds its bound');
   const sourceAuthority = roleArtifact.authenticateArchitectureSources(worktree, project, focused.authorityRefs.filter(ref => /^(?:\.planning\/architecture\/.+\.md|\.planning\/investigations\/.+\/DECISIONS\.md)$/.test(ref.path)));
-  const packet = { review_contract: FOCUSED_CONTRACT, adr_selection: focused.inventory,
+  const packet = { review_contract: FOCUSED_CONTRACT, adr_selection: focused.inventory, unresolved: focused.unresolved,
     change_metadata: { name_status: String(run(options, 'git', ['-C', worktree, 'diff', '--name-status', '-z', '--find-renames', mergeBase + '...' + head], worktree, FILE_LIMITS.material)),
       numstat: String(run(options, 'git', ['-C', worktree, 'diff', '--numstat', '-z', '--find-renames', mergeBase + '...' + head], worktree, FILE_LIMITS.material)) },
     source_authority: sourceAuthority,
@@ -641,6 +641,63 @@ function focusedChangeInventory(nameStatus, numstat) {
   return changes;
 }
 
+// @security: anything ambiguous stays plain text, so a real reference cannot pass as a code example.
+function codeRanges(text) {
+  const ranges = [];
+  const lineEnd = from => { const found = text.indexOf('\n', from); return found < 0 ? text.length : found + 1; };
+  const fenceAt = line => /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/.exec(line.replace(/\r?\n$/, ''));
+  let position = 0, blank = true, indented = false;
+  while (position < text.length) {
+    let end = lineEnd(position);
+    const line = text.slice(position, end), lineStart = position === 0 || text[position - 1] === '\n';
+    const fence = lineStart && fenceAt(line);
+    if (fence) {
+      const closer = new RegExp('^ {0,3}' + fence[1][0] + '{' + fence[1].length + ',}[ \\t]*\\r?$', 'gm');
+      closer.lastIndex = end;
+      const close = closer.exec(text);
+      if (!close) break;
+      ranges.push([end, close.index]);
+      position = lineEnd(close.index); blank = indented = false;
+      continue;
+    }
+    if (!line.trim()) { position = end; blank = true; continue; }
+    if (lineStart && (blank || indented) && /^(?: {4}| {0,3}\t)/.test(line)) {
+      position = end; blank = false; indented = true;
+      continue;
+    }
+    while (end < text.length) {
+      const next = text.slice(end, lineEnd(end));
+      if (!next.trim() || fenceAt(next)) break;
+      end += next.length;
+    }
+    const spans = [];
+    let at = position, crossesLines = false;
+    while (at < end) {
+      if (text[at] === '\\') { at += 2; continue; }
+      if (text.startsWith('<!--', at)) {
+        const close = text.indexOf('-->', at + 4);
+        at = close < 0 ? text.length : close + 3;
+        continue;
+      }
+      if (text[at] !== '`') { at++; continue; }
+      let start = at;
+      while (text[start] === '`') start++;
+      const runs = /`+/g;
+      runs.lastIndex = start;
+      let close = runs.exec(text);
+      while (close && close[0].length !== start - at) close = runs.exec(text);
+      if (!close || close.index >= end) { at = start; continue; }
+      const body = text.slice(start, close.index);
+      if (body.includes('\n')) crossesLines = true;
+      else if (!body.includes('|')) spans.push([start, close.index]);
+      at = close.index + close[0].length;
+    }
+    if (!crossesLines) ranges.push(...spans);
+    position = Math.max(at, end); blank = indented = false;
+  }
+  return ranges;
+}
+
 function selectFocusedArchitecture({ root, changedPaths, plans = [] }) {
   const paths = new Set(changedPaths);
   const candidates = [];
@@ -692,11 +749,20 @@ function selectFocusedArchitecture({ root, changedPaths, plans = [] }) {
   const hasPrimary = id => candidates.some(ref => (path.posix.basename(ref.path) === id + '.md'
     || path.posix.basename(ref.path).startsWith(id + '-'))
     && !/-(?:DATA-MODEL|INTERFACES|ROLLOUT)\.md$/.test(ref.path));
-  for (const match of seeds.matchAll(/ADR-\d{3}/g))
-    if (!hasPrimary(match[0])) fail('required architecture record is missing: ' + match[0]);
+  const unresolved = new Set();
+  function classifyMissing(content, pattern, refusal) {
+    let ranges;
+    for (const match of content.matchAll(pattern)) {
+      if (hasPrimary(match[0])) continue;
+      ranges ||= codeRanges(content);
+      if (!ranges.some(([from, to]) => match.index >= from && match.index + match[0].length <= to))
+        fail(refusal + match[0]);
+      unresolved.add(match[0]);
+    }
+  }
+  for (const plan of plans) classifyMissing(plan.content, /ADR-\d{3}/g, 'required architecture record is missing: ');
   for (const ref of candidates.filter(ref => selected.has(ref.path)))
-    for (const match of ref.content.matchAll(/\bADR-\d{3}\b/g))
-      if (!hasPrimary(match[0])) fail('required linked architecture record is missing: ' + match[0]);
+    classifyMissing(ref.content, /\bADR-\d{3}\b/g, 'required linked architecture record is missing: ');
   const refs = candidates.filter(ref => selected.has(ref.path));
   const linked = new Map();
   for (const ref of [...plans, ...refs]) {
@@ -717,7 +783,7 @@ function selectFocusedArchitecture({ root, changedPaths, plans = [] }) {
     }
   }
   const superseded = ref => /^\s*(?:[-*]\s+)?(?:\*\*)?Status(?:\*\*)?\s*:(?:\*\*)?\s*superseded\b/im.test(ref.content);
-  return { refs: refs.filter(ref => !superseded(ref)), authorityRefs: [...candidates, ...refs.filter(ref => linked.has(ref.path))],
+  return { unresolved: [...unresolved].sort(), refs: refs.filter(ref => !superseded(ref)), authorityRefs: [...candidates, ...refs.filter(ref => linked.has(ref.path))],
     inventory: [...candidates, ...refs.filter(ref => linked.has(ref.path))].map(({ path, sha256, bytes, content }) => ({ path, sha256, bytes,
       headings: content.split('\n').filter(line => /^#{1,3}\s/.test(line)).slice(0, 32),
       applicability: selected.has(path) || linked.has(path) ? 'selected' : 'requires-reviewer-resolution',

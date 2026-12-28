@@ -1939,17 +1939,28 @@ function printMissingEpicPr(info) {
   if (!info.exists || info.ahead === null || info.ahead <= 0 || info.pr) return;
   const { shellQuote } = require('./epic-admission.cjs');
   const phase = Number(/^\d+/.exec(info.phase)?.[0]);
-  const protectedEpic = publicationOwners.some(record => record.identity.phase === phase);
   const where = info.repo ? ` [${info.repo}]` : '';
+  const directory = info.repo ? localResolutions.get(info.repo)?.repository_root : ROOT;
+  const bound = epicBinding?.phase === phase;
+  let owned = bound || publicationOwners.some(record => record.identity.phase === phase);
+  if (!bound && directory) {
+    try {
+      owned = require('./deliver-dispatch.cjs').epicOwnerRequired({
+        graphDir: GRAPH_DIR, phase, worktree: directory, branch: info.branch, base: info.base });
+    } catch { owned = true; }
+  }
+  const command = () => `from ${shellQuote(directory)} run ${shellQuote(path.join(__dirname, 'epic-branch.sh'))} pr ${shellQuote(info.branch)} ${shellQuote(info.base)} --graph ${shellQuote(GRAPH_DIR)} --phase ${phase}`;
+  const repoArg = info.repo ? ` --repo ${shellQuote(info.repo)}` : '';
   let remedy;
-  if (protectedEpic || epicBinding?.phase === phase) {
-    const directory = info.repo ? localResolutions.get(info.repo)?.repository_root : ROOT;
+  if (owned) {
     const selector = '"${SHIPYARD_EPIC_BINDING:?current epic owner binding required}"';
-    remedy = epicBinding?.phase === phase && directory
-      ? `from ${shellQuote(directory)} run epic-branch.sh pr ${shellQuote(info.branch)} ${shellQuote(info.base)} --graph ${shellQuote(GRAPH_DIR)} --phase ${phase} --binding ${selector}${info.repo ? ` --repo ${shellQuote(info.repo)}` : ''}`
+    remedy = bound && directory
+      ? `${command()} --binding ${selector}${repoArg}`
       : 'recover the current epic owner and its repository checkout before retrying';
   } else {
-    remedy = `open it: epic-branch.sh pr ${info.branch}${info.repo ? ` (run it inside the ${info.repo} checkout)` : ''}`;
+    remedy = directory
+      ? `open it: ${command()}${repoArg}`
+      : `open it from a local checkout of ${info.repo}: none is known; configure pipeline.repos and re-run state-sync`;
   }
   console.log(`⚠ epic ${info.branch}${where} has ${info.ahead} commit(s) but no PR into ${info.base} — ${remedy}`);
 }

@@ -2037,6 +2037,28 @@ test('Claude architecture selection includes an uncited governing ADR without im
   } finally { cleanupFixture(fixture); }
 });
 
+test('unresolved id quoted as code launches the Claude architecture review and is listed', async () => {
+  const missing = 'ADR-' + (900 + 99);
+  const fixture = setupRepository('arch-review', { planExtra: ['An example id: `' + missing + '`.'] });
+  try {
+    let unresolved;
+    const reviewed = await createClaudeRoleHost(hostOptions(fixture, { onLaunch(prompt) {
+      unresolved = packetFromPrompt(prompt).role_context.adr_unresolved;
+    } })).run(request(fixture));
+    assert.deepEqual(unresolved, [missing]);
+    assert.equal(reviewed.artifact.outcome, 'conform');
+  } finally { cleanupFixture(fixture); }
+});
+
+test('unresolved id written plainly still refuses the Claude architecture review', async () => {
+  const missing = 'ADR-' + (900 + 99);
+  const fixture = setupRepository('arch-review', { planExtra: ['Follows `' + missing + '` and ' + missing + '.'] });
+  try {
+    await assert.rejects(createClaudeRoleHost(hostOptions(fixture)).run(request(fixture)),
+      new RegExp('required architecture record is missing: ' + missing));
+  } finally { cleanupFixture(fixture); }
+});
+
 test('integrator subject for a space-path worktree is accepted by the authority modules and round-trips inflight', () => {
   const fixture = setupRepository('integrator', { spaced: true });
   const targets = require('../../plugins/delivery-pipeline/scripts/architecture-target.cjs');
@@ -3985,4 +4007,111 @@ test('the shared phase resolver accepts a phase number or its exact name and ret
   assert.throws(() => phaseSelection(ambiguous, '12'),
     /phase 12 is ambiguous: its tickets resolve to plan directories 12-esign-sequel, 12-esign-workflow/);
   assert.equal(phaseSelection(ambiguous, '12-esign-sequel').phase, '12-esign-sequel');
+});
+
+const criteriaBlock = count => ['<success_criteria>', '- ' + 'criterion detail '.repeat(count), '</success_criteria>'];
+
+function largePlans(fixture, tickets) {
+  addExtraTickets(fixture, Array(tickets - 1).fill('merged'));
+  const graph = JSON.parse(fs.readFileSync(path.join(fixture.root, '.planning/graph/tickets.json'), 'utf8'));
+  fixture.plans = Object.values(graph.tickets).map(row => row.plan);
+  for (const plan of fixture.plans) write(fixture.root, plan, planText(criteriaBlock(10600)));
+  codeReviewCommit(fixture, ['.planning']);
+  return fixture;
+}
+
+const readAccessArgs = () => ['--tools', 'Bash,Read,Edit,Write,Glob,Grep', '--allowedTools', 'Bash,Read,Edit,Write,Glob,Grep',
+  '--settings', JSON.stringify({ sandbox: { filesystem: { allowWrite: [], denyRead: ['/authority'], denyWrite: ['/authority'] } },
+    permissions: { allow: [], deny: ['Read(//authority/**)'] } })];
+
+const launchedSettings = args => JSON.parse(args[args.indexOf('--settings') + 1]);
+
+const planDirectory = fixture => path.dirname(path.join(path.resolve(fixture.graphDir, '../..'), fixture.planPath));
+
+function assertReadOnlyAccess(args, directories) {
+  const settings = launchedSettings(args);
+  assert.deepEqual(settings.permissions.additionalDirectories, directories);
+  for (const directory of directories) {
+    assert.ok(settings.sandbox.filesystem.denyWrite.includes(directory), 'sandbox denies writes under ' + directory);
+    for (const tool of ['Edit', 'Write'])
+      assert.ok(settings.permissions.deny.includes(`${tool}(//${directory.slice(1)}/**)`), tool + ' is denied under ' + directory);
+  }
+}
+
+function captureSpawns(options) {
+  const spawns = [], factory = options.createRuntimeHost;
+  options.createRuntimeHost = input => { spawns.push(input.spawn); return factory(input); };
+  return spawns;
+}
+
+test('omitted plan bodies: Claude part and final prompts name each file, launches add read-only access and the review seals', async (t) => {
+  const fixture = largePlans(splitReviewFixture({ coordinatorGraph: true }), 3);
+  const built = [], prompts = [], launched = [];
+  try {
+    const options = hostOptions(fixture, { onSpawn: args => built.push(args), onLaunch: prompt => prompts.push(prompt) });
+    options.partBudget = 5;
+    const spawns = captureSpawns(options);
+    const result = await createClaudeRoleHost(options).run(codeReviewRequest(fixture));
+    assert.equal(result.artifact.outcome, 'pass');
+    assert.equal(prompts.length, 3);
+    assert.equal(fixture.plans.length, 3);
+    for (const prompt of prompts) for (const plan of fixture.plans) {
+      const file = path.join(path.resolve(fixture.graphDir, '../..'), plan);
+      assert.equal(packetFromPrompt(prompt).required_refs.find(ref => ref.path === plan).content_omitted, true);
+      assert.ok(prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0]
+        .includes(`- ${file} sha256 ${crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`));
+    }
+    t.mock.method(require('node:child_process'), 'spawn', (_executable, args) => { launched.push(args); return {}; });
+    spawns.forEach((spawn, index) => spawn('claude-fixture', built[index], { cwd: fixture.root }));
+    assert.equal(launched.length, 3);
+    for (const args of launched) {
+      assertReadOnlyAccess(args, [planDirectory(fixture)]);
+      assert.equal(args[args.indexOf('--tools') + 1], 'Bash,Read,Glob,Grep');
+    }
+  } finally { t.mock.restoreAll(); cleanupFixture(fixture); }
+});
+
+test('omitted plan inside the launch directory adds no directory and leaves the review settings as before', async (t) => {
+  const fixture = largePlans(setupCodeReview(), 3);
+  const prompts = [], launched = [];
+  try {
+    const options = hostOptions(fixture, { onLaunch: prompt => prompts.push(prompt) });
+    const spawns = captureSpawns(options);
+    await createClaudeRoleHost(options).run(codeReviewRequest(fixture));
+    assert.ok(prompts[0].includes(`- ${path.join(fixture.root, fixture.planPath)} sha256 `));
+    t.mock.method(require('node:child_process'), 'spawn', (_executable, args) => { launched.push(args); return {}; });
+    spawns[0]('claude-fixture', readAccessArgs(), { cwd: fixture.root });
+    const settings = launchedSettings(launched[0]);
+    assert.equal(settings.permissions.additionalDirectories, undefined);
+    assert.deepEqual(settings.permissions.deny, ['Read(//authority/**)']);
+    assert.deepEqual(settings.sandbox.filesystem.denyWrite, ['/authority', fixture.root, reviewTargets.repositoryIdentity(fixture.root)]);
+  } finally { t.mock.restoreAll(); cleanupFixture(fixture); }
+});
+
+for (const omitted of [true, false])
+test(`omitted plan read access on the epic spawn path ${omitted ? 'denies every write under the added directory' : 'changes nothing without one'}`, async () => {
+  const fixture = setupCodeReview({ coordinatorGraph: true });
+  if (omitted) largePlans(fixture, 3);
+  const launched = [];
+  try {
+    const options = hostOptions(fixture);
+    options.spawn = (_executable, args) => { launched.push(args); return {}; };
+    options.epicAdmission = { graphDir: fixture.graphDir, checked: { slug: null }, link: { attempt: 'claude-role-omitted-plan' } };
+    const spawns = captureSpawns(options);
+    await assert.rejects(createClaudeRoleHost(options).run(codeReviewRequest(fixture)), { code: 'NATIVE_ADMISSION_REQUIRED' });
+    const args = readAccessArgs();
+    spawns[0]('claude-fixture', args, { cwd: fixture.root });
+    if (!omitted) return assert.deepEqual(launched, [args]);
+    assertReadOnlyAccess(launched[0], [planDirectory(fixture)]);
+    assert.ok(launchedSettings(launched[0]).permissions.deny.includes('Read(//authority/**)'));
+  } finally { cleanupFixture(fixture); }
+});
+
+test('omitted plan review that is still over its bound is refused before any Claude launch', async () => {
+  const fixture = largePlans(setupCodeReview({ coordinatorGraph: true }), 6);
+  let launches = 0;
+  try {
+    await assert.rejects(runCodeReview(fixture, { onLaunch() { launches++; } }), { code: 'CONTEXT_PACKET_OVER_BOUND' });
+    assert.equal(launches, 0);
+  } finally { cleanupFixture(fixture); }
 });

@@ -7,6 +7,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence, verifyPlan } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
 
+const accountHome = process.env.HOME;
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'host-verification-home-'));
+process.env.HOME = testHome;
+test.after(() => {
+  process.env.HOME = accountHome;
+  fs.rmSync(testHome, { recursive: true, force: true });
+});
+
 test('PLAN bullets tokenize quoted arguments and reject shell operators', () => {
   assert.deepEqual(planCommands('# Plan\n## Verification commands\n- `node --test "a b.cjs"`\n- `make check`\n## Next\n- `ignored`'),
     [['node', '--test', 'a b.cjs'], ['make', 'check']]);
@@ -421,4 +429,413 @@ test('missing prepared package manager is reported as environment preparation, n
     }), error => error.status === 'verification_failed' && !error.retryable
       && /verification environment preparation failed.*VERIFICATION_ENVIRONMENT_UNAVAILABLE/.test(error.message));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const commandRunner = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+test('verifyPlan hands a grant to the default sandbox runner only', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-grant-')));
+  const original = commandRunner.createVerificationRunner;
+  const built = [];
+  const passing = { run: () => ({ status: 0, stdout: '', stderr: '' }) };
+  const grant = Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: true, unixSockets: false });
+  try {
+    require('node:child_process').execFileSync('git', ['init', '-q', root]);
+    commandRunner.createVerificationRunner = (options) => { built.push(options); return passing; };
+    const base = { planText: '## Verification commands\n- `node check.cjs`', worktree: root,
+      stateRoot: path.join(root, 'state'), ticket: 'T-43-16', treeDigest: () => 'stable', allowList: null };
+    assert.equal(verifyPlan({ ...base, grant }).outcome, 'passed');
+    assert.equal(verifyPlan(base).outcome, 'passed');
+    verifyPlan({ ...base, grant, sandboxRunner: passing });
+    verifyPlan({ ...base, grant, allowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }], hostRunner: passing });
+    assert.equal(built.length, 2);
+    assert.equal(built[0].grant, grant);
+    assert.equal(built[0].worktree, root);
+    assert.equal(built[1].grant ?? null, null);
+  } finally {
+    commandRunner.createVerificationRunner = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const pinnedRecord = (root, extra = {}) => {
+  const state = path.join(root, 'state');
+  fs.mkdirSync(path.join(state, 'verification'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(state, 'verification', 'hmac.key'), Buffer.alloc(32, 7), { mode: 0o600 });
+  const sealed = verifyPlan({ planText: '## Verification commands\n- `node check.cjs`', worktree: root, stateRoot: state,
+    ticket: 'T-43-16', planSha256: 'a'.repeat(64), allowList: null, treeDigest: () => 'stable',
+    sandboxRunner: { run: () => ({ status: 0, stdout: '', stderr: '' }) }, ...extra });
+  return { sealed, bytes: fs.readFileSync(sealed.path, 'utf8'), record: readEvidence(sealed.path, sealed.digest) };
+};
+
+const UNGRANTED_DIGEST = '82fa11dcf42bd99e249d7bb7b0ed854dbb9518739639033eb99b8ba5d64285e3';
+const UNGRANTED_BYTES = `${JSON.stringify({ format: 'shipyard.host-authenticated.v1',
+  payload: { schema: 'shipyard.host-verification.v1', ticket: 'T-43-16', plan_sha256: 'a'.repeat(64),
+    verification: 'configured', results: [{ argv: ['node', 'check.cjs'], profile: 'sandbox', timeout_ms: 600000,
+      backend: null, backend_digest: null, profile_sha256: null, status: 0, signal: null, timed_out: false,
+      error_code: null, stdout_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      stderr_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', tree_before: 'stable',
+      tree_after: 'stable', outcome: 'passed' }] },
+  integrity: { algorithm: 'hmac-sha256', mac: '135b3b7260631f63eea3e1ba55fe6d4147d61f3e440b4dc2316426c351812ba7' } })}\n`;
+
+test('without a grant the verification record keeps its pinned bytes', () => {
+  for (const extra of [{}, { grant: null }]) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-ungranted-')));
+    try {
+      const { sealed, bytes, record } = pinnedRecord(root, extra);
+      assert.equal(sealed.digest, UNGRANTED_DIGEST);
+      assert.equal(bytes, UNGRANTED_BYTES);
+      assert.equal(Object.hasOwn(record, 'grant'), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test('a record names the grant with home-relative cache entries and reads back', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-record-')));
+  try {
+    const home = path.join(root, 'home');
+    const linked = path.join(root, 'volume', 'cache');
+    const cacache = path.join(home, '.npm', '_cacache');
+    const corepack = path.join(linked, 'node', 'corepack');
+    for (const directory of [cacache, corepack]) fs.mkdirSync(directory, { recursive: true });
+    fs.symlinkSync(linked, path.join(home, '.cache'));
+    const grant = Object.freeze({ repo: 'acme/app', cacheRead: [cacache, corepack], cacheEnv: {},
+      loopback: true, unixSockets: false });
+    const { sealed, bytes, record } = pinnedRecord(root, { grant, home });
+    assert.notEqual(sealed.digest, UNGRANTED_DIGEST);
+    assert.deepEqual(record.grant, { repo: 'acme/app', cache_read: ['~/.cache/node/corepack', '~/.npm/_cacache'],
+      loopback: true, unix_sockets: false });
+    assert.equal(bytes.includes(root), false, 'no absolute home path reaches the record');
+    fs.writeFileSync(sealed.path, bytes.replace('"loopback":true', '"loopback":false'));
+    assert.equal(readEvidence(sealed.path, sealed.digest), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a record of verification that did not run names no grant', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-unused-grant-')));
+  try {
+    const grant = Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: true, unixSockets: false });
+    const sealed = verifyPlan({ planText: '# Plan\n', worktree: root, stateRoot: path.join(root, 'state'),
+      ticket: 'T-1', planSha256: 'a'.repeat(64), grant });
+    const record = readEvidence(sealed.path, sealed.digest);
+    assert.equal(record.verification, 'not-configured');
+    assert.deepEqual(record.results, []);
+    assert.equal(Object.hasOwn(record, 'grant'), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a granted directory with no home-relative form is never written to a record', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-outside-')));
+  try {
+    const home = path.join(root, 'home');
+    const outside = path.join(root, 'elsewhere');
+    for (const directory of [home, outside]) fs.mkdirSync(directory, { recursive: true });
+    const grant = { repo: 'acme/app', cacheRead: [outside], cacheEnv: {}, loopback: false, unixSockets: false };
+    assert.throws(() => pinnedRecord(root, { grant, home }), /no home-relative form/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a granted PLAN command finds its cache through a shell wrapper in a real OS sandbox', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-granted-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'w');
+  const cache = path.join(root, 'home', '.npm', '_cacache');
+  for (const directory of [worktree, cache]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'entry'), 'cached');
+  try {
+    commandRunner.createVerificationRunner({ readOnlyPaths: [worktree, path.dirname(process.execPath)] });
+  } catch (error) {
+    if (error.code !== 'SANDBOX_UNAVAILABLE' || process.env.SHIPYARD_REQUIRE_OS_SANDBOX === '1') throw error;
+    t.skip(error.message); return;
+  }
+  require('node:child_process').execFileSync('git', ['init', '-q', worktree]);
+  const base = { worktree, stateRoot: path.join(root, 'state'), ticket: 'T-43-16', allowList: null,
+    treeDigest: () => 'stable', planText: '## Verification commands\n- `bash -c \'test -r "$npm_config_cache/_cacache/entry"\'`' };
+  const grant = { repo: 'acme/app', cacheRead: [cache], cacheEnv: { npm_config_cache: path.dirname(cache) },
+    loopback: false, unixSockets: false };
+  assert.equal(verifyPlan({ ...base, grant, home: path.join(root, 'home') }).outcome, 'passed');
+  assert.throws(() => verifyPlan(base), (error) => error.status === 'verification_failed');
+});
+
+const crypto = require('node:crypto');
+const digestOf = (value) => crypto.createHash('sha256').update(value).digest('hex');
+const DAY_MS = 24 * 60 * 60 * 1000;
+const storeOf = () => path.join(process.env.HOME, '.local', 'state', 'shipyard', 'verification-output');
+const readKept = (digest) => require('../../plugins/delivery-pipeline/scripts/host-verification.cjs').readKeptOutput(digest);
+
+function keptFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-kept-')));
+  const previous = process.env.HOME;
+  process.env.HOME = path.join(root, 'home');
+  fs.mkdirSync(process.env.HOME);
+  t.after(() => { process.env.HOME = previous; fs.rmSync(root, { recursive: true, force: true }); });
+  const attempt = ({ name = 'run', result, stateRoot = path.join(root, name, 'state') }) => {
+    const worktree = path.join(root, name, 'worktree');
+    fs.mkdirSync(worktree, { recursive: true });
+    let failure = null;
+    let sealed = null;
+    try {
+      sealed = verifyPlan({ planText: '## Verification commands\n- `node check.cjs`', worktree, stateRoot,
+        ticket: 'T-1', treeDigest: () => 'stable', sandboxRunner: { run: () => result } });
+    } catch (error) {
+      if (error.status !== 'verification_failed') throw error;
+      failure = error;
+    }
+    const digest = failure?.evidence_digest || sealed.digest;
+    const file = path.join(stateRoot, 'verification', digest + '.json');
+    return { failure, sealed, stateRoot, bytes: fs.readFileSync(file, 'utf8'), record: readEvidence(file, digest) };
+  };
+  return { root, attempt };
+}
+
+const failing = (stdout, stderr = '') => ({ status: 1, stdout, stderr });
+
+function age(file, days) {
+  const time = new Date(Date.now() - days * DAY_MS);
+  fs.utimesSync(file, time, time);
+}
+
+function quietStderr(t) {
+  const written = [];
+  t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
+  return written;
+}
+
+test('a failed command keeps both streams in private files named by the recorded hashes', (t) => {
+  const { attempt } = keptFixture(t);
+  const { record, bytes, stateRoot } = attempt({ result: failing('out-marker', 'err-marker') });
+  const [result] = record.results;
+  assert.equal(fs.statSync(storeOf()).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(storeOf()).sort(), [result.stdout_sha256, result.stderr_sha256].sort());
+  for (const [digest, text] of [[result.stdout_sha256, 'out-marker'], [result.stderr_sha256, 'err-marker']]) {
+    assert.equal(fs.statSync(path.join(storeOf(), digest)).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(path.join(storeOf(), digest), 'utf8'), text);
+    assert.equal(readKept(digest), text);
+  }
+  assert.doesNotMatch(bytes, /out-marker|err-marker/);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'verification', 'output')), false);
+});
+
+test('a passing run and empty output keep nothing', (t) => {
+  const { attempt } = keptFixture(t);
+  assert.equal(attempt({ name: 'pass', result: { status: 0, stdout: 'fine', stderr: 'noise' } }).sealed.outcome, 'passed');
+  assert.ok(attempt({ name: 'silent', result: failing('') }).failure);
+  assert.equal(fs.existsSync(storeOf()), false);
+});
+
+test('non-ASCII output over the bound from the host runner is kept within it under its own hash', (t) => {
+  const { root } = keptFixture(t);
+  fs.writeFileSync(path.join(root, 'loud.cjs'),
+    "process.stdout.write('a'.repeat(Number(process.argv[2])) + '\\u20ac'.repeat(400000)); process.exitCode = 1;\n");
+  for (const offset of ['0', '1', '2']) {
+    const admitted = admit([['node', 'loud.cjs', offset]], [{ argv: ['node', 'loud.cjs', offset], profile: 'host' }]);
+    const [result] = run(admitted, { worktree: root, treeDigest: () => 'stable' });
+    assert.equal(result.outcome, 'failed');
+    const kept = fs.readFileSync(path.join(storeOf(), result.stdout_sha256));
+    assert.ok(kept.length <= 1024 * 1024 && kept.length > 1024 * 1024 - 3, String(kept.length));
+    assert.equal(digestOf(kept), result.stdout_sha256);
+  }
+});
+
+test('output over the bound or unlike its recorded hash leaves no file and the outcome unchanged', (t) => {
+  const { attempt } = keptFixture(t);
+  const written = quietStderr(t);
+  for (const [name, result] of [['large', failing('x'.repeat(1024 * 1024 + 1))],
+    ['forged', { ...failing('actual-marker'), stdout_sha256: digestOf('other') }]]) {
+    const { failure, record } = attempt({ name, result });
+    assert.equal(failure.retryable, true);
+    assert.equal(record.results[0].outcome, 'failed');
+  }
+  assert.deepEqual(fs.existsSync(storeOf()) ? fs.readdirSync(storeOf()) : [], []);
+  assert.match(written.join(''), /failed output was not kept/);
+  assert.doesNotMatch(written.join(''), /actual-marker|xxxx/);
+});
+
+test('a later keep from another run and worktree removes files older than 14 days', (t) => {
+  const { root, attempt } = keptFixture(t);
+  attempt({ name: 'a', stateRoot: path.join(root, 'claude', 'dispatch-1', 'state'), result: failing('from-a') });
+  const first = path.join(storeOf(), digestOf('from-a'));
+  age(first, 15);
+  const young = path.join(storeOf(), digestOf('young'));
+  fs.writeFileSync(young, 'young', { mode: 0o600 });
+  age(young, 13);
+  const outside = path.join(root, 'outside');
+  fs.writeFileSync(outside, 'outside');
+  age(outside, 30);
+  fs.symlinkSync(outside, path.join(storeOf(), digestOf('link')));
+  attempt({ name: 'b', stateRoot: path.join(root, 'codex', 'worktree-b', 'state'), result: failing('from-b') });
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(readKept(digestOf('from-a')), null);
+  assert.equal(fs.existsSync(young), true);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+  assert.equal(readKept(digestOf('from-b')), 'from-b');
+});
+
+test('keeping the same output again refreshes its age', (t) => {
+  const { attempt } = keptFixture(t);
+  attempt({ result: failing('again') });
+  const file = path.join(storeOf(), digestOf('again'));
+  age(file, 20);
+  attempt({ result: failing('again') });
+  assert.ok(Date.now() - fs.statSync(file).mtimeMs < DAY_MS);
+});
+
+test('an unwritable, open or symlinked store leaves the outcome unchanged', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const written = quietStderr(t);
+  const target = path.join(root, 'target');
+  fs.mkdirSync(target, { mode: 0o700 });
+  fs.mkdirSync(path.dirname(storeOf()), { recursive: true });
+  for (const [name, prepare] of [
+    ['file', () => fs.writeFileSync(storeOf(), '')],
+    ['symlink', () => fs.symlinkSync(target, storeOf())],
+    ['open', () => { fs.mkdirSync(storeOf()); fs.chmodSync(storeOf(), 0o755); }],
+  ]) {
+    prepare();
+    const { failure, record } = attempt({ name, result: failing('secret-marker') });
+    assert.equal(failure.retryable, true, name);
+    assert.equal(record.results[0].outcome, 'failed', name);
+    assert.equal(readKept(digestOf('secret-marker')), null, name);
+    assert.deepEqual(fs.readdirSync(target), [], name);
+    if (name === 'open') assert.deepEqual(fs.readdirSync(storeOf()), []);
+    fs.rmSync(storeOf(), { recursive: true, force: true });
+  }
+  assert.equal(written.filter((line) => /failed output was not kept/.test(line)).length, 3);
+  assert.doesNotMatch(written.join(''), /secret-marker/);
+});
+
+test('the reader returns null for a missing, altered, open or malformed entry', (t) => {
+  const { attempt } = keptFixture(t);
+  const digest = digestOf('kept');
+  assert.equal(readKept(digest), null);
+  attempt({ result: failing('kept') });
+  const file = path.join(storeOf(), digest);
+  assert.equal(readKept(digest), 'kept');
+  fs.chmodSync(file, 0o644);
+  assert.equal(readKept(digest), null);
+  fs.chmodSync(file, 0o600);
+  fs.writeFileSync(file, 'altered');
+  assert.equal(readKept(digest), null);
+  for (const value of ['../' + digest, '', undefined]) assert.equal(readKept(value), null);
+});
+
+const excerptOf = (ran) => require('../../plugins/delivery-pipeline/scripts/host-verification.cjs')
+  .failureExcerpt(ran.stateRoot, ran.failure.evidence_digest);
+const fakeToken = () => ['gh', 'p_', 'a1B2c3D4'.repeat(5)].join('');
+
+test('a failure with output on one stream only yields an excerpt from kept files of the real writer', (t) => {
+  const { attempt } = keptFixture(t);
+  const out = attempt({ name: 'out', result: failing('only-out\n') });
+  const err = attempt({ name: 'err', result: failing('', 'only-err\n') });
+  assert.equal(fs.readdirSync(storeOf()).length, 2);
+  assert.equal(excerptOf(out), 'only-out');
+  assert.equal(excerptOf(err), 'only-err');
+});
+
+test('the excerpt redacts before it cuts, so a secret across the 2048 byte cut is not partly visible', (t) => {
+  const { attempt } = keptFixture(t);
+  const secret = fakeToken();
+  for (const after of [2030, 2040, 2047]) {
+    const ran = attempt({ name: `cut-${after}`, result: failing(`${'h'.repeat(100)} ${secret} ${'z'.repeat(after)}`) });
+    const excerpt = excerptOf(ran);
+    assert.ok(Buffer.byteLength(excerpt) <= 2048);
+    assert.doesNotMatch(excerpt, /a1B2|c3D4|ghp_/);
+    assert.ok(excerpt.endsWith('z'.repeat(after)));
+  }
+});
+
+test('the excerpt is at most 2048 bytes of whole characters and keeps the end of each stream', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const lead of [0, 1, 2]) {
+    const text = 'a'.repeat(lead) + '\u20ac'.repeat(3000);
+    const ran = attempt({ name: `wide-${lead}`, result: failing(`${text}out-end`, `${text}err-end`) });
+    const excerpt = excerptOf(ran);
+    assert.ok(Buffer.byteLength(excerpt) <= 2048 && Buffer.byteLength(excerpt) > 2040);
+    assert.doesNotMatch(excerpt, /\ufffd/);
+    assert.match(excerpt, /out-end\n\u20ac+err-end$/);
+  }
+  const uneven = excerptOf(attempt({ name: 'uneven', result: failing('short-out', 'e'.repeat(5000)) }));
+  assert.equal(uneven, `short-out\n${'e'.repeat(2048 - 'short-out\n'.length)}`);
+});
+
+test('a missing or altered file for a stream that had output, or two empty streams, yield null', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const ran = attempt({ result: failing('has-out', 'has-err') });
+  assert.equal(excerptOf(ran), 'has-out\nhas-err');
+  const file = path.join(storeOf(), digestOf('has-err'));
+  fs.writeFileSync(file, 'altered');
+  assert.equal(excerptOf(ran), null);
+  fs.unlinkSync(file);
+  assert.equal(excerptOf(ran), null);
+  assert.equal(excerptOf(attempt({ name: 'silent', result: failing('') })), null);
+  const { failureExcerpt } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+  for (const [state, digest] of [[path.join(root, 'absent'), ran.failure.evidence_digest],
+    [ran.stateRoot, 'f'.repeat(64)], [ran.stateRoot, '../x'], [undefined, undefined]]) {
+    assert.equal(failureExcerpt(state, digest), null);
+  }
+});
+
+test('the excerpt comes from the one shared store for any state root and writes nothing under it', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const first = attempt({ name: 'a', stateRoot: path.join(root, 'claude', 'state'), result: failing('from-a') });
+  const second = attempt({ name: 'b', stateRoot: path.join(root, 'codex', 'state'), result: failing('from-b') });
+  assert.equal(excerptOf(first), 'from-a');
+  assert.equal(excerptOf(second), 'from-b');
+  for (const ran of [first, second]) {
+    assert.deepEqual(fs.readdirSync(path.join(ran.stateRoot, 'verification')).sort(),
+      [`${ran.failure.evidence_digest}.json`, 'hmac.key'].sort());
+    assert.deepEqual(fs.readdirSync(ran.stateRoot), ['verification']);
+  }
+});
+
+test('the excerpt is no part of the failure context, retry reason or record', (t) => {
+  const { attempt } = keptFixture(t);
+  const ran = attempt({ result: failing('private-marker') });
+  const { failureContext, failureReason } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+  assert.equal(excerptOf(ran), 'private-marker');
+  assert.doesNotMatch(ran.bytes + JSON.stringify(failureContext(ran.failure, assert.fail)) + failureReason(ran.failure),
+    /private-marker/);
+});
+
+const MIB = 1024 * 1024;
+const cutSecret = () => ['https://deploy:', 'p4ssw0rd-cut'].join('');
+const filled = (head, bytes) => head + 'z'.repeat(bytes - head.length - cutSecret().length) + cutSecret();
+
+test('a stream cut at the kept bound loses its partial last line before redaction', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const bytes of [MIB - 3, MIB]) {
+    const excerpt = excerptOf(attempt({ name: `full-${bytes}`, result: failing(filled('first\nwhole-line\n', bytes)) }));
+    assert.equal(excerpt, 'first\nwhole-line', String(bytes));
+  }
+  assert.equal(excerptOf(attempt({ name: 'one-line', result: failing(filled('', MIB), 'other') })), null);
+  assert.match(excerptOf(attempt({ name: 'under', result: failing(filled('kept\n', MIB - 4)) })), /p4ssw0rd-cut$/);
+});
+
+test('a stream cut by the shared buffer limit or a timeout loses its partial last line', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const [name, stopped] of [['buffer', { error_code: 'ENOBUFS' }], ['timeout', { timed_out: true }]]) {
+    const ran = attempt({ name, result: { ...failing(`${name}-out\n${cutSecret()}`, `${name}-err\n`), ...stopped } });
+    assert.equal(excerptOf(ran), `${name}-out\n${name}-err`);
+  }
+});
+
+const UNPRINTABLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+test('the excerpt of coloured output is plain text with a coloured key redacted', (t) => {
+  const { attempt } = keptFixture(t);
+  const key = ['s', 'k-', 'a1B2c3D4'.repeat(5)].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `\x1b[31mFAIL\x1b[0m\tsum\r\nkey \x1b[33m${key}\x1b[0m\n`, '\x1b]8;;file:///w\x07\x1b[1mexpected 1\x1b[22m\x1b]8;;\x07\n') }));
+  assert.equal(excerpt, 'FAIL\tsum\nkey [REDACTED]\nexpected 1');
+});
+
+test('the excerpt drops bare control bytes before redaction and keeps line breaks as boundaries', (t) => {
+  const { attempt } = keptFixture(t);
+  const tail = 'a1B2c3D4'.repeat(5);
+  const split = ['s', 'k-', '\x00', tail].join('');
+  const excerpt = excerptOf(attempt({ result: failing(
+    `be\x07ll\x00 back\x08 del\x7f c1\u0085\nsplit ${split}\nprogress\r${['s', 'k-', tail].join('')}\x0cpage\x0bend\n`) }));
+  assert.doesNotMatch(excerpt, UNPRINTABLE);
+  assert.equal(excerpt, 'bell back del c1\nsplit [REDACTED]\nprogress\n[REDACTED]\npage\nend');
+  assert.equal(excerptOf(attempt({ name: 'controls', result: failing('\x00\x1b[0m\x07\r\n') })), null);
 });

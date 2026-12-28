@@ -2005,3 +2005,49 @@ test('D35T36 codex a valid original archive outside current source ancestry gran
     assert.equal(r.cold().current, null); r.assertOriginals();
   } finally { r.f.cleanup(); }
 });
+
+function enlargePlan(f) {
+  const file = path.join(f.project, f.row.plan);
+  fs.appendFileSync(file, '\n## Notes\n' + 'Plan detail. '.repeat(90000));
+  return file;
+}
+
+test('omitted plan bodies: each Codex part and single prompt names every omitted file and its digest', () => {
+  const f = twoPartFixture();
+  try {
+    enlargePlan(f);
+    f.setStatuses({ 'T-38-02': 'merged' });
+    const plans = Object.values(f.graph.tickets).map(row => row.plan);
+    assert.equal(plans.length, 2);
+    for (const extra of [{}, { part: 1 }, { part: 2 }]) {
+      const v = f.prepare({ partBudget: 3, ...extra });
+      const [directions] = v.launch.context.prompt.split('<AUTHENTICATED_CONTEXT_PACKET>');
+      for (const plan of plans) {
+        const file = path.join(f.project, plan);
+        assert.equal(v.prepared.packet.required_refs.find(ref => ref.path === plan).content_omitted, true);
+        assert.ok(directions.includes(`- ${file} sha256 ${hash(fs.readFileSync(file))}`));
+      }
+    }
+  } finally { f.cleanup(); }
+});
+
+test('omitted plan bodies: a Codex review seals and records its verdict', () => {
+  const f = fixture();
+  try {
+    enlargePlan(f);
+    const r = review(f);
+    assert.equal(r.value.prepared.packet.required_refs.find(ref => ref.path === f.row.plan).content_omitted, true);
+    assert.equal(r.result.artifact.outcome, 'pass');
+    assert.equal(artifact.authenticatedArchivePins(f.root).length, 3);
+  } finally { f.cleanup(); }
+});
+
+test('omitted plan review that is still over its bound is refused before launch', () => {
+  const f = fixture();
+  try {
+    const file = path.join(f.project, f.row.plan);
+    write(f.project, f.row.plan, fs.readFileSync(file, 'utf8').replace('## Acceptance criteria\n',
+      '## Acceptance criteria\n- ' + 'criterion detail '.repeat(70000) + '\n'));
+    assert.throws(() => f.prepare(), { code: 'CONTEXT_PACKET_OVER_BOUND' });
+  } finally { f.cleanup(); }
+});

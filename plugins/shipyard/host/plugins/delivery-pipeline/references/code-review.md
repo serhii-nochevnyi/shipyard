@@ -20,7 +20,7 @@ The orchestrator supplies a `role_context` object:
 | `part`, `parts` | A part reviewer receives `part`; the final reviewer receives `parts` |
 | `integration_base` | Integration base supplied by the host |
 | `ticket_set` | Complete phase membership and delivery evidence; review it, the host binds it and you do not return it |
-| `plan_acceptance` | Acceptance criteria of the phase plans; a plan whose body is omitted (`content_omitted`) is judged by these |
+| `plan_acceptance` | Acceptance criteria of the phase plans; read a plan whose body is omitted (`content_omitted`) from the path the launch prompt names, check its SHA-256, and judge it by the file and these criteria |
 | `adr_refs` | The ADR records the phase plans name, each `{id, path, sha256, bytes}`; read a record by its `path` when you judge what a fix touches |
 | `adr_labels` | Map from ADR id to the decision labels (`R-1`) that record prints; an empty list means the record prints none |
 | `adr_excluded`, `adr_unresolved` | `adr_excluded` lists records left out of `adr_refs` with a reason; `adr_unresolved` lists ADR ids a plan names that match no record. A decision in either is unknown to you |

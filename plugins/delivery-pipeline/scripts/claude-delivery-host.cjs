@@ -12,9 +12,9 @@ const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs')
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
-  failureReason: verificationFailureReason } = require('./host-verification.cjs');
+  failureReason: verificationFailureReason, grantIdentity, failureExcerpt } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
-const { resolveExecutorSandbox } = require('./executor-sandbox.cjs');
+const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
 const { createRunController } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
@@ -170,6 +170,11 @@ function storageDirectory(options) {
   return storage;
 }
 
+// @contract: an excerpt that cannot be built is omitted and never blocks the repair.
+function failedOutputExcerpt(options, evidenceDigest) {
+  try { return failureExcerpt(storageDirectory(options), evidenceDigest); } catch { return null; }
+}
+
 function boundaryStoreFor(scope, options = {}) {
   if (options.recorder) return options.recorder.storeDir ? path.resolve(options.recorder.storeDir) : null;
   return path.resolve(options.recorderDir || path.join(storagePath({ ...options, scope }), 'receipts'));
@@ -202,13 +207,50 @@ function executorSandboxExtensions(options, hostPaths) {
   const config = loadConfig(project);
   try {
     return resolveExecutorSandbox(config.config ? config.config.executor_sandbox : config.executor_sandbox, {
-      worktree, protectedPaths: [...hostPaths.filter(Boolean),
-        require('./role-artifact.cjs').archiveAuthorityNamespace(true),
-        require('./phase-code-review.cjs').publicationsRoot()],
+      worktree, protectedPaths: hostProtectedPaths(hostPaths),
     });
   } catch (error) {
     reject(error.message.replace(/^executor-sandbox: /, ''));
   }
+}
+
+function hostProtectedPaths(hostPaths) {
+  return [...hostPaths.filter(Boolean),
+    require('./role-artifact.cjs').archiveAuthorityNamespace(true),
+    require('./phase-code-review.cjs').publicationsRoot()];
+}
+
+function sandboxGrant(options, scope, ticket, layer) {
+  const { worktree } = ticket;
+  const config = loadConfig(path.resolve(graphDirectory(options, worktree), '..', '..'));
+  const warn = options.warn || ((message) => (options.stderr || process.stderr).write(`${message}\n`));
+  for (const message of config.warnings) {
+    if (message.includes('delivery_pipeline.sandbox_grants')) warn(message);
+  }
+  try {
+    return resolveSandboxGrant(config, {
+      repo: ticketRepoSlug(ticket, worktree), layer, readOnly: false,
+      platform: options.platform || process.platform, warn, home: options.home, worktree,
+      protectedPaths: hostProtectedPaths([storagePath({ ...options, scope }), boundaryStoreFor(scope, options)]),
+    });
+  } catch (error) {
+    return reject(error.message.replace(/^executor-sandbox: /, ''));
+  }
+}
+
+// @security: the verifier grant is pinned before launch; verification applies this object and refuses any change.
+function pinVerificationGrant(options, scope, ticket) {
+  const report = options.warn || ((message) => (options.stderr || process.stderr).write(`${message}\n`));
+  // @contract: the launch resolve of the same dispatch reports dropped entries, so the pin does not repeat them.
+  const warn = (message) => { if (!message.includes('delivery_pipeline.sandbox_grants')) report(message); };
+  const verificationGrant = sandboxGrant({ ...options, warn }, scope, ticket, 'verifier');
+  return verificationGrant ? Object.freeze({ ...ticket, verificationGrant }) : ticket;
+}
+
+function withoutSandboxGrant(launchOptions) {
+  if (!object(launchOptions) || !Object.hasOwn(launchOptions, 'sandboxGrant')) return launchOptions;
+  const { sandboxGrant: _supplied, ...rest } = launchOptions;
+  return rest;
 }
 
 function git(worktree, args) {
@@ -688,12 +730,16 @@ function verifyCommit(options, commit) {
   if (crypto.createHash('sha256').update(fs.readFileSync(commit.planPath)).digest('hex') !== commit.planSha256) {
     reject('approved PLAN changed during executor or repair dispatch');
   }
+  const current = sandboxGrant({ ...options, warn: () => {} }, options.scope, commit, 'verifier');
+  if (grantIdentity(current) !== grantIdentity(commit.verificationGrant)) {
+    reject('verification sandbox grant changed after dispatch');
+  }
   return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
     worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
     ticket: commit.ticket, planSha256: commit.planSha256,
     expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
     sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-    treeDigest: options.verificationTreeDigest });
+    treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
 }
 
 function sealPlanningResearch(input, options, scope) {
@@ -915,18 +961,25 @@ function createClaudeDeliveryHost(options = {}) {
     }
     return sealArtifact(input);
   };
-  const registered = registerClaudeWorkflowHost({
+  // @security: launch options reach the runtime with no sandboxGrant unless this run's own grant adds it.
+  const register = (grant) => registerClaudeWorkflowHost({
     ...runtime,
-    agent: (...args) => {
+    agent: (prompt, launchOptions, ...rest) => {
       if (ciCustody) require('./ci-fix-context.cjs').recheck(ciCustody.selector, ciCustody.prepared, options);
-      return runtime.agent(...args);
+      const supplied = withoutSandboxGrant(launchOptions);
+      return runtime.agent(prompt, grant ? { ...supplied, sandboxGrant: grant } : supplied, ...rest);
     },
+    ...(typeof runtime.typedGsdCallback === 'function' ? {
+      typedGsdCallback: (prompt, launchOptions, ...rest) =>
+        runtime.typedGsdCallback(prompt, withoutSandboxGrant(launchOptions), ...rest),
+    } : {}),
     controller: suppliedController,
     runId: scope.run_id,
     parallel: options.parallel || parallel,
     artifactConsumer,
     ...(options.artifactPreparer ? { artifactPreparer: options.artifactPreparer } : {}),
   });
+  const registered = register(null);
   return Object.freeze({
     run(name, args) {
       if (!WORKFLOWS.includes(name)) reject(`unsupported delivery workflow ${JSON.stringify(name)}`);
@@ -943,8 +996,10 @@ function createClaudeDeliveryHost(options = {}) {
       }
       if (epic) epic.inspect();
       let deliveredArgs = args;
+      let grant = null;
       if (name === 'executors' && Array.isArray(args.tickets) && args.tickets.length === 1) {
-        const commit = executorCommitInput(options, args.tickets[0]);
+        const commit = pinVerificationGrant(options, scope, executorCommitInput(options, args.tickets[0]));
+        grant = sandboxGrant(options, scope, commit, 'claude');
         roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: commit.worktree, newAttempt: true });
         prepared.set(args.tickets[0].id, commit);
         deliveredArgs = { ...args, tickets: [{ ...args.tickets[0], prBase: commit.baseRef,
@@ -982,7 +1037,9 @@ function createClaudeDeliveryHost(options = {}) {
           const prepared = require('./ci-fix-context.cjs').prepare(selector, options);
           ciCustody = { selector, prepared, role: boundRole };
         }
-        repair = repairPreflight(options, entry);
+        repair = pinVerificationGrant(options, scope, repairPreflight(options, entry));
+        const { verificationGrant } = repair;
+        grant = sandboxGrant(options, scope, repair, 'claude');
         committedRepairs.delete(repair.ticket);
         reviewActions.delete(repair.ticket);
         if (args.prs[0].needsBaseMerge) {
@@ -1012,6 +1069,7 @@ function createClaudeDeliveryHost(options = {}) {
               || feedback.changes_requested === true)) {
           reject('default review actions require complete thread-only feedback; broader findings need a trusted host action handler');
         }
+        if (verificationGrant) repair = Object.freeze({ ...repair, verificationGrant });
         repairs.set(repair.ticket, repair);
         reviewFeedbacks.set(repair.ticket, feedback);
         deliveredArgs = { ...args, prs: [{ ...args.prs[0], planDelivery: repair.planDelivery,
@@ -1030,13 +1088,14 @@ function createClaudeDeliveryHost(options = {}) {
           retryable: failed.error.retryable === true,
           summary: failed.error.message.slice(0, 500), receipt: failed.receipt })];
       };
+      const workflow = grant ? register(grant) : registered;
       const runWorkflow = (argsForAttempt) => {
         verificationFailure = null;
         const workflowArgs = prepareArgs(name, argsForAttempt, feedback, scope);
         const finalArgs = verifiedSealedLines !== undefined
           ? { ...workflowArgs, sealedLines: verifiedSealedLines } : workflowArgs;
         return Promise.resolve().then(() => withEpicAdmission(epic,
-          () => registered.run(name, { args: finalArgs }))).catch(verificationResult);
+          () => workflow.run(name, { args: finalArgs }))).catch(verificationResult);
       };
       if (!repair) {
         return (async () => {
@@ -1052,6 +1111,7 @@ function createClaudeDeliveryHost(options = {}) {
           const retryTicket = {
             ...ticket,
             verificationFailure: diagnostic,
+            verificationFailureExcerpt: failedOutputExcerpt({ ...options, scope }, failure.evidence_digest) || undefined,
             dispatch_id: `dispatch-${crypto.randomUUID()}`,
             ...(typeof previousDispatchId === 'string' && previousDispatchId
               ? { previous_dispatch_id: previousDispatchId } : {}),

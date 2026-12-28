@@ -49,6 +49,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const {
   createVerificationRunner,
   createHostProfileRunner,
+  displayCommand,
   selectSandboxBackend,
 } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
 
@@ -465,4 +466,499 @@ test('package-manager preparation refuses worktree manifest symlinks and FIFOs w
     assert.equal(direct.status, 0, direct.stderr);
     assert.equal(direct.error, undefined);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+const { darwinProfile, linuxArguments } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+const profileInput = Object.freeze({ writable: '/t/run', denied: ['/s'], readOnly: ['/w'], temporary: '/t',
+  scratch: ['/w/node_modules/.vite-temp'] });
+const profileHead = [
+  '(version 1)',
+  '(deny default)',
+  '(allow process-exec process-fork signal sysctl-read mach-lookup ipc-posix-shm iokit-open)',
+  '(allow file-read*)',
+  '(allow file-write* (subpath "/t/run") (subpath "/t") (subpath "/private/tmp") (subpath "/tmp") (literal "/dev/null"))',
+  '(deny file-write* (subpath "/w"))',
+  '(allow file-write* (subpath "/w/node_modules/.vite-temp"))',
+];
+const profileTail = [
+  '(deny file-read* file-write* (subpath "/s"))',
+  '(allow file-ioctl (literal "/dev/null"))',
+  '',
+];
+const profileText = (...granted) => [...profileHead, ...granted, ...profileTail].join('\n');
+const loopbackRules = [
+  '(allow network-bind (local ip "localhost:*"))',
+  '(allow network-inbound (local ip "localhost:*"))',
+  '(allow network-outbound (remote ip "localhost:*"))',
+];
+const socketRules = [
+  '(allow network-bind (local unix-socket (subpath "/w")) (local unix-socket (subpath "/t/run")))',
+  '(allow network-inbound (local unix-socket (subpath "/w")) (local unix-socket (subpath "/t/run")))',
+  '(allow network-outbound (remote unix-socket (subpath "/w")) (remote unix-socket (subpath "/t/run")))',
+  '(allow file-write-create file-write-unlink (require-all (subpath "/w") (vnode-type SOCKET)))',
+];
+
+function grantOf(fields = {}) {
+  return Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: false, unixSockets: false, ...fields });
+}
+
+function linuxFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-grant-args-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [work, writable, first, second] = ['w', 'run', 'cache-a', 'cache-b'].map((name) => {
+    const directory = path.join(root, name);
+    fs.mkdirSync(directory);
+    return directory;
+  });
+  const input = { readOnly: [work], writable, denied: [], cwd: work, env: { PATH: '/bin', TMPDIR: writable } };
+  const system = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc'].filter((entry) => fs.existsSync(entry));
+  const bind = (entry) => ['--ro-bind', entry, entry];
+  const expected = (...caches) => ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+    ...[...system, work, ...caches].flatMap(bind), '--dev', '/dev', '--proc', '/proc', '--bind', writable, writable,
+    '--setenv', 'PATH', '/bin', '--setenv', 'TMPDIR', writable, '--chdir', work, '--'];
+  return { input, expected, first, second };
+}
+
+test('without a grant the macOS profile and the Linux arguments keep their exact text', (t) => {
+  const linux = linuxFixture(t);
+  for (const extra of [{}, { grant: null, worktree: '/w' }]) {
+    assert.equal(darwinProfile({ ...profileInput, ...extra }), profileText());
+    assert.deepEqual(linuxArguments({ ...linux.input, ...extra }), linux.expected());
+  }
+});
+
+test('a full grant adds localhost and socket rules on macOS and read-only cache mounts on Linux', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ cacheRead: [linux.first, linux.second], loopback: true, unixSockets: true });
+  assert.equal(darwinProfile({ ...profileInput, grant, worktree: '/w' }), profileText(...loopbackRules, ...socketRules));
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected(linux.first, linux.second));
+});
+
+test('a cache-only grant leaves the macOS profile unchanged and adds only Linux mounts', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ cacheRead: [linux.first] });
+  assert.equal(darwinProfile({ ...profileInput, grant, worktree: '/w' }), profileText());
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected(linux.first));
+});
+
+test('a loopback-only grant adds only localhost rules on macOS and nothing on Linux', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ loopback: true });
+  const profile = darwinProfile({ ...profileInput, grant, worktree: '/w' });
+  assert.equal(profile, profileText(...loopbackRules));
+  assert.doesNotMatch(profile, /unix-socket|vnode-type/);
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected());
+});
+
+function fakeBackendFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-grant-run-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [work, tempRoot, runTempRoot] = ['w', 'tmp', 'rt'].map((name) => {
+    const directory = path.join(root, name);
+    fs.mkdirSync(directory);
+    return directory;
+  });
+  const backend = (body) => {
+    const file = path.join(root, 'fake-sandbox.cjs');
+    fs.writeFileSync(file, `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+    return { kind: 'sandbox-exec', path: file, digest: 'x' };
+  };
+  const options = { probe: false, readOnlyPaths: [work], worktree: work, tempRoot, runTempRoot };
+  const spec = (argv) => ({ id: 'grant', executable: process.execPath, argv, cwd: work,
+    timeoutMs: 20_000, maxOutputBytes: 65_536 });
+  return { work, tempRoot, runTempRoot, backend, options, spec };
+}
+
+test('grant cache variables reach a command started through a wrapper', (t) => {
+  const fixture = fakeBackendFixture(t);
+  const backend = fixture.backend([
+    "const { status } = require('node:child_process').spawnSync(process.argv[4], process.argv.slice(5), { stdio: 'inherit' });",
+    'process.exit(status ?? 1);',
+  ].join('\n'));
+  const print = 'process.stdout.write(JSON.stringify([process.env.COREPACK_HOME ?? null, process.env.npm_config_cache ?? null]))';
+  const wrapper = `require('node:child_process').execFileSync(process.execPath, ['-e', ${JSON.stringify(print)}], { stdio: 'inherit' })`;
+  const read = (grant) => {
+    const result = createVerificationRunner({ ...fixture.options, backend, grant }).run(fixture.spec(['-e', wrapper]));
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(read(grantOf({ cacheRead: ['/c/corepack'], cacheEnv: { COREPACK_HOME: '/c/corepack', npm_config_cache: '/c/npm' } })),
+    ['/c/corepack', '/c/npm']);
+  assert.deepEqual(read(null), [null, null]);
+});
+
+test('only a socket grant moves the one run directory under the run-temp root', (t) => {
+  const fixture = fakeBackendFixture(t);
+  const backend = fixture.backend([
+    "const fs = require('node:fs');",
+    'process.stdout.write(JSON.stringify({ profile: process.argv[3], tmpdir: process.env.TMPDIR, home: process.env.HOME,',
+    `  moved: fs.readdirSync(${JSON.stringify(fixture.runTempRoot)}), kept: fs.readdirSync(${JSON.stringify(fixture.tempRoot)}) }));`,
+  ].join('\n'));
+  const observe = (grant) => {
+    const result = createVerificationRunner({ ...fixture.options, backend, grant }).run(fixture.spec(['-e', '']));
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readdirSync(fixture.runTempRoot), []);
+    assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+    return JSON.parse(result.stdout);
+  };
+  const granted = observe(grantOf({ unixSockets: true }));
+  assert.equal(path.dirname(granted.tmpdir), fixture.runTempRoot);
+  assert.equal(granted.home, granted.tmpdir);
+  assert.deepEqual(granted.moved, [path.basename(granted.tmpdir)]);
+  assert.deepEqual(granted.kept, []);
+  for (const directory of [fixture.work, granted.tmpdir]) {
+    assert.ok(granted.profile.includes(`(local unix-socket (subpath ${JSON.stringify(directory)}))`), granted.profile);
+  }
+  for (const grant of [null, grantOf({ loopback: true })]) {
+    const plain = observe(grant);
+    assert.equal(path.dirname(plain.tmpdir), fixture.tempRoot);
+    assert.deepEqual(plain.moved, []);
+    assert.deepEqual(plain.kept, [path.basename(plain.tmpdir)]);
+  }
+});
+
+const GRANT_PROBE = `
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const out = {};
+const attempt = (action) => { try { return action(); } catch (error) { return 'denied:' + error.code; } };
+out.cache = attempt(() => fs.readFileSync(process.argv[2], 'utf8'));
+out.write = attempt(() => { fs.writeFileSync('escaped.txt', 'x'); return 'written'; });
+const local = (address) => new Promise((resolve) => {
+  const server = net.createServer((socket) => socket.end());
+  server.on('error', (error) => resolve('denied:' + error.code));
+  server.listen(address, () => {
+    const client = net.connect(typeof address === 'string' ? address : { host: address.host, port: server.address().port });
+    const finish = (value) => { client.destroy(); server.close(() => resolve(value)); };
+    client.on('connect', () => finish('connected'));
+    client.on('error', (error) => finish('denied:' + error.code));
+  });
+});
+const outbound = () => new Promise((resolve) => {
+  const socket = net.connect({ host: '1.1.1.1', port: 80 });
+  const finish = (value) => { socket.destroy(); resolve(value); };
+  socket.on('connect', () => finish('connected'));
+  socket.on('error', (error) => finish('denied:' + error.code));
+  setTimeout(() => finish('denied:timeout'), 3000);
+});
+(async () => {
+  out.loopback = await local({ host: '127.0.0.1', port: 0 });
+  out.outbound = await outbound();
+  if (process.platform === 'darwin') {
+    out.worktreeSocket = await local('w.sock');
+    out.runSocket = await local(path.join(process.env.TMPDIR, 'r.sock'));
+    out.outsideSocket = await local('../outside/o.sock');
+  }
+  process.stdout.write(JSON.stringify(out), () => process.exit(0));
+})();
+`;
+
+test('real OS sandbox opens a granted cache, loopback and sockets and nothing else', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-grant-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'w');
+  const cache = path.join(root, 'home', '.npm', '_cacache');
+  for (const directory of [worktree, cache, path.join(root, 'outside')]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'entry'), 'cached');
+  fs.writeFileSync(path.join(worktree, 'probe.cjs'), GRANT_PROBE);
+  const base = { readOnlyPaths: [worktree, path.dirname(process.execPath)], tempRoot: root, worktree };
+  const available = usableRunner(base);
+  if (available.unavailable) {
+    t.skip(`no usable OS sandbox on this host (${available.unavailable}); CI must set SHIPYARD_REQUIRE_OS_SANDBOX=1`);
+    return;
+  }
+  const mac = process.platform === 'darwin';
+  const observe = (grant) => {
+    const result = createVerificationRunner({ ...base, grant }).run({ id: 'grant', executable: process.execPath,
+      argv: [path.join(worktree, 'probe.cjs'), path.join(cache, 'entry')], cwd: worktree,
+      timeoutMs: 20_000, maxOutputBytes: 8192 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(path.join(worktree, 'escaped.txt')), false);
+    return JSON.parse(result.stdout);
+  };
+  const cached = { cacheRead: [cache], cacheEnv: { npm_config_cache: path.dirname(cache) } };
+  const full = observe(grantOf({ ...cached, loopback: true, unixSockets: mac }));
+  assert.equal(full.cache, 'cached');
+  assert.equal(full.loopback, 'connected');
+  assert.match(full.outbound, /^denied:/);
+  assert.match(full.write, /^denied:/);
+  if (!mac) {
+    assert.match(observe(null).cache, /^denied:/);
+    return;
+  }
+  assert.equal(full.worktreeSocket, 'connected');
+  assert.equal(full.runSocket, 'connected');
+  assert.match(full.outsideSocket, /^denied:/);
+  const cacheOnly = observe(grantOf(cached));
+  const loopbackOnly = observe(grantOf({ loopback: true }));
+  assert.match(cacheOnly.loopback, /^denied:/);
+  assert.equal(loopbackOnly.loopback, 'connected');
+  for (const out of [cacheOnly, loopbackOnly]) {
+    assert.match(out.worktreeSocket, /^denied:/);
+    assert.match(out.runSocket, /^denied:/);
+  }
+});
+
+function temporaryHome(t, prefix) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const previous = process.env.HOME;
+  t.after(() => {
+    process.env.HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  process.env.HOME = home;
+  return { root, home, store: path.join(home, '.local', 'state', 'shipyard', 'verification-output') };
+}
+
+test('the output bound ends on a whole character', (t) => {
+  temporaryHome(t, 'shipyard-bound-');
+  for (const lead of [0, 1, 2]) {
+    const result = createHostProfileRunner({ maxOutput: 32 }).run({ id: 'bound', executable: process.execPath,
+      argv: ['-e', `process.stdout.write('a'.repeat(${lead}) + '\\u20ac'.repeat(100))`], cwd: os.tmpdir() });
+    assert.equal(result.stdout, 'a'.repeat(lead) + '\u20ac'.repeat(Math.floor((32 - lead) / 3)));
+  }
+});
+
+test('every verification profile denies the real path of the kept output store, present or not', (t) => {
+  const { root, home, store } = temporaryHome(t, 'shipyard-store-deny-');
+  assert.equal(require('../../plugins/delivery-pipeline/scripts/command-runner.cjs').keptOutputRoot(), store);
+  const linked = path.join(root, 'linked-home');
+  fs.symlinkSync(home, linked);
+  process.env.HOME = linked;
+  const work = path.join(root, 'w');
+  fs.mkdirSync(work);
+  const file = path.join(root, 'fake-sandbox.cjs');
+  fs.writeFileSync(file, `#!${process.execPath}\nprocess.stdout.write(process.argv[3]);\n`, { mode: 0o755 });
+  const profile = () => createVerificationRunner({ backend: { kind: 'sandbox-exec', path: file, digest: 'x' },
+    probe: false, readOnlyPaths: [work], tempRoot: root }).run({ id: 'deny', executable: process.execPath, argv: [],
+    cwd: work, timeoutMs: 10_000, maxOutputBytes: 65_536 }).stdout;
+  const rule = `(deny file-read* file-write* (subpath ${JSON.stringify(store)}))`;
+  assert.equal(fs.existsSync(store), false);
+  assert.ok(profile().includes(rule));
+  fs.mkdirSync(store, { recursive: true });
+  assert.ok(profile().includes(rule));
+});
+
+test('a sandboxed command cannot read kept output', (t) => {
+  const { root, store } = temporaryHome(t, 'shipyard-store-read-');
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  const kept = path.join(store, 'entry');
+  fs.writeFileSync(kept, 'kept-sentinel', { mode: 0o600 });
+  const work = path.join(root, 'w');
+  fs.mkdirSync(work);
+  const runner = usableRunner({ readOnlyPaths: [work, path.dirname(process.execPath)], tempRoot: root });
+  if (runner.unavailable) {
+    t.skip(`no usable OS sandbox on this host (${runner.unavailable}); CI must set SHIPYARD_REQUIRE_OS_SANDBOX=1`);
+    return;
+  }
+  const result = runner.run({ id: 'read', executable: process.execPath,
+    argv: ['-e', "try { process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8')); } catch (e) { process.stdout.write('denied:' + e.code); }", kept],
+    cwd: work, timeoutMs: 20_000, maxOutputBytes: 4096 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^denied:/);
+});
+
+const mixed = 'a1B2c3D4'.repeat(5);
+const joined = (...parts) => parts.join('');
+
+test('redaction removes URL passwords, forge, provider and cloud key ids and web tokens', () => {
+  const secrets = {
+    url: joined('https://deploy:', 'p4ssw0rd-url', '@host.example/path'),
+    database: joined('postgres://app:', 'db-p4ss@w0rd', '@db.internal:5432/main'),
+    anonymous: joined('redis://:', 'r3dis-pass', '@cache:6379'),
+    ...Object.fromEntries(['p', 'o', 'u', 's', 'r'].map((kind) => [`gh${kind}`, joined('gh', kind, '_', mixed)])),
+    pat: joined('github', '_pat_', mixed, '_', mixed),
+    provider: joined('s', 'k-proj-', mixed),
+    akia: joined('AK', 'IA', 'ABCDEFGH23456789'),
+    asia: joined('AS', 'IA', 'ABCDEFGH23456789'),
+    jwt: joined('ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl'),
+    prefixedJwt: joined('session_', 'ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl'),
+  };
+  const hidden = ['p4ssw0rd-url', 'db-p4ss', 'w0rd@', 'r3dis-pass', mixed, 'ABCDEFGH23456789', 'c2lnbmF0dXJl', 'eyJzdWIi'];
+  for (const [name, secret] of Object.entries(secrets)) {
+    const out = redact(`before ${secret} after`);
+    assert.match(out, /^before .*\[REDACTED\].* after$/, name);
+    for (const part of hidden) assert.equal(out.includes(part), false, `${name} kept ${part}`);
+  }
+  assert.equal(redact(secrets.database), 'postgres://app:[REDACTED]@db.internal:5432/main');
+});
+
+test('assignments to KEY, SECRET, TOKEN, PASSWORD, PASSWD and CREDENTIAL names lose their value', () => {
+  const value = joined('plain', 'value');
+  for (const name of ['AWS_SECRET_ACCESS_KEY', 'aws_secret_access_key', 'API_KEY', 'APIKEY', 'SSH_KEYS', 'apiKey',
+    'CLIENT_SECRET', 'NPM_TOKEN', 'DB_PASSWORD', 'MYSQL_PASSWD', 'GOOGLE_APPLICATION_CREDENTIALS']) {
+    for (const text of [`${name}=${value}`, `export ${name}="${value} tail"`, `${name} = '${value}'`]) {
+      const out = redact(text);
+      assert.equal(out.includes(value), false, out);
+      assert.match(out, /\[REDACTED\]/, out);
+    }
+  }
+  for (const text of [`AWS_SECRET_ACCESS_KEY: '${value}'`, `"SIGNING_KEY": "${value}"`,
+    `msg="NPM_TOKEN=${value}"`]) {
+    assert.equal(redact(text).includes(value), false, text);
+  }
+});
+
+test('a name with key inside an ordinary word keeps a value without both a letter and a digit in 8 characters', () => {
+  for (const text of ['MONKEY_COUNT=3', 'MONKEY_COUNT=12345678901', 'KEYBOARD_LAYOUT=dvorak', 'turkey=sandwich',
+    'MONKEY_COUNT: 3']) {
+    assert.equal(redact(text), text);
+  }
+  assert.equal(redact(`MONKEY_BUSINESS=${mixed}`), 'MONKEY_BUSINESS=[REDACTED]');
+});
+
+test('ordinary text stays readable', () => {
+  for (const text of ['https://example.com:8443/a/b?q=1#top', 'http://localhost:3000 then mail a@b.example',
+    'git@github.com:acme/app.git', 'test at /w/tests/unit/task-runner-helpers.test.cjs:12:5',
+    'a test named keeps the primary key: unchanged', 'risk-assessment-summary', 'expected a == b',
+    'eyJ is only a prefix', '-----BEGIN CERTIFICATE-----']) {
+    assert.equal(redact(text), text);
+  }
+});
+
+test('a private key block is removed, to the end of the text when it has no end line', () => {
+  const line = (edge, kind) => joined('-----', edge, ' ', kind, 'PRIVATE KEY', '-----');
+  for (const kind of ['', 'RSA ', 'OPENSSH ', 'ENCRYPTED ']) {
+    const whole = `head\n${line('BEGIN', kind)}\nMIIBODY\n${line('END', kind)}\ntail`;
+    assert.equal(redact(whole), 'head\n[REDACTED]\ntail');
+    assert.equal(redact(`head\n${line('BEGIN', kind)}\nMIIBODY\nMIIMORE`), 'head\n[REDACTED]');
+  }
+});
+
+test('a megabyte of adversarial input redacts within 3 seconds', () => {
+  const size = 1024 * 1024;
+  const fill = (unit) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const inputs = ['a.', 'a', 'eyJ', 'eyJ.', '://', 'key', 'KEY_', 'token ', 'sk-', 'ghp_', 'AKIA', '-----BEGIN ',
+    'A KEY="', 'password=', 'Bearer '].map(fill);
+  inputs.push(`://a:${fill('b')}`, `://a:${fill('@')}`, `token${fill(' ')}`, `KEY=${fill(' ')}`,
+    `-----BEGIN PRIVATE KEY-----${fill('-----END ')}`, `-----BEGIN ${fill('A ')}`,
+    `-----BEGIN ${fill('PRIVATE KEY ')}`, `-----BEGIN PRIVATE KEY-----${fill('-----END PRIVATE KEY ')}`,
+    fill('-eyJ'), fill('.eyJ'), fill('xeyJ.'), fill('\x1b['), fill('\x1b]'), fill('\x1b'));
+  for (const input of inputs) {
+    const started = process.hrtime.bigint();
+    redact(input);
+    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(elapsed < 3000, `${JSON.stringify(input.slice(0, 24))} took ${elapsed}ms`);
+  }
+});
+
+test('terminal color codes do not hide a secret from redaction', () => {
+  const key = joined('s', 'k-', mixed);
+  assert.equal(redact(`\x1b[33m${key}\x1b[0m`), '[REDACTED]');
+  assert.equal(redact('\x1b[33mDB_PASSWORD\x1b[39m: hunter2value'), 'DB_PASSWORD: [REDACTED]');
+  assert.equal(redact('\x1b]8;;https://example.com\x07docs\x1b]8;;\x1b\\ \x1b(Bok'), 'docs ok');
+});
+
+test('a URL password is removed when the user name holds an @', () => {
+  assert.equal(redact(joined('smtp://bot@corp.example:', 'pass-word', '@host')),
+    'smtp://bot@corp.example:[REDACTED]@host');
+});
+
+test('eyJ inside a word stays readable unless a JSON payload follows the header', () => {
+  for (const text of ['tests/surveyJson.spec.ts failed', 'monkeyJar.test.cjs', 'surveyJson.eyeTest.cjs']) {
+    assert.equal(redact(text), text);
+  }
+  const token = joined('ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl');
+  for (const lead of ['', 'a_', 'a.', 'a-', '%3D', 'surveyJson-']) {
+    assert.equal(redact(lead + token), `${lead}[REDACTED]`, lead);
+  }
+});
+
+test('a diagnostic redacts each stream before it cuts', () => {
+  const secret = joined('gh', 'p_', mixed);
+  for (const stream of ['stderr', 'stdout']) {
+    for (const after of [2010, 2030, 2045]) {
+      const out = diagnostic({ status: 1, [stream]: `head ${secret} ${'z'.repeat(after)}` });
+      assert.doesNotMatch(out, /a1B2|c3D4|ghp_/, `${stream} ${after}`);
+      assert.ok(out.endsWith('z'.repeat(after)));
+    }
+  }
+});
+
+test('one token as long as the largest diagnostic buffer redacts without a stack overflow', () => {
+  for (const lead of [joined('s', 'k-'), joined('gh', 'p_')]) {
+    assert.equal(redact(lead + 'a'.repeat(8 * 1024 * 1024)), '[REDACTED]');
+  }
+});
+
+test('authorization and cookie values are redacted whole and the rest of the line stays', () => {
+  const basic = joined('dXNl', 'cjpwYXNz');
+  const cases = [
+    [`Authorization: Basic ${basic}`, 'Authorization: [REDACTED]'],
+    [`Authorization: token ${basic}\nnext line`, 'Authorization: [REDACTED]\nnext line'],
+    [`Cookie: a=${basic}; b=second-cookie; c="third"`, 'Cookie: [REDACTED]'],
+    [`Set-Cookie: sid=${basic}; Path=/; HttpOnly`, 'Set-Cookie: [REDACTED]'],
+    [`{"authorization":"Basic ${basic}","status":401}`, '{"authorization":"[REDACTED]","status":401}'],
+    [`{"cookie":"a=\\"${basic}\\"; b=two","ok":true}`, '{"cookie":"[REDACTED]","ok":true}'],
+    [`curl -H 'Authorization: Basic ${basic}' https://example.com/a`,
+      "curl -H 'Authorization: [REDACTED]' https://example.com/a"],
+    [`curl -H "Cookie: a=${basic}; b=two" https://example.com/a`,
+      'curl -H "Cookie: [REDACTED]" https://example.com/a'],
+    [`curl -H 'Authorization: Bearer ${basic}' https://example.com/a`,
+      "curl -H 'Authorization: [REDACTED]' https://example.com/a"],
+  ];
+  for (const [input, expected] of cases) assert.equal(redact(input), expected);
+});
+
+test('camelCase colon fields and space-separated secret flags lose their value', () => {
+  const value = joined('plain', 'value');
+  for (const name of ['secretKey', 'privateKey', 'apiKey', 'accessToken', 'clientSecret', 'dbPassword',
+    'SecretAccessKey']) {
+    for (const text of [`${name}: ${value}`, `"${name}": "${value}"`, `${name}: '${value}'`]) {
+      const out = redact(text);
+      assert.equal(out.includes(value), false, text);
+      assert.match(out, /\[REDACTED\]/, text);
+    }
+  }
+  for (const flag of ['--password', '--token', '--client-secret', '--api-key', '--db-password']) {
+    assert.equal(redact(`run ${flag} ${value} --verbose`), `run ${flag} [REDACTED] --verbose`);
+    assert.equal(redact(`run ${flag} "${value} tail" end`), `run ${flag} "[REDACTED]" end`);
+    assert.equal(displayCommand('tool', [flag, value, '--verbose']), `tool ${flag} [REDACTED] --verbose`);
+  }
+  const result = runBounded(process.execPath, ['-e', '', '--', '--token', value], { timeoutMs: 5000 });
+  assert.equal(result.args.join(' ').includes(value), false);
+  assert.equal(result.command.includes(value), false);
+});
+
+test('ordinary words holding key or token and plain URLs stay unchanged', () => {
+  for (const text of ['primaryKey: userId', 'cacheKey: build-one', 'maxTokens: 4096', 'tokenizer: basic',
+    'monkeyPatch: enabled', 'run --token-file path/to/file', 'run --password --verbose', 'run --keyboard dvorak',
+    'the token expired and the key is missing', 'http://localhost:3000/@vite/client',
+    'https://example.com:443/@scope/package', 'http://[::1]:3000/@vite/client',
+    'ssh://git@github.com/acme/app.git', 'https://unpkg.com/pkg@1.0.0/index.js',
+    'npm_config_cache npm_lifecycle_event', 'tests/unit/cookie.test.cjs:12:5']) {
+    assert.equal(redact(text), text);
+  }
+  assert.equal(displayCommand('git', ['log', '--format', 'short']), 'git log --format short');
+});
+
+test('URL userinfo tokens, slash passwords and package, GitLab and Slack tokens are redacted', () => {
+  assert.equal(redact(joined('https://', mixed, '@host.example/path')), 'https://[REDACTED]@host.example/path');
+  assert.equal(redact(joined('postgres://app:', 'pa/ss/word', '@db:5432/main')),
+    'postgres://app:[REDACTED]@db:5432/main');
+  for (const secret of [joined('np', 'm_', mixed), joined('glp', 'at-', mixed), joined('xo', 'xb-', '1234-', mixed),
+    joined('xo', 'xp-', mixed)]) {
+    assert.equal(redact(`before ${secret} after`), 'before [REDACTED] after');
+  }
+});
+
+test('the added patterns redact a megabyte of adversarial input within 3 seconds', () => {
+  const size = 1024 * 1024;
+  const fill = (unit) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const inputs = ['cookie:', 'cookie: ', "'cookie: ", '"authorization":"', 'authorization="\\', "'-cookie=", '://a:b/',
+    '://a@', '://@', '--a-', '--token ', '--token "', '-token', 'secretKey:', 'aKey', 'Secret', 'npm_', 'glpat-',
+    'xoxb-'].map(fill);
+  inputs.push(`cookie:${fill(' ')}`, `cookie: "${fill('\\')}`, `'${fill('a')}cookie`, `://${fill('@')}`,
+    `://a:b/${fill('@')}`, `://a:${fill('/')}`, `--${fill('a-')}`, `--token${fill(' ')}`, `a${fill('Key')}: x`,
+    `${fill('aSecret')}:`);
+  for (const input of inputs) {
+    const started = process.hrtime.bigint();
+    redact(input);
+    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(elapsed < 3000, `${JSON.stringify(input.slice(0, 24))} took ${elapsed}ms`);
+  }
 });
