@@ -287,6 +287,29 @@ function run(admitted, options = {}) {
   return Object.freeze(results);
 }
 
+// @contract: grant identity ignores cache order; an absent grant and null are the same identity.
+function grantIdentity(grant) {
+  return canonical(grant ? { ...grant, cacheRead: [...grant.cacheRead].sort() } : null);
+}
+
+// @security: a record names a granted directory in home-relative form only, never as an absolute path.
+function homeForm(directory, home) {
+  for (const base of ['', '.cache', 'Library/Caches', '.npm']) {
+    let root;
+    try { root = fs.realpathSync(path.join(home, base)); } catch { continue; }
+    const relative = path.relative(root, directory);
+    if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+      return path.posix.join('~', base, relative);
+    }
+  }
+  throw refusal('granted cache directory has no home-relative form');
+}
+
+function recordedGrant(grant, home) {
+  return { repo: grant.repo, cache_read: grant.cacheRead.map((directory) => homeForm(directory, home)).sort(),
+    loopback: grant.loopback, unix_sockets: grant.unixSockets };
+}
+
 function evidence(results, meta) {
   if (!meta || typeof meta.stateRoot !== 'string') throw refusal('host state root is required');
   const directory = path.join(meta.stateRoot, 'verification');
@@ -300,7 +323,8 @@ function evidence(results, meta) {
   }
   const payload = { schema: 'shipyard.host-verification.v1', ticket: meta.ticket || null,
     plan_sha256: meta.plan_sha256 || null,
-    verification: meta.configured === false ? 'not-configured' : 'configured', results };
+    verification: meta.configured === false ? 'not-configured' : 'configured', results,
+    ...(meta.grant && meta.configured !== false && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
   const envelope = { format: 'shipyard.host-authenticated.v1', payload,
     integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key).update(canonical(payload)).digest('hex') } };
   const digest = sha256(canonical(envelope));
@@ -341,14 +365,14 @@ function readEvidence(file, digest) {
 }
 
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
-  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant }) {
+  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant, home }) {
   const commands = planCommands(planText);
   const admitted = !commands.length && !Array.isArray(allowList)
     ? { commands: [], not_allowed: [], configured: false } : admit(commands, allowList);
   const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified, caseOnlyRenames,
     sandboxRunner, hostRunner, treeDigest, grant });
   const sealed = evidence(results, { stateRoot, ticket, plan_sha256: planSha256,
-    configured: admitted.configured });
+    configured: admitted.configured, grant, home });
   if (admitted.configured && (!results.length || sealed.outcome !== 'passed')) {
     const failure = results.find((result) => result.outcome !== 'passed');
     const environmentFailure = failure?.error_code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE';
@@ -416,5 +440,5 @@ function failureReason(failure) {
 }
 
 module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
-  collectVerificationEvidence: verifyPlan, verifyPlan,
+  collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
   retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths });

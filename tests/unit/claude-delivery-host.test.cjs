@@ -1936,8 +1936,9 @@ test('sandbox grant: research launches of an opted-in repository keep the ungran
 
 test('sandbox grant: on Linux an opted-in executor launches ungranted with a claude-layer warning', () => withFixtures(async (track) => {
   const candidate = await assertUngranted(track, 'executors', { platform: 'linux' });
-  assert.equal(candidate.warnings.length, 1);
-  assert.match(candidate.warnings[0], /acme\/app: layer claude is not granted cache_read, loopback, unix_sockets on linux/);
+  assert.equal(candidate.warnings.length, 2, candidate.warnings.join('\n'));
+  assert.match(candidate.warnings[0], /acme\/app: layer verifier is not granted unix_sockets on linux/);
+  assert.match(candidate.warnings[1], /acme\/app: layer claude is not granted cache_read, loopback, unix_sockets on linux/);
 }));
 
 for (const [label, grants, warning] of [
@@ -2075,6 +2076,7 @@ test('sandbox grant: the executor verification retry keeps the grant', () => wit
 }));
 
 const commandRunner = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+const { readEvidence } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
 const realVerificationRunner = commandRunner.createVerificationRunner;
 const capturedGrants = new Map();
 commandRunner.createVerificationRunner = (options) => {
@@ -2100,12 +2102,15 @@ const verifierGrant = (directories, fields = {}) => ({
   loopback: true, unixSockets: true, ...fields,
 });
 
-function verifiedExecutorFixture(options) {
+function verifiedExecutorFixture({ duringRun = () => {}, ...options } = {}) {
   const evidence = new WeakMap();
+  const launchGrants = [];
   const fixture = grantFixture({ ...options, runtimeHost: (base, scope) => ({
     ...base.runtimeHost,
     scope,
     async agent(_prompt, launchOptions) {
+      launchGrants.push(launchOptions.sandboxGrant ?? null);
+      duringRun(fixture);
       fs.writeFileSync(path.join(base.worktree, '.shipyard-pr-body.md'), 'Ticket: T-38-03\n\nGranted verification.\n');
       fs.writeFileSync(path.join(base.worktree, '.shipyard-evidence.md'), 'Host verification is sealed.\n');
       fs.writeFileSync(path.join(base.worktree, 'src', 'owned.txt'), 'granted\n');
@@ -2120,7 +2125,7 @@ function verifiedExecutorFixture(options) {
     applicationEvidence: ({ result }) => evidence.get(result),
   }) });
   fs.writeFileSync(fixture.planPath, '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n');
-  return fixture;
+  return { ...fixture, launchGrants };
 }
 
 test('sandbox grant: executor verification of a native ticket gets the origin repository grant', () => withFixtures(async (track) => {
@@ -2160,6 +2165,107 @@ for (const [label, slug, granted] of [['the opted-in', 'acme/app', true], ['anot
     assert.deepEqual(await verificationGrant(fixture, (f) => f.host.run('fix-round', f.args)),
       granted ? verifierGrant(directories) : null);
   }));
+}
+
+const GRANT_CHANGES = Object.freeze([
+  ['edited', { 'acme/app': GRANT }, { 'acme/app': { ...GRANT, loopback: false } }],
+  ['removed', { 'acme/app': GRANT }, null],
+  ['added', null, { 'acme/app': GRANT }],
+]);
+
+async function assertRefusedChange(fixture, run) {
+  const grants = [];
+  const head = git(fixture.worktree, 'rev-parse', 'HEAD');
+  let outcome;
+  capturedGrants.set(fixture.worktree, grants);
+  try { outcome = JSON.stringify(await run(fixture)); }
+  catch (error) { outcome = error.message; }
+  finally { capturedGrants.delete(fixture.worktree); }
+  assert.match(outcome, /verification sandbox grant changed after dispatch/);
+  assert.deepEqual(grants, [], 'no verification command runs after a changed grant');
+  assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD'), head);
+}
+
+function sealedRecord(fixture) {
+  const digest = /Shipyard-Verification-Evidence: ([0-9a-f]{64})/
+    .exec(git(fixture.worktree, 'show', '-s', '--format=%B', 'HEAD'))[1];
+  const find = (directory) => fs.readdirSync(directory, { withFileTypes: true }).reduce((found, entry) => {
+    const file = path.join(directory, entry.name);
+    return found || (entry.isDirectory() ? find(file) : entry.name === `${digest}.json` ? file : null);
+  }, null);
+  const file = find(path.join(fixture.root, 'grant-storage'));
+  return { bytes: fs.readFileSync(file, 'utf8'), record: readEvidence(file, digest) };
+}
+
+const RECORDED_GRANT = Object.freeze({
+  repo: 'acme/app', cache_read: ['~/.cache/node/corepack', '~/.npm/_cacache'], loopback: true, unix_sockets: true,
+});
+
+for (const [change, before, after] of GRANT_CHANGES) {
+  test(`sandbox grant: an entry ${change} after dispatch refuses executor verification of a native ticket`,
+    () => withFixtures(async (track) => {
+      const fixture = track(verifiedExecutorFixture({ grants: before,
+        duringRun: (current) => writeProjectConfig(current.root, after) }));
+      await assertRefusedChange(fixture, GRANT_RUNS.executors);
+    }));
+}
+
+test('sandbox grant: the verification record names the dispatched grant without home paths',
+  () => withFixtures(async (track) => {
+    const fixture = track(verifiedExecutorFixture());
+    await verificationGrant(fixture, GRANT_RUNS.executors);
+    const { bytes, record } = sealedRecord(fixture);
+    assert.deepEqual(record.grant, RECORDED_GRANT);
+    assert.equal(bytes.includes(fixture.home), false);
+  }));
+
+test('sandbox grant: an ungranted verification record has no grant field', () => withFixtures(async (track) => {
+  const fixture = track(verifiedExecutorFixture({ grants: null }));
+  assert.equal(await verificationGrant(fixture, GRANT_RUNS.executors), null);
+  assert.equal(Object.hasOwn(sealedRecord(fixture).record, 'grant'), false);
+}));
+
+test('sandbox grant: a Linux executor launches ungranted and verification records the pinned verifier grant',
+  () => withFixtures(async (track) => {
+    const fixture = track(verifiedExecutorFixture({ platform: 'linux' }));
+    assert.deepEqual(await verificationGrant(fixture, GRANT_RUNS.executors),
+      verifierGrant(fixture, { unixSockets: false }));
+    assert.deepEqual(fixture.launchGrants, [null]);
+    assert.equal(fixture.warnings.filter((message) => message.includes('layer claude')).length, 1);
+    assert.deepEqual(sealedRecord(fixture).record.grant, { ...RECORDED_GRANT, unix_sockets: false });
+  }));
+
+test('sandbox grant: a Linux entry edited after dispatch refuses verification', () => withFixtures(async (track) => {
+  const fixture = track(verifiedExecutorFixture({ platform: 'linux',
+    duringRun: (current) => writeProjectConfig(current.root, { 'acme/app': { ...GRANT, loopback: false } }) }));
+  await assertRefusedChange(fixture, GRANT_RUNS.executors);
+  assert.deepEqual(fixture.launchGrants, [null]);
+}));
+
+for (const [change, before, after] of GRANT_CHANGES) {
+  test(`sandbox grant: an entry ${change} after dispatch refuses repair verification`,
+    () => withFixtures(async (track) => {
+      const side = track({ root: fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-claude-grant-home-'))) });
+      const directories = grantDirectories(side.root);
+      const fixture = track(repairFixture({ status: 'fixed', changeCode: true, hostOptions: {
+        platform: 'darwin', home: directories.home, warn: () => {}, verificationAllowList: null,
+        verificationTreeDigest: () => 'same', signingFingerprint: () => 'A'.repeat(40),
+        finalizeCommit: () => { throw new Error('a refused repair is never signed'); },
+        publishRepair: () => { throw new Error('a refused repair is never published'); },
+      } }));
+      git(fixture.worktree, 'remote', 'add', 'origin', 'git@github.com:acme/app.git');
+      writeProjectConfig(fixture.root, before);
+      fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n');
+      fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+      const agent = fixture.runtimeHost.agent;
+      fixture.runtimeHost.agent = async (...args) => {
+        const result = await agent(...args);
+        writeProjectConfig(fixture.root, after);
+        return result;
+      };
+      await assertRefusedChange(fixture, GRANT_RUNS['fix-round']);
+      assert.equal(fixture.launches(), 1);
+    }));
 }
 
 test('verification failure reason safely handles an absent command', () => {

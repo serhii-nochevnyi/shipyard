@@ -402,8 +402,14 @@ function canonical(value) {
   return JSON.stringify(value === undefined ? null : value);
 }
 
-function allowListDigest(allowList) {
-  return sha256(canonical(Array.isArray(allowList) ? allowList : null));
+// @contract: without a grant the value covers the allow list alone, so ungranted records stay comparable.
+function allowListDigest(allowList, grant) {
+  const list = Array.isArray(allowList) ? allowList : null;
+  return sha256(canonical(grant ? { allow_list: list, grant: hostVerification.grantIdentity(grant) } : list));
+}
+
+function grantChanged(current, pinned) {
+  return hostVerification.grantIdentity(current) !== hostVerification.grantIdentity(pinned);
 }
 
 function hostStateRoot(options, scope) {
@@ -644,11 +650,13 @@ function scopedTreeOf(prepared, options) {
 function collectVerificationEvidence(prepared, verificationSpec, options = {}) {
   const allowList = prepared.verificationAllowList;
   if (prepared.verificationAssignment || Array.isArray(allowList)) {
+    const grant = prepared.verificationGrant !== undefined
+      ? prepared.verificationGrant : verificationSandboxGrant(prepared, options);
     const verified = hostVerification.collectVerificationEvidence({ planText: prepared.plan.text, allowList,
       worktree: prepared.commit.worktree, stateRoot: prepared.stateRoot, ticket: prepared.commit.ticket,
       planSha256: prepared.plan.sha256, expectedHead: prepared.commit.expectedHead,
       files_modified: prepared.commit.files_modified, caseOnlyRenames: prepared.commit.caseOnlyRenames, sandboxRunner: options.verificationRunner,
-      hostRunner: options.hostVerificationRunner, grant: verificationSandboxGrant(prepared, options),
+      hostRunner: options.hostVerificationRunner, grant, home: options.home,
       treeDigest: options.scopedTree || prepared.expectedRole === 'ci-fix'
         ? () => scopedTreeOf(prepared, options).tree : undefined });
     return Object.freeze(Object.assign(verificationSpec.spec.commands.map((command) => Object.freeze({
@@ -926,7 +934,7 @@ function admitCandidate(prepared, verification, records, tree) {
     ...(prepared.commit.caseOnlyRenames?.length ? { case_only_renames: prepared.commit.caseOnlyRenames } : {}),
     scoped_tree: tree.tree, changed: [...tree.changed],
     verification: { spec_sha256: verification.digest, required: [...verification.spec.required],
-      allow_list_sha256: allowListDigest(prepared.verificationAllowList),
+      allow_list_sha256: allowListDigest(prepared.verificationAllowList, prepared.verificationGrant),
       evidence_digest: records.evidenceDigest || null,
       records: records.map((record) => ({ ...record })) },
     gates: { pre_commit: 'passed', downstream: pendingGates() },
@@ -1423,12 +1431,16 @@ function executorPreflight(options, scope, expectedPlanSha256, ci) {
   const commonDir = fs.realpathSync(readGit(['rev-parse', '--path-format=absolute', '--git-common-dir']));
   const prepared = { commit, graphFile: file, graphDigest: snapshot.sha256, plan, delivery, verification, baseRef,
     stateRoot, key: hostKey(stateRoot), repository: 'git-common:' + sha256(commonDir), repo: snapshot.row.repo || null };
+  // @security: the verifier grant is pinned before any launch, so a refused path stops the run here.
+  const verificationGrant = sandboxGrant(pinningOptions(options), prepared, 'verifier',
+    [stateRoot, boundaryStoreFor(scope, options)]);
   const verificationAssignment = assignedCommands && Object.freeze({
-    ticket: scope.ticket, plan_sha256: plan.sha256, allow_list_sha256: allowListDigest(verificationAllowList),
+    ticket: scope.ticket, plan_sha256: plan.sha256,
+    allow_list_sha256: allowListDigest(verificationAllowList, verificationGrant),
     expected_head: commit.expectedHead, baseline_tree: readGit(['rev-parse', 'HEAD^{tree}']),
     candidate_tree: null, files_modified: commit.files_modified, commands: assignedCommands,
   });
-  return Object.freeze({ ...prepared, verificationAllowList, verificationAssignment });
+  return Object.freeze({ ...prepared, verificationAllowList, verificationAssignment, verificationGrant });
 }
 
 // @contract: each repair feedback budget is separate, and an exhausted one is named with the observed counts.
@@ -1780,7 +1792,8 @@ function retainRepairAttempt(prepared, sealed, output, recorder, dispatchId) {
     native_custody: repairNativeCustody.get(prepared),
     preparation: { commit: prepared.commit, graphFile: prepared.graphFile, graphDigest: prepared.graphDigest,
       plan: { path: prepared.plan.path, sha256: prepared.plan.sha256 }, baseRef: prepared.baseRef,
-      repository: prepared.repository, repo: prepared.repo, verificationAllowList: prepared.verificationAllowList } };
+      repository: prepared.repository, repo: prepared.repo, verificationAllowList: prepared.verificationAllowList,
+      ...(prepared.verificationGrant && { verificationGrant: prepared.verificationGrant }) } };
   const hash = sha256(canonical(body));
   const lock = acquireLock(privateDirectory(prepared.stateRoot, 'repair-locks'), sha256(prepared.commit.ticket + ':' + prepared.repair.pr), { waitMs: 0 });
   if (!lock) fail('REPAIR_PREDECESSOR_INVALID', 'another original repair holds the predecessor chain');
@@ -2044,7 +2057,8 @@ function repairHistoricalEndpoint(prepared) {
       || candidate.repository !== prepared.repository || candidate.repo !== prepared.repo
       || candidate.graph_sha256 !== prepared.graphDigest || candidate.plan_path !== prepared.plan.path
       || candidate.plan_sha256 !== prepared.plan.sha256 || candidate.base_ref !== prepared.baseRef
-      || candidate.verification.allow_list_sha256 !== allowListDigest(prepared.verificationAllowList)
+      || candidate.verification.allow_list_sha256
+        !== allowListDigest(prepared.verificationAllowList, prepared.verificationGrant)
       || transition.to !== prepared.commit.expectedHead || !publication
       || publication.candidate_id !== id || publication.commit !== finalized.commit
       || !['pending', 'confirmed'].includes(publication.status)
@@ -2804,6 +2818,8 @@ function repairFeedbackMovedByPublication(prepared, current, feedback, options) 
 }
 
 function recheckRepairAllowList(prepared, options) {
+  if (grantChanged(currentVerificationGrant(prepared, options), prepared.verificationGrant))
+    fail('REPAIR_SUBJECT_CHANGED', 'canonical repair sandbox grant changed');
   const current = configuredAllowList(prepared, options);
   if (allowListDigest(current) === allowListDigest(prepared.verificationAllowList)) return;
   const changed = () => fail('REPAIR_SUBJECT_CHANGED', 'canonical repair source, PLAN, graph or verification policy changed');
@@ -3723,13 +3739,17 @@ function finishRepairRecovery(candidate, artifact, options, stateRoot, key, reco
     stateRoot, key, verificationAllowList: configuredAllowList({ graphFile: graphFile(options, candidate.worktree), repo: candidate.repo }, options) };
   if (prepared.plan.sha256 !== candidate.plan_sha256)
     fail('REPAIR_SUBJECT_CHANGED', 'signed repair recovery changed its original PLAN or verification assignment');
+  prepared.verificationGrant = verificationSandboxGrant(prepared, options);
   const history = repairHistory(prepared, candidate.repair_subject.pr);
   const attempt = history.history.find(item => item.attempt.dispatch_id === candidate.dispatch_id)?.attempt;
   if (!attempt?.result) fail('REPAIR_PREDECESSOR_INVALID', 'recovery lacks complete original sealed repair dispositions');
+  if (grantChanged(prepared.verificationGrant, attempt.preparation?.verificationGrant))
+    fail('REPAIR_SUBJECT_CHANGED', 'signed repair recovery changed its original sandbox grant');
   const retained = attempt.preparation?.verificationAllowList;
-  if (Array.isArray(retained) && allowListDigest(retained) === candidate.verification.allow_list_sha256)
+  if (Array.isArray(retained)
+      && allowListDigest(retained, prepared.verificationGrant) === candidate.verification.allow_list_sha256)
     prepared.verificationAllowList = retained;
-  if (allowListDigest(prepared.verificationAllowList) !== candidate.verification.allow_list_sha256)
+  if (allowListDigest(prepared.verificationAllowList, prepared.verificationGrant) !== candidate.verification.allow_list_sha256)
     fail('REPAIR_SUBJECT_CHANGED', 'signed repair recovery changed its original PLAN or verification assignment');
   recheckRepairAllowList(prepared, options);
   repairNativeCustody.set(prepared, attempt.native_custody);
@@ -4108,9 +4128,13 @@ async function finalizedArtifact(result, prepared, options) {
   if (planSnapshot(prepared.graphFile, after.row).sha256 !== prepared.plan.sha256) {
     fail('PLAN_DIGEST_MISMATCH', 'approved PLAN changed after host command assignment');
   }
-  if (prepared.verificationAssignment && allowListDigest(configuredAllowList(prepared, options))
-      !== prepared.verificationAssignment.allow_list_sha256) {
-    const error = new Error('codex-delivery-host: HOLD: verification approval changed after host command assignment');
+  const grantMoved = prepared.verificationGrant !== undefined
+    && grantChanged(currentVerificationGrant(prepared, options), prepared.verificationGrant);
+  if (grantMoved || prepared.verificationAssignment
+      && allowListDigest(configuredAllowList(prepared, options), prepared.verificationGrant)
+        !== prepared.verificationAssignment.allow_list_sha256) {
+    const error = new Error('codex-delivery-host: HOLD: verification ' + (grantMoved ? 'sandbox grant' : 'approval')
+      + ' changed after host command assignment');
     error.code = 'VERIFICATION_FAILED';
     error.status = 'hold';
     error.retryable = false;
@@ -4325,6 +4349,8 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
     };
     assertCustody();
     const allowList = configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options);
+    const approval = { graphFile: graph.file, repo: graph.snapshot.row.repo || null, stateRoot, commit: { worktree: root } };
+    const grant = verificationSandboxGrant(approval, { ...options, recorder });
     hostVerification.assignPlan(plan.text, allowList);
     pinnedVerification(options, root, plan, allowList);
     if (['repository', 'repo', 'ticket', 'pr', 'worktree', 'branch', 'graph_dir']
@@ -4350,9 +4376,10 @@ async function retireStaleCiCandidate(candidate, recorder, options, stateRoot, k
             || canonical(readSealed(candidateFile(stateRoot, id), key)) !== canonical(candidate)
             || authenticatedReceipt(recorder, candidate.dispatch_id, 'ci-fix').digest !== original.digest)
           throw pending('original candidate, receipt or recovery owner changed');
-        if (allowListDigest(configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options))
-            !== allowListDigest(allowList))
-          throw pending('current verification approval changed during recovery');
+        const latest = currentVerificationGrant(approval, { ...options, recorder });
+        if (allowListDigest(configuredAllowList(approval, options), latest) !== allowListDigest(allowList, grant))
+          throw pending('current verification ' + (grantChanged(latest, grant) ? 'sandbox grant' : 'approval')
+            + ' changed during recovery');
       });
     });
     return stale(plan.sha256);
@@ -4482,6 +4509,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     const graph = liveGraph(options, worktree, candidate.ticket);
     const currentAllowList = graph
       ? configuredAllowList({ graphFile: graph.file, repo: graph.snapshot.row.repo || null }, options) : null;
+    const currentGrant = graph ? verificationSandboxGrant({ graphFile: graph.file, repo: graph.snapshot.row.repo || null,
+      stateRoot, commit: { worktree } }, options) : null;
     if (candidate.expected_role === 'ci-fix') check('ci-subject', () => {
       ciContext.recheckCodex(candidate.ci_subject.selector, candidate.ci_subject.prepared, options);
       return true;
@@ -4500,7 +4529,7 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
       recheckRepair({ commit: candidateCommit(candidate), stateRoot, key, graphFile: graph.file,
         graphDigest: candidate.graph_sha256, plan: planSnapshot(graph.file, graph.snapshot.row),
         baseRef: candidate.base_ref, repair: candidate.repair_subject, repo: candidate.repo, repository: candidate.repository,
-        verificationAllowList: currentAllowList }, options);
+        verificationAllowList: currentAllowList, verificationGrant: currentGrant }, options);
       return true;
     });
     check('plan', () => planSnapshot(graph.file, graph.snapshot.row).sha256 === candidate.plan_sha256);
@@ -4509,7 +4538,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     check('signer', () => signerFingerprint(worktree) === candidate.signer);
     check('tree', () => scopedTreeOf({ expectedRole: candidate.expected_role, commit: { worktree, expectedHead: candidate.expected_head,
       files_modified: candidate.files_modified, caseOnlyRenames: candidate.case_only_renames || [] } }, options).tree === candidate.scoped_tree);
-    check('verification-allow-list', () => candidate.verification.allow_list_sha256 === allowListDigest(currentAllowList));
+    check('verification-allow-list',
+      () => candidate.verification.allow_list_sha256 === allowListDigest(currentAllowList, currentGrant));
     check('verification-spec', () => pinnedVerification(options, worktree, planSnapshot(graph.file, graph.snapshot.row),
       currentAllowList)
       .digest === candidate.verification.spec_sha256);
@@ -4545,7 +4575,8 @@ async function resumeFinalization(options, candidateId, liveScopeInput) {
     }
     if (invalidated.length) {
       throw candidateRefusal('IDENTITY_CHANGED', 'candidate ' + candidateId + ' is stale; invalidated checks: '
-        + invalidated.join(', '), candidate, invalidated);
+        + invalidated.join(', ') + (invalidated.includes('verification-allow-list')
+          ? ' (verification-allow-list pins the allow list and the sandbox grant)' : ''), candidate, invalidated);
     }
     if (candidate.expected_role === 'ci-fix' && await ciCandidateHasSignedObject(candidate)) {
       throw candidateRefusal('REPAIR_PUBLICATION_PENDING', 'a prior signing attempt may already have written the commit', candidate);
@@ -4605,10 +4636,21 @@ function receivesSandboxGrant(role, epic) {
   return SANDBOX_GRANT_ROLES.has(role) && epic?.kind !== 'guard';
 }
 
+function grantWarner(options) {
+  return options.warn || ((message) => process.stderr.write('codex-delivery-host: ' + message + '\n'));
+}
+
+// @contract: the launch resolve of the same dispatch reports dropped entries, so the pin does not repeat them.
+function pinningOptions(options) {
+  const report = grantWarner(options);
+  return { ...options,
+    warn: (message) => { if (!message.includes('delivery_pipeline.sandbox_grants')) report(message); } };
+}
+
 function sandboxGrant(options, prepared, layer, protectedPaths) {
   const { worktree } = prepared.commit;
   const config = loadConfig(path.resolve(path.dirname(prepared.graphFile), '..', '..'));
-  const warn = options.warn || ((message) => process.stderr.write('codex-delivery-host: ' + message + '\n'));
+  const warn = grantWarner(options);
   for (const message of config.warnings || []) {
     if (message.includes('delivery_pipeline.sandbox_grants')) warn(message);
   }
@@ -4629,6 +4671,11 @@ function executorSandboxGrant(options, scope, prepared, hostPaths) {
 
 function verificationSandboxGrant(prepared, options) {
   return sandboxGrant(options, prepared, 'verifier', [prepared.stateRoot, options.recorder?.storeDir]);
+}
+
+// @contract: a comparison resolves again without repeating the warnings of the pinning resolve.
+function currentVerificationGrant(prepared, options) {
+  return verificationSandboxGrant(prepared, { ...options, warn: () => {} });
 }
 
 function createCodexDeliveryHost(options = {}) {
@@ -5127,8 +5174,11 @@ function createCodexDeliveryHost(options = {}) {
             epic?.complete(output);
             return Object.freeze({ ...result, ...terminal, status: 'escalate' });
           }
-          if (prepared.verificationAssignment && allowListDigest(configuredAllowList(prepared, options))
-              !== prepared.verificationAssignment.allow_list_sha256)
+          if (grantChanged(currentVerificationGrant(prepared, options), prepared.verificationGrant))
+            fail('VERIFICATION_FAILED', 'no-source CI verification sandbox grant changed');
+          if (prepared.verificationAssignment
+              && allowListDigest(configuredAllowList(prepared, options), prepared.verificationGrant)
+                !== prepared.verificationAssignment.allow_list_sha256)
             fail('VERIFICATION_FAILED', 'no-source CI verification approval changed');
           const verified = { ...prepared, identity: { run_id: scope.run_id, phase: scope.phase,
             dispatch_id: request.dispatch_id, launch_id: original.launch_id } };

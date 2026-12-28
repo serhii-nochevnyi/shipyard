@@ -12,7 +12,7 @@ const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs')
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
-  failureReason: verificationFailureReason } = require('./host-verification.cjs');
+  failureReason: verificationFailureReason, grantIdentity } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
@@ -231,6 +231,15 @@ function sandboxGrant(options, scope, ticket, layer) {
   } catch (error) {
     return reject(error.message.replace(/^executor-sandbox: /, ''));
   }
+}
+
+// @security: the verifier grant is pinned before launch; verification applies this object and refuses any change.
+function pinVerificationGrant(options, scope, ticket) {
+  const report = options.warn || ((message) => (options.stderr || process.stderr).write(`${message}\n`));
+  // @contract: the launch resolve of the same dispatch reports dropped entries, so the pin does not repeat them.
+  const warn = (message) => { if (!message.includes('delivery_pipeline.sandbox_grants')) report(message); };
+  const verificationGrant = sandboxGrant({ ...options, warn }, scope, ticket, 'verifier');
+  return verificationGrant ? Object.freeze({ ...ticket, verificationGrant }) : ticket;
 }
 
 function withoutSandboxGrant(launchOptions) {
@@ -716,12 +725,16 @@ function verifyCommit(options, commit) {
   if (crypto.createHash('sha256').update(fs.readFileSync(commit.planPath)).digest('hex') !== commit.planSha256) {
     reject('approved PLAN changed during executor or repair dispatch');
   }
+  const current = sandboxGrant({ ...options, warn: () => {} }, options.scope, commit, 'verifier');
+  if (grantIdentity(current) !== grantIdentity(commit.verificationGrant)) {
+    reject('verification sandbox grant changed after dispatch');
+  }
   return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
     worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
     ticket: commit.ticket, planSha256: commit.planSha256,
     expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
     sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-    treeDigest: options.verificationTreeDigest, grant: sandboxGrant(options, options.scope, commit, 'verifier') });
+    treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
 }
 
 function sealPlanningResearch(input, options, scope) {
@@ -980,7 +993,7 @@ function createClaudeDeliveryHost(options = {}) {
       let deliveredArgs = args;
       let grant = null;
       if (name === 'executors' && Array.isArray(args.tickets) && args.tickets.length === 1) {
-        const commit = executorCommitInput(options, args.tickets[0]);
+        const commit = pinVerificationGrant(options, scope, executorCommitInput(options, args.tickets[0]));
         grant = sandboxGrant(options, scope, commit, 'claude');
         roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: commit.worktree, newAttempt: true });
         prepared.set(args.tickets[0].id, commit);
@@ -1019,7 +1032,8 @@ function createClaudeDeliveryHost(options = {}) {
           const prepared = require('./ci-fix-context.cjs').prepare(selector, options);
           ciCustody = { selector, prepared, role: boundRole };
         }
-        repair = repairPreflight(options, entry);
+        repair = pinVerificationGrant(options, scope, repairPreflight(options, entry));
+        const { verificationGrant } = repair;
         grant = sandboxGrant(options, scope, repair, 'claude');
         committedRepairs.delete(repair.ticket);
         reviewActions.delete(repair.ticket);
@@ -1050,6 +1064,7 @@ function createClaudeDeliveryHost(options = {}) {
               || feedback.changes_requested === true)) {
           reject('default review actions require complete thread-only feedback; broader findings need a trusted host action handler');
         }
+        if (verificationGrant) repair = Object.freeze({ ...repair, verificationGrant });
         repairs.set(repair.ticket, repair);
         reviewFeedbacks.set(repair.ticket, feedback);
         deliveredArgs = { ...args, prs: [{ ...args.prs[0], planDelivery: repair.planDelivery,
