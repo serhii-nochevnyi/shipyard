@@ -259,3 +259,14 @@ mitigation: Group tickets by file, and include mirror, package build and pinned 
 ## Minor
 - `codex plugin list`: a higher limit than 180 s (`scripts/ensure-gsd-plugin.cjs:15`) also delays a real hang. low [C47]
 - Raising a flaky test's timeout hides a real slow barrier. low, assumption
+
+## Unknowns moved here from the open questions (agreed 2026-12-28)
+
+Each is checked by a spike or a read in the ticket that depends on it, before its change is written.
+
+- A replaced worktree `.git` pointer could run code on the host under the writable verifier profile. Mitigation: deny writes to it and test that; block the verifier ticket if it cannot be denied.
+- A host step may read config or evidence from the worktree after verification. Mitigation: trace the readers in both delivery hosts first.
+- Cache writes persisting between commands of one plan. Mitigation: keep them for the run and say so in the README.
+- The causes of the observed `LEASE_EXPIRED` and of the unchecked requirements are inferred. Mitigation: reproduce each before fixing it.
+- A phase over 15 tickets. Mitigation: drop items with no Must first.
+- The acceptance list before each release is run by the agent on the operator's behalf, as for v1.5.0.

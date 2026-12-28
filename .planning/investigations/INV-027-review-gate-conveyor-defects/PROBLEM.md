@@ -44,7 +44,7 @@ Autonomy. Delivery needs no manual git, publish or planning-state repair for any
 
 Security:
 - The redaction shapes and the unprotected launch paths named by the phase 59 reviews are closed.
-- The Codex outbound check judges cloud-managed policy, or the grant is refused where it cannot.
+- The Codex outbound check refuses a grant where it detects cloud-managed policy; where it cannot detect it, it warns, records the fact and the README states the limit.
 - The README states the grant refusals, where raw output is kept and that it is unredacted.
 
 Delivery: two phases ordered by priority, each with its own release.
