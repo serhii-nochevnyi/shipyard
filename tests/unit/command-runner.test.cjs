@@ -760,3 +760,85 @@ test('a sandboxed command cannot read kept output', (t) => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^denied:/);
 });
+
+const mixed = 'a1B2c3D4'.repeat(5);
+const joined = (...parts) => parts.join('');
+
+test('redaction removes URL passwords, forge, provider and cloud key ids and web tokens', () => {
+  const secrets = {
+    url: joined('https://deploy:', 'p4ssw0rd-url', '@host.example/path'),
+    database: joined('postgres://app:', 'db-p4ss@w0rd', '@db.internal:5432/main'),
+    anonymous: joined('redis://:', 'r3dis-pass', '@cache:6379'),
+    ...Object.fromEntries(['p', 'o', 'u', 's', 'r'].map((kind) => [`gh${kind}`, joined('gh', kind, '_', mixed)])),
+    pat: joined('github', '_pat_', mixed, '_', mixed),
+    provider: joined('s', 'k-proj-', mixed),
+    akia: joined('AK', 'IA', 'ABCDEFGH23456789'),
+    asia: joined('AS', 'IA', 'ABCDEFGH23456789'),
+    jwt: joined('ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl'),
+    prefixedJwt: joined('session_', 'ey', 'JhbGciOiJIUzI1NiJ9.', 'eyJzdWIiOiIxIn0.', 'c2lnbmF0dXJl'),
+  };
+  const hidden = ['p4ssw0rd-url', 'db-p4ss', 'w0rd@', 'r3dis-pass', mixed, 'ABCDEFGH23456789', 'c2lnbmF0dXJl', 'eyJzdWIi'];
+  for (const [name, secret] of Object.entries(secrets)) {
+    const out = redact(`before ${secret} after`);
+    assert.match(out, /^before .*\[REDACTED\].* after$/, name);
+    for (const part of hidden) assert.equal(out.includes(part), false, `${name} kept ${part}`);
+  }
+  assert.equal(redact(secrets.database), 'postgres://app:[REDACTED]@db.internal:5432/main');
+});
+
+test('assignments to KEY, SECRET, TOKEN, PASSWORD, PASSWD and CREDENTIAL names lose their value', () => {
+  const value = joined('plain', 'value');
+  for (const name of ['AWS_SECRET_ACCESS_KEY', 'aws_secret_access_key', 'API_KEY', 'APIKEY', 'SSH_KEYS', 'apiKey',
+    'CLIENT_SECRET', 'NPM_TOKEN', 'DB_PASSWORD', 'MYSQL_PASSWD', 'GOOGLE_APPLICATION_CREDENTIALS']) {
+    for (const text of [`${name}=${value}`, `export ${name}="${value} tail"`, `${name} = '${value}'`]) {
+      const out = redact(text);
+      assert.equal(out.includes(value), false, out);
+      assert.match(out, /\[REDACTED\]/, out);
+    }
+  }
+  for (const text of [`AWS_SECRET_ACCESS_KEY: '${value}'`, `"SIGNING_KEY": "${value}"`,
+    `msg="NPM_TOKEN=${value}"`]) {
+    assert.equal(redact(text).includes(value), false, text);
+  }
+});
+
+test('a name with key inside an ordinary word keeps a value without both a letter and a digit in 8 characters', () => {
+  for (const text of ['MONKEY_COUNT=3', 'MONKEY_COUNT=12345678901', 'KEYBOARD_LAYOUT=dvorak', 'turkey=sandwich',
+    'MONKEY_COUNT: 3']) {
+    assert.equal(redact(text), text);
+  }
+  assert.equal(redact(`MONKEY_BUSINESS=${mixed}`), 'MONKEY_BUSINESS=[REDACTED]');
+});
+
+test('ordinary text stays readable', () => {
+  for (const text of ['https://example.com:8443/a/b?q=1#top', 'http://localhost:3000 then mail a@b.example',
+    'git@github.com:acme/app.git', 'test at /w/tests/unit/task-runner-helpers.test.cjs:12:5',
+    'a test named keeps the primary key: unchanged', 'risk-assessment-summary', 'expected a == b',
+    'eyJ is only a prefix', '-----BEGIN CERTIFICATE-----']) {
+    assert.equal(redact(text), text);
+  }
+});
+
+test('a private key block is removed, to the end of the text when it has no end line', () => {
+  const line = (edge, kind) => joined('-----', edge, ' ', kind, 'PRIVATE KEY', '-----');
+  for (const kind of ['', 'RSA ', 'OPENSSH ', 'ENCRYPTED ']) {
+    const whole = `head\n${line('BEGIN', kind)}\nMIIBODY\n${line('END', kind)}\ntail`;
+    assert.equal(redact(whole), 'head\n[REDACTED]\ntail');
+    assert.equal(redact(`head\n${line('BEGIN', kind)}\nMIIBODY\nMIIMORE`), 'head\n[REDACTED]');
+  }
+});
+
+test('a megabyte of adversarial input redacts within 3 seconds', () => {
+  const size = 1024 * 1024;
+  const fill = (unit) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const inputs = ['a.', 'a', 'eyJ', 'eyJ.', '://', 'key', 'KEY_', 'token ', 'sk-', 'ghp_', 'AKIA', '-----BEGIN ',
+    'A KEY="', 'password=', 'Bearer '].map(fill);
+  inputs.push(`://a:${fill('b')}`, `://a:${fill('@')}`, `token${fill(' ')}`, `KEY=${fill(' ')}`,
+    `-----BEGIN PRIVATE KEY-----${fill('-----END ')}`, `-----BEGIN ${fill('A ')}`);
+  for (const input of inputs) {
+    const started = process.hrtime.bigint();
+    redact(input);
+    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(elapsed < 3000, `${JSON.stringify(input.slice(0, 24))} took ${elapsed}ms`);
+  }
+});

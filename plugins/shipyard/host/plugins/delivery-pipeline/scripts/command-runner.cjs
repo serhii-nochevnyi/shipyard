@@ -27,11 +27,45 @@ function tail(value, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   return text.length > limit ? `…${text.slice(-limit)}` : text;
 }
 
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----|$)/g;
+const URL_PASSWORD = /(:\/\/[^\s/?#:@"]*:)[^\s/?#"]+@/g;
+const ASSIGNMENT = /(?<![\w.-])(?=[\w.-]*?(?:key|secret|token|passw(?:or)?d|credential))([\w.-]+)(["']?[ \t]*=(?![=>])[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"']+)/gi;
+const ENV_FIELD = /(?<![\w.-])(?=[A-Z0-9_]*?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL))([A-Z][A-Z0-9_]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const FORGE_TOKEN = /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6,}/g;
+const PROVIDER_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}/g;
+const CLOUD_KEY_ID = /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g;
+const DOTTED_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
+
+// @security: a name holding "key" only inside a word hides values of 8 or more characters with letters and digits.
+function redactAssignment(match, name, separator, value) {
+  const segments = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').split(/[_.-]+/);
+  const named = /secret|token|passw(?:or)?d|credential/i.test(name)
+    || segments.some((part) => /^(?:api|access|secret|private|auth|client|signing|encryption)?keys?\d*$/i.test(part));
+  const quote = /^["']/.test(value) ? value[0] : '';
+  const bare = value.slice(quote.length, quote && value.endsWith(quote) ? -1 : undefined);
+  if (!named && !(bare.length >= 8 && /[A-Za-z]/.test(bare) && /\d/.test(bare))) return match;
+  return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+function redactWebToken(run) {
+  const start = run.indexOf('eyJ');
+  return start >= 0 && /^eyJ[^.]*\.[^.]*\./.test(run.slice(start)) ? `${run.slice(0, start)}[REDACTED]` : run;
+}
+
+// @security: every pattern here must stay linear on large untrusted text.
 function redact(value) {
   return String(value || '')
+    .replace(PRIVATE_KEY_BLOCK, '[REDACTED]')
     .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
     .replace(/((?:--?|["']?)(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[=:]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]')
-    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]');
+    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]')
+    .replace(URL_PASSWORD, '$1[REDACTED]@')
+    .replace(ASSIGNMENT, redactAssignment)
+    .replace(ENV_FIELD, redactAssignment)
+    .replace(FORGE_TOKEN, '[REDACTED]')
+    .replace(PROVIDER_KEY, '[REDACTED]')
+    .replace(CLOUD_KEY_ID, '[REDACTED]')
+    .replace(DOTTED_RUN, redactWebToken);
 }
 
 function displayCommand(file, args = []) {

@@ -705,3 +705,81 @@ test('the reader returns null for a missing, altered, open or malformed entry', 
   assert.equal(readKept(digest), null);
   for (const value of ['../' + digest, '', undefined]) assert.equal(readKept(value), null);
 });
+
+const excerptOf = (ran) => require('../../plugins/delivery-pipeline/scripts/host-verification.cjs')
+  .failureExcerpt(ran.stateRoot, ran.failure.evidence_digest);
+const fakeToken = () => ['gh', 'p_', 'a1B2c3D4'.repeat(5)].join('');
+
+test('a failure with output on one stream only yields an excerpt from kept files of the real writer', (t) => {
+  const { attempt } = keptFixture(t);
+  const out = attempt({ name: 'out', result: failing('only-out\n') });
+  const err = attempt({ name: 'err', result: failing('', 'only-err\n') });
+  assert.equal(fs.readdirSync(storeOf()).length, 2);
+  assert.equal(excerptOf(out), 'only-out');
+  assert.equal(excerptOf(err), 'only-err');
+});
+
+test('the excerpt redacts before it cuts, so a secret across the 2048 byte cut is not partly visible', (t) => {
+  const { attempt } = keptFixture(t);
+  const secret = fakeToken();
+  for (const after of [2030, 2040, 2047]) {
+    const ran = attempt({ name: `cut-${after}`, result: failing(`${'h'.repeat(100)} ${secret} ${'z'.repeat(after)}`) });
+    const excerpt = excerptOf(ran);
+    assert.ok(Buffer.byteLength(excerpt) <= 2048);
+    assert.doesNotMatch(excerpt, /a1B2|c3D4|ghp_/);
+    assert.ok(excerpt.endsWith('z'.repeat(after)));
+  }
+});
+
+test('the excerpt is at most 2048 bytes of whole characters and keeps the end of each stream', (t) => {
+  const { attempt } = keptFixture(t);
+  for (const lead of [0, 1, 2]) {
+    const text = 'a'.repeat(lead) + '\u20ac'.repeat(3000);
+    const ran = attempt({ name: `wide-${lead}`, result: failing(`${text}out-end`, `${text}err-end`) });
+    const excerpt = excerptOf(ran);
+    assert.ok(Buffer.byteLength(excerpt) <= 2048 && Buffer.byteLength(excerpt) > 2040);
+    assert.doesNotMatch(excerpt, /\ufffd/);
+    assert.match(excerpt, /out-end\n\u20ac+err-end$/);
+  }
+  const uneven = excerptOf(attempt({ name: 'uneven', result: failing('short-out', 'e'.repeat(5000)) }));
+  assert.equal(uneven, `short-out\n${'e'.repeat(2048 - 'short-out\n'.length)}`);
+});
+
+test('a missing or altered file for a stream that had output, or two empty streams, yield null', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const ran = attempt({ result: failing('has-out', 'has-err') });
+  assert.equal(excerptOf(ran), 'has-out\nhas-err');
+  const file = path.join(storeOf(), digestOf('has-err'));
+  fs.writeFileSync(file, 'altered');
+  assert.equal(excerptOf(ran), null);
+  fs.unlinkSync(file);
+  assert.equal(excerptOf(ran), null);
+  assert.equal(excerptOf(attempt({ name: 'silent', result: failing('') })), null);
+  const { failureExcerpt } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+  for (const [state, digest] of [[path.join(root, 'absent'), ran.failure.evidence_digest],
+    [ran.stateRoot, 'f'.repeat(64)], [ran.stateRoot, '../x'], [undefined, undefined]]) {
+    assert.equal(failureExcerpt(state, digest), null);
+  }
+});
+
+test('the excerpt comes from the one shared store for any state root and writes nothing under it', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const first = attempt({ name: 'a', stateRoot: path.join(root, 'claude', 'state'), result: failing('from-a') });
+  const second = attempt({ name: 'b', stateRoot: path.join(root, 'codex', 'state'), result: failing('from-b') });
+  assert.equal(excerptOf(first), 'from-a');
+  assert.equal(excerptOf(second), 'from-b');
+  for (const ran of [first, second]) {
+    assert.deepEqual(fs.readdirSync(path.join(ran.stateRoot, 'verification')).sort(),
+      [`${ran.failure.evidence_digest}.json`, 'hmac.key'].sort());
+    assert.deepEqual(fs.readdirSync(ran.stateRoot), ['verification']);
+  }
+});
+
+test('the excerpt is no part of the failure context, retry reason or record', (t) => {
+  const { attempt } = keptFixture(t);
+  const ran = attempt({ result: failing('private-marker') });
+  const { failureContext, failureReason } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
+  assert.equal(excerptOf(ran), 'private-marker');
+  assert.doesNotMatch(ran.bytes + JSON.stringify(failureContext(ran.failure, assert.fail)) + failureReason(ran.failure),
+    /private-marker/);
+});
