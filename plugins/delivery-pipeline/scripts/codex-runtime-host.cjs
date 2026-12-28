@@ -1316,15 +1316,15 @@ function managedTables(requirements) {
   if (!object(network)) return [null];
   const listed = (entries) => Object.fromEntries((entries ?? []).map((entry) => [entry, 'allow']));
   return [
-    { domains: network.domains, unix_sockets: network.unixSockets,
+    { domains: network.domains, unix_sockets: network.unixSockets, allow_local_binding: network.allowLocalBinding,
       dangerously_allow_all_unix_sockets: network.dangerouslyAllowAllUnixSockets,
       dangerously_allow_non_loopback_proxy: network.dangerouslyAllowNonLoopbackProxy },
     { domains: listed(network.allowedDomains), unix_sockets: listed(network.allowUnixSockets) },
   ];
 }
 
-// @security: any domain, dangerous flag or foreign socket that another configuration layer adds refuses the launch.
-function settingsRefusal(result, socketPaths) {
+// @security: a domain, dangerous flag, foreign socket or ungranted local binding from any layer refuses the launch.
+function settingsRefusal(result, { socketPaths, loopback }) {
   const config = result?.config;
   if (!object(config)) return 'the effective settings are unreadable';
   if (config.default_permissions !== PERMISSION_PROFILE) return 'another default permission profile is effective';
@@ -1350,6 +1350,7 @@ function settingsRefusal(result, socketPaths) {
     const dangerous = Object.keys(table).find((key) => key.startsWith('dangerously_allow_')
       && (table[key] ?? false) !== false);
     if (dangerous) return dangerous + ' is set';
+    if (!loopback && (table.allow_local_binding ?? false) !== false) return 'local binding the grant does not name is allowed';
     const sockets = map(table.unix_sockets);
     if (!sockets || sockets.some(([entry, access]) => access !== 'deny' && !socketPaths.includes(entry))) {
       return 'a unix socket the grant does not name is allowed';
@@ -1358,7 +1359,7 @@ function settingsRefusal(result, socketPaths) {
   return null;
 }
 
-async function verifyOutboundDenied({ checks, executable, args, cwd, env, socketPaths, root }) {
+async function verifyOutboundDenied({ checks, executable, args, cwd, env, socketPaths, loopback, root }) {
   const configArgs = args.flatMap((value, index) => (value === '--config' ? [value, args[index + 1]] : []));
   let home;
   let reason;
@@ -1373,7 +1374,7 @@ async function verifyOutboundDenied({ checks, executable, args, cwd, env, socket
       const proxy = probeOutcome(await checks.proxy(request()), 'proxy');
       if (proxy !== 'refused' && proxy !== 'none') reason = 'the proxy request was not explicitly refused (' + proxy + ')';
     }
-    if (!reason) reason = settingsRefusal(await checks.settings(request()), socketPaths);
+    if (!reason) reason = settingsRefusal(await checks.settings(request()), { socketPaths, loopback });
   } catch (error) {
     reason = 'the check could not run: ' + error.message;
   } finally {
@@ -1465,6 +1466,9 @@ function createCodexCliLauncher(options = {}) {
     const env = { ...launchEnvironment(installedHost, { ...process.env, ...environment }), SHIPYARD_ROLE_CHILD: '1' };
     const grant = launchOptions.sandboxGrant && sandbox === 'workspace-write'
       && (options.platform || process.platform) === 'darwin' ? sandboxGrant(launchOptions.sandboxGrant) : null;
+    const approveForMe = options.approveForMe === true || launchOptions.approve_for_me === true;
+    // @security: automatic review could approve network access that the proxy blocked.
+    if (grant && approveForMe) fail('INVALID_INPUT', 'a sandbox grant cannot be combined with automatic approval');
     const task = agent ? writeTaskFile(taskDir, scope, launchOptions.dispatch_id, launchPrompt(prompt)) : null;
     let runTemp = null;
     try {
@@ -1523,12 +1527,12 @@ function createCodexCliLauncher(options = {}) {
       args.push('--config', 'agents.' + agent.role + '.config_file=' + JSON.stringify(agent.file));
     }
     if (options.ephemeral === true) args.push('--ephemeral');
-    if (options.approveForMe === true || launchOptions.approve_for_me === true) args.push('--approve-for-me');
+    if (approveForMe) args.push('--approve-for-me');
     args.push('-');
     if (grant) {
       try {
         await verifyOutboundDenied({ checks: outboundChecks, executable, args, cwd: scope.worktree, env,
-          socketPaths: access.socketPaths, root: options.runTempRoot });
+          socketPaths: access.socketPaths, loopback: access.loopback, root: options.runTempRoot });
       } catch (error) {
         nativeSpawnFailures.set(error, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
         throw error;
