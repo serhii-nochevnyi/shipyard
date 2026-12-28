@@ -1,6 +1,6 @@
 # ADR-042 — criterion-gate-and-unattended-delivery
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-28
 - **Decision owner:** repository operator
 - **Scope:** per-criterion verdicts in phase code review, verifier write access, run-stopping delivery defects and the secret-handling gaps deferred after phase 59
