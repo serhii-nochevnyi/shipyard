@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createVerificationRunner, createHostProfileRunner } = require('./command-runner.cjs');
+const commandRunner = require('./command-runner.cjs');
 const { scopedTree } = require('./delivery-commit-finalizer.cjs');
 
 const MAX_OUTPUT = 1024 * 1024;
@@ -223,11 +223,12 @@ function toolScratchPaths(worktree) {
   return scratch;
 }
 
-function defaultSandboxRunner(worktree, stateRoot, program) {
+function defaultSandboxRunner(worktree, stateRoot, program, grant) {
   const commonDir = execFileSync('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
     { encoding: 'utf8', timeout: 10000 }).trim();
-  return createVerificationRunner({ readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
-    scratchPaths: toolScratchPaths(worktree),
+  return commandRunner.createVerificationRunner({
+    readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
+    grant, worktree, scratchPaths: toolScratchPaths(worktree),
     deniedPaths: [stateRoot, path.join(os.homedir(), '.gnupg'), path.join(os.homedir(), '.ssh'),
       ...(process.env.GNUPGHOME ? [process.env.GNUPGHOME] : []),
       ...(process.env.SSH_AUTH_SOCK ? [process.env.SSH_AUTH_SOCK] : [])],
@@ -259,9 +260,9 @@ function run(admitted, options = {}) {
       const spec = { id: 'plan-' + (results.length + 1), executable: executable(command.argv[0], worktree),
         argv: command.argv.slice(1), cwd: worktree, timeoutMs: command.timeout_ms, maxOutputBytes: MAX_OUTPUT };
       const runner = command.profile === 'host'
-        ? options.hostRunner || createHostProfileRunner({ timeoutMs: command.timeout_ms, maxOutput: MAX_OUTPUT,
+        ? options.hostRunner || commandRunner.createHostProfileRunner({ timeoutMs: command.timeout_ms, maxOutput: MAX_OUTPUT,
           envAllowList: ['PATH', 'LANG', 'LC_ALL'] })
-        : options.sandboxRunner || defaultSandboxRunner(worktree, options.stateRoot, spec.executable);
+        : options.sandboxRunner || defaultSandboxRunner(worktree, options.stateRoot, spec.executable, options.grant);
       result = runner.run(spec);
     } catch (error) {
       result = { status: null, signal: null, timed_out: false, error_code: error.code || 'RUNNER_FAILED',
@@ -340,12 +341,12 @@ function readEvidence(file, digest) {
 }
 
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
-  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest }) {
+  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant }) {
   const commands = planCommands(planText);
   const admitted = !commands.length && !Array.isArray(allowList)
     ? { commands: [], not_allowed: [], configured: false } : admit(commands, allowList);
   const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified, caseOnlyRenames,
-    sandboxRunner, hostRunner, treeDigest });
+    sandboxRunner, hostRunner, treeDigest, grant });
   const sealed = evidence(results, { stateRoot, ticket, plan_sha256: planSha256,
     configured: admitted.configured });
   if (admitted.configured && (!results.length || sealed.outcome !== 'passed')) {

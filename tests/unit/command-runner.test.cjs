@@ -466,3 +466,236 @@ test('package-manager preparation refuses worktree manifest symlinks and FIFOs w
     assert.equal(direct.error, undefined);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+const { darwinProfile, linuxArguments } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+const profileInput = Object.freeze({ writable: '/t/run', denied: ['/s'], readOnly: ['/w'], temporary: '/t',
+  scratch: ['/w/node_modules/.vite-temp'] });
+const profileHead = [
+  '(version 1)',
+  '(deny default)',
+  '(allow process-exec process-fork signal sysctl-read mach-lookup ipc-posix-shm iokit-open)',
+  '(allow file-read*)',
+  '(allow file-write* (subpath "/t/run") (subpath "/t") (subpath "/private/tmp") (subpath "/tmp") (literal "/dev/null"))',
+  '(deny file-write* (subpath "/w"))',
+  '(allow file-write* (subpath "/w/node_modules/.vite-temp"))',
+];
+const profileTail = [
+  '(deny file-read* file-write* (subpath "/s"))',
+  '(allow file-ioctl (literal "/dev/null"))',
+  '',
+];
+const profileText = (...granted) => [...profileHead, ...granted, ...profileTail].join('\n');
+const loopbackRules = [
+  '(allow network-bind (local ip "localhost:*"))',
+  '(allow network-inbound (local ip "localhost:*"))',
+  '(allow network-outbound (remote ip "localhost:*"))',
+];
+const socketRules = [
+  '(allow network-bind (local unix-socket (subpath "/w")) (local unix-socket (subpath "/t/run")))',
+  '(allow network-inbound (local unix-socket (subpath "/w")) (local unix-socket (subpath "/t/run")))',
+  '(allow network-outbound (remote unix-socket (subpath "/w")) (remote unix-socket (subpath "/t/run")))',
+  '(allow file-write-create file-write-unlink (require-all (subpath "/w") (vnode-type SOCKET)))',
+];
+
+function grantOf(fields = {}) {
+  return Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: false, unixSockets: false, ...fields });
+}
+
+function linuxFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-grant-args-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [work, writable, first, second] = ['w', 'run', 'cache-a', 'cache-b'].map((name) => {
+    const directory = path.join(root, name);
+    fs.mkdirSync(directory);
+    return directory;
+  });
+  const input = { readOnly: [work], writable, denied: [], cwd: work, env: { PATH: '/bin', TMPDIR: writable } };
+  const system = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc'].filter((entry) => fs.existsSync(entry));
+  const bind = (entry) => ['--ro-bind', entry, entry];
+  const expected = (...caches) => ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+    ...[...system, work, ...caches].flatMap(bind), '--dev', '/dev', '--proc', '/proc', '--bind', writable, writable,
+    '--setenv', 'PATH', '/bin', '--setenv', 'TMPDIR', writable, '--chdir', work, '--'];
+  return { input, expected, first, second };
+}
+
+test('without a grant the macOS profile and the Linux arguments keep their exact text', (t) => {
+  const linux = linuxFixture(t);
+  for (const extra of [{}, { grant: null, worktree: '/w' }]) {
+    assert.equal(darwinProfile({ ...profileInput, ...extra }), profileText());
+    assert.deepEqual(linuxArguments({ ...linux.input, ...extra }), linux.expected());
+  }
+});
+
+test('a full grant adds localhost and socket rules on macOS and read-only cache mounts on Linux', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ cacheRead: [linux.first, linux.second], loopback: true, unixSockets: true });
+  assert.equal(darwinProfile({ ...profileInput, grant, worktree: '/w' }), profileText(...loopbackRules, ...socketRules));
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected(linux.first, linux.second));
+});
+
+test('a cache-only grant leaves the macOS profile unchanged and adds only Linux mounts', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ cacheRead: [linux.first] });
+  assert.equal(darwinProfile({ ...profileInput, grant, worktree: '/w' }), profileText());
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected(linux.first));
+});
+
+test('a loopback-only grant adds only localhost rules on macOS and nothing on Linux', (t) => {
+  const linux = linuxFixture(t);
+  const grant = grantOf({ loopback: true });
+  const profile = darwinProfile({ ...profileInput, grant, worktree: '/w' });
+  assert.equal(profile, profileText(...loopbackRules));
+  assert.doesNotMatch(profile, /unix-socket|vnode-type/);
+  assert.deepEqual(linuxArguments({ ...linux.input, grant }), linux.expected());
+});
+
+function fakeBackendFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-grant-run-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const [work, tempRoot, runTempRoot] = ['w', 'tmp', 'rt'].map((name) => {
+    const directory = path.join(root, name);
+    fs.mkdirSync(directory);
+    return directory;
+  });
+  const backend = (body) => {
+    const file = path.join(root, 'fake-sandbox.cjs');
+    fs.writeFileSync(file, `#!${process.execPath}\n${body}\n`, { mode: 0o755 });
+    return { kind: 'sandbox-exec', path: file, digest: 'x' };
+  };
+  const options = { probe: false, readOnlyPaths: [work], worktree: work, tempRoot, runTempRoot };
+  const spec = (argv) => ({ id: 'grant', executable: process.execPath, argv, cwd: work,
+    timeoutMs: 20_000, maxOutputBytes: 65_536 });
+  return { work, tempRoot, runTempRoot, backend, options, spec };
+}
+
+test('grant cache variables reach a command started through a wrapper', (t) => {
+  const fixture = fakeBackendFixture(t);
+  const backend = fixture.backend([
+    "const { status } = require('node:child_process').spawnSync(process.argv[4], process.argv.slice(5), { stdio: 'inherit' });",
+    'process.exit(status ?? 1);',
+  ].join('\n'));
+  const print = 'process.stdout.write(JSON.stringify([process.env.COREPACK_HOME ?? null, process.env.npm_config_cache ?? null]))';
+  const wrapper = `require('node:child_process').execFileSync(process.execPath, ['-e', ${JSON.stringify(print)}], { stdio: 'inherit' })`;
+  const read = (grant) => {
+    const result = createVerificationRunner({ ...fixture.options, backend, grant }).run(fixture.spec(['-e', wrapper]));
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(read(grantOf({ cacheRead: ['/c/corepack'], cacheEnv: { COREPACK_HOME: '/c/corepack', npm_config_cache: '/c/npm' } })),
+    ['/c/corepack', '/c/npm']);
+  assert.deepEqual(read(null), [null, null]);
+});
+
+test('only a socket grant moves the one run directory under the run-temp root', (t) => {
+  const fixture = fakeBackendFixture(t);
+  const backend = fixture.backend([
+    "const fs = require('node:fs');",
+    'process.stdout.write(JSON.stringify({ profile: process.argv[3], tmpdir: process.env.TMPDIR, home: process.env.HOME,',
+    `  moved: fs.readdirSync(${JSON.stringify(fixture.runTempRoot)}), kept: fs.readdirSync(${JSON.stringify(fixture.tempRoot)}) }));`,
+  ].join('\n'));
+  const observe = (grant) => {
+    const result = createVerificationRunner({ ...fixture.options, backend, grant }).run(fixture.spec(['-e', '']));
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readdirSync(fixture.runTempRoot), []);
+    assert.deepEqual(fs.readdirSync(fixture.tempRoot), []);
+    return JSON.parse(result.stdout);
+  };
+  const granted = observe(grantOf({ unixSockets: true }));
+  assert.equal(path.dirname(granted.tmpdir), fixture.runTempRoot);
+  assert.equal(granted.home, granted.tmpdir);
+  assert.deepEqual(granted.moved, [path.basename(granted.tmpdir)]);
+  assert.deepEqual(granted.kept, []);
+  for (const directory of [fixture.work, granted.tmpdir]) {
+    assert.ok(granted.profile.includes(`(local unix-socket (subpath ${JSON.stringify(directory)}))`), granted.profile);
+  }
+  for (const grant of [null, grantOf({ loopback: true })]) {
+    const plain = observe(grant);
+    assert.equal(path.dirname(plain.tmpdir), fixture.tempRoot);
+    assert.deepEqual(plain.moved, []);
+    assert.deepEqual(plain.kept, [path.basename(plain.tmpdir)]);
+  }
+});
+
+const GRANT_PROBE = `
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+const out = {};
+const attempt = (action) => { try { return action(); } catch (error) { return 'denied:' + error.code; } };
+out.cache = attempt(() => fs.readFileSync(process.argv[2], 'utf8'));
+out.write = attempt(() => { fs.writeFileSync('escaped.txt', 'x'); return 'written'; });
+const local = (address) => new Promise((resolve) => {
+  const server = net.createServer((socket) => socket.end());
+  server.on('error', (error) => resolve('denied:' + error.code));
+  server.listen(address, () => {
+    const client = net.connect(typeof address === 'string' ? address : { host: address.host, port: server.address().port });
+    const finish = (value) => { client.destroy(); server.close(() => resolve(value)); };
+    client.on('connect', () => finish('connected'));
+    client.on('error', (error) => finish('denied:' + error.code));
+  });
+});
+const outbound = () => new Promise((resolve) => {
+  const socket = net.connect({ host: '1.1.1.1', port: 80 });
+  const finish = (value) => { socket.destroy(); resolve(value); };
+  socket.on('connect', () => finish('connected'));
+  socket.on('error', (error) => finish('denied:' + error.code));
+  setTimeout(() => finish('denied:timeout'), 3000);
+});
+(async () => {
+  out.loopback = await local({ host: '127.0.0.1', port: 0 });
+  out.outbound = await outbound();
+  if (process.platform === 'darwin') {
+    out.worktreeSocket = await local('w.sock');
+    out.runSocket = await local(path.join(process.env.TMPDIR, 'r.sock'));
+    out.outsideSocket = await local('../outside/o.sock');
+  }
+  process.stdout.write(JSON.stringify(out), () => process.exit(0));
+})();
+`;
+
+test('real OS sandbox opens a granted cache, loopback and sockets and nothing else', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-grant-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'w');
+  const cache = path.join(root, 'home', '.npm', '_cacache');
+  for (const directory of [worktree, cache, path.join(root, 'outside')]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'entry'), 'cached');
+  fs.writeFileSync(path.join(worktree, 'probe.cjs'), GRANT_PROBE);
+  const base = { readOnlyPaths: [worktree, path.dirname(process.execPath)], tempRoot: root, worktree };
+  const available = usableRunner(base);
+  if (available.unavailable) {
+    t.skip(`no usable OS sandbox on this host (${available.unavailable}); CI must set SHIPYARD_REQUIRE_OS_SANDBOX=1`);
+    return;
+  }
+  const mac = process.platform === 'darwin';
+  const observe = (grant) => {
+    const result = createVerificationRunner({ ...base, grant }).run({ id: 'grant', executable: process.execPath,
+      argv: [path.join(worktree, 'probe.cjs'), path.join(cache, 'entry')], cwd: worktree,
+      timeoutMs: 20_000, maxOutputBytes: 8192 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(path.join(worktree, 'escaped.txt')), false);
+    return JSON.parse(result.stdout);
+  };
+  const cached = { cacheRead: [cache], cacheEnv: { npm_config_cache: path.dirname(cache) } };
+  const full = observe(grantOf({ ...cached, loopback: true, unixSockets: mac }));
+  assert.equal(full.cache, 'cached');
+  assert.equal(full.loopback, 'connected');
+  assert.match(full.outbound, /^denied:/);
+  assert.match(full.write, /^denied:/);
+  if (!mac) {
+    assert.match(observe(null).cache, /^denied:/);
+    return;
+  }
+  assert.equal(full.worktreeSocket, 'connected');
+  assert.equal(full.runSocket, 'connected');
+  assert.match(full.outsideSocket, /^denied:/);
+  const cacheOnly = observe(grantOf(cached));
+  const loopbackOnly = observe(grantOf({ loopback: true }));
+  assert.match(cacheOnly.loopback, /^denied:/);
+  assert.equal(loopbackOnly.loopback, 'connected');
+  for (const out of [cacheOnly, loopbackOnly]) {
+    assert.match(out.worktreeSocket, /^denied:/);
+    assert.match(out.runSocket, /^denied:/);
+  }
+});

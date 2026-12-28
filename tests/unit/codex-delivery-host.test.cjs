@@ -35,6 +35,7 @@ const {
   readRequestFile,
   requestValue,
   receivesSandboxGrant,
+  collectVerificationEvidence,
   completeRepairFeedback,
   repairCommentEvolution,
   shareRepairTransitions,
@@ -851,6 +852,78 @@ for (const [role, mutation] of [['ci-fix', 'ci-sandbox-grant'], ['review-fix', u
     assert.ok(evidence.write_paths.includes(probe.launches[0].env.TMPDIR));
   });
 }
+
+const commandRunner = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+async function verifierGrants(action) {
+  const original = commandRunner.createVerificationRunner;
+  const grants = [];
+  commandRunner.createVerificationRunner = (options) => {
+    grants.push(options.grant ?? null);
+    return { run: () => ({ status: 0, stdout: '', stderr: '' }) };
+  };
+  try { await action(); } finally { commandRunner.createVerificationRunner = original; }
+  return grants;
+}
+
+function preparedVerification(f, repo = null) {
+  const planText = '## Verification commands\n- `node check.cjs`';
+  return {
+    graphFile: path.join(f.graphDir, 'tickets.json'), repo, stateRoot: path.join(f.project, 'verification-state'),
+    verificationAllowList: null, verificationAssignment: true,
+    plan: { text: planText, sha256: crypto.createHash('sha256').update(planText).digest('hex') },
+    commit: { worktree: f.root, ticket: 'T-38-04', expectedHead: git(f.root, 'rev-parse', 'HEAD'),
+      files_modified: ['src/owned.txt'] },
+  };
+}
+
+const verifierGrant = (probe, fields = {}) => ({
+  repo: 'acme/widgets', cacheRead: [probe.cache], cacheEnv: { npm_config_cache: path.dirname(probe.cache) },
+  loopback: true, unixSockets: true, ...fields,
+});
+
+const verifyPrepared = (f, probe, repo) => verifierGrants(() => collectVerificationEvidence(
+  preparedVerification(f, repo), { spec: { commands: [] } }, { ...probe.options, scopedTree: () => ({ tree: 'stable' }) }));
+
+test('verification grant: a native ticket gets the grant of its origin repository', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+  const probe = grantProbe(f);
+  assert.deepEqual(await verifyPrepared(f, probe), [verifierGrant(probe)]);
+  assert.deepEqual(probe.warnings, []);
+}));
+
+test('verification grant: a ticket repo value names the granted repository', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'other/repo', FULL_GRANT);
+  const probe = grantProbe(f);
+  assert.deepEqual(await verifyPrepared(f, probe, 'other/repo'), [verifierGrant(probe, { repo: 'other/repo' })]);
+}));
+
+test('verification grant: a repository without an entry gets no grant', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'other/repo', FULL_GRANT);
+  const probe = grantProbe(f);
+  assert.deepEqual(await verifyPrepared(f, probe), [null]);
+  assert.deepEqual(probe.warnings, []);
+}));
+
+test('verification grant: Linux keeps cache reads and loopback and warns once about sockets', () =>
+  withGrantDelivery(async (f) => {
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f, 'linux');
+    assert.deepEqual(await verifyPrepared(f, probe), [verifierGrant(probe, { unixSockets: false })]);
+    assert.equal(probe.warnings.length, 1, probe.warnings.join('\n'));
+    assert.match(probe.warnings[0],
+      /acme\/widgets: layer verifier is not granted unix_sockets on linux: Linux has no socket grant/);
+  }));
+
+test('verification grant: the executor delivery flow verifies with the grant', () => withGrantDelivery(async (f) => {
+  approvedPlan(f, ['node check.cjs']);
+  writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+  const probe = grantProbe(f);
+  const grants = await verifierGrants(() => assert.rejects(() => delivery(f, { ...probe.options, verification: undefined,
+    verificationRunner: undefined, finalizeCommit() { throw new Error('stop after evidence'); },
+  }).run({ role: 'executor', context: { prompt: 'Implement.' } }), /stop after evidence/));
+  assert.deepEqual(grants, [verifierGrant(probe)]);
+}));
 
 suite('codex-delivery-host — scoped production dispatch');
 

@@ -2074,6 +2074,94 @@ test('sandbox grant: the executor verification retry keeps the grant', () => wit
   assert.deepEqual(seen.map((options) => options.sandboxGrant && options.sandboxGrant.repo), ['acme/app', 'acme/app']);
 }));
 
+const commandRunner = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+const realVerificationRunner = commandRunner.createVerificationRunner;
+const capturedGrants = new Map();
+commandRunner.createVerificationRunner = (options) => {
+  const grants = capturedGrants.get(options.worktree);
+  if (!grants) return realVerificationRunner(options);
+  grants.push(options.grant ?? null);
+  return { run: () => ({ status: 0, stdout: '', stderr: '' }) };
+};
+
+async function verificationGrant(fixture, run) {
+  const grants = [];
+  let outcome;
+  capturedGrants.set(fixture.worktree, grants);
+  try { outcome = JSON.stringify(await run(fixture)); }
+  finally { capturedGrants.delete(fixture.worktree); }
+  assert.equal(grants.length, 1, outcome);
+  return grants[0];
+}
+
+const verifierGrant = (directories, fields = {}) => ({
+  repo: 'acme/app', cacheRead: [directories.cacache, directories.corepack],
+  cacheEnv: { COREPACK_HOME: directories.corepack, npm_config_cache: directories.npm },
+  loopback: true, unixSockets: true, ...fields,
+});
+
+function verifiedExecutorFixture(options) {
+  const evidence = new WeakMap();
+  const fixture = grantFixture({ ...options, runtimeHost: (base, scope) => ({
+    ...base.runtimeHost,
+    scope,
+    async agent(_prompt, launchOptions) {
+      fs.writeFileSync(path.join(base.worktree, '.shipyard-pr-body.md'), 'Ticket: T-38-03\n\nGranted verification.\n');
+      fs.writeFileSync(path.join(base.worktree, '.shipyard-evidence.md'), 'Host verification is sealed.\n');
+      fs.writeFileSync(path.join(base.worktree, 'src', 'owned.txt'), 'granted\n');
+      const result = { id: 'T-38-03', status: 'committed', summary: 'granted', blocking_count: 0 };
+      evidence.set(result, transcriptEvidence({
+        launch_id: `grant-verification-${crypto.randomUUID()}`,
+        applied_model: launchOptions.model, applied_effort: launchOptions.effort,
+        observed_model: launchOptions.model, observed_effort: launchOptions.effort,
+      }));
+      return result;
+    },
+    applicationEvidence: ({ result }) => evidence.get(result),
+  }) });
+  fs.writeFileSync(fixture.planPath, '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n');
+  return fixture;
+}
+
+test('sandbox grant: executor verification of a native ticket gets the origin repository grant', () => withFixtures(async (track) => {
+  const fixture = track(verifiedExecutorFixture());
+  assert.deepEqual(await verificationGrant(fixture, GRANT_RUNS.executors), verifierGrant(fixture));
+  assert.deepEqual(fixture.warnings, []);
+}));
+
+test('sandbox grant: executor verification of another repository gets no grant', () => withFixtures(async (track) => {
+  const fixture = track(verifiedExecutorFixture({ grants: { 'acme/other': GRANT } }));
+  assert.equal(await verificationGrant(fixture, GRANT_RUNS.executors), null);
+  assert.deepEqual(fixture.warnings, []);
+}));
+
+test('sandbox grant: Linux executor verification gets cache reads and loopback with one socket warning', () => withFixtures(async (track) => {
+  const fixture = track(verifiedExecutorFixture({ platform: 'linux' }));
+  assert.deepEqual(await verificationGrant(fixture, GRANT_RUNS.executors), verifierGrant(fixture, { unixSockets: false }));
+  const warnings = fixture.warnings.filter((message) => message.includes('layer verifier'));
+  assert.equal(warnings.length, 1, fixture.warnings.join('\n'));
+  assert.match(warnings[0], /acme\/app: layer verifier is not granted unix_sockets on linux: Linux has no socket grant/);
+}));
+
+for (const [label, slug, granted] of [['the opted-in', 'acme/app', true], ['another', 'acme/other', false]]) {
+  test(`sandbox grant: repair verification with an entry for ${label} repository`, () => withFixtures(async (track) => {
+    const side = track({ root: fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-claude-grant-home-'))) });
+    const directories = grantDirectories(side.root);
+    const fixture = track(repairFixture({ status: 'fixed', changeCode: true, hostOptions: {
+      platform: 'darwin', home: directories.home, warn: () => {}, verificationAllowList: null,
+      verificationTreeDigest: () => 'same', signingFingerprint: () => 'A'.repeat(40),
+      finalizeCommit: (input) => ({ commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest }),
+      publishRepair: () => ({ pushed: true }),
+    } }));
+    git(fixture.worktree, 'remote', 'add', 'origin', 'git@github.com:acme/app.git');
+    writeProjectConfig(fixture.root, { [slug]: GRANT });
+    fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n');
+    fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+    assert.deepEqual(await verificationGrant(fixture, (f) => f.host.run('fix-round', f.args)),
+      granted ? verifierGrant(directories) : null);
+  }));
+}
+
 test('verification failure reason safely handles an absent command', () => {
   assert.match(verificationFailureReason({ command: null, summary: 'no command matched' }),
     /no allow-listed verification command matched/);

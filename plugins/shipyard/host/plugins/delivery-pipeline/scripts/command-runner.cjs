@@ -370,7 +370,23 @@ function sbplString(value) {
   return JSON.stringify(value);
 }
 
-function darwinProfile({ writable, denied, readOnly, temporary, scratch = [] }) {
+// @security: in the worktree a socket grant creates and unlinks socket vnodes only, never another file type.
+function darwinGrantRules(grant, worktree, writable) {
+  const rules = [];
+  if (grant?.loopback) {
+    rules.push('(allow network-bind (local ip "localhost:*"))', '(allow network-inbound (local ip "localhost:*"))',
+      '(allow network-outbound (remote ip "localhost:*"))');
+  }
+  if (grant?.unixSockets) {
+    const under = (side) => [worktree, writable].map((entry) => `(${side} unix-socket (subpath ${sbplString(entry)}))`).join(' ');
+    rules.push(`(allow network-bind ${under('local')})`, `(allow network-inbound ${under('local')})`,
+      `(allow network-outbound ${under('remote')})`,
+      `(allow file-write-create file-write-unlink (require-all (subpath ${sbplString(worktree)}) (vnode-type SOCKET)))`);
+  }
+  return rules;
+}
+
+function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], grant = null, worktree = null }) {
   const temporaryPaths = [...new Set([temporary, '/private/tmp', '/tmp'])];
   return [
     '(version 1)',
@@ -380,16 +396,17 @@ function darwinProfile({ writable, denied, readOnly, temporary, scratch = [] }) 
     `(allow file-write* ${[writable, ...temporaryPaths].map((entry) => `(subpath ${sbplString(entry)})`).join(' ')} (literal "/dev/null"))`,
     ...readOnly.map((entry) => `(deny file-write* (subpath ${sbplString(entry)}))`),
     ...scratch.map((entry) => `(allow file-write* (subpath ${sbplString(entry)}))`),
+    ...darwinGrantRules(grant, worktree, writable),
     ...denied.map((entry) => `(deny file-read* file-write* (subpath ${sbplString(entry)}))`),
     '(allow file-ioctl (literal "/dev/null"))',
     '',
   ].join('\n');
 }
 
-function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [] }) {
+function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], grant = null }) {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv'];
   const mounted = [];
-  for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly]) {
+  for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly, ...(grant?.cacheRead || [])]) {
     if (!fs.existsSync(entry) || mounted.includes(entry)) continue;
     mounted.push(entry);
     args.push('--ro-bind', entry, entry);
@@ -437,6 +454,12 @@ function createVerificationRunner(options = {}) {
   const allow = new Set(options.envAllowlist || ['PATH', 'LANG', 'LC_ALL']);
   const sourceEnv = options.env || process.env;
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
+  const grant = options.grant || null;
+  const worktree = options.worktree ? realOrResolved(options.worktree) : null;
+  const sockets = Boolean(grant?.unixSockets);
+  if (sockets && !worktree) throw sandboxError('SANDBOX_UNAVAILABLE', 'a socket grant needs the worktree path');
+  // @invariant: a socket grant moves the one run directory to a short root so socket paths stay within the limit.
+  const runRoot = sockets ? realOrResolved(options.runTempRoot || '/tmp') : tempRoot;
   // @security: scratch is a real directory inside a read-only root and outside every denied path.
   const scratch = [...new Set((options.scratchPaths || []).map((entry) => path.resolve(entry)))].filter((entry) => {
     let real;
@@ -453,22 +476,23 @@ function createVerificationRunner(options = {}) {
     }
     const manager = preparePackageManager(spec, sourceEnv, readOnly);
     const commandReadOnly = [...readOnly, ...(manager?.readOnly || [])];
-    const writable = fs.realpathSync(fs.mkdtempSync(path.join(tempRoot, 'shipyard-verify-')));
+    const writable = fs.realpathSync(fs.mkdtempSync(path.join(runRoot, sockets ? 'sy-' : 'shipyard-verify-')));
     try {
       const env = {};
       for (const key of allow) if (typeof sourceEnv[key] === 'string') env[key] = sourceEnv[key];
       env.TMPDIR = writable;
       env.HOME = writable;
-      if (manager) Object.assign(env, manager.env);
+      Object.assign(env, grant?.cacheEnv, manager?.env);
       let file;
       let args;
       let profile;
       if (backend.kind === 'sandbox-exec') {
-        profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch });
+        profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch,
+          grant, worktree });
         file = backend.path;
         args = ['-p', profile, spec.executable, ...spec.argv];
       } else {
-        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch });
+        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch, grant });
         profile = prefix.join('\0');
         file = backend.path;
         args = [...prefix, spec.executable, ...spec.argv];
@@ -548,6 +572,8 @@ module.exports = {
   selectSandboxBackend,
   createVerificationRunner,
   createHostProfileRunner,
+  darwinProfile,
+  linuxArguments,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_BUFFER_BYTES,
   diagnostic,
