@@ -27,11 +27,63 @@ function tail(value, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   return text.length > limit ? `…${text.slice(-limit)}` : text;
 }
 
+const TERMINAL_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])/g;
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z0-9 ]{0,40}-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z0-9 ]{0,40}-----|$)/g;
+const URL_PASSWORD = /(:\/\/[^\s/?#:"]*:)[^\s/?#"]+@/g;
+const ASSIGNMENT = /(?<![\w.-])(?=[\w.-]*?(?:key|secret|token|passw(?:or)?d|credential))([\w.-]+)(["']?[ \t]*=(?![=>])[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"']+)/gi;
+const ENV_FIELD = /(?<![\w.-])(?=[A-Z0-9_]*?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL))([A-Z][A-Z0-9_]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const FORGE_TOKEN = /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6}[A-Za-z0-9_]*/g;
+const PROVIDER_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*/g;
+const CLOUD_KEY_ID = /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g;
+const DOTTED_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
+
+// @security: a name holding "key" only inside a word hides values of 8 or more characters with letters and digits.
+function redactAssignment(match, name, separator, value) {
+  const segments = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').split(/[_.-]+/);
+  const named = /secret|token|passw(?:or)?d|credential/i.test(name)
+    || segments.some((part) => /^(?:api|access|secret|private|auth|client|signing|encryption)?keys?\d*$/i.test(part));
+  const quote = /^["']/.test(value) ? value[0] : '';
+  const bare = value.slice(quote.length, quote && value.endsWith(quote) ? -1 : undefined);
+  if (!named && !(bare.length >= 8 && /[A-Za-z]/.test(bare) && /\d/.test(bare))) return match;
+  return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+// @contract: eyJ glued to a word starts a token only when the next segment also begins with eyJ.
+function redactWebToken(run) {
+  if (!run.includes('eyJ')) return run;
+  const parts = run.split('.');
+  const separated = /(?<![A-Za-z0-9])eyJ/;
+  const index = parts.findIndex((part, at) => at + 2 < parts.length
+    && (separated.test(part) || (part.includes('eyJ') && parts[at + 1].startsWith('eyJ'))));
+  if (index < 0) return run;
+  const found = parts[index].search(separated);
+  const start = found >= 0 ? found : parts[index].indexOf('eyJ');
+  return [...parts.slice(0, index), `${parts[index].slice(0, start)}[REDACTED]`].join('.');
+}
+
+// @security: removes control characters before redaction so that none can split a secret; line breaks stay boundaries.
+function plainText(value) {
+  return String(value || '')
+    .replace(TERMINAL_ESCAPE, '')
+    .replace(/\r\n?|[\u000b\u000c]/g, '\n')
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '');
+}
+
+// @security: every pattern here must stay linear on large untrusted text.
 function redact(value) {
   return String(value || '')
+    .replace(TERMINAL_ESCAPE, '')
+    .replace(PRIVATE_KEY_BLOCK, '[REDACTED]')
     .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
     .replace(/((?:--?|["']?)(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[=:]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]')
-    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]');
+    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]')
+    .replace(URL_PASSWORD, '$1[REDACTED]@')
+    .replace(ASSIGNMENT, redactAssignment)
+    .replace(ENV_FIELD, redactAssignment)
+    .replace(FORGE_TOKEN, '[REDACTED]')
+    .replace(PROVIDER_KEY, '[REDACTED]')
+    .replace(CLOUD_KEY_ID, '[REDACTED]')
+    .replace(DOTTED_RUN, redactWebToken);
 }
 
 function displayCommand(file, args = []) {
@@ -308,8 +360,8 @@ function diagnostic(result, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   if (result.timedOut) parts.push(`timed out after ${result.timeoutMs}ms`);
   else if (result.error) parts.push(redact(result.error.message || String(result.error)));
   else if (result.status !== 0) parts.push(`exited ${result.status}${result.signal ? ` (${result.signal})` : ''}`);
-  const stderr = redact(tail(result.stderr, limit));
-  const stdout = redact(tail(result.stdout, limit));
+  const stderr = tail(redact(result.stderr), limit);
+  const stdout = tail(redact(result.stdout), limit);
   if (stderr) parts.push(`stderr: ${stderr}`);
   if (stdout && !stderr) parts.push(`stdout: ${stdout}`);
   return parts.join('; ') || 'completed successfully';
@@ -556,7 +608,7 @@ function createVerificationRunner(options = {}) {
     const probe = run({ id: 'sandbox-probe', executable: process.execPath, argv: ['-e', ''],
       cwd: readOnly[0] || tempRoot, timeoutMs: 10_000, maxOutputBytes: 4096 });
     if (probe.status !== 0 || probe.error_code || probe.timed_out) {
-      throw sandboxError('SANDBOX_UNAVAILABLE', `${backend.kind} cannot apply a profile here (${tail(probe.stderr, 200) || probe.error_code || probe.status}); run verification on a host that permits it`);
+      throw sandboxError('SANDBOX_UNAVAILABLE', `${backend.kind} cannot apply a profile here (${tail(redact(probe.stderr), 200) || probe.error_code || probe.status}); run verification on a host that permits it`);
     }
   }
   return Object.freeze({ backend, run });
@@ -602,6 +654,7 @@ module.exports = {
   deadlineError,
   displayCommand,
   redact,
+  plainText,
   runBounded,
   armGroupDeadline,
   runScoped,

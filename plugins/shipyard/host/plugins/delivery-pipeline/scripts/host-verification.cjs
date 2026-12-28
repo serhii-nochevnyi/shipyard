@@ -437,6 +437,46 @@ function readEvidence(file, digest) {
   return envelope.payload;
 }
 
+const EXCERPT_BYTES = 2048;
+
+function endBytes(text, limit) {
+  const bytes = Buffer.from(text, 'utf8');
+  let start = Math.max(0, bytes.length - limit);
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.subarray(start).toString('utf8');
+}
+
+// @security: returns untrusted text, each stream redacted whole before the cut, or null when it cannot be trusted.
+function failureExcerpt(stateRoot, evidenceDigest) {
+  if (typeof stateRoot !== 'string' || !/^[0-9a-f]{64}$/.test(evidenceDigest || '')) return null;
+  let record;
+  try { record = readEvidence(path.join(stateRoot, 'verification', evidenceDigest + '.json'), evidenceDigest); }
+  catch { return null; }
+  const failed = record?.results?.find((result) => result.outcome === 'failed');
+  if (!failed) return null;
+  const stopped = failed.timed_out || failed.signal || failed.error_code === 'ENOBUFS';
+  const texts = [];
+  for (const digest of [failed.stdout_sha256, failed.stderr_sha256]) {
+    if (digest === sha256('')) continue;
+    let text = readKeptOutput(digest);
+    if (text === null) return null;
+    // @security: a capped or stopped stream can end inside a secret, so its partial last line is dropped.
+    if (stopped || Buffer.byteLength(text, 'utf8') >= MAX_OUTPUT - 3) {
+      if (!text.includes('\n')) return null;
+      text = text.slice(0, text.lastIndexOf('\n') + 1);
+    }
+    const redacted = commandRunner.redact(commandRunner.plainText(text)).trimEnd();
+    if (redacted) texts.push(redacted);
+  }
+  if (!texts.length) return null;
+  if (texts.length === 1) return endBytes(texts[0], EXCERPT_BYTES);
+  const budget = EXCERPT_BYTES - 1;
+  const [out, err] = texts.map((text) => Buffer.byteLength(text, 'utf8'));
+  const outLimit = Math.max(Math.floor(budget / 2), budget - err);
+  const head = endBytes(texts[0], Math.min(out, outLimit));
+  return `${head}\n${endBytes(texts[1], budget - Buffer.byteLength(head, 'utf8'))}`;
+}
+
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
   expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant, home }) {
   const commands = planCommands(planText);
@@ -514,4 +554,4 @@ function failureReason(failure) {
 
 module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
-  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput });
+  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt });
