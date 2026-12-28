@@ -270,7 +270,33 @@ function ticketRepoSlug(ticket, worktree) {
   return require('./repo-resolve.cjs').normalizeOrigin(origin);
 }
 
+// @contract: the Codex launcher and its receipt check both build permission arguments here and compare them exactly.
+function codexPermissionArgs({
+  profile, parent, protectedPaths, readOnlyPaths = [], writePaths = [], readPaths = [], socketPaths = [],
+  loopback = false, proxy = false,
+}) {
+  const rule = (entry, access) => `${JSON.stringify(entry)}=${JSON.stringify(access)}`;
+  const set = (key, value) => ['--config', `permissions.${profile}.${key}=${value}`];
+  const filesystem = [
+    ...protectedPaths.map((entry) => rule(entry, readOnlyPaths.includes(entry) ? 'read' : 'deny')),
+    ...writePaths.map((entry) => rule(entry, 'write')),
+    ...readPaths.filter((entry) => !writePaths.includes(entry)).map((entry) => rule(entry, 'read')),
+  ];
+  const network = [
+    'enabled=true',
+    ...(loopback ? ['allow_local_binding=true'] : []),
+    ...(socketPaths.length ? [`unix_sockets={${socketPaths.map((entry) => rule(entry, 'allow')).join(',')}}`] : []),
+  ];
+  return [
+    '--config', `default_permissions=${JSON.stringify(profile)}`,
+    ...set('extends', JSON.stringify(parent)),
+    ...set('filesystem', `{${filesystem.join(',')}}`),
+    ...(loopback || socketPaths.length ? set('network', `{${network.join(',')}}`) : []),
+    ...(proxy ? ['--config', 'features.network_proxy.enabled=true'] : []),
+  ];
+}
+
 module.exports = Object.freeze({
   normalizeConfig, resolveExecutorSandbox, normalizeSandboxGrants, resolveSandboxGrant, ticketRepoSlug,
-  CACHE_ENV_NAMES, DOMAIN_RE,
+  codexPermissionArgs, CACHE_ENV_NAMES, DOMAIN_RE,
 });

@@ -34,6 +34,7 @@ const {
   parseCliArguments,
   readRequestFile,
   requestValue,
+  receivesSandboxGrant,
   completeRepairFeedback,
   repairCommentEvolution,
   shareRepairTransitions,
@@ -601,6 +602,257 @@ test('generated static role uses its immutable file and declared read-only sandb
     assert.equal(result.receipt.compliance, 'verified');
   } finally { clean(f); }
 });
+
+const FULL_GRANT = Object.freeze({ cache_read: ['~/.npm/_cacache'], loopback: true, unix_sockets: true });
+const probed = (probe) => () => JSON.stringify({ probe, outcome: 'refused' }) + '\n';
+
+function writeGrant(configRoot, slug, entry) {
+  fs.mkdirSync(path.join(configRoot, '.planning'), { recursive: true });
+  fs.writeFileSync(path.join(configRoot, '.planning', 'config.json'),
+    JSON.stringify({ delivery_pipeline: { sandbox_grants: { [slug]: entry } } }));
+}
+
+function grantProbe(f, platform = 'darwin') {
+  const label = path.basename(f.root);
+  const home = path.join(fs.realpathSync(temporary), 'grant-home-' + label);
+  const cache = path.join(home, '.npm', '_cacache');
+  fs.mkdirSync(cache, { recursive: true });
+  const runTempRoot = fs.mkdtempSync(path.join(fs.realpathSync(temporary), 'run-temp-'));
+  const launches = [], warnings = [], checked = [];
+  const check = (kind, answer) => (request) => { checked.push(kind); return answer(request); };
+  return {
+    cache, runTempRoot, launches, warnings, checked,
+    options: {
+      platform, home, runTempRoot, warn: (message) => warnings.push(message),
+      outboundChecks: {
+        direct: check('direct', probed('direct')),
+        proxy: check('proxy', probed('proxy')),
+        settings: check('settings', () => ({ config: {
+          default_permissions: 'shipyard-runtime',
+          features: { network_proxy: { enabled: true } },
+          permissions: { 'shipyard-runtime': { extends: ':workspace', network: null } },
+        } })),
+      },
+    },
+    launched(args, env) { launches.push({ args, env: { ...env }, runDirectories: fs.readdirSync(runTempRoot) }); },
+  };
+}
+
+async function captureLaunch(f, probe, request) {
+  const { model, effort } = policy.resolveDispatch({ runtime: 'codex', role: request.role });
+  const failure = await delivery(f, {
+    host: undefined, ...probe.options,
+    probe: { status: 'available', executable: 'codex', runtime_version: '0.180.0',
+      capabilities: { ...capabilities, cliVersion: '0.180.0',
+        supportedSelections: [...capabilities.supportedSelections, { model, effort }] } },
+    env: { CODEX_HOME: path.join(temporary, 'codex-home-' + path.basename(f.root)) },
+    spawn(_executable, args, options) {
+      probe.launched(args, options.env);
+      throw new Error('grant launch captured');
+    },
+  }).run(request).then(() => null, (error) => error);
+  return { failure, launch: probe.launches.at(-1) };
+}
+
+const executorRequest = (dispatchId) => ({ role: 'executor', dispatch_id: dispatchId,
+  context: { prompt: 'Implement the scoped ticket.' } });
+const networkArgs = (args) => args.filter((value) => /network/.test(value));
+
+function assertGranted(probe, launch) {
+  assert.ok(launch.args.includes('features.network_proxy.enabled=true'));
+  assert.ok(launch.args.includes('--ignore-rules'));
+  const filesystem =launch.args.find((value) => value.startsWith('permissions.shipyard-runtime.filesystem='));
+  assert.ok(filesystem.includes(JSON.stringify(probe.cache) + '="read"'));
+  assert.ok(filesystem.includes(JSON.stringify(launch.env.TMPDIR) + '="write"'));
+  const network = launch.args.find((value) => value.startsWith('permissions.shipyard-runtime.network='));
+  assert.ok(network.includes('allow_local_binding=true'));
+  assert.ok(network.includes(JSON.stringify(launch.env.TMPDIR) + '="allow"'));
+  assert.ok(!network.includes('domains'));
+  assert.equal(path.dirname(launch.env.TMPDIR), probe.runTempRoot);
+  assert.equal(launch.env.npm_config_cache, path.dirname(probe.cache));
+}
+
+function assertUngranted(probe, launch) {
+  assert.ok(!launch.args.includes('--ignore-rules'));
+  assert.deepEqual(networkArgs(launch.args), []);
+  assert.ok(!launch.args.some((value) => value.includes(probe.cache)));
+  assert.ok(!String(launch.env.TMPDIR).startsWith(probe.runTempRoot));
+  assert.notEqual(launch.env.npm_config_cache, path.dirname(probe.cache));
+  assert.deepEqual(launch.runDirectories, []);
+  assert.deepEqual(probe.checked, []);
+}
+
+async function withGrantDelivery(action) {
+  const f = fixture({ physicalPaths: true });
+  try {
+    git(f.root, 'remote', 'add', 'origin', 'https://github.com/Acme/Widgets.git');
+    await withGraphDirEnv(undefined, () => action(f));
+  } finally { clean(f); }
+}
+
+suite('codex-delivery-host — per-repository sandbox grant');
+
+test('an opted-in executor gets the grant of its origin repository from the project root config', () =>
+  withGrantDelivery(async (f) => {
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f);
+    const { failure, launch } = await captureLaunch(f, probe, executorRequest('granted'));
+    assert.equal(probe.launches.length, 1, failure?.stack);
+    assertGranted(probe, launch);
+    assert.ok(launch.args.some((value) => value.includes(JSON.stringify(f.root) + '="allow"')));
+    assert.deepEqual([...new Set(probe.checked)].sort(), ['direct', 'proxy', 'settings']);
+    assert.deepEqual(fs.readdirSync(probe.runTempRoot), []);
+  }));
+
+test('an executor of a repository without an entry gets no grant', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'other/repo', FULL_GRANT);
+  const probe = grantProbe(f);
+  const { failure, launch } = await captureLaunch(f, probe, executorRequest('other-repository'));
+  assert.equal(probe.launches.length, 1, failure?.stack);
+  assertUngranted(probe, launch);
+}));
+
+test('an entry written only into the ticket worktree config grants nothing', () => withGrantDelivery(async (f) => {
+  writeGrant(f.root, 'acme/widgets', FULL_GRANT);
+  git(f.root, 'add', '.planning/config.json');
+  git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture: ticket-owned config');
+  const probe = grantProbe(f);
+  const { failure, launch } = await captureLaunch(f, probe, executorRequest('worktree-config'));
+  assert.equal(probe.launches.length, 1, failure?.stack);
+  assertUngranted(probe, launch);
+}));
+
+test('a caller context cannot supply a sandbox grant', () => withGrantDelivery(async (f) => {
+  const probe = grantProbe(f);
+  const sandboxGrant = { repo: 'acme/widgets', cacheRead: [probe.cache], cacheEnv: {}, loopback: true, unixSockets: true };
+  const request = { ...executorRequest('caller-grant'), context: { prompt: 'Implement the scoped ticket.', sandboxGrant } };
+  assert.equal(requestValue(request).context.sandboxGrant, undefined);
+  const { failure, launch } = await captureLaunch(f, probe, request);
+  assert.equal(probe.launches.length, 1, failure?.stack);
+  assertUngranted(probe, launch);
+}));
+
+test('a Linux executor launches as an ungranted one and the warning names the codex layer', () =>
+  withGrantDelivery(async (f) => {
+    writeGrant(f.project, 'other/repo', FULL_GRANT);
+    const plain = grantProbe(f, 'linux');
+    const before = await captureLaunch(f, plain, executorRequest('linux-without-entry'));
+    assert.equal(plain.launches.length, 1, before.failure?.stack);
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f, 'linux');
+    const after = await captureLaunch(f, probe, executorRequest('linux-with-entry'));
+    assert.equal(probe.launches.length, 1, after.failure?.stack);
+    assert.deepEqual(after.launch.args, before.launch.args);
+    assert.deepEqual(after.launch.env, before.launch.env);
+    assert.deepEqual(probe.checked, []);
+    assert.equal(probe.warnings.length, 1);
+    assert.match(probe.warnings[0], /layer codex .* on linux: .*no CI fixture/);
+  }));
+
+test('a refused cache path stops the run before launch', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'acme/widgets', { cache_read: ['~/.npm'] });
+  const probe = grantProbe(f);
+  const { failure } = await captureLaunch(f, probe, executorRequest('refused-cache'));
+  assert.equal(failure?.code, 'INVALID_INPUT', failure?.stack);
+  assert.match(failure.message, /cache_read entry "~\/\.npm"/);
+  assert.equal(probe.launches.length, 0);
+}));
+
+test('a dropped grant entry warns and the executor launches ungranted', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'acme/widgets', { loopback: 'yes' });
+  const probe = grantProbe(f);
+  const { failure, launch } = await captureLaunch(f, probe, executorRequest('dropped-entry'));
+  assert.equal(probe.launches.length, 1, failure?.stack);
+  assertUngranted(probe, launch);
+  assert.ok(probe.warnings.some((message) => message.includes('loopback must be true or false')));
+}));
+
+for (const [label, role, sandboxMode] of [['workspace-write research', 'research', 'workspace-write'],
+  ['drift-check', 'drift-check', 'read-only'], ['pr-sentinel', 'pr-sentinel', 'read-only']]) {
+  test(label + ' in an opted-in repository launches as it does without the entry', () => withGrantDelivery(async (f) => {
+    const manifestFile = agentManifestFor(f.agentDir, role);
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    const [agentFile] = manifest.agent_files;
+    const content = fs.readFileSync(path.join(f.agentDir, agentFile), 'utf8')
+      .replace('sandbox_mode = "read-only"', 'sandbox_mode = "' + sandboxMode + '"');
+    fs.writeFileSync(path.join(f.agentDir, agentFile), content);
+    manifest.agent_digests[agentFile] = crypto.createHash('sha256').update(content).digest('hex');
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+    const request = (dispatchId) => ({ role, dispatch_id: dispatchId, context: { prompt: 'Inspect the scoped plan.' } });
+    writeGrant(f.project, 'other/repo', FULL_GRANT);
+    const plain = grantProbe(f);
+    const before = await captureLaunch(f, plain, request(role + '-without-entry'));
+    assert.equal(plain.launches.length, 1, before.failure?.stack);
+    writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+    const probe = grantProbe(f);
+    const after = await captureLaunch(f, probe, request(role + '-with-entry'));
+    assert.equal(probe.launches.length, 1, after.failure?.stack);
+    assertUngranted(probe, after.launch);
+    assert.deepEqual(after.launch.args, before.launch.args);
+    assert.deepEqual(after.launch.env, before.launch.env);
+  }));
+}
+
+test('the grant follows executor and repair roles, repair duties included, and no guard', () => {
+  for (const role of ['executor', 'ci-fix', 'review-fix']) {
+    for (const epic of [undefined, { kind: 'duty' }, { kind: 'successor' }]) assert.equal(receivesSandboxGrant(role, epic), true);
+    assert.equal(receivesSandboxGrant(role, { kind: 'guard' }), false);
+  }
+  for (const role of ['research', 'drift-check', 'arch-review', 'code-review', 'integrator', 'pr-sentinel',
+    'decomposition', 'planner']) assert.equal(receivesSandboxGrant(role, undefined), false);
+});
+
+function fixerGrant() {
+  const state = { result: null, probe: null };
+  state.hooks = {
+    prepare(f) {
+      git(f.root, 'remote', 'add', 'origin', 'https://github.com/fixture/repository.git');
+      state.probe = grantProbe(f);
+      return state.probe;
+    },
+    configure(f) {
+      const file = path.join(f.project, '.planning', 'config.json');
+      const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+      config.delivery_pipeline = { ...config.delivery_pipeline, sandbox_grants: { 'fixture/repository': FULL_GRANT } };
+      fs.writeFileSync(file, JSON.stringify(config));
+    },
+    finished(value) { state.result = value; },
+  };
+  return state;
+}
+
+test('a refused outbound check stops an opted-in ci-fix before spawn and abandons its attempt', async () => {
+  const state = fixerGrant();
+  const prepare = state.hooks.prepare;
+  state.hooks.prepare = (f) => {
+    const probe = prepare(f);
+    probe.options.outboundChecks.direct = () => JSON.stringify({ probe: 'direct', outcome: 'connected' }) + '\n';
+    return probe;
+  };
+  await withGraphDirEnv(undefined,
+    () => originalFixerFixture('source', 'ci-sandbox-refused', null, null, false, state.hooks));
+  assert.equal(state.result, null);
+  assert.equal(state.probe.launches.length, 0);
+  assert.deepEqual(fs.readdirSync(state.probe.runTempRoot), []);
+});
+
+for (const [role, mutation] of [['ci-fix', 'ci-sandbox-grant'], ['review-fix', undefined]]) {
+  test('an opted-in ' + role + ' launches with the grant and its receipt verifies', async () => {
+    const state = fixerGrant();
+    await withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation, null, null, false, state.hooks));
+    const { probe, result } = state;
+    assert.equal(result.receipt.role, role);
+    assert.equal(result.receipt.compliance, 'verified');
+    assert.equal(probe.launches.length, 1);
+    assertGranted(probe, probe.launches[0]);
+    const evidence = result.receipt.runtime_evidence.sandbox_evidence;
+    assert.deepEqual(evidence.grant.read_paths, [probe.cache]);
+    assert.equal(evidence.grant.loopback, true);
+    assert.ok(evidence.write_paths.includes(probe.launches[0].env.TMPDIR));
+  });
+}
+
+suite('codex-delivery-host — scoped production dispatch');
 
 test('typed GSD delivery goes through the host-owned typed callback', async () => {
   const f = fixture();
@@ -2511,8 +2763,9 @@ for (const pilot of [false, true]) {
   });
 }
 
-async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null, nativeRecovery = false) {
+async function originalFixerFixture(outcome, mutation, evolution = null, historicalRecovery = null, nativeRecovery = false, grant = null) {
   const f = fixture({ physicalPaths: true });
+  const grantLaunches = grant?.prepare(f);
   const ci = mutation?.startsWith('ci-');
   const fixerRole = ci ? 'ci-fix' : 'review-fix';
   const legacyRepeat = mutation === 'ci-legacy-signing-repeat';
@@ -2980,8 +3233,10 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
             !(mutation === 'ci-pilot-capability' && launches > 0 && pair.model === 'gpt-6.3-astra')),
         } : { supportedModels: [selected.model], supportedEfforts: ['low', 'high', 'xhigh'] } },
       env: installed?.env || { CODEX_HOME: home },
+      ...grantLaunches?.options,
       spawn(_executable, _args, options) {
         launches++;
+        grantLaunches?.launched(_args, options.env);
         if (ciSpawnFailure && launches === 1) {
           if (mutation === 'ci-sync-spawn-failure') throw new Error('synchronous fixture spawn failure');
           return {};
@@ -3184,7 +3439,9 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         return installed.host.runCli(['--args-file', requestFile], { write() {} },
           { ...hostOptions, preflightStderr: { write() {} } });
       }
-      return createCodexDeliveryHost(hostOptions).run(request);
+      grant?.configure(f);
+      const running = createCodexDeliveryHost(hostOptions).run(request);
+      return grant ? running.then((result) => { grant.finished(result); return result; }) : running;
     };
     if (ci) {
       const readLineage = () => {
@@ -4224,7 +4481,13 @@ exec gpg "$@"
           assert.equal(pushes, mutation === 'ci-foreign-publication' ? 1 : 2);
         }
         assert.equal(launches, 1);
-      } else if (['ci-source', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed',
+      } else if (mutation === 'ci-sandbox-refused') {
+        await assert.rejects(run, { code: 'SANDBOX_OUTBOUND_UNVERIFIED' });
+        assert.equal(launches, 0);
+        const [attempt] = readLineage().ledger.attempts;
+        assert.equal(attempt.status, 'abandoned');
+        assert.equal(attempt.stage, 'not-spawned');
+      } else if (['ci-source', 'ci-sandbox-grant', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed',
         'ci-shared-no-repair', 'ci-shared-exhausted', 'ci-shared-parked-repair', 'ci-shared-unknown-repair'].includes(mutation)) {
         if (mutation === 'ci-source-replaced-head') {
           const head = git(f.root, 'rev-parse', 'HEAD');
