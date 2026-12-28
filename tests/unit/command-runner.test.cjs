@@ -699,3 +699,64 @@ test('real OS sandbox opens a granted cache, loopback and sockets and nothing el
     assert.match(out.runSocket, /^denied:/);
   }
 });
+
+function temporaryHome(t, prefix) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const previous = process.env.HOME;
+  t.after(() => {
+    process.env.HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  process.env.HOME = home;
+  return { root, home, store: path.join(home, '.local', 'state', 'shipyard', 'verification-output') };
+}
+
+test('the output bound ends on a whole character', (t) => {
+  temporaryHome(t, 'shipyard-bound-');
+  for (const lead of [0, 1, 2]) {
+    const result = createHostProfileRunner({ maxOutput: 32 }).run({ id: 'bound', executable: process.execPath,
+      argv: ['-e', `process.stdout.write('a'.repeat(${lead}) + '\\u20ac'.repeat(100))`], cwd: os.tmpdir() });
+    assert.equal(result.stdout, 'a'.repeat(lead) + '\u20ac'.repeat(Math.floor((32 - lead) / 3)));
+  }
+});
+
+test('every verification profile denies the real path of the kept output store, present or not', (t) => {
+  const { root, home, store } = temporaryHome(t, 'shipyard-store-deny-');
+  assert.equal(require('../../plugins/delivery-pipeline/scripts/command-runner.cjs').keptOutputRoot(), store);
+  const linked = path.join(root, 'linked-home');
+  fs.symlinkSync(home, linked);
+  process.env.HOME = linked;
+  const work = path.join(root, 'w');
+  fs.mkdirSync(work);
+  const file = path.join(root, 'fake-sandbox.cjs');
+  fs.writeFileSync(file, `#!${process.execPath}\nprocess.stdout.write(process.argv[3]);\n`, { mode: 0o755 });
+  const profile = () => createVerificationRunner({ backend: { kind: 'sandbox-exec', path: file, digest: 'x' },
+    probe: false, readOnlyPaths: [work], tempRoot: root }).run({ id: 'deny', executable: process.execPath, argv: [],
+    cwd: work, timeoutMs: 10_000, maxOutputBytes: 65_536 }).stdout;
+  const rule = `(deny file-read* file-write* (subpath ${JSON.stringify(store)}))`;
+  assert.equal(fs.existsSync(store), false);
+  assert.ok(profile().includes(rule));
+  fs.mkdirSync(store, { recursive: true });
+  assert.ok(profile().includes(rule));
+});
+
+test('a sandboxed command cannot read kept output', (t) => {
+  const { root, store } = temporaryHome(t, 'shipyard-store-read-');
+  fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+  const kept = path.join(store, 'entry');
+  fs.writeFileSync(kept, 'kept-sentinel', { mode: 0o600 });
+  const work = path.join(root, 'w');
+  fs.mkdirSync(work);
+  const runner = usableRunner({ readOnlyPaths: [work, path.dirname(process.execPath)], tempRoot: root });
+  if (runner.unavailable) {
+    t.skip(`no usable OS sandbox on this host (${runner.unavailable}); CI must set SHIPYARD_REQUIRE_OS_SANDBOX=1`);
+    return;
+  }
+  const result = runner.run({ id: 'read', executable: process.execPath,
+    argv: ['-e', "try { process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8')); } catch (e) { process.stdout.write('denied:' + e.code); }", kept],
+    cwd: work, timeoutMs: 20_000, maxOutputBytes: 4096 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^denied:/);
+});
