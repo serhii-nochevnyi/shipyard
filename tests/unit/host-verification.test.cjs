@@ -7,6 +7,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence, verifyPlan } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');
 
+const accountHome = process.env.HOME;
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'host-verification-home-'));
+process.env.HOME = testHome;
+test.after(() => {
+  process.env.HOME = accountHome;
+  fs.rmSync(testHome, { recursive: true, force: true });
+});
+
 test('PLAN bullets tokenize quoted arguments and reject shell operators', () => {
   assert.deepEqual(planCommands('# Plan\n## Verification commands\n- `node --test "a b.cjs"`\n- `make check`\n## Next\n- `ignored`'),
     [['node', '--test', 'a b.cjs'], ['make', 'check']]);
@@ -534,4 +542,166 @@ test('a granted PLAN command finds its cache through a shell wrapper in a real O
     loopback: false, unixSockets: false };
   assert.equal(verifyPlan({ ...base, grant, home: path.join(root, 'home') }).outcome, 'passed');
   assert.throws(() => verifyPlan(base), (error) => error.status === 'verification_failed');
+});
+
+const crypto = require('node:crypto');
+const digestOf = (value) => crypto.createHash('sha256').update(value).digest('hex');
+const DAY_MS = 24 * 60 * 60 * 1000;
+const storeOf = () => path.join(process.env.HOME, '.local', 'state', 'shipyard', 'verification-output');
+const readKept = (digest) => require('../../plugins/delivery-pipeline/scripts/host-verification.cjs').readKeptOutput(digest);
+
+function keptFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-kept-')));
+  const previous = process.env.HOME;
+  process.env.HOME = path.join(root, 'home');
+  fs.mkdirSync(process.env.HOME);
+  t.after(() => { process.env.HOME = previous; fs.rmSync(root, { recursive: true, force: true }); });
+  const attempt = ({ name = 'run', result, stateRoot = path.join(root, name, 'state') }) => {
+    const worktree = path.join(root, name, 'worktree');
+    fs.mkdirSync(worktree, { recursive: true });
+    let failure = null;
+    let sealed = null;
+    try {
+      sealed = verifyPlan({ planText: '## Verification commands\n- `node check.cjs`', worktree, stateRoot,
+        ticket: 'T-1', treeDigest: () => 'stable', sandboxRunner: { run: () => result } });
+    } catch (error) {
+      if (error.status !== 'verification_failed') throw error;
+      failure = error;
+    }
+    const digest = failure?.evidence_digest || sealed.digest;
+    const file = path.join(stateRoot, 'verification', digest + '.json');
+    return { failure, sealed, stateRoot, bytes: fs.readFileSync(file, 'utf8'), record: readEvidence(file, digest) };
+  };
+  return { root, attempt };
+}
+
+const failing = (stdout, stderr = '') => ({ status: 1, stdout, stderr });
+
+function age(file, days) {
+  const time = new Date(Date.now() - days * DAY_MS);
+  fs.utimesSync(file, time, time);
+}
+
+function quietStderr(t) {
+  const written = [];
+  t.mock.method(process.stderr, 'write', (chunk) => { written.push(String(chunk)); return true; });
+  return written;
+}
+
+test('a failed command keeps both streams in private files named by the recorded hashes', (t) => {
+  const { attempt } = keptFixture(t);
+  const { record, bytes, stateRoot } = attempt({ result: failing('out-marker', 'err-marker') });
+  const [result] = record.results;
+  assert.equal(fs.statSync(storeOf()).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(storeOf()).sort(), [result.stdout_sha256, result.stderr_sha256].sort());
+  for (const [digest, text] of [[result.stdout_sha256, 'out-marker'], [result.stderr_sha256, 'err-marker']]) {
+    assert.equal(fs.statSync(path.join(storeOf(), digest)).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(path.join(storeOf(), digest), 'utf8'), text);
+    assert.equal(readKept(digest), text);
+  }
+  assert.doesNotMatch(bytes, /out-marker|err-marker/);
+  assert.equal(fs.existsSync(path.join(stateRoot, 'verification', 'output')), false);
+});
+
+test('a passing run and empty output keep nothing', (t) => {
+  const { attempt } = keptFixture(t);
+  assert.equal(attempt({ name: 'pass', result: { status: 0, stdout: 'fine', stderr: 'noise' } }).sealed.outcome, 'passed');
+  assert.ok(attempt({ name: 'silent', result: failing('') }).failure);
+  assert.equal(fs.existsSync(storeOf()), false);
+});
+
+test('non-ASCII output over the bound from the host runner is kept within it under its own hash', (t) => {
+  const { root } = keptFixture(t);
+  fs.writeFileSync(path.join(root, 'loud.cjs'),
+    "process.stdout.write('a'.repeat(Number(process.argv[2])) + '\\u20ac'.repeat(400000)); process.exitCode = 1;\n");
+  for (const offset of ['0', '1', '2']) {
+    const admitted = admit([['node', 'loud.cjs', offset]], [{ argv: ['node', 'loud.cjs', offset], profile: 'host' }]);
+    const [result] = run(admitted, { worktree: root, treeDigest: () => 'stable' });
+    assert.equal(result.outcome, 'failed');
+    const kept = fs.readFileSync(path.join(storeOf(), result.stdout_sha256));
+    assert.ok(kept.length <= 1024 * 1024 && kept.length > 1024 * 1024 - 3, String(kept.length));
+    assert.equal(digestOf(kept), result.stdout_sha256);
+  }
+});
+
+test('output over the bound or unlike its recorded hash leaves no file and the outcome unchanged', (t) => {
+  const { attempt } = keptFixture(t);
+  const written = quietStderr(t);
+  for (const [name, result] of [['large', failing('x'.repeat(1024 * 1024 + 1))],
+    ['forged', { ...failing('actual-marker'), stdout_sha256: digestOf('other') }]]) {
+    const { failure, record } = attempt({ name, result });
+    assert.equal(failure.retryable, true);
+    assert.equal(record.results[0].outcome, 'failed');
+  }
+  assert.deepEqual(fs.existsSync(storeOf()) ? fs.readdirSync(storeOf()) : [], []);
+  assert.match(written.join(''), /failed output was not kept/);
+  assert.doesNotMatch(written.join(''), /actual-marker|xxxx/);
+});
+
+test('a later keep from another run and worktree removes files older than 14 days', (t) => {
+  const { root, attempt } = keptFixture(t);
+  attempt({ name: 'a', stateRoot: path.join(root, 'claude', 'dispatch-1', 'state'), result: failing('from-a') });
+  const first = path.join(storeOf(), digestOf('from-a'));
+  age(first, 15);
+  const young = path.join(storeOf(), digestOf('young'));
+  fs.writeFileSync(young, 'young', { mode: 0o600 });
+  age(young, 13);
+  const outside = path.join(root, 'outside');
+  fs.writeFileSync(outside, 'outside');
+  age(outside, 30);
+  fs.symlinkSync(outside, path.join(storeOf(), digestOf('link')));
+  attempt({ name: 'b', stateRoot: path.join(root, 'codex', 'worktree-b', 'state'), result: failing('from-b') });
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(readKept(digestOf('from-a')), null);
+  assert.equal(fs.existsSync(young), true);
+  assert.equal(fs.readFileSync(outside, 'utf8'), 'outside');
+  assert.equal(readKept(digestOf('from-b')), 'from-b');
+});
+
+test('keeping the same output again refreshes its age', (t) => {
+  const { attempt } = keptFixture(t);
+  attempt({ result: failing('again') });
+  const file = path.join(storeOf(), digestOf('again'));
+  age(file, 20);
+  attempt({ result: failing('again') });
+  assert.ok(Date.now() - fs.statSync(file).mtimeMs < DAY_MS);
+});
+
+test('an unwritable, open or symlinked store leaves the outcome unchanged', (t) => {
+  const { root, attempt } = keptFixture(t);
+  const written = quietStderr(t);
+  const target = path.join(root, 'target');
+  fs.mkdirSync(target, { mode: 0o700 });
+  fs.mkdirSync(path.dirname(storeOf()), { recursive: true });
+  for (const [name, prepare] of [
+    ['file', () => fs.writeFileSync(storeOf(), '')],
+    ['symlink', () => fs.symlinkSync(target, storeOf())],
+    ['open', () => { fs.mkdirSync(storeOf()); fs.chmodSync(storeOf(), 0o755); }],
+  ]) {
+    prepare();
+    const { failure, record } = attempt({ name, result: failing('secret-marker') });
+    assert.equal(failure.retryable, true, name);
+    assert.equal(record.results[0].outcome, 'failed', name);
+    assert.equal(readKept(digestOf('secret-marker')), null, name);
+    assert.deepEqual(fs.readdirSync(target), [], name);
+    if (name === 'open') assert.deepEqual(fs.readdirSync(storeOf()), []);
+    fs.rmSync(storeOf(), { recursive: true, force: true });
+  }
+  assert.equal(written.filter((line) => /failed output was not kept/.test(line)).length, 3);
+  assert.doesNotMatch(written.join(''), /secret-marker/);
+});
+
+test('the reader returns null for a missing, altered, open or malformed entry', (t) => {
+  const { attempt } = keptFixture(t);
+  const digest = digestOf('kept');
+  assert.equal(readKept(digest), null);
+  attempt({ result: failing('kept') });
+  const file = path.join(storeOf(), digest);
+  assert.equal(readKept(digest), 'kept');
+  fs.chmodSync(file, 0o644);
+  assert.equal(readKept(digest), null);
+  fs.chmodSync(file, 0o600);
+  fs.writeFileSync(file, 'altered');
+  assert.equal(readKept(digest), null);
+  for (const value of ['../' + digest, '', undefined]) assert.equal(readKept(value), null);
 });

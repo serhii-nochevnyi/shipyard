@@ -347,6 +347,22 @@ function realOrResolved(file) {
   try { return fs.realpathSync(file); } catch (_) { return path.resolve(file); }
 }
 
+// @contract: one store of failed output serves every run, worktree and runtime of the account.
+function keptOutputRoot() {
+  return path.join(os.homedir(), '.local', 'state', 'shipyard', 'verification-output');
+}
+
+function throughClosestAncestor(file) {
+  const rest = [];
+  for (let current = path.resolve(file); ; current = path.dirname(current)) {
+    try { return path.join(fs.realpathSync(current), ...rest); }
+    catch (_) {
+      if (path.dirname(current) === current) return path.resolve(file);
+      rest.unshift(path.basename(current));
+    }
+  }
+}
+
 function selectSandboxBackend(options = {}) {
   const platform = options.platform || process.platform;
   const kind = platform === 'darwin' ? 'sandbox-exec' : platform === 'linux' ? 'bwrap' : null;
@@ -441,7 +457,10 @@ function verificationSpec(spec) {
 
 function bounded(text, limit) {
   const buffer = Buffer.from(text || '', 'utf8');
-  return buffer.length > limit ? buffer.subarray(0, limit).toString('utf8') : buffer.toString('utf8');
+  if (buffer.length <= limit) return buffer.toString('utf8');
+  let end = limit;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString('utf8');
 }
 
 function createVerificationRunner(options = {}) {
@@ -450,7 +469,9 @@ function createVerificationRunner(options = {}) {
     throw sandboxError('SANDBOX_UNAVAILABLE', 'verification runner requires a host-approved OS sandbox backend');
   }
   const readOnly = [...new Set((options.readOnlyPaths || []).map(realOrResolved))];
-  const denied = [...new Set((options.deniedPaths || []).map(realOrResolved))];
+  // @security: no sandboxed command reads kept output, also when the store does not exist yet.
+  const denied = [...new Set([...(options.deniedPaths || []).map(realOrResolved),
+    throughClosestAncestor(keptOutputRoot())])];
   const allow = new Set(options.envAllowlist || ['PATH', 'LANG', 'LC_ALL']);
   const sourceEnv = options.env || process.env;
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
@@ -572,6 +593,7 @@ module.exports = {
   selectSandboxBackend,
   createVerificationRunner,
   createHostProfileRunner,
+  keptOutputRoot,
   darwinProfile,
   linuxArguments,
   DEFAULT_TIMEOUT_MS,

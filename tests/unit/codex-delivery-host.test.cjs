@@ -69,12 +69,15 @@ const finalizerFile = path.join(__dirname, '../../plugins/delivery-pipeline/scri
 const finalizeCommit = require(fs.existsSync(finalizerFile) ? finalizerFile : process.env.SHIPYARD_T38_FINALIZER_FILE).finalizeDeliveryCommit;
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'scds-'));
 const previousEnv = {
+  HOME: process.env.HOME,
   GNUPGHOME: process.env.GNUPGHOME,
   GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
   GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
 };
 const disposableGpgHome = path.join(temporary, 'gnupg');
 process.env.GNUPGHOME = disposableGpgHome;
+process.env.HOME = path.join(temporary, 'home');
+fs.mkdirSync(process.env.HOME, { mode: 0o700 });
 process.env.GIT_CONFIG_GLOBAL = path.join(temporary, 'empty-gitconfig');
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 fs.mkdirSync(process.env.GNUPGHOME, { mode: 0o700 });

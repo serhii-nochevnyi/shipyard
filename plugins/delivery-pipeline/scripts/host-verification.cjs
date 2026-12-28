@@ -11,6 +11,7 @@ const { scopedTree } = require('./delivery-commit-finalizer.cjs');
 const MAX_OUTPUT = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_ASSIGNMENT_BYTES = 16 * 1024;
+const KEPT_OUTPUT_MS = 14 * 24 * 60 * 60 * 1000;
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -36,6 +37,76 @@ function writeExclusive(file, value) {
     if (fd !== undefined) fs.closeSync(fd);
     try { fs.unlinkSync(temporary); } catch {}
   }
+}
+
+function keptStore() {
+  const root = commandRunner.keptOutputRoot();
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || (stat.mode & 0o077)) {
+    throw Object.assign(new Error('kept output store is unsafe'), { code: 'UNSAFE_STORE' });
+  }
+  return root;
+}
+
+function privateFile(file) {
+  const stat = fs.lstatSync(file);
+  return stat.isFile() && !(stat.mode & 0o077) && stat.size <= MAX_OUTPUT;
+}
+
+// @contract: returns the kept text only when it still hashes to its name, otherwise null.
+function readKeptOutput(digest) {
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) return null;
+  try {
+    const file = path.join(keptStore(), digest);
+    if (!privateFile(file)) return null;
+    const bytes = fs.readFileSync(file);
+    return sha256(bytes) === digest ? bytes.toString('utf8') : null;
+  } catch { return null; }
+}
+
+// @security: pruning stays in the one store and removes regular files only, so no link is followed.
+function pruneOutput(root) {
+  const cutoff = Date.now() - KEPT_OUTPUT_MS;
+  for (const name of fs.readdirSync(root)) {
+    const file = path.join(root, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && stat.mtimeMs < cutoff) fs.unlinkSync(file);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
+function warnOutput(action, reason) {
+  process.stderr.write(`host-verification: failed output was not ${action} (${reason})\n`);
+}
+
+// @security: output is stored whole under its recorded hash or not at all, and is never printed.
+function keepOutput(streams) {
+  let root;
+  let kept = false;
+  for (const [text, digest] of streams) {
+    if (!text) continue;
+    try {
+      const bytes = Buffer.from(text, 'utf8');
+      if (bytes.length > MAX_OUTPUT || sha256(bytes) !== digest) { warnOutput('kept', 'HASH_OR_SIZE'); continue; }
+      if (!root) {
+        fs.mkdirSync(commandRunner.keptOutputRoot(), { recursive: true, mode: 0o700 });
+        root = keptStore();
+      }
+      const file = path.join(root, digest);
+      if (!writeExclusive(file, bytes)) {
+        if (!privateFile(file) || sha256(fs.readFileSync(file)) !== digest) {
+          warnOutput('kept', 'ENTRY_CHANGED'); continue;
+        }
+        const now = new Date();
+        fs.utimesSync(file, now, now);
+      }
+      kept = true;
+    } catch (error) { warnOutput('kept', error.code || 'WRITE_FAILED'); }
+  }
+  if (!kept) return;
+  try { pruneOutput(root); }
+  catch (error) { warnOutput('pruned', error.code || 'PRUNE_FAILED'); }
 }
 
 function canonical(value) {
@@ -271,15 +342,17 @@ function run(admitted, options = {}) {
     const after = tree();
     const passed = result.status === 0 && !result.signal && !result.timed_out && !result.error_code
       && !after.error && before.digest === after.digest;
-    results.push(Object.freeze({ argv: [...command.argv], profile: command.profile,
+    const record = Object.freeze({ argv: [...command.argv], profile: command.profile,
       timeout_ms: command.timeout_ms, backend: result.backend?.kind || (command.profile === 'host' ? 'host' : null),
       backend_digest: result.backend?.digest || null, profile_sha256: result.profile_sha256 || null,
       status: result.status ?? null, signal: result.signal || null, timed_out: Boolean(result.timed_out),
       error_code: result.error_code || before.error || after.error || null,
       stdout_sha256: result.stdout_sha256 || sha256(result.stdout || ''),
       stderr_sha256: result.stderr_sha256 || sha256(result.stderr || ''),
-      tree_before: before.digest, tree_after: after.digest, outcome: passed ? 'passed' : 'failed' }));
+      tree_before: before.digest, tree_after: after.digest, outcome: passed ? 'passed' : 'failed' });
+    results.push(record);
     if (!passed) {
+      keepOutput([[result.stdout, record.stdout_sha256], [result.stderr, record.stderr_sha256]]);
       results.push(...admitted.commands.slice(index + 1).map(skipped));
       break;
     }
@@ -441,4 +514,4 @@ function failureReason(failure) {
 
 module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
-  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths });
+  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput });

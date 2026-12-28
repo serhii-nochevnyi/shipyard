@@ -5,6 +5,13 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const accountHome = process.env.HOME;
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-delivery-home-'));
+process.env.HOME = testHome;
+process.on('exit', () => {
+  process.env.HOME = accountHome;
+  fs.rmSync(testHome, { recursive: true, force: true });
+});
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
 const test = (name, callback) => {
   if (process.argv.includes('--rc55-resume-only') && !name.startsWith('rc55 executor')) return;
