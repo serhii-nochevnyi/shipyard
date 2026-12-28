@@ -8132,7 +8132,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/role-artifact-omitted-plans.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/role-artifact-omitted-plans.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/codex-delivery-host.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
@@ -8336,6 +8336,28 @@ tickets:
     checkpoint: merge
     preauthorized: false
     branch: ticket/T-59-14-record-the-operator-acceptance-run-from
+    epic: epic/59-sandbox-opt-in-and-unattended-delivery-defects
+    primary_parent: T-59-13
+    pr_base: ticket/T-59-13-give-the-repair-executor-a-labelled-exce
+    jira: null
+  T-59-15:
+    title: Close redaction gaps and deny executors the raw kept-output store
+    plan: '.planning/phases/59-sandbox-opt-in-and-unattended-delivery-defects/59-15-PLAN.md'
+    phase: '59'
+    repo: null
+    wave: 13
+    declared_depends_on: [T-59-01, T-59-02, T-59-04, T-59-05, T-59-06, T-59-07, T-59-08, T-59-09, T-59-10, T-59-11, T-59-12, T-59-13]
+    depends_on: [T-59-01, T-59-02, T-59-04, T-59-05, T-59-06, T-59-07, T-59-08, T-59-09, T-59-10, T-59-11, T-59-12, T-59-13]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/delivery-pipeline/scripts/command-runner.cjs, plugins/shipyard/.codex-plugin/plugin.json, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs, plugins/shipyard/package-build.json, tests/unit/claude-runtime-host.test.cjs, tests/unit/codex-arch-review-context.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/unit/command-runner.test.cjs]
+    risk: low
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-59-15-close-redaction-gaps-and-deny-executors
     epic: epic/59-sandbox-opt-in-and-unattended-delivery-defects
     primary_parent: T-59-13
     pr_base: ticket/T-59-13-give-the-repair-executor-a-labelled-exce
