@@ -1621,6 +1621,24 @@ function containsCommit(step, oid, tip) {
   try { step('git', ['merge-base', '--is-ancestor', oid, tip]); return true; } catch { return false; }
 }
 
+// @contract: a reported base that trails the verified tip counts as the tip; any other value stays and is refused.
+function verifiedBase(step, base, reported, tip) {
+  if (reported === tip || !validOid(reported)) return reported;
+  const present = oid => { try { step('git', ['cat-file', '-e', `${oid}^{commit}`]); return true; } catch { return false; } };
+  if (!present(reported) || !present(tip)) {
+    try { step('git', ['fetch', '--no-tags', 'origin', canonicalRef(base, 'integration base')]); } catch { return reported; }
+  }
+  return containsCommit(step, reported, tip) ? tip : reported;
+}
+
+// @contract: true when the unbound aggregate command would demand an epic owner for this target.
+function epicOwnerRequired({ graphDir, phase, worktree, branch, base, controller = createRunController() }) {
+  const view = controller.readEpic(bindEpic({ graphDir, phase }));
+  const target = bindEffectTarget({ worktree, branch, relatedBranches: [base] });
+  return view.mode !== 'legacy' || Boolean(view.restart) || view.owner !== null
+    || controller.lookupProtectedTarget(target, { includeOutstanding: true }).status !== 'legacy';
+}
+
 function aggregatePull(ctx, details, number) {
   const { step, repo } = ctx;
   const rows = fullPullRequests(step, repo.slug).filter(pr => {
@@ -1640,7 +1658,9 @@ function aggregatePull(ctx, details, number) {
   }
   if (!rows.length) return null;
   const [row] = rows;
-  const pr = checkPullRequest(livePullRequest(step, repo.slug, row.number), { ...details, repo: repo.slug });
+  const live = livePullRequest(step, repo.slug, row.number);
+  const sha = verifiedBase(step, details.base, live.base?.sha, details.baseOid);
+  const pr = checkPullRequest({ ...live, base: { ...live.base, sha } }, { ...details, repo: repo.slug });
   if (row.head.repo?.full_name?.toLowerCase() !== repo.slug.toLowerCase()
       || row.head.ref !== pr.head.ref || row.base.ref !== pr.base.ref
       || details.marker && (details.requireMarker || row.body?.split('\n').includes(details.marker))
@@ -1847,14 +1867,10 @@ function ordinaryScope(action, argv, options) {
   const meta = Object.entries(graph.epics || {}).find(([key, value]) => Number(key) === phase && value?.branch === branch)?.[1] || null;
   const foreign = rows.every(row => row.repo != null);
   const projectRoot = path.resolve(graphDir, '..', '..');
-  const controller = createRunController();
-  const view = controller.readEpic(bindEpic({ graphDir, phase }));
   const integration = resolveIntegrationBranch({ projectRoot, repo: foreign ? repo.slug : null,
     exec: (_file, ghArgs) => ctx.step('gh', ['repo', 'view', repo.slug, ...ghArgs.slice(ghArgs.indexOf('--json'))]) });
-  const target = bindEffectTarget({ worktree, branch, relatedBranches: [integration] });
   // @security: an unbound effect is allowed only when no epic record and no protection covers the target.
-  if (view.mode !== 'legacy' || view.restart || view.owner !== null
-      || controller.lookupProtectedTarget(target, { includeOutstanding: true }).status !== 'legacy') {
+  if (epicOwnerRequired({ graphDir, phase, worktree, branch, base: integration })) {
     fail('EPIC_OWNER_REQUIRED', 'the effect requires a current epic binding');
   }
   if (requestedBase && canonicalRef(requestedBase, 'integration base') !== canonicalRef(integration, 'integration base')) {
@@ -3202,6 +3218,7 @@ module.exports = Object.freeze({
   bindingReference,
   livePullRequest,
   checkPullRequest,
+  epicOwnerRequired,
   verifyAggregateSubmission,
   verifyPublicationSubmission,
   PDF_REVIEW_SKIP,

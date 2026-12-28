@@ -5,12 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { createVerificationRunner, createHostProfileRunner } = require('./command-runner.cjs');
+const commandRunner = require('./command-runner.cjs');
 const { scopedTree } = require('./delivery-commit-finalizer.cjs');
 
 const MAX_OUTPUT = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_ASSIGNMENT_BYTES = 16 * 1024;
+const KEPT_OUTPUT_MS = 14 * 24 * 60 * 60 * 1000;
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -36,6 +37,76 @@ function writeExclusive(file, value) {
     if (fd !== undefined) fs.closeSync(fd);
     try { fs.unlinkSync(temporary); } catch {}
   }
+}
+
+function keptStore() {
+  const root = commandRunner.keptOutputRoot();
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || (stat.mode & 0o077)) {
+    throw Object.assign(new Error('kept output store is unsafe'), { code: 'UNSAFE_STORE' });
+  }
+  return root;
+}
+
+function privateFile(file) {
+  const stat = fs.lstatSync(file);
+  return stat.isFile() && !(stat.mode & 0o077) && stat.size <= MAX_OUTPUT;
+}
+
+// @contract: returns the kept text only when it still hashes to its name, otherwise null.
+function readKeptOutput(digest) {
+  if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) return null;
+  try {
+    const file = path.join(keptStore(), digest);
+    if (!privateFile(file)) return null;
+    const bytes = fs.readFileSync(file);
+    return sha256(bytes) === digest ? bytes.toString('utf8') : null;
+  } catch { return null; }
+}
+
+// @security: pruning stays in the one store and removes regular files only, so no link is followed.
+function pruneOutput(root) {
+  const cutoff = Date.now() - KEPT_OUTPUT_MS;
+  for (const name of fs.readdirSync(root)) {
+    const file = path.join(root, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile() && stat.mtimeMs < cutoff) fs.unlinkSync(file);
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+}
+
+function warnOutput(action, reason) {
+  process.stderr.write(`host-verification: failed output was not ${action} (${reason})\n`);
+}
+
+// @security: output is stored whole under its recorded hash or not at all, and is never printed.
+function keepOutput(streams) {
+  let root;
+  let kept = false;
+  for (const [text, digest] of streams) {
+    if (!text) continue;
+    try {
+      const bytes = Buffer.from(text, 'utf8');
+      if (bytes.length > MAX_OUTPUT || sha256(bytes) !== digest) { warnOutput('kept', 'HASH_OR_SIZE'); continue; }
+      if (!root) {
+        fs.mkdirSync(commandRunner.keptOutputRoot(), { recursive: true, mode: 0o700 });
+        root = keptStore();
+      }
+      const file = path.join(root, digest);
+      if (!writeExclusive(file, bytes)) {
+        if (!privateFile(file) || sha256(fs.readFileSync(file)) !== digest) {
+          warnOutput('kept', 'ENTRY_CHANGED'); continue;
+        }
+        const now = new Date();
+        fs.utimesSync(file, now, now);
+      }
+      kept = true;
+    } catch (error) { warnOutput('kept', error.code || 'WRITE_FAILED'); }
+  }
+  if (!kept) return;
+  try { pruneOutput(root); }
+  catch (error) { warnOutput('pruned', error.code || 'PRUNE_FAILED'); }
 }
 
 function canonical(value) {
@@ -223,11 +294,12 @@ function toolScratchPaths(worktree) {
   return scratch;
 }
 
-function defaultSandboxRunner(worktree, stateRoot, program) {
+function defaultSandboxRunner(worktree, stateRoot, program, grant) {
   const commonDir = execFileSync('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
     { encoding: 'utf8', timeout: 10000 }).trim();
-  return createVerificationRunner({ readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
-    scratchPaths: toolScratchPaths(worktree),
+  return commandRunner.createVerificationRunner({
+    readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
+    grant, worktree, scratchPaths: toolScratchPaths(worktree),
     deniedPaths: [stateRoot, path.join(os.homedir(), '.gnupg'), path.join(os.homedir(), '.ssh'),
       ...(process.env.GNUPGHOME ? [process.env.GNUPGHOME] : []),
       ...(process.env.SSH_AUTH_SOCK ? [process.env.SSH_AUTH_SOCK] : [])],
@@ -259,9 +331,9 @@ function run(admitted, options = {}) {
       const spec = { id: 'plan-' + (results.length + 1), executable: executable(command.argv[0], worktree),
         argv: command.argv.slice(1), cwd: worktree, timeoutMs: command.timeout_ms, maxOutputBytes: MAX_OUTPUT };
       const runner = command.profile === 'host'
-        ? options.hostRunner || createHostProfileRunner({ timeoutMs: command.timeout_ms, maxOutput: MAX_OUTPUT,
+        ? options.hostRunner || commandRunner.createHostProfileRunner({ timeoutMs: command.timeout_ms, maxOutput: MAX_OUTPUT,
           envAllowList: ['PATH', 'LANG', 'LC_ALL'] })
-        : options.sandboxRunner || defaultSandboxRunner(worktree, options.stateRoot, spec.executable);
+        : options.sandboxRunner || defaultSandboxRunner(worktree, options.stateRoot, spec.executable, options.grant);
       result = runner.run(spec);
     } catch (error) {
       result = { status: null, signal: null, timed_out: false, error_code: error.code || 'RUNNER_FAILED',
@@ -270,20 +342,45 @@ function run(admitted, options = {}) {
     const after = tree();
     const passed = result.status === 0 && !result.signal && !result.timed_out && !result.error_code
       && !after.error && before.digest === after.digest;
-    results.push(Object.freeze({ argv: [...command.argv], profile: command.profile,
+    const record = Object.freeze({ argv: [...command.argv], profile: command.profile,
       timeout_ms: command.timeout_ms, backend: result.backend?.kind || (command.profile === 'host' ? 'host' : null),
       backend_digest: result.backend?.digest || null, profile_sha256: result.profile_sha256 || null,
       status: result.status ?? null, signal: result.signal || null, timed_out: Boolean(result.timed_out),
       error_code: result.error_code || before.error || after.error || null,
       stdout_sha256: result.stdout_sha256 || sha256(result.stdout || ''),
       stderr_sha256: result.stderr_sha256 || sha256(result.stderr || ''),
-      tree_before: before.digest, tree_after: after.digest, outcome: passed ? 'passed' : 'failed' }));
+      tree_before: before.digest, tree_after: after.digest, outcome: passed ? 'passed' : 'failed' });
+    results.push(record);
     if (!passed) {
+      keepOutput([[result.stdout, record.stdout_sha256], [result.stderr, record.stderr_sha256]]);
       results.push(...admitted.commands.slice(index + 1).map(skipped));
       break;
     }
   }
   return Object.freeze(results);
+}
+
+// @contract: grant identity ignores cache order; an absent grant and null are the same identity.
+function grantIdentity(grant) {
+  return canonical(grant ? { ...grant, cacheRead: [...grant.cacheRead].sort() } : null);
+}
+
+// @security: a record names a granted directory in home-relative form only, never as an absolute path.
+function homeForm(directory, home) {
+  for (const base of ['', '.cache', 'Library/Caches', '.npm']) {
+    let root;
+    try { root = fs.realpathSync(path.join(home, base)); } catch { continue; }
+    const relative = path.relative(root, directory);
+    if (relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) {
+      return path.posix.join('~', base, relative);
+    }
+  }
+  throw refusal('granted cache directory has no home-relative form');
+}
+
+function recordedGrant(grant, home) {
+  return { repo: grant.repo, cache_read: grant.cacheRead.map((directory) => homeForm(directory, home)).sort(),
+    loopback: grant.loopback, unix_sockets: grant.unixSockets };
 }
 
 function evidence(results, meta) {
@@ -299,7 +396,8 @@ function evidence(results, meta) {
   }
   const payload = { schema: 'shipyard.host-verification.v1', ticket: meta.ticket || null,
     plan_sha256: meta.plan_sha256 || null,
-    verification: meta.configured === false ? 'not-configured' : 'configured', results };
+    verification: meta.configured === false ? 'not-configured' : 'configured', results,
+    ...(meta.grant && meta.configured !== false && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
   const envelope = { format: 'shipyard.host-authenticated.v1', payload,
     integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key).update(canonical(payload)).digest('hex') } };
   const digest = sha256(canonical(envelope));
@@ -339,15 +437,55 @@ function readEvidence(file, digest) {
   return envelope.payload;
 }
 
+const EXCERPT_BYTES = 2048;
+
+function endBytes(text, limit) {
+  const bytes = Buffer.from(text, 'utf8');
+  let start = Math.max(0, bytes.length - limit);
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.subarray(start).toString('utf8');
+}
+
+// @security: returns untrusted text, each stream redacted whole before the cut, or null when it cannot be trusted.
+function failureExcerpt(stateRoot, evidenceDigest) {
+  if (typeof stateRoot !== 'string' || !/^[0-9a-f]{64}$/.test(evidenceDigest || '')) return null;
+  let record;
+  try { record = readEvidence(path.join(stateRoot, 'verification', evidenceDigest + '.json'), evidenceDigest); }
+  catch { return null; }
+  const failed = record?.results?.find((result) => result.outcome === 'failed');
+  if (!failed) return null;
+  const stopped = failed.timed_out || failed.signal || failed.error_code === 'ENOBUFS';
+  const texts = [];
+  for (const digest of [failed.stdout_sha256, failed.stderr_sha256]) {
+    if (digest === sha256('')) continue;
+    let text = readKeptOutput(digest);
+    if (text === null) return null;
+    // @security: a capped or stopped stream can end inside a secret, so its partial last line is dropped.
+    if (stopped || Buffer.byteLength(text, 'utf8') >= MAX_OUTPUT - 3) {
+      if (!text.includes('\n')) return null;
+      text = text.slice(0, text.lastIndexOf('\n') + 1);
+    }
+    const redacted = commandRunner.redact(commandRunner.plainText(text)).trimEnd();
+    if (redacted) texts.push(redacted);
+  }
+  if (!texts.length) return null;
+  if (texts.length === 1) return endBytes(texts[0], EXCERPT_BYTES);
+  const budget = EXCERPT_BYTES - 1;
+  const [out, err] = texts.map((text) => Buffer.byteLength(text, 'utf8'));
+  const outLimit = Math.max(Math.floor(budget / 2), budget - err);
+  const head = endBytes(texts[0], Math.min(out, outLimit));
+  return `${head}\n${endBytes(texts[1], budget - Buffer.byteLength(head, 'utf8'))}`;
+}
+
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
-  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest }) {
+  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant, home }) {
   const commands = planCommands(planText);
   const admitted = !commands.length && !Array.isArray(allowList)
     ? { commands: [], not_allowed: [], configured: false } : admit(commands, allowList);
   const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified, caseOnlyRenames,
-    sandboxRunner, hostRunner, treeDigest });
+    sandboxRunner, hostRunner, treeDigest, grant });
   const sealed = evidence(results, { stateRoot, ticket, plan_sha256: planSha256,
-    configured: admitted.configured });
+    configured: admitted.configured, grant, home });
   if (admitted.configured && (!results.length || sealed.outcome !== 'passed')) {
     const failure = results.find((result) => result.outcome !== 'passed');
     const environmentFailure = failure?.error_code === 'VERIFICATION_ENVIRONMENT_UNAVAILABLE';
@@ -415,5 +553,5 @@ function failureReason(failure) {
 }
 
 module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
-  collectVerificationEvidence: verifyPlan, verifyPlan,
-  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths });
+  collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
+  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt });

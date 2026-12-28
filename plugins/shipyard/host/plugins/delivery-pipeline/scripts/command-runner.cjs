@@ -27,15 +27,105 @@ function tail(value, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   return text.length > limit ? `…${text.slice(-limit)}` : text;
 }
 
-function redact(value) {
+const TERMINAL_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])/g;
+const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z0-9 ]{0,40}-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY[A-Z0-9 ]{0,40}-----|$)/g;
+const URL_PASSWORD = /(:\/\/[^\s/?#:"]*:)[^\s/?#"]+@/g;
+const ASSIGNMENT = /(?<![\w.-])(?=[\w.-]*?(?:key|secret|token|passw(?:or)?d|credential))([\w.-]+)(["']?[ \t]*=(?![=>])[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"']+)/gi;
+const ENV_FIELD = /(?<![\w.-])(?=[A-Z0-9_]*?(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL))([A-Z][A-Z0-9_]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const FORGE_TOKEN = /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6}[A-Za-z0-9_]*/g;
+const PROVIDER_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*/g;
+const CLOUD_KEY_ID = /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g;
+const DOTTED_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
+const HEADER_QUOTED = [
+  /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*")(?=[^"\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
+  /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*')(?=[^'\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
+  /("[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
+  /('[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
+];
+const HEADER_BARE = /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*)(?![:="' \t\n]|\[REDACTED\]["'])[^\n]+/gi;
+// @security: the bounded tail keeps repeated URLs linear; digits before the first slash are a port.
+const URL_SLASH_PASSWORD = /(:\/\/[^\s/?#:"[]*:)(?!\d{1,5}\/)[^\s?#"@/]+\/[^\s?#"]{0,512}@/g;
+const URL_TOKEN = /(:\/\/)(?!git@)[^\s/?#:"'<>]+@(?=[^\s/?#"'@]*(?:[/?#\s"']|$))/g;
+const SECRET_FLAG_NAME = '--[\\w-]*?(?:password|passwd|token|secret|api[-_]?key|(?:access|private)[-_]?key|authorization|cookie)';
+const SECRET_FLAG = new RegExp(`^${SECRET_FLAG_NAME}$`, 'i');
+const FLAG_VALUE = new RegExp(`((?<![\\w-])${SECRET_FLAG_NAME}(?![\\w-])[ \\t]+)(?!--)("[^"\\n]*"|'[^'\\n]*'|[^\\s"']+)`, 'gi');
+const CAMEL_FIELD = /(?<![\w.-])(?=[A-Za-z0-9]*?(?:[Kk]ey|[Ss]ecret|[Tt]oken|[Pp]assw|[Cc]redential))([A-Za-z][A-Za-z0-9]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const CAMEL_SECRET = /(?:api|access|secret|private|auth|client|signing|encryption)Keys?$|[a-z0-9]Token$|(?:[Ss]ecret|[Pp]assw(?:or)?d|[Cc]redential)s?(?=[A-Z]|$)/;
+const PACKAGE_TOKEN = /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{30}[A-Za-z0-9]*|glpat-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*|xox[abeoprs]-[A-Za-z0-9-]{8}[A-Za-z0-9-]*)/g;
+
+// @security: a name holding "key" only inside a word hides values of 8 or more characters with letters and digits.
+function redactAssignment(match, name, separator, value) {
+  const segments = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').split(/[_.-]+/);
+  const named = /secret|token|passw(?:or)?d|credential/i.test(name)
+    || segments.some((part) => /^(?:api|access|secret|private|auth|client|signing|encryption)?keys?\d*$/i.test(part));
+  const quote = /^["']/.test(value) ? value[0] : '';
+  const bare = value.slice(quote.length, quote && value.endsWith(quote) ? -1 : undefined);
+  if (!named && !(bare.length >= 8 && /[A-Za-z]/.test(bare) && /\d/.test(bare))) return match;
+  return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+function redactCamelField(match, name, separator, value) {
+  if (!/[a-z][A-Z]/.test(name) || !CAMEL_SECRET.test(name)) return match;
+  const quote = /^["']/.test(value) ? value[0] : '';
+  return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+function redactFlagValue(match, flag, value) {
+  const quote = /^["']/.test(value) ? value[0] : '';
+  return `${flag}${quote}[REDACTED]${quote}`;
+}
+
+// @contract: eyJ glued to a word starts a token only when the next segment also begins with eyJ.
+function redactWebToken(run) {
+  if (!run.includes('eyJ')) return run;
+  const parts = run.split('.');
+  const separated = /(?<![A-Za-z0-9])eyJ/;
+  const index = parts.findIndex((part, at) => at + 2 < parts.length
+    && (separated.test(part) || (part.includes('eyJ') && parts[at + 1].startsWith('eyJ'))));
+  if (index < 0) return run;
+  const found = parts[index].search(separated);
+  const start = found >= 0 ? found : parts[index].indexOf('eyJ');
+  return [...parts.slice(0, index), `${parts[index].slice(0, start)}[REDACTED]`].join('.');
+}
+
+// @security: removes control characters before redaction so that none can split a secret; line breaks stay boundaries.
+function plainText(value) {
   return String(value || '')
+    .replace(TERMINAL_ESCAPE, '')
+    .replace(/\r\n?|[\u000b\u000c]/g, '\n')
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '');
+}
+
+// @security: every pattern here must stay linear on large untrusted text.
+function redact(value) {
+  const headers = [...HEADER_QUOTED, HEADER_BARE].reduce((text, pattern) => text.replace(pattern, '$1[REDACTED]'),
+    String(value || '').replace(TERMINAL_ESCAPE, '').replace(PRIVATE_KEY_BLOCK, '[REDACTED]'));
+  return headers
     .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
     .replace(/((?:--?|["']?)(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[=:]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]')
-    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]');
+    .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]')
+    .replace(URL_SLASH_PASSWORD, '$1[REDACTED]@')
+    .replace(URL_PASSWORD, '$1[REDACTED]@')
+    .replace(URL_TOKEN, '$1[REDACTED]@')
+    .replace(FLAG_VALUE, redactFlagValue)
+    .replace(ASSIGNMENT, redactAssignment)
+    .replace(ENV_FIELD, redactAssignment)
+    .replace(CAMEL_FIELD, redactCamelField)
+    .replace(PACKAGE_TOKEN, '[REDACTED]')
+    .replace(FORGE_TOKEN, '[REDACTED]')
+    .replace(PROVIDER_KEY, '[REDACTED]')
+    .replace(CLOUD_KEY_ID, '[REDACTED]')
+    .replace(DOTTED_RUN, redactWebToken);
+}
+
+// @security: a secret flag and its value arrive as two elements, so the pair is matched across them.
+function redactArgv(values) {
+  return values.map((value, at) => (at > 0 && SECRET_FLAG.test(String(values[at - 1]))
+    && !String(value).startsWith('--') ? '[REDACTED]' : redact(value)));
 }
 
 function displayCommand(file, args = []) {
-  return [file, ...args].map((value) => redact(value)).join(' ');
+  return redactArgv([file, ...args]).join(' ');
 }
 
 function runBounded(file, args = [], options = {}) {
@@ -60,7 +150,7 @@ function runBounded(file, args = [], options = {}) {
   return {
     command: displayCommand(file, args),
     file,
-    args: args.map((value) => redact(value)),
+    args: redactArgv([file, ...args]).slice(1),
     status: result.status === undefined ? null : result.status,
     signal: result.signal || null,
     stdout: typeof result.stdout === 'string' ? result.stdout : '',
@@ -308,8 +398,8 @@ function diagnostic(result, limit = DEFAULT_DIAGNOSTIC_BYTES) {
   if (result.timedOut) parts.push(`timed out after ${result.timeoutMs}ms`);
   else if (result.error) parts.push(redact(result.error.message || String(result.error)));
   else if (result.status !== 0) parts.push(`exited ${result.status}${result.signal ? ` (${result.signal})` : ''}`);
-  const stderr = redact(tail(result.stderr, limit));
-  const stdout = redact(tail(result.stdout, limit));
+  const stderr = tail(redact(result.stderr), limit);
+  const stdout = tail(redact(result.stdout), limit);
   if (stderr) parts.push(`stderr: ${stderr}`);
   if (stdout && !stderr) parts.push(`stdout: ${stdout}`);
   return parts.join('; ') || 'completed successfully';
@@ -347,6 +437,27 @@ function realOrResolved(file) {
   try { return fs.realpathSync(file); } catch (_) { return path.resolve(file); }
 }
 
+// @contract: one store of failed output serves every run, worktree and runtime of the account.
+function keptOutputRoot() {
+  return path.join(os.homedir(), '.local', 'state', 'shipyard', 'verification-output');
+}
+
+function throughClosestAncestor(file) {
+  const rest = [];
+  for (let current = path.resolve(file); ; current = path.dirname(current)) {
+    try { return path.join(fs.realpathSync(current), ...rest); }
+    catch (_) {
+      if (path.dirname(current) === current) return path.resolve(file);
+      rest.unshift(path.basename(current));
+    }
+  }
+}
+
+// @contract: the deny path of the kept output store, which may not exist yet.
+function keptOutputDenyPath() {
+  return throughClosestAncestor(keptOutputRoot());
+}
+
 function selectSandboxBackend(options = {}) {
   const platform = options.platform || process.platform;
   const kind = platform === 'darwin' ? 'sandbox-exec' : platform === 'linux' ? 'bwrap' : null;
@@ -370,7 +481,23 @@ function sbplString(value) {
   return JSON.stringify(value);
 }
 
-function darwinProfile({ writable, denied, readOnly, temporary, scratch = [] }) {
+// @security: in the worktree a socket grant creates and unlinks socket vnodes only, never another file type.
+function darwinGrantRules(grant, worktree, writable) {
+  const rules = [];
+  if (grant?.loopback) {
+    rules.push('(allow network-bind (local ip "localhost:*"))', '(allow network-inbound (local ip "localhost:*"))',
+      '(allow network-outbound (remote ip "localhost:*"))');
+  }
+  if (grant?.unixSockets) {
+    const under = (side) => [worktree, writable].map((entry) => `(${side} unix-socket (subpath ${sbplString(entry)}))`).join(' ');
+    rules.push(`(allow network-bind ${under('local')})`, `(allow network-inbound ${under('local')})`,
+      `(allow network-outbound ${under('remote')})`,
+      `(allow file-write-create file-write-unlink (require-all (subpath ${sbplString(worktree)}) (vnode-type SOCKET)))`);
+  }
+  return rules;
+}
+
+function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], grant = null, worktree = null }) {
   const temporaryPaths = [...new Set([temporary, '/private/tmp', '/tmp'])];
   return [
     '(version 1)',
@@ -380,16 +507,17 @@ function darwinProfile({ writable, denied, readOnly, temporary, scratch = [] }) 
     `(allow file-write* ${[writable, ...temporaryPaths].map((entry) => `(subpath ${sbplString(entry)})`).join(' ')} (literal "/dev/null"))`,
     ...readOnly.map((entry) => `(deny file-write* (subpath ${sbplString(entry)}))`),
     ...scratch.map((entry) => `(allow file-write* (subpath ${sbplString(entry)}))`),
+    ...darwinGrantRules(grant, worktree, writable),
     ...denied.map((entry) => `(deny file-read* file-write* (subpath ${sbplString(entry)}))`),
     '(allow file-ioctl (literal "/dev/null"))',
     '',
   ].join('\n');
 }
 
-function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [] }) {
+function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], grant = null }) {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv'];
   const mounted = [];
-  for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly]) {
+  for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly, ...(grant?.cacheRead || [])]) {
     if (!fs.existsSync(entry) || mounted.includes(entry)) continue;
     mounted.push(entry);
     args.push('--ro-bind', entry, entry);
@@ -424,7 +552,10 @@ function verificationSpec(spec) {
 
 function bounded(text, limit) {
   const buffer = Buffer.from(text || '', 'utf8');
-  return buffer.length > limit ? buffer.subarray(0, limit).toString('utf8') : buffer.toString('utf8');
+  if (buffer.length <= limit) return buffer.toString('utf8');
+  let end = limit;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString('utf8');
 }
 
 function createVerificationRunner(options = {}) {
@@ -433,10 +564,18 @@ function createVerificationRunner(options = {}) {
     throw sandboxError('SANDBOX_UNAVAILABLE', 'verification runner requires a host-approved OS sandbox backend');
   }
   const readOnly = [...new Set((options.readOnlyPaths || []).map(realOrResolved))];
-  const denied = [...new Set((options.deniedPaths || []).map(realOrResolved))];
+  // @security: no sandboxed command reads kept output, also when the store does not exist yet.
+  const denied = [...new Set([...(options.deniedPaths || []).map(realOrResolved),
+    keptOutputDenyPath()])];
   const allow = new Set(options.envAllowlist || ['PATH', 'LANG', 'LC_ALL']);
   const sourceEnv = options.env || process.env;
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
+  const grant = options.grant || null;
+  const worktree = options.worktree ? realOrResolved(options.worktree) : null;
+  const sockets = Boolean(grant?.unixSockets);
+  if (sockets && !worktree) throw sandboxError('SANDBOX_UNAVAILABLE', 'a socket grant needs the worktree path');
+  // @invariant: a socket grant moves the one run directory to a short root so socket paths stay within the limit.
+  const runRoot = sockets ? realOrResolved(options.runTempRoot || '/tmp') : tempRoot;
   // @security: scratch is a real directory inside a read-only root and outside every denied path.
   const scratch = [...new Set((options.scratchPaths || []).map((entry) => path.resolve(entry)))].filter((entry) => {
     let real;
@@ -453,22 +592,23 @@ function createVerificationRunner(options = {}) {
     }
     const manager = preparePackageManager(spec, sourceEnv, readOnly);
     const commandReadOnly = [...readOnly, ...(manager?.readOnly || [])];
-    const writable = fs.realpathSync(fs.mkdtempSync(path.join(tempRoot, 'shipyard-verify-')));
+    const writable = fs.realpathSync(fs.mkdtempSync(path.join(runRoot, sockets ? 'sy-' : 'shipyard-verify-')));
     try {
       const env = {};
       for (const key of allow) if (typeof sourceEnv[key] === 'string') env[key] = sourceEnv[key];
       env.TMPDIR = writable;
       env.HOME = writable;
-      if (manager) Object.assign(env, manager.env);
+      Object.assign(env, grant?.cacheEnv, manager?.env);
       let file;
       let args;
       let profile;
       if (backend.kind === 'sandbox-exec') {
-        profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch });
+        profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch,
+          grant, worktree });
         file = backend.path;
         args = ['-p', profile, spec.executable, ...spec.argv];
       } else {
-        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch });
+        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch, grant });
         profile = prefix.join('\0');
         file = backend.path;
         args = [...prefix, spec.executable, ...spec.argv];
@@ -511,7 +651,7 @@ function createVerificationRunner(options = {}) {
     const probe = run({ id: 'sandbox-probe', executable: process.execPath, argv: ['-e', ''],
       cwd: readOnly[0] || tempRoot, timeoutMs: 10_000, maxOutputBytes: 4096 });
     if (probe.status !== 0 || probe.error_code || probe.timed_out) {
-      throw sandboxError('SANDBOX_UNAVAILABLE', `${backend.kind} cannot apply a profile here (${tail(probe.stderr, 200) || probe.error_code || probe.status}); run verification on a host that permits it`);
+      throw sandboxError('SANDBOX_UNAVAILABLE', `${backend.kind} cannot apply a profile here (${tail(redact(probe.stderr), 200) || probe.error_code || probe.status}); run verification on a host that permits it`);
     }
   }
   return Object.freeze({ backend, run });
@@ -548,12 +688,17 @@ module.exports = {
   selectSandboxBackend,
   createVerificationRunner,
   createHostProfileRunner,
+  keptOutputRoot,
+  keptOutputDenyPath,
+  darwinProfile,
+  linuxArguments,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_BUFFER_BYTES,
   diagnostic,
   deadlineError,
   displayCommand,
   redact,
+  plainText,
   runBounded,
   armGroupDeadline,
   runScoped,

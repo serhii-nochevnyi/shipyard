@@ -884,10 +884,12 @@ for (const jira of shapes) test('R-11 publication: the sealed round 4 shows the 
     atLimit(f, false);
     const push = pusher(f);
     const sealed = extendedRound(f, push, 4, f.live().headRefOid);
-    const line = `round 4 of 3, extended by Ada Lovelace at ${sealed.extension.at.slice(0, 16)}Z: fixes pushed for the findings`;
+    const line = `round 4 of 3, extended at ${sealed.extension.at.slice(0, 16)}Z: fixes pushed for the findings`;
     const result = flow.publish({ ...f.input(), live: undefined }, options);
     assert.deepEqual([result.status.ok, result.comment.ok], [true, true]);
     assert.equal(writes[0].description, 'code review: 1 blocking issues, 0 notes; ' + line);
+    assert.deepEqual([readRecords(f)[0].operator, sealed.extension.operator], ['Ada Lovelace', 'Ada Lovelace']);
+    assert.doesNotMatch(writes[0].description + comments[0].body, /Ada|Lovelace/);
     assert.deepEqual(comments[0].body.split('\n').slice(0, 3), ['<!-- code-review -->', 'Code review \u2014 round 4, scope delta', line]);
     extendedRound(f, push, 5, sealed.head);
     push();

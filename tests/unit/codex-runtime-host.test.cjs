@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const { suite, test: harnessTest, done, assert } = require('./assert-harness.cjs');
 const originalRuntimeCases = [];
@@ -30,6 +31,7 @@ const {
   signerPermissionProfileArgs,
   parseCodexStream,
   probeCodexRuntime,
+  outboundChecks,
 } = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
 const { launchAgent } = require('../../plugins/delivery-pipeline/scripts/codex-agent.cjs');
 const { createCodexDispatchAdapter } = require('../../plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs');
@@ -1420,6 +1422,486 @@ test('focused runtime association cannot be minted from serialized contract mark
   assert.throws(() => context.authenticateFocusedLaunch({ prepared: {
     review_contract: context.FOCUSED_CONTRACT, ticket: 'T-49-20' } }, 'forged', {
     ticket: 'T-49-20', phase: 49, worktree: '/tmp', dispatch_id: 'forged' }), /private host custody/);
+});
+
+function grantFixture() {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-codex-grant-')));
+  const [root, runTempRoot, cache, extension] = ['worktree', 'run-temp', 'cache', 'extension'].map((name) => {
+    fs.mkdirSync(path.join(base, name));
+    return path.join(base, name);
+  });
+  return { base, root, runTempRoot, cache, extension, codeHome: path.join(base, 'codex-home') };
+}
+
+const fullGrant = (f) => ({ repo: 'owner/repo', cacheRead: [f.cache], cacheEnv: { npm_config_cache: f.cache },
+  loopback: true, unixSockets: true });
+const cacheGrant = (f) => ({ ...fullGrant(f), loopback: false, unixSockets: false });
+const loopbackGrant = (f) => ({ ...fullGrant(f), cacheRead: [], cacheEnv: {}, unixSockets: false });
+const probed = (kind, outcome = 'refused') => JSON.stringify({ probe: kind, outcome }) + '\n';
+const effectiveSettings = () => ({ config: {
+  default_permissions: 'shipyard-runtime',
+  features: { network_proxy: { enabled: true } },
+  permissions: { 'shipyard-runtime': { extends: ':workspace', filesystem: { glob_scan_max_depth: null }, network: null } },
+} });
+const denying = () => ({
+  direct: () => probed('direct'), proxy: () => probed('proxy'), settings: () => effectiveSettings(),
+});
+
+function grantOptions(f, extra = {}) {
+  return { scope: { ...SCOPE, worktree: f.root }, capabilities, transcriptDir: null, env: { CODEX_HOME: f.codeHome },
+    platform: 'darwin', runTempRoot: f.runTempRoot, outboundChecks: denying(), ...extra };
+}
+
+function recordingSpawn(f, calls, model = 'gpt-6-luna', effort = 'max') {
+  return (executable, args, options) => {
+    const session = crypto.randomUUID();
+    const tmp = options.env.TMPDIR;
+    calls.push({ args, options, runDirectories: fs.readdirSync(f.runTempRoot),
+      mode: tmp && tmp.startsWith(f.runTempRoot) ? fs.statSync(tmp).mode & 0o777 : null });
+    writeSession(f.codeHome, session, model, effort);
+    return childFor(stream(session), 0, 24038);
+  };
+}
+
+async function grantLaunch(f, sandboxGrant, extra = {}, sandbox = 'workspace-write') {
+  const calls = [];
+  const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls), ...extra }));
+  const result = await launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max', sandbox_mode: sandbox,
+    dispatch_id: 'grant-dispatch', sandboxGrant });
+  return { result, calls, args: calls[0].args, env: calls[0].options.env };
+}
+
+const configValue = (args, key) => args.filter((value) => value.startsWith(key + '='));
+
+async function withGrantFixture(action) {
+  const f = grantFixture();
+  try { await action(f); } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
+}
+
+test('a full grant renders cache reads, loopback, both socket paths and a removed private run directory', () => withGrantFixture(async (f) => {
+  const { result, calls, args, env } = await grantLaunch(f, fullGrant(f));
+  const run = env.TMPDIR;
+  assert.equal(path.dirname(run), f.runTempRoot);
+  assert.ok(path.basename(run).length <= 16);
+  assert.equal(calls[0].mode, 0o700);
+  assert.deepEqual(calls[0].runDirectories, [path.basename(run)]);
+  assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+  assert.equal(env.npm_config_cache, f.cache);
+  const [filesystem] = configValue(args, 'permissions.shipyard-runtime.filesystem');
+  assert.ok(filesystem.endsWith(`,${JSON.stringify(run)}="write",${JSON.stringify(f.cache)}="read"}`));
+  assert.deepEqual(configValue(args, 'permissions.shipyard-runtime.network'), ['permissions.shipyard-runtime.network='
+    + `{enabled=true,allow_local_binding=true,unix_sockets={${JSON.stringify(f.root)}="allow",${JSON.stringify(run)}="allow"}}`]);
+  assert.deepEqual(configValue(args, 'features.network_proxy.enabled'), ['features.network_proxy.enabled=true']);
+  assert.ok(args.includes('--ignore-rules'));
+  assert.ok(!args.some((value) => value.includes('domains')));
+  assert.deepEqual(result.runtime_evidence.sandbox_evidence.write_paths, [run]);
+  assert.deepEqual(result.runtime_evidence.sandbox_evidence.grant,
+    { read_paths: [f.cache], socket_paths: [f.root, run], loopback: true });
+}));
+
+test('a cache-only grant adds read rules and the proxy feature, and no network table or run directory', () => withGrantFixture(async (f) => {
+  const plain = await grantLaunch(f, undefined);
+  const { args, env, calls } = await grantLaunch(f, cacheGrant(f));
+  assert.deepEqual(configValue(args, 'permissions.shipyard-runtime.network'), []);
+  assert.ok(configValue(args, 'permissions.shipyard-runtime.filesystem')[0].includes(`${JSON.stringify(f.cache)}="read"`));
+  assert.ok(!configValue(args, 'permissions.shipyard-runtime.filesystem')[0].includes('="write"'));
+  assert.ok(args.includes('features.network_proxy.enabled=true'));
+  assert.equal(env.TMPDIR, plain.env.TMPDIR);
+  assert.deepEqual(calls[0].runDirectories, []);
+}));
+
+test('a loopback-only grant has local binding and no unix socket, read rule, write rule or cache variable', () => withGrantFixture(async (f) => {
+  const plain = await grantLaunch(f, undefined);
+  const { args, env, calls } = await grantLaunch(f, loopbackGrant(f));
+  assert.deepEqual(configValue(args, 'permissions.shipyard-runtime.network'),
+    ['permissions.shipyard-runtime.network={enabled=true,allow_local_binding=true}']);
+  assert.ok(args.includes('features.network_proxy.enabled=true'));
+  assert.ok(!args.some((value) => value.includes('unix_sockets') || value.includes('="read"') || value.includes('="write"')));
+  assert.equal(env.TMPDIR, plain.env.TMPDIR);
+  assert.equal(env.npm_config_cache, plain.env.npm_config_cache);
+  assert.deepEqual(calls[0].runDirectories, []);
+}));
+
+test('a launch without a grant, on Linux or read-only keeps the ordinary arguments, environment and evidence', () => withGrantFixture(async (f) => {
+  let checked = 0;
+  const outboundChecks = { direct: () => { checked++; }, proxy: () => { checked++; }, settings: () => { checked++; } };
+  const plain = await grantLaunch(f, undefined, { outboundChecks });
+  const sandbox = plain.result.runtime_evidence.sandbox_evidence;
+  assert.deepEqual(Object.keys(sandbox), ['profile', 'base_profile', 'protected_paths']);
+  const start = plain.args.indexOf('default_permissions="shipyard-runtime"') - 1;
+  const expected = signerPermissionProfileArgs(sandbox.protected_paths, 'workspace-write');
+  assert.deepEqual(plain.args.slice(start, start + expected.length), expected);
+  assert.ok(!plain.args.some((value) => value.includes('network_proxy') || value.includes('.network=')));
+  assert.ok(!plain.args.includes('--ignore-rules'));
+  const linux = await grantLaunch(f, fullGrant(f), { outboundChecks, platform: 'linux' });
+  assert.deepEqual(linux.args, plain.args);
+  assert.deepEqual(linux.env, plain.env);
+  assert.deepEqual(linux.result.runtime_evidence.sandbox_evidence, sandbox);
+  const readOnly = await grantLaunch(f, fullGrant(f), { outboundChecks }, 'read-only');
+  assert.equal(readOnly.env.TMPDIR, plain.env.TMPDIR);
+  assert.deepEqual(Object.keys(readOnly.result.runtime_evidence.sandbox_evidence), ['profile', 'base_profile', 'protected_paths']);
+  assert.equal(checked, 0);
+  assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+}));
+
+test('the default run directory root is the resolved system temporary directory', () => withGrantFixture(async (f) => {
+  const original = fs.mkdtempSync;
+  const systemPrefix = path.join(fs.realpathSync('/tmp'), 'sy-');
+  let redirected = 0;
+  fs.mkdtempSync = (prefix, ...rest) => {
+    if (prefix !== systemPrefix) return original.call(fs, prefix, ...rest);
+    redirected++;
+    return original.call(fs, path.join(f.runTempRoot, 'sy-'), ...rest);
+  };
+  try {
+    const { env } = await grantLaunch(f, fullGrant(f), { runTempRoot: undefined });
+    assert.equal(path.dirname(env.TMPDIR), f.runTempRoot);
+    assert.equal(redirected, 2);
+  } finally { fs.mkdtempSync = original; }
+}));
+
+test('outbound checks get the launch config arguments, directory and a new empty CODEX_HOME', () => withGrantFixture(async (f) => {
+  const seen = [];
+  const observe = (answer) => (request) => {
+    seen.push({ ...request, homeEntries: fs.readdirSync(request.env.CODEX_HOME) });
+    return answer();
+  };
+  const checks = denying();
+  const { args, env } = await grantLaunch(f, fullGrant(f), { outboundChecks: {
+    direct: observe(checks.direct), proxy: observe(checks.proxy), settings: observe(checks.settings) } });
+  const configArgs = args.flatMap((value, index) => (value === '--config' ? [value, args[index + 1]] : []));
+  assert.equal(seen.length, 3);
+  for (const request of seen) {
+    assert.deepEqual(request.configArgs, configArgs);
+    assert.equal(request.cwd, f.root);
+    assert.equal(request.executable, 'codex');
+    assert.equal(request.env.TMPDIR, env.TMPDIR);
+    assert.notEqual(request.env.CODEX_HOME, f.codeHome);
+    assert.deepEqual(request.homeEntries, []);
+    assert.ok(!fs.existsSync(request.env.CODEX_HOME));
+  }
+}));
+
+const layered = (change) => () => { const value = effectiveSettings(); change(value.config); return value; };
+const managed = (network) => () => ({ ...effectiveSettings(), requirements: { network } });
+const OUTBOUND_REFUSALS = {
+  'a managed requirement allows a domain': { settings: managed({ domains: { 'example.org': 'allow' } }) },
+  'a managed requirement lists an allowed domain': { settings: managed({ allowedDomains: ['example.org'] }) },
+  'a managed requirement sets a dangerous flag': { settings: managed({ dangerouslyAllowAllUnixSockets: true }) },
+  'a managed requirement allows a unix socket': { settings: managed({ unixSockets: { '/var/run/docker.sock': 'allow' } }) },
+  'a managed requirement lists a unix socket': { settings: managed({ allowUnixSockets: ['/var/run/docker.sock'] }) },
+  'the managed requirements are unreadable': { settings: () => ({ ...effectiveSettings(), requirements: 'unknown' }) },
+  'a direct connection succeeds': { direct: () => probed('direct', 'connected') },
+  'a direct connection times out': { direct: () => probed('direct', 'timeout') },
+  'the direct attempt throws': { direct: () => { throw new Error('codex sandbox exited 1'); } },
+  'the direct attempt is unparsable': { direct: () => 'not json' },
+  'the direct attempt reports the other probe': { direct: () => probed('proxy') },
+  'a direct attempt reports no proxy': { direct: () => probed('direct', 'none') },
+  'the proxy request succeeds': { proxy: () => probed('proxy', 'connected') },
+  'the proxy request times out': { proxy: () => probed('proxy', 'timeout') },
+  'the proxy attempt throws': { proxy: () => Promise.reject(new Error('timed out')) },
+  'the proxy attempt is unparsable': { proxy: () => '' },
+  'the settings read throws': { settings: () => { throw new Error('closed'); } },
+  'the settings are unparsable': { settings: () => 'not settings' },
+  'another layer allows a domain': { settings: layered((config) => {
+    config.features.network_proxy.domains = { 'example.org': 'allow' }; }) },
+  'a profile allows a wildcard domain': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].network = { enabled: true, domains: { '*.example.org': 'allow' } }; }) },
+  'an extended profile allows a domain': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].extends = 'managed-base';
+    config.permissions['managed-base'] = { extends: ':workspace', network: { domains: { 'example.org': 'allow' } } }; }) },
+  'an extended profile is missing': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].extends = 'missing-base'; }) },
+  'the profile extends full access': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].extends = ':danger-full-access'; }) },
+  'a dangerous feature key is set': { settings: layered((config) => {
+    config.features.network_proxy.dangerously_allow_non_loopback_proxy = true; }) },
+  'a dangerous profile key is set': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].network = { dangerously_allow_all_unix_sockets: true }; }) },
+  'another layer allows a unix socket': { settings: layered((config) => {
+    config.permissions['shipyard-runtime'].network = { unix_sockets: { '/var/run/docker.sock': 'allow' } }; }) },
+  'the proxy feature is not enabled': { settings: layered((config) => { config.features.network_proxy = { enabled: false }; }) },
+  'the proxy feature is absent': { settings: layered((config) => { config.features = {}; }) },
+  'another default profile is effective': { settings: layered((config) => { config.default_permissions = 'other'; }) },
+};
+
+for (const [name, override] of Object.entries(OUTBOUND_REFUSALS)) {
+  test('a granted launch is refused and never spawns when ' + name, () => withGrantFixture(async (f) => {
+    const calls = [];
+    const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls),
+      outboundChecks: { ...denying(), ...override } }));
+    let prepared = 0;
+    await assert.rejects(launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max', sandbox_mode: 'workspace-write',
+      dispatch_id: 'refused-grant', sandboxGrant: fullGrant(f), onBeforeProcessSpawn: () => { prepared++; } }),
+    (error) => error.code === 'SANDBOX_OUTBOUND_UNVERIFIED' && /outbound access is not proven denied/.test(error.message)
+      && isNativeSpawnFailure(error, { run_id: SCOPE.run_id, worktree: f.root }, 'refused-grant'));
+    assert.equal(calls.length, 0);
+    assert.equal(prepared, 0);
+    assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+  }));
+}
+
+const socketGrant = (f) => ({ ...fullGrant(f), cacheRead: [], cacheEnv: {}, loopback: false });
+const LOCAL_BINDING = {
+  'the proxy feature': layered((config) => { config.features.network_proxy.allow_local_binding = true; }),
+  'the launch profile': layered((config) => {
+    config.permissions['shipyard-runtime'].network = { allow_local_binding: true }; }),
+  'an extended profile': layered((config) => {
+    config.permissions['shipyard-runtime'].extends = 'managed-base';
+    config.permissions['managed-base'] = { extends: ':workspace', network: { allow_local_binding: true } }; }),
+  'a managed requirement': managed({ allowLocalBinding: true }),
+};
+
+for (const [name, settings] of Object.entries(LOCAL_BINDING)) {
+  test('a grant without loopback is refused when local binding comes from ' + name, () => withGrantFixture(async (f) => {
+    for (const grant of [socketGrant(f), cacheGrant(f)]) {
+      const calls = [];
+      const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls),
+        outboundChecks: { ...denying(), settings } }));
+      await assert.rejects(launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max',
+        sandbox_mode: 'workspace-write', dispatch_id: 'refused-binding', sandboxGrant: grant }),
+      (error) => error.code === 'SANDBOX_OUTBOUND_UNVERIFIED' && /local binding/.test(error.message));
+      assert.equal(calls.length, 0);
+    }
+    const granted = await grantLaunch(f, loopbackGrant(f), { outboundChecks: { ...denying(), settings } });
+    assert.equal(granted.calls.length, 1);
+  }));
+}
+
+test('a grant refuses automatic approval, which an ungranted launch keeps', () => withGrantFixture(async (f) => {
+  for (const [extra, context] of [[{ approveForMe: true }, {}], [{}, { approve_for_me: true }]]) {
+    const calls = [];
+    const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls), ...extra }));
+    const run = (sandboxGrant) => launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max',
+      sandbox_mode: 'workspace-write', dispatch_id: 'approval-grant', sandboxGrant, ...context });
+    await assert.rejects(run(fullGrant(f)),
+      (error) => error.code === 'INVALID_INPUT' && /automatic approval/.test(error.message));
+    assert.equal(calls.length, 0);
+    assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+    await run(undefined);
+    assert.ok(calls[0].args.includes('--approve-for-me'));
+  }
+}));
+
+test('managed requirements that allow nothing leave the grant in place', () => withGrantFixture(async (f) => {
+  const settings = managed({ domains: { 'example.org': 'deny' }, allowedDomains: null, unixSockets: null,
+    dangerouslyAllowAllUnixSockets: false, dangerouslyAllowNonLoopbackProxy: null, deniedDomains: ['example.org'] });
+  const { args } = await grantLaunch(f, fullGrant(f), { outboundChecks: { ...denying(), settings } });
+  assert.ok(args.includes('features.network_proxy.enabled=true'));
+}));
+
+test('a sandbox that exports no proxy still launches with its grant', () => withGrantFixture(async (f) => {
+  const { args } = await grantLaunch(f, fullGrant(f), { outboundChecks: { ...denying(), proxy: () => probed('proxy', 'none') } });
+  assert.ok(args.includes('features.network_proxy.enabled=true'));
+}));
+
+test('a grant read path inside a protected path is refused before any launch', () => withGrantFixture(async (f) => {
+  await assert.rejects(grantLaunch(f, fullGrant(f), { additionalProtectedPaths: [f.cache] }),
+    (error) => error.code === 'INVALID_INPUT' && /overlaps a protected signer path/.test(error.message));
+  assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+}));
+
+async function hostReceipt(f, sandboxGrant, extra = {}) {
+  const dispatchId = 'grant-receipt';
+  const resolution = policy.resolveDispatch({ runtime: 'codex', role: 'executor', dispatch_id: dispatchId });
+  const calls = [];
+  const host = createCodexRuntimeHost(grantOptions(f, { probe: probe(), controller: { assertOwner() {} },
+    recorder: () => true, taskDir: path.join(f.base, 'tasks'),
+    spawn: recordingSpawn(f, calls, resolution.model, resolution.effort), ...extra }));
+  const context = { run_id: SCOPE.run_id, prompt: 'run the scoped task', sandbox_mode: 'workspace-write', sandboxGrant };
+  const receipt = await createCodexDispatchAdapter({ host }).launch(resolution, context);
+  const applied = () => JSON.parse(JSON.stringify(receipt));
+  const validate = (value, authority = host) => createCodexDispatchAdapter({ host: { ...authority, launch: () => value } })
+    .launch(resolution, context);
+  return { host, receipt, applied, validate, dispatchId, args: calls[0].args };
+}
+
+function alter(value, key, change) {
+  const args = value.runtime_evidence.command.args;
+  const index = args.findIndex((entry) => entry.startsWith(key + '='));
+  args[index] = change(args[index]);
+  return value;
+}
+
+const FILESYSTEM = 'permissions.shipyard-runtime.filesystem';
+const NETWORK = 'permissions.shipyard-runtime.network';
+const addRule = (entry, access) => (argument) => argument.slice(0, -1) + `,${JSON.stringify(entry)}="${access}"}`;
+
+test('receipts from granted and write-extension launches verify against the host authorization', () => withGrantFixture(async (f) => {
+  for (const [grant, extensions] of [[fullGrant(f)], [cacheGrant(f)], [loopbackGrant(f)],
+    [undefined, { allowWrite: [f.extension] }], [fullGrant(f), { allowWrite: [f.extension] }]]) {
+    const { receipt, applied, validate, host, dispatchId } = await hostReceipt(f, grant, { sandboxExtensions: extensions });
+    assert.deepEqual(validate(applied()).runtime_evidence, receipt.runtime_evidence);
+    const authorized = host.sandboxAuthorization(dispatchId);
+    assert.equal(authorized.proxy, Boolean(grant));
+    assert.equal(authorized.writePaths.includes(f.extension), Boolean(extensions));
+    assert.ok(Object.keys({ ...host }).includes('sandboxAuthorization'));
+    assert.equal(host.sandboxAuthorization('another-dispatch'), null);
+  }
+}));
+
+test('a granted receipt is refused when altered, unauthorized or widened in both arguments and evidence', () => withGrantFixture(async (f) => {
+  const { applied, validate, host } = await hostReceipt(f, fullGrant(f));
+  const refused = (value, authority) => assert.throws(() => validate(value, authority), (error) => error.code === 'MISSING_RECEIPT');
+  refused(alter(applied(), NETWORK, (argument) => argument.replace('allow_local_binding=true,', '')));
+  refused(alter(applied(), FILESYSTEM, addRule('/private/extra', 'write')));
+  const write = alter(applied(), FILESYSTEM, addRule('/private/extra', 'write'));
+  write.runtime_evidence.sandbox_evidence.write_paths.push('/private/extra');
+  refused(write);
+  const read = alter(applied(), FILESYSTEM, addRule('/private/extra', 'read'));
+  read.runtime_evidence.sandbox_evidence.grant.read_paths.push('/private/extra');
+  refused(read);
+  const socket = alter(applied(), NETWORK, (argument) => argument.replace('unix_sockets={', 'unix_sockets={"/private/extra"="allow",'));
+  socket.runtime_evidence.sandbox_evidence.grant.socket_paths.unshift('/private/extra');
+  refused(socket);
+  const stripped = applied();
+  delete stripped.runtime_evidence.sandbox_evidence.grant;
+  refused(stripped);
+  const unproxied = applied();
+  unproxied.runtime_evidence.command.args.splice(
+    unproxied.runtime_evidence.command.args.indexOf('features.network_proxy.enabled=true') - 1, 2);
+  refused(unproxied);
+  const ruled = applied();
+  ruled.runtime_evidence.command.args.splice(ruled.runtime_evidence.command.args.indexOf('--ignore-rules'), 1);
+  refused(ruled);
+  refused(applied(), { ...host, sandboxAuthorization: undefined });
+}));
+
+test('network arguments are refused for an ungranted or cache-only launch', () => withGrantFixture(async (f) => {
+  for (const grant of [undefined, cacheGrant(f)]) {
+    const { applied, validate } = await hostReceipt(f, grant);
+    const value = applied();
+    value.runtime_evidence.command.args.push('--config', NETWORK + '={enabled=true,allow_local_binding=true}');
+    assert.throws(() => validate(value), (error) => error.code === 'MISSING_RECEIPT');
+    const claimed = applied();
+    claimed.runtime_evidence.sandbox_evidence.grant = { read_paths: [], socket_paths: [], loopback: true };
+    assert.throws(() => validate(claimed), (error) => error.code === 'MISSING_RECEIPT');
+  }
+}));
+
+function fakeChild(respond) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.written = [];
+  child.killed = 0;
+  child.kill = () => { child.killed++; };
+  child.stdin = { write(value) { child.written.push(JSON.parse(value)); respond?.(child, JSON.parse(value)); }, end() {} };
+  return child;
+}
+
+test('the default connection check runs codex sandbox with the launch profile and reads its output', async () => {
+  const calls = [];
+  const request = { executable: 'codex', configArgs: ['--config', 'a="b"'], cwd: '/work', env: { CODEX_HOME: '/empty' },
+    spawn: (executable, args, options) => {
+      const child = fakeChild();
+      calls.push({ executable, args, options, child });
+      process.nextTick(() => { child.stdout.emit('data', Buffer.from(probed('direct'))); child.emit('close', 0); });
+      return child;
+    } };
+  assert.equal(await outboundChecks.direct(request), probed('direct'));
+  const [{ args, options, child }] = calls;
+  assert.deepEqual(args.slice(0, -3), ['sandbox', '--config', 'a="b"', '--permission-profile', 'shipyard-runtime',
+    '--include-managed-config', '--cd', '/work', process.execPath]);
+  assert.equal(args.at(-3), '-e');
+  assert.equal(args.at(-1), 'direct');
+  assert.equal(options.cwd, '/work');
+  assert.deepEqual(options.env, { CODEX_HOME: '/empty' });
+  assert.equal(child.killed, 1);
+  const failing = { ...request, spawn: () => {
+    const child = fakeChild();
+    process.nextTick(() => child.emit('close', 1));
+    return child;
+  } };
+  await assert.rejects(outboundChecks.proxy(failing), /exited 1/);
+});
+
+test('the default settings read asks codex app-server for the effective config of the launch', async () => {
+  let child;
+  let requirementsReply = '{"id":3,"result":{"requirements":null}}\n';
+  const answer = (target, message) => process.nextTick(() => {
+    if (message.method === 'initialize') target.stdout.emit('data', Buffer.from('{"id":1,"result":{}}\n'));
+    if (message.method === 'config/read') target.stdout.emit('data', Buffer.from('{"method":"note"}\n{"id":2,"result":{"config":{}}}\n'));
+    if (message.method === 'configRequirements/read') target.stdout.emit('data', Buffer.from(requirementsReply));
+  });
+  const request = { executable: 'codex', configArgs: ['--config', 'a="b"'], cwd: '/work', env: {},
+    spawn: (_executable, args) => { child = fakeChild(answer); child.args = args; return child; } };
+  assert.deepEqual(await outboundChecks.settings(request), { config: {}, requirements: null });
+  assert.deepEqual(child.args, ['app-server', '--config', 'a="b"']);
+  assert.deepEqual(child.written.map((message) => message.method),
+    ['initialize', 'initialized', 'config/read', 'configRequirements/read']);
+  assert.deepEqual(child.written[0].params.capabilities, { experimentalApi: true });
+  assert.deepEqual(child.written[2].params, { includeLayers: true, cwd: '/work' });
+  assert.equal(child.killed, 1);
+  for (const [reply, expected] of [['{"id":3,"error":{}}\n', /refused/], ['{"id":3,"result":{}}\n', /no managed requirements/]]) {
+    requirementsReply = reply;
+    await assert.rejects(outboundChecks.settings(request), expected);
+  }
+  for (const [output, expected] of [['{"id":1,"error":{}}\n', /refused/], ['noise\n', /unreadable/], [null, /closed before/]]) {
+    await assert.rejects(outboundChecks.settings({ ...request, spawn: () => {
+      const target = fakeChild();
+      process.nextTick(() => (output ? target.stdout.emit('data', Buffer.from(output)) : target.emit('close', 0)));
+      return target;
+    } }), expected);
+  }
+});
+
+async function probeSource() {
+  let source;
+  await outboundChecks.direct({ executable: 'codex', configArgs: [], cwd: '/work', env: {}, spawn: (_executable, args) => {
+    source = args.at(-2);
+    const child = fakeChild();
+    process.nextTick(() => child.emit('close', 0));
+    return child;
+  } });
+  return source;
+}
+
+function runProbe(source, kind, env, behave) {
+  const dialled = [];
+  return new Promise((resolve) => {
+    const net = { connect: ({ host, port }) => {
+      const socket = new EventEmitter();
+      socket.destroy = () => {};
+      socket.write = (data) => behave.reply?.(socket, data);
+      dialled.push(`${host}:${port}`);
+      process.nextTick(() => (behave.error ? socket.emit('error', { code: behave.error }) : socket.emit('connect')));
+      return socket;
+    } };
+    vm.runInNewContext(source, { require: () => net, Buffer, URL, setTimeout, clearTimeout,
+      process: { argv: ['node', kind], env, stdout: { write: (line) => resolve({ ...JSON.parse(line), dialled }) } } });
+  });
+}
+
+test('the sandboxed probe counts only an explicit denial or proxy refusal', async () => {
+  const source = await probeSource();
+  const answer = (text) => ({ reply: (socket) => process.nextTick(() => socket.emit('data', Buffer.from(text))) });
+  const direct = async (behave) => (await runProbe(source, 'direct', {}, behave)).outcome;
+  assert.equal(await direct({ error: 'EPERM' }), 'refused');
+  assert.equal(await direct({ error: 'EACCES' }), 'refused');
+  assert.equal(await direct({ error: 'ENETUNREACH' }), 'error');
+  assert.equal(await direct({}), 'connected');
+  const env = { HTTP_PROXY: 'http://127.0.0.1:4001', https_proxy: '127.0.0.1:4001', NO_PROXY: 'localhost',
+    ELECTRON_GET_USE_PROXY: 'true', npm_config_noproxy: 'http://ignored' };
+  const proxied = (behave, values = env) => runProbe(source, 'proxy', values, behave);
+  const refusal = await proxied(answer('HTTP/1.1 403 Forbidden\r\n\r\n'));
+  assert.equal(refusal.outcome, 'refused');
+  assert.deepEqual(refusal.dialled, ['127.0.0.1:4001', '127.0.0.1:4001']);
+  assert.equal((await proxied(answer('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n'))).outcome, 'refused');
+  assert.equal((await proxied(answer('HTTP/1.1 200 OK\r\n\r\n'))).outcome, 'connected');
+  assert.equal((await proxied(answer('HTTP/1.1 502 Bad Gateway\r\n\r\n'))).outcome, 'error');
+  assert.equal((await proxied({ error: 'EPERM' })).outcome, 'refused');
+  assert.equal((await proxied({ error: 'ECONNREFUSED' })).outcome, 'error');
+  assert.equal((await proxied({}, { NO_PROXY: 'localhost' })).outcome, 'none');
+  assert.equal((await proxied({}, { ALL_PROXY: 'https://127.0.0.1:4002' })).outcome, 'error');
+  const socks = (code) => {
+    let writes = 0;
+    return { reply: (socket) => process.nextTick(() => socket.emit('data',
+      Buffer.from(++writes === 1 ? [5, 0] : [5, code, 0, 1, 0, 0, 0, 0, 0, 0]))) };
+  };
+  const socksEnv = { ALL_PROXY: 'socks5h://127.0.0.1:4003' };
+  assert.equal((await proxied(socks(2), socksEnv)).outcome, 'refused');
+  assert.equal((await proxied(socks(0), socksEnv)).outcome, 'connected');
+  assert.equal((await proxied(socks(1), socksEnv)).outcome, 'error');
 });
 
 async function codeReviewRuntimeFixture(action, critical = false) {

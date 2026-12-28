@@ -389,6 +389,78 @@ test('runtime receipt refuses when the signer-deny profile is absent or altered'
   }
 });
 
+const DENIED = '"/Users/tester/.gnupg"="deny","/Users/tester/.ssh"="deny"';
+const NETWORK = '{enabled=true,allow_local_binding=true,unix_sockets={"/tmp/worktree"="allow","/tmp/run"="allow"}}';
+const EXTENSION = Object.freeze({ writePaths: ['/tmp/extension'], readPaths: [], socketPaths: [], loopback: false, proxy: false });
+const GRANTED = Object.freeze({ writePaths: ['/tmp/run'], readPaths: ['/tmp/cache'],
+  socketPaths: ['/tmp/worktree', '/tmp/run'], loopback: true, proxy: true });
+
+function permittedEvidence(selection, context, { writes, reads = [], network, proxy, record }) {
+  const evidence = runtimeEvidence(selection, context);
+  const rules = [DENIED, ...writes.map((entry) => `"${entry}"="write"`), ...reads.map((entry) => `"${entry}"="read"`)];
+  const index = evidence.command.args.findIndex((value) => value.startsWith('permissions.shipyard-runtime.filesystem='));
+  evidence.command.args[index] = `permissions.shipyard-runtime.filesystem={${rules.join(',')}}`;
+  evidence.command.args.splice(-1, 0, ...(network ? ['--config', `permissions.shipyard-runtime.network=${network}`] : []),
+    ...(proxy ? ['--config', 'features.network_proxy.enabled=true'] : []));
+  if (proxy) evidence.command.args.splice(evidence.command.args.indexOf('--ignore-user-config') + 1, 0, '--ignore-rules');
+  Object.assign(evidence.sandbox_evidence, record);
+  return evidence;
+}
+
+const extensionLaunch = () => ({ writes: ['/tmp/extension'], record: { write_paths: ['/tmp/extension'] } });
+const grantedLaunch = () => ({ writes: ['/tmp/run'], reads: ['/tmp/cache'], network: NETWORK, proxy: true,
+  record: { write_paths: ['/tmp/run'], grant: { read_paths: ['/tmp/cache'],
+    socket_paths: ['/tmp/worktree', '/tmp/run'], loopback: true } } });
+
+function dispatchPermitted(shape, authorization, tamper = (evidence) => evidence) {
+  const f = setup({
+    host: {
+      requireRuntimeEvidence: true,
+      ...(authorization ? { sandboxAuthorization: () => authorization } : {}),
+      launch: (selection, context) => ({ ...applied(selection), observed_model: selection.model,
+        observed_effort: selection.reasoning_effort,
+        runtime_evidence: tamper(permittedEvidence(selection, context, shape)) }),
+    },
+  });
+  try { return f.boundary.dispatch({ runtime: 'codex', role: 'executor' }); }
+  finally { clean(f); }
+}
+
+test('runtime receipt verifies exactly the grant and write extensions the host authorized', () => {
+  assert.equal(dispatchPermitted(extensionLaunch(), EXTENSION).receipt.compliance, 'verified');
+  assert.equal(dispatchPermitted(grantedLaunch(), GRANTED).receipt.compliance, 'verified');
+});
+
+test('runtime receipt refuses permissions the host never authorized, whatever the evidence records', () => {
+  const extra = grantedLaunch();
+  extra.writes.push('/tmp/extra');
+  extra.record.write_paths.push('/tmp/extra');
+  const unrecorded = grantedLaunch();
+  delete unrecorded.record.grant;
+  const domains = grantedLaunch();
+  domains.network = NETWORK.replace(/}$/, ',domains={"example.com"="allow"}}');
+  for (const [shape, authorization] of [[extensionLaunch(), null], [grantedLaunch(), null],
+    [grantedLaunch(), EXTENSION], [extra, GRANTED], [unrecorded, GRANTED], [domains, GRANTED],
+    [{ writes: [], network: '{enabled=true}', record: {} }, null],
+    [{ writes: [], proxy: true, record: {} }, null]]) {
+    assert.throws(() => dispatchPermitted(shape, authorization), (error) => error.code === 'MISSING_RECEIPT');
+  }
+});
+
+test('runtime receipt requires ignored execpolicy rules exactly when the launch carries a grant', () => {
+  const ruled = (evidence) => {
+    evidence.command.args = evidence.command.args.filter((value) => value !== '--ignore-rules');
+    return evidence;
+  };
+  const unruled = (evidence) => {
+    evidence.command.args.splice(-1, 0, '--ignore-rules');
+    return evidence;
+  };
+  for (const [shape, authorization, tamper] of [[grantedLaunch(), GRANTED, ruled], [extensionLaunch(), EXTENSION, unruled]]) {
+    assert.throws(() => dispatchPermitted(shape, authorization, tamper), (error) => error.code === 'MISSING_RECEIPT');
+  }
+});
+
 test('native Codex transcript evidence accepts its exact session-id filename', () => {
   const f = setup({
     host: {

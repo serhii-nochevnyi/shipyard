@@ -951,8 +951,9 @@ test('both native profiles deny the entire trusted archive namespace across work
       } else {
         const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
         assert.equal(args[args.indexOf('--setting-sources') + 1], '');
-        assert.deepEqual(settings.sandbox.filesystem.denyRead, [namespace]);
-        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace, publications]);
+        const keptOutput = path.join(testAuthorityHome, '.local', 'state', 'shipyard', 'verification-output');
+        assert.deepEqual(settings.sandbox.filesystem.denyRead, [namespace, keptOutput]);
+        assert.deepEqual(settings.sandbox.filesystem.denyWrite, [namespace, publications, keptOutput]);
         assert.deepEqual(settings.sandbox.filesystem.allowWrite, [second.root]);
         assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
         const glob = '//' + namespace.split(path.sep).filter(Boolean).join('/') + '/**';
@@ -1599,6 +1600,98 @@ test('exported Codex helpers retain bounded file and receipt behavior', () => {
     assert.equal(contextBuilder.boundedBytes(fs, path.join(f.root, value.path), value.bytes).toString(), value.content);
     assert.throws(() => contextBuilder.boundedBytes(fs, path.join(f.root, value.path), value.bytes - 1), /bound/);
     assert.throws(() => contextBuilder.codexResultText({}), { code: 'MISSING_RECEIPT' });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+const MISSING = 'ADR-' + (900 + 99);
+const OTHER_MISSING = 'ADR-' + (900 + 98);
+
+function selectionRoot(records = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unresolved-selection-')));
+  write(root, '.planning/architecture/ADR-101-governing.md', '# ADR-101\nGoverns `src/payments/`.\n');
+  for (const [name, content] of Object.entries(records)) write(root, '.planning/architecture/' + name, content);
+  return root;
+}
+
+function select(root, ...contents) {
+  return contextBuilder.selectFocusedArchitecture({ root, changedPaths: ['src/payments/api.cjs'],
+    plans: contents.map((content, index) => ({ path: '.planning/phases/p/' + index + '-PLAN.md', content })) });
+}
+
+for (const [name, content] of [
+  ['an inline code span', 'Write it like `' + MISSING + '` here.'],
+  ['a double backtick span', 'Write it like ``a ` ' + MISSING + '`` here.'],
+  ['a backtick fence', 'Example:\n```text\n' + MISSING + '\n```\nDone.'],
+  ['a tilde fence', 'Example:\n\n~~~~\n```\n' + MISSING + '\n~~~\n~~~~\n'],
+  ['a span beside a quoted comment opener', 'The `<!--` marker and `' + MISSING + '`.'],
+]) test('unresolved id only inside ' + name + ' is listed', () => {
+  const root = selectionRoot();
+  try { assert.deepEqual(select(root, content).unresolved, [MISSING]); }
+  finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const [name, content] of [
+  ['in plain text', 'Follow ' + MISSING + '.'],
+  ['quoted once and written plainly once', '`' + MISSING + '` means ' + MISSING + '.'],
+  ['after an unclosed backtick fence', '```\n' + MISSING + '\n'],
+  ['quoted after an unclosed tilde fence', '~~~\n`' + MISSING + '`\n'],
+  ['after a mismatched fence', '```\n' + MISSING + '\n~~~\n'],
+  ['in indented code', 'Text.\n\n    `' + MISSING + '`\n'],
+  ['in an HTML comment', '<!-- `' + MISSING + '` -->'],
+  ['after a fence opened inside a comment', '<!--\n```\n-->\n' + MISSING + '\n```\n'],
+  ['between stray backticks on two lines', 'A ` stray\n' + MISSING + ' plain ` tick.'],
+  ['beside a span closed on a later line', '- a `\n- b `c` ' + MISSING + ' `'],
+  ['between escaped backticks', '\\`' + MISSING + '\\`'],
+  ['between table cells', '| ` | ' + MISSING + ' ` |'],
+]) test('a missing id ' + name + ' still refuses', () => {
+  const root = selectionRoot();
+  try {
+    assert.throws(() => select(root, content),
+      { message: 'codex-arch-review-context: required architecture record is missing: ' + MISSING });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('unresolved ids are sorted and unique across plan seeds and linked records', () => {
+  const root = selectionRoot({ 'ADR-102-linked.md': '# ADR-102\nExample `' + MISSING + '`.\n' });
+  try {
+    const selected = select(root, 'Follows ADR-102 and `ADR-101`, like `' + MISSING + '`.', '`' + OTHER_MISSING + '`');
+    assert.deepEqual(selected.unresolved, [OTHER_MISSING, MISSING]);
+    assert.ok(selected.refs.some(ref => ref.path.endsWith('ADR-102-linked.md')));
+    assert.ok(selected.refs.some(ref => ref.path.endsWith('ADR-101-governing.md')));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('unresolved id in a plan still refuses when a linked record writes it plainly', () => {
+  const root = selectionRoot({ 'ADR-102-linked.md': '# ADR-102\nSupersedes ' + MISSING + '.\n' });
+  try {
+    assert.throws(() => select(root, 'Follows ADR-102, like `' + MISSING + '`.'),
+      { message: 'codex-arch-review-context: required linked architecture record is missing: ' + MISSING });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an existing record quoted as code is selected and not listed as unresolved', () => {
+  const root = selectionRoot({ 'ADR-102-quoted.md': '# ADR-102\nDecision.\n' });
+  try {
+    const selected = select(root, 'See `ADR-102`.');
+    assert.deepEqual(selected.unresolved, []);
+    assert.ok(selected.refs.some(ref => ref.path.endsWith('ADR-102-quoted.md')));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Codex packet carries unresolved ids and a packet without the field still reads back', () => {
+  const f = fixture();
+  try {
+    fs.appendFileSync(path.join(f.root, planPath()), '\nAn example id: `' + MISSING + '`.\n');
+    git(f.root, ['add', '.']); git(f.root, ['commit', '-m', 'fixture: quote an example id']);
+    f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
+    const { packet } = prepared(f).prepared;
+    assert.deepEqual(packet.unresolved, [MISSING]);
+    const api = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
+    const { unresolved: _unresolved, ...earlier } = JSON.parse(JSON.stringify(packet));
+    for (const value of [packet, earlier]) {
+      assert.equal(contextBuilder.preflightReviewMaterial(api.encodeUniqueContent(value), { role: 'arch-review',
+        subject: TICKET, sourceRevision: value.pr.head, packetDigest: value.digest }).packet_digest, value.digest);
+    }
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 

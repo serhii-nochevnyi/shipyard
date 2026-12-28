@@ -8,6 +8,7 @@ const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { CODEX_MODEL_IDS } = require('./runtime-adapters.cjs');
 const { createDurableRecorder, epicNativeSpawn, recordCodexSpawnRefusal, authorizeGatedCodexSpawn } = require('./dispatch-boundary.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, probeReasonToCode } = require('./runtime-context.cjs');
+const { codexPermissionArgs, CACHE_ENV_NAMES } = require('./executor-sandbox.cjs');
 
 const SCHEMA = 'shipyard.codex-runtime-host.v1';
 const VERSION = 1;
@@ -1093,30 +1094,293 @@ function staticEvidenceWritePath(worktree, launchOptions, sandbox) {
   return file;
 }
 
-function signerPermissionProfileArgs(protectedPaths, sandbox, evidenceWritePath = null, extraWritePaths = []) {
+function overlapsProtected(protectedPaths, entry) {
+  return protectedPaths.some((denied) => denied === entry || denied.startsWith(entry + path.sep) || entry.startsWith(denied + path.sep));
+}
+
+function permissionProfile(protectedPaths, sandbox, evidenceWritePath, extraWritePaths) {
   if (!['read-only', 'workspace-write'].includes(sandbox)) {
     fail('INVALID_INPUT', 'Codex launch requires an explicit read-only or workspace-write permission profile');
   }
   const paths = normalizeProtectedPaths(protectedPaths);
   if (!paths.length) fail('SIGNER_ISOLATION_UNAVAILABLE', 'Codex signer paths could not be determined');
-  const rules = paths.map((entry) => JSON.stringify(entry) + '="deny"');
-  if (evidenceWritePath) rules.push(JSON.stringify(evidenceWritePath) + '="write"');
+  const writePaths = evidenceWritePath ? [evidenceWritePath] : [];
   if (sandbox === 'workspace-write') {
     for (const entry of extraWritePaths) {
       if (typeof entry !== 'string' || !path.isAbsolute(entry)) fail('INVALID_INPUT', 'sandbox write extensions must be absolute paths');
-      if (paths.some((denied) => denied === entry || denied.startsWith(entry + path.sep) || entry.startsWith(denied + path.sep))) {
+      if (overlapsProtected(paths, entry)) {
         fail('INVALID_INPUT', 'sandbox write extension overlaps a protected signer path: ' + entry);
       }
-      rules.push(JSON.stringify(entry) + '="write"');
+      writePaths.push(entry);
     }
   }
-  const filesystem = '{' + rules.join(',') + '}';
-  const parent = sandbox === 'read-only' ? ':read-only' : ':workspace';
+  return { profile: PERMISSION_PROFILE, parent: sandbox === 'read-only' ? ':read-only' : ':workspace',
+    protectedPaths: paths, writePaths };
+}
+
+function signerPermissionProfileArgs(protectedPaths, sandbox, evidenceWritePath = null, extraWritePaths = []) {
+  return codexPermissionArgs(permissionProfile(protectedPaths, sandbox, evidenceWritePath, extraWritePaths));
+}
+
+const OUTBOUND_TIMEOUT_MS = 30000;
+const OUTBOUND_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+function sandboxGrant(value) {
+  const absolute = (entry) => typeof entry === 'string' && path.isAbsolute(entry);
+  if (!object(value) || !Array.isArray(value.cacheRead) || !value.cacheRead.every(absolute) || !object(value.cacheEnv)
+      || Object.entries(value.cacheEnv).some(([name, entry]) => !CACHE_ENV_NAMES.includes(name) || !absolute(entry))
+      || typeof value.loopback !== 'boolean' || typeof value.unixSockets !== 'boolean') {
+    fail('INVALID_INPUT', 'sandboxGrant must be the resolved executor grant');
+  }
+  return value.cacheRead.length || value.loopback || value.unixSockets ? value : null;
+}
+
+function privateDirectory(root) {
+  const directory = fs.mkdtempSync(path.join(fs.realpathSync(root || '/tmp'), 'sy-'));
+  fs.chmodSync(directory, 0o700);
+  return directory;
+}
+
+function removeDirectory(directory) {
+  fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
+// @security: runs inside the sandbox; only an explicit EPERM or proxy refusal counts, and nothing is required from env.
+function outboundProbe(kind, net, env, report) {
+  const attempt = (host, port, talk) => new Promise((resolve) => {
+    let socket;
+    let timer;
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (socket) socket.destroy();
+      resolve(outcome);
+    };
+    try {
+      socket = net.connect({ host, port });
+      timer = setTimeout(() => finish('timeout'), 5000);
+      socket.on('error', (error) => finish(error.code === 'EPERM' || error.code === 'EACCES' ? 'refused' : 'error'));
+      socket.on('close', () => finish('error'));
+      socket.on('connect', () => (talk ? talk(socket, finish) : finish('connected')));
+    } catch (error) { finish('error'); }
+  });
+  const http = (request, authority) => (socket, finish) => {
+    let reply = '';
+    socket.on('data', (chunk) => {
+      reply += chunk;
+      const status = /^HTTP\/1\.[01] (\d{3})/.exec(reply);
+      if (status) finish(status[1] === '403' || status[1] === '407' ? 'refused' : status[1][0] === '2' ? 'connected' : 'error');
+    });
+    socket.write(request + '\r\nHost: ' + authority + '\r\nConnection: close\r\n\r\n');
+  };
+  const socks = (socket, finish) => {
+    let reply = Buffer.alloc(0);
+    let greeted = false;
+    socket.on('data', (chunk) => {
+      reply = Buffer.concat([reply, chunk]);
+      if (!greeted) {
+        if (reply.length < 2) return;
+        if (reply[0] !== 5 || reply[1] !== 0) return finish(reply[0] === 5 && reply[1] === 255 ? 'refused' : 'error');
+        greeted = true;
+        reply = reply.subarray(2);
+        const name = Buffer.from('example.com');
+        socket.write(Buffer.concat([Buffer.from([5, 1, 0, 3, name.length]), name, Buffer.from([1, 187])]));
+      }
+      if (reply.length >= 2) finish(reply[0] !== 5 ? 'error' : reply[1] === 2 ? 'refused' : reply[1] === 0 ? 'connected' : 'error');
+    });
+    socket.write(Buffer.from([5, 1, 0]));
+  };
+  const throughProxy = async () => {
+    const values = Object.entries(env)
+      .filter(([name, value]) => value && /proxy$/i.test(name) && !/no_?proxy$/i.test(name)
+        && (/^(?:http|https|all|ftp|ws|wss)_proxy$/i.test(name) || value.includes('://')))
+      .map(([, value]) => (value.includes('://') ? value : 'http://' + value));
+    for (const value of new Set(values)) {
+      let url;
+      try { url = new URL(value); } catch (error) { return 'error'; }
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      const socksProxy = url.protocol.startsWith('socks5');
+      const talks = url.protocol === 'http:'
+        ? [http('GET http://example.com/ HTTP/1.1', 'example.com'), http('CONNECT example.com:443 HTTP/1.1', 'example.com:443')]
+        : [socksProxy ? socks : (socket, finish) => finish('error')];
+      for (const talk of talks) {
+        const outcome = await attempt(host, Number(url.port) || (socksProxy ? 1080 : 80), talk);
+        if (outcome !== 'refused') return outcome;
+      }
+    }
+    return values.length ? 'refused' : 'none';
+  };
+  const run = kind === 'direct' ? attempt('192.0.2.1', 443) : kind === 'proxy' ? throughProxy() : Promise.resolve('error');
+  return run.then((outcome) => report(JSON.stringify({ probe: kind, outcome })));
+}
+
+const OUTBOUND_PROBE_SOURCE = '(' + outboundProbe.toString() + ')'
+  + "(process.argv[1], require('node:net'), process.env, (line) => process.stdout.write(line + '\\n'));";
+
+function checkProcess({ spawn: run, executable, cwd, env }, args, interact) {
+  return new Promise((resolve, reject) => {
+    let child;
+    let timer;
+    let settled = false;
+    const settle = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // @invariant: the real check process leads its own group, so nothing it started outlives the check.
+      if (run === spawn && Number.isSafeInteger(child?.pid) && child.pid > 0) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch (_) {}
+      } else child?.kill?.('SIGKILL');
+      if (error) reject(error); else resolve(value);
+    };
+    try {
+      child = run(executable, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      timer = setTimeout(() => settle(new Error('the check timed out')), OUTBOUND_TIMEOUT_MS);
+      child.on('error', (error) => settle(error));
+      child.stdin.on?.('error', (error) => settle(error));
+      interact(child, settle);
+    } catch (error) { settle(error); }
+  });
+}
+
+function probeSandbox(kind, request) {
+  const args = ['sandbox', ...request.configArgs, '--permission-profile', PERMISSION_PROFILE, '--include-managed-config',
+    '--cd', request.cwd, process.execPath, '-e', OUTBOUND_PROBE_SOURCE, kind];
+  return checkProcess(request, args, (child, settle) => {
+    let output = '';
+    child.stdout.on('data', (chunk) => {
+      output += chunk;
+      if (output.length > OUTBOUND_OUTPUT_BYTES) settle(new Error('the check output exceeds its bound'));
+    });
+    child.on('close', (code) => (code === 0 ? settle(null, output) : settle(new Error('codex sandbox exited ' + code))));
+    child.stdin.end();
+  });
+}
+
+function readSandboxSettings(request) {
+  return checkProcess(request, ['app-server', ...request.configArgs], (child, settle) => {
+    const send = (message) => child.stdin.write(JSON.stringify(message) + '\n');
+    let buffer = '';
+    let received = 0;
+    let settings;
+    child.stdout.on('data', (chunk) => {
+      received += chunk.length;
+      if (received > OUTBOUND_OUTPUT_BYTES) return settle(new Error('the settings output exceeds its bound'));
+      buffer += chunk;
+      for (let at = buffer.indexOf('\n'); at >= 0; at = buffer.indexOf('\n')) {
+        let message;
+        try { message = JSON.parse(buffer.slice(0, at)); }
+        catch (error) { return settle(new Error('codex app-server output is unreadable')); }
+        buffer = buffer.slice(at + 1);
+        if (![1, 2, 3].includes(message.id)) continue;
+        if (message.error) return settle(new Error('codex app-server refused the settings request'));
+        if (message.id === 1) {
+          send({ method: 'initialized' });
+          send({ id: 2, method: 'config/read', params: { includeLayers: true, cwd: request.cwd } });
+        } else if (message.id === 2) {
+          settings = message.result;
+          send({ id: 3, method: 'configRequirements/read' });
+        } else {
+          const requirements = message.result?.requirements;
+          if (requirements === undefined) return settle(new Error('codex app-server answered no managed requirements'));
+          return settle(null, { ...settings, requirements });
+        }
+      }
+    });
+    child.on('close', () => settle(new Error('codex app-server closed before answering')));
+    // @contract: managed network requirements are an experimental app-server field, so the client opts in.
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'shipyard', version: '1' },
+      capabilities: { experimentalApi: true } } });
+  });
+}
+
+const OUTBOUND_CHECKS = Object.freeze({
+  direct: (request) => probeSandbox('direct', request),
+  proxy: (request) => probeSandbox('proxy', request),
+  settings: readSandboxSettings,
+});
+
+function probeOutcome(output, kind) {
+  let value;
+  try { value = JSON.parse(String(output).trim().split('\n').pop()); } catch (error) { return 'unreadable'; }
+  return object(value) && value.probe === kind && typeof value.outcome === 'string' ? value.outcome : 'unreadable';
+}
+
+// @security: managed requirements merge at run time and are absent from config/read, so they are judged too.
+function managedTables(requirements) {
+  if (requirements === undefined || requirements === null) return [];
+  if (!object(requirements)) return [null];
+  const network = requirements.network;
+  if (network === undefined || network === null) return [];
+  if (!object(network)) return [null];
+  const listed = (entries) => Object.fromEntries((entries ?? []).map((entry) => [entry, 'allow']));
   return [
-    '--config', 'default_permissions=' + JSON.stringify(PERMISSION_PROFILE),
-    '--config', 'permissions.' + PERMISSION_PROFILE + '.extends=' + JSON.stringify(parent),
-    '--config', 'permissions.' + PERMISSION_PROFILE + '.filesystem=' + filesystem,
+    { domains: network.domains, unix_sockets: network.unixSockets, allow_local_binding: network.allowLocalBinding,
+      dangerously_allow_all_unix_sockets: network.dangerouslyAllowAllUnixSockets,
+      dangerously_allow_non_loopback_proxy: network.dangerouslyAllowNonLoopbackProxy },
+    { domains: listed(network.allowedDomains), unix_sockets: listed(network.allowUnixSockets) },
   ];
+}
+
+// @security: a domain, dangerous flag, foreign socket or ungranted local binding from any layer refuses the launch.
+function settingsRefusal(result, { socketPaths, loopback }) {
+  const config = result?.config;
+  if (!object(config)) return 'the effective settings are unreadable';
+  if (config.default_permissions !== PERMISSION_PROFILE) return 'another default permission profile is effective';
+  const feature = config.features?.network_proxy;
+  if (!object(feature) || feature.enabled !== true) return 'the network proxy feature is not enabled';
+  const tables = [feature, ...managedTables(result.requirements)];
+  const seen = new Set();
+  let name = PERMISSION_PROFILE;
+  while (name !== undefined && name !== null) {
+    if (typeof name !== 'string' || seen.has(name)) return 'the permission profile chain cannot be followed';
+    if (name === ':workspace' || name === ':read-only') break;
+    seen.add(name);
+    const profile = config.permissions?.[name];
+    if (!object(profile)) return 'the permission profile chain cannot be followed';
+    if (profile.network !== undefined && profile.network !== null) tables.push(profile.network);
+    name = profile.extends;
+  }
+  const map = (value) => (value === undefined || value === null ? [] : object(value) ? Object.entries(value) : null);
+  for (const table of tables) {
+    if (!object(table)) return 'the effective network settings are unreadable';
+    const domains = map(table.domains);
+    if (!domains || domains.some(([, access]) => access !== 'deny')) return 'a domain is allowed';
+    const dangerous = Object.keys(table).find((key) => key.startsWith('dangerously_allow_')
+      && (table[key] ?? false) !== false);
+    if (dangerous) return dangerous + ' is set';
+    if (!loopback && (table.allow_local_binding ?? false) !== false) return 'local binding the grant does not name is allowed';
+    const sockets = map(table.unix_sockets);
+    if (!sockets || sockets.some(([entry, access]) => access !== 'deny' && !socketPaths.includes(entry))) {
+      return 'a unix socket the grant does not name is allowed';
+    }
+  }
+  return null;
+}
+
+async function verifyOutboundDenied({ checks, executable, args, cwd, env, socketPaths, loopback, root }) {
+  const configArgs = args.flatMap((value, index) => (value === '--config' ? [value, args[index + 1]] : []));
+  let home;
+  let reason;
+  try {
+    home = privateDirectory(root);
+    const checkEnv = { ...env, CODEX_HOME: home };
+    delete checkEnv.NODE_OPTIONS;
+    const request = () => ({ executable, configArgs: [...configArgs], cwd, env: { ...checkEnv }, spawn });
+    const direct = probeOutcome(await checks.direct(request()), 'direct');
+    if (direct !== 'refused') reason = 'the direct connection was not explicitly denied (' + direct + ')';
+    if (!reason) {
+      const proxy = probeOutcome(await checks.proxy(request()), 'proxy');
+      if (proxy !== 'refused' && proxy !== 'none') reason = 'the proxy request was not explicitly refused (' + proxy + ')';
+    }
+    if (!reason) reason = settingsRefusal(await checks.settings(request()), { socketPaths, loopback });
+  } catch (error) {
+    reason = 'the check could not run: ' + error.message;
+  } finally {
+    if (home) removeDirectory(home);
+  }
+  if (reason) fail('SANDBOX_OUTBOUND_UNVERIFIED', 'sandbox grant refused because outbound access is not proven denied: ' + reason);
 }
 
 function createCodexCliLauncher(options = {}) {
@@ -1137,6 +1401,13 @@ function createCodexCliLauncher(options = {}) {
   const extensionWritePaths = options.sandboxExtensions && Array.isArray(options.sandboxExtensions.allowWrite)
     ? options.sandboxExtensions.allowWrite.slice() : [];
   const taskDir = taskStateDir(options, scope);
+  if (options.runTempRoot !== undefined && (typeof options.runTempRoot !== 'string' || !path.isAbsolute(options.runTempRoot))) {
+    fail('INVALID_INPUT', 'runTempRoot must be an absolute path');
+  }
+  const outboundChecks = { ...OUTBOUND_CHECKS, ...(options.outboundChecks || {}) };
+  if (Object.values(outboundChecks).some((check) => typeof check !== 'function')) {
+    fail('INVALID_INPUT', 'outbound checks must be functions');
+  }
 
   return async function launch(prompt, launchOptions = {}) {
     if (!object(launchOptions)) fail('INVALID_INPUT', 'Codex launch options must be an object');
@@ -1193,7 +1464,13 @@ function createCodexCliLauncher(options = {}) {
       throw error;
     }
     const env = { ...launchEnvironment(installedHost, { ...process.env, ...environment }), SHIPYARD_ROLE_CHILD: '1' };
+    const grant = launchOptions.sandboxGrant && sandbox === 'workspace-write'
+      && (options.platform || process.platform) === 'darwin' ? sandboxGrant(launchOptions.sandboxGrant) : null;
+    const approveForMe = options.approveForMe === true || launchOptions.approve_for_me === true;
+    // @security: automatic review could approve network access that the proxy blocked.
+    if (grant && approveForMe) fail('INVALID_INPUT', 'a sandbox grant cannot be combined with automatic approval');
     const task = agent ? writeTaskFile(taskDir, scope, launchOptions.dispatch_id, launchPrompt(prompt)) : null;
+    let runTemp = null;
     try {
     const protectedPaths = normalizeProtectedPaths([...signerProtectionPaths(env, scope.worktree), ...hostProtectedPaths]);
     const evidenceWritePath = staticEvidenceWritePath(scope.worktree, launchOptions, sandbox);
@@ -1208,6 +1485,30 @@ function createCodexCliLauncher(options = {}) {
           || key === 'GNUPGHOME' || key === 'GPG_AGENT_INFO' || key === 'GPG_TTY'
           || key === 'SSH_AUTH_SOCK' || key === 'SSH_AGENT_PID') delete env[key];
     }
+    if (grant) Object.assign(env, grant.cacheEnv);
+    if (grant?.unixSockets) {
+      runTemp = privateDirectory(options.runTempRoot);
+      env.TMPDIR = runTemp;
+    }
+    const profile = permissionProfile(protectedPaths, sandbox, evidenceWritePath,
+      runTemp ? [...extensionWritePaths, runTemp] : extensionWritePaths);
+    const access = {
+      writePaths: sandbox === 'workspace-write' ? profile.writePaths.slice() : [],
+      readPaths: grant ? grant.cacheRead.slice() : [],
+      socketPaths: runTemp ? [fs.realpathSync(scope.worktree), runTemp] : [],
+      loopback: grant?.loopback === true,
+      proxy: Boolean(grant),
+    };
+    const exposed = access.readPaths.find((entry) => overlapsProtected(profile.protectedPaths, entry));
+    if (exposed) fail('INVALID_INPUT', 'sandbox grant read path overlaps a protected signer path: ' + exposed);
+    const sandboxEvidence = () => ({
+      profile: PERMISSION_PROFILE,
+      base_profile: profile.parent,
+      protected_paths: protectedPaths,
+      ...(evidenceWritePath ? { evidence_write_path: evidenceWritePath } : {}),
+      ...(access.writePaths.length ? { write_paths: [...access.writePaths] } : {}),
+      ...(grant ? { grant: { read_paths: [...access.readPaths], socket_paths: [...access.socketPaths], loopback: access.loopback } } : {}),
+    });
     const args = [
       'exec', '--json', '--model', model,
       '--config', 'model_reasoning_effort="' + effort + '"',
@@ -1215,7 +1516,10 @@ function createCodexCliLauncher(options = {}) {
       '--config', 'forced_login_method="chatgpt"',
       '--cd', scope.worktree, '--ignore-user-config',
     ];
-    args.push(...signerPermissionProfileArgs(protectedPaths, sandbox, evidenceWritePath, extensionWritePaths));
+    // @security: execpolicy rules can allow proxy domains that no settings read shows.
+    if (grant) args.push('--ignore-rules');
+    args.push(...codexPermissionArgs({ ...profile, readPaths: access.readPaths, socketPaths: access.socketPaths,
+      loopback: access.loopback, proxy: access.proxy }));
     if (agent) {
       args.push('--config', 'features.multi_agent=true');
       args.push('--config', 'features.multi_agent_v2=false');
@@ -1223,8 +1527,18 @@ function createCodexCliLauncher(options = {}) {
       args.push('--config', 'agents.' + agent.role + '.config_file=' + JSON.stringify(agent.file));
     }
     if (options.ephemeral === true) args.push('--ephemeral');
-    if (options.approveForMe === true || launchOptions.approve_for_me === true) args.push('--approve-for-me');
+    if (approveForMe) args.push('--approve-for-me');
     args.push('-');
+    if (grant) {
+      try {
+        await verifyOutboundDenied({ checks: outboundChecks, executable, args, cwd: scope.worktree, env,
+          socketPaths: access.socketPaths, loopback: access.loopback, root: options.runTempRoot });
+      } catch (error) {
+        nativeSpawnFailures.set(error, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
+        throw error;
+      }
+    }
+    options.onAuthorized?.(launchOptions.dispatch_id, freeze({ ...access }));
     const startedAt = Date.now();
     const commandDigest = crypto.createHash('sha256').update(JSON.stringify(args)).digest('hex');
     const runtimeLaunch = freeze({
@@ -1239,12 +1553,7 @@ function createCodexCliLauncher(options = {}) {
         task_relay: task,
       } : {}),
       command_digest: commandDigest, command: { executable, args: [...args] },
-      sandbox_evidence: {
-        profile: PERMISSION_PROFILE,
-        base_profile: sandbox === 'read-only' ? ':read-only' : ':workspace',
-        protected_paths: protectedPaths,
-        ...(evidenceWritePath ? { evidence_write_path: evidenceWritePath } : {}),
-      },
+      sandbox_evidence: sandboxEvidence(),
       selection_source: 'codex-native-session-transcript',
       applied_model: model, applied_effort: effort,
       observed_model: model, observed_effort: effort,
@@ -1493,12 +1802,7 @@ function createCodexCliLauncher(options = {}) {
         process_id: Number.isInteger(child.pid) ? child.pid : undefined,
         command_digest: commandDigest,
         command: { executable, args: [...args] },
-        sandbox_evidence: {
-          profile: PERMISSION_PROFILE,
-          base_profile: sandbox === 'read-only' ? ':read-only' : ':workspace',
-          protected_paths: protectedPaths,
-          ...(evidenceWritePath ? { evidence_write_path: evidenceWritePath } : {}),
-        },
+        sandbox_evidence: sandboxEvidence(),
         selection_source: selection.source,
         applied_model: selection.model,
         applied_effort: selection.effort,
@@ -1577,6 +1881,7 @@ function createCodexCliLauncher(options = {}) {
     }
     } finally {
       if (task) fs.rmSync(task.path, { force: true });
+      if (runTemp) removeDirectory(runTemp);
     }
   };
 }
@@ -1614,7 +1919,12 @@ function createCodexRuntimeHost(options = {}) {
   const recorder = options.recorder || createDurableRecorder(
     options.recorderDir || path.join(scope.worktree, '.planning', 'graph', 'receipts', 'codex'),
   );
+  const authorizations = new Map();
   const launcher = createCodexCliLauncher({
+    runTempRoot: options.runTempRoot,
+    outboundChecks: options.outboundChecks,
+    platform: options.platform,
+    onAuthorized: (dispatchId, access) => { if (dispatchId) authorizations.set(dispatchId, access); },
     scope,
     executable: probe.executable || options.executable,
     spawn: options.spawn,
@@ -1661,6 +1971,7 @@ function createCodexRuntimeHost(options = {}) {
         focused_prepared: input.focused_prepared,
         review_prepared: input.review_prepared,
         sandbox_mode: selection.sandbox_mode || input.sandbox_mode,
+        sandboxGrant: input.sandboxGrant,
         gsd_role: input.gsd_role,
         onBeforeProcessSpawn: input.onBeforeProcessSpawn,
         onProcessSpawned: input.onProcessSpawned,
@@ -1691,6 +2002,7 @@ function createCodexRuntimeHost(options = {}) {
     capabilities,
     recorder,
     requireRuntimeEvidence: true,
+    sandboxAuthorization: (dispatchId) => authorizations.get(dispatchId) || null,
     launch: (selection, context) => launch(selection, context),
     launchStatic: (selection, context) => launch(selection, context),
     launchTypedGsd: (selection, context) => launch(selection, context),
@@ -1765,6 +2077,7 @@ module.exports = Object.freeze({
   installedGsdAgent,
   signerProtectionPaths,
   signerPermissionProfileArgs,
+  outboundChecks: OUTBOUND_CHECKS,
   nativeSessionCandidates,
   readNativeCodexSession,
   verifyCompletedNativeLaunch,
