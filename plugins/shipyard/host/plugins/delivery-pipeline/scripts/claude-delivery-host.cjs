@@ -12,7 +12,7 @@ const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs')
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
-  failureReason: verificationFailureReason, grantIdentity } = require('./host-verification.cjs');
+  failureReason: verificationFailureReason, grantIdentity, failureExcerpt } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
@@ -168,6 +168,11 @@ function storageDirectory(options) {
   const storage = storagePath(options);
   fs.mkdirSync(storage, { recursive: true, mode: 0o700 });
   return storage;
+}
+
+// @contract: an excerpt that cannot be built is omitted and never blocks the repair.
+function failedOutputExcerpt(options, evidenceDigest) {
+  try { return failureExcerpt(storageDirectory(options), evidenceDigest); } catch { return null; }
 }
 
 function boundaryStoreFor(scope, options = {}) {
@@ -1106,6 +1111,7 @@ function createClaudeDeliveryHost(options = {}) {
           const retryTicket = {
             ...ticket,
             verificationFailure: diagnostic,
+            verificationFailureExcerpt: failedOutputExcerpt({ ...options, scope }, failure.evidence_digest) || undefined,
             dispatch_id: `dispatch-${crypto.randomUUID()}`,
             ...(typeof previousDispatchId === 'string' && previousDispatchId
               ? { previous_dispatch_id: previousDispatchId } : {}),
