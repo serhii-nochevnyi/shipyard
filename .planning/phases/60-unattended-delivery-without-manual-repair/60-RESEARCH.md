@@ -156,7 +156,7 @@ No new files other than tests and the release note. All changes go into the exis
 1. Give `createVerificationRunner` a separate "writable worktree" input. Do not just drop the worktree from `readOnlyPaths`: the cwd check (`readOnly.some(...)`, `:590-592`) and the scratch filter (`:580-585`) both depend on it. [VERIFIED: S/command-runner.cjs:580-592]
 2. macOS order: existing allows and read-only denies, then allow the worktree subpath, then deny the protected paths, then re-allow cache folders, then grant rules, then `denied` last.
 3. Linux order: `--bind` worktree, `--ro-bind` each protected path found at launch, `--bind` each cache folder (pre-created as today), then `denied`.
-4. Protected set: the root `.git` entry (a file in a linked worktree), the common Git directory, existing nested `.git` entries, every `node_modules`, and the directory named by `core.hooksPath` when it lies inside the worktree. See Open Questions 1 and 2 for "created later" paths and cache names.
+4. Protected set: the root `.git` entry (a file in a linked worktree), the common Git directory, existing nested `.git` entries, every `node_modules`, and the directory named by `core.hooksPath` when it lies inside the worktree. This is what exists at launch, the same on macOS and Linux; `.git` or `node_modules` folders a command creates itself are writable (D-08). The cache folders are `.cache`, `.vite` and `.vite-temp` directly under any `node_modules` (D-09).
 5. Apply the same policy to the second Codex runner (`S/codex-delivery-host.cjs:618-715`, used when there is no assignment), which mounts the worktree read-only with no scratch. Removing that runner is out of scope. [VERIFIED: S/codex-delivery-host.cjs:618-715]
 
 **Prove first (CONTEXT).** Real-sandbox test that each of these fails: write `.git`, unlink it, rename it away, rename another file over it, move a parent of a nested `.git`. A bwrap mount point cannot be renamed; SBPL needs the test. [ASSUMED]
@@ -195,7 +195,7 @@ The sandbox env is built from the allow list, then `env.TMPDIR = writable;` `env
 - Check the epic lease too: under epic admission an expired `epic.owner` is refused (`S/dispatch-boundary.cjs:211`, `LEASE_EXPIRED` in `S/run-controller.cjs:705-713`). Reproduce; renew through the existing `updateEpic` (`:831-860`) if it expires.
 - Existing test to keep: `begin is idempotent and an expired owner can be fenced by a successor` (`tests/unit/run-controller.test.cjs:152-172`).
 
-**Ticket B (depends on A).** `const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;` [VERIFIED: S/host-verification.cjs:12]; the ceiling is `spec.timeoutMs <= 3600_000` [VERIFIED: S/command-runner.cjs:545] and allow-list `timeout_s` is `1 to 3600` [VERIFIED: S/pipeline-config.cjs:527-528]. The slowest file, `codex-delivery-host.test.cjs`, is reported at about 1844 s (research contract, not re-measured). `.planning/config.json` names it in five places at 600 s. See Open Question 3.
+**Ticket B (depends on A).** `const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;` [VERIFIED: S/host-verification.cjs:12]; the ceiling is `spec.timeoutMs <= 3600_000` [VERIFIED: S/command-runner.cjs:545] and allow-list `timeout_s` is `1 to 3600` [VERIFIED: S/pipeline-config.cjs:527-528]. The slowest file, `codex-delivery-host.test.cjs`, is reported at about 1844 s (research contract, not re-measured). `.planning/config.json` names it in five places at 600 s. Set the limit to 3600 s, both as the default for every project and in this repository's entries that need it; the ticket may edit `.planning/config.json` for them (D-10).
 
 ### Pattern 5: Base tip, `AUTO_MERGE`, claim settlement (REQ-274, two tickets)
 
@@ -223,7 +223,7 @@ On the no-claim path, `fallback = Boolean(row.primary_parent && row.epic === bas
 - Keep an existing marker-owned summary of a merged plan unchanged unless delivery state has an observation for that ticket whose facts differ (`stablePlanFacts`, `:189-200`). A missing observation is not a new fact.
 - Build `expected` from the preserved content so `--check` reports no false drift.
 
-`sentinel-preflight.cjs:181-194` refuses tracked drift with `WORKTREE_DIRTY`; tolerance for projection files is Open Question 4.
+`sentinel-preflight.cjs:181-194` refuses tracked drift with `WORKTREE_DIRTY`; tolerance for projection files is added only if the reproduction shows that a run still stops after the projection fix (D-11).
 
 ### Pattern 8: Graph validation keeps branch names (REQ-275c)
 
@@ -237,7 +237,7 @@ On the no-claim path, `fallback = Boolean(row.primary_parent && row.epic === bas
 | Marketplace installer `capture`, used for `codex plugin list` at `:146,227` | `timeout: 30000` | `scripts/install-shipyard-marketplace.cjs:34` [VERIFIED] |
 | SessionStart hook total | `timeout: 360` | `scripts/package-shipyard-codex.cjs:49` [VERIFIED] |
 
-Change the `plugin list` limit in both scripts, not every call. Check the sum against the 360 s hook total. Export the value so `tests/unit/marketplace-install.test.cjs` can pin it. See Open Question 5.
+Set the `plugin list` limit to 300 s in both scripts, not every call, and raise the hook total from 360 s to 600 s (D-12). Export the value so `tests/unit/marketplace-install.test.cjs` can pin it.
 
 ### Suggested ticket slicing
 
@@ -342,20 +342,19 @@ store.transaction(runId, (record, now) => {
 
 1. **Does "Git data and installed dependencies" (D-01) include `.git` and `node_modules` folders that a command creates itself?**
    - What we know: bwrap can only protect paths that exist at launch; tests create temp directories inside the worktree.
-   - What's unclear: the intended scope on macOS, where a pattern could deny them too.
-   - Recommendation: protect what exists at launch, on both platforms.
+   - RESOLVED (D-08): the protected set is what exists at launch: the root `.git` entry, the common Git directory, existing nested `.git` entries, every `node_modules`, and a `core.hooksPath` directory inside the worktree. `.git` or `node_modules` folders a command creates itself are writable. The same on macOS and Linux.
 2. **Which folder names count as cache folders?**
    - What we know: only `node_modules/.vite-temp` is writable today; D-01 and ADR-042 name no folders, and the phase 59 acceptance record names no paths.
-   - Recommendation: `.cache`, `.vite`, `.vite-temp` directly under any `node_modules`.
+   - RESOLVED (D-09): the cache folders are `.cache`, `.vite` and `.vite-temp` directly under any `node_modules`.
 3. **What is the new verification limit, and does the 600 s default move too?**
    - What we know: ceiling 3600 s; the slowest file is reported at 1844 s; repository entries set 600 s. A raised default affects every project using the plugin.
-   - Recommendation: 3600 s for this repository's entries and for the default. Confirm that a delivery ticket may edit `.planning/config.json`; otherwise the orchestrator makes that edit.
+   - RESOLVED (D-10): the verification limit is 3600 s, both as the default for every project and in this repository's entries that need it; a ticket may edit `.planning/config.json` for them.
 4. **Is preflight tolerance for projection drift part of this phase?**
    - What we know: D-06 does not name it; INV-027 research lists it as a separate item; legitimate new facts still dirty tracked files.
-   - Recommendation: add it only if the reproduction shows a run still stops after ticket 11.
+   - RESOLVED (D-11): preflight tolerance for projection drift is added only if the reproduction shows that a run still stops after the projection fix.
 5. **What `codex plugin list` limit, and does the 360 s hook total change?**
    - What we know: 180 s, 30 s and 360 s limits; the cold figure is unmeasured.
-   - Recommendation: 300 s for `plugin list` in both scripts; raise the hook total to 600 s.
+   - RESOLVED (D-12): `codex plugin list` gets 300 s in both installer scripts and the hook total rises to 600 s.
 
 ## Environment Availability
 
