@@ -25,7 +25,7 @@ const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-tar
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
 const { newDispatchId, createDurableRecorder, consumeEpicAdmission, withEpicAdmission,
   nativeTarget, epicProtectedPaths, applyGuardRequests } = require('./dispatch-boundary.cjs');
-const { createVerificationRunner, timeoutFromEnv } = require('./command-runner.cjs');
+const { createVerificationRunner, keptOutputDenyPath, timeoutFromEnv } = require('./command-runner.cjs');
 const hostVerification = require('./host-verification.cjs');
 const { retryableFailure: retryableVerificationFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason } = hostVerification;
@@ -4718,7 +4718,7 @@ function createCodexDeliveryHost(options = {}) {
     spawn: options.spawn,
     ephemeral: options.ephemeral,
     approveForMe: options.approveForMe,
-    additionalProtectedPaths: [stateRoot, roleArtifact.archiveAuthorityDirectory(scope.worktree),
+    additionalProtectedPaths: [stateRoot, roleArtifact.archiveAuthorityDirectory(scope.worktree), keptOutputDenyPath(),
       ...(options.epicAdmission ? [...epicProtectedPaths(options.epicAdmission, scope.worktree),
         boundaryStoreFor(scope, options),
         ...(options.epicAdmission.kind === 'guard' ? [scope.worktree] : [])] : [])],
