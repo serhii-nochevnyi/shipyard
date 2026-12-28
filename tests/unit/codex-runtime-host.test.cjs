@@ -1641,6 +1641,48 @@ for (const [name, override] of Object.entries(OUTBOUND_REFUSALS)) {
   }));
 }
 
+const socketGrant = (f) => ({ ...fullGrant(f), cacheRead: [], cacheEnv: {}, loopback: false });
+const LOCAL_BINDING = {
+  'the proxy feature': layered((config) => { config.features.network_proxy.allow_local_binding = true; }),
+  'the launch profile': layered((config) => {
+    config.permissions['shipyard-runtime'].network = { allow_local_binding: true }; }),
+  'an extended profile': layered((config) => {
+    config.permissions['shipyard-runtime'].extends = 'managed-base';
+    config.permissions['managed-base'] = { extends: ':workspace', network: { allow_local_binding: true } }; }),
+  'a managed requirement': managed({ allowLocalBinding: true }),
+};
+
+for (const [name, settings] of Object.entries(LOCAL_BINDING)) {
+  test('a grant without loopback is refused when local binding comes from ' + name, () => withGrantFixture(async (f) => {
+    for (const grant of [socketGrant(f), cacheGrant(f)]) {
+      const calls = [];
+      const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls),
+        outboundChecks: { ...denying(), settings } }));
+      await assert.rejects(launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max',
+        sandbox_mode: 'workspace-write', dispatch_id: 'refused-binding', sandboxGrant: grant }),
+      (error) => error.code === 'SANDBOX_OUTBOUND_UNVERIFIED' && /local binding/.test(error.message));
+      assert.equal(calls.length, 0);
+    }
+    const granted = await grantLaunch(f, loopbackGrant(f), { outboundChecks: { ...denying(), settings } });
+    assert.equal(granted.calls.length, 1);
+  }));
+}
+
+test('a grant refuses automatic approval, which an ungranted launch keeps', () => withGrantFixture(async (f) => {
+  for (const [extra, context] of [[{ approveForMe: true }, {}], [{}, { approve_for_me: true }]]) {
+    const calls = [];
+    const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls), ...extra }));
+    const run = (sandboxGrant) => launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max',
+      sandbox_mode: 'workspace-write', dispatch_id: 'approval-grant', sandboxGrant, ...context });
+    await assert.rejects(run(fullGrant(f)),
+      (error) => error.code === 'INVALID_INPUT' && /automatic approval/.test(error.message));
+    assert.equal(calls.length, 0);
+    assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
+    await run(undefined);
+    assert.ok(calls[0].args.includes('--approve-for-me'));
+  }
+}));
+
 test('managed requirements that allow nothing leave the grant in place', () => withGrantFixture(async (f) => {
   const settings = managed({ domains: { 'example.org': 'deny' }, allowedDomains: null, unixSockets: null,
     dangerouslyAllowAllUnixSockets: false, dangerouslyAllowNonLoopbackProxy: null, deniedDomains: ['example.org'] });
