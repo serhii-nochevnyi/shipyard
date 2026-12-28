@@ -36,6 +36,22 @@ const FORGE_TOKEN = /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{6}[A-Za-z0-9_]*/g;
 const PROVIDER_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*/g;
 const CLOUD_KEY_ID = /(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])/g;
 const DOTTED_RUN = /(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/g;
+const HEADER_QUOTED = [
+  /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*")(?=[^"\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
+  /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*')(?=[^'\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
+  /("[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
+  /('[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
+];
+const HEADER_BARE = /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*)(?![:="' \t\n]|\[REDACTED\]["'])[^\n]+/gi;
+// @security: the bounded tail keeps repeated URLs linear; digits before the first slash are a port.
+const URL_SLASH_PASSWORD = /(:\/\/[^\s/?#:"[]*:)(?!\d{1,5}\/)[^\s?#"@/]+\/[^\s?#"]{0,512}@/g;
+const URL_TOKEN = /(:\/\/)(?!git@)[^\s/?#:"'<>]+@(?=[^\s/?#"'@]*(?:[/?#\s"']|$))/g;
+const SECRET_FLAG_NAME = '--[\\w-]*?(?:password|passwd|token|secret|api[-_]?key|(?:access|private)[-_]?key|authorization|cookie)';
+const SECRET_FLAG = new RegExp(`^${SECRET_FLAG_NAME}$`, 'i');
+const FLAG_VALUE = new RegExp(`((?<![\\w-])${SECRET_FLAG_NAME}(?![\\w-])[ \\t]+)(?!--)("[^"\\n]*"|'[^'\\n]*'|[^\\s"']+)`, 'gi');
+const CAMEL_FIELD = /(?<![\w.-])(?=[A-Za-z0-9]*?(?:[Kk]ey|[Ss]ecret|[Tt]oken|[Pp]assw|[Cc]redential))([A-Za-z][A-Za-z0-9]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const CAMEL_SECRET = /(?:api|access|secret|private|auth|client|signing|encryption)Keys?$|[a-z0-9]Token$|(?:[Ss]ecret|[Pp]assw(?:or)?d|[Cc]redential)s?(?=[A-Z]|$)/;
+const PACKAGE_TOKEN = /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{30}[A-Za-z0-9]*|glpat-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*|xox[abeoprs]-[A-Za-z0-9-]{8}[A-Za-z0-9-]*)/g;
 
 // @security: a name holding "key" only inside a word hides values of 8 or more characters with letters and digits.
 function redactAssignment(match, name, separator, value) {
@@ -46,6 +62,17 @@ function redactAssignment(match, name, separator, value) {
   const bare = value.slice(quote.length, quote && value.endsWith(quote) ? -1 : undefined);
   if (!named && !(bare.length >= 8 && /[A-Za-z]/.test(bare) && /\d/.test(bare))) return match;
   return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+function redactCamelField(match, name, separator, value) {
+  if (!/[a-z][A-Z]/.test(name) || !CAMEL_SECRET.test(name)) return match;
+  const quote = /^["']/.test(value) ? value[0] : '';
+  return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
+}
+
+function redactFlagValue(match, flag, value) {
+  const quote = /^["']/.test(value) ? value[0] : '';
+  return `${flag}${quote}[REDACTED]${quote}`;
 }
 
 // @contract: eyJ glued to a word starts a token only when the next segment also begins with eyJ.
@@ -71,23 +98,34 @@ function plainText(value) {
 
 // @security: every pattern here must stay linear on large untrusted text.
 function redact(value) {
-  return String(value || '')
-    .replace(TERMINAL_ESCAPE, '')
-    .replace(PRIVATE_KEY_BLOCK, '[REDACTED]')
+  const headers = [...HEADER_QUOTED, HEADER_BARE].reduce((text, pattern) => text.replace(pattern, '$1[REDACTED]'),
+    String(value || '').replace(TERMINAL_ESCAPE, '').replace(PRIVATE_KEY_BLOCK, '[REDACTED]'));
+  return headers
     .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
     .replace(/((?:--?|["']?)(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[=:]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]')
     .replace(/(["']?(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[:=]\s*["'])[^"']+/gi, '$1[REDACTED]')
+    .replace(URL_SLASH_PASSWORD, '$1[REDACTED]@')
     .replace(URL_PASSWORD, '$1[REDACTED]@')
+    .replace(URL_TOKEN, '$1[REDACTED]@')
+    .replace(FLAG_VALUE, redactFlagValue)
     .replace(ASSIGNMENT, redactAssignment)
     .replace(ENV_FIELD, redactAssignment)
+    .replace(CAMEL_FIELD, redactCamelField)
+    .replace(PACKAGE_TOKEN, '[REDACTED]')
     .replace(FORGE_TOKEN, '[REDACTED]')
     .replace(PROVIDER_KEY, '[REDACTED]')
     .replace(CLOUD_KEY_ID, '[REDACTED]')
     .replace(DOTTED_RUN, redactWebToken);
 }
 
+// @security: a secret flag and its value arrive as two elements, so the pair is matched across them.
+function redactArgv(values) {
+  return values.map((value, at) => (at > 0 && SECRET_FLAG.test(String(values[at - 1]))
+    && !String(value).startsWith('--') ? '[REDACTED]' : redact(value)));
+}
+
 function displayCommand(file, args = []) {
-  return [file, ...args].map((value) => redact(value)).join(' ');
+  return redactArgv([file, ...args]).join(' ');
 }
 
 function runBounded(file, args = [], options = {}) {
@@ -112,7 +150,7 @@ function runBounded(file, args = [], options = {}) {
   return {
     command: displayCommand(file, args),
     file,
-    args: args.map((value) => redact(value)),
+    args: redactArgv([file, ...args]).slice(1),
     status: result.status === undefined ? null : result.status,
     signal: result.signal || null,
     stdout: typeof result.stdout === 'string' ? result.stdout : '',
@@ -415,6 +453,11 @@ function throughClosestAncestor(file) {
   }
 }
 
+// @contract: the deny path of the kept output store, which may not exist yet.
+function keptOutputDenyPath() {
+  return throughClosestAncestor(keptOutputRoot());
+}
+
 function selectSandboxBackend(options = {}) {
   const platform = options.platform || process.platform;
   const kind = platform === 'darwin' ? 'sandbox-exec' : platform === 'linux' ? 'bwrap' : null;
@@ -523,7 +566,7 @@ function createVerificationRunner(options = {}) {
   const readOnly = [...new Set((options.readOnlyPaths || []).map(realOrResolved))];
   // @security: no sandboxed command reads kept output, also when the store does not exist yet.
   const denied = [...new Set([...(options.deniedPaths || []).map(realOrResolved),
-    throughClosestAncestor(keptOutputRoot())])];
+    keptOutputDenyPath()])];
   const allow = new Set(options.envAllowlist || ['PATH', 'LANG', 'LC_ALL']);
   const sourceEnv = options.env || process.env;
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
@@ -646,6 +689,7 @@ module.exports = {
   createVerificationRunner,
   createHostProfileRunner,
   keptOutputRoot,
+  keptOutputDenyPath,
   darwinProfile,
   linuxArguments,
   DEFAULT_TIMEOUT_MS,

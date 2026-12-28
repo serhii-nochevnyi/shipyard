@@ -11,6 +11,7 @@ const { CLAUDE_MODEL_ALIASES } = require('./runtime-adapters.cjs');
 const { createDurableRecorder } = require('./dispatch-boundary.cjs');
 const { registerClaudeWorkflowHost } = require('./claude-workflow-host.cjs');
 const { CACHE_ENV_NAMES } = require('./executor-sandbox.cjs');
+const { keptOutputDenyPath } = require('./command-runner.cjs');
 
 const SCHEMA = 'shipyard.claude-runtime-host.v1';
 const VERSION = 1;
@@ -814,6 +815,7 @@ function createClaudeCliLauncher(options = {}) {
         ...(grant?.loopback ? { allowLocalBinding: true } : {}),
         ...(runTemp ? { allowUnixSockets: [path.resolve(scope.worktree), runTemp] } : {}),
       };
+      const keptOutput = keptOutputDenyPath();
       const evidenceGlob = `//${evidenceDirectory.split(path.sep).filter(Boolean).join('/')}/**`;
       const archiveGlob = `//${archiveAuthority.split(path.sep).filter(Boolean).join('/')}/**`;
       const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
@@ -825,7 +827,7 @@ function createClaudeCliLauncher(options = {}) {
           autoAllowBashIfSandboxed: true,
           filesystem: { allowWrite: [path.resolve(scope.worktree), ...(launchOptions.readOnly === true ? [] : extensions.allowWrite)],
             ...(grant?.cacheRead.length ? { allowRead: grant.cacheRead } : {}),
-            denyRead: [archiveAuthority], denyWrite: [archiveAuthority, publications] },
+            denyRead: [archiveAuthority, keptOutput], denyWrite: [archiveAuthority, publications, keptOutput] },
           ...(Object.keys(network).length ? { network } : {}),
           credentials: { envVars: SENSITIVE_SUBPROCESS_ENV.map((name) => ({ name, mode: 'deny' })) },
         },

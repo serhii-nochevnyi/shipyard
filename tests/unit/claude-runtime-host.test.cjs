@@ -306,6 +306,9 @@ test('native launcher ignores conflicting stdout model and effort and records tr
     const publications = path.join(fs.realpathSync(os.homedir()), '.local/state/shipyard/code-review-publications');
     const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
     assert.ok(settings.sandbox.filesystem.denyWrite.includes(publications));
+    const keptOutput = path.join(fs.realpathSync(os.homedir()), '.local', 'state', 'shipyard', 'verification-output');
+    assert.ok(settings.sandbox.filesystem.denyRead.includes(keptOutput));
+    assert.ok(settings.sandbox.filesystem.denyWrite.includes(keptOutput));
     assert.ok(!settings.sandbox.filesystem.denyRead.includes(publications), 'a child may read the extension records, since gate verification reads them');
     for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep']) assert.equal(settings.permissions.deny.includes(`${tool}(${publicationsGlob})`), ['Edit', 'Write'].includes(tool));
     assert.deepEqual(settings.sandbox.filesystem.allowWrite[0], root);

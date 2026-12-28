@@ -585,6 +585,8 @@ test('production runtime host receives the scoped prompt and records native mode
     assert.equal(git(f.root, 'status', '--porcelain'), '');
     const filesystemArg = capturedArgs.find((value) => value.startsWith('permissions.shipyard-runtime.filesystem='));
     assert.ok(filesystemArg.includes(JSON.stringify(stateRoot(f)) + '="deny"'));
+    const keptOutput = path.join(fs.realpathSync(os.homedir()), '.local', 'state', 'shipyard', 'verification-output');
+    assert.ok(filesystemArg.includes(JSON.stringify(keptOutput) + '="deny"'));
     const archiveAuthority = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs')
       .archiveAuthorityDirectory(f.root);
     assert.ok(filesystemArg.includes(JSON.stringify(archiveAuthority) + '="deny"'));

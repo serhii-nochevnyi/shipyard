@@ -49,6 +49,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const {
   createVerificationRunner,
   createHostProfileRunner,
+  displayCommand,
   selectSandboxBackend,
 } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
 
@@ -881,5 +882,83 @@ test('a diagnostic redacts each stream before it cuts', () => {
 test('one token as long as the largest diagnostic buffer redacts without a stack overflow', () => {
   for (const lead of [joined('s', 'k-'), joined('gh', 'p_')]) {
     assert.equal(redact(lead + 'a'.repeat(8 * 1024 * 1024)), '[REDACTED]');
+  }
+});
+
+test('authorization and cookie values are redacted whole and the rest of the line stays', () => {
+  const basic = joined('dXNl', 'cjpwYXNz');
+  const cases = [
+    [`Authorization: Basic ${basic}`, 'Authorization: [REDACTED]'],
+    [`Authorization: token ${basic}\nnext line`, 'Authorization: [REDACTED]\nnext line'],
+    [`Cookie: a=${basic}; b=second-cookie; c="third"`, 'Cookie: [REDACTED]'],
+    [`Set-Cookie: sid=${basic}; Path=/; HttpOnly`, 'Set-Cookie: [REDACTED]'],
+    [`{"authorization":"Basic ${basic}","status":401}`, '{"authorization":"[REDACTED]","status":401}'],
+    [`{"cookie":"a=\\"${basic}\\"; b=two","ok":true}`, '{"cookie":"[REDACTED]","ok":true}'],
+    [`curl -H 'Authorization: Basic ${basic}' https://example.com/a`,
+      "curl -H 'Authorization: [REDACTED]' https://example.com/a"],
+    [`curl -H "Cookie: a=${basic}; b=two" https://example.com/a`,
+      'curl -H "Cookie: [REDACTED]" https://example.com/a'],
+    [`curl -H 'Authorization: Bearer ${basic}' https://example.com/a`,
+      "curl -H 'Authorization: [REDACTED]' https://example.com/a"],
+  ];
+  for (const [input, expected] of cases) assert.equal(redact(input), expected);
+});
+
+test('camelCase colon fields and space-separated secret flags lose their value', () => {
+  const value = joined('plain', 'value');
+  for (const name of ['secretKey', 'privateKey', 'apiKey', 'accessToken', 'clientSecret', 'dbPassword',
+    'SecretAccessKey']) {
+    for (const text of [`${name}: ${value}`, `"${name}": "${value}"`, `${name}: '${value}'`]) {
+      const out = redact(text);
+      assert.equal(out.includes(value), false, text);
+      assert.match(out, /\[REDACTED\]/, text);
+    }
+  }
+  for (const flag of ['--password', '--token', '--client-secret', '--api-key', '--db-password']) {
+    assert.equal(redact(`run ${flag} ${value} --verbose`), `run ${flag} [REDACTED] --verbose`);
+    assert.equal(redact(`run ${flag} "${value} tail" end`), `run ${flag} "[REDACTED]" end`);
+    assert.equal(displayCommand('tool', [flag, value, '--verbose']), `tool ${flag} [REDACTED] --verbose`);
+  }
+  const result = runBounded(process.execPath, ['-e', '', '--', '--token', value], { timeoutMs: 5000 });
+  assert.equal(result.args.join(' ').includes(value), false);
+  assert.equal(result.command.includes(value), false);
+});
+
+test('ordinary words holding key or token and plain URLs stay unchanged', () => {
+  for (const text of ['primaryKey: userId', 'cacheKey: build-one', 'maxTokens: 4096', 'tokenizer: basic',
+    'monkeyPatch: enabled', 'run --token-file path/to/file', 'run --password --verbose', 'run --keyboard dvorak',
+    'the token expired and the key is missing', 'http://localhost:3000/@vite/client',
+    'https://example.com:443/@scope/package', 'http://[::1]:3000/@vite/client',
+    'ssh://git@github.com/acme/app.git', 'https://unpkg.com/pkg@1.0.0/index.js',
+    'npm_config_cache npm_lifecycle_event', 'tests/unit/cookie.test.cjs:12:5']) {
+    assert.equal(redact(text), text);
+  }
+  assert.equal(displayCommand('git', ['log', '--format', 'short']), 'git log --format short');
+});
+
+test('URL userinfo tokens, slash passwords and package, GitLab and Slack tokens are redacted', () => {
+  assert.equal(redact(joined('https://', mixed, '@host.example/path')), 'https://[REDACTED]@host.example/path');
+  assert.equal(redact(joined('postgres://app:', 'pa/ss/word', '@db:5432/main')),
+    'postgres://app:[REDACTED]@db:5432/main');
+  for (const secret of [joined('np', 'm_', mixed), joined('glp', 'at-', mixed), joined('xo', 'xb-', '1234-', mixed),
+    joined('xo', 'xp-', mixed)]) {
+    assert.equal(redact(`before ${secret} after`), 'before [REDACTED] after');
+  }
+});
+
+test('the added patterns redact a megabyte of adversarial input within 3 seconds', () => {
+  const size = 1024 * 1024;
+  const fill = (unit) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const inputs = ['cookie:', 'cookie: ', "'cookie: ", '"authorization":"', 'authorization="\\', "'-cookie=", '://a:b/',
+    '://a@', '://@', '--a-', '--token ', '--token "', '-token', 'secretKey:', 'aKey', 'Secret', 'npm_', 'glpat-',
+    'xoxb-'].map(fill);
+  inputs.push(`cookie:${fill(' ')}`, `cookie: "${fill('\\')}`, `'${fill('a')}cookie`, `://${fill('@')}`,
+    `://a:b/${fill('@')}`, `://a:${fill('/')}`, `--${fill('a-')}`, `--token${fill(' ')}`, `a${fill('Key')}: x`,
+    `${fill('aSecret')}:`);
+  for (const input of inputs) {
+    const started = process.hrtime.bigint();
+    redact(input);
+    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(elapsed < 3000, `${JSON.stringify(input.slice(0, 24))} took ${elapsed}ms`);
   }
 });
