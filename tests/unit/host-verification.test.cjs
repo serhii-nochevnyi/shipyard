@@ -422,3 +422,52 @@ test('missing prepared package manager is reported as environment preparation, n
       && /verification environment preparation failed.*VERIFICATION_ENVIRONMENT_UNAVAILABLE/.test(error.message));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+const commandRunner = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+
+test('verifyPlan hands a grant to the default sandbox runner only', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-grant-')));
+  const original = commandRunner.createVerificationRunner;
+  const built = [];
+  const passing = { run: () => ({ status: 0, stdout: '', stderr: '' }) };
+  const grant = Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: true, unixSockets: false });
+  try {
+    require('node:child_process').execFileSync('git', ['init', '-q', root]);
+    commandRunner.createVerificationRunner = (options) => { built.push(options); return passing; };
+    const base = { planText: '## Verification commands\n- `node check.cjs`', worktree: root,
+      stateRoot: path.join(root, 'state'), ticket: 'T-43-16', treeDigest: () => 'stable', allowList: null };
+    assert.equal(verifyPlan({ ...base, grant }).outcome, 'passed');
+    assert.equal(verifyPlan(base).outcome, 'passed');
+    verifyPlan({ ...base, grant, sandboxRunner: passing });
+    verifyPlan({ ...base, grant, allowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }], hostRunner: passing });
+    assert.equal(built.length, 2);
+    assert.equal(built[0].grant, grant);
+    assert.equal(built[0].worktree, root);
+    assert.equal(built[1].grant ?? null, null);
+  } finally {
+    commandRunner.createVerificationRunner = original;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a granted PLAN command finds its cache through a shell wrapper in a real OS sandbox', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-granted-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'w');
+  const cache = path.join(root, 'home', '.npm', '_cacache');
+  for (const directory of [worktree, cache]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(cache, 'entry'), 'cached');
+  try {
+    commandRunner.createVerificationRunner({ readOnlyPaths: [worktree, path.dirname(process.execPath)] });
+  } catch (error) {
+    if (error.code !== 'SANDBOX_UNAVAILABLE' || process.env.SHIPYARD_REQUIRE_OS_SANDBOX === '1') throw error;
+    t.skip(error.message); return;
+  }
+  require('node:child_process').execFileSync('git', ['init', '-q', worktree]);
+  const base = { worktree, stateRoot: path.join(root, 'state'), ticket: 'T-43-16', allowList: null,
+    treeDigest: () => 'stable', planText: '## Verification commands\n- `bash -c \'test -r "$npm_config_cache/_cacache/entry"\'`' };
+  const grant = { repo: 'acme/app', cacheRead: [cache], cacheEnv: { npm_config_cache: path.dirname(cache) },
+    loopback: false, unixSockets: false };
+  assert.equal(verifyPlan({ ...base, grant }).outcome, 'passed');
+  assert.throws(() => verifyPlan(base), (error) => error.status === 'verification_failed');
+});

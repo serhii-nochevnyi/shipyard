@@ -648,7 +648,7 @@ function collectVerificationEvidence(prepared, verificationSpec, options = {}) {
       worktree: prepared.commit.worktree, stateRoot: prepared.stateRoot, ticket: prepared.commit.ticket,
       planSha256: prepared.plan.sha256, expectedHead: prepared.commit.expectedHead,
       files_modified: prepared.commit.files_modified, caseOnlyRenames: prepared.commit.caseOnlyRenames, sandboxRunner: options.verificationRunner,
-      hostRunner: options.hostVerificationRunner,
+      hostRunner: options.hostVerificationRunner, grant: verificationSandboxGrant(prepared, options),
       treeDigest: options.scopedTree || prepared.expectedRole === 'ci-fix'
         ? () => scopedTreeOf(prepared, options).tree : undefined });
     return Object.freeze(Object.assign(verificationSpec.spec.commands.map((command) => Object.freeze({
@@ -4605,7 +4605,7 @@ function receivesSandboxGrant(role, epic) {
   return SANDBOX_GRANT_ROLES.has(role) && epic?.kind !== 'guard';
 }
 
-function executorSandboxGrant(options, scope, prepared, hostPaths) {
+function sandboxGrant(options, prepared, layer, protectedPaths) {
   const { worktree } = prepared.commit;
   const config = loadConfig(path.resolve(path.dirname(prepared.graphFile), '..', '..'));
   const warn = options.warn || ((message) => process.stderr.write('codex-delivery-host: ' + message + '\n'));
@@ -4614,13 +4614,21 @@ function executorSandboxGrant(options, scope, prepared, hostPaths) {
   }
   try {
     return resolveSandboxGrant(config, {
-      repo: ticketRepoSlug({ repo: prepared.repo }, worktree), layer: 'codex', readOnly: false,
+      repo: ticketRepoSlug({ repo: prepared.repo }, worktree), layer, readOnly: false,
       platform: options.platform || process.platform, warn, home: options.home, worktree,
-      protectedPaths: [...hostPaths, roleArtifact.archiveAuthorityNamespace(true), boundaryStoreFor(scope, options)],
+      protectedPaths: [...protectedPaths, roleArtifact.archiveAuthorityNamespace(true)],
     });
   } catch (error) {
     return fail('INVALID_INPUT', error.message.replace(/^executor-sandbox: /, ''));
   }
+}
+
+function executorSandboxGrant(options, scope, prepared, hostPaths) {
+  return sandboxGrant(options, prepared, 'codex', [...hostPaths, boundaryStoreFor(scope, options)]);
+}
+
+function verificationSandboxGrant(prepared, options) {
+  return sandboxGrant(options, prepared, 'verifier', [prepared.stateRoot, options.recorder?.storeDir]);
 }
 
 function createCodexDeliveryHost(options = {}) {

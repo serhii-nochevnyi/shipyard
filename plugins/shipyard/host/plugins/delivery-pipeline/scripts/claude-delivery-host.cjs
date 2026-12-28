@@ -215,7 +215,7 @@ function hostProtectedPaths(hostPaths) {
     require('./phase-code-review.cjs').publicationsRoot()];
 }
 
-function executorSandboxGrant(options, scope, ticket) {
+function sandboxGrant(options, scope, ticket, layer) {
   const { worktree } = ticket;
   const config = loadConfig(path.resolve(graphDirectory(options, worktree), '..', '..'));
   const warn = options.warn || ((message) => (options.stderr || process.stderr).write(`${message}\n`));
@@ -224,7 +224,7 @@ function executorSandboxGrant(options, scope, ticket) {
   }
   try {
     return resolveSandboxGrant(config, {
-      repo: ticketRepoSlug(ticket, worktree), layer: 'claude', readOnly: false,
+      repo: ticketRepoSlug(ticket, worktree), layer, readOnly: false,
       platform: options.platform || process.platform, warn, home: options.home, worktree,
       protectedPaths: hostProtectedPaths([storagePath({ ...options, scope }), boundaryStoreFor(scope, options)]),
     });
@@ -721,7 +721,7 @@ function verifyCommit(options, commit) {
     ticket: commit.ticket, planSha256: commit.planSha256,
     expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
     sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-    treeDigest: options.verificationTreeDigest });
+    treeDigest: options.verificationTreeDigest, grant: sandboxGrant(options, options.scope, commit, 'verifier') });
 }
 
 function sealPlanningResearch(input, options, scope) {
@@ -981,7 +981,7 @@ function createClaudeDeliveryHost(options = {}) {
       let grant = null;
       if (name === 'executors' && Array.isArray(args.tickets) && args.tickets.length === 1) {
         const commit = executorCommitInput(options, args.tickets[0]);
-        grant = executorSandboxGrant(options, scope, commit);
+        grant = sandboxGrant(options, scope, commit, 'claude');
         roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: commit.worktree, newAttempt: true });
         prepared.set(args.tickets[0].id, commit);
         deliveredArgs = { ...args, tickets: [{ ...args.tickets[0], prBase: commit.baseRef,
@@ -1020,7 +1020,7 @@ function createClaudeDeliveryHost(options = {}) {
           ciCustody = { selector, prepared, role: boundRole };
         }
         repair = repairPreflight(options, entry);
-        grant = executorSandboxGrant(options, scope, repair);
+        grant = sandboxGrant(options, scope, repair, 'claude');
         committedRepairs.delete(repair.ticket);
         reviewActions.delete(repair.ticket);
         if (args.prs[0].needsBaseMerge) {
