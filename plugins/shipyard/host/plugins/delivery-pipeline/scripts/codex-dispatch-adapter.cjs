@@ -19,6 +19,7 @@ const { REPAIR, repairFor } = require('./codex-model-remap.cjs');
 const { validateContextPacket } = require('./context-packet.cjs');
 const { isOwnerCapability } = require('./session-handoff.cjs');
 const { snapshotFor } = require('./model-capability.cjs');
+const { codexPermissionArgs } = require('./executor-sandbox.cjs');
 
 const digest = (text) => crypto.createHash('sha256').update(text).digest('hex');
 function refuse(code, message, details = {}) {
@@ -63,7 +64,8 @@ function effectiveModelFor(resolution, canonical) {
   return canonical.model;
 }
 
-function validateRuntimeEvidence(evidence, selection, resolution) {
+// @security: authorization comes from the host that launched, never from the evidence it is checked against.
+function validateRuntimeEvidence(evidence, selection, resolution, authorization) {
   if (!object(evidence)
       || evidence.schema !== 'shipyard.codex-runtime-evidence.v1'
       || evidence.version !== 1
@@ -129,16 +131,24 @@ function validateRuntimeEvidence(evidence, selection, resolution) {
     && readOnlyPaths.every((entry) => allowedReadOnlyPaths.includes(entry) && protectedPaths.includes(entry)
       && !protectedPaths.some((denied) => !readOnlyPaths.includes(denied)
         && entry.startsWith(denied.endsWith(path.sep) ? denied : denied + path.sep)))
-  const expectedFilesystem = Array.isArray(protectedPaths) && protectedPaths.length
-    ? '{' + [...protectedPaths.map((entry) => JSON.stringify(entry)
-      + (readOnlyValid && readOnlyPaths.includes(entry) ? '=\"read\"' : '=\"deny\"')),
-      ...(evidenceWritePath ? [JSON.stringify(evidenceWritePath) + '=\"write\"'] : [])].join(',') + '}' : null;
-  const configArgs = evidence.command.args.filter((value) => typeof value === 'string'
-    && value.startsWith('default_permissions='));
-  const profileParents = evidence.command.args.filter((value) => typeof value === 'string'
-    && value.startsWith('permissions.shipyard-runtime.extends='));
-  const profileFilesystems = evidence.command.args.filter((value) => typeof value === 'string'
-    && value.startsWith('permissions.shipyard-runtime.filesystem='));
+  const writePaths = authorization?.writePaths || [];
+  const readPaths = authorization?.readPaths || [];
+  const socketPaths = authorization?.socketPaths || [];
+  const loopback = authorization?.loopback === true;
+  const proxy = authorization?.proxy === true;
+  const expectedPermissions = Array.isArray(protectedPaths) && protectedPaths.length
+    ? codexPermissionArgs({ profile: 'shipyard-runtime', parent: expectedProfileParent, protectedPaths,
+      readOnlyPaths: readOnlyValid ? readOnlyPaths : [],
+      writePaths: [...(evidenceWritePath ? [evidenceWritePath] : []), ...writePaths],
+      readPaths, socketPaths, loopback, proxy }).filter((value) => value !== '--config') : null;
+  const launchedPermissions = evidence.command.args.filter((value) => typeof value === 'string'
+    && /^(?:default_permissions|permissions\.|features\.network_proxy)/.test(value));
+  const recorded = object(sandboxEvidence) ? sandboxEvidence : {};
+  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  const recordedGrant = proxy
+    ? object(recorded.grant) && Object.keys(recorded.grant).length === 3 && same(recorded.grant.read_paths, readPaths)
+      && same(recorded.grant.socket_paths, socketPaths) && recorded.grant.loopback === loopback
+    : recorded.grant === undefined;
   if (evidence.command.args.filter((value) => value === '--model').length !== 1
       || modelIndex < 0 || evidence.command.args[modelIndex + 1] !== selection.model
       || evidence.command.args.includes('--sandbox')
@@ -146,22 +156,21 @@ function validateRuntimeEvidence(evidence, selection, resolution) {
       || !object(sandboxEvidence) || !readOnlyValid
       || Object.keys(sandboxEvidence).some((key) => ![
         'profile', 'base_profile', 'protected_paths', 'read_only_protected_paths', 'evidence_write_path',
+        'write_paths', 'grant',
       ].includes(key))
+      || !same(recorded.write_paths, writePaths.length ? writePaths : undefined) || !recordedGrant
       || sandboxEvidence.profile !== 'shipyard-runtime'
       || sandboxEvidence.base_profile !== expectedProfileParent
       || !Array.isArray(protectedPaths) || !protectedPaths.length
       || protectedPaths.some((entry) => typeof entry !== 'string' || !path.isAbsolute(entry))
       || new Set(protectedPaths).size !== protectedPaths.length
       || (evidenceWritePath !== undefined && evidenceWritePath !== expectedEvidencePath)
-      || configArgs.length !== 1 || configArgs[0] !== 'default_permissions=\"shipyard-runtime\"'
-      || profileParents.length !== 1
-      || profileParents[0] !== 'permissions.shipyard-runtime.extends=' + JSON.stringify(expectedProfileParent)
-      || profileFilesystems.length !== 1
-      || profileFilesystems[0] !== 'permissions.shipyard-runtime.filesystem=' + expectedFilesystem
+      || !same(launchedPermissions, expectedPermissions)
       || effortFlags.length !== 1 || effortFlags[0] !== 'model_reasoning_effort="' + selection.reasoning_effort + '"'
       || providerFlags.length !== 1 || providerFlags[0] !== 'model_provider="openai"'
       || loginFlags.length !== 1 || loginFlags[0] !== 'forced_login_method="chatgpt"'
       || evidence.command.args.filter((value) => value === '--ignore-user-config').length !== 1
+      || evidence.command.args.filter((value) => value === '--ignore-rules').length !== (proxy ? 1 : 0)
       || !object(native)
       || native.schema !== 'shipyard.codex-native-session-evidence.v1'
       || native.version !== 1
@@ -376,7 +385,8 @@ function createCodexDispatchAdapter(options = {}) {
     }
     const runtimeEvidence = applied.runtime_evidence || applied.runtimeEvidence;
     if (host.requireRuntimeEvidence === true) {
-      validateRuntimeEvidence(runtimeEvidence, selection, resolution);
+      validateRuntimeEvidence(runtimeEvidence, selection, resolution,
+        typeof host.sandboxAuthorization === 'function' ? host.sandboxAuthorization(resolution.dispatch_id) : null);
     }
     const observations = {};
     for (const [field, supported, expected] of [

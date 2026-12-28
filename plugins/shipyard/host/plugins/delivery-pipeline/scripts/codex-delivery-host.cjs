@@ -30,7 +30,7 @@ const hostVerification = require('./host-verification.cjs');
 const { retryableFailure: retryableVerificationFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason } = hostVerification;
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
-const { resolveExecutorSandbox } = require('./executor-sandbox.cjs');
+const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const { createRunController, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
 const { hintForError, stripControl } = require('./refusal-hints.cjs');
@@ -49,6 +49,8 @@ const MAX_ARGS_BYTES = 4 * 1024 * 1024;
 const MAX_DRIFT_RESULT_BYTES = 4 * 1024 * 1024;
 const MAX_GRAPH_BYTES = 8 * 1024 * 1024;
 const TICKET_DELIVERY_ROLES = new Set(['drift-check', 'ci-fix', 'review-fix']);
+// @security: only these roles receive the sandbox grant; the sandbox mode never chooses.
+const SANDBOX_GRANT_ROLES = new Set(['executor', 'ci-fix', 'review-fix']);
 // @contract: these are exactly the Codex roles whose deliver-dispatch builder emits graph_dir.
 const GRAPH_SELECTOR_ROLES = new Set(['drift-check', 'arch-review', 'code-review', 'integrator', 'review-fix', 'ci-fix']);
 const CANDIDATE_SCHEMA = 'shipyard.finalization-candidate.v1';
@@ -134,7 +136,8 @@ function requestValue(input) {
       && (typeof input.dispatch_id !== 'string' || !input.dispatch_id.trim())) {
     fail('INVALID_INPUT', 'dispatch_id must be non-empty text');
   }
-  return { role, signals: input.signals || {}, context: { ...(input.context || {}) },
+  const { sandboxGrant: _callerGrant, ...context } = input.context || {};
+  return { role, signals: input.signals || {}, context,
     ...(input.dispatch_id ? { dispatch_id: input.dispatch_id } : {}),
     ...(input.gsd_role !== undefined ? { gsd_role: input.gsd_role } : {}) };
 }
@@ -4597,6 +4600,29 @@ function executorSandboxExtensions(options, scope, hostPaths) {
   return { allowWrite: resolved.allowWrite, allowedDomains: [] };
 }
 
+// @security: the grant follows the role, never the sandbox mode, and a guard admission is not a repair.
+function receivesSandboxGrant(role, epic) {
+  return SANDBOX_GRANT_ROLES.has(role) && epic?.kind !== 'guard';
+}
+
+function executorSandboxGrant(options, scope, prepared, hostPaths) {
+  const { worktree } = prepared.commit;
+  const config = loadConfig(path.resolve(path.dirname(prepared.graphFile), '..', '..'));
+  const warn = options.warn || ((message) => process.stderr.write('codex-delivery-host: ' + message + '\n'));
+  for (const message of config.warnings || []) {
+    if (message.includes('delivery_pipeline.sandbox_grants')) warn(message);
+  }
+  try {
+    return resolveSandboxGrant(config, {
+      repo: ticketRepoSlug({ repo: prepared.repo }, worktree), layer: 'codex', readOnly: false,
+      platform: options.platform || process.platform, warn, home: options.home, worktree,
+      protectedPaths: [...hostPaths, roleArtifact.archiveAuthorityNamespace(true), boundaryStoreFor(scope, options)],
+    });
+  } catch (error) {
+    return fail('INVALID_INPUT', error.message.replace(/^executor-sandbox: /, ''));
+  }
+}
+
 function createCodexDeliveryHost(options = {}) {
   if (!object(options)) fail('INVALID_INPUT', 'host options must be an object');
   const scope = normalizeScope(options.scope || options.runScope || {});
@@ -4629,6 +4655,9 @@ function createCodexDeliveryHost(options = {}) {
     sandboxExtensions: options.epicAdmission?.kind === 'guard' || options.epicAdmission?.kind === 'duty'
       ? { allowWrite: [] } : executorSandboxExtensions(options, scope, [storage, stateRoot,
         roleArtifact.archiveAuthorityDirectory(scope.worktree)]),
+    platform: options.platform,
+    runTempRoot: options.runTempRoot,
+    outboundChecks: options.outboundChecks,
   });
   const writerSession = options.writerSession;
   if (writerSession && (typeof writerSession.lease?.snapshotTree !== 'function'
@@ -4810,6 +4839,8 @@ function createCodexDeliveryHost(options = {}) {
             + `node ${path.join(__dirname, 'base-merge.cjs')} ${ticket} --worktree ${worktree} --base ${preparedBase.baseRef.replace(/^(?:refs\/remotes\/)?origin\//, '')} (without an open PR: git -C ${worktree} merge ${preparedBase.baseRef})`);
         }
       }
+      const grant = receivesSandboxGrant(request.role, epic)
+        ? executorSandboxGrant(options, scope, preparedBase, [storage, stateRoot]) : null;
       if (request.role === 'executor') roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: preparedBase.commit.worktree, newAttempt: true });
       const prepared = ciPrepared ? Object.freeze({ ...preparedBase, expectedRole: 'ci-fix', ciSubject: { selector: ciSelector, prepared: ciPrepared } }) : preparedBase;
       if (committing) {
@@ -4831,6 +4862,7 @@ function createCodexDeliveryHost(options = {}) {
         for (const method of ['launch', 'launchStatic']) {
           if (typeof runtimeHost[method] !== 'function') continue;
           reviewHost[method] = (...args) => {
+            if (grant) args[1] = { ...args[1], sandboxGrant: grant };
             if (epic?.kind === 'guard') {
               const [selection, launchContext] = args;
               return runtimeHost[method](selection, { ...launchContext, onCompleted(completed) {
@@ -5637,6 +5669,7 @@ module.exports = Object.freeze({
   MAX_ARGS_BYTES,
   normalizedRepairFeedback,
   requestValue,
+  receivesSandboxGrant,
   boundaryStoreFor,
   prepareRepair,
   shareRepairTransitions,
