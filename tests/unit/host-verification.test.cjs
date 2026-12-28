@@ -503,6 +503,19 @@ test('a record names the grant with home-relative cache entries and reads back',
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a record of verification that did not run names no grant', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-unused-grant-')));
+  try {
+    const grant = Object.freeze({ repo: 'acme/app', cacheRead: [], cacheEnv: {}, loopback: true, unixSockets: false });
+    const sealed = verifyPlan({ planText: '# Plan\n', worktree: root, stateRoot: path.join(root, 'state'),
+      ticket: 'T-1', planSha256: 'a'.repeat(64), grant });
+    const record = readEvidence(sealed.path, sealed.digest);
+    assert.equal(record.verification, 'not-configured');
+    assert.deepEqual(record.results, []);
+    assert.equal(Object.hasOwn(record, 'grant'), false);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a granted directory with no home-relative form is never written to a record', () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'verification-outside-')));
   try {

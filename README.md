@@ -869,13 +869,15 @@ is granted cache reads and loopback, proven by the CI fixture.
 
 The grant in force at dispatch is the one host verification applies and records.
 Editing, adding or removing it afterwards refuses the run at the next check, so
-dispatch again. The host verification record names the repository, the granted
-cache directories in `~/` form, and whether loopback and sockets were granted.
+dispatch again. When verification ran, the host verification record names the
+repository, the granted cache directories in `~/` form, and whether loopback and
+sockets were granted.
 
-Codex host verification honours the grant for a repository with
-`verification_commands` configured. Without it a Codex delivery or recovery can
-take the legacy verification runner, which applies no grant, keeps no failed
-output and gives a repair no excerpt, so an opted-in repository configures
+Host verification runs the PLAN's verification commands with the grant whether or
+not `verification_commands` is set. The legacy Codex verification runner applies
+no grant, but a command-line delivery or recovery does not reach it: it takes a
+caller that embeds the host and supplies its own verification specification for a
+PLAN without verification commands, in a repository without
 `verification_commands`.
 
 ### Session scope and Jira configuration

@@ -324,7 +324,7 @@ function evidence(results, meta) {
   const payload = { schema: 'shipyard.host-verification.v1', ticket: meta.ticket || null,
     plan_sha256: meta.plan_sha256 || null,
     verification: meta.configured === false ? 'not-configured' : 'configured', results,
-    ...(meta.grant && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
+    ...(meta.grant && meta.configured !== false && { grant: recordedGrant(meta.grant, meta.home || os.homedir()) }) };
   const envelope = { format: 'shipyard.host-authenticated.v1', payload,
     integrity: { algorithm: 'hmac-sha256', mac: crypto.createHmac('sha256', key).update(canonical(payload)).digest('hex') } };
   const digest = sha256(canonical(envelope));
