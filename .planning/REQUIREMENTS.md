@@ -249,6 +249,13 @@
 - [ ] **REQ-267**: Epic PR: the printed command to open an epic PR is one that succeeds for that phase. Its base check accepts a reported base commit that trails the remote tip of the base branch and refuses one outside the tip's history. (ADR-041 R-11).
 - [ ] **REQ-268**: Public name: the public review status and comment no longer name the operator. The stored extension record keeps it. This amends R-7 of ADR-035 (ADR-041 R-12).
 - [ ] **REQ-269**: Acceptance: before decomposition the operator's list is frozen outside this repository with at least one cache command for each of the four repositories and one socket or listen command for each repository where that cause was observed. Before release the operator runs the list on the real host from a dogfood install with the opt-in set (ADR-041 R-13).
+- [ ] **REQ-270**: Verifier writes: the host verification sandbox may write anywhere in the worktree except Git data and installed dependencies, where only cache folders are writable. A command that changes the scoped source tree still fails. This amends ADR-020 and ADR-041 R-2 for the verification sandbox only.
+- [ ] **REQ-271**: Verifier environment: verification keeps passing only `PATH`, `LANG`, `LC_ALL` and the sandbox and grant variables, and a test pins it.
+- [ ] **REQ-272**: Executor limits: the executor is told which verification commands the host runs, and a sandbox denial is not a reason to report `blocked`.
+- [ ] **REQ-273**: Time limits: the run lease is renewed or recovered by its own owner before the verification limit is raised, and the limit then covers this repository's slowest test file. A takeover by another owner still fences the previous one.
+- [ ] **REQ-274**: Base merge: the base check expects the remote tip, a leftover `AUTO_MERGE` without a merge does not stop the run, and a claim with nothing published is settled.
+- [ ] **REQ-275**: Publication and planning state: a child of a merged parent can be published, the projection never unchecks a finished requirement or rewrites the record of a merged plan without new facts, and graph validation keeps the branch names already recorded.
+- [ ] **REQ-276**: Installer: the `codex plugin list` limit covers a cold profile.
 
 ## Out of Scope
 
@@ -499,6 +506,13 @@
 | REQ-267 | Phase 59 | Pending |
 | REQ-268 | Phase 59 | Pending |
 | REQ-269 | Phase 59 | Pending |
+| REQ-270 | Phase 60 | Pending |
+| REQ-271 | Phase 60 | Pending |
+| REQ-272 | Phase 60 | Pending |
+| REQ-273 | Phase 60 | Pending |
+| REQ-274 | Phase 60 | Pending |
+| REQ-275 | Phase 60 | Pending |
+| REQ-276 | Phase 60 | Pending |
 
 **Coverage:**
 - v1 requirements: 225 total
