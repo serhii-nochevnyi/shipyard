@@ -465,6 +465,25 @@ function ancestorDirectories(entry) {
   return found;
 }
 
+// @security: the worktree rule follows the read-only rules, so read-only roots inside the worktree are protected again.
+function protectNestedReadOnly(worktree, writableWorktree, readOnly) {
+  if (!writableWorktree) return null;
+  const nested = readOnly.filter((entry) => entry.startsWith(worktree + path.sep));
+  return { protectedPaths: [...new Set([...writableWorktree.protectedPaths, ...nested])],
+    protectedLinks: writableWorktree.protectedLinks || [] };
+}
+
+// @security: a link or file an earlier command planted at a bind source fails the run.
+function bindable(entry, expected) {
+  let stat;
+  try { stat = fs.lstatSync(entry); } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!expected(stat)) throw sandboxError('SANDBOX_UNAVAILABLE', `writable worktree entry was replaced: ${entry}`);
+  return true;
+}
+
 // @security: moving a directory above a protected or denied entry would move the entry out from under its rule.
 function pinnedDirectories(worktree, { protectedPaths, protectedLinks = [] }, denied) {
   const entries = [worktree, ...protectedPaths, ...protectedLinks, ...denied.filter((entry) => isWithin(entry, worktree))];
@@ -480,10 +499,13 @@ function resolveWritableWorktree(option, worktree) {
     throw sandboxError('SANDBOX_UNAVAILABLE', 'a writable worktree needs the worktree path and absolute protected paths');
   }
   const inside = (entries) => Object.freeze([...new Set(entries)].filter((entry) => isWithin(entry, worktree)));
+  const unfollowed = (entry) => path.join(throughClosestAncestor(path.dirname(entry)), path.basename(entry));
+  const isLink = (entry) => fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  // @security: a protected path that is itself a link also gets the link rules, wherever it leads.
+  const links = [...protectedLinks.map(unfollowed), ...protectedPaths.map(unfollowed).filter(isLink)];
   return Object.freeze({
     protectedPaths: inside(protectedPaths.map((entry) => throughClosestAncestor(entry))),
-    protectedLinks: inside(protectedLinks.map((entry) => path.join(throughClosestAncestor(path.dirname(entry)),
-      path.basename(entry)))),
+    protectedLinks: inside(links),
   });
 }
 
@@ -539,12 +561,14 @@ function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], gr
   const rule = (action, filter) => (entry) => `(${action} ${writes} (${filter} ${sbplString(entry)}))`;
   const caches = scratch.map(rule('allow', 'subpath'));
   const granted = darwinGrantRules(grant, worktree, writable);
-  const workspace = writableWorktree ? [
+  const open = protectNestedReadOnly(worktree, writableWorktree, [...readOnly, ...(grant?.cacheRead || [])]);
+  // @contract: macOS also refuses creating a missing pinned directory and changing root metadata; Linux allows both.
+  const workspace = open ? [
     `(allow file-write* (subpath ${sbplString(worktree)}))`,
     ...granted,
-    ...writableWorktree.protectedPaths.map(rule('deny', 'subpath')),
-    ...(writableWorktree.protectedLinks || []).map(rule('deny', 'literal')),
-    ...pinnedDirectories(worktree, writableWorktree, denied).map(rule('deny', 'literal')),
+    ...open.protectedPaths.map(rule('deny', 'subpath')),
+    ...open.protectedLinks.map(rule('deny', 'literal')),
+    ...pinnedDirectories(worktree, open, denied).map(rule('deny', 'literal')),
     ...caches,
   ] : [...caches, ...granted];
   return [
@@ -555,7 +579,7 @@ function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], gr
     `(allow file-write* ${[writable, ...temporaryPaths].map((entry) => `(subpath ${sbplString(entry)})`).join(' ')} (literal "/dev/null"))`,
     ...readOnly.map((entry) => `(deny file-write* (subpath ${sbplString(entry)}))`),
     ...workspace,
-    ...denied.map((entry) => `(deny file-read* file-write* (subpath ${sbplString(entry)}))`),
+    ...denied.map((entry) => `(deny file-read* ${writes} (subpath ${sbplString(entry)}))`),
     '(allow file-ioctl (literal "/dev/null"))',
     '',
   ].join('\n');
@@ -571,18 +595,28 @@ function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], gr
     args.push('--ro-bind', entry, entry);
   }
   args.push('--dev', '/dev', '--proc', '/proc', '--bind', writable, writable);
-  if (writableWorktree) {
+  const open = protectNestedReadOnly(worktree, writableWorktree, [...readOnly, ...(grant?.cacheRead || [])]);
+  if (open) {
     args.push('--bind', worktree, worktree);
     mounted.push(worktree);
     // @security: a self-bound directory is a mount point, which cannot be renamed or removed.
-    for (const entry of pinnedDirectories(worktree, writableWorktree, denied)) {
-      if (entry.startsWith(worktree + path.sep) && fs.existsSync(entry)) args.push('--bind', entry, entry);
+    // @contract: each such mount also makes rename and hard link across its boundary fail with EXDEV.
+    for (const entry of pinnedDirectories(worktree, open, denied)) {
+      if (entry.startsWith(worktree + path.sep) && bindable(entry, (stat) => stat.isDirectory())) {
+        args.push('--bind', entry, entry);
+      }
     }
-    for (const entry of writableWorktree.protectedPaths) {
-      if (fs.existsSync(entry)) args.push('--ro-bind', entry, entry);
+    // @contract: a missing protected path is not bound, so Linux lets a command create it; macOS refuses.
+    for (const entry of open.protectedPaths) {
+      if (bindable(entry, (stat) => !stat.isSymbolicLink())) args.push('--ro-bind', entry, entry);
     }
   }
-  for (const entry of scratch) args.push('--bind', entry, entry);
+  for (const entry of scratch) {
+    if (open && isWithin(entry, worktree) && realOrResolved(entry) !== entry) {
+      throw sandboxError('SANDBOX_UNAVAILABLE', `writable worktree entry was replaced: ${entry}`);
+    }
+    args.push('--bind', entry, entry);
+  }
   for (const entry of denied) {
     if (!mounted.some((root) => entry === root || entry.startsWith(root + path.sep))) continue;
     let stat;

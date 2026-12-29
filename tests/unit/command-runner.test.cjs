@@ -979,8 +979,8 @@ const openText = (writes, granted) => [
   ...['/h', '/h/w', '/h/w/app', '/h/w/app/pkg', '/h/w/private', '/h/w/sub', '/h/w/sub/nested']
     .map((entry) => `(deny ${writes} (literal "${entry}"))`),
   `(allow ${writes} (subpath "/h/w/node_modules/.vite-temp"))`,
-  '(deny file-read* file-write* (subpath "/s"))',
-  '(deny file-read* file-write* (subpath "/h/w/private/key"))',
+  `(deny file-read* ${writes} (subpath "/s"))`,
+  `(deny file-read* ${writes} (subpath "/h/w/private/key"))`,
   '(allow file-ioctl (literal "/dev/null"))',
   '',
 ].join('\n');
@@ -1018,6 +1018,43 @@ test('a writable worktree binds the Linux worktree, pins, protected paths, cache
     ...base.slice(split)]);
 });
 
+test('a read-only root inside a writable worktree stays protected on both backends', (t) => {
+  const linux = linuxFixture(t);
+  const work = linux.input.cwd;
+  const at = (name) => path.join(work, name);
+  for (const directory of ['tools/bin', 'vendor/cache']) fs.mkdirSync(at(directory), { recursive: true });
+  const input = { ...linux.input, readOnly: [work, at('tools/bin')], worktree: work,
+    grant: grantOf({ cacheRead: [at('vendor/cache')] }), writableWorktree: { protectedPaths: [] } };
+  const args = linuxArguments(input).join('\n');
+  const open = args.indexOf(['--bind', work, work].join('\n'));
+  for (const name of ['tools/bin', 'vendor/cache']) {
+    assert.ok(args.lastIndexOf(['--ro-bind', at(name), at(name)].join('\n')) > open, name);
+  }
+  const profile = darwinProfile({ ...input, temporary: '/t', scratch: [] });
+  const opened = profile.indexOf(`(allow file-write* (subpath ${JSON.stringify(work)}))`);
+  for (const [filter, name] of [['subpath', 'tools/bin'], ['subpath', 'vendor/cache'], ['literal', 'tools'],
+    ['literal', 'vendor']]) {
+    assert.ok(profile.lastIndexOf(`(deny file-write* (${filter} ${JSON.stringify(at(name))}))`) > opened, name);
+  }
+});
+
+test('a link or file planted at a Linux bind source in a writable worktree fails the run', (t) => {
+  const linux = linuxFixture(t);
+  const work = linux.input.cwd;
+  const at = (name) => path.join(work, name);
+  const build = (protectedPaths, scratch = []) => () => linuxArguments({ ...linux.input, worktree: work, scratch,
+    writableWorktree: { protectedPaths: protectedPaths.map(at) } });
+  const replaced = (error) => error.code === 'SANDBOX_UNAVAILABLE' && /entry was replaced/.test(error.message);
+  fs.symlinkSync(linux.first, at('later'));
+  assert.throws(build(['later/.git']), replaced, 'link at a pin');
+  fs.symlinkSync(path.join(linux.first, 'absent'), at('gone'));
+  assert.throws(build(['gone']), replaced, 'dangling link at a protected path');
+  fs.writeFileSync(at('plain'), 'x');
+  assert.throws(build(['plain/.git']), replaced, 'file at a pin');
+  fs.mkdirSync(path.join(linux.first, '.cache'));
+  assert.throws(build([], [at('later/.cache')]), replaced, 'link above a cache folder');
+});
+
 function writableFixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sy-open-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1046,7 +1083,7 @@ test('a writable worktree needs the worktree path and absolute protected paths',
   }
 });
 
-test('protected paths are resolved, a link only through its parent, and outside paths get no rule', (t) => {
+test('protected paths are resolved, a link only through its parent, and outside targets get no rule', (t) => {
   const fixture = writableFixture(t);
   const alias = path.join(fixture.root, 'alias');
   const outside = path.join(fixture.root, 'outside');
@@ -1075,6 +1112,7 @@ test('protected paths are resolved, a link only through its parent, and outside 
   assert.ok(profile.includes(rule('subpath', fixture.at('.git'))), profile);
   assert.ok(profile.includes(rule('subpath', fixture.at('later/.git'))), profile);
   assert.ok(profile.includes(rule('literal', fixture.at('app/node_modules'))), profile);
+  assert.ok(profile.includes(rule('literal', fixture.at('out'))), profile);
   for (const absent of [rule('subpath', outside), rule('subpath', fixture.at('store')), JSON.stringify(alias)]) {
     assert.equal(profile.includes(absent), false, absent);
   }
@@ -1117,6 +1155,7 @@ test('real OS sandbox keeps the .git pointer and the root of a writable worktree
   const pointer = 'gitdir: /nonexistent/pointer\n';
   fixture.write('.git', pointer);
   fixture.write('src/main.js');
+  const otherCaseNamesPointer = fs.existsSync(fixture.at('.GIT'));
   const sandbox = openSandbox(t, fixture, { writableWorktree: { protectedPaths: [fixture.at('.git')] } });
   if (!sandbox) return;
   const out = sandbox(
@@ -1141,6 +1180,7 @@ test('real OS sandbox keeps the .git pointer and the root of a writable worktree
     assert.match(out[key], DENIED, key);
   }
   assert.match(out.hardLink, DENIED_LINK);
+  if (otherCaseNamesPointer) assert.match(out.otherCase, DENIED);
   if (process.platform === 'darwin') assert.match(out.holderRename, DENIED);
   assert.equal(fixture.read('.git'), pointer);
   assert.equal(fixture.read('new.txt'), 'new');
@@ -1175,6 +1215,9 @@ test('real OS sandbox holds nested protected entries and writes only the cache f
   const out = sandbox(
     ...Object.entries(refused).map(([name, code]) => `attempt('${name}', () => ${code});`),
     "attempt('dependencyLink', () => { fs.linkSync('node_modules/pkg/index.js', 'hard'); fs.writeFileSync('hard', 'x'); });",
+    "fs.writeFileSync('loose', 'x');",
+    "attempt('linkIntoPin', () => fs.linkSync('loose', 'sub/linked'));",
+    "attempt('renameIntoPin', () => fs.renameSync('loose', 'sub/loose'));",
     "attempt('madeGit', () => { fs.mkdirSync('made/.git', { recursive: true }); fs.writeFileSync('made/.git/config', 'x'); });",
     "attempt('madeModules', () => { fs.mkdirSync('made/node_modules', { recursive: true });",
     "  fs.writeFileSync('made/node_modules/x.js', 'x'); });",
@@ -1192,6 +1235,8 @@ test('real OS sandbox holds nested protected entries and writes only the cache f
   );
   for (const key of Object.keys(refused)) assert.match(out[key], DENIED, key);
   assert.match(out.dependencyLink, DENIED_LINK);
+  if (process.platform === 'darwin') assert.equal(out.renameIntoPin, 'done');
+  else assert.deepEqual([out.linkIntoPin, out.renameIntoPin], ['denied:EXDEV', 'denied:EXDEV']);
   assert.deepEqual([out.madeGit, out.madeModules], ['done', 'done']);
   assert.equal(out.private.includes('private-sentinel'), false);
   for (const cache of caches) {
@@ -1209,11 +1254,32 @@ test('real OS sandbox holds nested protected entries and writes only the cache f
   assert.equal(fixture.read('made/.git/config'), 'x');
 });
 
+test('real OS sandbox lets only Linux create a missing protected path and change the root mode', (t) => {
+  const fixture = writableFixture(t);
+  const sandbox = openSandbox(t, fixture, {
+    writableWorktree: { protectedPaths: [fixture.at('later/.git'), fixture.at('node_modules')] } });
+  if (!sandbox) return;
+  const out = sandbox(
+    "attempt('parent', () => fs.mkdirSync('later'));",
+    "attempt('nested', () => fs.mkdirSync('later/.git'));",
+    "attempt('modules', () => fs.mkdirSync('node_modules'));",
+    "attempt('rootMode', () => fs.chmodSync('.', 0o755));",
+    REPORT,
+  );
+  if (process.platform === 'darwin') {
+    for (const key of ['parent', 'modules', 'rootMode']) assert.match(out[key], DENIED, key);
+    for (const name of ['later', 'node_modules']) assert.equal(fs.existsSync(fixture.at(name)), false, name);
+  } else {
+    assert.deepEqual(out, { parent: 'done', nested: 'done', modules: 'done', rootMode: 'done' });
+  }
+});
+
 test('real OS sandbox creates and removes no socket node inside a protected path', (t) => {
   const fixture = writableFixture(t);
   fixture.write('.git/config');
   fixture.write('node_modules/pkg/index.js');
-  const sandbox = openSandbox(t, fixture, { grant: grantOf({ unixSockets: true }),
+  fixture.write('private/key', 'private-sentinel');
+  const sandbox = openSandbox(t, fixture, { grant: grantOf({ unixSockets: true }), deniedPaths: [fixture.at('private')],
     writableWorktree: { protectedPaths: [fixture.at('.git'), fixture.at('node_modules')] } });
   if (!sandbox) return;
   require('node:child_process').spawnSync(process.execPath,
@@ -1229,12 +1295,14 @@ test('real OS sandbox creates and removes no socket node inside a protected path
     "attempt('remove', () => fs.unlinkSync('node_modules/k.sock'));",
     "listen('open', 'a.sock').then(() => listen('git', '.git/s.sock'))",
     "  .then(() => listen('modules', 'node_modules/s.sock'))",
+    "  .then(() => listen('denied', 'private/s.sock'))",
     `  .then(() => ${REPORT.slice(0, -1)});`,
   );
   assert.equal(out.open, 'done');
   for (const key of ['git', 'modules', 'remove']) assert.match(out[key], DENIED, key);
+  if (process.platform === 'darwin') assert.match(out.denied, DENIED);
   assert.ok(fs.lstatSync(fixture.at('node_modules/k.sock')).isSocket());
-  for (const name of ['.git/s.sock', 'node_modules/s.sock']) assert.equal(fs.existsSync(fixture.at(name)), false, name);
+  for (const name of ['.git/s.sock', 'node_modules/s.sock', 'private/s.sock']) assert.equal(fs.existsSync(fixture.at(name)), false, name);
 });
 
 test('real OS sandbox pins the parents of a protected link, and only macOS keeps the link itself', (t) => {
