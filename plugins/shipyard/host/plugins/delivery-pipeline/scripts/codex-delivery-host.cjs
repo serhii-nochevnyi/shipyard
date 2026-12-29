@@ -63,7 +63,6 @@ const DOWNSTREAM_GATES = Object.freeze(['ci', 'review']);
 const REQUIRED_RESEARCH_LINES = Object.freeze(['system-state', 'alternatives', 'constraints', 'risks']);
 const MAX_RESEARCH_HANDBACK_BYTES = 16 * 1024;
 const RESUME_SCOPE_FIELDS = Object.freeze(['run_id', 'repository', 'worktree', 'phase', 'ticket']);
-const PLAN_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const CI_SIGNING_PROCESS_FIELDS = ['-ax', '-o', 'pid=,pgid=,state='];
 const PLAN_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const PLAN_EXECUTABLE_ALLOWLIST = Object.freeze({
@@ -575,7 +574,7 @@ function planVerification(plan, allowList) {
         + [program, ...argv].join(' '));
     }
     commands.push({ id: 'plan-' + (commands.length + 1), executable, argv,
-      timeoutMs: PLAN_COMMAND_TIMEOUT_MS, maxOutputBytes: PLAN_COMMAND_OUTPUT_BYTES });
+      timeoutMs: hostVerification.DEFAULT_TIMEOUT_MS, maxOutputBytes: PLAN_COMMAND_OUTPUT_BYTES });
   }
   return { commands };
 }
@@ -5744,6 +5743,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
 
 module.exports = Object.freeze({
   observeAbandonedCiDuty,
+  planVerification,
   consumeEpicAdmission,
   SCHEMA,
   MAX_ARGS_BYTES,

@@ -9,7 +9,7 @@ const commandRunner = require('./command-runner.cjs');
 const { scopedTree } = require('./delivery-commit-finalizer.cjs');
 
 const MAX_OUTPUT = 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 const MAX_ASSIGNMENT_BYTES = 16 * 1024;
 const KEPT_OUTPUT_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -552,6 +552,6 @@ function failureReason(failure) {
   return `host verification failed (${command}): ${summary}`.slice(0, 400);
 }
 
-module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
+module.exports = Object.freeze({ DEFAULT_TIMEOUT_MS, verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
   retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt });

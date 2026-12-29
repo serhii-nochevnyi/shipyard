@@ -598,6 +598,38 @@ test('lease-recovery: a Claude repair whose verification outlasts the run lease 
   }
 });
 
+test('verification-limit: a Claude repair that takes the whole default limit ends in a completed run', async () => {
+  const clock = { now: Date.now() };
+  const events = [];
+  const limits = [];
+  const fixture = repairFixture({ status: 'fixed', changeCode: true,
+    controllerOptions: { now: () => clock.now },
+    hostOptions: {
+      verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+      verificationTreeDigest() { return 'same'; },
+      hostVerificationRunner: { run(spec) {
+        limits.push(spec.timeoutMs);
+        clock.now += spec.timeoutMs;
+        return { status: 0, stdout: '', stderr: '' };
+      } },
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) {
+        events.push('sign');
+        assert.match(input.verificationEvidenceDigest, /^[0-9a-f]{64}$/);
+        return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest };
+      },
+      publishRepair() { events.push('push'); return { pushed: true }; },
+    } });
+  try {
+    planWithCheck(fixture);
+    const result = await fixture.host.run('fix-round', fixture.args);
+    assert.deepEqual(limits, [3600000]);
+    assert.equal(result[0].status, 'fixed');
+    assert.deepEqual(events, ['sign', 'push']);
+    assert.equal(fixture.controller.complete('run-38-03', { reason: 'ended by the run owner' }).state, 'completed');
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+});
+
 test('lease-recovery: a successor that takes over during Claude verification fences the old run and nothing is published', async () => {
   for (const exit of [0, 7]) {
     const events = [];

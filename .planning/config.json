@@ -113,7 +113,7 @@
             "tests/unit/gen-codex-shipyard.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -126,7 +126,7 @@
             "tests/unit/pipeline-config.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -139,7 +139,7 @@
             "tests/unit/investigation-research.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -147,7 +147,7 @@
             "tests/smoke/model-ladder-runtime-smoke.sh"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -155,7 +155,7 @@
             "tests/smoke/docs-smoke.sh"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -164,7 +164,7 @@
             "tests/unit/source-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -174,7 +174,7 @@
             "tests/unit/usage-attribution.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -187,7 +187,7 @@
             "tests/unit/marketplace-install.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -201,7 +201,7 @@
             "tests/unit/usage-attribution.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -219,7 +219,7 @@
             "tests/unit/session-handoff.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -231,7 +231,7 @@
             "tests/unit/pipeline-config.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -244,7 +244,7 @@
             "tests/unit/marketplace-install.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -263,7 +263,7 @@
             "tests/unit/marketplace-installer.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -274,7 +274,7 @@
             "tests/unit/marketplace-install.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -299,7 +299,7 @@
             "tests/unit/run-scope.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -314,7 +314,7 @@
             "tests/unit/codex-delivery-host.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -325,7 +325,7 @@
             "tests/unit/run-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -335,7 +335,7 @@
             "tests/unit/run-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -346,7 +346,7 @@
             "tests/unit/deliver-dispatch.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -355,7 +355,7 @@
             "tests/unit/configure-codex-notify.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -365,7 +365,7 @@
             "tests/unit/host-verification.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -375,7 +375,7 @@
             "tests/unit/planning-result-sealer.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -385,7 +385,7 @@
             "tests/unit/planning-result-sealer.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -394,7 +394,7 @@
             "tests/unit/phase47-research-handback.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -404,7 +404,7 @@
             "docs/audits/phase47-runtime-acceptance.json"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -414,7 +414,7 @@
             "tests/unit/phase47-task-relay-output-budget.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -433,7 +433,7 @@
             "tests/unit/usage-attribution.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -442,7 +442,7 @@
             "tests/unit/usage-report.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -451,7 +451,7 @@
             "scenario-claude-no-env"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -460,7 +460,7 @@
             "scenario-codex-no-env"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -469,7 +469,7 @@
             "scenario-concurrency"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -478,7 +478,7 @@
             "scenario-ui-smoke"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -497,7 +497,7 @@
             "tests/unit/archive-authority-race.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -507,7 +507,7 @@
             "tests/unit/claude-runtime-host.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -517,7 +517,7 @@
             "tests/unit/claude-investigation-host.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -527,7 +527,7 @@
             "tests/unit/dispatch-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -538,7 +538,7 @@
             "tests/unit/gsd-tune.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -547,7 +547,7 @@
             "tests/unit/codex-arch-review-context.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -557,7 +557,7 @@
             "tests/unit/subject-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -567,7 +567,7 @@
             "tests/unit/codex-planning-context-host.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -576,7 +576,7 @@
             "tests/unit/codex-delivery-host.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -586,7 +586,7 @@
             "tests/unit/launch-environment.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -596,7 +596,7 @@
             "tests/unit/subject-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -605,7 +605,7 @@
             "tests/unit/dispatch-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -615,7 +615,7 @@
             "tests/unit/host-preflight.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -625,7 +625,7 @@
             "tests/unit/subject-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -634,7 +634,7 @@
             "tests/unit/host-preflight.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -644,7 +644,7 @@
             "tests/unit/runtime-context.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -656,7 +656,7 @@
             "tests/unit/installed-launch-claude-project.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -665,7 +665,7 @@
             "tests/unit/launch-environment.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -675,7 +675,7 @@
             "tests/unit/refusal-hints.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -685,7 +685,7 @@
             "tests/unit/runtime-context.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -694,7 +694,7 @@
             "tests/unit/launch-upgrade-verification-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -705,7 +705,7 @@
             "tests/unit/subject-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -714,7 +714,7 @@
             "tests/unit/launch-upgrade-verification-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -724,7 +724,7 @@
             "tests/unit/decomposition-adr.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -733,7 +733,7 @@
             "tests/unit/refusal-hints.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -742,7 +742,7 @@
             "tests/unit/role-artifact.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -752,7 +752,7 @@
             "tests/unit/dispatch-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -763,7 +763,7 @@
             "tests/unit/codex-delivery-host.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -773,7 +773,7 @@
             "tests/unit/architecture-target.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -783,7 +783,7 @@
             "tests/unit/planning-result-sealer.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -793,7 +793,7 @@
             "tests/unit/run-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -802,7 +802,7 @@
             "tests/unit/ui-smoke-record.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -810,7 +810,7 @@
             "tests/smoke/installed-launch/scenario-codex-no-env.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -822,7 +822,7 @@
             "tests/unit/claude-reference-content.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -831,7 +831,7 @@
             "tests/unit/front.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -840,7 +840,7 @@
             "tests/unit/files-contract.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -850,7 +850,7 @@
             "tests/unit/dispatch-boundary.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -860,7 +860,7 @@
             "tests/unit/dispatch-record.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -870,7 +870,7 @@
             "tests/unit/claude-role-host.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -879,7 +879,7 @@
             "tests/unit/code-review-core.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -890,7 +890,7 @@
             "tests/unit/judgment-contract.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -900,7 +900,7 @@
             "tests/unit/code-review-core.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -910,7 +910,7 @@
             "tests/unit/codex-arch-review-context.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -921,7 +921,7 @@
             "tests/unit/codex-dispatch-adapter.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -931,7 +931,7 @@
             "tests/unit/deliver-dispatch.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -941,7 +941,7 @@
             "tests/unit/sentinel.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -950,7 +950,7 @@
             "tests/unit/pipeline-config.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -960,7 +960,7 @@
             "tests/unit/deliver-builders-contract.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -970,7 +970,7 @@
             "tests/unit/check-state.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -981,7 +981,7 @@
             "tests/unit/deliver-dispatch.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -992,7 +992,7 @@
             "tests/unit/deliver-builders-contract.test.cjs"
           ],
           "profile": "host",
-          "timeout_s": 600
+          "timeout_s": 3600
         },
         {
           "argv": [
@@ -1002,7 +1002,7 @@
             "tests/unit/source-contract.test.cjs"
           ],
           "profile": "sandbox",
-          "timeout_s": 600
+          "timeout_s": 3600
         }
       ]
     }
