@@ -171,6 +171,65 @@ test('begin is idempotent and an expired owner can be fenced by a successor', ()
   }
 });
 
+test('lease-recovery: a run owner renews its own expired lease and no other operation accepts it', () => {
+  const root = tempDir();
+  let now = 1000;
+  try {
+    const first = controller(root, 'owner-a', () => now, { leaseTtlMs: 10 });
+    const run = makeRun('owner-a', 'run-expired-renewal');
+    first.begin(run);
+    now = 1500;
+    const refused = [
+      () => first.assertOwner(run.run_id),
+      () => first.wait(run.run_id, { wake_id: 'wake-1', kind: 'ci', condition: 'ci pending' }),
+      () => first.retry(run.run_id, { reason: 'host failure' }),
+      () => first.checkpoint(run.run_id, { checkpoint_id: 'checkpoint-1' }),
+      () => first.complete(run.run_id),
+      () => first.fail(run.run_id),
+      () => first.release(run.run_id),
+    ];
+    for (const operation of refused) assert.throws(operation, { code: 'LEASE_EXPIRED' });
+    first.heartbeat(run.run_id);
+    assert.equal(first.status(run.run_id).owner.expires_at, 1510);
+    assert.equal(first.assertOwner(run.run_id), true);
+    assert.equal(first.complete(run.run_id).state, 'completed');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lease-recovery: a taken-over, checkpointed, released or completed owner cannot renew', () => {
+  const root = tempDir();
+  let now = 1000;
+  try {
+    const first = controller(root, 'owner-a', () => now, { leaseTtlMs: 10 });
+    const second = controller(root, 'owner-b', () => now, { leaseTtlMs: 10 });
+    const taken = makeRun('owner-a', 'run-taken-over');
+    first.begin(taken);
+    now = 1500;
+    second.begin(taken);
+    assert.throws(() => first.heartbeat(taken.run_id), { code: 'SESSION_FENCED' });
+    now = 2000;
+    assert.throws(() => first.heartbeat(taken.run_id), { code: 'SESSION_FENCED' });
+    assert.equal(second.status(taken.run_id).owner.owner_id, 'owner-b');
+
+    for (const [ending, codes] of [
+      ['checkpoint', ['SESSION_FENCED']],
+      ['complete', ['SESSION_FENCED']],
+      ['fail', ['SESSION_FENCED']],
+      ['release', ['HOST_AUTHORITY_REQUIRED', 'SESSION_FENCED']],
+    ]) {
+      const run = makeRun('owner-a', 'run-ended-' + ending);
+      first.begin(run);
+      first[ending](run.run_id, ending === 'release' ? 'done' : {});
+      now += 500;
+      assert.throws(() => first.heartbeat(run.run_id), error => codes.includes(error.code), ending);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('wait, wake, retry and complete replay idempotently', () => {
   const root = tempDir();
   let now = 1000;

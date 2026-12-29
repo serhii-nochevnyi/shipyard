@@ -2210,14 +2210,14 @@ function createRunController(options = {}) {
     return authority;
   }
 
-  function currentSession(record, now, { allowCheckpointed = false } = {}) {
+  function currentSession(record, now, { allowCheckpointed = false, allowExpired = false } = {}) {
     const session = authorities.get(record.run.run_id);
     if (!session) refuse('HOST_AUTHORITY_REQUIRED', 'the controller has no process-local host authority for this run');
     contract.assertHostAuthority(session.authority, { run_id: record.run.run_id, owner_id: record.owner.owner_id });
     if (session.lease_id !== record.owner.lease_id || session.epoch !== record.owner.epoch || record.owner.owner_id !== ownerId) {
       refuse('SESSION_FENCED', 'the run lease belongs to another owner or epoch');
     }
-    if (record.owner.status === 'active' && record.owner.expires_at <= now) {
+    if (!allowExpired && record.owner.status === 'active' && record.owner.expires_at <= now) {
       refuse('LEASE_EXPIRED', 'the run lease has expired');
     }
     if (!allowCheckpointed && record.owner.status !== 'active') {
@@ -2396,7 +2396,8 @@ function createRunController(options = {}) {
     const runId = runIdFrom(runIdInput);
     let result;
     store.transaction(runId, (record, now) => {
-      currentSession(record, now);
+      // @security: only heartbeat revives an expired lease; lease id, epoch, owner and active status still bind.
+      currentSession(record, now, { allowExpired: true });
       record.owner.heartbeat_at = now;
       record.owner.expires_at = now + leaseTtlMs;
       result = { renewed: true, run_id: runId, expires_at: record.owner.expires_at };

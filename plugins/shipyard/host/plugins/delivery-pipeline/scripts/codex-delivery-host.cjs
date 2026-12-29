@@ -647,7 +647,13 @@ function scopedTreeOf(prepared, options) {
   }
 }
 
+// @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
 function collectVerificationEvidence(prepared, verificationSpec, options = {}) {
+  try { return runVerification(prepared, verificationSpec, options); }
+  finally { options.controller?.heartbeat(prepared.identity.run_id); }
+}
+
+function runVerification(prepared, verificationSpec, options) {
   const allowList = prepared.verificationAllowList;
   if (prepared.verificationAssignment || Array.isArray(allowList)) {
     const grant = prepared.verificationGrant !== undefined

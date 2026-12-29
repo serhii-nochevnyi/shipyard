@@ -734,12 +734,17 @@ function verifyCommit(options, commit) {
   if (grantIdentity(current) !== grantIdentity(commit.verificationGrant)) {
     reject('verification sandbox grant changed after dispatch');
   }
-  return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
-    worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
-    ticket: commit.ticket, planSha256: commit.planSha256,
-    expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
-    sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-    treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
+  // @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
+  try {
+    return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
+      worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
+      ticket: commit.ticket, planSha256: commit.planSha256,
+      expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
+      sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
+      treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
+  } finally {
+    options.renewLease();
+  }
 }
 
 function sealPlanningResearch(input, options, scope) {
@@ -902,6 +907,11 @@ function createClaudeDeliveryHost(options = {}) {
   const reviewActions = new Map();
   const committedRepairs = new Map();
   let verificationFailure = null;
+  let leaseRefusal = null;
+  const renewLease = () => {
+    try { suppliedController.heartbeat(scope.run_id); }
+    catch (error) { leaseRefusal = error; throw error; }
+  };
   let repairActive = false;
   let ciCustody = null;
   const sealArtifact = options.artifactConsumer || ((input) => roleArtifact.seal({
@@ -923,7 +933,7 @@ function createClaudeDeliveryHost(options = {}) {
       const expectedTree = require('./delivery-commit-finalizer.cjs').scopedTree(commit).tree;
       let verified;
       try {
-        verified = verifyCommit({ ...options, scope }, commit);
+        verified = verifyCommit({ ...options, scope, renewLease }, commit);
         if (commit.resumeCommitted && verified.outcome !== 'passed') reject('clean executor resume requires fresh approved verification commands');
       }
       catch (error) {
@@ -952,7 +962,7 @@ function createClaudeDeliveryHost(options = {}) {
       }
       if (hasRepairChanges(repair.worktree)) {
         if (result.status !== 'fixed') reject('repair changed files without reporting fixed');
-        try { committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope }, repair)); }
+        try { committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope, renewLease }, repair)); }
         catch (error) {
           if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
           throw error;
@@ -989,6 +999,7 @@ function createClaudeDeliveryHost(options = {}) {
       }
       suppliedController.assertOwner(scope.run_id);
       verificationFailure = null;
+      leaseRefusal = null;
       assertScopedWork(name, args, scope);
       const epic = options.epicAdmission || claudeEpicAdmission(options, scope, name, args);
       if (epic && !options.epicAdmission) {
@@ -1079,7 +1090,9 @@ function createClaudeDeliveryHost(options = {}) {
             : { reviewEvidence: { path: ciCustody.prepared.evidence.path, sha256: ciCustody.prepared.evidence.sha256 } }),
             ...ciLaunchSelection(args.prs[0], repair.worktree, ciCustody.role) } : {}) }] };
       }
+      // @contract: a refused lease renewal surfaces unchanged, not as the artifact failure that wrapped it.
       const verificationResult = (error) => {
+        if (leaseRefusal) throw leaseRefusal;
         if (!verificationFailure) throw error;
         const failed = verificationFailure;
         verificationFailure = null;
