@@ -509,7 +509,7 @@ function publishFixtureBoard(graph, state, observation, store) {
   assert.equal(store.compareAndSetPublicationHead(null, wait.publicationHead(graph)), true);
 }
 
-function linkedRepair(t, { conflict = false, hosted = false, ownedB = false } = {}) {
+function linkedRepair(t, { conflict = false, hosted = false, ownedB = false, cascade = false } = {}) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-linked-repair-')));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project');
@@ -584,7 +584,8 @@ function linkedRepair(t, { conflict = false, hosted = false, ownedB = false } = 
   const graph = path.join(root, '.planning', 'graph');
   fs.mkdirSync(graph, { recursive: true });
   const declarations = { [id]: { phase: 55, branch: refs.branch, epic: refs.a, files: ['owned.txt'] },
-    [idB]: { phase: 56, branch: refs.branchB, epic: refs.b, files: ['owned.txt'] } };
+    [idB]: { phase: 56, branch: refs.branchB, epic: refs.b, files: ['owned.txt'], ...(cascade && { primary_parent: 'T-56-00' }) },
+    ...(cascade && { 'T-56-00': { phase: 56, branch: 'ticket/T-56-00-parent', epic: refs.b, files: ['parent.txt'] } }) };
   fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: declarations }));
   const prs = [[id, 14, refs.branch, initial, refs.a, advancedA], [idB, 15, refs.branchB, initialB, refs.b, advancedB]]
     .map(([ticket, number, branch, head, base, baseOid]) => ({ number, state: 'open', draft: false,
@@ -596,12 +597,16 @@ function linkedRepair(t, { conflict = false, hosted = false, ownedB = false } = 
     return [ticket, { status: 'pr-open', matched_by: 'head', branch: pr.head.ref, pr: pr.number, base: pr.base.ref,
       head_sha: pr.head.sha, pr_base: pr.base.ref, pr_binding: { ticket, number: pr.number, branch: pr.head.ref, repo: slug } }];
   }));
+  if (cascade) git(root, 'push', 'origin', `${seed}:refs/heads/ticket/T-56-00-parent`);
+  const landed = !cascade ? [] : [{ number: 30, state: 'closed', merged: true, merge_commit_sha: advancedB, draft: false,
+    title: 'T-56-00: Parent', body: 'Ticket: T-56-00', html_url: `https://github.com/${slug}/pull/30`, head: { ref: 'ticket/T-56-00-parent', sha: seed, repo: { full_name: slug } },
+    base: { ref: refs.b, sha: advancedB, repo: { full_name: slug } } }];
   const preload = path.join(temp, 'authority.cjs');
   fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(temp)} });`);
   const reportFile = path.join(temp, 'reported-base.json');
   const report = (ref, oid) => fs.writeFileSync(reportFile, JSON.stringify({ [ref]: oid }));
   fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
-const prs = ${JSON.stringify(prs)};
+const prs = ${JSON.stringify([...prs, ...landed])};
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const reported = fs.existsSync(${JSON.stringify(reportFile)})
@@ -1555,3 +1560,611 @@ test('a corrupt scope extension record refuses the merge naming the file', () =>
     assert.ok(!fs.existsSync(path.join(bad.root, '.git', 'MERGE_HEAD')));
   } finally { fs.rmSync(bad.root, { recursive: true, force: true }); }
 });
+
+const scripts = path.dirname(script);
+
+function repairIntents(f) {
+  return asRepairHost(f, () => Object.values(require(path.join(scripts, 'run-store.cjs'))
+    .createRepositoryEffectStore().read().intents));
+}
+
+const baseRepairs = f => repairIntents(f).filter(item => item.operation.action === 'base-repair');
+const outcomes = claims => claims.map(claim => [claim.status, claim.settlement?.disposition ?? null]);
+const NOT_APPLIED = ['settled', 'not_applied'];
+const lockOwner = f => path.join(f.root, '.git', 'shipyard-git.lock', 'owner.json');
+const unpublished = id => 'refs/shipyard/unpublished/' + id;
+const mergePending = (f, checkout) => fs.existsSync(f.git(checkout, 'rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD'));
+
+function injectingGit(f) {
+  const wrapper = path.join(f.bin, 'git');
+  const next = fs.existsSync(wrapper) ? path.join(f.bin, 'git-next') : f.gitBin;
+  if (next !== f.gitBin) fs.renameSync(wrapper, next);
+  fs.writeFileSync(wrapper, `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args.includes('fetch') && process.env.FAIL_FETCH === '1') {
+  process.stderr.write('injected fetch failure\\n');
+  process.exit(1);
+}
+if (args.includes('fetch') && process.env.KILL_RUN === '1') {
+  process.kill(JSON.parse(fs.readFileSync(${JSON.stringify(lockOwner(f))})).pid, 'SIGKILL');
+  process.exit(1);
+}
+if (args.includes('push') && process.env.FAIL_PUSH === '1') process.exit(1);
+if (args.includes('commit-tree') && process.env.FAIL_KEEP === '1') process.exit(1);
+const result = spawnSync(${JSON.stringify(next)}, args, { stdio: 'inherit' });
+if (args.includes('fetch') && process.env.MOVE_BASE) {
+  spawnSync(${JSON.stringify(f.gitBin)}, ['-C', ${JSON.stringify(path.join(f.temp, 'writer'))}, 'push', '-q', 'origin',
+    process.env.MOVE_BASE], { stdio: 'ignore' });
+}
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+}
+
+function killedRun(f) {
+  const killed = f.run(f.id, f.a, f.refs.a, [], { KILL_RUN: '1' });
+  assert.equal(killed.signal, 'SIGKILL', killed.stderr);
+  const { group } = JSON.parse(fs.readFileSync(lockOwner(f)));
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 500; attempt++) {
+    try { process.kill(-group, 0); } catch { break; }
+    Atomics.wait(wait, 0, 0, 20);
+  }
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+}
+
+function repairModule(f, body, env = {}) {
+  const code = `const repair = require(${JSON.stringify(script)});
+(async () => { ${body} })().then(value => process.stdout.write(JSON.stringify(value ?? null)),
+  error => { console.error(error.message); process.exitCode = 1; });`;
+  return require('node:child_process').spawnSync(process.execPath, ['-e', code],
+    { cwd: f.root, env: { ...f.env, ...env }, encoding: 'utf8', timeout: 60000 });
+}
+
+function moduleResult(f, body, env) {
+  const done = repairModule(f, body, env);
+  assert.equal(done.status, 0, done.stderr);
+  return JSON.parse(done.stdout);
+}
+
+const settleCall = (f, name, id) => `return repair.${name}(${JSON.stringify({ graphDir: f.graph, id })});`;
+
+function publishDutyBoard(f) {
+  const wait = require(path.join(scripts, 'wait-events.cjs'));
+  const admission = require(path.join(scripts, 'epic-admission.cjs'));
+  const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+  const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+  const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
+  const config = require(path.join(scripts, 'pipeline-config.cjs')).loadConfig(f.root).config;
+  asRepairHost(f, () => {
+    const store = createGraphRunStore(f.graph);
+    const declared = JSON.parse(fs.readFileSync(path.join(f.graph, 'tickets.json'))).tickets;
+    const tickets = projectPhaseDependencies(declared,
+      new Set(Object.values(store.read().epics).filter(epic => epic.mode === 'active'))).tickets;
+    const state = JSON.parse(fs.readFileSync(path.join(f.graph, 'delivery-state.json')));
+    Object.assign(state[f.idB], { head_sha: f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB),
+      checks: { failing: 1 }, dependency_mode: 'independent', dependency_epoch: f.protectedOwner.epoch,
+      dependency_digest: dependencyDigest(tickets[f.idB]) });
+    const observation = { tickets: Object.fromEntries(Object.entries(state).map(([id, row]) =>
+      [id, { status: row.status, pr: row.pr ?? null, head: row.head_sha ?? null }])),
+    scheduling: { maxConcurrentAgents: config.max_concurrent_agents, admission_policy: admission.policyFingerprint(config) } };
+    observation.admission = wait.candidateRevisions(null, admission.candidateDigests({
+      graphDir: f.graph, tickets, state, observation, ids: [f.idB] }));
+    const board = JSON.stringify(state), front = JSON.stringify({ actionable: {}, waiting: {} });
+    const now = new Date().toISOString();
+    const previous = store.read().publication_head;
+    fs.writeFileSync(path.join(f.graph, 'delivery-state.json'), board);
+    fs.writeFileSync(path.join(f.graph, 'delivery-front.json'), front);
+    fs.writeFileSync(path.join(f.graph, 'delivery-state-meta.json'), JSON.stringify({ schema_version: 1, generation: 2,
+      observation_generation: 2, generated_at: now, observed_at: now,
+      generation_identity: require('node:crypto').randomUUID(), previous_generation_identity: null,
+      observation_projection: observation,
+      binding: { schema_version: 1, observation_generation: 2, state_digest: wait.digest(board),
+        front_digest: wait.digest(front), observation_digest: wait.digest(observation) } }));
+    assert.equal(store.compareAndSetPublicationHead(previous, wait.publicationHead(f.graph)), true);
+  });
+}
+
+function admittedDuty(f) {
+  publishDutyBoard(f);
+  const env = { SHIPYARD_EPIC_BINDING: JSON.stringify(f.protectedOwner) };
+  const { duty } = asRepairHost(f, () => require(path.join(scripts, 'epic-admission.cjs'))
+    .guardAdmit({ graphDir: f.graph, ticket: f.idB, action: 'ci-fix' }, { env: { ...f.env, ...env } }));
+  return { duty, env };
+}
+
+function epicRecord(f, change) {
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  return asRepairHost(f, () => {
+    const controller = createRunController();
+    if (change) controller.updateEpic(controller.attachEpic(f.graph, f.protectedOwner), change);
+    return controller.readEpic(bindEpic({ graphDir: f.graph, phase: 56 }));
+  });
+}
+
+function dutyState(f, duty) {
+  const entry = epicRecord(f).checkpoint.recovery.admission.attempts[duty];
+  const claim = repairIntents(f).find(item => item.intent_id === duty);
+  return [entry.status, claim.status, claim.settlement?.disposition ?? null];
+}
+
+const SETTLED_DUTY = ['settled', 'settled', 'not_applied'];
+
+test('claim-settle: a failed base fetch settles the claim and the next run merges and publishes', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const failed = f.run(f.id, f.a, f.refs.a, [], { FAIL_FETCH: '1' });
+  assert.equal(failed.status, 2, failed.stderr);
+  assert.match(failed.stderr, /^base-merge: git fetch failed/m);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const published = f.run(f.id, f.a, f.refs.a, [], {}, 'publish');
+  assert.equal(published.status, 0, published.stderr);
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branch), JSON.parse(merged.stdout).head);
+});
+
+test('claim-settle: identical inputs reserve a new claim after each settlement', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal(f.run(f.id, f.a, f.refs.a, [], { FAIL_FETCH: '1' }).status, 2);
+  }
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const claims = baseRepairs(f);
+  assert.deepEqual(outcomes(claims), [NOT_APPLIED, NOT_APPLIED, ['linked', null]]);
+  assert.equal(new Set(claims.map(claim => claim.intent_id)).size, 3);
+  for (const claim of claims) assert.match(claim.intent_id, /^base-repair-[0-9a-f]{64}$/);
+  assert.equal(JSON.parse(merged.stdout).effect, claims[2].intent_id);
+});
+
+test('claim-settle: a base that moves after the reservation settles the claim and the next run uses the new tip', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const writer = path.join(f.temp, 'writer');
+  f.git(writer, 'switch', '-q', f.refs.a);
+  fs.writeFileSync(path.join(writer, 'base-late.txt'), 'late update\n');
+  f.git(writer, 'add', 'base-late.txt');
+  f.git(writer, 'commit', '-qm', 'late base');
+  const tip = f.git(writer, 'rev-parse', 'HEAD');
+  const refused = f.run(f.id, f.a, f.refs.a, [], { MOVE_BASE: `${tip}:refs/heads/${f.refs.a}` });
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /^base-merge: the remote base moved before repair/m);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(f.git(f.a, 'show', '-s', '--format=%P', 'HEAD'), `${f.initial} ${tip}`);
+});
+
+test('claim-settle: a failed fetch under a never-dispatched duty settles the claim and the admission entry', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const { duty, env } = admittedDuty(f);
+  assert.notEqual(f.run(f.id, f.a, f.refs.a, ['--duty', duty], env).status, 0);
+  assert.deepEqual(dutyState(f, duty), ['registered', 'linked', null]);
+  const failed = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], { ...env, FAIL_FETCH: '1' });
+  assert.equal(failed.status, 2, failed.stderr);
+  assert.match(failed.stderr, /^base-merge: git fetch failed/m);
+  assert.deepEqual(dutyState(f, duty), SETTLED_DUTY);
+});
+
+test('claim-settle: a trailing report is judged like any other and probe refusals keep the claim', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  f.advance(f.refs.a, 'base-newer.txt');
+  fs.appendFileSync(path.join(f.a, 'owned.txt'), 'local edit\n');
+  const dirty = f.run(f.id, f.a, f.refs.a);
+  assert.equal(dirty.status, 2, dirty.stderr);
+  assert.match(dirty.stderr, /uncommitted changes to tracked files/);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  const probe = f.run(f.id, f.a, f.refs.a, [], {}, 'reconcile');
+  assert.match(probe.stderr, /requires a durable repair result/);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  f.git(f.a, 'checkout', '-q', '--', 'owned.txt');
+  const failed = f.run(f.id, f.a, f.refs.a, [], { FAIL_FETCH: '1' });
+  assert.equal(failed.status, 2, failed.stderr);
+  assert.match(failed.stderr, /^base-merge: git fetch failed/m);
+  assert.ok(baseRepairs(f).every(claim => claim.settlement?.disposition === 'not_applied'));
+});
+
+for (const moved of [false, true]) test(`older-claim: a killed run is settled before the next merge reserves${
+  moved ? ', also after the base moved' : ''}`, t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  const tip = moved ? f.advance(f.refs.a, 'base-newer.txt') : f.advancedA;
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(f.git(f.a, 'show', '-s', '--format=%P', 'HEAD'), `${f.initial} ${tip}`);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED, ['linked', null]]);
+});
+
+test('older-claim: reconcile with a repair that did not apply settles the claim', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  const reconciled = f.run(f.id, f.a, f.refs.a, [], {}, 'reconcile');
+  assert.equal(reconciled.status, 0, reconciled.stderr);
+  assert.equal(JSON.parse(reconciled.stdout).disposition, 'not_applied');
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+});
+
+function reservedCascade(f) {
+  const { bindEffectTarget, createRunController, digest } = require(path.join(scripts, 'run-controller.cjs'));
+  const { repositoryAndRoot } = require(path.join(scripts, 'epic-admission.cjs'));
+  return asRepairHost(f, () => {
+    const controller = createRunController();
+    const owner = controller.attachEpic(f.graph, f.protectedOwner);
+    controller.updateEpic(owner, checkpoint => {
+      checkpoint.handoff['T-56-00'] = { status: 'verified', outcome: 'external', repository: f.slug, epic: f.refs.b,
+        intentId: 'parent-merge', parent: { ticket: 'T-56-00', number: 30, branch: 'ticket/T-56-00-parent', headOid: f.seed },
+        landingOid: f.advancedB, target: f.refs.b, targetOid: f.advancedB, targetRef: 'refs/remotes/origin/' + f.refs.b,
+        children: { [f.idB]: { status: 'verified', number: 15, branch: f.refs.branchB, headOid: f.seed,
+          observedBase: f.refs.b, intentId: 'child-retarget' } }, childBases: { [f.idB]: f.refs.b } };
+    });
+    const repository = repositoryAndRoot(f.b, f.env);
+    const selector = 'base-repair-' + digest([f.idB, repository.repository, f.b, 15, f.refs.branchB, f.seed,
+      f.refs.b, f.advancedB]);
+    controller.reserveEffect(owner, { intentId: selector, action: 'base-repair', head: f.seed, base: f.advancedB,
+      target: bindEffectTarget({ worktree: f.b, ticket: f.idB, branch: f.refs.branchB, canonicalBranch: f.refs.branchB,
+        pr: 15, managedWorktree: f.b, relatedBranches: [f.refs.b] }),
+      details: { ticket: f.idB, repo: f.slug, common: repository.common, worktree: f.b, branch: f.refs.branchB, pr: 15,
+        base: f.refs.b, parent: 'T-56-00' } });
+    return selector;
+  });
+}
+
+test('older-claim: a reserved, unlinked cascade claim is settled and no longer requires reconciliation', t => {
+  const f = linkedRepair(t, { hosted: true, cascade: true });
+  const selector = reservedCascade(f);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['reserved', null]]);
+  const env = { SHIPYARD_EPIC_BINDING: JSON.stringify(f.protectedOwner) };
+  const reconciled = f.run(f.idB, f.b, f.refs.b, ['--parent', 'T-56-00'], env, 'reconcile');
+  assert.equal(reconciled.status, 0, reconciled.stderr);
+  assert.equal(JSON.parse(reconciled.stdout).effect, selector);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  const merged = f.run(f.idB, f.b, f.refs.b, ['--parent', 'T-56-00'], env);
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), f.advancedB);
+});
+
+test('older-claim: a claim after a lost push result stays outstanding', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const lost = f.run(f.id, f.a, f.refs.a, [], { FAIL_PUSH: '1' }, 'publish');
+  assert.match(lost.stderr, /uncertain result/);
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branch), f.initial);
+  f.advance(f.refs.a, 'base-newer.txt');
+  assert.notEqual(f.run(f.id, f.a, f.refs.a).status, 0);
+  const [claim] = baseRepairs(f);
+  for (const name of ['settleIdleRepair', 'settleUnpublishedRepair']) {
+    assert.equal(moduleResult(f, settleCall(f, name, claim.intent_id)).settled, false);
+  }
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), JSON.parse(merged.stdout).head);
+});
+
+test('older-claim: a claim whose origin head differs stays outstanding', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  f.git(f.origin, 'update-ref', 'refs/heads/' + f.refs.branch, f.seed);
+  f.advance(f.refs.a, 'base-newer.txt');
+  assert.notEqual(f.run(f.id, f.a, f.refs.a).status, 0);
+  const [claim] = baseRepairs(f);
+  for (const name of ['settleIdleRepair', 'settleUnpublishedRepair']) {
+    assert.equal(moduleResult(f, settleCall(f, name, claim.intent_id)).settled, false);
+  }
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+});
+
+test('older-claim: a local commit that is not the repair merge stays on the branch while its claim is settled', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  fs.writeFileSync(path.join(f.a, 'owned.txt'), 'local work\n');
+  f.git(f.a, 'commit', '-qam', 'local work');
+  const local = f.git(f.a, 'rev-parse', 'HEAD');
+  f.advance(f.refs.a, 'base-newer.txt');
+  const refused = f.run(f.id, f.a, f.refs.a);
+  assert.match(refused.stderr, /no verified merge reservation/);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), local);
+  assert.equal(f.git(f.root, 'for-each-ref', 'refs/shipyard/unpublished'), '');
+});
+
+function conflictedRepair(f) {
+  const tip = f.advance(f.refs.a, 'owned.txt');
+  const conflict = f.run(f.id, f.a, f.refs.a);
+  assert.equal(conflict.status, 1, conflict.stderr);
+  fs.writeFileSync(path.join(f.a, 'owned.txt'), 'resolved edit\n');
+  return { tip, id: baseRepairs(f)[0].intent_id };
+}
+
+test('older-claim: a merge in progress of a claim that cannot authorize moves to its unpublished ref', t => {
+  const f = linkedRepair(t);
+  const { tip, id } = conflictedRepair(f);
+  assert.equal(moduleResult(f, settleCall(f, 'settleUnpublishedRepair', id)).settled, false);
+  assert.ok(mergePending(f, f.a));
+  f.advance(f.refs.a, 'base-newer.txt');
+  const moved = repairModule(f, settleCall(f, 'settleUnpublishedRepair', id));
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.equal(JSON.parse(moved.stdout).settled, true);
+  assert.ok(moved.stderr.includes(unpublished(id)), moved.stderr);
+  assert.ok(!mergePending(f, f.a));
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
+  assert.equal(f.git(f.a, 'status', '--porcelain', '--untracked-files=no'), '');
+  assert.equal(f.git(f.a, 'show', unpublished(id) + ':owned.txt'), 'resolved edit');
+  assert.equal(f.git(f.a, 'show', '-s', '--format=%P', unpublished(id)), `${f.initial} ${tip}`);
+  const [claim] = baseRepairs(f);
+  assert.deepEqual(outcomes([claim]), [NOT_APPLIED]);
+  assert.equal(claim.settlement.evidence.unpublished, unpublished(id));
+});
+
+test('older-claim: an unpublished merge commit is kept until its claim cannot authorize, then moves aside', t => {
+  const f = linkedRepair(t);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const head = JSON.parse(merged.stdout).head;
+  const again = f.run(f.id, f.a, f.refs.a);
+  assert.match(again.stderr, /must be reconciled before merging again/);
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), head);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  const [{ intent_id: id }] = baseRepairs(f);
+  const tip = f.advance(f.refs.a, 'base-newer.txt');
+  const next = f.run(f.id, f.a, f.refs.a);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(f.git(f.a, 'show', '-s', '--format=%P', 'HEAD'), `${f.initial} ${tip}`);
+  assert.equal(f.git(f.a, 'rev-parse', unpublished(id)), head);
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED, ['linked', null]]);
+});
+
+test('older-claim: settleIdleRepair settles a claim with nothing to keep without any Git write', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  const [{ intent_id: id }] = baseRepairs(f);
+  const owner = fs.readFileSync(lockOwner(f), 'utf8');
+  fs.writeFileSync(lockOwner(f), JSON.stringify({ ...JSON.parse(owner), pid: process.pid }));
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  const child = require('node:child_process').spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  fs.writeFileSync(lockOwner(f), JSON.stringify({ ...JSON.parse(owner), group: child.pid }));
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
+  fs.writeFileSync(lockOwner(f), owner);
+  const latch = path.join(f.root, '.git', 'shipyard-git.control.owner-v1');
+  fs.writeFileSync(latch, 'busy');
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  fs.rmSync(latch);
+  fs.writeFileSync(f.trace, '');
+  const outcome = moduleResult(f, `const result = repair.settleIdleRepair(${JSON.stringify({ graphDir: f.graph, id })});
+    return { synchronous: typeof result.then !== 'function', settled: result.settled };`);
+  assert.deepEqual(outcome, { synchronous: true, settled: true });
+  const commands = fs.readFileSync(f.trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(row => row.event === 'cmd_name').map(row => row.name);
+  assert.ok(commands.includes('ls-remote'));
+  for (const name of ['add', 'write-tree', 'commit-tree', 'update-ref', 'reset', 'commit', 'merge', 'fetch', 'push']) {
+    assert.ok(!commands.includes(name), name);
+  }
+  assert.deepEqual(outcomes(baseRepairs(f)), [NOT_APPLIED]);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+});
+
+test('older-claim: settleIdleRepair leaves a claim and its files while a merge is in progress', t => {
+  const f = linkedRepair(t);
+  const { id } = conflictedRepair(f);
+  f.advance(f.refs.a, 'base-newer.txt');
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
+  assert.ok(mergePending(f, f.a));
+  assert.equal(fs.readFileSync(path.join(f.a, 'owned.txt'), 'utf8'), 'resolved edit\n');
+  assert.equal(f.git(f.root, 'for-each-ref', 'refs/shipyard/unpublished'), '');
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+});
+
+function claimDuty(f, env, input) {
+  const admissionScript = path.join(scripts, 'epic-admission.cjs');
+  return repairModule(f, `const admission = require(${JSON.stringify(admissionScript)});
+    let admitted = 0;
+    const result = await repair.claimRepairDuty(${JSON.stringify({ graphDir: f.graph, ticket: f.idB, action: 'base-merge', ...input })},
+      () => { admitted++; return admission.guardAdmit(${JSON.stringify({ graphDir: f.graph, ticket: f.idB, action: 'ci-fix' })}); });
+    return { duty: result.duty, admitted };`, env);
+}
+
+function claimedDuty(f, env, input) {
+  const done = claimDuty(f, env, input);
+  assert.equal(done.status, 0, done.stderr);
+  return JSON.parse(done.stdout);
+}
+
+function repairsAndPublishes(f, duty, env) {
+  for (const stage of ['merge', 'publish']) {
+    const done = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env, stage);
+    assert.equal(done.status, 0, done.stderr);
+  }
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB), f.git(f.b, 'rev-parse', 'HEAD'));
+}
+
+test('duty-reuse: a registered duty without a recorded process is returned and its merge publishes', t => {
+  const f = linkedRepair(t);
+  const { duty, env } = admittedDuty(f);
+  assert.deepEqual(claimedDuty(f, env), { duty, admitted: 0 });
+  repairsAndPublishes(f, duty, env);
+});
+
+test('duty-reuse: after a refusal settled the duty the next call admits a new one', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const { duty, env } = admittedDuty(f);
+  assert.equal(f.run(f.idB, f.b, f.refs.b, ['--duty', duty], { ...env, FAIL_FETCH: '1' }).status, 2);
+  const next = claimedDuty(f, env);
+  assert.equal(next.admitted, 1);
+  assert.notEqual(next.duty, duty);
+  repairsAndPublishes(f, next.duty, env);
+});
+
+test('duty-reuse: a kept merge stays while its base is unchanged and moves aside when the base moves', t => {
+  const f = linkedRepair(t);
+  fs.writeFileSync(path.join(f.b, 'owned.txt'), 'member version\n');
+  f.git(f.b, 'commit', '-qam', 'member change');
+  f.git(f.b, 'push', '-q', 'origin', f.refs.branchB);
+  const head = f.git(f.b, 'rev-parse', 'HEAD');
+  const tip = f.advance(f.refs.b, 'owned.txt');
+  const { duty, env } = admittedDuty(f);
+  const conflict = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env);
+  assert.equal(conflict.status, 1, conflict.stderr);
+  fs.writeFileSync(path.join(f.b, 'owned.txt'), 'resolved edit\n');
+  assert.deepEqual(claimedDuty(f, env), { duty, admitted: 0 });
+  assert.ok(mergePending(f, f.b));
+  f.advance(f.refs.b, 'base-moved.txt');
+  const moved = claimDuty(f, env);
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.ok(moved.stderr.includes(unpublished(duty)), moved.stderr);
+  const next = JSON.parse(moved.stdout);
+  assert.equal(next.admitted, 1);
+  assert.equal(epicRecord(f).checkpoint.recovery.unpublished_repairs[duty], unpublished(duty));
+  assert.notEqual(next.duty, duty);
+  assert.ok(!mergePending(f, f.b));
+  assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.git(f.b, 'show', unpublished(duty) + ':owned.txt'), 'resolved edit');
+  assert.equal(f.git(f.b, 'show', '-s', '--format=%P', unpublished(duty)), `${head} ${tip}`);
+  assert.deepEqual(dutyState(f, duty), SETTLED_DUTY);
+});
+
+test('duty-reuse: a live recorded process refuses and a settled supplied duty counts as not supplied', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const { duty, env } = admittedDuty(f);
+  const recorded = pid => epicRecord(f, checkpoint => {
+    checkpoint.recovery.sentinel_actions = { [duty]: { pid, epoch: f.protectedOwner.epoch } };
+  });
+  recorded(process.pid);
+  const running = claimDuty(f, env);
+  assert.notEqual(running.status, 0);
+  assert.match(running.stderr, /still running/);
+  recorded(2147483646);
+  assert.deepEqual(claimedDuty(f, env), { duty, admitted: 0 });
+  assert.equal(f.run(f.idB, f.b, f.refs.b, ['--duty', duty], { ...env, FAIL_FETCH: '1' }).status, 2);
+  assert.deepEqual(claimedDuty(f, env, { duty, action: 'push' }), { duty, admitted: 0 });
+  const next = claimedDuty(f, env, { duty });
+  assert.equal(next.admitted, 1);
+  assert.notEqual(next.duty, duty);
+});
+
+test('older-claim: a claim settled as unable to authorize reconciles as not applied and repairs again', t => {
+  const f = linkedRepair(t);
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const [{ intent_id: id }] = baseRepairs(f);
+  const call = input => moduleResult(f,
+    `return repair.settleUnpublishedRepair(${JSON.stringify({ graphDir: f.graph, id, unable: true, ...input })});`);
+  const observed = call({ observe: true });
+  assert.equal(observed.settled, false);
+  assert.equal(observed.observation.disposition, 'not_applied');
+  assert.equal(observed.observation.evidence.unpublished, unpublished(id));
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
+  assert.equal(f.git(f.a, 'rev-parse', unpublished(id)), JSON.parse(merged.stdout).head);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  assert.equal(call({}).settled, true);
+  const reconciled = f.run(f.id, f.a, f.refs.a, [], {}, 'reconcile');
+  assert.equal(reconciled.status, 0, reconciled.stderr);
+  assert.equal(JSON.parse(reconciled.stdout).disposition, 'not_applied');
+  for (const stage of ['merge', 'publish']) {
+    const done = f.run(f.id, f.a, f.refs.a, [], {}, stage);
+    assert.equal(done.status, 0, done.stderr);
+  }
+});
+
+test('older-claim: a failed save of unpublished work leaves the conflict index as it was', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const { id } = conflictedRepair(f);
+  f.advance(f.refs.a, 'base-newer.txt');
+  const stages = f.git(f.a, 'ls-files', '--stage');
+  assert.notEqual(f.git(f.a, 'ls-files', '--unmerged'), '');
+  const failed = repairModule(f, settleCall(f, 'settleUnpublishedRepair', id), { FAIL_KEEP: '1' });
+  assert.notEqual(failed.status, 0, failed.stdout);
+  assert.match(failed.stderr, /could not keep the unpublished repair/);
+  assert.equal(f.git(f.a, 'ls-files', '--stage'), stages);
+  assert.equal(fs.readFileSync(path.join(f.a, 'owned.txt'), 'utf8'), 'resolved edit\n');
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  assert.equal(moduleResult(f, settleCall(f, 'settleUnpublishedRepair', id)).settled, true);
+  assert.equal(f.git(f.a, 'show', unpublished(id) + ':owned.txt'), 'resolved edit');
+});
+
+test('older-claim: a settlement after an interrupted move-aside names the ref that already exists', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  const [{ intent_id: id }] = baseRepairs(f);
+  f.git(f.a, 'update-ref', unpublished(id), f.initial);
+  const settled = repairModule(f, settleCall(f, 'settleIdleRepair', id));
+  assert.equal(settled.status, 0, settled.stderr);
+  assert.ok(settled.stderr.includes(unpublished(id)), settled.stderr);
+  assert.equal(baseRepairs(f)[0].settlement.evidence.unpublished, unpublished(id));
+});
+
+function takeover(f) {
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
+  return asRepairHost(f, () => {
+    createGraphRunStore(f.graph).transact(state => {
+      const owner = state.epics[epicKey(f.protectedOwner)].owner;
+      owner.expires_at = Date.now() - 1;
+      owner.acquired_at = owner.heartbeat_at = owner.expires_at - 1;
+    });
+    return createRunController({ reconcileEpic: ({ owner }) => ({ lease_id: owner.lease_id, epoch: owner.epoch,
+      owner_quiescent: true, local_effects_accounted: true, evidence: { fixture: 'prior dispatcher exited' } }),
+    }).beginEpic(bindEpic({ graphDir: f.graph, phase: 56 })).binding;
+  });
+}
+
+function failingPullRead(f) {
+  const stub = path.join(f.bin, 'gh');
+  fs.renameSync(stub, path.join(f.bin, 'gh-next'));
+  fs.writeFileSync(stub, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.FAIL_PULL_READ && args.includes('repos/${f.slug}/pulls/15')) {
+  const count = ${JSON.stringify(path.join(f.temp, 'pull-reads'))};
+  fs.appendFileSync(count, '.');
+  if (fs.statSync(count).size === Number(process.env.FAIL_PULL_READ)) process.exit(1);
+}
+const result = require('node:child_process').spawnSync(${JSON.stringify(path.join(f.bin, 'gh-next'))}, args,
+  { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+}
+
+test('claim-settle: a passing refusal in a new epoch keeps the repair that reconcile can still adopt', t => {
+  const f = linkedRepair(t, { ownedB: true });
+  failingPullRead(f);
+  const { duty, env } = admittedDuty(f);
+  const merged = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env);
+  assert.equal(merged.status, 0, merged.stderr);
+  const head = JSON.parse(merged.stdout).head;
+  const next = { SHIPYARD_EPIC_BINDING: JSON.stringify(takeover(f)) };
+  const refused = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], { ...next, FAIL_PULL_READ: '2' }, 'reconcile');
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /GitHub evidence unavailable/);
+  assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.git(f.root, 'for-each-ref', 'refs/shipyard/unpublished'), '');
+  assert.equal(repairIntents(f).find(item => item.intent_id === duty).status, 'linked');
+  repairsAndPublishesAfter(f, duty, next);
+});
+
+function repairsAndPublishesAfter(f, duty, env) {
+  for (const stage of ['reconcile', 'publish']) {
+    const done = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env, stage);
+    assert.equal(done.status, 0, done.stderr);
+  }
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB), f.git(f.b, 'rev-parse', 'HEAD'));
+}
