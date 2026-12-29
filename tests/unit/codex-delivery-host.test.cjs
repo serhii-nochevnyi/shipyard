@@ -932,16 +932,18 @@ test('verification grant: the executor delivery flow verifies with the grant', (
   assert.deepEqual(grants, [verifierGrant(probe)]);
 }));
 
-async function legacyVerification(f, command = () => {}) {
+async function legacyVerification(f, command = () => {}, { verification = f.verification, build = () => {} } = {}) {
   const original = commandRunner.createVerificationRunner;
   const built = [];
   let error = null;
   commandRunner.createVerificationRunner = (options) => {
     built.push(options);
-    return { run: () => { command(); return { status: 0 }; } };
+    build();
+    return { run: () => ({ status: 0, ...command() }) };
   };
   try {
-    await delivery(f, { verificationRunner: undefined, finalizeCommit() { throw new Error('stop after evidence'); } })
+    await delivery(f, { verification, verificationRunner: undefined,
+      finalizeCommit() { throw new Error('stop after evidence'); } })
       .run(executorRequest('legacy-' + path.basename(f.root)));
   } catch (caught) { error = caught; } finally { commandRunner.createVerificationRunner = original; }
   return { built, error };
@@ -949,6 +951,7 @@ async function legacyVerification(f, command = () => {}) {
 
 test('legacy verification launches with the shared write policy and no grant', () => withGrantDelivery(async (f) => {
   writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+  fs.mkdirSync(path.join(process.env.HOME, '.npm', '_cacache'), { recursive: true });
   fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'node_modules\n');
   fs.mkdirSync(path.join(f.root, 'node_modules'));
   const { built, error } = await legacyVerification(f);
@@ -983,6 +986,62 @@ test('legacy verification refuses a replaced protected link and restores it', ()
   const { error } = await legacyVerification(f, () => { fs.unlinkSync(link); fs.mkdirSync(link); });
   assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
   assert.equal(fs.readlinkSync(link), 'deps');
+}));
+
+const legacyRecord = (f, pinned) => JSON.parse(fs.readFileSync(
+  path.join(stateRoot(f), 'verification', pinned.record_sha256 + '.json'), 'utf8')).payload;
+
+test('legacy verification records an out-of-scope write as failed and puts the scoped file back', () =>
+  withGrantDelivery(async (f) => {
+    const owned = path.join(f.root, 'src', 'owned.txt');
+    const { error } = await legacyVerification(f, () => {
+      fs.writeFileSync(owned, 'by verification\n');
+      fs.writeFileSync(path.join(f.root, 'stray.txt'), 'by verification\n');
+    });
+    assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
+    assert.equal(fs.readFileSync(owned, 'utf8'), 'changed\n');
+    const record = legacyRecord(f, error.gates.pre_commit[0]);
+    assert.deepEqual([record.outcome, record.tree_after, record.error_code], ['failed', null, 'SCOPED_TREE_UNAVAILABLE']);
+  }));
+
+test('legacy verification stops at the first failed command and records the rest as skipped', () =>
+  withGrantDelivery(async (f) => {
+    let ran = 0;
+    const [command] = f.verification.commands;
+    const { error } = await legacyVerification(f, () => { ran++; return { status: 4 }; },
+      { verification: { commands: [command, { ...command, id: 'second' }] } });
+    assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
+    assert.equal(ran, 1);
+    assert.doesNotMatch(error.message, /second/);
+    assert.deepEqual(error.gates.pre_commit.map((pinned) => pinned.outcome), ['failed', 'skipped']);
+    assert.equal(legacyRecord(f, error.gates.pre_commit[1]).outcome, 'skipped');
+  }));
+
+test('legacy verification records a sandbox runner that cannot be built', () => withGrantDelivery(async (f) => {
+  const { error } = await legacyVerification(f, () => {}, { build: () => {
+    throw Object.assign(new Error('no sandbox'), { code: 'SANDBOX_UNAVAILABLE' });
+  } });
+  assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
+  assert.equal(legacyRecord(f, error.gates.pre_commit[0]).error_code, 'SANDBOX_UNAVAILABLE');
+}));
+
+test('legacy verification logs the failure that a changed protected link replaces', () => withGrantDelivery(async (f) => {
+  const link = path.join(f.root, 'node_modules');
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'node_modules\ndeps\n');
+  fs.mkdirSync(path.join(f.root, 'deps'));
+  fs.symlinkSync('deps', link);
+  const write = process.stderr.write;
+  let logged = '';
+  process.stderr.write = (chunk, ...rest) => { logged += chunk; return write.call(process.stderr, chunk, ...rest); };
+  let result;
+  try {
+    result = await legacyVerification(f, () => {
+      fs.unlinkSync(link);
+      return { status: null, error_code: 'ENOBUFS' };
+    });
+  } finally { process.stderr.write = write; }
+  assert.equal(legacyRecord(f, result.error.gates.pre_commit[0]).error_code, 'PROTECTED_LINK_CHANGED');
+  assert.match(logged, /codex-delivery-host: the command also failed with ENOBUFS/);
 }));
 
 suite('codex-delivery-host — pinned sandbox grant');

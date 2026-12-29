@@ -622,14 +622,6 @@ function suppliedVerificationRunner(options) {
   return options.verificationRunner;
 }
 
-function defaultVerificationRunner(worktree, stateRoot, executable, access) {
-  try {
-    return hostVerification.defaultSandboxRunner(worktree, stateRoot, executable, null, access);
-  } catch (error) {
-    fail(error.code || 'SANDBOX_UNAVAILABLE', error.message);
-  }
-}
-
 function scopedTreeOf(prepared, options) {
   const { scopedTree } = options.scopedTree ? { scopedTree: options.scopedTree }
     : require('./delivery-commit-finalizer.cjs');
@@ -677,43 +669,61 @@ function runVerification(prepared, verificationSpec, options) {
   const directory = privateDirectory(prepared.stateRoot, 'verification');
   const records = [];
   const failed = [];
-  for (const command of verificationSpec.spec.commands) {
-    options.beforeVerificationCommand?.();
-    const before = scopedTreeOf(prepared, options).tree;
-    launch ||= hostVerification.launchAccess(worktree, supplied);
-    const restoreLinks = hostVerification.guardCommand(launch, worktree);
-    const runner = supplied || defaultVerificationRunner(worktree, prepared.stateRoot, command.executable, launch.access);
-    let result;
-    try {
-      result = runner.run({ ...command, cwd: path.join(prepared.commit.worktree, command.cwd) });
-    } catch (error) {
-      result = { status: null, signal: null, error_code: error.code || 'RUNNER_FAILED', timed_out: false,
-        stdout_sha256: sha256(''), stderr_sha256: sha256(String(error.message)), backend: null, profile_sha256: null };
-    }
-    if (restoreLinks()) result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
-    const after = scopedTreeOf(prepared, options).tree;
-    if (before !== after) {
-      hostVerification.restoreScopedSource(worktree, before, prepared.commit.files_modified);
-    }
-    const passed = result.status === 0 && !result.signal && !result.error_code && !result.timed_out && before === after;
+  const record = (command, facts) => {
     const payload = {
       schema: VERIFICATION_SCHEMA, version: 1,
       run_id: prepared.identity.run_id, dispatch_id: prepared.identity.dispatch_id,
       launch_id: prepared.identity.launch_id, ticket: prepared.commit.ticket,
       command_id: command.id, command_sha256: sha256(canonical(command)), spec_sha256: verificationSpec.digest,
       plan_sha256: prepared.plan.sha256, graph_sha256: prepared.graphDigest, policy_hash: prepared.identity.policy_hash,
-      tree_before: before, tree_after: after,
-      status: result.status === undefined ? null : result.status, signal: result.signal || null,
-      error_code: result.error_code || null, timed_out: Boolean(result.timed_out),
-      stdout_sha256: result.stdout_sha256 || null, stderr_sha256: result.stderr_sha256 || null,
-      backend: object(result.backend) ? { kind: result.backend.kind, path: result.backend.path, digest: result.backend.digest } : null,
-      profile_sha256: result.profile_sha256 || null,
-      outcome: passed ? 'passed' : 'failed',
+      ...facts,
     };
     const envelope = seal(payload, prepared.key);
     const digest = sha256(canonical(envelope));
     atomicWrite(path.join(directory, digest + '.json'), JSON.stringify(envelope) + '\n', { exclusive: true });
     records.push(Object.freeze({ id: command.id, record_sha256: digest, outcome: payload.outcome }));
+  };
+  for (const command of verificationSpec.spec.commands) {
+    if (failed.length) {
+      record(command, { tree_before: null, tree_after: null, status: null, signal: null, error_code: null,
+        timed_out: false, stdout_sha256: sha256(''), stderr_sha256: sha256(''), backend: null, profile_sha256: null,
+        outcome: 'skipped' });
+      continue;
+    }
+    options.beforeVerificationCommand?.();
+    const before = scopedTreeOf(prepared, options).tree;
+    launch ||= hostVerification.launchAccess(worktree, supplied);
+    const restoreLinks = hostVerification.guardCommand(launch, worktree);
+    let result;
+    try {
+      const runner = supplied
+        || hostVerification.defaultSandboxRunner(worktree, prepared.stateRoot, command.executable, null, launch.access);
+      result = runner.run({ ...command, cwd: path.join(prepared.commit.worktree, command.cwd) });
+    } catch (error) {
+      result = { status: null, signal: null, error_code: error.code || 'RUNNER_FAILED', timed_out: false,
+        stdout_sha256: sha256(''), stderr_sha256: sha256(String(error.message)), backend: null, profile_sha256: null };
+    }
+    if (restoreLinks()) {
+      if (result.error_code) process.stderr.write(`codex-delivery-host: the command also failed with ${result.error_code}\n`);
+      result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
+    }
+    let after = null;
+    let treeError = null;
+    try { after = scopedTreeOf(prepared, options).tree; }
+    catch (error) { treeError = error.code; }
+    if (before !== after) {
+      hostVerification.restoreScopedSource(worktree, before, prepared.commit.files_modified);
+    }
+    const passed = result.status === 0 && !result.signal && !result.error_code && !result.timed_out && before === after;
+    record(command, {
+      tree_before: before, tree_after: after,
+      status: result.status === undefined ? null : result.status, signal: result.signal || null,
+      error_code: result.error_code || treeError, timed_out: Boolean(result.timed_out),
+      stdout_sha256: result.stdout_sha256 || null, stderr_sha256: result.stderr_sha256 || null,
+      backend: object(result.backend) ? { kind: result.backend.kind, path: result.backend.path, digest: result.backend.digest } : null,
+      profile_sha256: result.profile_sha256 || null,
+      outcome: passed ? 'passed' : 'failed',
+    });
     if (!passed) failed.push(command.id + (before !== after ? ' (changed scoped tree)' : ''));
   }
   const missing = verificationSpec.spec.required.filter((id) => !records.some((record) => record.id === id));
