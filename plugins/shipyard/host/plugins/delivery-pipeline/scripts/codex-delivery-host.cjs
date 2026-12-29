@@ -32,7 +32,7 @@ const { retryableFailure: retryableVerificationFailure, failureContext, schedule
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { createRunScope } = require('./run-scope.cjs');
-const { createRunController, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
+const { createRunController, renewVerifiedLease, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
 const { hintForError, stripControl } = require('./refusal-hints.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, preflight, emitPreflight,
   roleNeedsRepositoryIdentity, stateRefusalOf } = require('./runtime-context.cjs');
@@ -649,8 +649,14 @@ function scopedTreeOf(prepared, options) {
 
 // @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
 function collectVerificationEvidence(prepared, verificationSpec, options = {}) {
-  try { return runVerification(prepared, verificationSpec, options); }
-  finally { options.controller?.heartbeat(prepared.identity.run_id); }
+  let passed = false;
+  try {
+    const records = runVerification(prepared, verificationSpec, options);
+    passed = true;
+    return records;
+  } finally {
+    if (options.controller) renewVerifiedLease(options.controller, prepared.identity.run_id, passed);
+  }
 }
 
 function runVerification(prepared, verificationSpec, options) {

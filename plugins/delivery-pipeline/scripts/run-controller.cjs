@@ -648,6 +648,21 @@ function writeProtection(shared, scope, record, { allowLegacyEffects = false } =
     epoch: record.owner.epoch, lease_id: record.owner.lease_id };
 }
 
+const OWNERSHIP_REFUSALS = new Set(['SESSION_FENCED', 'HOST_AUTHORITY_REQUIRED']);
+
+// @security: only an ownership refusal replaces a verification failure; a passing result also needs a live lease.
+function renewVerifiedLease(controller, runId, passed) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      controller.heartbeat(runId, { recoverExpired: true });
+      return;
+    } catch (error) {
+      if (OWNERSHIP_REFUSALS.has(error.code)) throw error;
+    }
+  }
+  if (passed) controller.assertOwner(runId);
+}
+
 function createRunController(options = {}) {
   if (!object(options)) refuse('INVALID_INPUT', 'controller options must be an object');
   const clock = options.now || options.clock || (() => Date.now());
@@ -2392,12 +2407,12 @@ function createRunController(options = {}) {
     });
   }
 
-  function heartbeat(runIdInput) {
+  function heartbeat(runIdInput, { recoverExpired = false } = {}) {
     const runId = runIdFrom(runIdInput);
     let result;
     store.transaction(runId, (record, now) => {
-      // @security: only heartbeat revives an expired lease; lease id, epoch, owner and active status still bind.
-      currentSession(record, now, { allowExpired: true });
+      // @security: only an explicit recovery revives an expired lease; lease id, epoch, owner and status still bind.
+      currentSession(record, now, { allowExpired: recoverExpired === true });
       record.owner.heartbeat_at = now;
       record.owner.expires_at = now + leaseTtlMs;
       result = { renewed: true, run_id: runId, expires_at: record.owner.expires_at };
@@ -2953,6 +2968,7 @@ module.exports = Object.freeze({
   DEFAULT_RETRY_LIMIT,
   DEFAULT_RETRY_BACKOFF_MS,
   createRunController,
+  renewVerifiedLease,
   bindEpic,
   bindEffectTarget,
   bindRemotePrTarget,

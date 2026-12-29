@@ -1882,7 +1882,7 @@ test('lease-recovery: a live epic coordinator keeps its binding admissible acros
   const userInfo = os.userInfo;
   os.userInfo = () => ({ homedir: directory });
   let coordinator;
-  const verify = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
+  const verify = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 7000);
   try {
     fs.mkdirSync(graphDir, { recursive: true });
     git(directory, 'init', '-q', '-b', 'main');
@@ -1893,17 +1893,19 @@ test('lease-recovery: a live epic coordinator keeps its binding admissible acros
       const [directory, graphDir, script] = process.argv.slice(1);
       require('node:os').userInfo = () => ({ homedir: directory });
       const { bindEpic, createRunController } = require(script);
-      const controller = createRunController({ leaseTtlMs: 2000 });
+      const controller = createRunController({ leaseTtlMs: 6000 });
       const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 38 }));
       setInterval(() => controller.updateEpic(binding, () => {}), 100);
       console.log(JSON.stringify(binding));
     `, directory, graphDir, require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs')],
     { stdio: ['ignore', 'pipe', 'inherit'] });
-    const [line] = await once(require('node:readline').createInterface({ input: coordinator.stdout }), 'line');
+    const exited = once(coordinator, 'exit');
+    const lines = require('node:readline').createInterface({ input: coordinator.stdout });
+    const [line] = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(30000) }),
+      exited.then(([code, signal]) => { throw new Error('epic coordinator exited before binding: ' + (code ?? signal)); })]);
     const { authenticateEpicBinding } = require('../../plugins/delivery-pipeline/scripts/front.cjs');
     verify();
     assert.equal(authenticateEpicBinding(graphDir, line).lease_id, JSON.parse(line).lease_id);
-    const exited = once(coordinator, 'exit');
     coordinator.kill('SIGKILL');
     await exited;
     verify();
@@ -3859,7 +3861,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         hostOptions.controller = leaseController;
         hostOptions.hostVerificationRunner = { run() {
           leaseNow += SHORT_LEASE_MS * 5;
-          if (mutation === 'ci-lease-recovery-takeover') owner('ci-lease-successor');
+          if (mutation === 'ci-lease-recovery-takeover' && launches === 1) owner('ci-lease-successor');
           return { status: 0, stdout: '', stderr: '', backend: { kind: 'host' } };
         } };
       }
@@ -4970,7 +4972,19 @@ exec gpg "$@"
         await assert.rejects(run, { code: 'SESSION_FENCED' });
         assert.equal(launches, 1);
         assert.equal(pushes, 0);
-        assert.notEqual(readLineage().ledger.attempts[0].status, 'confirmed');
+        const { file, ledger } = readLineage();
+        const [attempt] = ledger.attempts;
+        assert.equal(attempt.status, 'pending');
+        assert.equal(attempt.stage, 'stopped');
+        const exited = spawnSync(process.execPath, ['-e', '']);
+        assert.equal(exited.status, 0);
+        attempt.owner.pid = exited.pid;
+        sealRecord(f, file, ledger);
+        checkId += 10; jobId += 10; ciRun++;
+        const recovered = await run(buildCurrentCiRequest());
+        assert.equal(recovered.repair_result.status, 'no-op');
+        assert.deepEqual(readLineage().ledger.attempts.map(row => row.status), ['abandoned', 'confirmed']);
+        assert.equal(pushes, 0);
       } else if (['ci-source', 'ci-sandbox-grant', 'ci-source-replaced-head', 'ci-push-response-loss', 'ci-verification-failed',
         'ci-shared-no-repair', 'ci-shared-exhausted', 'ci-shared-parked-repair', 'ci-shared-unknown-repair'].includes(mutation)) {
         if (mutation === 'ci-source-replaced-head') {
