@@ -1,6 +1,6 @@
 {
   "name": "shipyard",
-  "version": "1.5.0+codex.8a0556456bbeeefc",
+  "version": "1.5.0+codex.969b5edd232d7db4",
   "description": "Artifact-driven delivery pipeline on top of GSD: deep investigation, ticket decomposition with a dependency graph, and per-ticket worktree->PR delivery babysat to green on CI, ending in phase-level code, integration and architecture review. See docs/gsd_multilevel_delivery_pipeline.md.",
   "author": {
     "name": "Nochevnyi Serhii"
