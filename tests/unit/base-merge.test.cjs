@@ -2127,7 +2127,6 @@ function takeover(f) {
   });
 }
 
-// @contract: fails only the numbered read of the member pull request, so later reads succeed again.
 function failingPullRead(f) {
   const stub = path.join(f.bin, 'gh');
   fs.renameSync(stub, path.join(f.bin, 'gh-next'));
