@@ -158,7 +158,8 @@ function repairFixture(config = {}) {
     }],
   };
   const host = createClaudeDeliveryHost({
-    graphDir, controller, runtimeHost, storageRoot: path.join(root, 'host-storage'),
+    graphDir, controller: config.wrapController?.(controller) || controller, runtimeHost,
+    storageRoot: path.join(root, 'host-storage'),
     getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
       headRefOid: git(worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
     ...(config.hostOptions || {}),
@@ -265,6 +266,49 @@ for (const outcome of ['success', 'failure']) {
     }
   });
 }
+
+test('CLI refreshes its in-flight row before each verification command', async () => {
+  const fixture = repairFixture({ status: 'fixed', changeCode: true });
+  const requestFile = path.join(fixture.root, 'request.json');
+  const refreshed = [];
+  try {
+    fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n- `node again.cjs`\n');
+    fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+    fs.writeFileSync(requestFile, JSON.stringify({
+      schema: REQUEST_SCHEMA,
+      scope: { run_id: 'cli-inflight-refresh', ticket: 'T-38-03', phase: 38, worktree: fixture.worktree },
+      args: fixture.args,
+    }));
+    const result = await runClaudeDeliveryCli(
+      ['--workflow', 'fix-round', '--request-file', requestFile],
+      { write() {} },
+      {
+        graphDir: fixture.graphDir,
+        getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+          headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
+        storageRoot: path.join(fixture.root, 'cli-storage'),
+        probe: { status: 'available' },
+        createRuntimeHost(options) {
+          return { ...fixture.runtimeHost, scope: options.scope, recorder: createDurableRecorder(options.recorderDir) };
+        },
+        verificationAllowList: [{ argv: ['node'] }],
+        verificationTreeDigest() { return 'same'; },
+        verificationRunner: { run() {
+          refreshed.push(Date.parse(Object.values(inflightRows(fixture.graphDir))[0].refreshed_at));
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          return { status: 0, stdout: '', stderr: '' };
+        } },
+        signingFingerprint() { return 'A'.repeat(40); },
+        finalizeCommit(input) { return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest }; },
+        publishRepair() { return { pushed: true }; },
+      },
+    );
+    assert.equal(result[0].status, 'fixed');
+    assert.equal(refreshed.length, 2);
+    assert.ok(refreshed[1] > refreshed[0], `the row is refreshed before each command: ${refreshed}`);
+    assert.deepEqual(inflightRows(fixture.graphDir), {});
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+});
 
 test('validateRequest accepts the canonical request and refuses unknown keys without side effects', () => {
   const worktree = path.join(os.tmpdir(), 'shipyard-validate-request-absent');
@@ -561,9 +605,9 @@ function planWithCheck(fixture) {
   fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
 }
 
-function leaseFixture(runner, events) {
+function leaseFixture(runner, events, wrapController) {
   const clock = { now: Date.now() };
-  const fixture = repairFixture({ status: 'fixed', changeCode: true,
+  const fixture = repairFixture({ status: 'fixed', changeCode: true, wrapController,
     controllerOptions: { leaseTtlMs: SHORT_LEASE_MS, now: () => clock.now },
     hostOptions: {
       verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
@@ -627,6 +671,31 @@ test('verification-limit: a Claude repair that takes the whole default limit end
     assert.equal(result[0].status, 'fixed');
     assert.deepEqual(events, ['sign', 'push']);
     assert.equal(fixture.controller.complete('run-38-03', { reason: 'ended by the run owner' }).state, 'completed');
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+});
+
+test('lease-recovery: a store failure while renewing keeps the finished Claude verification result', async () => {
+  for (const [exit, outcome] of [[0, 'fixed'], [7, 'verification_failed']]) {
+    const events = [];
+    let renewals = 0;
+    const fixture = leaseFixture(() => ({ status: exit, stdout: '', stderr: exit ? 'failed' : '' }), events,
+      controller => ({ ...controller, heartbeat(runId, options) {
+        if (renewals++ === 0) throw Object.assign(new Error('store lock timed out'), { code: 'STATE_LOCK_FAILED' });
+        return controller.heartbeat(runId, options);
+      } }));
+    try {
+      const result = await fixture.host.run('fix-round', fixture.args);
+      assert.equal(result[0].status, outcome);
+      assert.deepEqual(events, exit ? [] : ['sign', 'push']);
+    } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+  }
+});
+
+test('Claude host refuses a controller that cannot renew its lease before any dispatch', () => {
+  const fixture = repairFixture();
+  try {
+    assert.throws(() => createClaudeDeliveryHost({ runtimeHost: fixture.runtimeHost,
+      controller: { ...fixture.controller, heartbeat: undefined } }), /assertOwner and heartbeat/);
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 

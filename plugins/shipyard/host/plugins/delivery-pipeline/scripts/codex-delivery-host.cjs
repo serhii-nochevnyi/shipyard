@@ -32,11 +32,11 @@ const { retryableFailure: retryableVerificationFailure, failureContext, schedule
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { createRunScope } = require('./run-scope.cjs');
-const { createRunController, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
+const { createRunController, renewVerifiedLease, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
 const { hintForError, stripControl } = require('./refusal-hints.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, preflight, emitPreflight,
   roleNeedsRepositoryIdentity, stateRefusalOf } = require('./runtime-context.cjs');
-const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
+const { recordInflight, refreshInflight, clearInflight } = require('./dispatch-record.cjs');
 const { acquire: acquireLock, DEFAULT_TTL_MS: LOCK_TTL_MS } = require('./lock.cjs');
 const { assertCanonicalGraph, deliverPlan } = require('./plan-delivery.cjs');
 const { isScratch } = require('./conveyor-scratch.cjs');
@@ -648,8 +648,14 @@ function scopedTreeOf(prepared, options) {
 
 // @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
 function collectVerificationEvidence(prepared, verificationSpec, options = {}) {
-  try { return runVerification(prepared, verificationSpec, options); }
-  finally { options.controller?.heartbeat(prepared.identity.run_id); }
+  let passed = false;
+  try {
+    const records = runVerification(prepared, verificationSpec, options);
+    passed = true;
+    return records;
+  } finally {
+    if (options.controller) renewVerifiedLease(options.controller, prepared.identity.run_id, passed);
+  }
 }
 
 function runVerification(prepared, verificationSpec, options) {
@@ -661,7 +667,7 @@ function runVerification(prepared, verificationSpec, options) {
       worktree: prepared.commit.worktree, stateRoot: prepared.stateRoot, ticket: prepared.commit.ticket,
       planSha256: prepared.plan.sha256, expectedHead: prepared.commit.expectedHead,
       files_modified: prepared.commit.files_modified, caseOnlyRenames: prepared.commit.caseOnlyRenames, sandboxRunner: options.verificationRunner,
-      hostRunner: options.hostVerificationRunner, grant, home: options.home,
+      hostRunner: options.hostVerificationRunner, grant, home: options.home, beforeCommand: options.beforeVerificationCommand,
       treeDigest: options.scopedTree || prepared.expectedRole === 'ci-fix'
         ? () => scopedTreeOf(prepared, options).tree : undefined });
     return Object.freeze(Object.assign(verificationSpec.spec.commands.map((command) => Object.freeze({
@@ -674,6 +680,7 @@ function runVerification(prepared, verificationSpec, options) {
   const records = [];
   const failed = [];
   for (const command of verificationSpec.spec.commands) {
+    options.beforeVerificationCommand?.();
     const before = scopedTreeOf(prepared, options).tree;
     let result;
     try {
@@ -5650,6 +5657,10 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
   const inflight = inflightDir ? { graphDir: inflightDir, worktree: scope.worktree, dispatch_id: dispatchId, pid: process.pid,
     ...(preparedReview && path.resolve(inflightDir, '../..') === fs.realpathSync(scope.worktree)
       ? { refreshBoard: false } : {}) } : null;
+  const beforeVerificationCommand = inflight ? () => {
+    try { refreshInflight(inflight); }
+    catch (error) { process.stderr.write(`codex-delivery-host: in-flight row was not refreshed (${error.code || error.message})\n`); }
+  } : undefined;
   let result;
   try {
     if (inflight) {
@@ -5680,6 +5691,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
       verificationAllowList: options.verificationAllowList,
       verificationRunner: options.verificationRunner,
       hostVerificationRunner: options.hostVerificationRunner,
+      beforeVerificationCommand,
       scopedTree: options.scopedTree,
       host: options.host,
       writerSession,
