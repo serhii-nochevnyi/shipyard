@@ -36,7 +36,7 @@ const { createRunController, renewVerifiedLease, DEFAULT_LEASE_TTL_MS } = requir
 const { hintForError, stripControl } = require('./refusal-hints.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, preflight, emitPreflight,
   roleNeedsRepositoryIdentity, stateRefusalOf } = require('./runtime-context.cjs');
-const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
+const { recordInflight, refreshInflight, clearInflight } = require('./dispatch-record.cjs');
 const { acquire: acquireLock, DEFAULT_TTL_MS: LOCK_TTL_MS } = require('./lock.cjs');
 const { assertCanonicalGraph, deliverPlan } = require('./plan-delivery.cjs');
 const { isScratch } = require('./conveyor-scratch.cjs');
@@ -63,7 +63,6 @@ const DOWNSTREAM_GATES = Object.freeze(['ci', 'review']);
 const REQUIRED_RESEARCH_LINES = Object.freeze(['system-state', 'alternatives', 'constraints', 'risks']);
 const MAX_RESEARCH_HANDBACK_BYTES = 16 * 1024;
 const RESUME_SCOPE_FIELDS = Object.freeze(['run_id', 'repository', 'worktree', 'phase', 'ticket']);
-const PLAN_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const CI_SIGNING_PROCESS_FIELDS = ['-ax', '-o', 'pid=,pgid=,state='];
 const PLAN_COMMAND_OUTPUT_BYTES = 1024 * 1024;
 const PLAN_EXECUTABLE_ALLOWLIST = Object.freeze({
@@ -575,7 +574,7 @@ function planVerification(plan, allowList) {
         + [program, ...argv].join(' '));
     }
     commands.push({ id: 'plan-' + (commands.length + 1), executable, argv,
-      timeoutMs: PLAN_COMMAND_TIMEOUT_MS, maxOutputBytes: PLAN_COMMAND_OUTPUT_BYTES });
+      timeoutMs: hostVerification.DEFAULT_TIMEOUT_MS, maxOutputBytes: PLAN_COMMAND_OUTPUT_BYTES });
   }
   return { commands };
 }
@@ -668,7 +667,7 @@ function runVerification(prepared, verificationSpec, options) {
       worktree: prepared.commit.worktree, stateRoot: prepared.stateRoot, ticket: prepared.commit.ticket,
       planSha256: prepared.plan.sha256, expectedHead: prepared.commit.expectedHead,
       files_modified: prepared.commit.files_modified, caseOnlyRenames: prepared.commit.caseOnlyRenames, sandboxRunner: options.verificationRunner,
-      hostRunner: options.hostVerificationRunner, grant, home: options.home,
+      hostRunner: options.hostVerificationRunner, grant, home: options.home, beforeCommand: options.beforeVerificationCommand,
       treeDigest: options.scopedTree || prepared.expectedRole === 'ci-fix'
         ? () => scopedTreeOf(prepared, options).tree : undefined });
     return Object.freeze(Object.assign(verificationSpec.spec.commands.map((command) => Object.freeze({
@@ -681,6 +680,7 @@ function runVerification(prepared, verificationSpec, options) {
   const records = [];
   const failed = [];
   for (const command of verificationSpec.spec.commands) {
+    options.beforeVerificationCommand?.();
     const before = scopedTreeOf(prepared, options).tree;
     let result;
     try {
@@ -5657,6 +5657,10 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
   const inflight = inflightDir ? { graphDir: inflightDir, worktree: scope.worktree, dispatch_id: dispatchId, pid: process.pid,
     ...(preparedReview && path.resolve(inflightDir, '../..') === fs.realpathSync(scope.worktree)
       ? { refreshBoard: false } : {}) } : null;
+  const beforeVerificationCommand = inflight ? () => {
+    try { refreshInflight(inflight); }
+    catch (error) { process.stderr.write(`codex-delivery-host: in-flight row was not refreshed (${error.code || error.message})\n`); }
+  } : undefined;
   let result;
   try {
     if (inflight) {
@@ -5687,6 +5691,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
       verificationAllowList: options.verificationAllowList,
       verificationRunner: options.verificationRunner,
       hostVerificationRunner: options.hostVerificationRunner,
+      beforeVerificationCommand,
       scopedTree: options.scopedTree,
       host: options.host,
       writerSession,
@@ -5750,6 +5755,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
 
 module.exports = Object.freeze({
   observeAbandonedCiDuty,
+  planVerification,
   consumeEpicAdmission,
   SCHEMA,
   MAX_ARGS_BYTES,

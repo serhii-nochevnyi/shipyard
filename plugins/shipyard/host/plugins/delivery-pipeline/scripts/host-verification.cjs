@@ -9,7 +9,7 @@ const commandRunner = require('./command-runner.cjs');
 const { scopedTree } = require('./delivery-commit-finalizer.cjs');
 
 const MAX_OUTPUT = 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 const MAX_ASSIGNMENT_BYTES = 16 * 1024;
 const KEPT_OUTPUT_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -324,6 +324,7 @@ function run(admitted, options = {}) {
     outcome: 'skipped' });
   if (results.length) return Object.freeze([...results, ...admitted.commands.map(skipped)]);
   for (const [index, command] of admitted.commands.entries()) {
+    options.beforeCommand?.();
     const before = tree();
     let result;
     try {
@@ -478,12 +479,12 @@ function failureExcerpt(stateRoot, evidenceDigest) {
 }
 
 function verifyPlan({ planText, allowList, worktree, stateRoot, ticket, planSha256,
-  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant, home }) {
+  expectedHead, files_modified, caseOnlyRenames, sandboxRunner, hostRunner, treeDigest, grant, home, beforeCommand }) {
   const commands = planCommands(planText);
   const admitted = !commands.length && !Array.isArray(allowList)
     ? { commands: [], not_allowed: [], configured: false } : admit(commands, allowList);
   const results = run(admitted, { worktree, stateRoot, expectedHead, files_modified, caseOnlyRenames,
-    sandboxRunner, hostRunner, treeDigest, grant });
+    sandboxRunner, hostRunner, treeDigest, grant, beforeCommand });
   const sealed = evidence(results, { stateRoot, ticket, plan_sha256: planSha256,
     configured: admitted.configured, grant, home });
   if (admitted.configured && (!results.length || sealed.outcome !== 'passed')) {
@@ -552,6 +553,6 @@ function failureReason(failure) {
   return `host verification failed (${command}): ${summary}`.slice(0, 400);
 }
 
-module.exports = Object.freeze({ verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
+module.exports = Object.freeze({ DEFAULT_TIMEOUT_MS, verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
   retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt });

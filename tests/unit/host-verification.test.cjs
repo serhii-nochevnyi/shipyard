@@ -238,6 +238,37 @@ test('every configured verification command has a known shape and names only fil
   }
 });
 
+test('the legacy Codex verification spec carries the one hour limit', () => {
+  const { planVerification } = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
+  const spec = planVerification({ path: 'PLAN.md', text: '## Verification commands\n- `node --test a.cjs`' }, null);
+  assert.deepEqual(spec.commands.map((command) => command.timeoutMs), [3600000]);
+});
+
+test('both Codex verification paths call the pre-command hook before each command', () => {
+  const { collectVerificationEvidence, planVerification } = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
+  const worktree = fs.mkdtempSync(path.join(testHome, 'hook-'));
+  const text = '## Verification commands\n- `node first.cjs`\n- `node second.cjs`';
+  const identity = { run_id: 'run', dispatch_id: 'dispatch', launch_id: 'launch', policy_hash: 'policy' };
+  const commands = planVerification({ path: 'PLAN.md', text }, null).commands.map((command) => ({ ...command, cwd: '.' }));
+  for (const allowList of [[{ argv: ['node'] }], null]) {
+    const events = [];
+    const runner = { run() { events.push('run'); return { status: 0, stdout: '', stderr: '' }; } };
+    collectVerificationEvidence({ verificationAllowList: allowList, verificationGrant: null, identity,
+      plan: { text, sha256: 'plan' }, graphDigest: 'graph', key: Buffer.alloc(32),
+      stateRoot: fs.mkdtempSync(path.join(testHome, 'state-')), commit: { worktree, ticket: 'T-01-01' } },
+    { spec: { commands, required: ['plan-1', 'plan-2'] }, digest: 'spec' },
+    { verificationRunner: runner,
+      scopedTree: () => ({ tree: 'same' }), beforeVerificationCommand: () => events.push('before') });
+    assert.deepEqual(events, ['before', 'run', 'before', 'run'], allowList ? 'approved commands' : 'legacy commands');
+  }
+});
+
+test('every configured command that runs a test file allows the whole default limit', () => {
+  const testRuns = configured.filter((entry) => entry.argv.some((part) => part.startsWith('tests/')));
+  assert.ok(testRuns.length > 0);
+  assert.deepEqual(testRuns.filter((entry) => entry.timeout_s !== 3600).map((entry) => entry.argv.join(' ')), []);
+});
+
 test('unconfigured programs default to sandbox without host authority', () => {
   for (const refused of [['node', '-e', 'process.exit(0)'], ['bash', '-c', 'true'], ['npm', 'test'],
     ['make', 'test'], ['git', 'status'], ['node', '--test']]) {
@@ -301,7 +332,7 @@ test('new PLAN commands default to sandbox without approval and still require pa
       assert.deepEqual(inspectPlan(planText, allowList), []);
       const assigned = assignPlan(planText, allowList);
       assert.equal(assigned[0].profile, 'sandbox');
-      assert.equal(assigned[0].timeout_ms, 600000);
+      assert.equal(assigned[0].timeout_ms, 3600000);
       for (const status of [0, 1]) {
         let calls = 0;
         const verify = () => verifyPlan({ planText, allowList, worktree: root, stateRoot: path.join(root, 'state'),
@@ -468,15 +499,15 @@ const pinnedRecord = (root, extra = {}) => {
   return { sealed, bytes: fs.readFileSync(sealed.path, 'utf8'), record: readEvidence(sealed.path, sealed.digest) };
 };
 
-const UNGRANTED_DIGEST = '82fa11dcf42bd99e249d7bb7b0ed854dbb9518739639033eb99b8ba5d64285e3';
+const UNGRANTED_DIGEST = 'c622006c6ce47a5a04e7cd456180f52c225190ea1f6c4accf112f7d97b1fafb7';
 const UNGRANTED_BYTES = `${JSON.stringify({ format: 'shipyard.host-authenticated.v1',
   payload: { schema: 'shipyard.host-verification.v1', ticket: 'T-43-16', plan_sha256: 'a'.repeat(64),
-    verification: 'configured', results: [{ argv: ['node', 'check.cjs'], profile: 'sandbox', timeout_ms: 600000,
+    verification: 'configured', results: [{ argv: ['node', 'check.cjs'], profile: 'sandbox', timeout_ms: 3600000,
       backend: null, backend_digest: null, profile_sha256: null, status: 0, signal: null, timed_out: false,
       error_code: null, stdout_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       stderr_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', tree_before: 'stable',
       tree_after: 'stable', outcome: 'passed' }] },
-  integrity: { algorithm: 'hmac-sha256', mac: '135b3b7260631f63eea3e1ba55fe6d4147d61f3e440b4dc2316426c351812ba7' } })}\n`;
+  integrity: { algorithm: 'hmac-sha256', mac: '41b86f55171a486f96d225f91fcd2032e1abd4ca3c0105f6a332d34874c03322' } })}\n`;
 
 test('without a grant the verification record keeps its pinned bytes', () => {
   for (const extra of [{}, { grant: null }]) {

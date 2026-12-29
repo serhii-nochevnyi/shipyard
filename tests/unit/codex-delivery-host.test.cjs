@@ -48,6 +48,7 @@ const {
   repairOrderedSourceWalk,
   repairDependencyAuthority,
   runCli,
+  planVerification,
   validateArgs,
   verificationFailureContext,
   verificationFailureReason,
@@ -1850,6 +1851,31 @@ test('lease-recovery: Codex executor verification that outlasts the run lease st
       assert.equal(controller.complete(f.scope.run_id).state, 'completed', 'assignment ' + assigned);
     } finally { clean(f); }
   }
+});
+
+test('verification-limit: the legacy Codex runner gets one hour and a run that takes it all completes', async () => {
+  const f = fixture();
+  const clock = { now: Date.now() };
+  const controller = createRunController({ storeDir: path.join(f.project, 'limit-controller'), ownerId: 'limit-owner',
+    now: () => clock.now });
+  controller.begin(createRunScope({
+    run_id: f.scope.run_id, repository_id: 'shipyard/test', phase: f.scope.phase,
+    ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai', owner_id: 'limit-owner',
+    dispatch: { dispatch_id: 'limit-initial', role: 'executor', model: 'gpt-6.2-sol', effort: 'low' },
+  }));
+  const limits = [];
+  try {
+    const inline = hostRunner();
+    const verification = planVerification({ path: f.plan, text: '## Verification commands\n- `node --version`' }, null);
+    const result = await delivery(f, { controller, verification, verificationRunner: { run(spec) {
+      limits.push(spec.timeoutMs);
+      clock.now += spec.timeoutMs;
+      return inline.run(spec);
+    } } }).run({ role: 'executor', context: { prompt: 'Implement.' } });
+    assert.deepEqual(limits, [3600000]);
+    assert.equal(result.artifact.status, 'committed');
+    assert.equal(controller.complete(f.scope.run_id).state, 'completed');
+  } finally { clean(f); }
 });
 
 test('lease-recovery: a successor that takes over during Codex verification fences the old run and signs nothing', async () => {

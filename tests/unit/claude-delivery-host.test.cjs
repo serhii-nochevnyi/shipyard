@@ -267,6 +267,49 @@ for (const outcome of ['success', 'failure']) {
   });
 }
 
+test('CLI refreshes its in-flight row before each verification command', async () => {
+  const fixture = repairFixture({ status: 'fixed', changeCode: true });
+  const requestFile = path.join(fixture.root, 'request.json');
+  const refreshed = [];
+  try {
+    fs.writeFileSync(fixture.planPath, '## Verification commands\n- `node check.cjs`\n- `node again.cjs`\n');
+    fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex');
+    fs.writeFileSync(requestFile, JSON.stringify({
+      schema: REQUEST_SCHEMA,
+      scope: { run_id: 'cli-inflight-refresh', ticket: 'T-38-03', phase: 38, worktree: fixture.worktree },
+      args: fixture.args,
+    }));
+    const result = await runClaudeDeliveryCli(
+      ['--workflow', 'fix-round', '--request-file', requestFile],
+      { write() {} },
+      {
+        graphDir: fixture.graphDir,
+        getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+          headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
+        storageRoot: path.join(fixture.root, 'cli-storage'),
+        probe: { status: 'available' },
+        createRuntimeHost(options) {
+          return { ...fixture.runtimeHost, scope: options.scope, recorder: createDurableRecorder(options.recorderDir) };
+        },
+        verificationAllowList: [{ argv: ['node'] }],
+        verificationTreeDigest() { return 'same'; },
+        verificationRunner: { run() {
+          refreshed.push(Date.parse(Object.values(inflightRows(fixture.graphDir))[0].refreshed_at));
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+          return { status: 0, stdout: '', stderr: '' };
+        } },
+        signingFingerprint() { return 'A'.repeat(40); },
+        finalizeCommit(input) { return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest }; },
+        publishRepair() { return { pushed: true }; },
+      },
+    );
+    assert.equal(result[0].status, 'fixed');
+    assert.equal(refreshed.length, 2);
+    assert.ok(refreshed[1] > refreshed[0], `the row is refreshed before each command: ${refreshed}`);
+    assert.deepEqual(inflightRows(fixture.graphDir), {});
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+});
+
 test('validateRequest accepts the canonical request and refuses unknown keys without side effects', () => {
   const worktree = path.join(os.tmpdir(), 'shipyard-validate-request-absent');
   const request = {
@@ -597,6 +640,38 @@ test('lease-recovery: a Claude repair whose verification outlasts the run lease 
       assert.equal(fixture.controller[ending]('run-38-03', { reason: 'ended by the run owner' }).state, state);
     } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
   }
+});
+
+test('verification-limit: a Claude repair that takes the whole default limit ends in a completed run', async () => {
+  const clock = { now: Date.now() };
+  const events = [];
+  const limits = [];
+  const fixture = repairFixture({ status: 'fixed', changeCode: true,
+    controllerOptions: { now: () => clock.now },
+    hostOptions: {
+      verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+      verificationTreeDigest() { return 'same'; },
+      hostVerificationRunner: { run(spec) {
+        limits.push(spec.timeoutMs);
+        clock.now += spec.timeoutMs;
+        return { status: 0, stdout: '', stderr: '' };
+      } },
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) {
+        events.push('sign');
+        assert.match(input.verificationEvidenceDigest, /^[0-9a-f]{64}$/);
+        return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest };
+      },
+      publishRepair() { events.push('push'); return { pushed: true }; },
+    } });
+  try {
+    planWithCheck(fixture);
+    const result = await fixture.host.run('fix-round', fixture.args);
+    assert.deepEqual(limits, [3600000]);
+    assert.equal(result[0].status, 'fixed');
+    assert.deepEqual(events, ['sign', 'push']);
+    assert.equal(fixture.controller.complete('run-38-03', { reason: 'ended by the run owner' }).state, 'completed');
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 
 test('lease-recovery: a store failure while renewing keeps the finished Claude verification result', async () => {
