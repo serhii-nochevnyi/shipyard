@@ -1367,3 +1367,51 @@ test('a link is not restored through a replaced parent, and the other error is s
   assert.match(written.join(''), /also failed with ENOBUFS/);
   assert.match(written.join(''), /was not restored \(PARENT_REPLACED\)/);
 });
+
+function canaryEnvironment(t) {
+  const variables = { SHIPYARD_CANARY: 'canary', GITHUB_TOKEN: 'canary-token', LANG: 'C', LC_ALL: 'C' };
+  const previous = Object.keys(variables).map((key) => [key, process.env[key]]);
+  t.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  Object.assign(process.env, variables);
+}
+
+test('a host profile verification command receives only PATH, LANG and LC_ALL', (t) => {
+  canaryEnvironment(t);
+  const { root, worktree } = checkout(t, {
+    'probe.cjs': "require('node:fs').writeFileSync(process.argv[2], JSON.stringify(Object.keys(process.env)));",
+  });
+  const output = path.join(root, 'keys.json');
+  const argv = ['node', 'probe.cjs', output];
+  verifyPlan({ planText: `## Verification commands\n- \`${argv.join(' ')}\``, allowList: [{ argv, profile: 'host' }],
+    worktree, stateRoot: path.join(root, 'state'), treeDigest: () => 'stable' });
+  const keys = JSON.parse(fs.readFileSync(output, 'utf8')).filter((key) => key !== '__CF_USER_TEXT_ENCODING');
+  assert.deepEqual(keys.sort(), ['LANG', 'LC_ALL', 'PATH']);
+});
+
+test('the default verification sandbox sets only PATH, LANG, LC_ALL, TMPDIR and HOME', (t) => {
+  canaryEnvironment(t);
+  const { root, worktree } = checkout(t, { 'check.cjs': '' });
+  const fake = path.join(root, 'fake-sandbox.cjs');
+  fs.writeFileSync(fake, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)));\n`,
+    { mode: 0o755 });
+  const original = commandRunner.createVerificationRunner;
+  t.after(() => { commandRunner.createVerificationRunner = original; });
+  let args = null;
+  commandRunner.createVerificationRunner = (options) => {
+    const runner = original({ ...options, backend: { kind: 'bwrap', path: fake, digest: 'x' }, probe: false });
+    return { run(spec) {
+      const result = runner.run(spec);
+      args = JSON.parse(result.stdout);
+      return result;
+    } };
+  };
+  assert.equal(verified(root, worktree).failure, null);
+  const set = args.flatMap((value, index) => (value === '--setenv' ? [args[index + 1]] : []));
+  assert.ok(args.includes('--clearenv'));
+  assert.deepEqual(set.sort(), ['HOME', 'LANG', 'LC_ALL', 'PATH', 'TMPDIR']);
+});

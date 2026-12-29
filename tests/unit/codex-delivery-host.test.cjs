@@ -932,6 +932,59 @@ test('verification grant: the executor delivery flow verifies with the grant', (
   assert.deepEqual(grants, [verifierGrant(probe)]);
 }));
 
+async function legacyVerification(f, command = () => {}) {
+  const original = commandRunner.createVerificationRunner;
+  const built = [];
+  let error = null;
+  commandRunner.createVerificationRunner = (options) => {
+    built.push(options);
+    return { run: () => { command(); return { status: 0 }; } };
+  };
+  try {
+    await delivery(f, { verificationRunner: undefined, finalizeCommit() { throw new Error('stop after evidence'); } })
+      .run(executorRequest('legacy-' + path.basename(f.root)));
+  } catch (caught) { error = caught; } finally { commandRunner.createVerificationRunner = original; }
+  return { built, error };
+}
+
+test('legacy verification launches with the shared write policy and no grant', () => withGrantDelivery(async (f) => {
+  writeGrant(f.project, 'acme/widgets', FULL_GRANT);
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'node_modules\n');
+  fs.mkdirSync(path.join(f.root, 'node_modules'));
+  const { built, error } = await legacyVerification(f);
+  assert.match(String(error?.message), /stop after evidence/);
+  assert.equal(built.length, 1);
+  const [options] = built;
+  const inside = (name) => path.join(f.root, name);
+  for (const entry of ['.git', '.claude', '.codex', 'node_modules']) {
+    assert.ok(options.writableWorktree.protectedPaths.includes(inside(entry)), entry);
+  }
+  assert.deepEqual(options.writableWorktree.protectedLinks, []);
+  assert.deepEqual([...options.scratchPaths].sort(),
+    ['.cache', '.vite', '.vite-temp'].map((name) => inside(path.join('node_modules', name))));
+  assert.equal(options.grant ?? null, null);
+  assert.deepEqual(options.envAllowlist, ['PATH', 'LANG', 'LC_ALL']);
+}));
+
+test('legacy verification refuses a changed source tree and puts the scoped file back', () =>
+  withGrantDelivery(async (f) => {
+    const owned = path.join(f.root, 'src', 'owned.txt');
+    const { error } = await legacyVerification(f, () => fs.writeFileSync(owned, 'by verification\n'));
+    assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
+    assert.match(error.message, /changed scoped tree/);
+    assert.equal(fs.readFileSync(owned, 'utf8'), 'changed\n');
+  }));
+
+test('legacy verification refuses a replaced protected link and restores it', () => withGrantDelivery(async (f) => {
+  const link = path.join(f.root, 'node_modules');
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'node_modules\ndeps\n');
+  fs.mkdirSync(path.join(f.root, 'deps'));
+  fs.symlinkSync('deps', link);
+  const { error } = await legacyVerification(f, () => { fs.unlinkSync(link); fs.mkdirSync(link); });
+  assert.equal(error?.code, 'VERIFICATION_FAILED', error?.stack);
+  assert.equal(fs.readlinkSync(link), 'deps');
+}));
+
 suite('codex-delivery-host — pinned sandbox grant');
 
 const { readEvidence } = require('../../plugins/delivery-pipeline/scripts/host-verification.cjs');

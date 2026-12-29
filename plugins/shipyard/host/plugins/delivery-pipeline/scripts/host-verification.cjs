@@ -568,6 +568,17 @@ function launchSet(worktree, sandboxRunner) {
   return { access, links: access ? access.protectedLinks : dependencyLinks(worktree) };
 }
 
+function launchAccess(worktree, sandboxRunner) {
+  return determined(() => launchSet(worktree, sandboxRunner));
+}
+
+// @security: call before a sandboxed command; the result restores changed protected links and reports any change.
+function guardCommand(launch, worktree) {
+  const links = launch.links.map((link) => linkState(link, worktree)).filter((state) => state.text !== null);
+  launch.access?.scratchPaths.forEach((directory) => makeDirectory(directory));
+  return () => restoreLinks(links, worktree);
+}
+
 function defaultSandboxRunner(worktree, stateRoot, program, grant, { commonDir, scratchPaths, writableWorktree }) {
   return commandRunner.createVerificationRunner({
     readOnlyPaths: [worktree, commonDir, path.dirname(process.execPath), path.dirname(program)],
@@ -600,18 +611,15 @@ function run(admitted, options = {}) {
   for (const [index, command] of admitted.commands.entries()) {
     options.beforeCommand?.();
     const before = tree();
-    let links = [];
+    let restore = () => false;
     let result;
     try {
       if (before.error) throw refusal('scoped tree unavailable before verification');
       const spec = { id: 'plan-' + (results.length + 1), executable: executable(command.argv[0], worktree),
         argv: command.argv.slice(1), cwd: worktree, timeoutMs: command.timeout_ms, maxOutputBytes: MAX_OUTPUT };
       const sandboxed = command.profile !== 'host';
-      if (sandboxUsed) launch ||= determined(() => launchSet(worktree, options.sandboxRunner));
-      if (sandboxed) {
-        links = launch.links.map((link) => linkState(link, worktree)).filter((state) => state.text !== null);
-        launch.access?.scratchPaths.forEach((directory) => makeDirectory(directory));
-      }
+      if (sandboxUsed) launch ||= launchAccess(worktree, options.sandboxRunner);
+      if (sandboxed) restore = guardCommand(launch, worktree);
       const runner = sandboxed
         ? options.sandboxRunner
           || defaultSandboxRunner(worktree, options.stateRoot, spec.executable, options.grant, launch.access)
@@ -622,7 +630,7 @@ function run(admitted, options = {}) {
       result = { status: null, signal: null, timed_out: false, error_code: error.code || 'RUNNER_FAILED',
         stdout: '', stderr: error.message };
     }
-    if (restoreLinks(links, worktree)) {
+    if (restore()) {
       if (result.error_code) process.stderr.write(`host-verification: the command also failed with ${result.error_code}\n`);
       result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
     }
@@ -845,4 +853,5 @@ function failureReason(failure) {
 
 module.exports = Object.freeze({ DEFAULT_TIMEOUT_MS, verificationBullets, planCommands, inspectPlan, admit, assignPlan, run, evidence, readEvidence,
   collectVerificationEvidence: verifyPlan, verifyPlan, grantIdentity,
-  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt });
+  retryableFailure, failureContext, scheduleRetry, failureReason, toolScratchPaths, readKeptOutput, failureExcerpt,
+  launchAccess, guardCommand, defaultSandboxRunner, restoreScopedSource });

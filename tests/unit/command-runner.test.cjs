@@ -1338,3 +1338,38 @@ test('real OS sandbox pins the parents of a protected link, and only macOS keeps
     }
   }
 });
+
+const CANARIES = Object.freeze({ SHIPYARD_CANARY: 'canary', GITHUB_TOKEN: 'canary-token' });
+const KEPT_ENV = Object.freeze({ PATH: process.env.PATH, LANG: 'C', LC_ALL: 'C' });
+
+test('the sandbox environment holds only the allowed, sandbox and grant variables', (t) => {
+  const { root } = temporaryHome(t, 'shipyard-env-');
+  const work = path.join(root, 'w');
+  fs.mkdirSync(work);
+  const file = path.join(root, 'fake-sandbox.cjs');
+  fs.writeFileSync(file, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)));\n`,
+    { mode: 0o755 });
+  const grant = grantOf({ cacheEnv: { npm_config_cache: root } });
+  const result = createVerificationRunner({ backend: { kind: 'bwrap', path: file, digest: 'x' }, probe: false,
+    readOnlyPaths: [work], tempRoot: root, env: { ...KEPT_ENV, ...CANARIES }, grant })
+    .run({ id: 'env', executable: process.execPath, argv: [], cwd: work, timeoutMs: 10_000, maxOutputBytes: 65_536 });
+  const args = JSON.parse(result.stdout);
+  const set = args.flatMap((value, index) => (value === '--setenv' ? [args[index + 1]] : []));
+  assert.ok(args.includes('--clearenv'));
+  assert.deepEqual(set.sort(), ['HOME', 'LANG', 'LC_ALL', 'PATH', 'TMPDIR', 'npm_config_cache']);
+});
+
+test('real OS sandbox passes no other host variable to a command', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-env-real-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const runner = usableRunner({ readOnlyPaths: [root, path.dirname(process.execPath)], tempRoot: root,
+    env: { ...KEPT_ENV, ...CANARIES } });
+  if (runner.unavailable) { t.skip(runner.unavailable); return; }
+  const result = runner.run({ id: 'env', executable: process.execPath,
+    argv: ['-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env)))'],
+    cwd: root, timeoutMs: 10_000, maxOutputBytes: 4096 });
+  assert.equal(result.status, 0, result.stderr);
+  const added = ['__CF_USER_TEXT_ENCODING', 'PWD'];
+  assert.deepEqual(JSON.parse(result.stdout).filter((key) => !added.includes(key)).sort(),
+    ['HOME', 'LANG', 'LC_ALL', 'PATH', 'TMPDIR']);
+});

@@ -25,7 +25,7 @@ const { acceptedRepositoryValues, GIT_SCOPE_KEYS } = require('./architecture-tar
 const { REPAIR: CODEX_ADAPTER_REPAIR } = require('./codex-model-remap.cjs');
 const { newDispatchId, createDurableRecorder, consumeEpicAdmission, withEpicAdmission,
   nativeTarget, epicProtectedPaths, applyGuardRequests } = require('./dispatch-boundary.cjs');
-const { createVerificationRunner, keptOutputDenyPath, timeoutFromEnv } = require('./command-runner.cjs');
+const { keptOutputDenyPath, timeoutFromEnv } = require('./command-runner.cjs');
 const hostVerification = require('./host-verification.cjs');
 const { retryableFailure: retryableVerificationFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason } = hostVerification;
@@ -614,21 +614,17 @@ function pinnedVerification(options, worktree, plan, allowList) {
   return Object.freeze({ spec: pinned, digest: sha256(canonical(pinned)), worktree });
 }
 
-function verificationRunner(options, prepared) {
-  if (options.verificationRunner !== undefined) {
-    if (!object(options.verificationRunner) || typeof options.verificationRunner.run !== 'function') {
-      fail('INVALID_INPUT', 'verificationRunner must expose run(spec)');
-    }
-    return options.verificationRunner;
+function suppliedVerificationRunner(options) {
+  if (options.verificationRunner === undefined) return null;
+  if (!object(options.verificationRunner) || typeof options.verificationRunner.run !== 'function') {
+    fail('INVALID_INPUT', 'verificationRunner must expose run(spec)');
   }
-  const commonDir = git(prepared.commit.worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  return options.verificationRunner;
+}
+
+function defaultVerificationRunner(worktree, stateRoot, executable, access) {
   try {
-    return createVerificationRunner({
-      readOnlyPaths: [prepared.commit.worktree, commonDir, path.dirname(process.execPath)],
-      deniedPaths: [prepared.stateRoot, path.join(os.homedir(), '.gnupg'), path.join(os.homedir(), '.ssh'),
-        ...(process.env.GNUPGHOME ? [process.env.GNUPGHOME] : []), ...(process.env.SSH_AUTH_SOCK ? [process.env.SSH_AUTH_SOCK] : [])],
-      envAllowlist: ['PATH', 'LANG', 'LC_ALL'],
-    });
+    return hostVerification.defaultSandboxRunner(worktree, stateRoot, executable, null, access);
   } catch (error) {
     fail(error.code || 'SANDBOX_UNAVAILABLE', error.message);
   }
@@ -675,13 +671,18 @@ function runVerification(prepared, verificationSpec, options) {
       host_evidence_digest: verified.digest,
     })), { evidenceDigest: verified.digest }));
   }
-  const runner = verificationRunner(options, prepared);
+  const supplied = suppliedVerificationRunner(options);
+  const worktree = fs.realpathSync(prepared.commit.worktree);
+  let launch = null;
   const directory = privateDirectory(prepared.stateRoot, 'verification');
   const records = [];
   const failed = [];
   for (const command of verificationSpec.spec.commands) {
     options.beforeVerificationCommand?.();
     const before = scopedTreeOf(prepared, options).tree;
+    launch ||= hostVerification.launchAccess(worktree, supplied);
+    const restoreLinks = hostVerification.guardCommand(launch, worktree);
+    const runner = supplied || defaultVerificationRunner(worktree, prepared.stateRoot, command.executable, launch.access);
     let result;
     try {
       result = runner.run({ ...command, cwd: path.join(prepared.commit.worktree, command.cwd) });
@@ -689,7 +690,11 @@ function runVerification(prepared, verificationSpec, options) {
       result = { status: null, signal: null, error_code: error.code || 'RUNNER_FAILED', timed_out: false,
         stdout_sha256: sha256(''), stderr_sha256: sha256(String(error.message)), backend: null, profile_sha256: null };
     }
+    if (restoreLinks()) result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
     const after = scopedTreeOf(prepared, options).tree;
+    if (before !== after) {
+      hostVerification.restoreScopedSource(worktree, before, prepared.commit.files_modified);
+    }
     const passed = result.status === 0 && !result.signal && !result.error_code && !result.timed_out && before === after;
     const payload = {
       schema: VERIFICATION_SCHEMA, version: 1,
