@@ -40,7 +40,7 @@ const SCRIPTS = path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline',
 const DISPATCH = path.join(SCRIPTS, 'dispatch-record.cjs');
 const STOP_GATE = path.join(SCRIPTS, 'stop-gate.cjs');
 const { activeDispatches, dispatchWhy, dispatchFingerprint, reserveRound, recordRound, clearRound,
-  recordInflight, clearInflight, DISPATCH_SUBJECT, DISPATCH_TTL_MS } = require(DISPATCH);
+  recordInflight, refreshInflight, clearInflight, DISPATCH_SUBJECT, DISPATCH_TTL_MS } = require(DISPATCH);
 // One role vocabulary for the whole conveyor — the same list `mark` validates
 // against. The per-role subject table below is checked against IT, not against a
 // second list written out here.
@@ -490,6 +490,24 @@ test('a live host pid within the TTL makes an in-flight record active', () => {
   assert.equal(live['T-01-01'].role, 'executor');
   assert.equal(live['T-01-01'].dispatch_id, 'dispatch-live');
   assert.equal(live['T-01-01'].pid, process.pid);
+});
+
+test('refreshInflight restarts the TTL of its own row only', () => {
+  const { project, graph } = scratch({ 'T-01-01': { ...READY } });
+  const input = { graphDir: graph, dispatch_id: 'dispatch-long', pid: process.pid };
+  recordInflight({ ...input, ticket: 'T-01-01', role: 'executor', host: 'claude' });
+  const expired = new Date(Date.now() - DISPATCH_TTL_MS - 1000).toISOString();
+  rewriteInflight(graph, 'dispatch-long', { started_at: expired });
+  assert.deepStrictEqual(activeDispatches(project), {});
+  assert.equal(refreshInflight({ ...input, pid: process.pid + 1 }), false);
+  assert.deepStrictEqual(activeDispatches(project), {}, 'a foreign pid must not refresh the row');
+  assert.equal(refreshInflight(input), true);
+  assert.equal(activeDispatches(project)['T-01-01'].dispatch_id, 'dispatch-long');
+  assert.equal(inflightStore(graph)['dispatch-long'].started_at, expired);
+  rewriteInflight(graph, 'dispatch-long', { refreshed_at: expired });
+  assert.deepStrictEqual(activeDispatches(project), {}, 'a row nobody refreshes still expires');
+  assert.equal(refreshInflight({ ...input, dispatch_id: 'dispatch-absent' }), false);
+  assert.equal(inflightStore(graph)['dispatch-absent'], undefined);
 });
 
 test('phase judgments retain their authenticated subject in the in-flight record', () => {
@@ -2099,7 +2117,7 @@ const NON_ADMISSION = {
 
 test('every mutate() call site is either host admission or a named non-admission row', () => {
   assert.deepStrictEqual(mutateCallSites(),
-    [...Object.keys(NON_ADMISSION), 'recordInflight', 'clearInflight', 'markEpicTicket', 'reconcileEpicLedger'].sort(),
+    [...Object.keys(NON_ADMISSION), 'recordInflight', 'refreshInflight', 'clearInflight', 'markEpicTicket', 'reconcileEpicLedger'].sort(),
     'a mutate() call site without a row (or a row without a call site) changes which writers take the trusted path');
 });
 

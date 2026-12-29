@@ -244,6 +244,25 @@ test('the legacy Codex verification spec carries the one hour limit', () => {
   assert.deepEqual(spec.commands.map((command) => command.timeoutMs), [3600000]);
 });
 
+test('both Codex verification paths call the pre-command hook before each command', () => {
+  const { collectVerificationEvidence, planVerification } = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
+  const worktree = fs.mkdtempSync(path.join(testHome, 'hook-'));
+  const text = '## Verification commands\n- `node first.cjs`\n- `node second.cjs`';
+  const identity = { run_id: 'run', dispatch_id: 'dispatch', launch_id: 'launch', policy_hash: 'policy' };
+  const commands = planVerification({ path: 'PLAN.md', text }, null).commands.map((command) => ({ ...command, cwd: '.' }));
+  for (const allowList of [[{ argv: ['node'] }], null]) {
+    const events = [];
+    const runner = { run() { events.push('run'); return { status: 0, stdout: '', stderr: '' }; } };
+    collectVerificationEvidence({ verificationAllowList: allowList, verificationGrant: null, identity,
+      plan: { text, sha256: 'plan' }, graphDigest: 'graph', key: Buffer.alloc(32),
+      stateRoot: fs.mkdtempSync(path.join(testHome, 'state-')), commit: { worktree, ticket: 'T-01-01' } },
+    { spec: { commands, required: ['plan-1', 'plan-2'] }, digest: 'spec' },
+    { verificationRunner: runner,
+      scopedTree: () => ({ tree: 'same' }), beforeVerificationCommand: () => events.push('before') });
+    assert.deepEqual(events, ['before', 'run', 'before', 'run'], allowList ? 'approved commands' : 'legacy commands');
+  }
+});
+
 test('every configured command that runs a test file allows the whole default limit', () => {
   const testRuns = configured.filter((entry) => entry.argv.some((part) => part.startsWith('tests/')));
   assert.ok(testRuns.length > 0);

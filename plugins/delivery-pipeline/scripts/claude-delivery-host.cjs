@@ -21,7 +21,7 @@ const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { resolveBaseRef, resolveGraphDir, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, rootTicketBase } = require('./ticket-base.cjs');
-const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
+const { recordInflight, refreshInflight, clearInflight } = require('./dispatch-record.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const { preflight, emitPreflight } = require('./runtime-context.cjs');
 const { sealResearch, verifySealedLine } = require('./planning-result-sealer.cjs');
@@ -742,7 +742,8 @@ function verifyCommit(options, commit) {
       ticket: commit.ticket, planSha256: commit.planSha256,
       expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
       sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-      treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
+      treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home,
+      beforeCommand: options.beforeVerificationCommand });
     passed = true;
     return verified;
   } finally {
@@ -1342,12 +1343,16 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
     try { controller.heartbeat(scope.run_id); } catch (error) { heartbeatError = error; }
   }, 60000);
   heartbeat.unref();
+  const beforeVerificationCommand = inflight ? () => {
+    try { refreshInflight(inflight); }
+    catch (error) { process.stderr.write(`claude-delivery-host: in-flight row was not refreshed (${error.code || error.message})\n`); }
+  } : undefined;
   try {
     if (inflight) {
       recordInflight({ ...inflight, ticket: hostScope.ticket, role: dispatch.role, host: 'claude' });
     }
     let result = await createClaudeDeliveryHost({
-      ...hostOptions, scope: hostScope, controller,
+      ...hostOptions, scope: hostScope, controller, beforeVerificationCommand,
     }).run(workflow, request.args);
     if (heartbeatError) throw heartbeatError;
     const verificationFailed = Array.isArray(result)
