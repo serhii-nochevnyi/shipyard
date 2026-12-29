@@ -453,6 +453,62 @@ function throughClosestAncestor(file) {
   }
 }
 
+function isWithin(entry, root) {
+  return entry === root || entry.startsWith(root + path.sep);
+}
+
+function ancestorDirectories(entry) {
+  const found = [];
+  for (let current = path.dirname(entry); current !== path.dirname(current); current = path.dirname(current)) {
+    found.push(current);
+  }
+  return found;
+}
+
+// @security: the worktree rule follows the read-only rules, so read-only roots inside the worktree are protected again.
+function protectNestedReadOnly(worktree, writableWorktree, readOnly) {
+  if (!writableWorktree) return null;
+  const nested = readOnly.filter((entry) => entry.startsWith(worktree + path.sep));
+  return { protectedPaths: [...new Set([...writableWorktree.protectedPaths, ...nested])],
+    protectedLinks: writableWorktree.protectedLinks || [] };
+}
+
+// @security: a link or file an earlier command planted at a bind source fails the run.
+function bindable(entry, expected) {
+  let stat;
+  try { stat = fs.lstatSync(entry); } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!expected(stat)) throw sandboxError('SANDBOX_UNAVAILABLE', `writable worktree entry was replaced: ${entry}`);
+  return true;
+}
+
+// @security: moving a directory above a protected or denied entry would move the entry out from under its rule.
+function pinnedDirectories(worktree, { protectedPaths, protectedLinks = [] }, denied) {
+  const entries = [worktree, ...protectedPaths, ...protectedLinks, ...denied.filter((entry) => isWithin(entry, worktree))];
+  return [...new Set([worktree, ...entries.flatMap(ancestorDirectories)])].sort();
+}
+
+// @security: an outside path keeps the read-only rules; a protected link is resolved through its parent only.
+function resolveWritableWorktree(option, worktree) {
+  if (!option) return null;
+  const { protectedPaths, protectedLinks = [] } = option;
+  const absolute = (list) => Array.isArray(list) && list.every((entry) => typeof entry === 'string' && path.isAbsolute(entry));
+  if (!worktree || !absolute(protectedPaths) || !absolute(protectedLinks)) {
+    throw sandboxError('SANDBOX_UNAVAILABLE', 'a writable worktree needs the worktree path and absolute protected paths');
+  }
+  const inside = (entries) => Object.freeze([...new Set(entries)].filter((entry) => isWithin(entry, worktree)));
+  const unfollowed = (entry) => path.join(throughClosestAncestor(path.dirname(entry)), path.basename(entry));
+  const isLink = (entry) => fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  // @security: a protected path that is itself a link also gets the link rules, wherever it leads.
+  const links = [...protectedLinks.map(unfollowed), ...protectedPaths.map(unfollowed).filter(isLink)];
+  return Object.freeze({
+    protectedPaths: inside(protectedPaths.map((entry) => throughClosestAncestor(entry))),
+    protectedLinks: inside(links),
+  });
+}
+
 // @contract: the deny path of the kept output store, which may not exist yet.
 function keptOutputDenyPath() {
   return throughClosestAncestor(keptOutputRoot());
@@ -497,8 +553,24 @@ function darwinGrantRules(grant, worktree, writable) {
   return rules;
 }
 
-function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], grant = null, worktree = null }) {
+function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], grant = null, worktree = null,
+  writableWorktree = null }) {
   const temporaryPaths = [...new Set([temporary, '/private/tmp', '/tmp'])];
+  // @security: the socket grant names two write operations, so protected denies and cache allows name them too.
+  const writes = writableWorktree && grant?.unixSockets ? 'file-write* file-write-create file-write-unlink' : 'file-write*';
+  const rule = (action, filter) => (entry) => `(${action} ${writes} (${filter} ${sbplString(entry)}))`;
+  const caches = scratch.map(rule('allow', 'subpath'));
+  const granted = darwinGrantRules(grant, worktree, writable);
+  const open = protectNestedReadOnly(worktree, writableWorktree, [...readOnly, ...(grant?.cacheRead || [])]);
+  // @contract: macOS also refuses creating a missing pinned directory and changing root metadata; Linux allows both.
+  const workspace = open ? [
+    `(allow file-write* (subpath ${sbplString(worktree)}))`,
+    ...granted,
+    ...open.protectedPaths.map(rule('deny', 'subpath')),
+    ...open.protectedLinks.map(rule('deny', 'literal')),
+    ...pinnedDirectories(worktree, open, denied).map(rule('deny', 'literal')),
+    ...caches,
+  ] : [...caches, ...granted];
   return [
     '(version 1)',
     '(deny default)',
@@ -506,15 +578,15 @@ function darwinProfile({ writable, denied, readOnly, temporary, scratch = [], gr
     '(allow file-read*)',
     `(allow file-write* ${[writable, ...temporaryPaths].map((entry) => `(subpath ${sbplString(entry)})`).join(' ')} (literal "/dev/null"))`,
     ...readOnly.map((entry) => `(deny file-write* (subpath ${sbplString(entry)}))`),
-    ...scratch.map((entry) => `(allow file-write* (subpath ${sbplString(entry)}))`),
-    ...darwinGrantRules(grant, worktree, writable),
-    ...denied.map((entry) => `(deny file-read* file-write* (subpath ${sbplString(entry)}))`),
+    ...workspace,
+    ...denied.map((entry) => `(deny file-read* ${writes} (subpath ${sbplString(entry)}))`),
     '(allow file-ioctl (literal "/dev/null"))',
     '',
   ].join('\n');
 }
 
-function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], grant = null }) {
+function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], grant = null, worktree = null,
+  writableWorktree = null }) {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--clearenv'];
   const mounted = [];
   for (const entry of [...LINUX_SYSTEM_PATHS, ...readOnly, ...(grant?.cacheRead || [])]) {
@@ -523,7 +595,28 @@ function linuxArguments({ readOnly, writable, denied, cwd, env, scratch = [], gr
     args.push('--ro-bind', entry, entry);
   }
   args.push('--dev', '/dev', '--proc', '/proc', '--bind', writable, writable);
-  for (const entry of scratch) args.push('--bind', entry, entry);
+  const open = protectNestedReadOnly(worktree, writableWorktree, [...readOnly, ...(grant?.cacheRead || [])]);
+  if (open) {
+    args.push('--bind', worktree, worktree);
+    mounted.push(worktree);
+    // @security: a self-bound directory is a mount point, which cannot be renamed or removed.
+    // @contract: each such mount also makes rename and hard link across its boundary fail with EXDEV.
+    for (const entry of pinnedDirectories(worktree, open, denied)) {
+      if (entry.startsWith(worktree + path.sep) && bindable(entry, (stat) => stat.isDirectory())) {
+        args.push('--bind', entry, entry);
+      }
+    }
+    // @contract: a missing protected path is not bound, so Linux lets a command create it; macOS refuses.
+    for (const entry of open.protectedPaths) {
+      if (bindable(entry, (stat) => !stat.isSymbolicLink())) args.push('--ro-bind', entry, entry);
+    }
+  }
+  for (const entry of scratch) {
+    if (open && isWithin(entry, worktree) && realOrResolved(entry) !== entry) {
+      throw sandboxError('SANDBOX_UNAVAILABLE', `writable worktree entry was replaced: ${entry}`);
+    }
+    args.push('--bind', entry, entry);
+  }
   for (const entry of denied) {
     if (!mounted.some((root) => entry === root || entry.startsWith(root + path.sep))) continue;
     let stat;
@@ -572,6 +665,7 @@ function createVerificationRunner(options = {}) {
   const tempRoot = realOrResolved(options.tempRoot || os.tmpdir());
   const grant = options.grant || null;
   const worktree = options.worktree ? realOrResolved(options.worktree) : null;
+  const writableWorktree = resolveWritableWorktree(options.writableWorktree, worktree);
   const sockets = Boolean(grant?.unixSockets);
   if (sockets && !worktree) throw sandboxError('SANDBOX_UNAVAILABLE', 'a socket grant needs the worktree path');
   // @invariant: a socket grant moves the one run directory to a short root so socket paths stay within the limit.
@@ -604,11 +698,12 @@ function createVerificationRunner(options = {}) {
       let profile;
       if (backend.kind === 'sandbox-exec') {
         profile = darwinProfile({ writable, denied, readOnly: commandReadOnly, temporary: tempRoot, scratch,
-          grant, worktree });
+          grant, worktree, writableWorktree });
         file = backend.path;
         args = ['-p', profile, spec.executable, ...spec.argv];
       } else {
-        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch, grant });
+        const prefix = linuxArguments({ readOnly: commandReadOnly, writable, denied, cwd, env, scratch, grant,
+          worktree, writableWorktree });
         profile = prefix.join('\0');
         file = backend.path;
         args = [...prefix, spec.executable, ...spec.argv];
