@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const scope = require('../../plugins/delivery-pipeline/scripts/run-scope.cjs');
 const controllerScript = require.resolve('../../plugins/delivery-pipeline/scripts/run-controller.cjs');
-const { bindEpic, bindEffectTarget, createRunController, effectProcessPresent } = require(controllerScript);
+const { bindEpic, bindEffectTarget, createRunController, effectProcessPresent, renewVerifiedLease } = require(controllerScript);
 
 test('a detached effect deadline survives loss of its dispatcher', { timeout: 10000 }, async t => {
   const { spawn } = require('node:child_process');
@@ -169,6 +169,93 @@ test('begin is idempotent and an expired owner can be fenced by a successor', ()
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('lease-recovery: a run owner renews its own expired lease and no other operation accepts it', () => {
+  const root = tempDir();
+  let now = 1000;
+  try {
+    const first = controller(root, 'owner-a', () => now, { leaseTtlMs: 10 });
+    const run = makeRun('owner-a', 'run-expired-renewal');
+    first.begin(run);
+    now = 1500;
+    const refused = [
+      () => first.assertOwner(run.run_id),
+      () => first.wait(run.run_id, { wake_id: 'wake-1', kind: 'ci', condition: 'ci pending' }),
+      () => first.retry(run.run_id, { reason: 'host failure' }),
+      () => first.checkpoint(run.run_id, { checkpoint_id: 'checkpoint-1' }),
+      () => first.complete(run.run_id),
+      () => first.fail(run.run_id),
+      () => first.release(run.run_id),
+    ];
+    for (const operation of refused) assert.throws(operation, { code: 'LEASE_EXPIRED' });
+    assert.throws(() => first.heartbeat(run.run_id), { code: 'LEASE_EXPIRED' });
+    first.heartbeat(run.run_id, { recoverExpired: true });
+    assert.equal(first.status(run.run_id).owner.expires_at, 1510);
+    assert.equal(first.assertOwner(run.run_id), true);
+    assert.equal(first.complete(run.run_id).state, 'completed');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lease-recovery: a taken-over, checkpointed, released or completed owner cannot renew', () => {
+  const root = tempDir();
+  let now = 1000;
+  try {
+    const first = controller(root, 'owner-a', () => now, { leaseTtlMs: 10 });
+    const second = controller(root, 'owner-b', () => now, { leaseTtlMs: 10 });
+    const taken = makeRun('owner-a', 'run-taken-over');
+    first.begin(taken);
+    now = 1500;
+    second.begin(taken);
+    assert.throws(() => first.heartbeat(taken.run_id, { recoverExpired: true }), { code: 'SESSION_FENCED' });
+    now = 2000;
+    assert.throws(() => first.heartbeat(taken.run_id, { recoverExpired: true }), { code: 'SESSION_FENCED' });
+    assert.equal(second.status(taken.run_id).owner.owner_id, 'owner-b');
+
+    for (const [ending, codes] of [
+      ['checkpoint', ['SESSION_FENCED']],
+      ['complete', ['SESSION_FENCED']],
+      ['fail', ['SESSION_FENCED']],
+      ['release', ['HOST_AUTHORITY_REQUIRED', 'SESSION_FENCED']],
+    ]) {
+      const run = makeRun('owner-a', 'run-ended-' + ending);
+      first.begin(run);
+      first[ending](run.run_id, ending === 'release' ? 'done' : {});
+      now += 500;
+      assert.throws(() => first.heartbeat(run.run_id, { recoverExpired: true }), error => codes.includes(error.code), ending);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lease-recovery: a renewal failure hides neither a takeover nor a finished verification result', () => {
+  const failure = code => Object.assign(new Error(code), { code });
+  const renew = ({ renewals, live = true, passed }) => {
+    const calls = { heartbeat: 0, assertOwner: 0 };
+    renewVerifiedLease({
+      heartbeat(_runId, options) {
+        assert.deepEqual(options, { recoverExpired: true });
+        const code = renewals[calls.heartbeat++];
+        if (code) throw failure(code);
+      },
+      assertOwner() { calls.assertOwner++; if (!live) throw failure('LEASE_EXPIRED'); },
+    }, 'run-renewal', passed);
+    return calls;
+  };
+  for (const passed of [true, false]) {
+    assert.deepEqual(renew({ renewals: ['STATE_LOCK_FAILED'], passed }), { heartbeat: 2, assertOwner: 0 });
+    for (const code of ['SESSION_FENCED', 'HOST_AUTHORITY_REQUIRED']) {
+      assert.throws(() => renew({ renewals: [code], passed }), { code });
+      assert.throws(() => renew({ renewals: ['STATE_LOCK_FAILED', code], passed }), { code });
+    }
+  }
+  const broken = ['STATE_LOCK_FAILED', 'STATE_LOCK_FAILED'];
+  assert.deepEqual(renew({ renewals: broken, live: false, passed: false }), { heartbeat: 2, assertOwner: 0 });
+  assert.deepEqual(renew({ renewals: broken, passed: true }), { heartbeat: 2, assertOwner: 1 });
+  assert.throws(() => renew({ renewals: broken, live: false, passed: true }), { code: 'LEASE_EXPIRED' });
 });
 
 test('wait, wake, retry and complete replay idempotently', () => {
