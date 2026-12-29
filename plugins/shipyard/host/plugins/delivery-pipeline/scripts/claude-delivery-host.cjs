@@ -16,7 +16,7 @@ const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVer
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
-const { createRunController } = require('./run-controller.cjs');
+const { createRunController, renewVerifiedLease } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { resolveBaseRef, resolveGraphDir, declaredFiles } = require('./graph-dir.cjs');
@@ -735,15 +735,18 @@ function verifyCommit(options, commit) {
     reject('verification sandbox grant changed after dispatch');
   }
   // @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
+  let passed = false;
   try {
-    return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
+    const verified = verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
       worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
       ticket: commit.ticket, planSha256: commit.planSha256,
       expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
       sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
       treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
+    passed = true;
+    return verified;
   } finally {
-    options.renewLease();
+    options.renewLease(passed);
   }
 }
 
@@ -884,8 +887,9 @@ function createClaudeDeliveryHost(options = {}) {
   if (!object(options)) reject('options must be an object');
   const suppliedController = options.controller || (options.runtimeHost && options.runtimeHost.controller);
   if (!object(suppliedController) || suppliedController.schema !== 'shipyard.run-controller.v1'
-      || typeof suppliedController.assertOwner !== 'function') {
-    reject('a real run controller with assertOwner is required before dispatch');
+      || typeof suppliedController.assertOwner !== 'function'
+      || typeof suppliedController.heartbeat !== 'function') {
+    reject('a real run controller with assertOwner and heartbeat is required before dispatch');
   }
   const runtime = options.runtimeHost || (options.createRuntimeHost || createClaudeRuntimeHost)(runtimeOptions(options));
   if (!object(runtime) || typeof runtime.agent !== 'function'
@@ -908,8 +912,8 @@ function createClaudeDeliveryHost(options = {}) {
   const committedRepairs = new Map();
   let verificationFailure = null;
   let leaseRefusal = null;
-  const renewLease = () => {
-    try { suppliedController.heartbeat(scope.run_id); }
+  const renewLease = (passed) => {
+    try { renewVerifiedLease(suppliedController, scope.run_id, passed); }
     catch (error) { leaseRefusal = error; throw error; }
   };
   let repairActive = false;
