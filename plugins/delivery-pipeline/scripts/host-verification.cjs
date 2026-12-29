@@ -535,7 +535,7 @@ function restoreLinks(recorded, worktree) {
   return changed.length > 0;
 }
 
-// @security: edits a rejected command made to scoped files are undone, so a later run cannot commit them.
+// @security: edits a rejected command made to scoped files are undone, so a later run cannot keep them.
 function restoreScopedSource(worktree, tree, declared) {
   if (!declared?.length || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tree || '')) return;
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'verification-restore-'));
