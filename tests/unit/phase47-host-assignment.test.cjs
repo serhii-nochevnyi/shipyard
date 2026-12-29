@@ -126,12 +126,15 @@ test('assignment sandbox-denial rule overrides the launch prompt and result cont
   const order = [
     'run its Verification commands to green',
     '</HOST-VERIFICATION-ASSIGNMENT>',
-    'A denial or time limit inside the executor sandbox is not a failure and not unfinished work, '
-      + 'so it is not a reason to report blocked or to escalate',
-    'finish the result in its usual form and name the commands that did not run',
+    'A Verification command that is denied or times out inside the executor sandbox is not a failure '
+      + 'and not unfinished work, so it is not a reason to report blocked or to escalate',
+    'finish the result in its usual form and name the commands that did not run '
+      + '(an executor in .shipyard-evidence.md or summary, a repair in notes)',
+    'A denial that stops the implementation itself still blocks',
     'Actual assertion failures block; missing host evidence, invalid commands and unknown profiles remain HOLD',
-    'This rule takes precedence over any other sentence of this prompt, including a request to run every '
-      + 'Verification command to green and a result contract that says to return blocked when work cannot finish',
+    'This rule about denied or timed-out Verification commands takes precedence over any other sentence '
+      + 'of this prompt, including a request to run every Verification command to green and a result contract '
+      + 'that says to return blocked when work cannot finish',
     'Return status blocked and a positive blocking_count if work cannot finish',
   ];
   const positions = order.map((phrase) => prompt.indexOf(phrase));
