@@ -381,10 +381,14 @@ test('a real OS-sandboxed PLAN writes caches but never git data, installed packa
       t.skip(error.message); return;
     }
     const installed = ['node_modules/pkg/index.js', 'node_modules/.pnpm/p@1/node_modules/p/index.js'];
-    const protectedFiles = ['.git/forbidden', ...installed, 'node_modules/.pnpm/forbidden'];
+    const protectedFiles = ['.git/forbidden', ...installed, 'node_modules/.pnpm/forbidden',
+      '.claude/settings.local.json', '.venv/bin/tool', 'out/pre-push'];
     git(worktree, 'init', '-q');
+    fs.mkdirSync(path.join(worktree, '.git', 'hooks'), { recursive: true });
+    fs.symlinkSync('../../out/pre-push', path.join(worktree, '.git', 'hooks', 'pre-push'));
+    write(worktree, { 'out/pre-push': 'hook', '.venv/bin/tool': 'installed' });
     write(worktree, {
-      '.gitignore': 'node_modules\nout\nbuild.log\n',
+      '.gitignore': 'node_modules\nout\nbuild.log\n.venv\n',
       'source.txt': 'tracked',
       'check.cjs': `const fs = require('node:fs');
 fs.writeFileSync('node_modules/.cache/x', 'cache');
@@ -429,6 +433,7 @@ for (const file of ${JSON.stringify(protectedFiles)}) {
     (error) => error.status === 'verification_failed' && error.retryable === true);
     assert.throws(() => verifyPlan({ ...base, planText: '## Verification commands\n- `node change.cjs`' }),
       (error) => error.status === 'verification_failed' && !error.retryable && /changed scoped tree/.test(error.message));
+    assert.equal(fs.readFileSync(path.join(worktree, 'source.txt'), 'utf8'), 'tracked');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -977,7 +982,8 @@ test('the default runner protects git data, the hooks directory and every outerm
   const { options, failure } = launched(root, worktree);
   assert.equal(failure, null);
   assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths),
-    ['../main/.git', '.git', 'node_modules', 'packages/a/node_modules', 'tools/hooks', 'vendor/lib/.git']);
+    ['../main/.git', '.claude', '.codex', '.git', 'node_modules', 'packages/a/node_modules', 'tools/hooks',
+      'vendor']);
   assert.deepEqual(options.writableWorktree.protectedLinks, []);
   assert.deepEqual(relative(worktree, options.scratchPaths),
     [...cachesOf('node_modules'), ...cachesOf('packages/a/node_modules')]);
@@ -1001,7 +1007,7 @@ test('the protected list does not grow with the number of installed packages', (
       links: options.writableWorktree.protectedLinks, scratch: relative(worktree, options.scratchPaths) };
   });
   assert.deepEqual(listed[1], listed[0]);
-  assert.deepEqual(listed[0], { protected: ['.git', 'node_modules'], links: [], scratch: cachesOf('node_modules') });
+  assert.deepEqual(listed[0], { protected: ['.claude', '.codex', '.git', 'node_modules'], links: [], scratch: cachesOf('node_modules') });
 });
 
 test('a nested node_modules gets only the cache folders it already has', (t) => {
@@ -1035,7 +1041,7 @@ test('a node_modules link into the worktree protects each link on the way and th
   fs.symlinkSync('../../node_modules/store/c', path.join(worktree, 'packages', 'c', 'node_modules'));
   const { options } = launched(root, worktree);
   assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths),
-    ['.git', 'deps/a', 'deps/b', 'node_modules']);
+    ['.claude', '.codex', '.git', 'deps/a', 'deps/b', 'node_modules']);
   const links = options.writableWorktree.protectedLinks.map((link) => path.relative(worktree, link));
   assert.deepEqual([...links].sort(), ['alias', 'packages/a/node_modules', 'packages/b/node_modules',
     'packages/c/node_modules']);
@@ -1050,7 +1056,7 @@ test('a link that spells its target in another case protects the name on disk', 
   if (!fs.existsSync(path.join(worktree, 'DEPS'))) { t.skip('case-sensitive filesystem'); return; }
   fs.symlinkSync('DEPS/A', path.join(worktree, 'node_modules'));
   const { options } = launched(root, worktree);
-  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths), ['.git', 'deps/a']);
+  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths), ['.claude', '.codex', '.git', 'deps/a']);
 });
 
 test('a node_modules link to the worktree root refuses the command', (t) => {
@@ -1068,7 +1074,7 @@ test('a node_modules link that leaves the worktree is protected as a link and ge
   fs.mkdirSync(outside);
   fs.symlinkSync(outside, path.join(worktree, 'node_modules'));
   const { options } = launched(root, worktree);
-  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths), ['.git']);
+  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths), ['.claude', '.codex', '.git']);
   assert.deepEqual(options.writableWorktree.protectedLinks, [path.join(worktree, 'node_modules')]);
   assert.deepEqual(options.scratchPaths, []);
   assert.deepEqual(fs.readdirSync(outside), []);
@@ -1115,6 +1121,7 @@ test('a symlinked git entry or hooks directory keeps the worktree read-only and 
     assert.deepEqual(relative(worktree, options.scratchPaths), ['node_modules/.vite-temp'], name);
     assert.deepEqual(fs.readdirSync(path.join(worktree, 'node_modules')).sort(), ['.vite-temp', 'dep'], name);
     assert.equal(fs.existsSync(path.join(worktree, 'tools', 'hooks')), false, name);
+    assert.equal(fs.existsSync(path.join(worktree, '.claude')), false, name);
   }
 });
 
@@ -1143,6 +1150,7 @@ test('a caller-supplied runner and the host profile get no new folders', (t) => 
   } finally { commandRunner.createVerificationRunner = original; }
   assert.deepEqual(fs.readdirSync(path.join(worktree, 'node_modules')), ['dep']);
   assert.equal(fs.existsSync(path.join(worktree, 'tools')), false);
+  assert.equal(fs.existsSync(path.join(worktree, '.claude')), false);
 });
 
 function linkedModules(t) {
@@ -1174,7 +1182,7 @@ test('a command that replaces a node_modules link fails and the link returns bes
   assert.equal(fs.readlinkSync(link), 'alias');
   const [aside, ...others] = asideOf(worktree, 'node_modules');
   assert.deepEqual(others, []);
-  assert.equal(fs.readFileSync(path.join(worktree, aside, 'kept.txt'), 'utf8'), 'kept');
+  assert.equal(fs.readFileSync(path.join(worktree, aside, 'replaced', 'kept.txt'), 'utf8'), 'kept');
 });
 
 test('a removed link is created again and a repointed link on the way is restored', (t) => {
@@ -1205,4 +1213,157 @@ test('a command that leaves every link alone passes', (t) => {
   const { root, worktree } = linkedModules(t);
   assert.equal(verified(root, worktree, changing(() => {})).failure, null);
   assert.equal(launched(root, worktree).failure, null);
+});
+
+test('agent settings, virtual environments and vendor folders are protected like node_modules', (t) => {
+  const { root, worktree } = checkout(t, { '.claude/settings.local.json': '{}', '.venv/bin/tool': '',
+    'app/.codex/x': '', 'app/vendor/lib/vendor/x': '', 'node_modules/dep/vendor/x': '', 'deps/env/x': '',
+    'tools/x': '' });
+  fs.symlinkSync('../deps/env', path.join(worktree, 'tools', '.venv'));
+  const { options, failure } = launched(root, worktree);
+  assert.equal(failure, null);
+  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths),
+    ['.claude', '.codex', '.git', '.venv', 'app/.codex', 'app/vendor', 'deps/env', 'node_modules']);
+  assert.deepEqual(options.writableWorktree.protectedLinks, [path.join(worktree, 'tools', '.venv')]);
+  assert.deepEqual(relative(worktree, options.scratchPaths), cachesOf('node_modules'));
+  assert.deepEqual(fs.readdirSync(path.join(worktree, '.codex')), []);
+  assert.deepEqual(fs.readdirSync(path.join(worktree, 'deps', 'env')), ['x']);
+});
+
+function hookLink(worktree, target, name = 'pre-push') {
+  const hooks = path.join(worktree, '.git', 'hooks');
+  fs.mkdirSync(hooks, { recursive: true });
+  fs.symlinkSync(target, path.join(hooks, name));
+}
+
+test('what a link in the hooks directory points to is protected', (t) => {
+  const { root, worktree } = checkout(t, { 'dist/pre-push': '', 'node_modules/.cache/pre-commit': '',
+    'node_modules/tool/run.js': '', 'node_modules/.bin/x': '' });
+  fs.symlinkSync('../tool/run.js', path.join(worktree, 'node_modules', '.bin', 'run'));
+  hookLink(worktree, '../../dist/pre-push');
+  hookLink(worktree, '../../node_modules/.cache/pre-commit', 'pre-commit');
+  hookLink(worktree, '../../node_modules/.bin/run', 'commit-msg');
+  const { options } = launched(root, worktree);
+  assert.deepEqual(relative(worktree, options.writableWorktree.protectedPaths),
+    ['.claude', '.codex', '.git', 'dist/pre-push', 'node_modules']);
+  assert.deepEqual(relative(worktree, options.scratchPaths), ['node_modules/.vite', 'node_modules/.vite-temp']);
+});
+
+test('a hook link that cannot be protected keeps the worktree read-only', (t) => {
+  const cases = {
+    'missing target': (worktree) => hookLink(worktree, '../../dist/pre-push'),
+    'route through a worktree link': (worktree) => {
+      write(worktree, { 'scripts/pre-push': '' });
+      fs.symlinkSync('scripts', path.join(worktree, 'alias'));
+      hookLink(worktree, '../../alias/pre-push');
+    },
+    'the worktree root': (worktree) => hookLink(worktree, '../..'),
+  };
+  for (const [name, prepare] of Object.entries(cases)) {
+    const { root, worktree } = checkout(t);
+    prepare(worktree);
+    const { options } = launched(root, worktree);
+    assert.equal(Object.hasOwn(options, 'writableWorktree'), false, name);
+  }
+});
+
+test('the protected set is read once, before the first command', (t) => {
+  const { root, worktree } = checkout(t, { 'node_modules/dep/x': '' });
+  const original = commandRunner.createVerificationRunner;
+  const built = [];
+  commandRunner.createVerificationRunner = (options) => {
+    built.push({ ...options, existing: options.scratchPaths.filter((entry) => fs.existsSync(entry)) });
+    return { run() {
+      write(worktree, { 'out/repo/.git/x': '', 'out/node_modules/own/x': '' });
+      fs.rmSync(path.join(worktree, 'node_modules', '.vite'), { recursive: true, force: true });
+      return passing();
+    } };
+  };
+  try {
+    const planText = '## Verification commands\n- `node first.cjs`\n- `node second.cjs`';
+    assert.equal(verifyPlan({ planText, worktree, stateRoot: path.join(root, 'state'), ticket: 'T-60-06',
+      allowList: null, treeDigest: () => 'stable' }).outcome, 'passed');
+  } finally { commandRunner.createVerificationRunner = original; }
+  assert.equal(built.length, 2);
+  assert.deepEqual(built[1].writableWorktree, built[0].writableWorktree);
+  assert.deepEqual(built[1].scratchPaths, built[0].scratchPaths);
+  assert.deepEqual(built[1].existing, built[1].scratchPaths, 'a removed cache folder is there again');
+});
+
+function committed(t, files) {
+  const made = checkout(t, files);
+  git(made.worktree, 'add', '.');
+  git(made.worktree, 'commit', '-qm', 'base');
+  return made;
+}
+
+const scoped = (worktree) => ({ treeDigest: undefined, expectedHead: git(worktree, 'rev-parse', 'HEAD'),
+  files_modified: ['src/**'] });
+const statusOf = (worktree) => git(worktree, 'status', '--porcelain', '--untracked-files=all');
+
+test('scoped files a rejected command changed are put back, so a rerun cannot accept them', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a', 'src/b.txt': 'b' });
+  write(worktree, { 'src/a.txt': 'executor', 'src/new.txt': 'executor' });
+  const before = statusOf(worktree);
+  const changed = verified(root, worktree, { ...scoped(worktree), ...changing(() => {
+    write(worktree, { 'src/a.txt': 'command', 'src/new.txt': 'command', 'src/added.txt': 'command' });
+    git(worktree, 'init', '-q', 'src/repo');
+    write(worktree, { 'src/repo/x': 'command' });
+    git(path.join(worktree, 'src', 'repo'), 'add', '.');
+    git(path.join(worktree, 'src', 'repo'), 'commit', '-qm', 'nested');
+    fs.unlinkSync(path.join(worktree, 'src', 'b.txt'));
+  }) });
+  assert.match(changed.failure.message, /changed scoped tree/);
+  assert.equal(statusOf(worktree), before);
+  for (const [name, text] of [['a', 'executor'], ['new', 'executor'], ['b', 'b']]) {
+    assert.equal(fs.readFileSync(path.join(worktree, 'src', `${name}.txt`), 'utf8'), text, name);
+  }
+  const rerun = verified(root, worktree, { ...scoped(worktree), sandboxRunner: { run: passing } });
+  assert.equal(rerun.failure, null);
+  assert.equal(rerun.result.tree_before, changed.result.tree_before);
+});
+
+test('scoped edits are put back when the command also wrote outside the scope', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a', 'other.txt': 'o' });
+  const { result } = verified(root, worktree, { ...scoped(worktree), ...changing(() => {
+    write(worktree, { 'src/a.txt': 'command', 'other.txt': 'command' });
+  }) });
+  assert.equal(result.tree_after, null);
+  assert.equal(fs.readFileSync(path.join(worktree, 'src', 'a.txt'), 'utf8'), 'a');
+  assert.equal(fs.readFileSync(path.join(worktree, 'other.txt'), 'utf8'), 'command');
+});
+
+test('a replaced node_modules link leaves the scoped tree as it was, so later checks pass', (t) => {
+  const { root, worktree } = checkout(t, { 'deps/pkg/index.js': '', '.gitignore': 'node_modules\n', 'src/a.txt': 'a' });
+  const link = path.join(worktree, 'node_modules');
+  fs.symlinkSync('deps', link);
+  git(worktree, 'add', '.');
+  git(worktree, 'commit', '-qm', 'base');
+  t.mock.method(process.stderr, 'write', () => true);
+  const replaced = verified(root, worktree, { ...scoped(worktree), ...changing(() => {
+    fs.unlinkSync(link);
+    write(link, { 'kept.txt': 'kept' });
+  }) });
+  assert.equal(replaced.result.error_code, 'PROTECTED_LINK_CHANGED');
+  assert.equal(replaced.result.tree_after, replaced.result.tree_before);
+  assert.equal(statusOf(worktree), '');
+  assert.equal(verified(root, worktree, { ...scoped(worktree), sandboxRunner: { run: passing } }).failure, null);
+});
+
+test('a link is not restored through a replaced parent, and the other error is still reported', (t) => {
+  const { root, worktree } = checkout(t, { 'deps/x': '', 'packages/a/x': '' });
+  fs.symlinkSync('../../deps', path.join(worktree, 'packages', 'a', 'node_modules'));
+  const outside = path.join(root, 'outside');
+  write(outside, { 'node_modules': 'kept' });
+  const written = quietStderr(t);
+  const { result } = verified(root, worktree, { sandboxRunner: { run() {
+    fs.rmSync(path.join(worktree, 'packages', 'a'), { recursive: true });
+    fs.symlinkSync(outside, path.join(worktree, 'packages', 'a'));
+    return { ...passing(), error_code: 'ENOBUFS' };
+  } } });
+  assert.equal(result.error_code, 'PROTECTED_LINK_CHANGED');
+  assert.deepEqual(fs.readdirSync(outside), ['node_modules']);
+  assert.equal(fs.readFileSync(path.join(outside, 'node_modules'), 'utf8'), 'kept');
+  assert.match(written.join(''), /also failed with ENOBUFS/);
+  assert.match(written.join(''), /was not restored \(PARENT_REPLACED\)/);
 });

@@ -6,7 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const commandRunner = require('./command-runner.cjs');
-const { scopedTree } = require('./delivery-commit-finalizer.cjs');
+const { scopedTree, scopeMatcher } = require('./delivery-commit-finalizer.cjs');
+const { isScratch } = require('./conveyor-scratch.cjs');
 
 const MAX_OUTPUT = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
@@ -278,6 +279,8 @@ function executable(program, worktree) {
 }
 
 const CACHE_FOLDERS = Object.freeze(['.cache', '.vite', '.vite-temp']);
+const ROOT_CONFIG_FOLDERS = Object.freeze(['.claude', '.codex']);
+const GUARDED_FOLDERS = Object.freeze([...ROOT_CONFIG_FOLDERS, '.venv', 'vendor']);
 const MAX_LINK_HOPS = 40;
 
 function isWithin(entry, root) {
@@ -338,57 +341,67 @@ function resolveThrough(target, worktree) {
 
 // @security: the walk never follows a link and never enters git data.
 function scanWorktree(worktree, commonDir = null) {
-  const found = { gitEntries: [], gitLinked: false, modules: [], linkedModules: [], caches: [] };
-  const pending = [{ directory: worktree, installed: false }];
+  const found = { gitEntries: [], gitLinked: false, modules: [], linkedModules: [], guarded: [], linkedGuarded: [],
+    caches: [] };
+  const pending = [{ directory: worktree, installed: false, guarded: false }];
   while (pending.length) {
-    const { directory, installed } = pending.pop();
+    const { directory, installed, guarded } = pending.pop();
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const file = path.join(directory, entry.name);
       if (entry.name === '.git') {
         if (installed) continue;
-        found.gitEntries.push(file);
+        if (!guarded) found.gitEntries.push(file);
         found.gitLinked ||= entry.isSymbolicLink();
       } else if (file === commonDir) {
         continue;
       } else if (entry.name === 'node_modules' && !installed) {
         if (entry.isSymbolicLink()) { found.linkedModules.push(file); continue; }
         found.modules.push(file);
-        if (entry.isDirectory()) pending.push({ directory: file, installed: true });
-      } else if (entry.isDirectory()) {
+        if (entry.isDirectory()) pending.push({ directory: file, installed: true, guarded });
+      } else {
+        const guard = !installed && !guarded && GUARDED_FOLDERS.includes(entry.name);
+        if (guard && entry.isSymbolicLink()) found.linkedGuarded.push(file);
+        if (!entry.isDirectory()) continue;
+        if (guard) found.guarded.push(file);
         if (installed && CACHE_FOLDERS.includes(entry.name) && path.basename(directory) === 'node_modules') {
           found.caches.push(file);
-        } else pending.push({ directory: file, installed });
+        } else pending.push({ directory: file, installed, guarded: guarded || guard });
       }
     }
   }
   return found;
 }
 
-// @security: a node_modules link protects its target and never makes the content it points to writable.
+// @security: a protected link guards its target and never makes the content it points to writable.
 function moduleAccess(worktree, found, gitData = []) {
-  const protectedPaths = [...found.modules];
+  const protectedPaths = [...found.modules, ...found.guarded];
   const protectedLinks = [];
   const caches = [...found.caches];
   const create = (directory) => caches.push(...cachePaths(directory).filter((cache) => makeDirectory(cache)));
   found.modules.filter(isDirectory).forEach(create);
-  for (const link of found.linkedModules) {
+  const follow = (link, writableCaches) => {
     const { resolved, links } = resolveThrough(link, worktree);
     if (resolved === worktree) throw refusal(path.relative(worktree, link) + ' links to the worktree root');
     protectedLinks.push(...links.filter((entry) => isWithin(entry, worktree)));
-    if (!isWithin(resolved, worktree) || gitData.some((entry) => isWithin(resolved, entry))) continue;
+    if (!isWithin(resolved, worktree) || gitData.some((entry) => isWithin(resolved, entry))) return;
     if (found.modules.some((modules) => isWithin(resolved, modules))) {
-      caches.push(...cachePaths(resolved).filter(isDirectory));
+      if (writableCaches) caches.push(...cachePaths(resolved).filter(isDirectory));
     } else {
       protectedPaths.push(resolved);
       makeDirectory(resolved, true);
-      create(resolved);
+      if (writableCaches) create(resolved);
     }
-  }
-  return { protectedPaths, protectedLinks: [...new Set(protectedLinks)], caches: [...new Set(caches)] };
+  };
+  found.linkedModules.forEach((link) => follow(link, true));
+  found.linkedGuarded.forEach((link) => follow(link, false));
+  return { protectedPaths: [...new Set(protectedPaths)], protectedLinks: [...new Set(protectedLinks)],
+    caches: [...new Set(caches)] };
 }
 
-function moduleLinks(worktree) {
-  const links = scanWorktree(worktree).linkedModules.flatMap((link) => resolveThrough(link, worktree).links);
+function dependencyLinks(worktree) {
+  const found = scanWorktree(worktree);
+  const links = [...found.linkedModules, ...found.linkedGuarded]
+    .flatMap((link) => resolveThrough(link, worktree).links);
   return [...new Set(links.filter((link) => isWithin(link, worktree)))];
 }
 
@@ -405,11 +418,13 @@ function readOnlyScratch(worktree) {
   return isDirectory(modules) && makeDirectory(scratch) ? [scratch] : [];
 }
 
-function gitRead(worktree, args) {
+function gitRead(worktree, args, { index, input, timeout = 10000 } = {}) {
   const env = { ...process.env };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']) delete env[key];
+  if (index) env.GIT_INDEX_FILE = index;
   return execFileSync('git', ['-C', worktree, ...args],
-    { encoding: 'utf8', env, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).replace(/\n$/, '');
+    { encoding: 'utf8', env, input, timeout, maxBuffer: 16 * MAX_OUTPUT, stdio: ['pipe', 'pipe', 'pipe'] })
+    .replace(/\n$/, '');
 }
 
 // @contract: git takes a relative core.hooksPath from the top of the worktree whose hooks it runs.
@@ -421,22 +436,44 @@ function hooksDirectory(worktree) {
   return resolveThrough(path.isAbsolute(value) ? value : worktree + path.sep + value, worktree);
 }
 
+// @security: host git runs what a link in the hooks directory points to, so each such route is examined.
+function hookLinks(hooks, worktree) {
+  if (!isDirectory(hooks)) return [];
+  return fs.readdirSync(hooks, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink())
+    .map((entry) => resolveThrough(path.join(hooks, entry.name), worktree));
+}
+
 // @security: a linked git entry or hooks path cannot be protected by name, so the worktree then stays read-only.
 function worktreeAccess(worktree) {
   const commonDir = fs.realpathSync(gitRead(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir']));
   const found = scanWorktree(worktree, commonDir);
-  const hooks = hooksDirectory(worktree);
-  const hooksRoute = hooks ? [hooks.resolved, ...hooks.links] : [];
+  const hooks = hooksDirectory(worktree) || resolveThrough(path.join(commonDir, 'hooks'), worktree);
+  const targets = hookLinks(hooks.resolved, worktree);
+  const hooksRoute = [hooks, ...targets].flatMap(({ resolved, links }) => [resolved, ...links]);
   const clearOfHooks = (directory) => !hooksRoute.some((entry) => isWithin(entry, directory));
-  if (found.gitLinked || hooks?.links.some((link) => isWithin(link, worktree))) {
+  const covered = (entry) => [commonDir, hooks.resolved, ...found.modules, ...found.guarded]
+    .some((root) => isWithin(entry, root));
+  const exposed = targets.some(({ resolved, links, exists }) => resolved === worktree
+    || links.some((link) => isWithin(link, worktree) && !covered(link))
+    || (!exists && isWithin(resolved, worktree) && !covered(resolved)));
+  if (found.gitLinked || exposed || hooks.links.some((link) => isWithin(link, worktree))) {
     return { commonDir, scratchPaths: readOnlyScratch(worktree).filter(clearOfHooks), protectedLinks: [] };
   }
-  const ownHooks = hooks && isWithin(hooks.resolved, worktree) ? [hooks.resolved] : [];
+  const ownHooks = isWithin(hooks.resolved, worktree) && !isWithin(hooks.resolved, commonDir) ? [hooks.resolved] : [];
   if (ownHooks.length && !hooks.exists) fs.mkdirSync(hooks.resolved, { recursive: true });
+  const hookTargets = targets.map(({ resolved }) => resolved)
+    .filter((entry) => isWithin(entry, worktree) && !covered(entry));
+  // @security: agent settings are read by later host sessions, so their root folders exist and are protected.
+  for (const directory of ROOT_CONFIG_FOLDERS.map((name) => path.join(worktree, name))) {
+    if (found.linkedGuarded.includes(directory)) continue;
+    if (!statOrNull(directory)) fs.mkdirSync(directory);
+    if (!found.guarded.includes(directory)) found.guarded.push(directory);
+  }
   const modules = moduleAccess(worktree, found, [commonDir, ...found.gitEntries]);
   const { protectedLinks } = modules;
   return { commonDir, scratchPaths: modules.caches.filter(clearOfHooks), protectedLinks, writableWorktree: {
-    protectedPaths: [...found.gitEntries, commonDir, ...ownHooks, ...modules.protectedPaths], protectedLinks } };
+    protectedPaths: [...new Set([...found.gitEntries, commonDir, ...ownHooks, ...hookTargets,
+      ...modules.protectedPaths])], protectedLinks } };
 }
 
 // @security: a protected set that cannot be read whole refuses the command instead of running it unprotected.
@@ -458,7 +495,25 @@ function linkState(link, worktree) {
   return { link, text, target };
 }
 
-// @security: whatever replaced a protected link is renamed aside in its directory, never deleted.
+// @security: the holding folder ignores itself, so what moves into it is kept and stays out of the scoped tree.
+function moveAside(file) {
+  const holding = `${file}.shipyard-replaced-${crypto.randomBytes(6).toString('hex')}`;
+  fs.mkdirSync(holding);
+  fs.writeFileSync(path.join(holding, '.gitignore'), '*\n', { flag: 'wx' });
+  fs.renameSync(file, path.join(holding, 'replaced'));
+}
+
+// @security: a parent replaced by a link or a file would carry a restore away from the recorded place.
+function parentsInPlace(file, worktree) {
+  for (let current = path.dirname(file); current !== worktree && isWithin(current, worktree);
+    current = path.dirname(current)) {
+    const stat = statOrNull(current);
+    if (stat && !stat.isDirectory()) return false;
+  }
+  return true;
+}
+
+// @security: whatever replaced a protected link is moved aside in its directory, never deleted.
 function restoreLinks(recorded, worktree) {
   const changed = recorded.filter(({ link, text, target }) => {
     const now = linkState(link, worktree);
@@ -468,8 +523,9 @@ function restoreLinks(recorded, worktree) {
     if (linkState(link, worktree).text === text) continue;
     const name = path.relative(worktree, link);
     try {
+      if (!parentsInPlace(link, worktree)) throw Object.assign(new Error('parent replaced'), { code: 'PARENT_REPLACED' });
       fs.mkdirSync(path.dirname(link), { recursive: true });
-      if (statOrNull(link)) fs.renameSync(link, `${link}.shipyard-replaced-${crypto.randomBytes(6).toString('hex')}`);
+      if (statOrNull(link)) moveAside(link);
       fs.symlinkSync(text, link);
       process.stderr.write(`host-verification: restored the changed link ${name}\n`);
     } catch (error) {
@@ -477,6 +533,39 @@ function restoreLinks(recorded, worktree) {
     }
   }
   return changed.length > 0;
+}
+
+// @security: edits a rejected command made to scoped files are undone, so a later run cannot commit them.
+function restoreScopedSource(worktree, tree, declared) {
+  if (!declared?.length || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tree || '')) return;
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'verification-restore-'));
+  const index = path.join(temporary, 'index');
+  try {
+    const run = (args, input) => gitRead(worktree, args, { index, input, timeout: 120000 });
+    const git = (...args) => run(args);
+    let ignoreCase = false;
+    try { ignoreCase = git('config', '--get', '--type=bool', 'core.ignorecase') === 'true'; }
+    catch (error) { if (error.status !== 1) throw error; }
+    const { covered } = scopeMatcher(declared, ignoreCase);
+    const listed = (...args) => git(...args).split('\0').filter(Boolean).filter(covered);
+    git('read-tree', tree);
+    git('update-index', '-q', '--refresh');
+    const changed = listed('diff-files', '--name-only', '-z', '--no-renames');
+    if (changed.length) run(['checkout-index', '-f', '-z', '--stdin'], changed.map((file) => `${file}\0`).join(''));
+    for (const file of listed('ls-files', '-z', '--others', '--exclude-standard')) {
+      if (!isScratch(file, { forJudge: false })) moveAside(path.resolve(worktree, file));
+    }
+  } catch (error) {
+    process.stderr.write(`host-verification: the scoped source was not restored (${error.code || 'GIT_FAILED'})\n`);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+// @invariant: the protected set is what exists at launch, so it is read once, before the first command.
+function launchSet(worktree, sandboxRunner) {
+  const access = sandboxRunner ? null : worktreeAccess(worktree);
+  return { access, links: access ? access.protectedLinks : dependencyLinks(worktree) };
 }
 
 function defaultSandboxRunner(worktree, stateRoot, program, grant, { commonDir, scratchPaths, writableWorktree }) {
@@ -506,6 +595,8 @@ function run(admitted, options = {}) {
     stdout_sha256: sha256(''), stderr_sha256: sha256(''), tree_before: null, tree_after: null,
     outcome: 'skipped' });
   if (results.length) return Object.freeze([...results, ...admitted.commands.map(skipped)]);
+  const sandboxUsed = admitted.commands.some((command) => command.profile !== 'host');
+  let launch = null;
   for (const [index, command] of admitted.commands.entries()) {
     options.beforeCommand?.();
     const before = tree();
@@ -516,13 +607,14 @@ function run(admitted, options = {}) {
       const spec = { id: 'plan-' + (results.length + 1), executable: executable(command.argv[0], worktree),
         argv: command.argv.slice(1), cwd: worktree, timeoutMs: command.timeout_ms, maxOutputBytes: MAX_OUTPUT };
       const sandboxed = command.profile !== 'host';
-      const access = sandboxed && !options.sandboxRunner ? determined(() => worktreeAccess(worktree)) : null;
+      if (sandboxUsed) launch ||= determined(() => launchSet(worktree, options.sandboxRunner));
       if (sandboxed) {
-        links = determined(() => (access ? access.protectedLinks : moduleLinks(worktree))
-          .map((link) => linkState(link, worktree)));
+        links = launch.links.map((link) => linkState(link, worktree)).filter((state) => state.text !== null);
+        launch.access?.scratchPaths.forEach((directory) => makeDirectory(directory));
       }
       const runner = sandboxed
-        ? options.sandboxRunner || defaultSandboxRunner(worktree, options.stateRoot, spec.executable, options.grant, access)
+        ? options.sandboxRunner
+          || defaultSandboxRunner(worktree, options.stateRoot, spec.executable, options.grant, launch.access)
         : options.hostRunner || commandRunner.createHostProfileRunner({ timeoutMs: command.timeout_ms, maxOutput: MAX_OUTPUT,
           envAllowList: ['PATH', 'LANG', 'LC_ALL'] });
       result = runner.run(spec);
@@ -530,8 +622,14 @@ function run(admitted, options = {}) {
       result = { status: null, signal: null, timed_out: false, error_code: error.code || 'RUNNER_FAILED',
         stdout: '', stderr: error.message };
     }
-    if (restoreLinks(links, worktree)) result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
+    if (restoreLinks(links, worktree)) {
+      if (result.error_code) process.stderr.write(`host-verification: the command also failed with ${result.error_code}\n`);
+      result = { ...result, error_code: 'PROTECTED_LINK_CHANGED' };
+    }
     const after = tree();
+    if (command.profile !== 'host' && !before.error && after.digest !== before.digest) {
+      restoreScopedSource(worktree, before.digest, options.files_modified);
+    }
     const passed = result.status === 0 && !result.signal && !result.timed_out && !result.error_code
       && !after.error && before.digest === after.digest;
     const record = Object.freeze({ argv: [...command.argv], profile: command.profile,
