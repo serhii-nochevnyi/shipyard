@@ -1592,6 +1592,7 @@ if (args.includes('fetch') && process.env.KILL_RUN === '1') {
   process.exit(1);
 }
 if (args.includes('push') && process.env.FAIL_PUSH === '1') process.exit(1);
+if (args.includes('commit-tree') && process.env.FAIL_KEEP === '1') process.exit(1);
 const result = spawnSync(${JSON.stringify(next)}, args, { stdio: 'inherit' });
 if (args.includes('fetch') && process.env.MOVE_BASE) {
   spawnSync(${JSON.stringify(f.gitBin)}, ['-C', ${JSON.stringify(path.join(f.temp, 'writer'))}, 'push', '-q', 'origin',
@@ -1892,7 +1893,10 @@ test('older-claim: a merge in progress of a claim that cannot authorize moves to
   assert.equal(moduleResult(f, settleCall(f, 'settleUnpublishedRepair', id)).settled, false);
   assert.ok(mergePending(f, f.a));
   f.advance(f.refs.a, 'base-newer.txt');
-  assert.equal(moduleResult(f, settleCall(f, 'settleUnpublishedRepair', id)).settled, true);
+  const moved = repairModule(f, settleCall(f, 'settleUnpublishedRepair', id));
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.equal(JSON.parse(moved.stdout).settled, true);
+  assert.ok(moved.stderr.includes(unpublished(id)), moved.stderr);
   assert.ok(!mergePending(f, f.a));
   assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
   assert.equal(f.git(f.a, 'status', '--porcelain', '--untracked-files=no'), '');
@@ -1930,7 +1934,16 @@ test('older-claim: settleIdleRepair settles a claim with nothing to keep without
   fs.writeFileSync(lockOwner(f), JSON.stringify({ ...JSON.parse(owner), pid: process.pid }));
   assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
   assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  const child = require('node:child_process').spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  fs.writeFileSync(lockOwner(f), JSON.stringify({ ...JSON.parse(owner), group: child.pid }));
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
   fs.writeFileSync(lockOwner(f), owner);
+  const latch = path.join(f.root, '.git', 'shipyard-git.control.owner-v1');
+  fs.writeFileSync(latch, 'busy');
+  assert.equal(moduleResult(f, settleCall(f, 'settleIdleRepair', id)).settled, false);
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  fs.rmSync(latch);
   fs.writeFileSync(f.trace, '');
   const outcome = moduleResult(f, `const result = repair.settleIdleRepair(${JSON.stringify({ graphDir: f.graph, id })});
     return { synchronous: typeof result.then !== 'function', settled: result.settled };`);
@@ -2012,8 +2025,12 @@ test('duty-reuse: a kept merge stays while its base is unchanged and moves aside
   assert.deepEqual(claimedDuty(f, env), { duty, admitted: 0 });
   assert.ok(mergePending(f, f.b));
   f.advance(f.refs.b, 'base-moved.txt');
-  const next = claimedDuty(f, env);
+  const moved = claimDuty(f, env);
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.ok(moved.stderr.includes(unpublished(duty)), moved.stderr);
+  const next = JSON.parse(moved.stdout);
   assert.equal(next.admitted, 1);
+  assert.equal(epicRecord(f).checkpoint.recovery.unpublished_repairs[duty], unpublished(duty));
   assert.notEqual(next.duty, duty);
   assert.ok(!mergePending(f, f.b));
   assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), head);
@@ -2065,3 +2082,89 @@ test('older-claim: a claim settled as unable to authorize reconciles as not appl
     assert.equal(done.status, 0, done.stderr);
   }
 });
+
+test('older-claim: a failed save of unpublished work leaves the conflict index as it was', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  const { id } = conflictedRepair(f);
+  f.advance(f.refs.a, 'base-newer.txt');
+  const stages = f.git(f.a, 'ls-files', '--stage');
+  assert.notEqual(f.git(f.a, 'ls-files', '--unmerged'), '');
+  const failed = repairModule(f, settleCall(f, 'settleUnpublishedRepair', id), { FAIL_KEEP: '1' });
+  assert.notEqual(failed.status, 0, failed.stdout);
+  assert.match(failed.stderr, /could not keep the unpublished repair/);
+  assert.equal(f.git(f.a, 'ls-files', '--stage'), stages);
+  assert.equal(fs.readFileSync(path.join(f.a, 'owned.txt'), 'utf8'), 'resolved edit\n');
+  assert.deepEqual(outcomes(baseRepairs(f)), [['linked', null]]);
+  assert.equal(moduleResult(f, settleCall(f, 'settleUnpublishedRepair', id)).settled, true);
+  assert.equal(f.git(f.a, 'show', unpublished(id) + ':owned.txt'), 'resolved edit');
+});
+
+test('older-claim: a settlement after an interrupted move-aside names the ref that already exists', t => {
+  const f = linkedRepair(t);
+  injectingGit(f);
+  killedRun(f);
+  const [{ intent_id: id }] = baseRepairs(f);
+  f.git(f.a, 'update-ref', unpublished(id), f.initial);
+  const settled = repairModule(f, settleCall(f, 'settleIdleRepair', id));
+  assert.equal(settled.status, 0, settled.stderr);
+  assert.ok(settled.stderr.includes(unpublished(id)), settled.stderr);
+  assert.equal(baseRepairs(f)[0].settlement.evidence.unpublished, unpublished(id));
+});
+
+function takeover(f) {
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const { createGraphRunStore, epicKey } = require(path.join(scripts, 'run-store.cjs'));
+  return asRepairHost(f, () => {
+    createGraphRunStore(f.graph).transact(state => {
+      const owner = state.epics[epicKey(f.protectedOwner)].owner;
+      owner.expires_at = Date.now() - 1;
+      owner.acquired_at = owner.heartbeat_at = owner.expires_at - 1;
+    });
+    return createRunController({ reconcileEpic: ({ owner }) => ({ lease_id: owner.lease_id, epoch: owner.epoch,
+      owner_quiescent: true, local_effects_accounted: true, evidence: { fixture: 'prior dispatcher exited' } }),
+    }).beginEpic(bindEpic({ graphDir: f.graph, phase: 56 })).binding;
+  });
+}
+
+function failingPullRead(f) {
+  const stub = path.join(f.bin, 'gh');
+  fs.renameSync(stub, path.join(f.bin, 'gh-next'));
+  fs.writeFileSync(stub, `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.FAIL_PULL_READ && args.includes('repos/${f.slug}/pulls/15')) {
+  const count = ${JSON.stringify(path.join(f.temp, 'pull-reads'))};
+  fs.appendFileSync(count, '.');
+  if (fs.statSync(count).size === Number(process.env.FAIL_PULL_READ)) process.exit(1);
+}
+const result = require('node:child_process').spawnSync(${JSON.stringify(path.join(f.bin, 'gh-next'))}, args,
+  { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+}
+
+test('claim-settle: a passing refusal in a new epoch keeps the repair that reconcile can still adopt', t => {
+  const f = linkedRepair(t, { ownedB: true });
+  failingPullRead(f);
+  const { duty, env } = admittedDuty(f);
+  const merged = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env);
+  assert.equal(merged.status, 0, merged.stderr);
+  const head = JSON.parse(merged.stdout).head;
+  const next = { SHIPYARD_EPIC_BINDING: JSON.stringify(takeover(f)) };
+  const refused = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], { ...next, FAIL_PULL_READ: '2' }, 'reconcile');
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /GitHub evidence unavailable/);
+  assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.git(f.root, 'for-each-ref', 'refs/shipyard/unpublished'), '');
+  assert.equal(repairIntents(f).find(item => item.intent_id === duty).status, 'linked');
+  repairsAndPublishesAfter(f, duty, next);
+});
+
+function repairsAndPublishesAfter(f, duty, env) {
+  for (const stage of ['reconcile', 'publish']) {
+    const done = f.run(f.idB, f.b, f.refs.b, ['--duty', duty], env, stage);
+    assert.equal(done.status, 0, done.stderr);
+  }
+  assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB), f.git(f.b, 'rev-parse', 'HEAD'));
+}

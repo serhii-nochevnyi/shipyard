@@ -382,8 +382,9 @@ function repairSubject(graphDir, id, env) {
   return { ...facts, id, graph, env, git, repo, scope, claim, receipt, current };
 }
 
-function canAuthorize(subject) {
-  if (!subject.current) return false;
+// @contract: a refused run may still adopt its claim, so there an earlier epoch alone does not end authority.
+function canAuthorize(subject, sameRun = false) {
+  if (!subject.current && !sameRun) return false;
   const live = livePull(subject.root, subject.slug, subject.pr);
   if (live.head.sha !== subject.head || live.base.ref !== subject.base) return false;
   const tip = remoteOid(subject.repo, subject.base, subject.git);
@@ -429,28 +430,52 @@ function repairMerge(subject, work) {
   return first === subject.head && extra === undefined && fromBase(other) ? { other, commit: work.tip } : null;
 }
 
+const reportKept = ref => console.error(`base-merge: unpublished repair work is kept at ${ref}`);
+
+function keptRef(subject) {
+  const ref = UNPUBLISHED + subject.id;
+  const probe = spawnSync('git', gitArgs(subject.root, ['rev-parse', '--verify', '--quiet', ref]),
+    { env: subject.git, encoding: 'utf8', timeout: 30000 });
+  requireFact(!probe.error && (probe.status === 0 || probe.status === 1), 'the unpublished repair ref is unreadable');
+  return probe.status === 0 ? ref : null;
+}
+
 // @invariant: The unpublished ref is written and read back before the worktree returns to the reserved head.
 async function keepUnpublished(subject, move, run) {
   const read = (...args) => gitProbe(subject.root, args, subject.git).trim();
   const expected = move.commit || subject.head;
-  const mutate = async (...args) => {
-    const result = await run(args, { env: subject.git, authorize() {
+  const mutateIn = async (env, ...args) => {
+    const result = await run(args, { env, authorize() {
       requireFact(remoteOid(subject.repo, subject.branch, subject.git) === subject.head
         && read('rev-parse', 'HEAD') === expected, 'the repair changed while its unpublished work was kept');
     } });
     requireFact(result.status === 0, `git ${args[0]} could not keep the unpublished repair: ${result.err}`);
     return result.out;
   };
+  const mutate = (...args) => mutateIn(subject.git, ...args);
+  const gitPath = name => path.resolve(subject.root, read('rev-parse', '--git-path', name));
   let { commit } = move;
   if (!commit) {
-    await mutate('add', '-u');
-    const tree = await mutate('write-tree');
-    commit = await mutate('commit-tree', tree, '-p', subject.head, '-p', move.other,
-      '-m', `shipyard: unpublished repair ${subject.id}`);
+    // @invariant: The snapshot uses a private index, so a failed save leaves the conflict stages as they were.
+    const source = gitPath('index');
+    const index = gitPath(`shipyard-${subject.id}.index`);
+    try {
+      const { atime, mtimeMs } = fs.statSync(source);
+      fs.copyFileSync(source, index);
+      // @invariant: A copy dated no later than the original keeps Git comparing racily clean files by content.
+      fs.utimesSync(index, atime, Math.floor(mtimeMs / 1000));
+      const staging = { ...subject.git, GIT_INDEX_FILE: index };
+      await mutateIn(staging, 'add', '-u');
+      const tree = await mutateIn(staging, 'write-tree');
+      commit = await mutate('commit-tree', tree, '-p', subject.head, '-p', move.other,
+        '-m', `shipyard: unpublished repair ${subject.id}`);
+    } finally { fs.rmSync(index, { force: true }); }
   }
   const ref = UNPUBLISHED + subject.id;
   await mutate('update-ref', ref, commit);
   requireFact(read('rev-parse', '--verify', ref) === commit, 'the unpublished repair ref was not written');
+  reportKept(ref);
+  if (!move.commit) await mutate('add', '-u');
   await mutate('reset', move.commit ? '--keep' : '--merge', subject.head);
 }
 
@@ -460,27 +485,39 @@ function judgeRepair(subject, { unable = false, sameRun = false } = {}) {
     if (subject.receipt?.push_started || remoteOid(subject.repo, subject.branch, subject.git) !== subject.head) {
       return { reason: 'the repair may have been published' };
     }
-    const authorized = !unable && canAuthorize(subject);
+    const authorized = !unable && canAuthorize(subject, sameRun);
     const work = localWork(subject);
     if (authorized && work.local) return { reason: 'the claim can still authorize and holds local work' };
     if (authorized && sameRun && work.dirty) {
       return { reason: 'the claim can still authorize and the tracked tree is dirty' };
     }
-    return { settle: true, move: authorized ? null : repairMerge(subject, work) };
+    return { settle: true, move: authorized ? null : repairMerge(subject, work), kept: keptRef(subject) };
   } catch (error) {
     return { reason: `the repair evidence cannot be read: ${error.message}` };
   }
 }
 
-const repairEvidence = (subject, move) => ({ claim: subject.id, ticket: subject.ticket, repo: subject.slug,
+const repairEvidence = (subject, { move, kept }) => ({ claim: subject.id, ticket: subject.ticket, repo: subject.slug,
   pr: subject.pr, branch: subject.branch, base: subject.base, base_oid: subject.pinned, head: subject.head,
-  unpublished: move ? UNPUBLISHED + subject.id : null });
+  unpublished: move ? UNPUBLISHED + subject.id : kept });
+
+// @invariant: A duty settlement keeps only a digest, so the epic checkpoint records where its work was moved.
+function recordKept(subject, ref) {
+  try {
+    const controller = createRunController();
+    const owner = controller.attachEpic(subject.graph, subject.env.SHIPYARD_EPIC_BINDING, { publication: true });
+    controller.updateEpic(owner, checkpoint => {
+      checkpoint.recovery.unpublished_repairs = { ...checkpoint.recovery.unpublished_repairs, [subject.id]: ref };
+    });
+  } catch (error) { console.error(`base-merge: ${ref} was not recorded in the epic: ${error.message}`); }
+}
 
 function writeSettlement(subject, evidence) {
   if (subject.duty) {
     admission.reconcileAttempt({ graphDir: subject.graph, duty: subject.id }, { env: subject.env,
       observeReceipt: () => ({ quiescent: true, attempt: subject.id, disposition: 'not_applied',
         receipt_digest: digest(evidence) }) });
+    if (evidence.unpublished) recordKept(subject, evidence.unpublished);
     return;
   }
   const settler = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'not_applied',
@@ -504,7 +541,8 @@ async function settleSubject({ subject, reason }, run, { unable, observe, sameRu
   const judged = judgeRepair(subject, { unable, sameRun });
   if (!judged.settle) return { settled: false, reason: judged.reason };
   if (judged.move) await keepUnpublished(subject, judged.move, run);
-  const evidence = repairEvidence(subject, judged.move);
+  const evidence = repairEvidence(subject, judged);
+  if (!judged.move && judged.kept) reportKept(judged.kept);
   if (observe) return { settled: false, observation: { owner_quiescent: true, disposition: 'not_applied', evidence } };
   writeSettlement(subject, evidence);
   return { settled: true, unpublished: evidence.unpublished };
@@ -522,15 +560,19 @@ async function settleUnpublishedRepair({ graphDir, id, env = process.env, unable
 function settleIdleRepair({ graphDir, id, env = process.env } = {}) {
   const { subject, reason } = outstandingRepair(graphDir, id, env);
   if (!subject) return { settled: false, reason };
-  const holder = gitGuardStatus(subject.root).lock?.owner;
-  if (holder?.operation === id && effectProcessPresent(holder.pid)) {
+  let holder;
+  try { holder = gitGuardStatus(subject.root).lock?.owner; }
+  catch (error) { return { settled: false, reason: `the repair evidence cannot be read: ${error.message}` }; }
+  if (holder?.operation === id
+      && (effectProcessPresent(holder.pid) || holder.group && effectProcessPresent(-holder.group))) {
     return { settled: false, reason: 'the repair is still running' };
   }
   const judged = judgeRepair(subject);
   if (!judged.settle || judged.move) {
     return { settled: false, reason: judged.reason || 'the unpublished repair work must be moved aside first' };
   }
-  writeSettlement(subject, repairEvidence(subject, null));
+  if (judged.kept) reportKept(judged.kept);
+  writeSettlement(subject, repairEvidence(subject, judged));
   return { settled: true };
 }
 
