@@ -119,9 +119,12 @@ function ghProbe(cwd, args, maxBuffer = 16 * 1024 * 1024) {
 function includesBase(root, slug, pinned, reported) {
   if (!OID.test(pinned || '') || !OID.test(reported || '')) return false;
   if (reported === pinned) return true;
-  const local = spawnSync('git', gitArgs(root, ['merge-base', '--is-ancestor', reported, pinned]),
+  const local = args => spawnSync('git', gitArgs(root, args),
     { env: { ...gitEnvironment(), ...RAW_GIT }, encoding: 'utf8', timeout: 30000 });
-  if (local.status === 0 || local.status === 1) return local.status === 0;
+  const { status } = local(['merge-base', '--is-ancestor', reported, pinned]);
+  if (status === 0) return true;
+  // @contract: a shallow clone cannot disprove ancestry, so only a complete one makes a local refusal final.
+  if (status === 1 && local(['rev-parse', '--is-shallow-repository']).stdout?.trim() === 'false') return false;
   if (!slug) return false;
   try {
     const compared = JSON.parse(ghProbe(root, ['api', `repos/${slug}/compare/${reported}...${pinned}`]));
@@ -198,6 +201,11 @@ function gitLifetime(repo, operation, callback) {
   }));
 }
 
+// @contract: a duty report lies between the base the duty was issued for and the repaired base.
+function dutyIncludes(root, slug, issued, repaired, reported) {
+  return reported === issued || includesBase(root, slug, repaired, reported) && includesBase(root, slug, reported, issued);
+}
+
 function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false, architecture } = {}) {
   const epic = controller.readEpic(bindEpic({ graphDir: owner.graph_dir, phase: owner.phase }));
   const entry = epic?.checkpoint.recovery.admission?.attempts[id];
@@ -232,7 +240,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
         && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
     && entry.member?.slug?.toLowerCase() === subject.repo.toLowerCase() && entry.member.pr === subject.pr
     && entry.member.head === subject.branch && entry.member.base === subject.base
-    && (entry.member.base_oid === subject.baseOid || includesBase(entry.worktree, subject.repo, repaired, subject.baseOid))
+    && dutyIncludes(entry.worktree, subject.repo, entry.member.base_oid, repaired, subject.baseOid)
     && (!subject.worktree || entry.worktree === subject.worktree && entry.member.common === subject.common),
   'the durable member duty does not authorize this exact target and epoch');
   return { entry, claim, mode: epic.mode };
@@ -544,12 +552,17 @@ async function main(argv) {
   };
   const present = name => fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out));
   const dirty = () => git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw;
+  let keptAutoMerge = false;
   const clean = () => {
     requireFact(!dirty(), 'tracked repair worktree is dirty');
-    for (const name of UNFINISHED) requireFact(!present(name), `unresolved ${name} in the repair worktree`);
+    for (const name of UNFINISHED) {
+      requireFact(keptAutoMerge && name === 'AUTO_MERGE' || !present(name), `unresolved ${name} in the repair worktree`);
+    }
   };
   // @invariant: Only an AUTO_MERGE ref with no operation in progress and a clean tracked tree is deleted.
-  async function retireStaleAutoMerge(run, authorize) {
+  async function retireStaleAutoMerge(run, authorize, writable = true) {
+    // @security: A settled claim or a read-only epic leaves the checkout untouched and tolerates the leftover ref.
+    if (!writable || claim?.status === 'settled') { keptAutoMerge = true; return; }
     const stale = () => git(['rev-parse', '--verify', '--quiet', 'AUTO_MERGE'], { tolerate: true }).status === 0
       && !UNFINISHED.some(name => name !== 'AUTO_MERGE' && present(name)) && !dirty();
     if (!stale()) return;
@@ -628,7 +641,16 @@ async function main(argv) {
         initial = dutyEntry.member.head_oid;
         requireFact(dutyEntry.member.repository === repo.repository, 'the duty origin changed');
         if (opts.stage === 'merge' && dutyEntry.epoch === owner.epoch && dutyEntry.status === 'registered') {
-          admission.verifyDuty({ graphDir: graph, ticket, duty: selector, action: dutyEntry.action });
+          // @contract: resuming a recorded conflict, a report the repaired base covers counts as the member base.
+          const recorded = controller.readEpic(scope).checkpoint.recovery.base_repairs?.[selector];
+          const observePr = (name, number, cwd) => {
+            const seen = JSON.parse(ghProbe(cwd, ['pr', 'view', String(number), '--repo', name, '--json',
+              'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository']));
+            const issued = dutyEntry.member.base_oid;
+            return dutyIncludes(cwd, name, issued, recorded.base_oid, seen.baseRefOid) ? { ...seen, baseRefOid: issued } : seen;
+          };
+          admission.verifyDuty({ graphDir: graph, ticket, duty: selector, action: dutyEntry.action },
+            recorded?.conflicts?.length ? { observePr } : {});
         }
       } else {
         requireFact(!opts.duty && (owner && opts.parent || !owner && protection.status === 'legacy'),
@@ -657,6 +679,8 @@ async function main(argv) {
         }
         if (!prior) {
           requireFact(opts.stage === 'merge' && live.head.sha === initial && head() === initial, 'the repair has no verified merge reservation');
+          // @invariant: Nothing is reserved until origin still confirms the pinned base.
+          requireFact(remoteOid(repo, branchBase, env) === expectedBase, 'the remote base moved before repair');
           const result = controller.reserveEffect(owner || scope, { intentId: selector, target, action: 'base-repair',
             head: initial, base: expectedBase, details: { ticket, repo: slug, common: repo.common, worktree, branch, pr, base: branchBase, parent: opts.parent || null } });
           requireFact(result.created, 'the repair was reserved by another invocation');
@@ -826,6 +850,13 @@ async function main(argv) {
     settler.settleEffect(session, selector);
   }
 
+  function writableRepair() {
+    if (!owner) return true;
+    const epic = controller.readEpic(scope);
+    return epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
+      || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+  }
+
   async function protectedRepair(run) {
     receipt = readReceipt();
     requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
@@ -847,7 +878,7 @@ async function main(argv) {
     }
     if (opts.stage === 'pre-pr-reconcile') {
       authority();
-      await retireStaleAutoMerge(run, () => authority());
+      await retireStaleAutoMerge(run, () => authority(), writableRepair());
       clean();
       const actual = head();
       if (actual === initial && !ancestor(expectedBase, actual)) {
@@ -866,10 +897,8 @@ async function main(argv) {
       requireFact(liveHead === initial || receipt?.push_started && liveHead === receipt.result,
         'the live head is outside the reserved repair');
       authority({ remoteHead: liveHead });
-      const epic = owner && controller.readEpic(scope);
-      const writable = !owner || epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
-        || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
-      await retireStaleAutoMerge(run, () => authority({ remoteHead: liveHead }));
+      const writable = writableRepair();
+      await retireStaleAutoMerge(run, () => authority({ remoteHead: liveHead }), writable);
       if (opts.stage === 'reconcile' && !receipt?.result && actual === initial
           && (!receipt || !ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
         clean();

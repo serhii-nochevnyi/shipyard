@@ -441,6 +441,19 @@ test('stale-auto-merge: a reserved repair is not refused for a leftover ref at m
   assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branch), head);
 });
 
+test('stale-auto-merge: a settled claim leaves the leftover ref in place and is not refused for it', t => {
+  const f = linkedRepair(t);
+  for (const stage of ['merge', 'publish']) {
+    const done = f.run(f.id, f.a, f.refs.a, [], {}, stage);
+    assert.equal(done.status, 0, done.stderr);
+  }
+  const tree = f.git(f.a, 'rev-parse', 'HEAD^{tree}');
+  f.git(f.a, 'update-ref', 'AUTO_MERGE', tree);
+  const settled = f.run(f.id, f.a, f.refs.a, [], {}, 'reconcile');
+  assert.equal(settled.status, 0, settled.stderr);
+  assert.equal(f.git(f.a, 'rev-parse', '--verify', 'AUTO_MERGE'), tree);
+});
+
 test('dirty tracked start refuses before merge', () => {
   const f = squashFixture();
   try { f.write('dirty\n'); const r = f.run(); assert.notEqual(r.status, 0); assert.match(r.stderr, /uncommitted/);
@@ -496,7 +509,7 @@ function publishFixtureBoard(graph, state, observation, store) {
   assert.equal(store.compareAndSetPublicationHead(null, wait.publicationHead(graph)), true);
 }
 
-function linkedRepair(t, { conflict = false, hosted = false } = {}) {
+function linkedRepair(t, { conflict = false, hosted = false, ownedB = false } = {}) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-linked-repair-')));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project');
@@ -533,6 +546,11 @@ function linkedRepair(t, { conflict = false, hosted = false } = {}) {
   git(a, 'add', '.');
   git(a, 'commit', '-qm', 'ticket change');
   const initial = git(a, 'rev-parse', 'HEAD');
+  if (ownedB) {
+    fs.writeFileSync(path.join(b, 'owned.txt'), 'ticket B version\n');
+    git(b, 'commit', '-qam', 'ticket B change');
+  }
+  const initialB = git(b, 'rev-parse', 'HEAD');
   git(root, 'push', 'origin', refs.a, refs.b, refs.branch, refs.branchB);
   git(temp, 'clone', '-q', '-b', refs.a, origin, remoteWriter);
   git(remoteWriter, 'config', 'user.name', 'Remote');
@@ -568,7 +586,7 @@ function linkedRepair(t, { conflict = false, hosted = false } = {}) {
   const declarations = { [id]: { phase: 55, branch: refs.branch, epic: refs.a, files: ['owned.txt'] },
     [idB]: { phase: 56, branch: refs.branchB, epic: refs.b, files: ['owned.txt'] } };
   fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: declarations }));
-  const prs = [[id, 14, refs.branch, initial, refs.a, advancedA], [idB, 15, refs.branchB, seed, refs.b, advancedB]]
+  const prs = [[id, 14, refs.branch, initial, refs.a, advancedA], [idB, 15, refs.branchB, initialB, refs.b, advancedB]]
     .map(([ticket, number, branch, head, base, baseOid]) => ({ number, state: 'open', draft: false,
       title: ticket + ': Repair', body: 'Ticket: ' + ticket, html_url: `https://github.com/${slug}/pull/${number}`,
       head: { ref: branch, sha: head, repo: { full_name: slug } }, base: { ref: base, sha: baseOid, repo: { full_name: slug } },
@@ -643,7 +661,7 @@ process.exitCode = result.status ?? 1;
   const run = (ticket, checkout, base, extra = [], input = {}, stage = 'merge') => require('node:child_process').spawnSync(process.execPath,
     [script, ticket, '--worktree', checkout, '--base', base, '--graph', graph, '--stage', stage, '--json', ...extra],
     { cwd: checkout, env: { ...env, ...input }, encoding: 'utf8', timeout: 60000 });
-  return { root, origin, a, b, git, graph, refs, seed, initial, advancedA, advancedB, bundle, bundleOid, fetchHead, trace,
+  return { root, origin, a, b, git, graph, refs, seed, initial, initialB, advancedA, advancedB, bundle, bundleOid, fetchHead, trace,
     id, idB, protectedOwner, run, gitBin, temp, slug, bin, env, advance, report };
 }
 
@@ -686,6 +704,59 @@ test('remote-tip: a reported base outside the remote tip history is refused befo
   assert.match(refused.stderr, /reported base is not in the history of the remote base tip/);
   assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.a), f.seed);
+});
+
+test('remote-tip: an unreadable remote tip reserves nothing, so the next run repairs', t => {
+  const f = linkedRepair(t);
+  const tip = f.advance(f.refs.a, 'base-newer.txt');
+  const failed = path.join(f.temp, 'ls-remote-failed');
+  fs.writeFileSync(path.join(f.bin, 'git'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('ls-remote') && !fs.existsSync(${JSON.stringify(failed)})) {
+  fs.writeFileSync(${JSON.stringify(failed)}, 'once');
+  process.stderr.write('injected timeout');
+  process.exit(128);
+}
+const result = require('node:child_process').spawnSync(${JSON.stringify(f.gitBin)}, args, { stdio: 'inherit' });
+process.exitCode = result.status ?? 1;
+`, { mode: 0o755 });
+  const refused = f.run(f.id, f.a, f.refs.a);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /remote base moved before repair/);
+  assert.equal(f.git(f.a, 'rev-parse', 'HEAD'), f.initial);
+  const retried = f.run(f.id, f.a, f.refs.a);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.equal(f.git(f.a, 'show', '-s', '--format=%P', 'HEAD'), `${f.initial} ${tip}`);
+});
+
+test('remote-tip: a shallow clone asks the compare call before refusing a trailing base', t => {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'base-shallow-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const origin = path.join(temp, 'origin'), shallow = path.join(temp, 'shallow'), bin = path.join(temp, 'bin');
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync('git', ['init', '-q', '-b', 'main', origin]);
+  for (const [key, value] of Object.entries({ 'user.name': 'Test', 'user.email': 'test@example.test',
+    'commit.gpgsign': 'false', 'tag.gpgsign': 'false' })) git(origin, 'config', key, value);
+  const commit = name => { git(origin, 'commit', '-q', '--allow-empty', '-m', name); return git(origin, 'rev-parse', 'HEAD'); };
+  const old = commit('old');
+  git(origin, 'tag', 'old');
+  commit('middle');
+  const tip = commit('tip');
+  execFileSync('git', ['clone', '-q', '--depth=1', 'file://' + origin, shallow], { stdio: 'ignore' });
+  git(shallow, 'fetch', '-q', '--depth=1', 'origin', 'refs/tags/old');
+  assert.throws(() => git(shallow, 'merge-base', '--is-ancestor', old, tip), error => error.status === 1);
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+if (process.argv.slice(2).join(' ') !== 'api repos/acme/demo/compare/${old}...${tip}') process.exit(1);
+console.log(JSON.stringify({ status: 'ahead', merge_base_commit: { sha: '${old}' } }));
+`, { mode: 0o755 });
+  const probe = slug => execFileSync(process.execPath, ['-e',
+    'console.log(require(process.argv[1]).includesBase(...process.argv.slice(2)))', script, shallow, slug, tip, old],
+  { encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH } }).trim();
+  assert.equal(probe('acme/demo'), 'true');
+  assert.equal(probe('acme/other'), 'false');
 });
 
 for (const configured of ['local', 'command']) test(`protected repair isolates direct Git effects with ${configured}-scope settings`, t => {
@@ -745,7 +816,7 @@ function asRepairHost(f, run) {
   } finally { os.userInfo = original; }
 }
 
-function memberDuty(f) {
+function memberDuty(f, status = 'native') {
   const { bindEffectTarget, createRunController } = require(path.join(path.dirname(script), 'run-controller.cjs'));
   const epoch = f.protectedOwner.epoch;
   const selector = 'duty-00000000-0000-0000-0000-000000000003';
@@ -756,13 +827,13 @@ function memberDuty(f) {
   asRepairHost(f, () => {
     const { controller, owner } = attached();
     const target = bindEffectTarget({ worktree: f.b, ticket: f.idB, branch: f.refs.branchB, managedWorktree: f.b, pr: 15 });
-    const { claim } = controller.reserveEffect(owner, { intentId: selector, target, action: 'ci-fix', head: f.seed, base: f.refs.b });
+    const { claim } = controller.reserveEffect(owner, { intentId: selector, target, action: 'ci-fix', head: f.initialB, base: f.refs.b });
     assert.equal(controller.linkEffect(owner, selector).granted, true);
     controller.updateEpic(owner, checkpoint => {
       checkpoint.recovery.admission = { attempts: { [selector]: {
-        attempt: selector, status: 'native', kind: 'duty', epoch, action: 'ci-fix', ticket: f.idB,
+        attempt: selector, status, kind: 'duty', epoch, action: 'ci-fix', ticket: f.idB,
         fingerprint: claim.fingerprint, worktree: f.b,
-        member: { repository: claim.resources[0].repository, slug: f.slug, head: f.refs.branchB, pr: 15, head_oid: f.seed,
+        member: { repository: claim.resources[0].repository, slug: f.slug, head: f.refs.branchB, pr: 15, head_oid: f.initialB,
           base: f.refs.b, base_oid: f.advancedB, common: f.protectedOwner.repository, ticket: f.idB },
       } } };
     });
@@ -863,6 +934,46 @@ test('base-pin: the duty journal refuses a live base outside the settled base hi
   assert.equal(journaled(f.graph).length, 0);
 });
 
+test('base-pin: the duty journal refuses a live base older than the duty was issued for', t => {
+  const { f, stage, journal } = trailingDutyMerge(t);
+  stage('publish');
+  f.report(f.refs.b, f.seed);
+  const rewound = journal();
+  assert.notEqual(rewound.status, 0);
+  assert.match(rewound.stderr, /does not authorize this exact target/);
+  assert.equal(journaled(f.graph).length, 0);
+});
+
+test('base-pin: a conflicted duty repair resumes after the report catches up', t => {
+  const f = linkedRepair(t, { hosted: true, ownedB: true });
+  const duty = memberDuty(f, 'registered');
+  memberBase(f);
+  const tip = f.advance(f.refs.b, 'owned.txt');
+  // @contract: stands in for the admission publication; only verifyDuty's member base comparison is modelled.
+  const preload = path.join(f.temp, 'verify-duty.cjs');
+  fs.writeFileSync(preload, `if (!String(process.argv[1]).endsWith('base-merge.cjs')) return;
+const file = require.resolve(${JSON.stringify(path.join(path.dirname(script), 'epic-admission.cjs'))});
+const real = require(file);
+require.cache[file].exports = { ...real, verifyDuty(input, options = {}) {
+  const read = options.observePr || (() => JSON.parse(require('node:child_process').execFileSync('gh',
+    ['pr', 'view', '15', '--repo', ${JSON.stringify(f.slug)}], { encoding: 'utf8' })));
+  if (read(${JSON.stringify(f.slug)}, 15, input.graphDir).baseRefOid !== ${JSON.stringify(f.advancedB)}) {
+    throw new Error('GUARD_CHANGED: the duty PR moved after reservation');
+  }
+} };
+`);
+  const env = { ...duty.env, NODE_OPTIONS: `${f.env.NODE_OPTIONS} --require=${preload}` };
+  const conflicted = f.run(f.idB, f.b, f.refs.b, ['--duty', duty.selector, '--expect-pr', '15',
+    '--expect-head', f.initialB, '--expect-base-oid', f.advancedB], env);
+  assert.equal(conflicted.status, 1, conflicted.stderr);
+  assert.deepEqual(JSON.parse(conflicted.stdout).unresolved, ['owned.txt']);
+  f.report(f.refs.b, tip);
+  fs.writeFileSync(path.join(f.b, 'owned.txt'), 'resolved\n');
+  const resumed = f.run(f.idB, f.b, f.refs.b, ['--duty', duty.selector], env);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(f.git(f.b, 'show', '-s', '--format=%P', 'HEAD'), `${f.initialB} ${tip}`);
+});
+
 test('base-pin: the effect journal refuses a live base outside the settled base history', t => {
   const f = linkedRepair(t);
   f.advance(f.refs.a, 'base-newer.txt');
@@ -871,6 +982,36 @@ test('base-pin: the effect journal refuses a live base outside the settled base 
   const published = f.run(f.id, f.a, f.refs.a, [], {}, 'publish');
   assert.equal(published.status, 0, published.stderr);
   f.report(f.refs.a, f.bundleOid);
+  const refused = journalBaseMerge(f, { ticket: f.id, pr: 14, base: f.refs.a, head: JSON.parse(merged.stdout).head,
+    checkout: f.a, flag: '--effect', selector: JSON.parse(published.stdout).effect });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /does not establish a completed push/);
+  assert.equal(journaled(f.graph).length, 0);
+});
+
+test('base-pin: the duty journal refuses a rewound base branch and accepts one that moved forward', t => {
+  const { f, tip, stage, journal } = trailingDutyMerge(t);
+  stage('publish');
+  f.git(f.origin, 'update-ref', 'refs/heads/' + f.refs.b, f.advancedB);
+  const rewound = journal();
+  assert.notEqual(rewound.status, 0);
+  assert.match(rewound.stderr, /requires the authenticated completed push/);
+  assert.equal(journaled(f.graph).length, 0);
+  f.git(f.origin, 'update-ref', 'refs/heads/' + f.refs.b, tip);
+  f.advance(f.refs.b, 'base-later.txt');
+  const logged = journal();
+  assert.equal(logged.status, 0, logged.stderr);
+  assert.equal(journaled(f.graph).length, 1);
+});
+
+test('base-pin: the effect journal refuses a rewound base branch', t => {
+  const f = linkedRepair(t);
+  f.advance(f.refs.a, 'base-newer.txt');
+  const merged = f.run(f.id, f.a, f.refs.a);
+  assert.equal(merged.status, 0, merged.stderr);
+  const published = f.run(f.id, f.a, f.refs.a, [], {}, 'publish');
+  assert.equal(published.status, 0, published.stderr);
+  f.git(f.origin, 'update-ref', 'refs/heads/' + f.refs.a, f.advancedA);
   const refused = journalBaseMerge(f, { ticket: f.id, pr: 14, base: f.refs.a, head: JSON.parse(merged.stdout).head,
     checkout: f.a, flag: '--effect', selector: JSON.parse(published.stdout).effect });
   assert.notEqual(refused.status, 0);
