@@ -35,6 +35,13 @@ its installer, its tests and its documentation. The executor sandbox is not wide
 - **D-13** (refines D-05): the plans settle a never-dispatched repair claim also after a lost epic coordinator: restart accepts positive evidence that nothing was published, without operator-supplied receipts.
 - **D-14** (refines D-09): a cache folder that does not yet exist in a nested `node_modules` may stay unwritable; existing ones are writable. The limit is stated in the README.
 
+- **D-15** (narrows D-08, D-09, D-06): accepted limits, stated in the README and release notes: on Linux a protected `node_modules` symlink can be replaced while a command runs; a `node_modules` link leading outside the worktree gets no writable cache folder; 60-10 still holds publication when the parent branch moved between launch and sealing, or when publication is recovered from an earlier owner epoch.
+- **D-16**: the agent merges every ticket of this phase itself after review and fixes. Every checkpoint in the plans is `merge` (never `review`); the orchestrator records the operator pre-authorization.
+
+- **D-17** (narrows D-01, D-06): accepted limits, stated in the README and release notes: when a `.git` entry or a hooks directory inside the worktree is a symlink (or the hooks path passes through one), verification keeps the worktree read-only as in 1.5.0; a child that merged a newer epic commit, or whose parent was rewritten after the child was cut, may still hold publication on a conflict.
+
+- **D-18** (narrows D-08): a `.git` entry that already exists inside a re-allowed cache folder stays writable during verification; the limit is stated in the README.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: about 12 work tickets and one release ticket.

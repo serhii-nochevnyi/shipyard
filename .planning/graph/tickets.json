@@ -262,6 +262,15 @@
       "phaseDir": "59-sandbox-opt-in-and-unattended-delivery-defects",
       "jira": null
     },
+    "60": {
+      "branch": "epic/60-unattended-delivery-without-manual-repair",
+      "base": null,
+      "repos": [
+        null
+      ],
+      "phaseDir": "60-unattended-delivery-without-manual-repair",
+      "jira": null
+    },
     "33-reduce-orchestration-context-and-transfer-sessions-safely": {
       "branch": "epic/33-reduce-orchestration-context-and-transfer-sessions-safely",
       "base": null,
@@ -3041,7 +3050,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-30-04-require-an-explicit-operator-choice-before-cloning",
+      "branch": "ticket/T-30-04-require-an-explicit-operator-choice-befo",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-03",
       "pr_base": "ticket/T-30-03-discover-repository-checkouts-by-declare",
@@ -3077,10 +3086,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-30-05-validate-repository-destinations-with-existing-nesting-rule",
+      "branch": "ticket/T-30-05-validate-repository-destinations-with-th",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-04",
-      "pr_base": "ticket/T-30-04-require-an-explicit-operator-choice-before-cloning",
+      "pr_base": "ticket/T-30-04-require-an-explicit-operator-choice-befo",
       "jira": null
     },
     "T-30-06": {
@@ -3111,10 +3120,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-30-06-mirror-project-origin-protocol-for-repository-clones",
+      "branch": "ticket/T-30-06-mirror-the-project-origin-protocol-for-r",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-05",
-      "pr_base": "ticket/T-30-05-validate-repository-destinations-with-existing-nesting-rule",
+      "pr_base": "ticket/T-30-05-validate-repository-destinations-with-th",
       "jira": null
     },
     "T-30-07": {
@@ -3149,7 +3158,7 @@
       "branch": "ticket/T-30-07-use-a-full-clone-with-all-refs-required",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-06",
-      "pr_base": "ticket/T-30-06-mirror-project-origin-protocol-for-repository-clones",
+      "pr_base": "ticket/T-30-06-mirror-the-project-origin-protocol-for-r",
       "jira": null
     },
     "T-30-08": {
@@ -3182,7 +3191,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-30-08-adopt-matching-checkouts-and-refuse-to-clobber",
+      "branch": "ticket/T-30-08-adopt-matching-checkouts-and-refuse-to-c",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-07",
       "pr_base": "ticket/T-30-07-use-a-full-clone-with-all-refs-required",
@@ -3219,10 +3228,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-30-09-persist-resolved-checkouts-and-park-unreachable",
+      "branch": "ticket/T-30-09-persist-resolved-checkouts-and-park-unre",
       "epic": "epic/30-a-ticket-you-cannot-reach-is-not-deliverable",
       "primary_parent": "T-30-08",
-      "pr_base": "ticket/T-30-08-adopt-matching-checkouts-and-refuse-to-clobber",
+      "pr_base": "ticket/T-30-08-adopt-matching-checkouts-and-refuse-to-c",
       "jira": null
     },
     "T-30-10": {
@@ -3498,7 +3507,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-31-07-read-tracker-eligibility-at-cold-start",
+      "branch": "ticket/T-31-07-read-tracker-eligibility-at-cold-start-a",
       "epic": "epic/31-not-every-ticket-is-available-work",
       "primary_parent": "T-31-06",
       "pr_base": "ticket/T-31-06-journal-direct-ticket-overrides",
@@ -3793,7 +3802,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-32-07-join-transcripts-to-dispatches",
+      "branch": "ticket/T-32-07-join-transcript-usage-to-dispatches-with",
       "epic": "epic/32-measure-usage-and-make-the-backlog-actionable",
       "primary_parent": "T-32-05",
       "pr_base": "ticket/T-32-05-wire-batched-dispatch-lifecycle-into-the",
@@ -4182,7 +4191,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-34-01-review-progress-and-resource-budgets",
+      "branch": "ticket/T-34-01-make-review-progress-and-resource-budget",
       "epic": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
       "primary_parent": null,
       "pr_base": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
@@ -4215,10 +4224,10 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-34-02-runtime-capability-evidence",
+      "branch": "ticket/T-34-02-require-runtime-capability-evidence-for",
       "epic": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
       "primary_parent": "T-34-01",
-      "pr_base": "ticket/T-34-01-review-progress-and-resource-budgets",
+      "pr_base": "ticket/T-34-01-make-review-progress-and-resource-budget",
       "jira": null
     },
     "T-34-03": {
@@ -4244,7 +4253,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-34-03-merge-verdict-carry",
+      "branch": "ticket/T-34-03-strengthen-manual-merge-verdict-carry",
       "epic": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
       "primary_parent": null,
       "pr_base": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
@@ -4286,10 +4295,10 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-34-04-shared-capacity-and-dispatch-boundary",
+      "branch": "ticket/T-34-04-admit-distinct-agents-through-shared-acc",
       "epic": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
       "primary_parent": "T-34-02",
-      "pr_base": "ticket/T-34-02-runtime-capability-evidence",
+      "pr_base": "ticket/T-34-02-require-runtime-capability-evidence-for",
       "jira": null
     },
     "T-34-05": {
@@ -4332,7 +4341,7 @@
       "branch": "ticket/T-34-05-publish-versioned-optimization-evidence",
       "epic": "epic/34-improve-convergence-and-tune-from-measured-outcomes",
       "primary_parent": "T-34-04",
-      "pr_base": "ticket/T-34-04-shared-capacity-and-dispatch-boundary",
+      "pr_base": "ticket/T-34-04-admit-distinct-agents-through-shared-acc",
       "jira": null
     },
     "T-35-01": {
@@ -4932,7 +4941,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-36-04-generate-and-validate-the-complete-codex",
+      "branch": "ticket/T-36-04-generate-and-validate-the-codex-bundle-w",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-03",
       "pr_base": "ticket/T-36-03-strict-codex-adapter-and-named-model-pal",
@@ -4973,7 +4982,7 @@
       "branch": "ticket/T-36-05-claude-adapter-and-explicit-workflow-lau",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-04",
-      "pr_base": "ticket/T-36-04-generate-and-validate-the-complete-codex",
+      "pr_base": "ticket/T-36-04-generate-and-validate-the-codex-bundle-w",
       "jira": null
     },
     "T-36-06": {
@@ -5224,7 +5233,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-36-07-enforce-the-boundary-across-shipyard-delivery-launches",
+      "branch": "ticket/T-36-07-enforce-the-boundary-across-shipyard-del",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-06",
       "pr_base": "ticket/T-36-06-route-gsd-decomposition-through-the-mand",
@@ -5262,7 +5271,7 @@
       "branch": "ticket/T-36-08-application-receipts-and-dispatch-record",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-07",
-      "pr_base": "ticket/T-36-07-enforce-the-boundary-across-shipyard-delivery-launches",
+      "pr_base": "ticket/T-36-07-enforce-the-boundary-across-shipyard-del",
       "jira": null
     },
     "T-36-09": {
@@ -5294,7 +5303,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-36-09-policy-aware-telemetry-and-reconciliation-reporting",
+      "branch": "ticket/T-36-09-policy-aware-telemetry-and-reconciliatio",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-08",
       "pr_base": "ticket/T-36-08-application-receipts-and-dispatch-record",
@@ -5330,10 +5339,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-bypass-suite",
+      "branch": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-by",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-09",
-      "pr_base": "ticket/T-36-09-policy-aware-telemetry-and-reconciliation-reporting",
+      "pr_base": "ticket/T-36-09-policy-aware-telemetry-and-reconciliatio",
       "jira": null
     },
     "T-36-11": {
@@ -5365,10 +5374,10 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": true,
-      "branch": "ticket/T-36-11-cross-runtime-generated-install-smoke-verification",
+      "branch": "ticket/T-36-11-cross-runtime-generated-install-smoke-ve",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-10",
-      "pr_base": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-bypass-suite",
+      "pr_base": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-by",
       "jira": null
     },
     "T-36-12": {
@@ -5410,7 +5419,7 @@
       "branch": "ticket/T-36-12-supersede-obsolete-ladder-documentation",
       "epic": "epic/36-enforce-the-runtime-model-ladder",
       "primary_parent": "T-36-10",
-      "pr_base": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-bypass-suite",
+      "pr_base": "ticket/T-36-10-exhaustive-signal-matrix-and-negative-by",
       "jira": null
     },
     "T-37-01": {
@@ -5510,7 +5519,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-37-03-connect-claude-to-scoped-runtime-controller",
+      "branch": "ticket/T-37-03-connect-claude-code-to-the-scoped-runtim",
       "epic": "epic/37-autonomous-dual-runtime-control-plane",
       "primary_parent": "T-37-02",
       "pr_base": "ticket/T-37-02-persist-controller-leases-and-autonomous",
@@ -5546,7 +5555,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-37-04-connect-codex-to-scoped-runtime-controller",
+      "branch": "ticket/T-37-04-connect-codex-to-the-scoped-runtime-cont",
       "epic": "epic/37-autonomous-dual-runtime-control-plane",
       "primary_parent": "T-37-02",
       "pr_base": "ticket/T-37-02-persist-controller-leases-and-autonomous",
@@ -5582,7 +5591,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-37-05-prove-graph-reachability-before-autonomous-run",
+      "branch": "ticket/T-37-05-prove-graph-reachability-before-autonomo",
       "epic": "epic/37-autonomous-dual-runtime-control-plane",
       "primary_parent": "T-37-02",
       "pr_base": "ticket/T-37-02-persist-controller-leases-and-autonomous",
@@ -5621,7 +5630,7 @@
       "branch": "ticket/T-37-06-make-stop-and-wait-decisions-run-scoped",
       "epic": "epic/37-autonomous-dual-runtime-control-plane",
       "primary_parent": "T-37-05",
-      "pr_base": "ticket/T-37-05-prove-graph-reachability-before-autonomous-run",
+      "pr_base": "ticket/T-37-05-prove-graph-reachability-before-autonomo",
       "jira": null
     },
     "T-37-07": {
@@ -5661,7 +5670,7 @@
       "branch": "ticket/T-37-07-join-runtime-receipts-with-usage-and-out",
       "epic": "epic/37-autonomous-dual-runtime-control-plane",
       "primary_parent": "T-37-03",
-      "pr_base": "ticket/T-37-03-connect-claude-to-scoped-runtime-controller",
+      "pr_base": "ticket/T-37-03-connect-claude-code-to-the-scoped-runtim",
       "jira": null
     },
     "T-37-08": {
@@ -5913,7 +5922,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-38-04-connect-codex-launches-to-delivery",
+      "branch": "ticket/T-38-04-connect-codex-delivery-and-typed-gsd-dec",
       "epic": "epic/38-runtime-model-ladder-recovery",
       "primary_parent": "T-38-03",
       "pr_base": "ticket/T-38-03-connect-claude-delivery-and-investigatio",
@@ -5984,7 +5993,7 @@
       "branch": "ticket/T-38-07-connect-claude-judgement-roles-through-t",
       "epic": "epic/38-runtime-model-ladder-recovery",
       "primary_parent": "T-38-04",
-      "pr_base": "ticket/T-38-04-connect-codex-launches-to-delivery",
+      "pr_base": "ticket/T-38-04-connect-codex-delivery-and-typed-gsd-dec",
       "jira": null
     },
     "T-38-08": {
@@ -6081,7 +6090,7 @@
       "human_checkpoint": true,
       "checkpoint": "merge",
       "preauthorized": false,
-      "branch": "ticket/T-38-05-route-independent-runtime-rollouts",
+      "branch": "ticket/T-38-05-route-delivery-through-independent-runti",
       "epic": "epic/38-runtime-model-ladder-recovery",
       "primary_parent": "T-38-08",
       "pr_base": "ticket/T-38-08-connect-claude-sentinel-through-authenti",
@@ -6939,7 +6948,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-41-04-resume-authenticated-completed-execution",
+      "branch": "ticket/T-41-04-accept-asynchronous-native-child-complet",
       "epic": "epic/41-reduce-pipeline-subscription-overhead",
       "primary_parent": null,
       "pr_base": "epic/41-reduce-pipeline-subscription-overhead",
@@ -11531,7 +11540,7 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-04-effective-review-limit-from-valid-records",
+      "branch": "ticket/T-54-04-effective-review-limit-from-valid-record",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-03",
       "pr_base": "ticket/T-54-03-private-extension-record-store-beside-th",
@@ -11570,10 +11579,10 @@
       "human_checkpoint": true,
       "checkpoint": "review",
       "preauthorized": false,
-      "branch": "ticket/T-54-05-absolute-ceiling-in-normalization-seal-and-replay",
+      "branch": "ticket/T-54-05-absolute-ceiling-of-5-in-result-normaliz",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-04",
-      "pr_base": "ticket/T-54-04-effective-review-limit-from-valid-records",
+      "pr_base": "ticket/T-54-04-effective-review-limit-from-valid-record",
       "jira": null
     },
     "T-54-06": {
@@ -11604,10 +11613,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-06-extended-round-is-delta-only-with-a-head-record",
+      "branch": "ticket/T-54-06-extended-round-is-delta-only-and-needs-a",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-05",
-      "pr_base": "ticket/T-54-05-absolute-ceiling-in-normalization-seal-and-replay",
+      "pr_base": "ticket/T-54-05-absolute-ceiling-of-5-in-result-normaliz",
       "jira": null
     },
     "T-54-07": {
@@ -11641,10 +11650,10 @@
       "human_checkpoint": true,
       "checkpoint": "review",
       "preauthorized": false,
-      "branch": "ticket/T-54-07-the-extend-command-and-role-child-refusal",
+      "branch": "ticket/T-54-07-the-extend-command-and-the-refusal-of-a",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-06",
-      "pr_base": "ticket/T-54-06-extended-round-is-delta-only-with-a-head-record",
+      "pr_base": "ticket/T-54-06-extended-round-is-delta-only-and-needs-a",
       "jira": null
     },
     "T-54-08": {
@@ -11677,10 +11686,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-08-sealed-review-extension-field",
+      "branch": "ticket/T-54-08-a-sealed-review-extension-field-packet-n",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-06",
-      "pr_base": "ticket/T-54-06-extended-round-is-delta-only-with-a-head-record",
+      "pr_base": "ticket/T-54-06-extended-round-is-delta-only-and-needs-a",
       "jira": null
     },
     "T-54-09": {
@@ -11714,10 +11723,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-09-hosts-pass-the-host-authored-extension",
+      "branch": "ticket/T-54-09-both-hosts-pass-the-host-authored-extens",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-08",
-      "pr_base": "ticket/T-54-08-sealed-review-extension-field",
+      "pr_base": "ticket/T-54-08-a-sealed-review-extension-field-packet-n",
       "jira": null
     },
     "T-54-10": {
@@ -11749,10 +11758,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-10-extended-round-line-in-status-and-comment",
+      "branch": "ticket/T-54-10-the-extended-round-line-in-the-code-revi",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-07",
-      "pr_base": "ticket/T-54-07-the-extend-command-and-role-child-refusal",
+      "pr_base": "ticket/T-54-07-the-extend-command-and-the-refusal-of-a",
       "jira": null
     },
     "T-54-11": {
@@ -11786,10 +11795,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-11-named-refusal-hints",
+      "branch": "ticket/T-54-11-named-refusal-hints-for-the-round-limit",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-10",
-      "pr_base": "ticket/T-54-10-extended-round-line-in-status-and-comment",
+      "pr_base": "ticket/T-54-10-the-extended-round-line-in-the-code-revi",
       "jira": null
     },
     "T-54-12": {
@@ -11825,10 +11834,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-12-report-wording-project-wide",
+      "branch": "ticket/T-54-12-every-text-that-offers-report-says-it-is",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-11",
-      "pr_base": "ticket/T-54-11-named-refusal-hints",
+      "pr_base": "ticket/T-54-11-named-refusal-hints-for-the-round-limit",
       "jira": null
     },
     "T-54-13": {
@@ -11858,10 +11867,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-13-reviewer-reference-rounds-1-to-5",
+      "branch": "ticket/T-54-13-reviewer-reference-states-rounds-1-to-5",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-09",
-      "pr_base": "ticket/T-54-09-hosts-pass-the-host-authored-extension",
+      "pr_base": "ticket/T-54-09-both-hosts-pass-the-host-authored-extens",
       "jira": null
     },
     "T-54-14": {
@@ -11890,10 +11899,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-14-r11-end-to-end",
+      "branch": "ticket/T-54-14-r-11-end-to-end-refusal-without-a-record",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-12",
-      "pr_base": "ticket/T-54-12-report-wording-project-wide",
+      "pr_base": "ticket/T-54-12-every-text-that-offers-report-says-it-is",
       "jira": null
     },
     "T-54-15": {
@@ -11953,10 +11962,10 @@
       "human_checkpoint": false,
       "checkpoint": null,
       "preauthorized": false,
-      "branch": "ticket/T-54-15-bump-1-0-0-rc-5",
+      "branch": "ticket/T-54-15-bump-the-version-to-1-0-0-rc-5-in-the-si",
       "epic": "epic/54-let-an-operator-grant-one-more-code-review-round",
       "primary_parent": "T-54-14",
-      "pr_base": "ticket/T-54-14-r11-end-to-end",
+      "pr_base": "ticket/T-54-14-r-11-end-to-end-refusal-without-a-record",
       "jira": null
     },
     "T-58-01": {
@@ -14475,7 +14484,7 @@
       "cross_phase_deps": [],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": true,
+      "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/state-sync.cjs",
         "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
@@ -14514,7 +14523,7 @@
       "cross_phase_deps": [],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": true,
+      "missing_paths": false,
       "files": [
         "plugins/delivery-pipeline/scripts/role-artifact.cjs",
         "plugins/delivery-pipeline/scripts/claude-role-host.cjs",
@@ -14891,7 +14900,7 @@
       "cross_phase_deps": [],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": true,
+      "missing_paths": false,
       "files": [
         "docs/audits/phase59/acceptance.md"
       ],
@@ -14969,6 +14978,590 @@
       "epic": "epic/59-sandbox-opt-in-and-unattended-delivery-defects",
       "primary_parent": "T-59-13",
       "pr_base": "ticket/T-59-13-give-the-repair-executor-a-labelled-exce",
+      "jira": null
+    },
+    "T-60-01": {
+      "title": "repair from the remote base tip and clear a stale auto-merge ref",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-01-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 1,
+      "declared_depends_on": [],
+      "depends_on": [],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/delivery-pipeline/scripts/log-event.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/log-event.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/base-merge.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-01-repair-from-the-remote-base-tip-and-clea",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": null,
+      "pr_base": "epic/60-unattended-delivery-without-manual-repair",
+      "jira": null
+    },
+    "T-60-02": {
+      "title": "settle a base repair claim that published nothing",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-02-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 2,
+      "declared_depends_on": [
+        "T-60-01"
+      ],
+      "depends_on": [
+        "T-60-01"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/base-merge.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-02-settle-a-base-repair-claim-that-publishe",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-01",
+      "pr_base": "ticket/T-60-01-repair-from-the-remote-base-tip-and-clea",
+      "jira": null
+    },
+    "T-60-03": {
+      "title": "let a run owner recover its own expired lease after verification",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-03-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 3,
+      "declared_depends_on": [
+        "T-60-02"
+      ],
+      "depends_on": [
+        "T-60-02"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/run-controller.cjs",
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/run-controller.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/run-controller.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-03-let-a-run-owner-recover-its-own-expired",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-02",
+      "pr_base": "ticket/T-60-02-settle-a-base-repair-claim-that-publishe",
+      "jira": null
+    },
+    "T-60-04": {
+      "title": "raise the verification time limit to one hour",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-04-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 4,
+      "declared_depends_on": [
+        "T-60-03"
+      ],
+      "depends_on": [
+        "T-60-03"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        ".planning/config.json",
+        "tests/unit/host-verification.test.cjs",
+        "tests/unit/claude-delivery-host.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-04-raise-the-verification-time-limit-to-one",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-03",
+      "pr_base": "ticket/T-60-03-let-a-run-owner-recover-its-own-expired",
+      "jira": null
+    },
+    "T-60-05": {
+      "title": "add a writable worktree with protected paths to the verification sandbox",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-05-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 5,
+      "declared_depends_on": [
+        "T-60-04"
+      ],
+      "depends_on": [
+        "T-60-04"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/command-runner.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-05-add-a-writable-worktree-with-protected-p",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-04",
+      "pr_base": "ticket/T-60-04-raise-the-verification-time-limit-to-one",
+      "jira": null
+    },
+    "T-60-06": {
+      "title": "let host verification write in the worktree around git data and dependencies",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-06-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 6,
+      "declared_depends_on": [
+        "T-60-05"
+      ],
+      "depends_on": [
+        "T-60-05"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/host-verification.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-06-let-host-verification-write-in-the-workt",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-05",
+      "pr_base": "ticket/T-60-05-add-a-writable-worktree-with-protected-p",
+      "jira": null
+    },
+    "T-60-07": {
+      "title": "give the legacy codex verifier the same write policy and pin the verifier environment",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-07-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 7,
+      "declared_depends_on": [
+        "T-60-06"
+      ],
+      "depends_on": [
+        "T-60-06"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/host-verification.test.cjs",
+        "tests/unit/command-runner.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs",
+        "README.md"
+      ],
+      "risk": "medium",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-07-give-the-legacy-codex-verifier-the-same",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-06",
+      "pr_base": "ticket/T-60-06-let-host-verification-write-in-the-workt",
+      "jira": null
+    },
+    "T-60-08": {
+      "title": "tell claude executors which checks the host runs after them",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-08-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 8,
+      "declared_depends_on": [
+        "T-60-07"
+      ],
+      "depends_on": [
+        "T-60-07"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/delivery-pipeline/workflows/executors.mjs",
+        "plugins/delivery-pipeline/workflows/fix-round.mjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/workflows/executors.mjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/workflows/fix-round.mjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/claude-delivery-host.test.cjs",
+        "tests/unit/workflows-args.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-08-tell-claude-executors-which-checks-the-h",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-07",
+      "pr_base": "ticket/T-60-07-give-the-legacy-codex-verifier-the-same",
+      "jira": null
+    },
+    "T-60-09": {
+      "title": "tell codex executors that a sandbox limit is not a blocked result",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-09-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 9,
+      "declared_depends_on": [
+        "T-60-08"
+      ],
+      "depends_on": [
+        "T-60-08"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/phase47-host-assignment.test.cjs",
+        "tests/unit/codex-delivery-host.test.cjs"
+      ],
+      "risk": "low",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-09-tell-codex-executors-that-a-sandbox-limi",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-08",
+      "pr_base": "ticket/T-60-08-tell-claude-executors-which-checks-the-h",
+      "jira": null
+    },
+    "T-60-10": {
+      "title": "publish a child whose parent was squash merged",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-10-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 10,
+      "declared_depends_on": [
+        "T-60-09"
+      ],
+      "depends_on": [
+        "T-60-09"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/deliver-dispatch.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/deliver-dispatch.test.cjs",
+        "README.md"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-10-publish-a-child-whose-parent-was-squash",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-09",
+      "pr_base": "ticket/T-60-09-tell-codex-executors-that-a-sandbox-limi",
+      "jira": null
+    },
+    "T-60-11": {
+      "title": "keep finished requirements and merged plan records in the planning projection",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-11-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 11,
+      "declared_depends_on": [
+        "T-60-10"
+      ],
+      "depends_on": [
+        "T-60-10"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/gsd-sync.cjs",
+        "plugins/delivery-pipeline/scripts/sentinel-preflight.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/gsd-sync.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/sentinel-preflight.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/gsd-sync.test.cjs",
+        "tests/unit/gsd-sync-gate.test.cjs",
+        "tests/unit/sentinel-preflight.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-11-keep-finished-requirements-and-merged-pl",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-10",
+      "pr_base": "ticket/T-60-10-publish-a-child-whose-parent-was-squash",
+      "jira": null
+    },
+    "T-60-12": {
+      "title": "keep recorded branch names when the graph is validated again",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-12-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 12,
+      "declared_depends_on": [
+        "T-60-11"
+      ],
+      "depends_on": [
+        "T-60-11"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/validate-graph.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/validate-graph.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/validate-graph-epic-jira.test.cjs",
+        "tests/unit/gate2-inputs-contract.test.cjs",
+        "tests/unit/plan-delivery.test.cjs"
+      ],
+      "risk": "medium",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-12-keep-recorded-branch-names-when-the-grap",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-11",
+      "pr_base": "ticket/T-60-11-keep-finished-requirements-and-merged-pl",
+      "jira": null
+    },
+    "T-60-13": {
+      "title": "let the codex plugin list cover a cold profile",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-13-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 13,
+      "declared_depends_on": [
+        "T-60-12"
+      ],
+      "depends_on": [
+        "T-60-12"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "scripts/ensure-gsd-plugin.cjs",
+        "scripts/install-shipyard-marketplace.cjs",
+        "scripts/bootstrap-shipyard-plugin.cjs",
+        "scripts/package-shipyard-codex.cjs",
+        "plugins/shipyard/host/scripts/ensure-gsd-plugin.cjs",
+        "plugins/shipyard/host/scripts/bootstrap-shipyard-plugin.cjs",
+        "plugins/shipyard/hooks/hooks.json",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/marketplace-install.test.cjs",
+        "tests/unit/marketplace-installer.test.cjs"
+      ],
+      "risk": "low",
+      "type": "tdd",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-60-13-let-the-codex-plugin-list-cover-a-cold-p",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-12",
+      "pr_base": "ticket/T-60-12-keep-recorded-branch-names-when-the-grap",
+      "jira": null
+    },
+    "T-60-15": {
+      "title": "release abandoned repair claims from Sentinel, admission and restart",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-15-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 14,
+      "declared_depends_on": [
+        "T-60-02",
+        "T-60-13"
+      ],
+      "depends_on": [
+        "T-60-02",
+        "T-60-13"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": false,
+      "files": [
+        "plugins/delivery-pipeline/scripts/sentinel.cjs",
+        "plugins/delivery-pipeline/scripts/epic-admission.cjs",
+        "plugins/delivery-pipeline/scripts/epic-restart.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/sentinel.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/epic-admission.cjs",
+        "plugins/shipyard/host/plugins/delivery-pipeline/scripts/epic-restart.cjs",
+        "plugins/shipyard/package-build.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "tests/unit/sentinel.test.cjs",
+        "tests/unit/epic-restart.test.cjs"
+      ],
+      "risk": "high",
+      "type": "tdd",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-15-release-abandoned-repair-claims-from-sen",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-13",
+      "pr_base": "ticket/T-60-13-let-the-codex-plugin-list-cover-a-cold-p",
+      "jira": null
+    },
+    "T-60-14": {
+      "title": "release shipyard 1.6.0 with unattended delivery fixes",
+      "plan": ".planning/phases/60-unattended-delivery-without-manual-repair/60-14-PLAN.md",
+      "phase": "60",
+      "repo": null,
+      "wave": 15,
+      "declared_depends_on": [
+        "T-60-15"
+      ],
+      "depends_on": [
+        "T-60-15"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "capabilities/delivery-pipeline/capability.json",
+        "plugins/delivery-pipeline/.claude-plugin/plugin.json",
+        "plugins/shipyard/host/capabilities/delivery-pipeline/capability.json",
+        "plugins/shipyard/host/plugins/delivery-pipeline/.claude-plugin/plugin.json",
+        "plugins/shipyard/.codex-plugin/plugin.json",
+        "plugins/shipyard/package-build.json",
+        "docs/releases/v1.6.0.md"
+      ],
+      "risk": "medium",
+      "type": "execute",
+      "human_checkpoint": true,
+      "checkpoint": "merge",
+      "preauthorized": false,
+      "branch": "ticket/T-60-14-release-shipyard-1-6-0-with-unattended-d",
+      "epic": "epic/60-unattended-delivery-without-manual-repair",
+      "primary_parent": "T-60-15",
+      "pr_base": "ticket/T-60-15-release-abandoned-repair-claims-from-sen",
       "jira": null
     }
   }

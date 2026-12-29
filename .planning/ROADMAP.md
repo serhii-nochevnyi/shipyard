@@ -1049,7 +1049,7 @@ Plans:
 **Goal**: cache-class verification passes on the host, a sandbox limit does not end a ticket, and delivery needs no manual git, publish or planning-state repair.
 **Requirements**: REQ-270, REQ-271, REQ-272, REQ-273, REQ-274, REQ-275, REQ-276
 **Depends on**: none declared; base `main` at `64b036844` (v1.5.0)
-**Plans**: 14 plans
+**Plans**: 15 plans
 
 Plans:
 
@@ -1066,4 +1066,5 @@ Plans:
 - [ ] 60-11-PLAN.md — keep finished requirements and merged plan records in the planning projection
 - [ ] 60-12-PLAN.md — keep recorded branch names when the graph is validated again
 - [ ] 60-13-PLAN.md — let the codex plugin list cover a cold profile
+- [ ] 60-15-PLAN.md — release abandoned repair claims from Sentinel, admission and restart
 - [ ] 60-14-PLAN.md — release shipyard 1.6.0 with unattended delivery fixes
