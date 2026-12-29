@@ -1964,7 +1964,7 @@ const HOST_LIST = [
   { argv: ['node', 'host.cjs'], profile: 'host', timeout_ms: 600000 },
 ];
 
-async function executorLaunchPrompt(planText, ticketFields = {}) {
+async function executorLaunchPrompt(planText, ticketFields = {}, allowList = HOST_LIST_ALLOW) {
   const fixture = repairFixture();
   const runId = 'run-executor-host-list';
   const prompts = [];
@@ -1973,7 +1973,7 @@ async function executorLaunchPrompt(planText, ticketFields = {}) {
     fs.writeFileSync(fixture.planPath, planText);
     const host = createClaudeDeliveryHost({
       graphDir: fixture.graphDir, controller: owner(fixture.root, fixture.worktree, 'T-38-03', runId),
-      storageRoot: path.join(fixture.root, 'list-storage'), verificationAllowList: HOST_LIST_ALLOW,
+      storageRoot: path.join(fixture.root, 'list-storage'), verificationAllowList: allowList,
       runtimeHost: {
         ...fixture.runtimeHost,
         scope: { run_id: runId, ticket: 'T-38-03', worktree: fixture.worktree },
@@ -2002,6 +2002,37 @@ test('executor launch without a usable command list adds nothing and still launc
     assert.ok(!prompt.includes('HOST-VERIFICATION-COMMANDS'), prompt.slice(0, 500));
   }
 });
+
+test('executor launch adds nothing when the host would refuse one PLAN command', async () => {
+  const allowList = [...HOST_LIST_ALLOW, { argv: ['node', 'check.cjs'], profile: 'other' }];
+  const prompt = await executorLaunchPrompt(HOST_LIST_PLAN, {}, allowList);
+  assert.ok(!prompt.includes('HOST-VERIFICATION-COMMANDS'), prompt.slice(0, 500));
+});
+
+for (const exit of [0, 7]) {
+  test(`unchanged review repair resolves threads only after host verification (exit ${exit})`, async () => {
+    const actions = [];
+    const ran = [];
+    const run = (spec) => { ran.push(spec.argv.join(' ')); return { status: exit, stdout: '', stderr: '' }; };
+    const fixture = repairFixture({ needsReviewFix: true, status: 'fixed',
+      result: { review_dispositions: [{ thread_id: 'thread-1', action: 'reply-and-resolve', reply: 'No change needed.',
+        evidence: { command: 'node host.cjs', result: 'not run: host profile' } }] },
+      hostOptions: {
+        verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }, ...HOST_LIST_ALLOW],
+        hostVerificationRunner: { run },
+        fetchReviewFeedback: () => ({ pr: 303, threads: [{ id: 'thread-1', comments: ['claim'] }], current_reviews: [] }),
+        applyReviewActions(value) { actions.push(value); return { applied: true }; },
+      } });
+    try {
+      fs.writeFileSync(fixture.planPath, HOST_LIST_PLAN);
+      fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(HOST_LIST_PLAN).digest('hex');
+      const [result] = await fixture.host.run('fix-round', fixture.args);
+      assert.equal(result.status, exit ? 'verification_failed' : 'fixed', JSON.stringify(result));
+      assert.equal(actions.length, exit ? 0 : 1);
+      assert.deepEqual(ran, exit ? ['check.cjs'] : ['check.cjs', 'host.cjs']);
+    } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+  });
+}
 
 test('repair launch lists the admitted PLAN commands with their profiles', async () => {
   const fixture = repairFixture({ hostOptions: { verificationAllowList: HOST_LIST_ALLOW } });

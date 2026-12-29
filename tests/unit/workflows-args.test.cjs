@@ -1532,7 +1532,7 @@ const listBlock = (prompt) => JSON.parse(prompt.slice(prompt.indexOf(`${LIST_OPE
 const OLD_RETRY = 'if the checks still fail, return blocked with the reason';
 const OLD_STEP4 = "4. Run the ticket's Verification commands locally until GREEN.";
 const OLD_BLOCKED = 'If verification cannot be made green within scope, or the work needs out-of-scope changes: return status "blocked"';
-const DENIAL = 'A permission denial, a sandbox that cannot start, an unreachable agent socket or a time limit is not a reason';
+const DENIAL = 'When a listed command does not run because of a permission denial, a sandbox that cannot start, an unreachable agent socket or a time limit, that alone is not a reason';
 const executorPrompt = async (fields = {}) => {
   let prompt;
   await run('executors', { tickets: [{ ...TICKETS[0], ...fields }] }, { dispatchFactory: async (options) => {
@@ -1548,15 +1548,16 @@ test('executors.mjs lists the host commands with profiles and qualifies every bl
     assert.deepEqual(listBlock(prompt), HOST_LIST);
     assert.ok(prompt.includes(DENIAL), prompt);
     assert.match(prompt, /report status "committed" and name each command that did not run/);
-    assert.match(prompt, /A failing assertion still blocks/);
+    assert.match(prompt, /This covers only running the listed commands, never work you could not implement\./);
+    assert.match(prompt, /A failing assertion still blocks, as does any other failure, such as a compile, module or lint error\./);
     assert.match(prompt, /4\. Run the sandbox-profile commands[^\n]*until they pass or the sandbox denies them\. Do not run the host-profile commands\./);
     assert.match(prompt, /do not narrow or rewrite a command because of a denial/);
-    assert.match(prompt, /If an assertion keeps failing within scope, or the work needs out-of-scope changes: return status "blocked"/);
+    assert.match(prompt, /If an assertion or other check keeps failing within scope \(a listed command that did not run is not a failure\), or the work needs out-of-scope changes: return status "blocked"/);
     for (const old of [OLD_RETRY, OLD_STEP4, OLD_BLOCKED]) assert.ok(!prompt.includes(old), `still says ${old}`);
   }
   const retry = await executorPrompt({ verificationFailure: RETRY_FAILURE, hostVerification: HOST_LIST });
   assert.match(retry, /Reproduce only a sandbox-profile command; repair a host-profile failure from the diagnostic and excerpt without running it\./);
-  assert.match(retry, /return blocked only if an assertion still fails/);
+  assert.match(retry, /return blocked if a check still fails for any reason other than a permission denial[^\n]*or if the repair needs out-of-scope changes\./);
 });
 
 test('executors.mjs keeps today\'s prompt without a host list', async () => {
@@ -1596,10 +1597,11 @@ test('fix-round.mjs splits the repair by profile and lets a denied command be re
   assert.deepEqual(listBlock(prompt), HOST_LIST);
   assert.ok(prompt.includes(DENIAL), prompt);
   assert.match(prompt, /report status "fixed" and name each command that did not run/);
-  assert.match(prompt, /A failing assertion still blocks/);
+  assert.match(prompt, /This covers only running the listed commands, never a repair you could not make\./);
+  assert.match(prompt, /A failing assertion still blocks[^\n]*report status "escalate" if you cannot repair it within scope\./);
   assert.match(prompt, /takes precedence over the approved CI and review references/);
   assert.match(prompt, /run the sandbox-profile commands[^\n]*; do not run the host-profile commands/);
-  assert.match(prompt, /A sandbox denial does not make a thread unsettleable: its evidence names the command and records the result as not run, with the denial\./);
+  assert.match(prompt, /A listed command that did not run \(host-profile, a permission denial, a sandbox that cannot start, an unreachable agent socket or a time limit\) does not make a thread unsettleable: its evidence names the command and records the result as not run, with the reason\./);
   assert.ok(!prompt.includes("run the ticket's Verification commands."));
 });
 

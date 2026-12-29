@@ -727,12 +727,12 @@ function verificationInput(options, worktree, row) {
       ? options.verificationAllowList : repoValue(config, 'verification_commands', row.repo || null) };
 }
 
-// @contract: an unparsable, empty or over-limit command list adds nothing and never refuses a launch.
+// @contract: an unparsable, invalid, empty or over-limit command list adds nothing and never refuses a launch.
 function withHostVerification(entry, commit) {
   const { hostVerification: _supplied, ...ticket } = entry;
   try {
-    const { commands } = admit(planCommands(commit.planText), commit.verificationAllowList);
-    if (!commands.length || Buffer.byteLength(JSON.stringify(commands), 'utf8') > HOST_LIST_MAX_BYTES) return ticket;
+    const { commands, not_allowed: refused } = admit(planCommands(commit.planText), commit.verificationAllowList);
+    if (refused.length || !commands.length || Buffer.byteLength(JSON.stringify(commands), 'utf8') > HOST_LIST_MAX_BYTES) return ticket;
     return { ...ticket, hostVerification: commands };
   } catch { return ticket; }
 }
@@ -976,13 +976,19 @@ function createClaudeDeliveryHost(options = {}) {
       if (repair.needsReviewFix && result.status === 'fixed') {
         reviewActions.set(repair.ticket, reviewDispositions(result, reviewFeedbacks.get(repair.ticket)));
       }
-      if (hasRepairChanges(repair.worktree)) {
-        if (result.status !== 'fixed') reject('repair changed files without reporting fixed');
-        try { committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope, renewLease }, repair)); }
-        catch (error) {
-          if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
-          throw error;
+      const changed = hasRepairChanges(repair.worktree);
+      if (changed && result.status !== 'fixed') reject('repair changed files without reporting fixed');
+      // @invariant: listed commands may be left unrun, so the host verifies them before any thread is resolved.
+      const unchangedReview = !changed && repair.needsReviewFix && result.status === 'fixed'
+        && Boolean(withHostVerification({}, repair).hostVerification);
+      try {
+        if (changed) committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope, renewLease }, repair));
+        else if (unchangedReview) {
+          withHiddenRepairArtifacts(repair.worktree, () => verifyCommit({ ...options, scope, renewLease }, repair));
         }
+      } catch (error) {
+        if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
+        throw error;
       }
     }
     return sealArtifact(input);
