@@ -52,6 +52,7 @@ const EXACT_OPTIONS = ['expect-pr', 'expect-head', 'expect-base-oid'];
 const RAW_GIT = Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
 const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
 const REPAIR_DUTIES = new Set(['ci-fix', 'review-fix', 'finalize', 'merge']);
+const UNFINISHED = ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
 const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
 const FETCH_CONTROLS = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
 const FETCH_FLAGS = ['--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
@@ -112,6 +113,20 @@ function ghProbe(cwd, args, maxBuffer = 16 * 1024 * 1024) {
   const result = spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer });
   requireFact(!result.error && result.status === 0, `GitHub evidence unavailable: ${result.error?.message || result.stderr?.trim()}`);
   return result.stdout.trim();
+}
+
+// @contract: a reported base counts when it is the pinned base or its ancestor; unreadable ancestry refuses.
+function includesBase(root, slug, pinned, reported) {
+  if (!OID.test(pinned || '') || !OID.test(reported || '')) return false;
+  if (reported === pinned) return true;
+  const local = spawnSync('git', gitArgs(root, ['merge-base', '--is-ancestor', reported, pinned]),
+    { env: { ...gitEnvironment(), ...RAW_GIT }, encoding: 'utf8', timeout: 30000 });
+  if (local.status === 0 || local.status === 1) return local.status === 0;
+  if (!slug) return false;
+  try {
+    const compared = JSON.parse(ghProbe(root, ['api', `repos/${slug}/compare/${reported}...${pinned}`]));
+    return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === reported;
+  } catch { return false; }
 }
 
 const FULL_HISTORY_BUFFER = 256 * 1024 * 1024;
@@ -192,6 +207,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   const parent = entry?.parent && epic.checkpoint.recovery.admission.attempts[entry.parent];
   const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
   const native = entry?.native_dispatch;
+  const repaired = epic?.checkpoint.recovery.base_repairs?.[id]?.base_oid;
   const completedReview = architecture && entry?.kind === 'duty' && entry.status === 'settled' && claim?.status === 'settled'
     && claim.settlement?.disposition === 'applied' && native?.quiescent === true
     && /^[a-f0-9]{64}$/.test(native.receipt_digest || '') && /^[a-f0-9]{64}$/.test(native.result_digest || '')
@@ -215,7 +231,8 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
         && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
         && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
     && entry.member?.slug?.toLowerCase() === subject.repo.toLowerCase() && entry.member.pr === subject.pr
-    && entry.member.head === subject.branch && entry.member.base === subject.base && entry.member.base_oid === subject.baseOid
+    && entry.member.head === subject.branch && entry.member.base === subject.base
+    && (entry.member.base_oid === subject.baseOid || includesBase(entry.worktree, subject.repo, repaired, subject.baseOid))
     && (!subject.worktree || entry.worktree === subject.worktree && entry.member.common === subject.common),
   'the durable member duty does not authorize this exact target and epoch');
   return { entry, claim, mode: epic.mode };
@@ -459,6 +476,13 @@ async function main(argv) {
     return result.out;
   };
   const head = () => oid('HEAD');
+  function pinnedBase(slug, reported) {
+    let tip = null;
+    try { tip = remoteOid(repo, branchBase, env); } catch {}
+    if (!tip) return reported;
+    requireFact(includesBase(repo.root, slug, tip, reported), 'the reported base is not in the history of the remote base tip');
+    return tip;
+  }
   function requireLiveBaseRefresh() {
     const { normalizeOrigin } = require('./repo-resolve.cjs');
     const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
@@ -472,7 +496,7 @@ async function main(argv) {
     const current = board[ticket];
     const canonicalRepo = t.repo || origin(path.resolve(graph, '../..')) || current?.repo;
     const liveTickets = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
-    const stackProof = () => ({
+    const stackProof = pinned => () => ({
       graphDir: graph,
       authority: { graphDir: graph, ticket, repo: slug,
         ...(owner && { confirmLanding: (id, landing) => {
@@ -480,7 +504,7 @@ async function main(argv) {
           return handoff?.landingOid === landing.merge && handoff.target === landing.into;
         } }) },
       git: {
-        resolveRef: ref => ref === tracking ? exact.baseOid : null,
+        resolveRef: ref => ref === tracking ? pinned : null,
         readLanding: number => {
           const pull = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/pulls/${number}`]));
           if (pull.number !== number || pull.state !== 'closed' || pull.merged !== true
@@ -499,7 +523,8 @@ async function main(argv) {
       && canonicalRepo.toLowerCase() === slug
       && (!current?.repo || current.repo.toLowerCase() === slug) && Number(current?.pr) === exact.pr
       && digest(liveTickets?.[ticket] ?? null) === digest(t)
-      && ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof),
+      && [...new Set([expectedBase, exact.baseOid])]
+        .some(pinned => ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof(pinned))),
     'exact base refresh cannot verify the ticket PR, graph base and origin repository');
     const result = spawnSync('gh', ['pr', 'view', String(exact.pr), '--repo', 'github.com/' + slug, '--json',
       'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
@@ -517,13 +542,25 @@ async function main(argv) {
     requireFact(digest(checked) === digest(repo) && git(['symbolic-ref', 'HEAD']).out === `refs/heads/${branch}`,
       'the repair checkout, origin, common directory or branch changed');
   };
+  const present = name => fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out));
+  const dirty = () => git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw;
   const clean = () => {
-    requireFact(!git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw, 'tracked repair worktree is dirty');
-    for (const name of ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer']) {
-      requireFact(!fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out)),
-        `unresolved ${name} in the repair worktree`);
-    }
+    requireFact(!dirty(), 'tracked repair worktree is dirty');
+    for (const name of UNFINISHED) requireFact(!present(name), `unresolved ${name} in the repair worktree`);
   };
+  // @invariant: Only an AUTO_MERGE ref with no operation in progress and a clean tracked tree is deleted.
+  async function retireStaleAutoMerge(run, authorize) {
+    const stale = () => git(['rev-parse', '--verify', '--quiet', 'AUTO_MERGE'], { tolerate: true }).status === 0
+      && !UNFINISHED.some(name => name !== 'AUTO_MERGE' && present(name)) && !dirty();
+    if (!stale()) return;
+    const args = ['update-ref', '--no-deref', '-d', 'AUTO_MERGE'];
+    if (!governed) return git(args);
+    const removed = await run(args, { env, authorize() {
+      authorize();
+      requireFact(stale(), 'the worktree changed before retiring the stale AUTO_MERGE ref');
+    } });
+    requireFact(removed.status === 0, `the stale AUTO_MERGE ref could not be retired: ${removed.err}`);
+  }
   const subjectForPublish = { stage: opts.stage, ticket, worktree, base };
   if (guarded) {
     requireFact(repo && (branch === t.branch || branch === row.pr_binding?.branch) && branch !== branchBase,
@@ -584,7 +621,7 @@ async function main(argv) {
       requireFact(live.head.ref === branch && live.base.ref === branchBase && branch !== branchBase
         && ticketPulls(worktree, slug, ticket, [branch, t.branch], [pr]).filter(p => p.state === 'open')
           .map(p => p.number).join(',') === String(pr), 'the exact ticket PR or base is ambiguous');
-      expectedBase = subject.baseOid;
+      expectedBase = pinnedBase(slug, subject.baseOid);
       if (owner && opts.duty) {
         selector = opts.duty;
         dutyEntry = currentDuty(controller, owner, selector, ticket, REPAIR_DUTIES, subject, { historical: true }).entry;
@@ -642,14 +679,15 @@ async function main(argv) {
 
   const receiptFile = guarded && !owner
     ? path.resolve(worktree, git(['rev-parse', '--git-path', `shipyard-${selector}.json`]).out) : null;
-  const fingerprint = guarded && digest([claim.fingerprint, initial, expectedBase, worktree, branch, subject ?? null]);
+  const fingerprint = guarded && digest([claim.fingerprint, initial, expectedBase, worktree, branch,
+    subject ? { ...subject, baseOid: expectedBase } : null]);
   function readReceipt() {
     if (owner) return controller.readEpic(scope).checkpoint.recovery.base_repairs?.[selector] || null;
     if (!receiptFile || !fs.existsSync(receiptFile)) return null;
     return JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   }
   function saveReceipt(update) {
-    const next = { ...receipt, fingerprint, ...update, ...(exact && { exact }) };
+    const next = { ...receipt, fingerprint, ...update, base_oid: expectedBase, ...(exact && { exact }) };
     if (owner) {
       if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
         controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
@@ -666,8 +704,8 @@ async function main(argv) {
   }
   function observeOpen() {
     const live = livePull(worktree, subject.repo, subject.pr);
-    requireFact(live.head.ref === branch && live.base.ref === branchBase && live.base.sha === expectedBase,
-      'the live PR repository, branch or base changed');
+    requireFact(live.head.ref === branch && live.base.ref === branchBase
+      && includesBase(worktree, subject.repo, expectedBase, live.base.sha), 'the live PR repository, branch or base changed');
     return live.head.sha;
   }
   function authority({ mutation = false, remoteHead = initial } = {}) {
@@ -793,7 +831,8 @@ async function main(argv) {
     requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
     if (receipt?.exact) {
       const bound = receipt.exact;
-      requireFact(subject && bound.pr === subject.pr && bound.head === initial && bound.baseOid === expectedBase
+      requireFact(subject && bound.pr === subject.pr && bound.head === initial
+        && includesBase(worktree, subject.repo, expectedBase, bound.baseOid)
         && (!exact || digest(exact) === digest(bound)), 'the recorded exact refresh differs from its repair reservation');
       exact = bound;
       enableRawGit();
@@ -802,12 +841,13 @@ async function main(argv) {
     if (!guarded) {
       authority();
       initial = exact?.head || head();
-      expectedBase = exact?.baseOid || remoteOid(repo, branchBase, env);
+      expectedBase = exact ? pinnedBase(repo.slug, exact.baseOid) : remoteOid(repo, branchBase, env);
       requireFact(expectedBase && branch === t.branch && branch !== branchBase, 'legacy repair has no exact branch and base');
       return mergeWork(run);
     }
     if (opts.stage === 'pre-pr-reconcile') {
       authority();
+      await retireStaleAutoMerge(run, () => authority());
       clean();
       const actual = head();
       if (actual === initial && !ancestor(expectedBase, actual)) {
@@ -829,6 +869,7 @@ async function main(argv) {
       const epic = owner && controller.readEpic(scope);
       const writable = !owner || epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
         || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+      await retireStaleAutoMerge(run, () => authority({ remoteHead: liveHead }));
       if (opts.stage === 'reconcile' && !receipt?.result && actual === initial
           && (!receipt || !ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
         clean();
@@ -993,6 +1034,7 @@ async function main(argv) {
     if (dirtyCheck.entries.length) {
       fail('the worktree has uncommitted changes to tracked files — commit or stash before merging the base in');
     }
+    await retireStaleAutoMerge(run, () => authority({ mutation: true }));
 
     let baseRef;
     if (exact) {
@@ -1178,8 +1220,8 @@ async function main(argv) {
   return gitLifetime(repo, selector || `legacy-repair-${ticket}`, protectedRepair);
 }
 
-module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, isolatedFetch,
-  livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe });
+module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, includesBase,
+  isolatedFetch, livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe });
 
 if (require.main === module) main(process.argv.slice(2)).then(code => {
   process.exitCode = code || 0;

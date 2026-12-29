@@ -422,7 +422,7 @@ function journalAuthority() {
   if (!rec.ticket && !duty && !effect && !DUTY_EVENTS[event]) return null;
   const { createRunController, bindEpic, digest } = require('./run-controller.cjs');
   const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
-  const { dutyContext, requireFact } = require('./base-merge.cjs');
+  const { dutyContext, includesBase, requireFact } = require('./base-merge.cjs');
   requireFact(!(duty && effect), 'journal requires one authority selector');
   const markers = Object.values(createRepositoryEffectStore().read().protections);
   let rows = {};
@@ -485,7 +485,7 @@ function journalAuthority() {
         const proof = row.claim.settlement?.evidence;
         requireFact(row.claim.status === 'settled' && row.claim.settlement.disposition === 'applied'
           && proof?.ticket === ticket && proof.pr === rec.pr && proof.head === auth.live.head.sha && proof.base === rec.base
-          && proof.base_oid === auth.live.base.sha && rec.head === proof.head,
+          && includesBase(row.entry.worktree, repo, proof.base_oid, auth.live.base.sha) && rec.head === proof.head,
         'base_merge requires the authenticated completed push');
       } else {
         requireFact(rec.head === auth.live.head.sha || rec.head_sha === auth.live.head.sha,
@@ -524,7 +524,8 @@ function journalAuthority() {
       && claim.resources.some(item => item.repository === executionRepo && item.kind === 'pr' && item.value === rec.pr)
       && event === 'base_merge' && claim.operation.action === 'base-repair' && proof?.ticket === ticket && proof.pr === rec.pr
       && proof.repo?.toLowerCase() === repo.toLowerCase() && proof.head === rec.head && proof.head === live.head.sha
-      && proof.base === rec.base && proof.base === live.base.ref && proof.branch === live.head.ref && proof.base_oid === live.base.sha,
+      && proof.base === rec.base && proof.base === live.base.ref && proof.branch === live.head.ref
+      && includesBase(claim.operation.details.worktree, repo, proof.base_oid, live.base.sha),
     'journal effect does not establish a completed push on the exact live PR');
   };
   check();
