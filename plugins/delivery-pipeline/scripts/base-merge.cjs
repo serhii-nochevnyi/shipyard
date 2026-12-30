@@ -1449,7 +1449,68 @@ async function main(argv, pending = {}) {
         + 'CI still re-runs — a green is measured against a base.'
       : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
-    const merge = await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
+    function parentLanding() {
+      if (owner) {
+        if (!publishDetails.handoff_digest) return null;
+        const handoff = controller.readMergeHandoff(owner, t.primary_parent, undefined, { publication: true });
+        requireFact(handoff && digest(handoff) === publishDetails.handoff_digest, 'the publication repair parent handoff changed');
+        return { head: handoff.parent.headOid, landing: handoff.landingOid };
+      }
+      const { landedParent } = require('./deliver-dispatch.cjs');
+      return landedParent(repairStep, { graphDir: graph, parent: t.primary_parent, board: readBoard(graph)[t.primary_parent],
+        planned: tickets[t.primary_parent]?.branch, repo: repo.slug, base: branchBase });
+    }
+
+    function repairStep(file, args) {
+      return file === 'gh' ? ghProbe(worktree, args) : gitProbe(worktree, args, env).trim();
+    }
+
+    function mergedTree(result) {
+      const [tree, ...rest] = result.raw.split('\0');
+      return { tree, conflicted: rest.slice(0, rest.indexOf('')) };
+    }
+
+    // @invariant: A conflict found from the sealed base never turns into a silently clean result.
+    async function requireConflictSurvives(applied) {
+      const ordinary = await mutate(['merge-tree', '--write-tree', '--name-only', '-z', initial, expectedBase], 'resolve', true);
+      requireFact(ordinary.status === 0 || ordinary.status === 1, `the ordinary merge is unreadable: ${ordinary.err}`);
+      const sealedSide = mergedTree(applied);
+      const olderSide = mergedTree(ordinary);
+      const differing = git(['diff', '--no-renames', '--name-only', '-z', sealedSide.tree, olderSide.tree]).raw.split('\0');
+      const dropped = [...new Set([...sealedSide.conflicted, ...differing.filter(Boolean)])]
+        .filter(name => !olderSide.conflicted.includes(name) || !owns(name) && sealedSide.conflicted.includes(name));
+      requireFact(!dropped.length, 'the child conflicts with later epic work from its sealed base and an ordinary merge '
+        + `would hide that, so nothing was merged: ${dropped.join(', ')}`);
+    }
+
+    // @contract: a sealed base replaces the merge base only when the landing of the parent it came from is proven.
+    async function applyFromSealedBase() {
+      const sealed = publishDetails?.artifact_base_oid;
+      if (opts.stage !== 'pre-pr-merge' || !OID.test(sealed || '')
+          || ancestor(sealed, expectedBase) || !ancestor(sealed, initial)) return false;
+      const { containedIn } = require('./deliver-dispatch.cjs');
+      const parent = parentLanding();
+      if (!parent || !OID.test(parent.landing || '')
+          || git(['merge-base', '--is-ancestor', parent.landing, expectedBase], { tolerate: true }).status !== 0
+          || !containedIn(repairStep, repo.slug, sealed, parent.head)) return false;
+      const shared = git(['merge-base', '--all', initial, expectedBase], { tolerate: true });
+      if (shared.status !== 0 || !shared.out.split('\n').every(commit => ancestor(commit, sealed))) return false;
+      const applied = await mutate(['merge-tree', '--write-tree', '--name-only', '-z', `--merge-base=${sealed}`,
+        initial, expectedBase], 'resolve', true);
+      if (applied.status === 129) return false;
+      if (applied.status === 1) {
+        await requireConflictSurvives(applied);
+        return false;
+      }
+      requireFact(applied.status === 0, `the child changes could not be applied from the sealed base: ${applied.err}`);
+      const commit = (await mutate(['commit-tree', mergedTree(applied).tree, '-p', initial, '-p', expectedBase,
+        ...(requiresSignature() ? ['-S'] : []), '-m', `Merge ${tracking} into ${branch}`], 'resolve')).out;
+      await mutate(['merge', '--ff-only', '--no-edit', '--no-autostash', commit], 'merge');
+      return true;
+    }
+
+    const sealedApplied = await applyFromSealedBase();
+    const merge = sealedApplied ? { status: 0, out: '' } : await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
       ...(guarded && requiresSignature() ? ['--no-ff'] : []), exact ? preMergeBase : baseRef], 'merge', true);
     if (merge.status === 0) {
       const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
