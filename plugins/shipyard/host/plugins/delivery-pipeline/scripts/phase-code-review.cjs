@@ -399,7 +399,7 @@ const FINDINGS_ROOM = 30000;
 const quotedLine = value => JSON.stringify(clip(String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
   .replace(/\s+/g, ' ').trim(), CRITERION_LINE_MAX));
 
-// @security: criterion text is posted only as one quoted line in a code block, screened on its own where hygiene applies.
+// @security: criterion text is posted only as one quoted line in a code block, screened alone where hygiene applies.
 function criterionSections(sealed, { hidden, locate, room }) {
   if (!sealed.criteria) return '';
   const hygiene = require('./pr-hygiene.cjs');
