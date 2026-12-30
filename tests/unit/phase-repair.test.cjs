@@ -557,6 +557,10 @@ ${repo ? `  repo: "${repo}"\n` : ''}---
 ## Goal
 
 Build it.
+
+## Acceptance criteria
+
+- ${requirements.join(', ')}: the change is present.
 ${section}`;
 }
 

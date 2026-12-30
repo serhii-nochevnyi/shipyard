@@ -969,7 +969,7 @@ function assertFixGraph(fix) {
     fs.writeFileSync(path.join(directory, '52-01-PLAN.md'), ['---', 'phase: 52', 'plan: 1',
       'title: ' + JSON.stringify(fix.title), 'type: implementation', 'wave: 1', 'depends_on: []',
       'requirements: [REQ-211]', 'files_modified: ' + JSON.stringify(fix.files),
-      'delivery:', '  ticket: T-52-01', '  risk: low', '---', '', '## Scope', fix.scope, ''].join('\n'));
+      'delivery:', '  ticket: T-52-01', '  risk: low', '---', '', '## Scope', fix.scope, '', '## Acceptance criteria', '', '- REQ-211: the fix is present.', ''].join('\n'));
     const validated = spawnSync(process.execPath, [path.join(scripts, 'validate-graph.cjs')], { cwd: root, encoding: 'utf8' });
     assert.equal(validated.status, 0, validated.stdout + validated.stderr);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, '.planning/graph/tickets.json'))).tickets['T-52-01'].files, fix.files);
@@ -1203,7 +1203,7 @@ for (const [selected, foreign, separate] of [
           'type: execute', 'wave: 1', 'depends_on: []', `files_modified: [${file}]`,
           'requirements: [REQ-214]', 'delivery:', `  ticket: T-52-0${n}`, '  risk: low',
           '  human_checkpoint: false', ...(repo ? [`  repo: ${repo}`] : []),
-          '---', 'Keep contracts.', '',
+          '---', 'Keep contracts.', '', '## Acceptance criteria', '', '- REQ-214: contracts are kept.', '',
         ].join('\n'));
       }
       const configPath = path.join(coordinator, '.planning/config.json');

@@ -50,6 +50,7 @@ function fixture(t) {
       `files_modified: ${JSON.stringify(files)}`, 'requirements: [REQ-213]',
       'delivery:', `  ticket: ${id}`, `  risk: ${risk}`, `  human_checkpoint: ${checkpoint}`,
       ...(repo ? [`  repo: ${repo}`] : []), '---', '', '## Goal', '', `Deliver ${id}.`, '',
+      '## Acceptance criteria', '', `- REQ-213: ${id} is delivered.`, '',
     ].join('\n'));
   }
   const yamlTickets = () => {
