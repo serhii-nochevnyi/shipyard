@@ -8762,7 +8762,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-02-record-which-phases-get-the-criterion-ru
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-01
@@ -8806,7 +8806,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-03-refuse-plans-without-listed-and-traceabl
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-02
@@ -8828,7 +8828,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-04-judge-listed-criteria-in-the-shared-revi
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-03
@@ -8850,7 +8850,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-05-replay-and-project-sealed-criterion-verd
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-04
@@ -8894,7 +8894,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-07-require-criterion-verdicts-from-the-fina
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-06
@@ -8938,7 +8938,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-09-redact-the-secret-shapes-still-readable
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-08
@@ -8960,7 +8960,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-10-deny-the-claude-file-tools-access-to-kep
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-09
@@ -8982,7 +8982,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-11-deny-kept-failure-output-to-every-codex
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-10
@@ -9004,7 +9004,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-12-refuse-or-record-cloud-managed-codex-pol
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-11
@@ -9048,7 +9048,7 @@ tickets:
     risk: medium
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-61-14-release-version-1-7-0-with-the-criterion
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-13
