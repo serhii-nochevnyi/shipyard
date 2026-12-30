@@ -229,7 +229,7 @@ Gate 2, gated phases only:
 
 `decompose.md` must tell the planner to cite ids in criteria and to record an external story as a requirement. Its current comment allows "add a REQ entry to ROADMAP, or use the tracker id" [VERIFIED: commands/decompose.md:471-473], and the Gate 2 message says "(or the external tracker id for imported plans)" [VERIFIED: validate-graph.cjs:420]; reword both for D-06.
 
-Repair plan, today: `'## Acceptance criteria', '', '- Every file listed in Scope is changed as the Goal describes, and no other file is changed.'` [VERIFIED: phase-repair.cjs:443]. It references the Goal and its second half is false against an epic diff. The new criterion must cite the plan's `requirements` (already computed :480-482), or Gate 2 refuses the repair and it is held as `validation_failed`. See Open Question 2 for its wording. The invariant there: "reviewer text is block-quoted, so it can never open a plan section, a command or a criterion." [VERIFIED: phase-repair.cjs:426]
+Repair plan, today: `'## Acceptance criteria', '', '- Every file listed in Scope is changed as the Goal describes, and no other file is changed.'` [VERIFIED: phase-repair.cjs:443]. It references the Goal and its second half is false against an epic diff. The new criterion must cite the plan's `requirements` (already computed :480-482), or Gate 2 refuses the repair and it is held as `validation_failed`. See Open Question 2 for its wording. The invariant there: "reviewer text is block-quoted, so it can never open a plan section, a command or a criterion." [VERIFIED: phase-repair.cjs:426] D-13 makes one exception to the block-quoting: the cleaned fix title sits inside the host sentence.
 
 ### Recommended ticket slicing (by file contention)
 
@@ -484,27 +484,27 @@ ASVS level 1 (project config).
 |---|-------|---------|---------------|
 | A1 | An app-server with an empty `CODEX_HOME` does not load the cloud config bundle | D-09 evidence | If it does, detection is simple. The spike settles it (Open Question 4) |
 | A2 | Older Codex versions do not report `enterpriseManaged` | D-09 evidence | A false "no policy"; README states the version checked |
-| A3 | "Plan criteria cite their requirement ids" means each plan id is cited by some criterion | Pattern 6 | Gate 2 logic differs (Open Question 1) |
-| A4 | "Delivered ticket" means merged | Pattern 1 | Phases with open PRs are judged differently (Open Question 3) |
+| A3 | "Plan criteria cite their requirement ids" means each plan id is cited by some criterion | Pattern 6 | None: confirmed by D-12 |
+| A4 | "Delivered ticket" means merged | Pattern 1 | None: confirmed by D-14 |
 
 ## Open Questions
 
-1. **Must every criterion carry a requirement id, or must each requirement id of a plan be cited by some criterion?**
+1. **Must every criterion carry a requirement id, or must each requirement id of a plan be cited by some criterion?** RESOLVED (D-12): each requirement id of a plan is cited by at least one of its acceptance criteria; a criterion without an id is allowed.
    - What we know: D-06 says "plan criteria cite their requirement ids". INV-027 RESEARCH RV3 words it as a plan whose criteria "do not cite each of its requirement ids".
    - What's unclear: whether a criterion with no id is allowed.
    - Recommendation: each id of the plan is cited by at least one criterion; a criterion without an id is allowed. This refuses fewer correct plans.
 
-2. **What text may a host-written repair-plan criterion carry?**
+2. **What text may a host-written repair-plan criterion carry?** RESOLVED (D-13): a fixed host sentence with the plan's requirement ids and one cleaned, length-bounded line, the fix title (no control characters, markup or newlines); when cleaning leaves nothing, the sentence names the listed files instead.
    - What we know: D-05 forbids a reference to the Goal. `phase-repair.cjs` states that reviewer text can never open a criterion. INV-027 RV2 says a sanitized title needs a human ruling.
    - What's unclear: without finding text the criterion can only speak about files or "the reported failure", which lives in the Goal.
    - Recommendation: a fixed host sentence with the requirement ids that embeds one cleaned, length-bounded line, the fix title (control characters, markup and newlines removed; `<` and backticks neutralized), for example `REQ-n: the change "<title>" is present in the diff.` If cleaning leaves nothing, name the files instead: `REQ-n: the listed files carry the change.`
 
-3. **Is a phase with open ticket PRs and nothing merged a "phase with no delivered ticket"?**
+3. **Is a phase with open ticket PRs and nothing merged a "phase with no delivered ticket"?** RESOLVED (D-14): yes. A delivered ticket is a merged ticket, so such a phase gets the new rules; the release notes tell the operator to upgrade between epics.
    - What we know: D-07's word is "delivered"; the graph statuses are `pending`, `branched`, `pr-open`, `merged` [VERIFIED: gsd-sync.cjs:585-588].
    - What's unclear: such a phase would meet the new Gate 2 refusals in mid-delivery.
    - Recommendation: merged only, as the word says; the release note tells the operator to upgrade between epics.
 
-4. **If only a signed-in app-server can see the cloud layer, may the outbound check use the user's Codex sign-in?**
+4. **If only a signed-in app-server can see the cloud layer, may the outbound check use the user's Codex sign-in?** RESOLVED (D-15): no. The check keeps its private empty `CODEX_HOME`; a policy layer it cannot see counts as not detectable: warn, record, document.
    - What we know: the check deliberately runs with a private empty `CODEX_HOME`.
    - What's unclear: with that isolation, the "refuse" branch of D-09 may never fire.
    - Recommendation: keep the isolation. Treat a layer the isolated check cannot see as not detectable: warn, record, document.
