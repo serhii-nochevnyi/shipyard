@@ -8445,7 +8445,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, '.planning/config.json', tests/unit/host-verification.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/codex-delivery-host.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, '.planning/config.json', tests/unit/host-verification.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/unit/dispatch-record.test.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/dispatch-record.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/dispatch-record.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null

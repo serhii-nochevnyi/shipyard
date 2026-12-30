@@ -41,6 +41,8 @@ its installer, its tests and its documentation. The executor sandbox is not wide
 - **D-17** (narrows D-01, D-06): accepted limits, stated in the README and release notes: when a `.git` entry or a hooks directory inside the worktree is a symlink (or the hooks path passes through one), verification keeps the worktree read-only as in 1.5.0; a child that merged a newer epic commit, or whose parent was rewritten after the child was cut, may still hold publication on a conflict.
 
 - **D-18** (narrows D-08): a `.git` entry that already exists inside a re-allowed cache folder stays writable during verification; the limit is stated in the README.
+- **D-19** (widens D-08, operator decision 2026-12-29): the protected set also holds `.claude`, `.codex`, `.venv` and `vendor` folders, so a verification command cannot change ignored files that later run outside the sandbox. The root `.claude` and `.codex` are protected even when absent at launch.
+- **D-20** (narrows D-06, operator decision 2026-12-30): the Jira key segment of a recorded branch name follows the current key while the ticket or epic has no branch or PR; everything else in a recorded name stays.
 
 ## Planning mode
 
