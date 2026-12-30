@@ -950,6 +950,36 @@ else
   bad "a plan with glob paths validates" "$(run_validator globs || true)"
 fi
 
+# @contract: a sparseplan fixture lists only the criteria passed as its last argument.
+sparseplan() {
+  mkdir -p "$WORK/$1/.planning/phases/${2%%/*}"
+  printf -- '---\nphase: %s\ntitle: "Ticket %s"\ntype: implementation\ndepends_on: []\nfiles_modified: [src/a.ts]\nrequirements: [%s]\ndelivery:\n  ticket: %s\n  risk: low\n  human_checkpoint: false\n---\n## Goal\nx\n%b' \
+    "${2%%-*}" "$3" "$4" "$3" "${5:-}" > "$WORK/$1/.planning/phases/$2"
+}
+
+mkproj nocriteria
+sparseplan nocriteria '01-x/01-PLAN.md' T-01-01 REQ-1
+rejects nocriteria '01-x/01-PLAN.md: lists no acceptance criterion' "a fresh phase refuses a plan that lists no criterion"
+
+mkproj delivered
+sparseplan delivered '01-x/01-PLAN.md' T-01-01 REQ-1
+mkdir -p "$WORK/delivered/.planning/graph"
+echo '{"tickets":{"T-01-01":{"status":"merged"}}}' > "$WORK/delivered/.planning/graph/delivery-state.json"
+if out="$(run_validator delivered)"; then
+  ok "the same plan in a phase with a delivered ticket passes"
+else
+  bad "the same plan in a phase with a delivered ticket passes" "$out"
+fi
+
+mkproj uncited
+sparseplan uncited '01-x/01-PLAN.md' T-01-01 'REQ-1, REQ-2' '## Acceptance criteria\n- REQ-1 holds.\n'
+rejects uncited 'requirement REQ-2 is cited by no acceptance criterion' "a plan requirement that no criterion cites is refused"
+
+mkproj uncarried
+plan uncarried '01-x/01-PLAN.md' T-01-01 '' 'src/a.ts' REQ-1
+printf '### Phase 1: X\n**Requirements**: REQ-1, REQ-9\n' > "$WORK/uncarried/.planning/ROADMAP.md"
+rejects uncarried 'ROADMAP requirement REQ-9 is in no plan' "a ROADMAP phase requirement that no plan carries is refused"
+
 # ── 9. graph-gate applicability (it runs at plan:post in EVERY GSD project) ──
 echo "graph-gate applicability"
 

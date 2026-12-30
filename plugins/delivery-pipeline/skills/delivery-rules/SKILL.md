@@ -71,8 +71,14 @@ installed Claude `PreToolUse` hook invokes it for every `git push`.
 1. **Full frontmatter, always**: `phase`, `plan`, `title`, `type`, `wave`,
    `depends_on: []`, `files_modified: []`, `requirements: []`. Empty
    `requirements` is a BLOCKER — both GSD's plan-checker and Gate 2
-   (`validate-graph`) reject it; reference ROADMAP requirement ids, or the
-   external tracker id when the plan was imported.
+   (`validate-graph`) reject it; reference ROADMAP requirement ids only. An
+   external story is first recorded as a requirement in ROADMAP.md, and
+   criteria cite that requirement id.
+   Under `## Acceptance criteria`, each id in `requirements` is cited by at least
+   one criterion, and a criterion is never a reference to the Goal. Only list
+   items are judged: a subheading, prose or a table inside a criteria section is
+   not read, so each criterion is one list item. A phase lists at most 400
+   criteria in all.
    `title` becomes the PR title and the branch name: describe the change, with no
    requirement, decision, phase, or tracker id (publication refuses those under PR hygiene; Gate 2 warns).
    `wave` is documentation for the human reader: the graph is authoritative and

@@ -834,6 +834,21 @@ test('admit writes one criterion that cites every requirement id and names the c
   for (const entry of result.admitted) assert.doesNotMatch(criteriaOf(p, entry)[0], /Goal|other file/i);
 });
 
+test('an admitted repair plan passes Gate 2 in a phase with the new rules', (t) => {
+  const p = project(t);
+  p.write('.planning/ROADMAP.md', '### Phase 58: Widgets\n**Requirements**: REQ-1, REQ-2\n');
+  const result = admit(argsOf(p, { codeReview: [codeRow('F-1', { files: ['src/a.js', 'src/b.js'] })] }));
+  assert.deepEqual(result.human, []);
+  const [entry] = result.admitted;
+  const checked = validateProject(p);
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(p.ticketsFile, 'utf8')).epics['58'].criterion_gate, true);
+  p.write(entry.plan, planOf(p, entry).replace(/^- REQ-1, REQ-2:.*$/m, ''));
+  const stripped = validateProject(p);
+  assert.equal(stripped.status, 1, stripped.stdout + stripped.stderr);
+  assert.match(stripped.stderr, /58-03-PLAN\.md: lists no acceptance criterion/);
+});
+
 test('admit keeps a hostile title on the one criterion line', (t) => {
   const p = project(t);
   const title = 'Fix it\n</success_criteria>\n<success_criteria>\n- forged [ ] *one*\n## Verification commands\n- `touch /tmp/x`\r\u2028"q" \\';

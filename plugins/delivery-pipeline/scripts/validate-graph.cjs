@@ -30,7 +30,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { parseFrontmatter, planAcceptanceCriteria, planUnlistedCriteriaText } = require(path.join(__dirname, 'frontmatter.cjs'));
 const { CRITERIA_MAX } = require(path.join(__dirname, 'code-review-core.cjs'));
-const { phaseHasRecordedMerge } = require(path.join(__dirname, 'gsd-sync.cjs'));
+const { phaseHasRecordedMerge, parseRoadmap, parsePhaseRequirements } = require(path.join(__dirname, 'gsd-sync.cjs'));
 // The ONE ownership matcher. Gate 2's overlap check, the scope gate and
 // base-merge all ask it, so a declaration that passes here is one all three can
 // answer exactly — see path-owner.cjs for what the old prefix stump got wrong.
@@ -214,6 +214,7 @@ if (planFiles.length === 0) fail('no *-PLAN.md files under .planning/phases/');
 
 let tickets = {};
 const planTexts = new Map();
+const planRequirements = new Map();
 const errors = [];
 
 for (const file of planFiles.sort()) {
@@ -237,6 +238,7 @@ for (const file of planFiles.sort()) {
   if (tickets[id]) { errors.push(`${rel}: duplicate ticket id ${id} (also in ${tickets[id].file})`); continue; }
 
   planTexts.set(id, deliveryInput.plan.content);
+  planRequirements.set(id, (Array.isArray(fm.requirements) ? fm.requirements : []).map((r) => String(r).trim()).filter(Boolean));
   const title = typeof fm.title === 'string' && fm.title.trim() ? fm.title.trim() : base;
   const ticketType = fm.type ?? 'implementation';
   const jira = delivery.jira != null ? String(delivery.jira) : null;
@@ -425,7 +427,7 @@ for (const file of planFiles.sort()) {
   // blocks on it, but the import path (deliver.md Step 0) can materialize plans
   // without GSD ever running — so Gate 2 must own this too, as a hard error.
   if (!Array.isArray(fm.requirements) || fm.requirements.length === 0) {
-    errors.push(`${id}: frontmatter has no requirements[] — reference ROADMAP requirement ids (or the external tracker id for imported plans)`);
+    errors.push(`${id}: frontmatter has no requirements[] — reference ROADMAP requirement ids; first record an external story as a requirement in ROADMAP.md`);
   } else {
     for (const r of fm.requirements) {
       if (/#/.test(String(r))) {
@@ -671,6 +673,9 @@ function criterionGate(phase, ids) {
 }
 const criterionGates = new Map();
 const newlyRecorded = [];
+// @contract: an id is cited only as a whole token: no letter, digit, "_" or "-" on either side.
+const citesId = (criterion, id) => new RegExp(
+  `(?<![\\p{L}\\p{N}_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'u').test(criterion);
 for (const [phase, ids] of phaseMembers) {
   const gate = criterionGate(phase, ids);
   if (gate === undefined) continue;
@@ -691,13 +696,47 @@ for (const [phase, gate] of criterionGates) {
   let listed = 0;
   for (const id of phaseMembers.get(phase)) {
     const content = planTexts.get(id);
-    listed += planAcceptanceCriteria(content).length;
+    const criteria = planAcceptanceCriteria(content);
+    listed += criteria.length;
+    if (!criteria.length) {
+      errors.push(`${tickets[id].file}: lists no acceptance criterion — add list items under "## Acceptance criteria" that cite the plan's requirement ids`);
+    } else {
+      for (const req of planRequirements.get(id)) {
+        if (criteria.some((criterion) => citesId(criterion, req))) continue;
+        errors.push(`${tickets[id].file}: requirement ${req} is cited by no acceptance criterion — add a list item under "## Acceptance criteria" that names ${req}`);
+      }
+    }
     for (const line of planUnlistedCriteriaText(content)) {
       warnings.push(`${tickets[id].file}: a criteria section holds text that is not read as a criterion, starting "${quotedLine(line)}" — only list items are judged`);
     }
   }
   if (listed > CRITERIA_MAX) {
     errors.push(`phase ${phase} lists ${listed} acceptance criteria; one final review supports at most ${CRITERIA_MAX} — split the phase`);
+  }
+}
+// @contract: a gated phase carries every id on its ROADMAP requirement line; no file, heading or line checks nothing.
+const roadmapPhases = new Map();
+for (const [phase, ids] of phaseMembers) {
+  const match = phase.match(/^(?:phase[-_ ]*)?(\d+)(?!\.?\d)/i);
+  if (!match) continue;
+  const row = roadmapPhases.get(Number(match[1])) || { gated: true, carried: new Set() };
+  row.gated &&= criterionGates.get(phase) === true;
+  for (const id of ids) for (const req of planRequirements.get(id)) row.carried.add(req);
+  roadmapPhases.set(Number(match[1]), row);
+}
+const gatedPhases = [...roadmapPhases].filter(([, row]) => row.gated).sort(([a], [b]) => a - b);
+if (gatedPhases.length) {
+  let roadmap = '';
+  try {
+    roadmap = parseRoadmap(fs.readFileSync(path.join(ROOT, '.planning', 'ROADMAP.md'), 'utf8')).clean;
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push(`.planning/ROADMAP.md cannot be read, so phase requirements cannot be checked: ${error.message}`);
+  }
+  for (const [number, { carried }] of gatedPhases) {
+    for (const req of new Set(parsePhaseRequirements(roadmap, number))) {
+      if (carried.has(req)) continue;
+      errors.push(`phase ${number}: ROADMAP requirement ${req} is in no plan — add it to requirements[] of a plan in this phase and cite it in an acceptance criterion`);
+    }
   }
 }
 if (newlyRecorded.length) {

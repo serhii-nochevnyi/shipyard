@@ -63,6 +63,9 @@ Build.
 ## Inputs
 - \`PAYMENT_API_KEY\`: signs sandbox charges; present when \`test -n "\${PAYMENT_API_KEY:-}"\`
 - \`data/seed.csv\`: customer export a person supplies; present when \`test -f data/seed.csv\`
+
+## Acceptance criteria
+- REQ-1: the widget is added.
 `);
   const r = spawnSync(process.execPath, [validator], { cwd: f.root, env: f.env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
@@ -73,10 +76,11 @@ Build.
 });
 
 const VIEW = '.planning/graph/tickets.json';
+const CITED = '\n## Acceptance criteria\n- REQ-1 holds.\n';
 
 function branchFixture(t) {
   const f = fixture(t);
-  const plan = (number, explicit) => f.write(`.planning/phases/01-widgets/01-${number}-PLAN.md`, `---
+  const plan = (number, explicit, text = CITED, requirements = 'REQ-1') => f.write(`.planning/phases/01-widgets/01-${number}-PLAN.md`, `---
 phase: 1
 plan: "${number}"
 title: "Add widget ${number}"
@@ -84,7 +88,7 @@ type: implementation
 wave: 1
 depends_on: []
 files_modified: [src/${number}.js]
-requirements: [REQ-1]
+requirements: [${requirements}]
 delivery:
   ticket: T-01-${number}
   risk: low
@@ -92,7 +96,7 @@ delivery:
 ${explicit ? `  branch: ${explicit}\n` : ''}---
 ## Goal
 Build.
-`);
+${text}`);
   const run = () => {
     const r = spawnSync(process.execPath, [validator], { cwd: f.root, env: f.env, encoding: 'utf8' });
     const graph = r.status === 0 ? JSON.parse(fs.readFileSync(path.join(f.root, VIEW), 'utf8')) : null;
@@ -242,7 +246,7 @@ delivery:
 ---
 ## Goal
 Build.
-`);
+${CITED}`);
 
 function recordedSummary(f, run) {
   assert.equal(run().status, 0);
@@ -349,25 +353,22 @@ test('requiring gsd-sync runs nothing', t => {
 
 const { CRITERIA_MAX } = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
 const planFile = number => `.planning/phases/01-widgets/01-${number}-PLAN.md`;
-const criteria = (count, label) => `\n## Acceptance criteria\n${Array.from({ length: count }, (_, i) => `- ${label} ${i + 1}`).join('\n')}\n`;
-const body = (f, plan, number, text) => {
-  plan(number);
-  fs.appendFileSync(path.join(f.root, planFile(number)), text);
-};
+const criteria = (count, label) => `\n## Acceptance criteria\n${Array.from({ length: count }, (_, i) => `- REQ-1 ${label} ${i + 1}`).join('\n')}\n`;
+const body = (plan, number, text) => plan(number, undefined, text);
 const UNLISTED = /warning: .*only list items are judged/;
 
 test('a new-rules phase listing exactly the maximum is accepted', t => {
   const { f, plan, run } = branchFixture(t);
   assert.equal(CRITERIA_MAX, 400);
-  body(f, plan, '01', criteria(CRITERIA_MAX - 150, 'first'));
-  body(f, plan, '02', `\n<success_criteria>\n${criteria(150, 'second').split('\n').slice(2).join('\n')}</success_criteria>\n`);
+  body(plan, '01', criteria(CRITERIA_MAX - 150, 'first'));
+  body(plan, '02', `\n<success_criteria>\n${criteria(150, 'second').split('\n').slice(2).join('\n')}</success_criteria>\n`);
   assert.equal(gate(run()), true);
 });
 
 test('one listed criterion over the maximum is refused across two plans', t => {
   const { f, plan, run } = branchFixture(t);
-  body(f, plan, '01', criteria(CRITERIA_MAX - 150, 'first'));
-  body(f, plan, '02', criteria(151, 'second'));
+  body(plan, '01', criteria(CRITERIA_MAX - 150, 'first'));
+  body(plan, '02', criteria(151, 'second'));
   const r = run();
   assert.equal(r.status, 1, r.output);
   assert.match(r.output, /- phase 1 lists 401 acceptance criteria.*at most 400.*split the phase/);
@@ -376,9 +377,9 @@ test('one listed criterion over the maximum is refused across two plans', t => {
 
 test('text in a criteria section that is not a list item warns once per section and is accepted', t => {
   const { f, plan, run } = branchFixture(t);
-  body(f, plan, '01', '\n## Acceptance criteria\n- one\n### Later checks\n- two\n- three\n');
-  body(f, plan, '02', '\n## Acceptance criteria\n- one\nThe feature works.\nAnd more prose.\n');
-  body(f, plan, '03', '\n<success_criteria>\n| Case | Result |\n|------|--------|\n</success_criteria>\n');
+  body(plan, '01', '\n## Acceptance criteria\n- REQ-1 one\n### Later checks\n- two\n- three\n');
+  body(plan, '02', '\n## Acceptance criteria\n- REQ-1 one\nThe feature works.\nAnd more prose.\n');
+  body(plan, '03', '\n<success_criteria>\n- REQ-1 one\n| Case | Result |\n|------|--------|\n</success_criteria>\n');
   const r = run();
   assert.equal(r.status, 0, r.output);
   const found = lines2(r, UNLISTED);
@@ -392,7 +393,7 @@ test('text in a criteria section that is not a list item warns once per section 
 
 test('the quoted line is cut to 120 bytes and holds no control characters', t => {
   const { f, plan, run } = branchFixture(t);
-  body(f, plan, '01', `\n## Acceptance criteria\n\u001b[31m${'é'.repeat(200)}\n`);
+  body(plan, '01', `\n## Acceptance criteria\n- REQ-1 one\n\u001b[31m${'é'.repeat(200)}\n`);
   const r = run();
   assert.equal(r.status, 0, r.output);
   const [line] = lines2(r, UNLISTED);
@@ -403,7 +404,7 @@ test('the quoted line is cut to 120 bytes and holds no control characters', t =>
 
 test('wrapped list items and HTML comments give no warning', t => {
   const { f, plan, run } = branchFixture(t);
-  body(f, plan, '01', '\n## Acceptance criteria\n\n<!-- a note\nover two lines -->\n- one\n  continued\n\n## Test strategy\nprose\n');
+  body(plan, '01', '\n## Acceptance criteria\n\n<!-- a note\nover two lines -->\n- REQ-1 one\n  continued\n\n## Test strategy\nprose\n');
   const r = run();
   assert.equal(r.status, 0, r.output);
   assert.equal(lines2(r, UNLISTED).length, 0, r.output);
@@ -415,9 +416,111 @@ for (const [name, arrange] of [
 ]) test(`a phase with criterion_gate ${name} gets neither the refusal nor the warning`, t => {
   const fx = branchFixture(t);
   arrange(fx);
-  body(fx.f, fx.plan, '01', `${criteria(CRITERIA_MAX + 1, 'many')}Trailing prose.\n`);
+  body(fx.plan, '01', `${criteria(CRITERIA_MAX + 1, 'many')}Trailing prose.\n`);
   const r = fx.run();
   assert.equal(r.status, 0, r.output);
   assert.equal(r.graph.epics['1'].criterion_gate, name === 'false' ? false : undefined);
   assert.equal(lines2(r, UNLISTED).length, 0, r.output);
+});
+
+const roadmap = (f, phases) => f.write('.planning/ROADMAP.md', `# Roadmap: widgets\n\n## Phases\n\n${phases}`);
+const listed = (...items) => `\n## Acceptance criteria\n${items.map(item => `- ${item}`).join('\n')}\n`;
+const refusals = r => r.output.split('\n').filter(line => line.startsWith('  - '));
+const UNLISTED_PLAN = /01-01-PLAN\.md: lists no acceptance criterion — add list items under "## Acceptance criteria"/;
+
+test('a new-rules plan that lists no criterion is refused, and only for that', t => {
+  const { plan, run } = branchFixture(t);
+  plan('01', undefined, '', 'REQ-1, REQ-2');
+  const r = run();
+  assert.equal(r.status, 1, r.output);
+  assert.equal(refusals(r).length, 1, r.output);
+  assert.match(r.output, UNLISTED_PLAN);
+});
+
+test('a plan requirement that no criterion cites is refused by name', t => {
+  const { plan, run } = branchFixture(t);
+  plan('01', undefined, listed('REQ-1 holds.', 'The page loads.'), 'REQ-1, REQ-2');
+  const r = run();
+  assert.equal(r.status, 1, r.output);
+  assert.equal(refusals(r).length, 1, r.output);
+  assert.match(r.output, /01-01-PLAN\.md: requirement REQ-2 is cited by no acceptance criterion — add a list item/);
+});
+
+test('an id inside a longer token does not cite the requirement', t => {
+  const { plan, run } = branchFixture(t);
+  plan('01', undefined, listed('REQ-10 holds.', 'XREQ-1 holds.', '1REQ-1 holds.', '_REQ-1 holds.', 'PRE-REQ-1 holds.',
+    'REQ-1a holds.', 'REQ-1_old holds.', 'REQ-1-2 holds.', 'éREQ-1 holds.'));
+  const r = run();
+  assert.equal(r.status, 1, r.output);
+  assert.match(r.output, /01-01-PLAN\.md: requirement REQ-1 is cited by no acceptance criterion/);
+});
+
+for (const item of ['REQ-1', '(REQ-1) holds.', 'REQ-1: holds.', 'Done, per REQ-1.', 'REQ-2/REQ-1 hold.', '**REQ-1** holds.']) {
+  test(`the criterion "${item}" cites REQ-1 as a whole token`, t => {
+    const { plan, run } = branchFixture(t);
+    plan('01', undefined, listed(item));
+    assert.equal(gate(run()), true);
+  });
+}
+
+test('a ROADMAP phase requirement that no plan carries is refused by name', t => {
+  const { f, plan, run } = branchFixture(t);
+  roadmap(f, '### Phase 1: Widgets\n**Requirements**: REQ-1, REQ-2, REQ-7\n');
+  plan('02', undefined, listed('REQ-2 holds.'), 'REQ-2');
+  const r = run();
+  assert.equal(r.status, 1, r.output);
+  assert.equal(refusals(r).length, 1, r.output);
+  assert.match(r.output, /- phase 1: ROADMAP requirement REQ-7 is in no plan — add it to requirements\[\] of a plan/);
+  roadmap(f, '### Phase 1: Widgets\n**Requirements**: REQ-1, REQ-2\n');
+  assert.equal(gate(run()), true);
+});
+
+for (const [name, phases] of [
+  ['no ROADMAP', null],
+  ['no phase heading', '### Phase 2: Gears\n**Requirements**: REQ-7\n'],
+  ['no requirement line before the next phase', '### Phase 1: Widgets\n\n### Phase 2: Gears\n**Requirements**: REQ-7\n'],
+  ['no requirement line before an inserted phase', '### Phase 1: Widgets\n\n### Phase 1.1: Gears\n**Requirements**: REQ-7\n'],
+  ['no requirement line before the next section', '### Phase 1: Widgets\n\n## Backlog\n\n**Requirements**: REQ-7\n'],
+]) test(`${name} leaves nothing to check for the phase`, t => {
+  const { f, run } = branchFixture(t);
+  if (phases) roadmap(f, phases);
+  assert.equal(gate(run()), true);
+});
+
+test('a decimal phase is not held to the requirement line of its whole-number phase', t => {
+  const { f, run } = branchFixture(t);
+  phasePlan(f, '2.5', 'gears');
+  roadmap(f, '### Phase 2: Cogs\n**Requirements**: REQ-7\n');
+  const r = run();
+  assert.equal(r.status, 0, r.output);
+  assert.equal(r.graph.epics['2.5'].criterion_gate, true);
+});
+
+const untraceable = ({ f, plan }) => {
+  plan('01', undefined, '');
+  plan('02', undefined, listed('The page loads.'), 'REQ-2');
+  roadmap(f, '### Phase 1: Widgets\n**Requirements**: REQ-9\n');
+};
+
+test('a phase with criterion_gate true gets all three refusals together', t => {
+  const fx = branchFixture(t);
+  untraceable(fx);
+  const r = fx.run();
+  assert.equal(r.status, 1, r.output);
+  assert.equal(refusals(r).length, 3, r.output);
+  assert.match(r.output, UNLISTED_PLAN);
+  assert.match(r.output, /01-02-PLAN\.md: requirement REQ-2 is cited by no acceptance criterion/);
+  assert.match(r.output, /phase 1: ROADMAP requirement REQ-9 is in no plan/);
+});
+
+for (const [name, arrange] of [
+  ['false', ({ f }) => f.write(STATE, merged)],
+  ['absent', ({ record }) => record({}, 'feat/widgets')],
+]) test(`a phase with criterion_gate ${name} gets none of the three refusals`, t => {
+  const fx = branchFixture(t);
+  arrange(fx);
+  untraceable(fx);
+  const r = fx.run();
+  assert.equal(r.status, 0, r.output);
+  assert.equal(r.graph.epics['1'].criterion_gate, name === 'false' ? false : undefined);
 });
