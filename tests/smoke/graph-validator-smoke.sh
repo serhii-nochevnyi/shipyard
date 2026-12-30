@@ -228,8 +228,9 @@ delivery:
 ---
 ## Goal
 x
-## Acceptance criteria
+<success_criteria>
 - REQ-1 holds.
+</success_criteria>
 EOF
 if out="$(run_validator comments)"; then
   files="$(node -e 'console.log(JSON.stringify(require(process.argv[1]).tickets["T-01-01"].files))' \
@@ -498,8 +499,9 @@ delivery:
   ticket: T-01-01
 ---
 x
-## Acceptance criteria
+<success_criteria>
 - REQ-1 holds.
+</success_criteria>
 EOF
 rejects brokenfm 'unterminated flow' "a malformed frontmatter line is reported with its location"
 
@@ -788,8 +790,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
-## Acceptance criteria
+<success_criteria>
 - REQ-1 holds.
+</success_criteria>
 EOF
 cat > "$WORK/hygieneproject/.planning/phases/02-crash-fix/01-PLAN.md" <<'EOF'
 ---
@@ -807,8 +810,9 @@ delivery:
   jira: MYD-123
 ---
 Goal: x
-## Acceptance criteria
+<success_criteria>
 - REQ-2 holds.
+</success_criteria>
 EOF
 if out="$(run_validator hygieneproject)"; then
   j="$WORK/hygieneproject/.planning/graph/tickets.json"
@@ -849,8 +853,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
-## Acceptance criteria
+<success_criteria>
 - REQ-1 holds.
+</success_criteria>
 EOF
 if out="$(run_validator shipyardproject)"; then
   node -e '
@@ -881,8 +886,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
-## Acceptance criteria
+<success_criteria>
 - REQ-1 holds.
+</success_criteria>
 EOF
 cat > "$WORK/dupslug/.planning/phases/01-x/02-PLAN.md" <<'EOF'
 ---
@@ -899,8 +905,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
-## Acceptance criteria
+<success_criteria>
 - REQ-2 holds.
+</success_criteria>
 EOF
 rejects dupslug 'DUPLICATE_BRANCH' "two tickets whose titles collapse to the same slug fail with DUPLICATE_BRANCH"
 rejects dupslug 'T-01-01, T-01-02' "…and the error names both colliding ticket ids"
