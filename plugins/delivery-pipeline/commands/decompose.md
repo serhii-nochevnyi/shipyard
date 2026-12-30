@@ -468,9 +468,13 @@ context first, then one callback set, then materialization verification.
    ---
    # wave: 1 + max(wave of dependencies); no dependencies = 1. The graph is
    # authoritative — validate-graph recomputes the depth and warns on a mismatch.
-   # requirements: REQUIRED. Requirement ids from ROADMAP.md; an empty array is a
-   # BLOCKER in both the GSD plan-checker and Gate 2. Importing from a tracker with
-   # no ROADMAP requirements — add a REQ entry to ROADMAP, or use the tracker id.
+   # requirements: REQUIRED. Requirement ids from ROADMAP.md only; an empty array is
+   # a BLOCKER in both the GSD plan-checker and Gate 2. An external story is first
+   # recorded as a requirement in ROADMAP.md, and the plan cites that id.
+   # Acceptance criteria: each id in requirements is cited by at least one criterion,
+   # and a criterion is never a reference to the Goal. Only list items are judged —
+   # a subheading, prose or a table inside a criteria section is not read, so write
+   # each criterion as one list item. A phase lists at most 400 criteria in all.
    phase: <NN>
    plan: <MM>
    title: "<ticket title>"

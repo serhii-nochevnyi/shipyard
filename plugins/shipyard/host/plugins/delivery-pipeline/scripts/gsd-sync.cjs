@@ -410,9 +410,10 @@ function parseRoadmap(text) {
 function parsePhaseRequirements(cleanRoadmap, phaseNumberValue) {
   const start = cleanRoadmap.search(new RegExp(`^###\\s+Phase\\s+${phaseNumberValue}\\s*:`, 'm'));
   if (start < 0) return [];
-  const rest = cleanRoadmap.slice(start);
-  const next = rest.search(/^###\s+Phase\s+\d+\s*:/m);
-  const section = next > 0 ? rest.slice(0, next) : rest;
+  // @invariant: a phase section ends at the next phase heading of any number, or at a level 1-2 heading.
+  const rest = cleanRoadmap.slice(start).split('\n').slice(1).join('\n');
+  const next = rest.search(/^(?:#{1,2}\s|###\s+Phase\s+[\d.]+\s*:)/m);
+  const section = next >= 0 ? rest.slice(0, next) : rest;
   const m = section.match(/\*\*Requirements\*\*\s*:\s*([^\n]+)/i);
   return m ? [...m[1].matchAll(/[A-Z][A-Z0-9]+-\d+/g)].map((x) => x[0]) : [];
 }
@@ -1563,6 +1564,7 @@ module.exports = {
   parseArgs,
   resolveSyncGraph,
   parseRoadmap,
+  parsePhaseRequirements,
   integrationStatus,
   verificationEvidence,
   canonicalTicket,
