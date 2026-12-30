@@ -29,6 +29,13 @@ delivered in v1.6.0. Work is limited to the Shipyard plugin, its installer, its 
 - **D-10** (ADR-042 R-17, REQ-286): Documentation: the README states the grant refusals, and where raw output is kept and that it is unredacted.
 - **D-11** (ADR-042 R-18, REQ-287): Linux sockets: ADR-041 R-4 is restated: a Linux socket grant is refused in its sockets with a warning, not in the launch. No code changes.
 
+## Answers to the research open questions (operator, 2026-12-30)
+
+- **D-12** (refines D-06): each requirement id of a plan is cited by at least one of its acceptance criteria. A criterion without an id is allowed.
+- **D-13** (refines D-05): a host-written repair plan carries a fixed host sentence with the plan's requirement ids and one cleaned, length-bounded line, the fix title: no control characters, markup or newlines. When cleaning leaves nothing, the sentence names the listed files instead.
+- **D-14** (refines D-07): a delivered ticket is a merged ticket. A phase with open pull requests and nothing merged gets the new rules; the release notes tell the operator to upgrade between epics.
+- **D-15** (refines D-09): the outbound check keeps its private empty `CODEX_HOME` and never uses the operator's Codex sign-in. A policy layer it cannot see counts as not detectable: warn, record, document.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: at most 15 tickets including one release ticket.
