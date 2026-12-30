@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 974ee244151acecd3ab65ef32ee5d805ff0061d86ebd1c2c11f813c19bb24e97
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1767e90ab724555ed26b4fe7e53f2a19f7274c1936584a3d207ec2724d8058d8
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 974ee244151acecd3ab65ef32ee5d805ff0061d86ebd1c2c11f813c19bb24e97
+shipyard_source_fingerprint: 1767e90ab724555ed26b4fe7e53f2a19f7274c1936584a3d207ec2724d8058d8
 ---
 
 # Phase 45: Planning-tree writer lease with owner, base revision and a monotonic fencing token — Delivery Projection

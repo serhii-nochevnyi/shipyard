@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 29f53ff7f9e5eadbbb81a8aeb95ead82fd78512f335173a1befce49ca1f5701b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b36388a483149f2765cf4980e1da1abbdc98ac03c04234d8886a7b63435a049c
 phase: 43-target-project-delivery-at-scale
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 29f53ff7f9e5eadbbb81a8aeb95ead82fd78512f335173a1befce49ca1f5701b
+shipyard_source_fingerprint: b36388a483149f2765cf4980e1da1abbdc98ac03c04234d8886a7b63435a049c
 ---
 
 # Phase 43: Resolve the publish-gate base from the recorded ticket base and origin/HEAD; the pre-push hook passes the ticket — Delivery Projection

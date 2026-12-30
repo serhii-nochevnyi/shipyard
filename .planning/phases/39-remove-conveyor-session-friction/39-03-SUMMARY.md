@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d839c4504e0c1a4d25befa3b2a395009c2b4ebd9f8146de30d2ed68536117427
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 00cf82ef965d45165628a3fac3ae59d7973625592ac25d001e18ef068ccd8b01
 phase: 39-remove-conveyor-session-friction
 plan: 03
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-25
+completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d839c4504e0c1a4d25befa3b2a395009c2b4ebd9f8146de30d2ed68536117427
+shipyard_source_fingerprint: 00cf82ef965d45165628a3fac3ae59d7973625592ac25d001e18ef068ccd8b01
 ---
 
 # Phase 39: Enforce the stop gate only in deliver-armed sessions — Delivery Projection

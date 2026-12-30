@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: debafd14e92d3f9c7ce6099d9f77798a24a1222659e58c9ecaa33dc86ed37327
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d6d3a5f7128e52655a106a4f5969a8ce6246dd7d38912d05bdb63df65663be21
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 26
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: debafd14e92d3f9c7ce6099d9f77798a24a1222659e58c9ecaa33dc86ed37327
+shipyard_source_fingerprint: d6d3a5f7128e52655a106a4f5969a8ce6246dd7d38912d05bdb63df65663be21
 ---
 
 # Phase 40: Expose capture, live, release, digest-refresh and dogfood commands through make and document them — Delivery Projection

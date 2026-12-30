@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3263205f98ddc58893c9e8e9dbada05e2c563be3eea6dbf193ca6b40d501fcec
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8c5e796e9b0f008c6110e8e49105faadb132480ae99d775b3d1df03db227586c
 phase: 28-a-mechanism-nobody-connected-is-not-a-mechanism
 plan: 08
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-09
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 3263205f98ddc58893c9e8e9dbada05e2c563be3eea6dbf193ca6b40d501fcec
+shipyard_source_fingerprint: 8c5e796e9b0f008c6110e8e49105faadb132480ae99d775b3d1df03db227586c
 ---
 
 # Phase 28: A clean exit is not evidence of a coherent result — Delivery Projection

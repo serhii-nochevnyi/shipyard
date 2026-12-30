@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: aecaa42ea3285060d1f01aeb4b1de0907cb927ef4822c9e81ab8123ee3d1a26d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1b8fdfad7f4ef4c45267f6eabb83067d754c01e14aa6edcdf158789153ec626c
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 24
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: aecaa42ea3285060d1f01aeb4b1de0907cb927ef4822c9e81ab8123ee3d1a26d
+shipyard_source_fingerprint: 1b8fdfad7f4ef4c45267f6eabb83067d754c01e14aa6edcdf158789153ec626c
 ---
 
 # Phase 40: Rewrite deliver.md around the dispatch entry point, in-flight record, sentinel preflight and clean publication — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 99512c72735607e90081583ed14ae7b533c1a6a8c315afad0b96157b0b22c859
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6266ce3925924a96ad18f2f711f510671321164511273b2ae654f466e58ae5e0
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 18
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-10-01
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 99512c72735607e90081583ed14ae7b533c1a6a8c315afad0b96157b0b22c859
+shipyard_source_fingerprint: 6266ce3925924a96ad18f2f711f510671321164511273b2ae654f466e58ae5e0
 ---
 
 # Phase 45: Fence durable receipt rollback and refresh the 0.70.0 Codex package — Delivery Projection

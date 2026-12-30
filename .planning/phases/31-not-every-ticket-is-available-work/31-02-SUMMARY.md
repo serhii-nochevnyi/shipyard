@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fedcc48eb14a5448a882cdbf2ee576444de179bce34ac2e0b9c5d269ac6fa31a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: aacabaeac8558dbbf3cd21adf77f13f8c2ce25260e02de81b5c18779cfe5d52c
 phase: 31-not-every-ticket-is-available-work
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-14
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: fedcc48eb14a5448a882cdbf2ee576444de179bce34ac2e0b9c5d269ac6fa31a
+shipyard_source_fingerprint: aacabaeac8558dbbf3cd21adf77f13f8c2ce25260e02de81b5c18779cfe5d52c
 ---
 
 # Phase 31: Declare opt-in Jira To Do statuses — Delivery Projection

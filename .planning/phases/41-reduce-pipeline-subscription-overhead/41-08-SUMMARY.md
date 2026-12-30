@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 93e728e92c4cada5cf6a7318ec6e0cf328fb1e87bcddafe9d888c62174ca1f09
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 35f0ce4d5894e133fe7c7b30b936f0adbdb5fb192d124484d94cde816c8c6cf6
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 08
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 93e728e92c4cada5cf6a7318ec6e0cf328fb1e87bcddafe9d888c62174ca1f09
+shipyard_source_fingerprint: 35f0ce4d5894e133fe7c7b30b936f0adbdb5fb192d124484d94cde816c8c6cf6
 ---
 
 # Phase 41: Unblock pushes: header-free state YAML and a pre-push gate that resolves the worktree through git — Delivery Projection

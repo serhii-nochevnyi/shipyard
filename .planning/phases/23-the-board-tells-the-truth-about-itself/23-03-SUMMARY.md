@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6edc1dedc4b7376bbd4674494ed66a28733caa65c84a82229a431cb2f9148b97
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e14821a219a6911fea2c64329e12ca5772793b4bc52084df439b360ebf83c33d
 phase: 23-the-board-tells-the-truth-about-itself
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6edc1dedc4b7376bbd4674494ed66a28733caa65c84a82229a431cb2f9148b97
+shipyard_source_fingerprint: e14821a219a6911fea2c64329e12ca5772793b4bc52084df439b360ebf83c33d
 ---
 
 # Phase 23: Two test files stop lying about the code they test — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 020e4666dbe50359f00fc5462d061f4147b39da9afa18a8fadfd656ca5373081
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ec5949e9f2a389fc6027770d8fcacc8a6aeea9bb98edd3094fc7a40d495cb197
 phase: 26-positive-evidence-before-a-mutation
 plan: 10
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 020e4666dbe50359f00fc5462d061f4147b39da9afa18a8fadfd656ca5373081
+shipyard_source_fingerprint: ec5949e9f2a389fc6027770d8fcacc8a6aeea9bb98edd3094fc7a40d495cb197
 ---
 
 # Phase 26: Left behind is evidence, not arithmetic — Delivery Projection

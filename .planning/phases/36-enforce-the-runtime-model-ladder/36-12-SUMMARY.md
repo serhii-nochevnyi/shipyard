@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 14ab3e3387400a4933900403ccf7bfefd44e5bcb48a2cae485edb6dc7476ba21
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a9c733c114aefc60c0339e634ba86f488e119a6f5875b62df437dd0e7e691896
 phase: 36-enforce-the-runtime-model-ladder
 plan: 12
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-16
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 14ab3e3387400a4933900403ccf7bfefd44e5bcb48a2cae485edb6dc7476ba21
+shipyard_source_fingerprint: a9c733c114aefc60c0339e634ba86f488e119a6f5875b62df437dd0e7e691896
 ---
 
 # Phase 36: Supersede obsolete ladder documentation — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 89912ec34e86b548d57be0ca3a8dc83e56f704a9240378966c2a326d237fee01
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d11da7c0258041df50a48a6ba7a4587288bf032b11deb728e3e742e150dc2181
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 89912ec34e86b548d57be0ca3a8dc83e56f704a9240378966c2a326d237fee01
+shipyard_source_fingerprint: d11da7c0258041df50a48a6ba7a4587288bf032b11deb728e3e742e150dc2181
 ---
 
 # Phase 24: A plan defect needs no green between its signatures — Delivery Projection

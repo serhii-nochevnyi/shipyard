@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6800c114789db4a783f4f89024e290fb7f97dd5989ffd8a4e7743bba52ec3b44
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d7e1117418b0f81abec9bacf22dfa13cd39bea65ee1a46f3946b7e782db3d6f3
 phase: 38-runtime-model-ladder-recovery
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-24
+completed: 2026-09-23
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6800c114789db4a783f4f89024e290fb7f97dd5989ffd8a4e7743bba52ec3b44
+shipyard_source_fingerprint: d7e1117418b0f81abec9bacf22dfa13cd39bea65ee1a46f3946b7e782db3d6f3
 ---
 
 # Phase 38: Connect Claude judgement roles through the trusted host — Delivery Projection

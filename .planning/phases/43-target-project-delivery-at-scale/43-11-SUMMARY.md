@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c6800aa7e6019861cd4754371b01da5f3733a51c287eb36285862809d48fb570
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3006470eade4938c7b33a3a2b02dc371bbba09b837ccfaa3b0224986798ab9d2
 phase: 43-target-project-delivery-at-scale
 plan: 11
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: c6800aa7e6019861cd4754371b01da5f3733a51c287eb36285862809d48fb570
+shipyard_source_fingerprint: 3006470eade4938c7b33a3a2b02dc371bbba09b837ccfaa3b0224986798ab9d2
 ---
 
 # Phase 43: Bind pre-existing Jira issues by recorded key: never create, refuse an unknown key, unlabelled issues are transitioned and commented only — Delivery Projection

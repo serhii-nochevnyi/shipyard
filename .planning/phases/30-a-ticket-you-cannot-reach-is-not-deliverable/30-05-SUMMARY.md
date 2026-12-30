@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a0c7c1d30bd8094108ac6cda4ee408109afd3eb94a3bfecaf27e2b97cd1bd832
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6cd72a9ab1dede325bc2d5594b438c943b3412ba778563a22c982bd0a1f5b858
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 05
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-12
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a0c7c1d30bd8094108ac6cda4ee408109afd3eb94a3bfecaf27e2b97cd1bd832
+shipyard_source_fingerprint: 6cd72a9ab1dede325bc2d5594b438c943b3412ba778563a22c982bd0a1f5b858
 ---
 
 # Phase 30: Validate repository destinations with the existing nesting rule — Delivery Projection

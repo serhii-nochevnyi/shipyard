@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b9ec416b99780c8386b7fb5c8d5fb1f3e28fd1c494d2669a62047b15dde196a5
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c467c743fa53f96f201f5a0799985468bb22967eec4dda65e25fddbf9f247600
 phase: 29-the-tracker-is-a-projection-and-a-projection-is-driven
 plan: 05
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-10
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: b9ec416b99780c8386b7fb5c8d5fb1f3e28fd1c494d2669a62047b15dde196a5
+shipyard_source_fingerprint: c467c743fa53f96f201f5a0799985468bb22967eec4dda65e25fddbf9f247600
 ---
 
 # Phase 29: The recorder refuses a bare done, and the journal owns the event — Delivery Projection

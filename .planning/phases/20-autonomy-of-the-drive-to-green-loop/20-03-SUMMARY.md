@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9003c1edcca9aaa157f62910256af33719ee40c3f410afb4a5a4fde25fdf762d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 68e07ac3c25729b5b0732f88747edf001efc09f6c0aff1daa75dcab6e3a88396
 phase: 20-autonomy-of-the-drive-to-green-loop
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 9003c1edcca9aaa157f62910256af33719ee40c3f410afb4a5a4fde25fdf762d
+shipyard_source_fingerprint: 68e07ac3c25729b5b0732f88747edf001efc09f6c0aff1daa75dcab6e3a88396
 ---
 
 # Phase 20: plan_defect: the third terminal outcome in the escalation store — Delivery Projection

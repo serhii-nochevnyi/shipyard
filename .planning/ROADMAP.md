@@ -930,9 +930,9 @@ Native-role policy changes are authorized for investigation and implementation a
 <!-- shipyard:gsd-sync:begin -->
 ## Shipyard synchronization (generated)
 
-- Source fingerprint: `26b052353e5cccaa37280b370b51e23ed307f2359d785b3db582e5279bfdffe6`
-- Plans merged: 253/282
-- Phases verified: 10/29
+- Source fingerprint: `d7e7d2e0b61dc396c7f3b1897edd376a69fcc980014e43edc0ba5abffee84345`
+- Plans merged: 389/389
+- Phases verified: 12/33
 - Current phase: 20
 
 | Phase | Plans | Merged | Verification |
@@ -965,7 +965,11 @@ Native-role policy changes are authorized for investigation and implementation a
 | 45 — Close residual pipeline efficiency gaps | 18 | 18 | gaps_found |
 | 46 — Refresh the native runtime model ladder | 6 | 6 | gaps_found |
 | 47 — Complete deferred decomposition wait attribution | 0 | 0 | pending |
-| 50 — Make launch and upgrade reliable | 29 | 0 | pending |
+| 50 — Make launch and upgrade reliable | 29 | 29 | pending |
+| 54 — Let an operator grant one more code-review round | 15 | 15 | pending |
+| 58 — Cover every epic with review and repair it unattended | 62 | 62 | pending |
+| 59 — Sandbox opt-in and unattended delivery defects | 14 | 14 | passed |
+| 60 — Unattended delivery without manual repair | 16 | 16 | passed |
 
 <!-- shipyard:gsd-sync:end -->
 

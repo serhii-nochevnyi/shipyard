@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 2e5be244ffa9da27cd68735fd7396799ca729756e9435361e997765770e82b1d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bfadad7cb07e70e241d850751b448757de83b95c2a0982cb42d963847e4d6d1b
 phase: 39-remove-conveyor-session-friction
 plan: 08
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 2e5be244ffa9da27cd68735fd7396799ca729756e9435361e997765770e82b1d
+shipyard_source_fingerprint: bfadad7cb07e70e241d850751b448757de83b95c2a0982cb42d963847e4d6d1b
 ---
 
 # Phase 39: State and enforce the research handback summary bound — Delivery Projection

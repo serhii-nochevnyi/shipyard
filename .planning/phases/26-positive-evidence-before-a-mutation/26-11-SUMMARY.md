@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0ad9ede66f8ddd2c79729add1690607bcabad814804d071741f2d6a0e4449338
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b16da7b6414d2b03b2b7418afcb162c18a0c7f21fed4818b373d5dd496be349e
 phase: 26-positive-evidence-before-a-mutation
 plan: 11
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 0ad9ede66f8ddd2c79729add1690607bcabad814804d071741f2d6a0e4449338
+shipyard_source_fingerprint: b16da7b6414d2b03b2b7418afcb162c18a0c7f21fed4818b373d5dd496be349e
 ---
 
 # Phase 26: Unavailable is not empty — Delivery Projection

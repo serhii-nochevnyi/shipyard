@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 25d8fa2bc3f807b7a1f116726e75bcf4771b2b744821d3e19ad0ca094495c21d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 152063231c93d3ac732706c26390bbf2b0bf21b20b66699ed1ab5c3cf632f2bc
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 17
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-10-01
+completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 25d8fa2bc3f807b7a1f116726e75bcf4771b2b744821d3e19ad0ca094495c21d
+shipyard_source_fingerprint: 152063231c93d3ac732706c26390bbf2b0bf21b20b66699ed1ab5c3cf632f2bc
 ---
 
 # Phase 45: Select and validate an isolated Codex dogfood home before marketplace activity — Delivery Projection

@@ -1,8 +1,8 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b7721a5d6e45f3da5b716762fa6079621f606636eaaea72fb38ed938390d5312
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 538e9c535dd9c1839fd18a9f4bcd03932c03e8125e9fe397e7fcbc35575075aa
 phase: 50
 status: human_needed
-shipyard_source_fingerprint: b7721a5d6e45f3da5b716762fa6079621f606636eaaea72fb38ed938390d5312
+shipyard_source_fingerprint: 538e9c535dd9c1839fd18a9f4bcd03932c03e8125e9fe397e7fcbc35575075aa
 ---
 
 # Phase 50: Make launch and upgrade reliable — Verification Projection
@@ -13,7 +13,7 @@ shipyard_source_fingerprint: b7721a5d6e45f3da5b716762fa6079621f606636eaaea72fb38
 
 | Truth | Evidence | Status |
 |---|---|---|
-| Every phase plan is accounted for | 0/29 delivery records are merged | ? UNCERTAIN |
+| Every phase plan is accounted for | 29/29 delivery records are merged | ✓ VERIFIED |
 | Integration is coherent | INTEGRATION.md is missing | ? UNCERTAIN |
 | Verification evidence is present | INTEGRATION.md is missing | ? UNCERTAIN |
 
@@ -21,35 +21,35 @@ shipyard_source_fingerprint: b7721a5d6e45f3da5b716762fa6079621f606636eaaea72fb38
 
 | Ticket | Delivery | Plan status |
 |---|---|---|
-| T-50-01 | pending | ? UNCERTAIN |
-| T-50-02 | pr-open | ? UNCERTAIN |
-| T-50-03 | pending | ? UNCERTAIN |
-| T-50-04 | pr-open | ? UNCERTAIN |
-| T-50-05 | pr-open | ? UNCERTAIN |
-| T-50-06 | pr-open | ? UNCERTAIN |
-| T-50-07 | pending | ? UNCERTAIN |
-| T-50-08 | pending | ? UNCERTAIN |
-| T-50-09 | pending | ? UNCERTAIN |
-| T-50-10 | pending | ? UNCERTAIN |
-| T-50-11 | pending | ? UNCERTAIN |
-| T-50-12 | pending | ? UNCERTAIN |
-| T-50-13 | pending | ? UNCERTAIN |
-| T-50-14 | pending | ? UNCERTAIN |
-| T-50-15 | pending | ? UNCERTAIN |
-| T-50-16 | pending | ? UNCERTAIN |
-| T-50-17 | pending | ? UNCERTAIN |
-| T-50-18 | pending | ? UNCERTAIN |
-| T-50-19 | pending | ? UNCERTAIN |
-| T-50-20 | pending | ? UNCERTAIN |
-| T-50-21 | pending | ? UNCERTAIN |
-| T-50-22 | pending | ? UNCERTAIN |
-| T-50-23 | pending | ? UNCERTAIN |
-| T-50-24 | pending | ? UNCERTAIN |
-| T-50-25 | pending | ? UNCERTAIN |
-| T-50-26 | pending | ? UNCERTAIN |
-| T-50-27 | pending | ? UNCERTAIN |
-| T-50-28 | pending | ? UNCERTAIN |
-| T-50-29 | pending | ? UNCERTAIN |
+| T-50-01 | merged | ✓ VERIFIED |
+| T-50-02 | merged | ✓ VERIFIED |
+| T-50-03 | merged | ✓ VERIFIED |
+| T-50-04 | merged | ✓ VERIFIED |
+| T-50-05 | merged | ✓ VERIFIED |
+| T-50-06 | merged | ✓ VERIFIED |
+| T-50-07 | merged | ✓ VERIFIED |
+| T-50-08 | merged | ✓ VERIFIED |
+| T-50-09 | merged | ✓ VERIFIED |
+| T-50-10 | merged | ✓ VERIFIED |
+| T-50-11 | merged | ✓ VERIFIED |
+| T-50-12 | merged | ✓ VERIFIED |
+| T-50-13 | merged | ✓ VERIFIED |
+| T-50-14 | merged | ✓ VERIFIED |
+| T-50-15 | merged | ✓ VERIFIED |
+| T-50-16 | merged | ✓ VERIFIED |
+| T-50-17 | merged | ✓ VERIFIED |
+| T-50-18 | merged | ✓ VERIFIED |
+| T-50-19 | merged | ✓ VERIFIED |
+| T-50-20 | merged | ✓ VERIFIED |
+| T-50-21 | merged | ✓ VERIFIED |
+| T-50-22 | merged | ✓ VERIFIED |
+| T-50-23 | merged | ✓ VERIFIED |
+| T-50-24 | merged | ✓ VERIFIED |
+| T-50-25 | merged | ✓ VERIFIED |
+| T-50-26 | merged | ✓ VERIFIED |
+| T-50-27 | merged | ✓ VERIFIED |
+| T-50-28 | merged | ✓ VERIFIED |
+| T-50-29 | merged | ✓ VERIFIED |
 
 ## Verification Commands
 
@@ -57,4 +57,4 @@ shipyard_source_fingerprint: b7721a5d6e45f3da5b716762fa6079621f606636eaaea72fb38
 
 ## Gaps Summary
 
-**Not green:** 29 plan(s) are not merged.
+**Not green:** INTEGRATION.md is missing.

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8725b538652f662d40873b3193ff6e35705298a485cbbdf5f7fee7953e219732
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 88ac2a2460ef856e5e8d02a8ad325aa145f1e76bb83163c1c349cd0aac110506
 phase: 33-reduce-orchestration-context-and-transfer-sessions-safely
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8725b538652f662d40873b3193ff6e35705298a485cbbdf5f7fee7953e219732
+shipyard_source_fingerprint: 88ac2a2460ef856e5e8d02a8ad325aa145f1e76bb83163c1c349cd0aac110506
 ---
 
 # Phase 33: Build targeted launch packets with required policy and backlog — Delivery Projection

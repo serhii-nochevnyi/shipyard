@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: efa12e95248e8b741bdcf28bfbad488de7522293afaa82ef9d821739286c8b85
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1008476244a9f2c1b8317bfdf92dd6371ec6c199a14bf8f645dcaf9f86112e20
 phase: 43-target-project-delivery-at-scale
 plan: 12
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-29
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: efa12e95248e8b741bdcf28bfbad488de7522293afaa82ef9d821739286c8b85
+shipyard_source_fingerprint: 1008476244a9f2c1b8317bfdf92dd6371ec6c199a14bf8f645dcaf9f86112e20
 ---
 
 # Phase 43: human_checkpoint takes review or merge; true keeps meaning merge; Gate 2 states the consequence; stats keep attribution — Delivery Projection

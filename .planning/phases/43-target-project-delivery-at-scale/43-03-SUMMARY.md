@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 24a2fd94e42058dec80f323ae545a5f7969f17b9486d18d57fafaa10687cf7e8
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5eec91916132f98c3165f1b87e2e5e96b9b1fc66f5194a975523e0a1d30f0b57
 phase: 43-target-project-delivery-at-scale
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 24a2fd94e42058dec80f323ae545a5f7969f17b9486d18d57fafaa10687cf7e8
+shipyard_source_fingerprint: 5eec91916132f98c3165f1b87e2e5e96b9b1fc66f5194a975523e0a1d30f0b57
 ---
 
 # Phase 43: Allow configured per-repository comment markers; edits of existing comments are not additions — Delivery Projection

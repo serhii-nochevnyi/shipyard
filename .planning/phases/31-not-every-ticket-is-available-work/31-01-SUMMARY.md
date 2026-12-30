@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fb109217eb3e579df8e3ac6d0dce0068452980ff3ea31e9a4dea723baf6613bb
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 46745963768ae817d74a33e83d2d1cfab8c71cc29026f2443bdd0be95d07dbe5
 phase: 31-not-every-ticket-is-available-work
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-14
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: fb109217eb3e579df8e3ac6d0dce0068452980ff3ea31e9a4dea723baf6613bb
+shipyard_source_fingerprint: 46745963768ae817d74a33e83d2d1cfab8c71cc29026f2443bdd0be95d07dbe5
 ---
 
 # Phase 31: Remove the external ticket import shortcut — Delivery Projection

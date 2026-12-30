@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bbf648ba0e93bea00aa0fdbd7cd3c561cd8d9535a0dd2411f5a40ac9debd2a57
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 4c235ec3b4d01898374afdc2581b5c55080fd30bd3eca6a0b1c09cd5e9b72921
 phase: 25-the-conveyor-follows-the-models-it-runs-on
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bbf648ba0e93bea00aa0fdbd7cd3c561cd8d9535a0dd2411f5a40ac9debd2a57
+shipyard_source_fingerprint: 4c235ec3b4d01898374afdc2581b5c55080fd30bd3eca6a0b1c09cd5e9b72921
 ---
 
 # Phase 25: A Codex agent carries the model its effort needs — Delivery Projection

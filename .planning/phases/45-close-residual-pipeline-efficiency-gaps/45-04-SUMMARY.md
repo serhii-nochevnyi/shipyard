@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7d5687b44348c77361830be2830eb67f24627543fa7de26053ca0c087cc13d98
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 146b8270e3500e722484ebcf13c886e1d2bee9ea00fd80e3d21ab0638ca2954f
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 7d5687b44348c77361830be2830eb67f24627543fa7de26053ca0c087cc13d98
+shipyard_source_fingerprint: 146b8270e3500e722484ebcf13c886e1d2bee9ea00fd80e3d21ab0638ca2954f
 ---
 
 # Phase 45: codex-decompose-host run lease uses an injected clock and heartbeat so the native-child test is deterministic — Delivery Projection

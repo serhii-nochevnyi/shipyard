@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: da926196197afd25ebd174f3867f14984af9506c1bb3f61ce2c3b83fa2cdf524
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9880604d1c148cb53561a7dbabb22efec0797c12c64fa68709aadca4bb136558
 phase: 26-positive-evidence-before-a-mutation
 plan: 12
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: da926196197afd25ebd174f3867f14984af9506c1bb3f61ce2c3b83fa2cdf524
+shipyard_source_fingerprint: 9880604d1c148cb53561a7dbabb22efec0797c12c64fa68709aadca4bb136558
 ---
 
 # Phase 26: A wave is cut to a concurrency the session can afford — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 26504c34c91f1ac17b0535c023624b5013f9abf22ecc6f68ea7155e90ea59e3e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7fdb635beb6c3ec93311f2a02aeccf4e614a5658a025af00b5fc4180b84b49a3
 phase: 38-runtime-model-ladder-recovery
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-23
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 26504c34c91f1ac17b0535c023624b5013f9abf22ecc6f68ea7155e90ea59e3e
+shipyard_source_fingerprint: 7fdb635beb6c3ec93311f2a02aeccf4e614a5658a025af00b5fc4180b84b49a3
 ---
 
 # Phase 38: Apply typed Claude GSD agents to decomposition — Delivery Projection

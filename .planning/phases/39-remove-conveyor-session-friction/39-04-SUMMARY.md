@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: be646d696446e9a5efbcd18b0fc21dc86321c0835f80451bb79cf6b4d4943e01
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b72dd2d5c12077fe0f2501a8e5f77ecf88cd44adea19dc4895230522cf18ff4b
 phase: 39-remove-conveyor-session-friction
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: be646d696446e9a5efbcd18b0fc21dc86321c0835f80451bb79cf6b4d4943e01
+shipyard_source_fingerprint: b72dd2d5c12077fe0f2501a8e5f77ecf88cd44adea19dc4895230522cf18ff4b
 ---
 
 # Phase 39: Make the auto-route hook stdin-aware with an investigate route — Delivery Projection

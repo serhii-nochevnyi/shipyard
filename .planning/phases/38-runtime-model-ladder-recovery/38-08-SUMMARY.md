@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 648159b561c93527b85732673541508260c5031651e0439f5d5910d7da639ec6
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6075a5151a9e9daf1dd5658b108dd2312f30789f7ee65c246c9a5d01ed1fec6d
 phase: 38-runtime-model-ladder-recovery
 plan: 08
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-24
+completed: 2026-09-23
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 648159b561c93527b85732673541508260c5031651e0439f5d5910d7da639ec6
+shipyard_source_fingerprint: 6075a5151a9e9daf1dd5658b108dd2312f30789f7ee65c246c9a5d01ed1fec6d
 ---
 
 # Phase 38: Connect Claude sentinel through authenticated round dispatch — Delivery Projection

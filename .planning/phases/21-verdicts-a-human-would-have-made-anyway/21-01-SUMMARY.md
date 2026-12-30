@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 056e574744bdcfb1fdb61680d2e8ebc8fe71c18be528da9febe489b337cc0387
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: be463df7d474a1a8a13d5a5c9e35319029824745f7553a6aeb9fc0a047de9742
 phase: 21-verdicts-a-human-would-have-made-anyway
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 056e574744bdcfb1fdb61680d2e8ebc8fe71c18be528da9febe489b337cc0387
+shipyard_source_fingerprint: be463df7d474a1a8a13d5a5c9e35319029824745f7553a6aeb9fc0a047de9742
 ---
 
 # Phase 21: Pre-authorization is recorded in the plan, not decided at 3am — Delivery Projection

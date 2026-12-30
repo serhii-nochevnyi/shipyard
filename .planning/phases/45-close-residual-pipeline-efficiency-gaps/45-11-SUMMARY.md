@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f6b7c08a6192d72e54ce674d81d430d7a5640586edb663e8e876a7266e081934
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 563f3f341f00a7f7fcebfb80f760118f1885bec9dc7180e45893c7b189df74f1
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 11
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f6b7c08a6192d72e54ce674d81d430d7a5640586edb663e8e876a7266e081934
+shipyard_source_fingerprint: 563f3f341f00a7f7fcebfb80f760118f1885bec9dc7180e45893c7b189df74f1
 ---
 
 # Phase 45: Codex decomposition runs detached so the parent blocks in deliver-dispatch wait with parent and child usage attributed separately — Delivery Projection

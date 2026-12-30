@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e8440db86d47fadf0f4a662a8a91601773013ecd3fe6bdd57cd1c71d72a37801
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 16625a0b7cf6b348da5b7c744ec6de9f573b33278883f5e15cf1159575cedbc0
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e8440db86d47fadf0f4a662a8a91601773013ecd3fe6bdd57cd1c71d72a37801
+shipyard_source_fingerprint: 16625a0b7cf6b348da5b7c744ec6de9f573b33278883f5e15cf1159575cedbc0
 ---
 
 # Phase 40: Name the config fix, not a reinstall, when a Codex refusal is caused by project configuration — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: da3bfb5876172746dba0ab3e95e8f7ba91fc6b2b844a8b9b944fe92abcfcb79e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1e0465457d6d6c648fa691972b584e08ae815441ac85c4d5868b6edb7f888728
 phase: 32-measure-usage-and-make-the-backlog-actionable
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-11
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: da3bfb5876172746dba0ab3e95e8f7ba91fc6b2b844a8b9b944fe92abcfcb79e
+shipyard_source_fingerprint: 1e0465457d6d6c648fa691972b584e08ae815441ac85c4d5868b6edb7f888728
 ---
 
 # Phase 32: Batch dispatch attribution atomically — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: deb192735d8eceff6ba3d7dea3a4d199e285fce5029c5e4b34db4e27be0dfac1
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5dcd0586562ed06cb16900b2173fa67d34ccb6bfd6eaffc6e34bb9ce5edd6750
 phase: 34-improve-convergence-and-tune-from-measured-outcomes
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: deb192735d8eceff6ba3d7dea3a4d199e285fce5029c5e4b34db4e27be0dfac1
+shipyard_source_fingerprint: 5dcd0586562ed06cb16900b2173fa67d34ccb6bfd6eaffc6e34bb9ce5edd6750
 ---
 
 # Phase 34: Admit distinct agents through shared account-scoped leases — Delivery Projection

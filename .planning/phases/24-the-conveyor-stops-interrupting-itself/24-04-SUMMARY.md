@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ed14a8c20f25505e5f6a1796bb0a6d7a48c421eacc2e9510e94a38d43d36a5ad
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0be62180547294c6309917aa6f5097db7a842566ca2e519dc220a497c90c4afb
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: ed14a8c20f25505e5f6a1796bb0a6d7a48c421eacc2e9510e94a38d43d36a5ad
+shipyard_source_fingerprint: 0be62180547294c6309917aa6f5097db7a842566ca2e519dc220a497c90c4afb
 ---
 
 # Phase 24: A conform verdict is bound to the head it judged — Delivery Projection

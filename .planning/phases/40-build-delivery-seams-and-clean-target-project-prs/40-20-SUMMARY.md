@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 931c36a21a59efbdcab7250f971044417ecb138d941555ce975b0af41e2decdf
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c6530d3a702c66a6798570af9944f37401e1a8cf7b23f001cc9271e3d8d7c08a
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 20
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 931c36a21a59efbdcab7250f971044417ecb138d941555ce975b0af41e2decdf
+shipyard_source_fingerprint: c6530d3a702c66a6798570af9944f37401e1a8cf7b23f001cc9271e3d8d7c08a
 ---
 
 # Phase 40: Generate neutral ticket and epic branch names and a neutral epic PR in target projects — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d6d454523a635bb0eae1cee5d7946f29555dd0467a740d659d8eeceb5d9a6e70
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a80a7c7402b512f320bad3468df29edf9bcd6a4939b49f7b423a5b3eda062791
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d6d454523a635bb0eae1cee5d7946f29555dd0467a740d659d8eeceb5d9a6e70
+shipyard_source_fingerprint: a80a7c7402b512f320bad3468df29edf9bcd6a4939b49f7b423a5b3eda062791
 ---
 
 # Phase 41: Gate phase integration on the complete merged ticket set — Delivery Projection

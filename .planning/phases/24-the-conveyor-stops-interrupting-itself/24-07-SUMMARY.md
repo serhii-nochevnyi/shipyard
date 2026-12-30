@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d7255c39cd87a92a650257c3dea370268870c0e3a10deb3b201b593d6e1da520
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7dac0fa37cd74cae138099277cb9a98309992e316a17e800d18f228667c18de8
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d7255c39cd87a92a650257c3dea370268870c0e3a10deb3b201b593d6e1da520
+shipyard_source_fingerprint: 7dac0fa37cd74cae138099277cb9a98309992e316a17e800d18f228667c18de8
 ---
 
 # Phase 24: The prose names only what the scripts implement — Delivery Projection

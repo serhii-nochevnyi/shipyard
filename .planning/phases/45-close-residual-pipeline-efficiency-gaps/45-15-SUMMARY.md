@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 39f9d8372cfad291edaf18daffc74fa698b8a2990f0d83ade8bc13c79ba3f504
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c697fb490208dfa7d4cdb87e45b8ac0f7d94968d8f9c6c155bef5c2eae095311
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 15
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 39f9d8372cfad291edaf18daffc74fa698b8a2990f0d83ade8bc13c79ba3f504
+shipyard_source_fingerprint: c697fb490208dfa7d4cdb87e45b8ac0f7d94968d8f9c6c155bef5c2eae095311
 ---
 
 # Phase 45: Prepare the 0.70.0 release from the fully merged phase-45 epic — Delivery Projection

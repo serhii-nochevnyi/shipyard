@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0170d51a0fba1304815c93a61fb879f8ed36c19565cf91621a4dca9c3c03d302
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 001c5a86237b4d746941df5786430f45f2d0d844e0478f62bcc24524aeca8670
 phase: 43-target-project-delivery-at-scale
 plan: 08
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 0170d51a0fba1304815c93a61fb879f8ed36c19565cf91621a4dca9c3c03d302
+shipyard_source_fingerprint: 001c5a86237b4d746941df5786430f45f2d0d844e0478f62bcc24524aeca8670
 ---
 
 # Phase 43: A stale approval from a declared bot does not block the merge; re-request once, then escalate with the command — Delivery Projection

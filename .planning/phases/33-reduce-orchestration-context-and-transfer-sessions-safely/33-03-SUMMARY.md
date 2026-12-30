@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 89c3b98637bce81740d3c3d4d6a29fa5c2c2fb468eaa6257613ee6e858d46647
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3272783dd94514fc6b35973eefcd3db0b9afc1846d7a215805f8c2c5265827a5
 phase: 33-reduce-orchestration-context-and-transfer-sessions-safely
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 89c3b98637bce81740d3c3d4d6a29fa5c2c2fb468eaa6257613ee6e858d46647
+shipyard_source_fingerprint: 3272783dd94514fc6b35973eefcd3db0b9afc1846d7a215805f8c2c5265827a5
 ---
 
 # Phase 33: Bound repair and drift results without losing findings — Delivery Projection

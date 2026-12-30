@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 800a4c12bcd2cc328295f5ef160e278f7db5f1e97cf785979f8566e2dd8a030f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8c092f5c193650868d5c3606e5d3c8f0db734ed798cabf0148795bf6f755a51d
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-12
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 800a4c12bcd2cc328295f5ef160e278f7db5f1e97cf785979f8566e2dd8a030f
+shipyard_source_fingerprint: 8c092f5c193650868d5c3606e5d3c8f0db734ed798cabf0148795bf6f755a51d
 ---
 
 # Phase 30: Discover repository checkouts by declared origin — Delivery Projection

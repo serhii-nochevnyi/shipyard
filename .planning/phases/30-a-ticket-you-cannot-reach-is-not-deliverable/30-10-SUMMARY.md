@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bea9cb13db4371929e10c0baac47a1390ed37479dc4902d833471850b2c0251e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 964aff3225ec778c727f5b0678927813b1612c184650a1db9679737299e4881e
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 10
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-12
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bea9cb13db4371929e10c0baac47a1390ed37479dc4902d833471850b2c0251e
+shipyard_source_fingerprint: 964aff3225ec778c727f5b0678927813b1612c184650a1db9679737299e4881e
 ---
 
 # Phase 30: Make the sentinel honor observed ticket branches — Delivery Projection

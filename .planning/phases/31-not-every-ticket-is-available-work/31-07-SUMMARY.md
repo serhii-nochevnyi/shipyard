@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8809883fa90048fac0e3f91d043ddec19eb1700f1b82518461adc049a1315ebe
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ea2451d207322a21148ed3d89fcfad892f539f5310a3800273eb1f7850aa34c2
 phase: 31-not-every-ticket-is-available-work
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-14
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8809883fa90048fac0e3f91d043ddec19eb1700f1b82518461adc049a1315ebe
+shipyard_source_fingerprint: ea2451d207322a21148ed3d89fcfad892f539f5310a3800273eb1f7850aa34c2
 ---
 
 # Phase 31: Read tracker eligibility at cold start and consume the cache — Delivery Projection

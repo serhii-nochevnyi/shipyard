@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3d0464d20488e63a7857298019f77926d2c91cb5af84e2c40245985d3696508f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fbf9dc6f0eae41838acb2b7b63e4af5cc44e25257e3ab48cd42a8d1b79f8cfa6
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 11
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 3d0464d20488e63a7857298019f77926d2c91cb5af84e2c40245985d3696508f
+shipyard_source_fingerprint: fbf9dc6f0eae41838acb2b7b63e4af5cc44e25257e3ab48cd42a8d1b79f8cfa6
 ---
 
 # Phase 40: Let the Codex GSD researcher write only its artifact and seal Codex decomposition results — Delivery Projection

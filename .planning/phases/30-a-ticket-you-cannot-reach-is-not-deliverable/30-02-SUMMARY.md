@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 2cefb18ab648958d9023f5ff4e1a1a606c3e53d900c51f04963cd5492f099c08
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0f74cb90bcf74464ea80aacce37b98688c7722caa72c7519ff31bb7d3ad74664
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 02
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-12
+completed: 2026-09-11
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 2cefb18ab648958d9023f5ff4e1a1a606c3e53d900c51f04963cd5492f099c08
+shipyard_source_fingerprint: 0f74cb90bcf74464ea80aacce37b98688c7722caa72c7519ff31bb7d3ad74664
 ---
 
 # Phase 30: Resolve configured repositories before fallback discovery — Delivery Projection

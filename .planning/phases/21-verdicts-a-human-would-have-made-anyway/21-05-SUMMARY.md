@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f488762491be1ae6f7a9f945a01eab7ff600d6daa626c5242fa720de4a6f8578
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 61bdd3fab038d5a5346a25cd1e86cda65b4086d95b4853d7f10d8c9ede095613
 phase: 21-verdicts-a-human-would-have-made-anyway
 plan: 05
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f488762491be1ae6f7a9f945a01eab7ff600d6daa626c5242fa720de4a6f8578
+shipyard_source_fingerprint: 61bdd3fab038d5a5346a25cd1e86cda65b4086d95b4853d7f10d8c9ede095613
 ---
 
 # Phase 21: The degenerate-green verdict rides the trailer and changes no outcome — Delivery Projection

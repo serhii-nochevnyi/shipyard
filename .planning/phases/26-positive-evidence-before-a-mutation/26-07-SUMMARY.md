@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d2167c16ceea2fba4410bf68b59b09506318fd300bfd1496d1af4582b18a7723
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7730c6b5ecacfc396c410ca2281cacac4e285aeaa4136a4f90bf7063a4e62e73
 phase: 26-positive-evidence-before-a-mutation
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d2167c16ceea2fba4410bf68b59b09506318fd300bfd1496d1af4582b18a7723
+shipyard_source_fingerprint: 7730c6b5ecacfc396c410ca2281cacac4e285aeaa4136a4f90bf7063a4e62e73
 ---
 
 # Phase 26: Tuning merges another owner's list, never replaces it — Delivery Projection

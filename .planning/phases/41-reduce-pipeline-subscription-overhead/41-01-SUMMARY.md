@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8b5598031beed062552922a0efd2a67c3a817bbbeafa26cb4a3577834acd6965
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3d39ef77969979c3cffa5ecf9fd6f90cda124114566ed38dbbfe0e8ea6a9f2a5
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8b5598031beed062552922a0efd2a67c3a817bbbeafa26cb4a3577834acd6965
+shipyard_source_fingerprint: 3d39ef77969979c3cffa5ecf9fd6f90cda124114566ed38dbbfe0e8ea6a9f2a5
 ---
 
 # Phase 41: Measure bounded judgment launches and preserve governing references — Delivery Projection

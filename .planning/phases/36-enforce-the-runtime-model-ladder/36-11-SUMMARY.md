@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 925c62cde534257e6ed92219d2fedcbf64c2b169ee3abdd491267592bfe6928e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1e95583e27fb7a124cfabbd50e3b5bd9bf30450738d4f29216805ce620da6bf4
 phase: 36-enforce-the-runtime-model-ladder
 plan: 11
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-16
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 925c62cde534257e6ed92219d2fedcbf64c2b169ee3abdd491267592bfe6928e
+shipyard_source_fingerprint: 1e95583e27fb7a124cfabbd50e3b5bd9bf30450738d4f29216805ce620da6bf4
 ---
 
 # Phase 36: Cross-runtime generated-install smoke verification — Delivery Projection

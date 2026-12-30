@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6826531f03ab3d7ddc09af3aff6176bc3bf6d3d6a9e0ffdddfdd3befd48a3548
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ed7bbede93490683a543f34b3a6d35732788ea31b8a680365b44d4e3127818e5
 phase: 28-a-mechanism-nobody-connected-is-not-a-mechanism
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-09
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6826531f03ab3d7ddc09af3aff6176bc3bf6d3d6a9e0ffdddfdd3befd48a3548
+shipyard_source_fingerprint: ed7bbede93490683a543f34b3a6d35732788ea31b8a680365b44d4e3127818e5
 ---
 
 # Phase 28: Dirty means tracked, and a declared path that cannot exist is warned about — Delivery Projection

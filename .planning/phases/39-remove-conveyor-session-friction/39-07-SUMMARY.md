@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bbcd2321d67199e18666d39f30d7aaab2825321dd8b5abe366d9e9f767075f5d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fbc439bae3dfe89fc6ab58ba651de69870c06a786ff970675ff4252d1521da45
 phase: 39-remove-conveyor-session-friction
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bbcd2321d67199e18666d39f30d7aaab2825321dd8b5abe366d9e9f767075f5d
+shipyard_source_fingerprint: fbc439bae3dfe89fc6ab58ba651de69870c06a786ff970675ff4252d1521da45
 ---
 
 # Phase 39: Name the missing config and its creating command in gsd-tune — Delivery Projection

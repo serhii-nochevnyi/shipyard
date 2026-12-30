@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5d31df23bf1fef2fed92217723b2323e6fa50548b076df88a867cfa1db3782d5
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6cefee4f3ef9b6a18164c8ad01e12830a49fd49141ed89223405a651ec2c9a0b
 phase: 29-the-tracker-is-a-projection-and-a-projection-is-driven
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-10
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5d31df23bf1fef2fed92217723b2323e6fa50548b076df88a867cfa1db3782d5
+shipyard_source_fingerprint: 6cefee4f3ef9b6a18164c8ad01e12830a49fd49141ed89223405a651ec2c9a0b
 ---
 
 # Phase 29: The watermark store: exactly once, and only ever forwards — Delivery Projection

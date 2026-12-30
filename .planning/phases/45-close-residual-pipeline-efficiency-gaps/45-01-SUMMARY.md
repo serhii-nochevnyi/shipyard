@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b390a1aab422f943ae6abd87071d6a91a2bc6665199a9a1af10b47e5f0b1e3d8
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d35d3bc648dfe6ecb20a125d86a431c943c658272b77e429e1dfbbfffa84a30b
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 01
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: b390a1aab422f943ae6abd87071d6a91a2bc6665199a9a1af10b47e5f0b1e3d8
+shipyard_source_fingerprint: d35d3bc648dfe6ecb20a125d86a431c943c658272b77e429e1dfbbfffa84a30b
 ---
 
 # Phase 45: Armed Stop gate binds the realpath of its own delivery board, bounds legacy markers and gains disarm — Delivery Projection

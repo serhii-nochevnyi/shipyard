@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d7e5bdc971cb168d5337ca51220bd914fc10a7bd3b42930d2609cad707d91ace
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 4b0605c815c4ca42f905844d9cbc1bf04be5b802e04d9cc9d6e0dd002dc3b511
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-12
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d7e5bdc971cb168d5337ca51220bd914fc10a7bd3b42930d2609cad707d91ace
+shipyard_source_fingerprint: 4b0605c815c4ca42f905844d9cbc1bf04be5b802e04d9cc9d6e0dd002dc3b511
 ---
 
 # Phase 30: Require an explicit operator choice before cloning — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 79796028fc7bbad2f4c120dcd92435a0285eeea7dbe67ca558fc914cee14f910
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: aac880d474b85ba637a1c4f29bbeb3a3b330e735f9455d2467cef39ef946d77c
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 28
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 79796028fc7bbad2f4c120dcd92435a0285eeea7dbe67ca558fc914cee14f910
+shipyard_source_fingerprint: aac880d474b85ba637a1c4f29bbeb3a3b330e735f9455d2467cef39ef946d77c
 ---
 
 # Phase 40: Deliver the canonical plan to sandboxed agents and refuse graph copies — Delivery Projection

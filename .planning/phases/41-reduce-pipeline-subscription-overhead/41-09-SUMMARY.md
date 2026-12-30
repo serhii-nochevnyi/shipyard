@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8e58637e469c079339437b29794b9eda25d08d7777e885cdcd8fd8b404402341
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3f91700e3d377c40b621908493a52b1f2f0249796dcfdc2e56c8b92fd4dfd8bd
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8e58637e469c079339437b29794b9eda25d08d7777e885cdcd8fd8b404402341
+shipyard_source_fingerprint: 3f91700e3d377c40b621908493a52b1f2f0249796dcfdc2e56c8b92fd4dfd8bd
 ---
 
 # Phase 41: Align first-response usage with the usage-report Claude transcript semantics — Delivery Projection

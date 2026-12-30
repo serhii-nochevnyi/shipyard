@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 11854f35bd5ad766669d634c611a61effd4b1a30bc04c2e4219312ea6a167038
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 906db8f54921d8c90b2932dcfff03dce66f4b701da3b05c77e1706868d78875b
 phase: 22-close-what-phase-20-left-open
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 11854f35bd5ad766669d634c611a61effd4b1a30bc04c2e4219312ea6a167038
+shipyard_source_fingerprint: 906db8f54921d8c90b2932dcfff03dce66f4b701da3b05c77e1706868d78875b
 ---
 
 # Phase 22: A park is described by the store that owns it — Delivery Projection

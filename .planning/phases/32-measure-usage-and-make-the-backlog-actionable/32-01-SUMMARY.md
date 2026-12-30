@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5f943e5219cadb45581f62a39eb3e61e9962759c7312de8297b58fdd5a872ee0
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1cd141daccb6702f7725d3a41318f39f1f2f6f1c6bed7e9c3d8d9787fc3a7232
 phase: 32-measure-usage-and-make-the-backlog-actionable
 plan: 01
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-11
+completed: 2026-09-10
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5f943e5219cadb45581f62a39eb3e61e9962759c7312de8297b58fdd5a872ee0
+shipyard_source_fingerprint: 1cd141daccb6702f7725d3a41318f39f1f2f6f1c6bed7e9c3d8d9787fc3a7232
 ---
 
 # Phase 32: Collect deduplicated usage from explicit transcript files — Delivery Projection

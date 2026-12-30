@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 2ebebaf63a241008bf53809d9d7cbce2d8ce25a8d59b6c66289d3324051e14ac
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3dc93a8fbab5e779cee02454183124a091615a19ed9e473365040481390e7c2b
 phase: 34-improve-convergence-and-tune-from-measured-outcomes
 plan: 02
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 2ebebaf63a241008bf53809d9d7cbce2d8ce25a8d59b6c66289d3324051e14ac
+shipyard_source_fingerprint: 3dc93a8fbab5e779cee02454183124a091615a19ed9e473365040481390e7c2b
 ---
 
 # Phase 34: Require runtime capability evidence for model-axis escalation — Delivery Projection

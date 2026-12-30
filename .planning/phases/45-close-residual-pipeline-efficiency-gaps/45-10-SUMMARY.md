@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 52d72a4b7742c745d1fa1ca130388939bb8a0cc57a471f8f375200f1506a9662
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6d4022eb2e9363eba517de1ca69ce9ff59c95adf8e725b88d74af7eea5613199
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 10
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 52d72a4b7742c745d1fa1ca130388939bb8a0cc57a471f8f375200f1506a9662
+shipyard_source_fingerprint: 6d4022eb2e9363eba517de1ca69ce9ff59c95adf8e725b88d74af7eea5613199
 ---
 
 # Phase 45: Claude decompose host recovers a completed judgment role from its reservation, saved transcripts and artifact snapshot without relaunch — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3aea51d8c9d80993b83a164e53de9e3bbe7512bd6d9e1a56e7c4b58147d4d6a9
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 07b6ad14b8dd5e24e2b1a8b88746bdf510fae81e4d9cc9ad2d8e59f5e7b796d5
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 3aea51d8c9d80993b83a164e53de9e3bbe7512bd6d9e1a56e7c4b58147d4d6a9
+shipyard_source_fingerprint: 07b6ad14b8dd5e24e2b1a8b88746bdf510fae81e4d9cc9ad2d8e59f5e7b796d5
 ---
 
 # Phase 24: The guard names a remedy that exists — Delivery Projection

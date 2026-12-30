@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f02cc104ec9d98154b51910d23facc51085c71cfac99adde29b2e008f3eb085d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 84d5d8e91f9769e993d67669b2051fa64adb146438e1af31f22ac0d42843c1bb
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f02cc104ec9d98154b51910d23facc51085c71cfac99adde29b2e008f3eb085d
+shipyard_source_fingerprint: 84d5d8e91f9769e993d67669b2051fa64adb146438e1af31f22ac0d42843c1bb
 ---
 
 # Phase 24: A wait on the parent is a bucket the front knows — Delivery Projection

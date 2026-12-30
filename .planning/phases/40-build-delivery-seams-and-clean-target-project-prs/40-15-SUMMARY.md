@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ca0b4be27ae3181c1730080cdce09727488b2bd7eba004cf4ebfac4419cbc968
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a35f5049eceb0e1037625057453180db5a407705023ddf32df8fe51e12b7b4c9
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 15
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: ca0b4be27ae3181c1730080cdce09727488b2bd7eba004cf4ebfac4419cbc968
+shipyard_source_fingerprint: a35f5049eceb0e1037625057453180db5a407705023ddf32df8fe51e12b7b4c9
 ---
 
 # Phase 40: Add deliver-dispatch: build host requests from the graph, launch detached, and offer status and wait — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a3d52b1e7e4a49d6b259a467c3c5aa90cb2e7ea18f1b6ff2b1ed0951ab2c2cfa
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7318c875e0b00fb83e58c2f58504056ddfeb11f7a466115d2dd7963e202672c4
 phase: 39-remove-conveyor-session-friction
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a3d52b1e7e4a49d6b259a467c3c5aa90cb2e7ea18f1b6ff2b1ed0951ab2c2cfa
+shipyard_source_fingerprint: 7318c875e0b00fb83e58c2f58504056ddfeb11f7a466115d2dd7963e202672c4
 ---
 
 # Phase 39: Warn on order-only same-phase dependencies — Delivery Projection

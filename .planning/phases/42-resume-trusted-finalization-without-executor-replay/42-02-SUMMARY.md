@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 59c7ef023abbe0dddd7b7decc9e78753955c3a354ef80a7f909143c4a8f85dfe
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d4a64175566fc68eaba5426e25ddd6fee63a2a2e962648ab7d21b877ab6744f8
 phase: 42-resume-trusted-finalization-without-executor-replay
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 59c7ef023abbe0dddd7b7decc9e78753955c3a354ef80a7f909143c4a8f85dfe
+shipyard_source_fingerprint: d4a64175566fc68eaba5426e25ddd6fee63a2a2e962648ab7d21b877ab6744f8
 ---
 
 # Phase 42: Deny the host state root and finalization key to the Codex executor — Delivery Projection

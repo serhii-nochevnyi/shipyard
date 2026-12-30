@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: cded5f76ab1a5924da8a694eabda2cd1e4cbc3e133f5b9c75cb65472b39e52eb
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7f64a9e82c0256126f2a388deebc922c298d43349fd526bb0fd7a33b904ebf3c
 phase: 20-autonomy-of-the-drive-to-green-loop
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: cded5f76ab1a5924da8a694eabda2cd1e4cbc3e133f5b9c75cb65472b39e52eb
+shipyard_source_fingerprint: 7f64a9e82c0256126f2a388deebc922c298d43349fd526bb0fd7a33b904ebf3c
 ---
 
 # Phase 20: Order the actionable front by unblocking power and CI length — Delivery Projection
