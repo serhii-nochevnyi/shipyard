@@ -6,7 +6,7 @@
 
 const path = require('path');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
-const { parseFrontmatter, stripComment, planSection, planAcceptanceCriteria, planUnlistedCriteriaText } =
+const { parseFrontmatter, stripComment, planSection, planAcceptanceCriteria, planAcceptanceCriteriaLines, planUnlistedCriteriaText } =
   require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'frontmatter.cjs'));
 
 const fm = (body) => parseFrontmatter(`---\n${body}\n---\n\n# Body\n`);
@@ -243,6 +243,24 @@ test('an item the parser loses behind a commented-out heading is returned', () =
 test('a success_criteria block inside the acceptance section is judged once, as its own section', () => {
   assert.deepStrictEqual(planUnlistedCriteriaText('## Acceptance criteria\n- a\n\n<success_criteria>\n- b\n</success_criteria>\n'), []);
   assert.deepStrictEqual(planUnlistedCriteriaText('## Acceptance criteria\n- a\n\n<success_criteria>\nAll measurable.\n</success_criteria>\n'), ['All measurable.']);
+});
+
+suite('planAcceptanceCriteriaLines');
+
+test('each listed criterion carries the 1-based number of its first line', () => {
+  const plan = ['# Plan', '', '## Acceptance criteria', '', '- one', '  wrapped onto a second line', '- twin', '- twin', '', '## Next',
+    '<success_criteria>', '- one', '- gsd', '  wrapped too', '- gsd', '</success_criteria>', 'text', '<success_criteria> - inline', '* last',
+    '</success_criteria>'].join('\r\n');
+  assert.deepStrictEqual(planAcceptanceCriteriaLines(plan), [
+    { text: '- one wrapped onto a second line', line: 5 }, { text: '- twin', line: 7 }, { text: '- twin', line: 8 },
+    { text: '- one', line: 12 }, { text: '- gsd wrapped too', line: 13 }, { text: '- gsd', line: 15 },
+    { text: '- inline', line: 18 }, { text: '* last', line: 19 }]);
+  assert.deepStrictEqual(planAcceptanceCriteriaLines(plan).map(entry => entry.text), planAcceptanceCriteria(plan));
+});
+
+test('a plan without listed criteria yields no lines', () => {
+  assert.deepStrictEqual(planAcceptanceCriteriaLines('## Goal\n- ship\n'), []);
+  assert.deepStrictEqual(planAcceptanceCriteriaLines('<success_criteria>\nAll measurable.\n</success_criteria>\n'), []);
 });
 
 done();
