@@ -738,6 +738,17 @@ branch's own upstream is insufficient. Refusals name `base`, `base_source` and
 `file:line` findings. The old Bash tool hook no longer infers pushes from command
 text; manual pushes require the native Git hook.
 
+When a parent ticket was squash merged into the epic, publishing its child applies
+only the child's own changes, measured from the sealed base, to the current epic
+tip. Three cases can still be held for a person. Publication is refused when the
+parent branch moved between executor launch and artifact sealing, because the
+sealed base is then not the commit the child was cut from. A publication recovered
+from an earlier owner epoch is refused unless the base it was prepared on is
+unchanged. A child that merged a newer epic commit, or whose parent was
+rewritten after the child was cut, is not repaired from its sealed base and may be
+held on a conflict or refused. When the sealed base shows a conflict that an
+ordinary merge would hide, nothing is merged and publication is held.
+
 Use `comment-policy.cjs check T-01-01 --worktree PATH --base BASE --head COMMIT`
 for a committed snapshot, or `--working-tree` for a consistent disk snapshot.
 These flags are mutually exclusive. Functional repository annotations can be
@@ -879,6 +890,41 @@ no grant, but a command-line delivery or recovery does not reach it: it takes a
 caller that embeds the host and supplies its own verification specification for a
 PLAN without verification commands, in a repository without
 `verification_commands`.
+
+### What a verification command can write
+
+A command in the `sandbox` profile can write to the worktree and to a temporary
+directory that is removed after the command. Host verification and the legacy
+Codex verification runner apply the same policy. A command in the `host` profile
+runs without a sandbox, so these write limits do not apply to it.
+
+Inside the worktree these stay read-only: every `.git` entry, the Git directory,
+the hooks directory and what its links point to, every outermost `node_modules`,
+and every `.claude`, `.codex`, `.venv` and `vendor` folder outside
+`node_modules`. Missing `.claude` and `.codex` folders are created empty at the
+worktree root. The set is read once, before the first command. A command that
+changes a protected symlink fails, and the host restores the link.
+
+The `.cache`, `.vite` and `.vite-temp` folders of an outermost `node_modules`
+are writable and persist between runs. The scoped source tree must be the same
+before and after each command; a command that changes it fails, and the host
+puts the changed scoped files back.
+
+A command receives only `PATH`, `LANG` and `LC_ALL` from the host process. The
+sandbox adds its own `TMPDIR` and `HOME`, the cache variables of a grant and the
+variables of a pinned package manager.
+
+Limits:
+
+- In a `node_modules` nested inside another, an existing cache folder is writable, and a missing one may stay unwritable.
+- A cache folder is writable with everything inside a cache folder, so a Git repository (hooks included) or a `node_modules` that already exists there is writable.
+- A cache folder that is or holds the hooks directory stays read-only.
+- On Linux a cache folder and the directories above a protected entry are mount points. Such a folder cannot be removed or renamed and a rename across it fails, while the contents of a cache folder can be removed and rewritten.
+- On Linux a command can create a protected path that did not exist when it started.
+- A package manager whose virtual store lies inside the worktree but outside `node_modules` makes the sandbox rules grow with the package count.
+- On Linux a symlinked `node_modules` can be replaced while a command runs. The command then fails and the link is restored, with the replacement kept beside it.
+- A symlinked `node_modules` that leads outside the worktree gets no writable cache folder.
+- When a `.git` entry or the hooks directory is symlinked, or the hooks path passes through a symlink, the worktree stays read-only for that run.
 
 ### Session scope and Jira configuration
 

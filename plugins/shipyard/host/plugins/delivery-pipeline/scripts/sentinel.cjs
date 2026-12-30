@@ -2329,7 +2329,43 @@ function registeredCheckout(repo, ticket, branch) {
   return worktree;
 }
 
-async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh } = {}) {
+// @invariant: push and reconcile never settle a duty here: they reuse the retained one or are refused.
+function retainedRepairDuty(ticket, guard) {
+  const attempts = controller.readEpic(epicScope).checkpoint.recovery.admission?.attempts || {};
+  return Object.values(attempts).find(entry => entry.kind === 'duty' && entry.ticket === ticket
+    && entry.status === 'registered' && ['ci-fix', 'review-fix', 'finalize', 'merge'].includes(entry.action)
+    && !entry.native_dispatch && !entry.runtime && !entry.dispatched && !entry.detached_pid
+    && entry.epoch === owner.epoch && (entry.parent || null) === (guard || null)
+    && controller.readEffect(owner, entry.attempt).claim?.status === 'linked')?.attempt;
+}
+
+// @security: The record names the run and its helper group, so a duty that may still be in use is not taken over.
+function repairRunner(duty, supplied) {
+  const { restart } = controller.readEpic(epicScope);
+  if (restart && restart.stage !== 'complete') return {};
+  let held = supplied;
+  let group;
+  const write = extra => controller.updateEpic(owner, checkpoint => {
+    const previous = checkpoint.recovery.sentinel_actions?.[duty];
+    if (previous && previous.pid !== process.pid && (effectProcessPresent(previous.pid)
+        || previous.group && effectProcessPresent(-previous.group))) throw new Error(`the repair under ${duty} is still running`);
+    held ||= Boolean(previous?.returned);
+    checkpoint.recovery.sentinel_actions = { ...checkpoint.recovery.sentinel_actions,
+      [duty]: { pid: process.pid, epoch: owner.epoch, ...(group && { group }), ...extra } };
+  });
+  write();
+  return {
+    started(pid) { group = pid; write(); },
+    // @contract: a returned run keeps its duty unless it failed under a duty that only the Sentinel held.
+    returned(succeeded) {
+      if (!succeeded && !held) return;
+      try { write({ returned: true }); }
+      catch (error) { console.error(`sentinel: the repair duty was not marked as returned: ${error.message}`); }
+    },
+  };
+}
+
+async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh, started = () => {} } = {}) {
   const selectors = [...(parent ? ['--parent', parent] : []), ...(duty ? ['--duty', duty] : [])];
   const args = [path.join(__dirname, 'base-merge.cjs'), ticket, '--worktree', worktree, '--base', pr.baseRefName,
     '--graph', GRAPH_DIR, '--json', ...selectors];
@@ -2338,7 +2374,7 @@ async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh 
     '--expect-base-oid', refresh.base_head] : [];
   const invoke = async name => JSON.parse(await runEffectCommand(process.execPath,
     [...args, '--stage', name, ...(name === 'merge' ? exact : [])], {
-    cwd: worktree, env, authorize() {},
+    cwd: worktree, env, authorize: started,
   }) || '{}');
   if (stage === 'reconcile') return invoke('reconcile');
   if (stage !== 'publish') {
@@ -2492,16 +2528,30 @@ async function act(id, action) {
     const parent = tickets[id].primary_parent;
     const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id, { publication: upgradedLegacy });
     let duty = valueFlag('duty');
-    if (owner && !duty && !handoff) {
-      if (action !== 'base-merge' || !['base-merge', 'ci-fix'].includes(item?.action)) throw new Error('repair requires the exact durable duty');
-      const bucket = ['fix', 'finalize', 'merge'].find(name => epicView.front.actionable[name].includes(id));
-      duty = admit({ fix: 'ci-fix', finalize: 'finalize', merge: 'merge' }[bucket]).duty;
+    const supplied = duty;
+    if (owner && !duty && !handoff && action !== 'base-merge') {
+      duty = retainedRepairDuty(id, guard);
+      if (!duty) throw new Error('repair requires the exact durable duty');
+    }
+    let runner;
+    if (owner && (duty || !handoff)) {
+      ({ duty } = await repair.claimRepairDuty({ graphDir: GRAPH_DIR, ticket: id, action, duty, guard, env: remoteContext.env }, () => {
+        if (action !== 'base-merge' || !['base-merge', 'ci-fix'].includes(item?.action)) throw new Error('repair requires the exact durable duty');
+        const bucket = ['fix', 'finalize', 'merge'].find(name => epicView.front.actionable[name].includes(id));
+        return admit({ fix: 'ci-fix', finalize: 'finalize', merge: 'merge' }[bucket]);
+      }));
+      runner = repairRunner(duty, supplied === duty);
     }
     if (!owner && !['base-merge', 'ci-fix'].includes(item?.action) && action === 'base-merge') {
       throw new Error('the current legacy PR does not require base repair');
     }
-    return repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty, refresh,
-      stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null });
+    let succeeded = false;
+    try {
+      const result = await repairChild(id, pr, worktree, { parent: handoff && !duty ? parent : null, duty, refresh,
+        stage: action === 'push' ? 'publish' : action === 'reconcile' ? action : null, started: runner?.started });
+      succeeded = true;
+      return result;
+    } finally { runner?.returned?.(succeeded); }
   }
   if (action === 'undraft') {
     const ready = () => {

@@ -52,6 +52,10 @@ const EXACT_OPTIONS = ['expect-pr', 'expect-head', 'expect-base-oid'];
 const RAW_GIT = Object.freeze({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_NO_LAZY_FETCH: '1' });
 const PRE_PR_STAGES = ['pre-pr-merge', 'pre-pr-reconcile'];
 const REPAIR_DUTIES = new Set(['ci-fix', 'review-fix', 'finalize', 'merge']);
+const SETTLING_STAGES = ['merge', 'reconcile'];
+const PROBE_REFUSAL = /requires a durable repair result|no verified merge reservation/;
+const UNPUBLISHED = 'refs/shipyard/unpublished/';
+const UNFINISHED = ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
 const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
 const FETCH_CONTROLS = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
 const FETCH_FLAGS = ['--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
@@ -112,6 +116,23 @@ function ghProbe(cwd, args, maxBuffer = 16 * 1024 * 1024) {
   const result = spawnSync('gh', args, { cwd, env, encoding: 'utf8', timeout: 30000, maxBuffer });
   requireFact(!result.error && result.status === 0, `GitHub evidence unavailable: ${result.error?.message || result.stderr?.trim()}`);
   return result.stdout.trim();
+}
+
+// @contract: a reported base counts when it is the pinned base or its ancestor; unreadable ancestry refuses.
+function includesBase(root, slug, pinned, reported) {
+  if (!OID.test(pinned || '') || !OID.test(reported || '')) return false;
+  if (reported === pinned) return true;
+  const local = args => spawnSync('git', gitArgs(root, args),
+    { env: { ...gitEnvironment(), ...RAW_GIT }, encoding: 'utf8', timeout: 30000 });
+  const { status } = local(['merge-base', '--is-ancestor', reported, pinned]);
+  if (status === 0) return true;
+  // @contract: a shallow clone cannot disprove ancestry, so only a complete one makes a local refusal final.
+  if (status === 1 && local(['rev-parse', '--is-shallow-repository']).stdout?.trim() === 'false') return false;
+  if (!slug) return false;
+  try {
+    const compared = JSON.parse(ghProbe(root, ['api', `repos/${slug}/compare/${reported}...${pinned}`]));
+    return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === reported;
+  } catch { return false; }
 }
 
 const FULL_HISTORY_BUFFER = 256 * 1024 * 1024;
@@ -183,6 +204,11 @@ function gitLifetime(repo, operation, callback) {
   }));
 }
 
+// @contract: a duty report lies between the base the duty was issued for and the repaired base.
+function dutyIncludes(root, slug, issued, repaired, reported) {
+  return reported === issued || includesBase(root, slug, repaired, reported) && includesBase(root, slug, reported, issued);
+}
+
 function currentDuty(controller, owner, id, ticket, kinds, subject, { historical = false, architecture } = {}) {
   const epic = controller.readEpic(bindEpic({ graphDir: owner.graph_dir, phase: owner.phase }));
   const entry = epic?.checkpoint.recovery.admission?.attempts[id];
@@ -192,6 +218,7 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
   const parent = entry?.parent && epic.checkpoint.recovery.admission.attempts[entry.parent];
   const parentClaim = entry?.parent && shared.intents[intentKey(owner, entry.parent)];
   const native = entry?.native_dispatch;
+  const repaired = epic?.checkpoint.recovery.base_repairs?.[id]?.base_oid;
   const completedReview = architecture && entry?.kind === 'duty' && entry.status === 'settled' && claim?.status === 'settled'
     && claim.settlement?.disposition === 'applied' && native?.quiescent === true
     && /^[a-f0-9]{64}$/.test(native.receipt_digest || '') && /^[a-f0-9]{64}$/.test(native.result_digest || '')
@@ -215,7 +242,8 @@ function currentDuty(controller, owner, id, ticket, kinds, subject, { historical
         && parentClaim.epoch === owner.epoch && parentClaim.lease_id === owner.lease_id && parentClaim.status === 'linked'
         && digest(parentClaim) === digest(epic.checkpoint.intents[intentKey(owner, entry.parent)])))
     && entry.member?.slug?.toLowerCase() === subject.repo.toLowerCase() && entry.member.pr === subject.pr
-    && entry.member.head === subject.branch && entry.member.base === subject.base && entry.member.base_oid === subject.baseOid
+    && entry.member.head === subject.branch && entry.member.base === subject.base
+    && dutyIncludes(entry.worktree, subject.repo, entry.member.base_oid, repaired, subject.baseOid)
     && (!subject.worktree || entry.worktree === subject.worktree && entry.member.common === subject.common),
   'the durable member duty does not authorize this exact target and epoch');
   return { entry, claim, mode: epic.mode };
@@ -298,6 +326,315 @@ function verifyNoPr(graphDir, repo, details) {
   'the pre-PR repair has no authoritative PR absence');
 }
 
+// @invariant: A claim settled as not applied never blocks its repair; the next intent id derives from it.
+function repairIntent(controller, session, first, reserving) {
+  let id = first;
+  let newest = first;
+  for (;;) {
+    const { claim } = controller.readEffect(session, id);
+    if (!claim) return reserving ? id : newest;
+    if (claim.status !== 'settled' || claim.settlement?.disposition !== 'not_applied') return id;
+    newest = id;
+    id = 'base-repair-' + digest([id]);
+  }
+}
+
+const neverDispatched = entry => entry?.kind === 'duty' && entry.status === 'registered'
+  && REPAIR_DUTIES.has(entry.action)
+  && !entry.native_dispatch && !entry.runtime && !entry.dispatched && !entry.detached_pid;
+
+// @security: Only a base repair claim or a never-dispatched repair duty has a settlement subject.
+function repairSubject(graphDir, id, env) {
+  const graph = fs.realpathSync(graphDir);
+  const claim = Object.values(createRepositoryEffectStore().read().intents)
+    .find(entry => entry.intent_id === id && entry.identity.graph_dir === graph);
+  if (!claim || claim.status === 'settled') return null;
+  const controller = createRunController();
+  const scope = bindEpic({ graphDir: graph, phase: claim.identity.phase });
+  const record = claim.epoch === null ? null : controller.readEpic(scope);
+  let facts;
+  if (claim.operation.action === 'base-repair') {
+    const { ticket, repo: slug, worktree, branch, pr, base } = claim.operation.details;
+    facts = { ticket, slug, worktree, root: worktree, branch, pr, base,
+      head: claim.operation.head, pinned: claim.operation.base };
+  } else {
+    const entry = record?.checkpoint.recovery.admission?.attempts[id];
+    if (!neverDispatched(entry) || claim.fingerprint !== entry.fingerprint) return null;
+    const { member } = entry;
+    facts = { duty: true, ticket: entry.ticket, slug: member.slug, worktree: entry.worktree,
+      root: entry.worktree || member.checkout, branch: member.head, pr: member.pr, base: member.base,
+      head: member.head_oid, pinned: member.base_oid };
+  }
+  const git = gitEnvironment(env);
+  const repo = admission.repositoryAndRoot(facts.root, git);
+  requireFact(claim.resources.some(item => item.repository === repo.repository && item.kind === 'pr'
+    && item.value === facts.pr), 'the repair checkout origin changed');
+  const owner = claim.epoch === null ? null
+    : controller.attachEpic(graph, env.SHIPYARD_EPIC_BINDING, { publication: true });
+  requireFact(!owner || owner.phase === claim.identity.phase, 'the repair claim belongs to another epic');
+  let receipt = record?.checkpoint.recovery.base_repairs?.[id] || null;
+  if (!record) {
+    const file = path.resolve(facts.root,
+      gitProbe(facts.root, ['rev-parse', '--git-path', `shipyard-${id}.json`], git).trim());
+    if (fs.existsSync(file)) receipt = JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
+  const current = !owner || claim.epoch === owner.epoch || receipt?.adopted_epoch === owner.epoch;
+  return { ...facts, id, graph, env, git, repo, scope, claim, receipt, current };
+}
+
+// @contract: a refused run may still adopt its claim, so there an earlier epoch alone does not end authority.
+function canAuthorize(subject, sameRun = false) {
+  if (!subject.current && !sameRun) return false;
+  const live = livePull(subject.root, subject.slug, subject.pr);
+  if (live.head.sha !== subject.head || live.base.ref !== subject.base) return false;
+  const tip = remoteOid(subject.repo, subject.base, subject.git);
+  const covers = pinned => includesBase(subject.root, subject.slug, pinned, live.base.sha);
+  if (!subject.duty) return tip === subject.pinned && covers(subject.pinned);
+  const repaired = subject.receipt?.base_oid;
+  if (!repaired) return live.base.sha === subject.pinned;
+  return tip === repaired && (live.base.sha === subject.pinned || covers(repaired));
+}
+
+function localWork(subject) {
+  const read = (...args) => gitProbe(subject.root, args, subject.git).trim();
+  const branch = spawnSync('git', gitArgs(subject.root,
+    ['rev-parse', '--verify', '--quiet', `refs/heads/${subject.branch}^{commit}`]),
+  { env: subject.git, encoding: 'utf8', timeout: 30000 });
+  requireFact(!branch.error && (branch.status === 0 || subject.duty && branch.status === 1),
+    'the ticket branch is unreadable');
+  const tip = branch.status === 0 ? branch.stdout.trim() : null;
+  if (!subject.worktree) return { tip, local: tip !== null && tip !== subject.head };
+  const at = name => path.resolve(subject.worktree, read('rev-parse', '--git-path', name));
+  const merge = fs.existsSync(at('MERGE_HEAD')) ? fs.readFileSync(at('MERGE_HEAD'), 'utf8').trim() : null;
+  const operation = UNFINISHED.some(name => !['MERGE_HEAD', 'AUTO_MERGE'].includes(name) && fs.existsSync(at(name)));
+  return {
+    tip, merge, operation,
+    onBranch: read('rev-parse', '--symbolic-full-name', 'HEAD') === `refs/heads/${subject.branch}`,
+    dirty: read('status', '--porcelain=v1', '-z', '--untracked-files=no') !== '',
+    local: merge !== null || operation || tip !== subject.head,
+  };
+}
+
+function repairMerge(subject, work) {
+  if (!subject.worktree || !work.onBranch || work.operation) return null;
+  const tip = remoteOid(subject.repo, subject.base, subject.git);
+  const covers = (pinned, reported) => includesBase(subject.root, subject.slug, pinned, reported);
+  const fromBase = oid => OID.test(oid || '') && (oid === subject.pinned || oid === subject.receipt?.base_oid
+    || Boolean(tip) && covers(oid, subject.pinned) && covers(tip, oid));
+  if (work.merge !== null) {
+    return work.tip === subject.head && fromBase(work.merge) ? { other: work.merge, commit: null } : null;
+  }
+  if (work.tip === subject.head || work.dirty) return null;
+  const [first, other, extra] = gitProbe(subject.root, ['show', '-s', '--format=%P', work.tip], subject.git)
+    .trim().split(' ');
+  return first === subject.head && extra === undefined && fromBase(other) ? { other, commit: work.tip } : null;
+}
+
+const reportKept = ref => console.error(`base-merge: unpublished repair work is kept at ${ref}`);
+
+function keptRef(subject) {
+  const ref = UNPUBLISHED + subject.id;
+  const probe = spawnSync('git', gitArgs(subject.root, ['rev-parse', '--verify', '--quiet', ref]),
+    { env: subject.git, encoding: 'utf8', timeout: 30000 });
+  requireFact(!probe.error && (probe.status === 0 || probe.status === 1), 'the unpublished repair ref is unreadable');
+  return probe.status === 0 ? ref : null;
+}
+
+// @invariant: The unpublished ref is written and read back before the worktree returns to the reserved head.
+async function keepUnpublished(subject, move, run) {
+  const read = (...args) => gitProbe(subject.root, args, subject.git).trim();
+  const expected = move.commit || subject.head;
+  const mutateIn = async (env, ...args) => {
+    const result = await run(args, { env, authorize() {
+      requireFact(remoteOid(subject.repo, subject.branch, subject.git) === subject.head
+        && read('rev-parse', 'HEAD') === expected, 'the repair changed while its unpublished work was kept');
+    } });
+    requireFact(result.status === 0, `git ${args[0]} could not keep the unpublished repair: ${result.err}`);
+    return result.out;
+  };
+  const mutate = (...args) => mutateIn(subject.git, ...args);
+  const gitPath = name => path.resolve(subject.root, read('rev-parse', '--git-path', name));
+  let { commit } = move;
+  if (!commit) {
+    // @invariant: The snapshot uses a private index, so a failed save leaves the conflict stages as they were.
+    const source = gitPath('index');
+    const index = gitPath(`shipyard-${subject.id}.index`);
+    try {
+      const { atime, mtimeMs } = fs.statSync(source);
+      fs.copyFileSync(source, index);
+      // @invariant: A copy dated no later than the original keeps Git comparing racily clean files by content.
+      fs.utimesSync(index, atime, Math.floor(mtimeMs / 1000));
+      const staging = { ...subject.git, GIT_INDEX_FILE: index };
+      await mutateIn(staging, 'add', '-u');
+      const tree = await mutateIn(staging, 'write-tree');
+      commit = await mutate('commit-tree', tree, '-p', subject.head, '-p', move.other,
+        '-m', `shipyard: unpublished repair ${subject.id}`);
+    } finally { fs.rmSync(index, { force: true }); }
+  }
+  const ref = UNPUBLISHED + subject.id;
+  await mutate('update-ref', ref, commit);
+  requireFact(read('rev-parse', '--verify', ref) === commit, 'the unpublished repair ref was not written');
+  reportKept(ref);
+  if (!move.commit) await mutate('add', '-u');
+  await mutate('reset', move.commit ? '--keep' : '--merge', subject.head);
+}
+
+// @invariant: Nothing is settled after a started push, with a moved origin head or on unreadable evidence.
+function judgeRepair(subject, { unable = false, sameRun = false } = {}) {
+  try {
+    if (subject.receipt?.push_started || remoteOid(subject.repo, subject.branch, subject.git) !== subject.head) {
+      return { reason: 'the repair may have been published' };
+    }
+    const authorized = !unable && canAuthorize(subject, sameRun);
+    const work = localWork(subject);
+    if (authorized && work.local) return { reason: 'the claim can still authorize and holds local work' };
+    if (authorized && sameRun && work.dirty) {
+      return { reason: 'the claim can still authorize and the tracked tree is dirty' };
+    }
+    return { settle: true, move: authorized ? null : repairMerge(subject, work), kept: keptRef(subject) };
+  } catch (error) {
+    return { reason: `the repair evidence cannot be read: ${error.message}` };
+  }
+}
+
+const repairEvidence = (subject, { move, kept }) => ({ claim: subject.id, ticket: subject.ticket, repo: subject.slug,
+  pr: subject.pr, branch: subject.branch, base: subject.base, base_oid: subject.pinned, head: subject.head,
+  unpublished: move ? UNPUBLISHED + subject.id : kept });
+
+// @invariant: A duty settlement keeps only a digest, so the epic checkpoint records where its work was moved.
+function recordKept(subject, ref) {
+  try {
+    const controller = createRunController();
+    const owner = controller.attachEpic(subject.graph, subject.env.SHIPYARD_EPIC_BINDING, { publication: true });
+    controller.updateEpic(owner, checkpoint => {
+      checkpoint.recovery.unpublished_repairs = { ...checkpoint.recovery.unpublished_repairs, [subject.id]: ref };
+    });
+  } catch (error) { console.error(`base-merge: ${ref} was not recorded in the epic: ${error.message}`); }
+}
+
+function writeSettlement(subject, evidence) {
+  if (subject.duty) {
+    admission.reconcileAttempt({ graphDir: subject.graph, duty: subject.id }, { env: subject.env,
+      observeReceipt: () => ({ quiescent: true, attempt: subject.id, disposition: 'not_applied',
+        receipt_digest: digest(evidence) }) });
+    if (evidence.unpublished) recordKept(subject, evidence.unpublished);
+    return;
+  }
+  const settler = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'not_applied',
+    evidence }) });
+  const session = subject.claim.epoch === null ? subject.scope
+    : settler.attachEpic(subject.graph, subject.env.SHIPYARD_EPIC_BINDING, { publication: true });
+  settler.settleEffect(session, subject.id);
+}
+
+function outstandingRepair(graphDir, id, env) {
+  try {
+    const subject = repairSubject(graphDir, id, env);
+    return subject ? { subject } : { reason: 'there is no outstanding repair claim to settle' };
+  } catch (error) {
+    return { reason: `the repair evidence cannot be read: ${error.message}` };
+  }
+}
+
+async function settleSubject({ subject, reason }, run, { unable, observe, sameRun } = {}) {
+  if (!subject) return { settled: false, reason };
+  const judged = judgeRepair(subject, { unable, sameRun });
+  if (!judged.settle) return { settled: false, reason: judged.reason };
+  if (judged.move) await keepUnpublished(subject, judged.move, run);
+  const evidence = repairEvidence(subject, judged);
+  if (!judged.move && judged.kept) reportKept(judged.kept);
+  if (observe) return { settled: false, observation: { owner_quiescent: true, disposition: 'not_applied', evidence } };
+  writeSettlement(subject, evidence);
+  return { settled: true, unpublished: evidence.unpublished };
+}
+
+// @contract: unable treats the claim as expired; observe returns the observation and leaves the claim outstanding.
+async function settleUnpublishedRepair({ graphDir, id, env = process.env, unable, observe, sameRun } = {}) {
+  const found = outstandingRepair(graphDir, id, env);
+  if (!found.subject) return settleSubject(found);
+  return gitLifetime(found.subject.repo, id,
+    run => settleSubject(outstandingRepair(graphDir, id, env), run, { unable, observe, sameRun }));
+}
+
+// @contract: Synchronous and writes nothing to Git; a claim with work to move aside stays outstanding.
+function settleIdleRepair({ graphDir, id, env = process.env } = {}) {
+  const { subject, reason } = outstandingRepair(graphDir, id, env);
+  if (!subject) return { settled: false, reason };
+  let holder;
+  try { holder = gitGuardStatus(subject.root).lock?.owner; }
+  catch (error) { return { settled: false, reason: `the repair evidence cannot be read: ${error.message}` }; }
+  if (holder?.operation === id
+      && (effectProcessPresent(holder.pid) || holder.group && effectProcessPresent(-holder.group))) {
+    return { settled: false, reason: 'the repair is still running' };
+  }
+  const judged = judgeRepair(subject);
+  if (!judged.settle || judged.move) {
+    return { settled: false, reason: judged.reason || 'the unpublished repair work must be moved aside first' };
+  }
+  if (judged.kept) reportKept(judged.kept);
+  writeSettlement(subject, repairEvidence(subject, judged));
+  return { settled: true };
+}
+
+// @contract: A retained duty is returned while it can still authorize, else it settles before a new admission.
+async function claimRepairDuty({ graphDir, ticket, action, duty, guard = null, env = process.env }, admit) {
+  if (!env.SHIPYARD_EPIC_BINDING) return duty ? { duty } : admit();
+  const graph = fs.realpathSync(graphDir);
+  const controller = createRunController();
+  const owner = controller.attachEpic(graph, env.SHIPYARD_EPIC_BINDING, { publication: true });
+  const claimOf = id => controller.readEffect(owner, id).claim;
+  if (duty && !(action === 'base-merge' && claimOf(duty)?.settlement?.disposition === 'not_applied')) return { duty };
+  const { recovery } = controller.readEpic(bindEpic({ graphDir: graph, phase: owner.phase })).checkpoint;
+  const retained = Object.values(recovery.admission?.attempts || {}).find(entry => neverDispatched(entry)
+    && entry.ticket === ticket && entry.epoch === owner.epoch && (entry.parent || null) === guard
+    && claimOf(entry.attempt)?.status === 'linked');
+  if (retained) {
+    const id = retained.attempt;
+    const runner = recovery.sentinel_actions?.[id];
+    requireFact(!runner || !(effectProcessPresent(runner.pid) || runner.group && effectProcessPresent(-runner.group)),
+      `the repair under ${id} is still running`);
+    const { subject } = outstandingRepair(graph, id, env);
+    if (subject && canAuthorize(subject)) return { duty: id, graph_dir: graph, ticket, action: retained.action };
+    const outcome = await settleUnpublishedRepair({ graphDir: graph, id, env });
+    requireFact(outcome.settled, `the retained repair duty ${id} cannot be settled: ${outcome.reason}`);
+  }
+  return admit();
+}
+
+// @invariant: A settlement failure is reported beside the run and never replaces its outcome.
+async function settleBeside(attempt) {
+  try { await attempt(); }
+  catch (error) { console.error(`base-merge: the repair claim was not settled: ${error.message}`); }
+}
+
+// @contract: Reconcile leaves its own linked claim to its result; a reserved, unlinked one never ran.
+async function settleEarlier({ graphDir, ticket, pr, worktree }, own) {
+  const earlier = Object.values(createRepositoryEffectStore().read().intents).filter(entry => entry.status !== 'settled'
+    && entry.operation.action === 'base-repair' && entry.identity.graph_dir === graphDir
+    && entry.operation.details.ticket === ticket && entry.operation.details.pr === pr
+    && entry.operation.details.worktree === worktree && (entry.intent_id !== own || entry.status === 'reserved'));
+  for (const { intent_id: id } of earlier) await settleBeside(() => settleUnpublishedRepair({ graphDir, id }));
+}
+
+// @invariant: A killed run's Git lock is retaken under its own settled claim id, and only when abandoned.
+async function retireSettledLock(repo, graphDir, pr) {
+  const held = gitGuardStatus(repo.root).lock?.owner?.operation;
+  const settled = held && Object.values(createRepositoryEffectStore().read().intents).some(entry =>
+    entry.intent_id === held && entry.identity.graph_dir === graphDir && entry.status === 'settled'
+      && entry.resources.some(item => item.repository === repo.repository && item.kind === 'pr' && item.value === pr));
+  if (settled) await gitLifetime(repo, held, async () => {});
+}
+
+// @invariant: A settlement failure is reported beside the refusal and never replaces it.
+async function settleRefused(pending, refusal) {
+  if (!pending || PROBE_REFUSAL.test(refusal.message)) return;
+  await settleBeside(async () => {
+    const subject = repairSubject(pending.graphDir, pending.id, process.env);
+    if (subject?.ticket !== pending.ticket || subject.worktree !== pending.worktree) return;
+    await settleUnpublishedRepair({ graphDir: pending.graphDir, id: pending.id, sameRun: true });
+  });
+}
+
 function cliOptions(argv) {
   const options = {};
   const values = new Set(['worktree', 'base', 'graph', 'duty', 'stage', 'publish-intent', 'parent', ...EXACT_OPTIONS]);
@@ -338,7 +675,7 @@ function cliOptions(argv) {
   return options;
 }
 
-async function main(argv) {
+async function main(argv, pending = {}) {
   if (argv.length === 1 && argv[0] === '--publish-capabilities') {
     console.log(JSON.stringify({ stages: PRE_PR_STAGES }));
     return;
@@ -366,6 +703,7 @@ async function main(argv) {
   const { tickets, graphDir } = loadTickets(argv, worktree, 'base-merge');
   const t = tickets[ticket];
   if (!t) fail(`ticket ${ticket} is not in the graph`);
+  if (opts.duty && SETTLING_STAGES.includes(opts.stage)) pending.repair = { graphDir, id: opts.duty, ticket, worktree };
 
   function requireExactCheckout() {
     const fact = args => {
@@ -459,6 +797,13 @@ async function main(argv) {
     return result.out;
   };
   const head = () => oid('HEAD');
+  function pinnedBase(slug, reported) {
+    let tip = null;
+    try { tip = remoteOid(repo, branchBase, env); } catch {}
+    if (!tip) return reported;
+    requireFact(includesBase(repo.root, slug, tip, reported), 'the reported base is not in the history of the remote base tip');
+    return tip;
+  }
   function requireLiveBaseRefresh() {
     const { normalizeOrigin } = require('./repo-resolve.cjs');
     const { ciRefreshMatchesGraph } = require('./ticket-base.cjs');
@@ -472,7 +817,7 @@ async function main(argv) {
     const current = board[ticket];
     const canonicalRepo = t.repo || origin(path.resolve(graph, '../..')) || current?.repo;
     const liveTickets = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets;
-    const stackProof = () => ({
+    const stackProof = pinned => () => ({
       graphDir: graph,
       authority: { graphDir: graph, ticket, repo: slug,
         ...(owner && { confirmLanding: (id, landing) => {
@@ -480,7 +825,7 @@ async function main(argv) {
           return handoff?.landingOid === landing.merge && handoff.target === landing.into;
         } }) },
       git: {
-        resolveRef: ref => ref === tracking ? exact.baseOid : null,
+        resolveRef: ref => ref === tracking ? pinned : null,
         readLanding: number => {
           const pull = JSON.parse(ghProbe(worktree, ['api', `repos/${slug}/pulls/${number}`]));
           if (pull.number !== number || pull.state !== 'closed' || pull.merged !== true
@@ -499,7 +844,8 @@ async function main(argv) {
       && canonicalRepo.toLowerCase() === slug
       && (!current?.repo || current.repo.toLowerCase() === slug) && Number(current?.pr) === exact.pr
       && digest(liveTickets?.[ticket] ?? null) === digest(t)
-      && ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof),
+      && [...new Set([expectedBase, exact.baseOid])]
+        .some(pinned => ciRefreshMatchesGraph(ticket, base, liveTickets, board, stackProof(pinned))),
     'exact base refresh cannot verify the ticket PR, graph base and origin repository');
     const result = spawnSync('gh', ['pr', 'view', String(exact.pr), '--repo', 'github.com/' + slug, '--json',
       'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository'], {
@@ -517,13 +863,30 @@ async function main(argv) {
     requireFact(digest(checked) === digest(repo) && git(['symbolic-ref', 'HEAD']).out === `refs/heads/${branch}`,
       'the repair checkout, origin, common directory or branch changed');
   };
+  const present = name => fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out));
+  const dirty = () => git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw;
+  let keptAutoMerge = false;
   const clean = () => {
-    requireFact(!git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw, 'tracked repair worktree is dirty');
-    for (const name of ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer']) {
-      requireFact(!fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out)),
-        `unresolved ${name} in the repair worktree`);
+    requireFact(!dirty(), 'tracked repair worktree is dirty');
+    for (const name of UNFINISHED) {
+      requireFact(keptAutoMerge && name === 'AUTO_MERGE' || !present(name), `unresolved ${name} in the repair worktree`);
     }
   };
+  // @invariant: Only an AUTO_MERGE ref with no operation in progress and a clean tracked tree is deleted.
+  async function retireStaleAutoMerge(run, authorize, writable = true) {
+    // @security: A settled claim or a read-only epic leaves the checkout untouched and tolerates the leftover ref.
+    if (!writable || claim?.status === 'settled') { keptAutoMerge = true; return; }
+    const stale = () => git(['rev-parse', '--verify', '--quiet', 'AUTO_MERGE'], { tolerate: true }).status === 0
+      && !UNFINISHED.some(name => name !== 'AUTO_MERGE' && present(name)) && !dirty();
+    if (!stale()) return;
+    const args = ['update-ref', '--no-deref', '-d', 'AUTO_MERGE'];
+    if (!governed) return git(args);
+    const removed = await run(args, { env, authorize() {
+      authorize();
+      requireFact(stale(), 'the worktree changed before retiring the stale AUTO_MERGE ref');
+    } });
+    requireFact(removed.status === 0, `the stale AUTO_MERGE ref could not be retired: ${removed.err}`);
+  }
   const subjectForPublish = { stage: opts.stage, ticket, worktree, base };
   if (guarded) {
     requireFact(repo && (branch === t.branch || branch === row.pr_binding?.branch) && branch !== branchBase,
@@ -584,14 +947,24 @@ async function main(argv) {
       requireFact(live.head.ref === branch && live.base.ref === branchBase && branch !== branchBase
         && ticketPulls(worktree, slug, ticket, [branch, t.branch], [pr]).filter(p => p.state === 'open')
           .map(p => p.number).join(',') === String(pr), 'the exact ticket PR or base is ambiguous');
-      expectedBase = subject.baseOid;
+      expectedBase = pinnedBase(slug, subject.baseOid);
+      if (SETTLING_STAGES.includes(opts.stage)) await settleBeside(() => retireSettledLock(repo, graph, pr));
       if (owner && opts.duty) {
         selector = opts.duty;
         dutyEntry = currentDuty(controller, owner, selector, ticket, REPAIR_DUTIES, subject, { historical: true }).entry;
         initial = dutyEntry.member.head_oid;
         requireFact(dutyEntry.member.repository === repo.repository, 'the duty origin changed');
         if (opts.stage === 'merge' && dutyEntry.epoch === owner.epoch && dutyEntry.status === 'registered') {
-          admission.verifyDuty({ graphDir: graph, ticket, duty: selector, action: dutyEntry.action });
+          // @contract: resuming a recorded conflict, a report the repaired base covers counts as the member base.
+          const recorded = controller.readEpic(scope).checkpoint.recovery.base_repairs?.[selector];
+          const observePr = (name, number, cwd) => {
+            const seen = JSON.parse(ghProbe(cwd, ['pr', 'view', String(number), '--repo', name, '--json',
+              'number,state,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository']));
+            const issued = dutyEntry.member.base_oid;
+            return dutyIncludes(cwd, name, issued, recorded.base_oid, seen.baseRefOid) ? { ...seen, baseRefOid: issued } : seen;
+          };
+          admission.verifyDuty({ graphDir: graph, ticket, duty: selector, action: dutyEntry.action },
+            recorded?.conflicts?.length ? { observePr } : {});
         }
       } else {
         requireFact(!opts.duty && (owner && opts.parent || !owner && protection.status === 'legacy'),
@@ -606,7 +979,13 @@ async function main(argv) {
           initial = row.head_sha;
           scope = bindEpic({ graphDir: graph, phase: Number(/^\d+/.exec(String(t.phase))?.[0]) });
         }
-        selector = 'base-repair-' + digest([ticket, repo.repository, worktree, pr, branch, initial, branchBase, expectedBase]);
+        const first = 'base-repair-'
+          + digest([ticket, repo.repository, worktree, pr, branch, initial, branchBase, expectedBase]);
+        if (SETTLING_STAGES.includes(opts.stage)) {
+          const own = opts.stage === 'reconcile' && repairIntent(controller, owner || scope, first, false);
+          await settleEarlier({ graphDir: graph, ticket, pr, worktree }, own);
+        }
+        selector = repairIntent(controller, owner || scope, first, opts.stage === 'merge');
         const target = bindEffectTarget({ worktree, ticket, branch, canonicalBranch: t.branch, pr,
           managedWorktree: worktree, relatedBranches: [branchBase] });
         if (owner) controller.assertTargetOwner(owner, target);
@@ -620,6 +999,8 @@ async function main(argv) {
         }
         if (!prior) {
           requireFact(opts.stage === 'merge' && live.head.sha === initial && head() === initial, 'the repair has no verified merge reservation');
+          // @invariant: Nothing is reserved until origin still confirms the pinned base.
+          requireFact(remoteOid(repo, branchBase, env) === expectedBase, 'the remote base moved before repair');
           const result = controller.reserveEffect(owner || scope, { intentId: selector, target, action: 'base-repair',
             head: initial, base: expectedBase, details: { ticket, repo: slug, common: repo.common, worktree, branch, pr, base: branchBase, parent: opts.parent || null } });
           requireFact(result.created, 'the repair was reserved by another invocation');
@@ -627,6 +1008,7 @@ async function main(argv) {
         } else if (owner && prior.status === 'reserved') {
           requireFact(false, 'the prior cascade repair reservation requires reconciliation');
         }
+        if (SETTLING_STAGES.includes(opts.stage)) pending.repair = { graphDir: graph, id: selector, ticket, worktree };
       }
       requireFact(!exact || exact.head === initial,
         'the CI repair observation differs from the reserved ticket PR');
@@ -642,14 +1024,15 @@ async function main(argv) {
 
   const receiptFile = guarded && !owner
     ? path.resolve(worktree, git(['rev-parse', '--git-path', `shipyard-${selector}.json`]).out) : null;
-  const fingerprint = guarded && digest([claim.fingerprint, initial, expectedBase, worktree, branch, subject ?? null]);
+  const fingerprint = guarded && digest([claim.fingerprint, initial, expectedBase, worktree, branch,
+    subject ? { ...subject, baseOid: expectedBase } : null]);
   function readReceipt() {
     if (owner) return controller.readEpic(scope).checkpoint.recovery.base_repairs?.[selector] || null;
     if (!receiptFile || !fs.existsSync(receiptFile)) return null;
     return JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   }
   function saveReceipt(update) {
-    const next = { ...receipt, fingerprint, ...update, ...(exact && { exact }) };
+    const next = { ...receipt, fingerprint, ...update, base_oid: expectedBase, ...(exact && { exact }) };
     if (owner) {
       if (opts.stage === 'reconcile' && controller.readEpic(scope).restart?.stage === 'reconciling') {
         controller.recordRestartRepair(owner, selector, claim.fingerprint, digest(receipt || null), next);
@@ -666,8 +1049,8 @@ async function main(argv) {
   }
   function observeOpen() {
     const live = livePull(worktree, subject.repo, subject.pr);
-    requireFact(live.head.ref === branch && live.base.ref === branchBase && live.base.sha === expectedBase,
-      'the live PR repository, branch or base changed');
+    requireFact(live.head.ref === branch && live.base.ref === branchBase
+      && includesBase(worktree, subject.repo, expectedBase, live.base.sha), 'the live PR repository, branch or base changed');
     return live.head.sha;
   }
   function authority({ mutation = false, remoteHead = initial } = {}) {
@@ -788,12 +1171,20 @@ async function main(argv) {
     settler.settleEffect(session, selector);
   }
 
+  function writableRepair() {
+    if (!owner) return true;
+    const epic = controller.readEpic(scope);
+    return epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
+      || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
+  }
+
   async function protectedRepair(run) {
     receipt = readReceipt();
     requireFact(!receipt || receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
     if (receipt?.exact) {
       const bound = receipt.exact;
-      requireFact(subject && bound.pr === subject.pr && bound.head === initial && bound.baseOid === expectedBase
+      requireFact(subject && bound.pr === subject.pr && bound.head === initial
+        && includesBase(worktree, subject.repo, expectedBase, bound.baseOid)
         && (!exact || digest(exact) === digest(bound)), 'the recorded exact refresh differs from its repair reservation');
       exact = bound;
       enableRawGit();
@@ -802,12 +1193,13 @@ async function main(argv) {
     if (!guarded) {
       authority();
       initial = exact?.head || head();
-      expectedBase = exact?.baseOid || remoteOid(repo, branchBase, env);
+      expectedBase = exact ? pinnedBase(repo.slug, exact.baseOid) : remoteOid(repo, branchBase, env);
       requireFact(expectedBase && branch === t.branch && branch !== branchBase, 'legacy repair has no exact branch and base');
       return mergeWork(run);
     }
     if (opts.stage === 'pre-pr-reconcile') {
       authority();
+      await retireStaleAutoMerge(run, () => authority(), writableRepair());
       clean();
       const actual = head();
       if (actual === initial && !ancestor(expectedBase, actual)) {
@@ -826,13 +1218,16 @@ async function main(argv) {
       requireFact(liveHead === initial || receipt?.push_started && liveHead === receipt.result,
         'the live head is outside the reserved repair');
       authority({ remoteHead: liveHead });
-      const epic = owner && controller.readEpic(scope);
-      const writable = !owner || epic.mode === 'active' && (!epic.restart || epic.restart.stage === 'complete')
-        || epic.mode === 'legacy' && epic.restart?.stage === 'complete';
-      if (opts.stage === 'reconcile' && !receipt?.result && actual === initial
-          && (!receipt || !ancestor(expectedBase, initial) || oid(tracking) !== expectedBase)) {
+      const writable = writableRepair();
+      await retireStaleAutoMerge(run, () => authority({ remoteHead: liveHead }), writable);
+      const released = claim.settlement?.disposition === 'not_applied';
+      if (opts.stage === 'reconcile' && actual === initial && (released
+          || !receipt?.result && (!receipt || oid(tracking) !== expectedBase || !ancestor(expectedBase, initial)))) {
         clean();
-        saveReceipt({ merge_started: false, adopted_epoch: writable ? owner?.epoch ?? null : null });
+        if (!released) saveReceipt({ merge_started: false, adopted_epoch: writable ? owner?.epoch ?? null : null });
+        if (!released && !dutyEntry) {
+          await settleBeside(() => settleSubject(outstandingRepair(graph, selector, process.env), run));
+        }
         console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, disposition: 'not_applied', effect: selector }));
         return;
       }
@@ -993,6 +1388,7 @@ async function main(argv) {
     if (dirtyCheck.entries.length) {
       fail('the worktree has uncommitted changes to tracked files — commit or stash before merging the base in');
     }
+    await retireStaleAutoMerge(run, () => authority({ mutation: true }));
 
     let baseRef;
     if (exact) {
@@ -1053,7 +1449,68 @@ async function main(argv) {
         + 'CI still re-runs — a green is measured against a base.'
       : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
-    const merge = await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
+    function parentLanding() {
+      if (owner) {
+        if (!publishDetails.handoff_digest) return null;
+        const handoff = controller.readMergeHandoff(owner, t.primary_parent, undefined, { publication: true });
+        requireFact(handoff && digest(handoff) === publishDetails.handoff_digest, 'the publication repair parent handoff changed');
+        return { head: handoff.parent.headOid, landing: handoff.landingOid };
+      }
+      const { landedParent } = require('./deliver-dispatch.cjs');
+      return landedParent(repairStep, { graphDir: graph, parent: t.primary_parent, board: readBoard(graph)[t.primary_parent],
+        planned: tickets[t.primary_parent]?.branch, repo: repo.slug, base: branchBase });
+    }
+
+    function repairStep(file, args) {
+      return file === 'gh' ? ghProbe(worktree, args) : gitProbe(worktree, args, env).trim();
+    }
+
+    function mergedTree(result) {
+      const [tree, ...rest] = result.raw.split('\0');
+      return { tree, conflicted: rest.slice(0, rest.indexOf('')) };
+    }
+
+    // @invariant: A conflict found from the sealed base never turns into a silently clean result.
+    async function requireConflictSurvives(applied) {
+      const ordinary = await mutate(['merge-tree', '--write-tree', '--name-only', '-z', initial, expectedBase], 'resolve', true);
+      requireFact(ordinary.status === 0 || ordinary.status === 1, `the ordinary merge is unreadable: ${ordinary.err}`);
+      const sealedSide = mergedTree(applied);
+      const olderSide = mergedTree(ordinary);
+      const differing = git(['diff', '--no-renames', '--name-only', '-z', sealedSide.tree, olderSide.tree]).raw.split('\0');
+      const dropped = [...new Set([...sealedSide.conflicted, ...differing.filter(Boolean)])]
+        .filter(name => !olderSide.conflicted.includes(name) || !owns(name) && sealedSide.conflicted.includes(name));
+      requireFact(!dropped.length, 'the child conflicts with later epic work from its sealed base and an ordinary merge '
+        + `would hide that, so nothing was merged: ${dropped.join(', ')}`);
+    }
+
+    // @contract: a sealed base replaces the merge base only when the landing of the parent it came from is proven.
+    async function applyFromSealedBase() {
+      const sealed = publishDetails?.artifact_base_oid;
+      if (opts.stage !== 'pre-pr-merge' || !OID.test(sealed || '')
+          || ancestor(sealed, expectedBase) || !ancestor(sealed, initial)) return false;
+      const { containedIn } = require('./deliver-dispatch.cjs');
+      const parent = parentLanding();
+      if (!parent || !OID.test(parent.landing || '')
+          || git(['merge-base', '--is-ancestor', parent.landing, expectedBase], { tolerate: true }).status !== 0
+          || !containedIn(repairStep, repo.slug, sealed, parent.head)) return false;
+      const shared = git(['merge-base', '--all', initial, expectedBase], { tolerate: true });
+      if (shared.status !== 0 || !shared.out.split('\n').every(commit => ancestor(commit, sealed))) return false;
+      const applied = await mutate(['merge-tree', '--write-tree', '--name-only', '-z', `--merge-base=${sealed}`,
+        initial, expectedBase], 'resolve', true);
+      if (applied.status === 129) return false;
+      if (applied.status === 1) {
+        await requireConflictSurvives(applied);
+        return false;
+      }
+      requireFact(applied.status === 0, `the child changes could not be applied from the sealed base: ${applied.err}`);
+      const commit = (await mutate(['commit-tree', mergedTree(applied).tree, '-p', initial, '-p', expectedBase,
+        ...(requiresSignature() ? ['-S'] : []), '-m', `Merge ${tracking} into ${branch}`], 'resolve')).out;
+      await mutate(['merge', '--ff-only', '--no-edit', '--no-autostash', commit], 'merge');
+      return true;
+    }
+
+    const sealedApplied = await applyFromSealedBase();
+    const merge = sealedApplied ? { status: 0, out: '' } : await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
       ...(guarded && requiresSignature() ? ['--no-ff'] : []), exact ? preMergeBase : baseRef], 'merge', true);
     if (merge.status === 0) {
       const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
@@ -1178,10 +1635,20 @@ async function main(argv) {
   return gitLifetime(repo, selector || `legacy-repair-${ticket}`, protectedRepair);
 }
 
-module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, isolatedFetch,
-  livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe });
+module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, includesBase,
+  isolatedFetch, livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe, settleUnpublishedRepair,
+  settleIdleRepair, claimRepairDuty });
 
-if (require.main === module) main(process.argv.slice(2)).then(code => {
+async function cli(argv) {
+  const pending = {};
+  try { return await main(argv, pending); }
+  catch (error) {
+    await settleRefused(pending.repair, error);
+    throw error;
+  }
+}
+
+if (require.main === module) cli(process.argv.slice(2)).then(code => {
   process.exitCode = code || 0;
 }).catch(error => {
   console.error(`base-merge: ${error.message}`);

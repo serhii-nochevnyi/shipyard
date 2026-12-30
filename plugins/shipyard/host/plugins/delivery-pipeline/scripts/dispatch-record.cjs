@@ -1094,7 +1094,7 @@ function inflightRowLive(row, dispatchId, now = Date.now()) {
   if (!inflightSubject(row.ticket, row.role)) return false;
   if (typeof row.role !== 'string' || !INFLIGHT_TOKEN.test(row.role)) return false;
   if (typeof row.host !== 'string' || !INFLIGHT_TOKEN.test(row.host)) return false;
-  const at = Date.parse(row.started_at || '');
+  const at = Date.parse(row.refreshed_at || row.started_at || '');
   if (!Number.isFinite(at) || now - at >= DISPATCH_TTL_MS || at - now > 60_000) return false;
   return pidLive(row.pid);
 }
@@ -1169,6 +1169,27 @@ function readProvenance(dir, dispatchId) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+// @contract: only the pid that owns a row restarts its TTL, and a missing row is never recreated.
+function refreshInflight(input) {
+  const cwd = inflightCwd(input);
+  const { dispatch_id: dispatchId, pid } = input;
+  const issue = opaqueDispatchValueIssue(dispatchId);
+  if (issue) throw new Error(`in-flight dispatch id is invalid: ${issue}`);
+  let refreshed = false;
+  mutate(cwd, (store) => {
+    const existing = roundObject(store.inflight) ? store.inflight[dispatchId] : null;
+    if (!existing || existing.pid !== pid) return null;
+    if (NATIVE_ADMISSION_ROLES.has(existing.role)) {
+      dispatchWriteFence(cwd, [existing.ticket], null, dispatchId, { worktree: input.worktree })(() => {});
+    }
+    existing.refreshed_at = new Date().toISOString();
+    refreshed = true;
+    return null;
+  }, undefined, true, inflightBookkeepingRequired(input));
+  if (refreshed && input.refreshBoard !== false) refreshFront(cwd);
+  return refreshed;
 }
 
 function clearInflight(input) {
@@ -1607,7 +1628,7 @@ function refreshFront(cwd) {
 
 module.exports = {
   activeDispatches, dispatchWhy, dispatchFingerprint, agentIdOf, reserveRound, recordRound, clearRound,
-  recordInflight, clearInflight, readProvenance, markEpicTicket, reconcileEpicLedger, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
+  recordInflight, refreshInflight, clearInflight, readProvenance, markEpicTicket, reconcileEpicLedger, DISPATCH_SUBJECT, DISPATCH_TTL_MS,
   MARK_FLAGS, newDispatchId,
 };
 

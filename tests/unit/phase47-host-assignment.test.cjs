@@ -20,6 +20,7 @@ childProcess.execFileSync = (program, argv, options) => {
 };
 const { createCodexDeliveryHost } = require('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
 childProcess.execFileSync = execFileSync;
+const { buildCodexExecutorRequest } = require('../../plugins/delivery-pipeline/scripts/deliver-dispatch.cjs');
 const { createDurableRecorder } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
 
 const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -114,6 +115,31 @@ test('real native executor prompt assigns pinned exact host argv before launch w
   assert.doesNotMatch(prompt, /unapproved commands/);
   assert.match(prompt, /invalid commands and unknown profiles remain HOLD/);
   assert.equal(f.git('status', '--porcelain'), '');
+});
+
+test('assignment sandbox-denial rule overrides the launch prompt and result contract', async (t) => {
+  const f = fixture(t);
+  const { context } = buildCodexExecutorRequest({ id: 'T-47-04', row: { phase: '47-assignment', risk: 'low' },
+    worktreePath: f.root, planSha256: digest(planText) });
+  await assert.rejects(() => f.run({ prompt: context.prompt }), { code: 'RUNTIME_UNAVAILABLE' });
+  const prompt = f.calls[0].prompt;
+  const order = [
+    'run its Verification commands to green',
+    '</HOST-VERIFICATION-ASSIGNMENT>',
+    'A Verification command that is denied or times out inside the executor sandbox is not a failure '
+      + 'and not unfinished work, so it is not a reason to report blocked or to escalate',
+    'finish the result in its usual form and name the commands that did not run '
+      + '(an executor in .shipyard-evidence.md or summary, a repair in notes)',
+    'A denial that stops the implementation itself still blocks',
+    'Actual assertion failures block; missing host evidence, invalid commands and unknown profiles remain HOLD',
+    'This rule about denied or timed-out Verification commands takes precedence over any other sentence '
+      + 'of this prompt, including a request to run every Verification command to green and a result contract '
+      + 'that says to return blocked when work cannot finish',
+    'Return status blocked and a positive blocking_count if work cannot finish',
+  ];
+  const positions = order.map((phrase) => prompt.indexOf(phrase));
+  assert.ok(positions.every((position) => position >= 0), JSON.stringify(positions));
+  assert.deepEqual(positions, [...positions].sort((left, right) => left - right));
 });
 
 test('unknown profiles refuse before native dispatch', async (t) => {

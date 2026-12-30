@@ -12,16 +12,16 @@ const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs')
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
-  failureReason: verificationFailureReason, grantIdentity, failureExcerpt } = require('./host-verification.cjs');
+  failureReason: verificationFailureReason, grantIdentity, failureExcerpt, planCommands, admit } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
-const { createRunController } = require('./run-controller.cjs');
+const { createRunController, renewVerifiedLease } = require('./run-controller.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const roleArtifact = require('./role-artifact.cjs');
 const { resolveBaseRef, resolveGraphDir, declaredFiles } = require('./graph-dir.cjs');
 const { liveTicketBase, rootTicketBase } = require('./ticket-base.cjs');
-const { recordInflight, clearInflight } = require('./dispatch-record.cjs');
+const { recordInflight, refreshInflight, clearInflight } = require('./dispatch-record.cjs');
 const { hintForError } = require('./refusal-hints.cjs');
 const { preflight, emitPreflight } = require('./runtime-context.cjs');
 const { sealResearch, verifySealedLine } = require('./planning-result-sealer.cjs');
@@ -33,6 +33,7 @@ const REQUEST_SCHEMA = 'shipyard.claude-delivery-request.v1';
 const REQUEST_MAX_BYTES = 1024 * 1024;
 const REVIEW_FEEDBACK_MAX_BYTES = 1536 * 1024;
 const REVIEW_DISPOSITIONS_MAX_BYTES = 65536;
+const HOST_LIST_MAX_BYTES = 16 * 1024;
 
 function object(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -726,6 +727,16 @@ function verificationInput(options, worktree, row) {
       ? options.verificationAllowList : repoValue(config, 'verification_commands', row.repo || null) };
 }
 
+// @contract: an unparsable, invalid, empty or over-limit command list adds nothing and never refuses a launch.
+function withHostVerification(entry, commit) {
+  const { hostVerification: _supplied, ...ticket } = entry;
+  try {
+    const { commands, not_allowed: refused } = admit(planCommands(commit.planText), commit.verificationAllowList);
+    if (refused.length || !commands.length || Buffer.byteLength(JSON.stringify(commands), 'utf8') > HOST_LIST_MAX_BYTES) return ticket;
+    return { ...ticket, hostVerification: commands };
+  } catch { return ticket; }
+}
+
 function verifyCommit(options, commit) {
   if (crypto.createHash('sha256').update(fs.readFileSync(commit.planPath)).digest('hex') !== commit.planSha256) {
     reject('approved PLAN changed during executor or repair dispatch');
@@ -734,12 +745,21 @@ function verifyCommit(options, commit) {
   if (grantIdentity(current) !== grantIdentity(commit.verificationGrant)) {
     reject('verification sandbox grant changed after dispatch');
   }
-  return verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
-    worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
-    ticket: commit.ticket, planSha256: commit.planSha256,
-    expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
-    sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
-    treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home });
+  // @invariant: the run lease is renewed after verification, pass or fail; a takeover refusal propagates.
+  let passed = false;
+  try {
+    const verified = verifyPlan({ planText: commit.planText, allowList: commit.verificationAllowList,
+      worktree: commit.worktree, stateRoot: storageDirectory({ ...options, scope: options.scope }),
+      ticket: commit.ticket, planSha256: commit.planSha256,
+      expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
+      sandboxRunner: options.verificationRunner, hostRunner: options.hostVerificationRunner,
+      treeDigest: options.verificationTreeDigest, grant: commit.verificationGrant, home: options.home,
+      beforeCommand: options.beforeVerificationCommand });
+    passed = true;
+    return verified;
+  } finally {
+    options.renewLease(passed);
+  }
 }
 
 function sealPlanningResearch(input, options, scope) {
@@ -879,8 +899,9 @@ function createClaudeDeliveryHost(options = {}) {
   if (!object(options)) reject('options must be an object');
   const suppliedController = options.controller || (options.runtimeHost && options.runtimeHost.controller);
   if (!object(suppliedController) || suppliedController.schema !== 'shipyard.run-controller.v1'
-      || typeof suppliedController.assertOwner !== 'function') {
-    reject('a real run controller with assertOwner is required before dispatch');
+      || typeof suppliedController.assertOwner !== 'function'
+      || typeof suppliedController.heartbeat !== 'function') {
+    reject('a real run controller with assertOwner and heartbeat is required before dispatch');
   }
   const runtime = options.runtimeHost || (options.createRuntimeHost || createClaudeRuntimeHost)(runtimeOptions(options));
   if (!object(runtime) || typeof runtime.agent !== 'function'
@@ -902,6 +923,11 @@ function createClaudeDeliveryHost(options = {}) {
   const reviewActions = new Map();
   const committedRepairs = new Map();
   let verificationFailure = null;
+  let leaseRefusal = null;
+  const renewLease = (passed) => {
+    try { renewVerifiedLease(suppliedController, scope.run_id, passed); }
+    catch (error) { leaseRefusal = error; throw error; }
+  };
   let repairActive = false;
   let ciCustody = null;
   const sealArtifact = options.artifactConsumer || ((input) => roleArtifact.seal({
@@ -923,7 +949,7 @@ function createClaudeDeliveryHost(options = {}) {
       const expectedTree = require('./delivery-commit-finalizer.cjs').scopedTree(commit).tree;
       let verified;
       try {
-        verified = verifyCommit({ ...options, scope }, commit);
+        verified = verifyCommit({ ...options, scope, renewLease }, commit);
         if (commit.resumeCommitted && verified.outcome !== 'passed') reject('clean executor resume requires fresh approved verification commands');
       }
       catch (error) {
@@ -950,13 +976,19 @@ function createClaudeDeliveryHost(options = {}) {
       if (repair.needsReviewFix && result.status === 'fixed') {
         reviewActions.set(repair.ticket, reviewDispositions(result, reviewFeedbacks.get(repair.ticket)));
       }
-      if (hasRepairChanges(repair.worktree)) {
-        if (result.status !== 'fixed') reject('repair changed files without reporting fixed');
-        try { committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope }, repair)); }
-        catch (error) {
-          if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
-          throw error;
+      const changed = hasRepairChanges(repair.worktree);
+      if (changed && result.status !== 'fixed') reject('repair changed files without reporting fixed');
+      // @invariant: listed commands may be left unrun, so the host verifies them before any thread is resolved.
+      const unchangedReview = !changed && repair.needsReviewFix && result.status === 'fixed'
+        && Boolean(withHostVerification({}, repair).hostVerification);
+      try {
+        if (changed) committedRepairs.set(repair.ticket, finalizedRepair({ ...options, scope, renewLease }, repair));
+        else if (unchangedReview) {
+          withHiddenRepairArtifacts(repair.worktree, () => verifyCommit({ ...options, scope, renewLease }, repair));
         }
+      } catch (error) {
+        if (error.code === 'VERIFICATION_FAILED') verificationFailure = { error, receipt: input.record.receipt };
+        throw error;
       }
     }
     return sealArtifact(input);
@@ -989,6 +1021,7 @@ function createClaudeDeliveryHost(options = {}) {
       }
       suppliedController.assertOwner(scope.run_id);
       verificationFailure = null;
+      leaseRefusal = null;
       assertScopedWork(name, args, scope);
       const epic = options.epicAdmission || claudeEpicAdmission(options, scope, name, args);
       if (epic && !options.epicAdmission) {
@@ -1002,7 +1035,7 @@ function createClaudeDeliveryHost(options = {}) {
         grant = sandboxGrant(options, scope, commit, 'claude');
         roleArtifact.prepareRoleArtifact({ role: 'executor', worktreePath: commit.worktree, newAttempt: true });
         prepared.set(args.tickets[0].id, commit);
-        deliveredArgs = { ...args, tickets: [{ ...args.tickets[0], prBase: commit.baseRef,
+        deliveredArgs = { ...args, tickets: [{ ...withHostVerification(args.tickets[0], commit), prBase: commit.baseRef,
           ...(epic ? { dispatch_id: epic.dispatchId } : {}),
           planDelivery: commit.planDelivery }] };
       }
@@ -1072,14 +1105,16 @@ function createClaudeDeliveryHost(options = {}) {
         if (verificationGrant) repair = Object.freeze({ ...repair, verificationGrant });
         repairs.set(repair.ticket, repair);
         reviewFeedbacks.set(repair.ticket, feedback);
-        deliveredArgs = { ...args, prs: [{ ...args.prs[0], planDelivery: repair.planDelivery,
+        deliveredArgs = { ...args, prs: [{ ...withHostVerification(args.prs[0], repair), planDelivery: repair.planDelivery,
           ...(epic ? { dispatch_id: epic.dispatchId } : {}),
           ...(ciCustody ? { ...(ciCustody.role === 'ci-fix'
             ? { failureLog: ciCustody.prepared.evidence.text }
             : { reviewEvidence: { path: ciCustody.prepared.evidence.path, sha256: ciCustody.prepared.evidence.sha256 } }),
             ...ciLaunchSelection(args.prs[0], repair.worktree, ciCustody.role) } : {}) }] };
       }
+      // @contract: a refused lease renewal surfaces unchanged, not as the artifact failure that wrapped it.
       const verificationResult = (error) => {
+        if (leaseRefusal) throw leaseRefusal;
         if (!verificationFailure) throw error;
         const failed = verificationFailure;
         verificationFailure = null;
@@ -1325,12 +1360,16 @@ async function runClaudeDeliveryCli(argv = process.argv.slice(2), output = proce
     try { controller.heartbeat(scope.run_id); } catch (error) { heartbeatError = error; }
   }, 60000);
   heartbeat.unref();
+  const beforeVerificationCommand = inflight ? () => {
+    try { refreshInflight(inflight); }
+    catch (error) { process.stderr.write(`claude-delivery-host: in-flight row was not refreshed (${error.code || error.message})\n`); }
+  } : undefined;
   try {
     if (inflight) {
       recordInflight({ ...inflight, ticket: hostScope.ticket, role: dispatch.role, host: 'claude' });
     }
     let result = await createClaudeDeliveryHost({
-      ...hostOptions, scope: hostScope, controller,
+      ...hostOptions, scope: hostScope, controller, beforeVerificationCommand,
     }).run(workflow, request.args);
     if (heartbeatError) throw heartbeatError;
     const verificationFailed = Array.isArray(result)

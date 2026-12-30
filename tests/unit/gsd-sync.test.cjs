@@ -695,4 +695,227 @@ test('a phase held by a planning writer gets no phase file until the writer rele
   assert.ok(fs.existsSync(path.join(dir, '01-foundation-VERIFICATION.md')));
 });
 
+const requirementsFile = (root) => path.join(root, '.planning', 'REQUIREMENTS.md');
+
+function addHandRows(root) {
+  const file = requirementsFile(root);
+  const edits = [
+    ['\n\n## Out of Scope', '\n\n### Earlier milestone\n- [x] **OLD-01**: Shipped before the roadmap was split.\n- [ ] **OLD-02**: Waits for a follow-up.\n\n## Out of Scope'],
+    ['\n\n**Coverage:**', '\n| OLD-01 | Phase 1 | Complete |\n| OLD-02 | Follow-up | Deferred |\n\n**Coverage:**'],
+    ['- v1 requirements: 3 total', '- v1 requirements: 5 total'],
+    ['- Mapped to phases: 3', '- Mapped to phases: 4'],
+    ['- Unmapped: 0 ✓', '- Unmapped: 1 ⚠️'],
+  ];
+  let text = fs.readFileSync(file, 'utf8');
+  for (const [from, to] of edits) {
+    assert.ok(text.includes(from), `fixture anchor is missing: ${from}`);
+    text = text.replace(from, to);
+  }
+  fs.writeFileSync(file, text);
+}
+
+function mergedProject() {
+  const root = multiPhaseProject();
+  const first = run(root);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  addHandRows(root);
+  return root;
+}
+
+function projectedPaths(root) {
+  const phased = PHASE_TITLES.flatMap((title, i) => Object.entries(phasePaths(root, i + 1, `0${i + 1}-${title.toLowerCase()}`))
+    .map(([key, file]) => [`p${i + 1}_${key}`, file]));
+  return { ...Object.fromEntries(phased), requirements: requirementsFile(root), roadmap: path.join(root, '.planning', 'ROADMAP.md') };
+}
+
+function observe(root, change) {
+  const file = path.join(root, '.planning', 'graph', 'delivery-state.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const ticket of Object.keys(state)) state[ticket] = change(ticket, state[ticket]);
+  fs.writeFileSync(file, JSON.stringify(state));
+}
+
+const unfound = (status) => (ticket) => ({ branch: `ticket/${ticket}-projection`, pr: null, status, since: '2026-12-01T00:00:00Z' });
+
+const changedKeys = (before, after) => Object.keys(before).filter((key) => before[key] !== after[key]);
+
+for (const status of ['pending', 'branched']) {
+  test(`merged plans observed ${status} without a PR keep their finished records`, () => {
+    const root = mergedProject();
+    const before = readAll(projectedPaths(root));
+    observe(root, unfound(status));
+    const result = run(root);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.deepStrictEqual(changedKeys(before, readAll(projectedPaths(root))), []);
+    const check = run(root, ['--check']);
+    assert.equal(check.status, 0, check.stdout);
+  });
+}
+
+function settle(root) {
+  const result = run(root);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const paths = { ...projectedPaths(root), state: path.join(root, '.planning', 'STATE.md') };
+  const written = readAll(paths);
+  const check = run(root, ['--check']);
+  assert.equal(check.status, 0, check.stdout);
+  assert.equal(run(root).status, 0);
+  assert.deepStrictEqual(changedKeys(written, readAll(paths)), [], 'a second run changes nothing');
+  return written;
+}
+
+test('a new roadmap requirement is added and newly verified requirements become checked', () => {
+  const root = multiPhaseProject();
+  const integration = path.join(root, '.planning', 'phases', '02-second', 'INTEGRATION.md');
+  const verified = fs.readFileSync(integration, 'utf8');
+  fs.writeFileSync(integration, '# Integration\n');
+  assert.equal(run(root).status, 0);
+  addHandRows(root);
+  assert.match(fs.readFileSync(requirementsFile(root), 'utf8'), /- \[ \] \*\*SYNC-02\*\*/);
+
+  const roadmapFile = path.join(root, '.planning', 'ROADMAP.md');
+  fs.writeFileSync(roadmapFile, fs.readFileSync(roadmapFile, 'utf8')
+    .replace('- **SYNC-03** — Requirement for phase 3.', '$&\n- **SYNC-04** — A later requirement.')
+    .replace('**Requirements**: SYNC-03', '$&, SYNC-04'));
+  fs.writeFileSync(integration, verified);
+  const text = settle(root).requirements;
+
+  assert.match(text, /- \[x\] \*\*SYNC-02\*\*/);
+  assert.match(text, /\| SYNC-02 \| Phase 2 \| Complete \|/);
+  assert.match(text, /\*\*SYNC-03\*\*: .*\n- \[x\] \*\*SYNC-04\*\*: A later requirement\.\n\n### Earlier milestone\n- \[x\] \*\*OLD-01\*\*/);
+  assert.match(text, /\| OLD-02 \| Follow-up \| Deferred \|\n\| SYNC-04 \| Phase 3 \| Complete \|/);
+  assert.match(text, /- v1 requirements: 6 total\n- Mapped to phases: 5\n- Unmapped: 1 ⚠️/);
+});
+
+for (const [name, fact] of [
+  ['is open again', { pr: 101, status: 'pr-open' }],
+  ['was closed with its branch kept', { pr: 101, status: 'branched' }],
+  ['was closed with its branch deleted', { pr: 101, status: 'pending' }],
+  ['merged under another number', { pr: 201, status: 'merged' }],
+]) {
+  test(`a merged plan whose PR ${name} has its summary rewritten`, () => {
+    const root = mergedProject();
+    const before = readAll(projectedPaths(root));
+    observe(root, (ticket) => (ticket === 'T-01-01'
+      ? { ...unfound('pending')(ticket), ...fact }
+      : unfound('pending')(ticket)));
+    const after = settle(root);
+    assert.match(after.p1_summary, new RegExp(`^- Delivery status: ${fact.status}$`, 'm'));
+    assert.match(after.p1_summary, new RegExp(`^- PR: #${fact.pr}$`, 'm'));
+    assert.notEqual(after.p1_summary, before.p1_summary);
+    assert.equal(after.p2_summary, before.p2_summary);
+    assert.equal(after.p3_summary, before.p3_summary);
+    assert.match(after.requirements, /- \[x\] \*\*SYNC-01\*\*/);
+    assert.match(after.requirements, /\| SYNC-01 \| Phase 1 \| Complete \|/);
+  });
+}
+
+for (const [name, fact] of [
+  ['a PR number', { status: 'merged', since: '2026-12-01T00:00:00Z' }],
+  ['a completion time', { status: 'merged', pr: 101 }],
+  ['both', { status: 'merged' }],
+]) {
+  test(`a merged observation lacking ${name} takes it from the record`, () => {
+    const root = mergedProject();
+    const before = readAll(projectedPaths(root));
+    observe(root, (ticket, entry) => (ticket === 'T-01-01' ? fact : entry));
+    const after = settle(root);
+    assert.deepStrictEqual(changedKeys(before, after).filter((key) => key !== 'state'), []);
+  });
+}
+
+test('a plan text edit refreshes a summary only when the merge facts are observed', () => {
+  const root = mergedProject();
+  const before = readAll(projectedPaths(root));
+  fs.appendFileSync(path.join(root, '.planning', 'phases', '01-foundation', '01-01-PLAN.md'), '\nA later note.\n');
+  const observedState = fs.readFileSync(path.join(root, '.planning', 'graph', 'delivery-state.json'), 'utf8');
+  observe(root, unfound('pending'));
+  assert.equal(settle(root).p1_summary, before.p1_summary);
+
+  write(path.join(root, '.planning', 'graph', 'delivery-state.json'), observedState);
+  assert.notEqual(settle(root).p1_summary, before.p1_summary);
+});
+
+test('removed integration evidence changes the phase status and keeps the finished records', () => {
+  const root = mergedProject();
+  const before = readAll(projectedPaths(root));
+  observe(root, unfound('pending'));
+  fs.unlinkSync(path.join(root, '.planning', 'phases', '01-foundation', 'INTEGRATION.md'));
+  const after = settle(root);
+  assert.equal(after.p1_summary, before.p1_summary);
+  assert.match(after.p1_verification, /\| T-01-01 \| merged \| ✓ VERIFIED \|/);
+  assert.match(after.p1_verification, /^status: human_needed$/m);
+  assert.match(after.p1_uat, /^status: pending$/m);
+  assert.match(after.requirements, /- \[x\] \*\*SYNC-01\*\*/);
+  assert.match(after.requirements, /\| SYNC-01 \| Phase 1 \| Complete \|/);
+});
+
+const edit = (file, from, to) => {
+  const text = fs.readFileSync(file, 'utf8');
+  assert.ok(text.includes(from), `fixture anchor is missing: ${from}`);
+  fs.writeFileSync(file, text.replace(from, to));
+};
+
+test('a summary that is not the sync rendering of its facts is no merge record', () => {
+  const root = mergedProject();
+  const summary = phasePaths(root, 1, '01-foundation').summary;
+  edit(summary, '- PR: #101', '- PR: #999\n- Added by hand.');
+  observe(root, unfound('pending'));
+  const check = run(root, ['--check']);
+  assert.equal(check.status, 1, check.stdout);
+  assert.match(check.stdout, /01-01-SUMMARY\.md is missing or stale/);
+  assert.match(settle(root).p1_summary, /^- Delivery status: pending$/m);
+});
+
+test('trace rows are rewritten only inside the Traceability section', () => {
+  const root = mergedProject();
+  const table = '## Notes\n\n| Requirement | Owner | Note |\n|---|---|---|\n| SYNC-01 | platform | keep me |\n\n';
+  edit(requirementsFile(root), '## Out of Scope', `${table}## Out of Scope`);
+  assert.ok(settle(root).requirements.includes(table));
+});
+
+test('hand formatting of an owned requirements file survives the merge', () => {
+  const root = mergedProject();
+  const file = requirementsFile(root);
+  edit(file, '- [x] **SYNC-01**: Requirement for phase 1.', '  - [x] **SYNC-01**: Requirement\n    for phase 1.');
+  edit(file, '- [x] **SYNC-02**: Requirement for phase 2.', '  - [ ] **SYNC-02**: An older wording that\n    wraps onto a second line.');
+  edit(file, '| SYNC-01 | Phase 1 | Complete |', '  | SYNC-01 | Phase 1 | Complete | a note |');
+  edit(file, '| SYNC-02 | Phase 2 | Complete |', '| SYNC-02 | Phase 9 | In Progress | kept |');
+  const text = settle(root).requirements;
+  assert.ok(text.includes('\n  - [x] **SYNC-01**: Requirement\n    for phase 1.\n'), text);
+  assert.ok(text.includes('\n  - [x] **SYNC-02**: Requirement for phase 2.\n- [x] **SYNC-03**'), text);
+  assert.doesNotMatch(text, /wraps onto/);
+  assert.ok(text.includes('\n  | SYNC-01 | Phase 1 | Complete | a note |\n| SYNC-02 | Phase 2 | Complete | kept |\n'), text);
+  assert.equal(text.match(/\| SYNC-0[12] \|/g).length, 2);
+});
+
+test('a requirement id defined twice in the roadmap is listed once and checks clean', () => {
+  const root = multiPhaseProject();
+  edit(path.join(root, '.planning', 'ROADMAP.md'), '- **SYNC-02**', '- **SYNC-01** — A second wording.\n- **SYNC-02**');
+  const text = settle(root).requirements;
+  assert.equal(text.match(/\*\*SYNC-01\*\*/g).length, 1);
+  assert.equal(text.match(/\| SYNC-01 \|/g).length, 1);
+});
+
+test('the intact generated files include those of a phase a planning writer holds', () => {
+  const { createPlanningWriterLease } = require(path.join(ROOT, 'plugins', 'delivery-pipeline', 'scripts', 'planning-writer-lease.cjs'));
+  const root = fs.realpathSync(mergedProject());
+  const dir = path.join(root, '.planning', 'phases', '01-foundation');
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gsd-lease-'));
+  assert.equal(run(root).status, 0);
+  const lease = createPlanningWriterLease({ stateRoot, worktree: root, phaseDir: dir });
+  const held = lease.acquire({ owner: 'claude', base_revision: 'rev' });
+  const prior = process.env.SHIPYARD_PLANNING_WRITER_ROOT;
+  process.env.SHIPYARD_PLANNING_WRITER_ROOT = stateRoot;
+  try {
+    const intact = sync.intactGeneratedFiles(path.join(root, '.planning', 'graph'));
+    assert.ok(intact.has(path.join(dir, '01-foundation-UAT.md')));
+    assert.ok(intact.has(path.join(dir, '01-foundation-VERIFICATION.md')));
+  } finally {
+    if (prior === undefined) delete process.env.SHIPYARD_PLANNING_WRITER_ROOT;
+    else process.env.SHIPYARD_PLANNING_WRITER_ROOT = prior;
+    lease.release(held);
+  }
+});
+
 done();
