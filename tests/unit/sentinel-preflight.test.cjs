@@ -137,6 +137,32 @@ test('a generated file the sync did not write, or a staged one, still refuses', 
     (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes('.planning/STATE.md'));
 });
 
+test('a base commit that changes STATE.md still fast-forwards over the drifted projection', () => {
+  const f = projectionFixture();
+  f.preflight();
+  assert.strictEqual(f.tracked(), 'M .planning/STATE.md');
+  const other = path.join(f.dir, 'other');
+  git(f.dir, 'clone', '--quiet', f.origin, other);
+  fs.appendFileSync(path.join(other, '.planning', 'STATE.md'), '\nChanged on the base.\n');
+  git(other, 'commit', '--quiet', '-am', 'base changes STATE.md');
+  git(other, 'push', '--quiet', 'origin', 'main');
+  const pushed = git(other, 'rev-parse', 'HEAD');
+  assert.strictEqual(f.preflight().base_oid, pushed);
+  assert.strictEqual(git(f.wt, 'rev-parse', 'HEAD'), pushed);
+});
+
+test('a modified planning file whose name Git quotes refuses with local edits pinned', () => {
+  const f = projectionFixture();
+  const file = path.join(f.planning, 'hand notes.md');
+  fs.writeFileSync(file, 'one\n');
+  git(f.wt, 'add', '.planning/hand notes.md');
+  git(f.wt, 'commit', '--quiet', '-m', 'notes');
+  git(f.wt, 'push', '--quiet', 'origin', 'main');
+  fs.appendFileSync(file, 'two\n');
+  assert.throws(() => f.preflight({ keepLocal: true }),
+    (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes('.planning/hand notes.md'));
+});
+
 suite('sentinel-preflight: single repository');
 
 test('unreachable origin refuses with a scoped preflight retry', () => {

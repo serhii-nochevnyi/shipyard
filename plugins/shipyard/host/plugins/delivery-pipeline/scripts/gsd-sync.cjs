@@ -659,14 +659,23 @@ function checkSource({ roadmapText, roadmapInfo, projectText, plans, planErrors,
 
 const summaryPath = (plan) => path.join(path.dirname(plan.file), plan.fileName.replace(/-PLAN\.md$/, '-SUMMARY.md'));
 
+// @security: a summary records a merge only when it is exactly what renderSummary writes for the facts it states.
 function recordedMerge(root, plan) {
   const file = summaryPath(plan);
   const text = readText(root, file);
   if (text == null || !hasMarker(text, file)) return null;
   const field = (pattern) => (text.match(pattern) || [])[1] || null;
-  if (field(/^- Ticket: (\S+)\r?$/m) !== plan.ticket || !/^- Delivery status: merged\r?$/m.test(text)) return null;
-  const pr = field(/^- PR: #(\d+)\r?$/m);
-  return { text, pr: pr && Number(pr), completed: field(/^completed: (\d{4}-\d{2}-\d{2})\r?$/m) };
+  const digits = field(/^- PR: #(\d+)\r?$/m);
+  const pr = digits && Number(digits);
+  const completed = field(/^completed: (\d{4}-\d{2}-\d{2})\r?$/m);
+  const rendered = renderSummary({
+    ...plan,
+    title: field(/^# Phase \d+: (.*) — Delivery Projection\r?$/m),
+    delivery_status: 'merged',
+    delivery: { pr },
+    merged_at: completed,
+  }, field(/source fingerprint: ([0-9a-f]+)/));
+  return normalizeForHash(text) === rendered ? { text, pr, completed } : null;
 }
 
 // @invariant: missing merge facts come from the recorded summary; a PR in another status or number replaces it.
@@ -725,8 +734,9 @@ function requirementsPhaseMap(roadmapInfo, phases) {
 }
 
 const REQUIREMENTS_HEADING = '### Delivery and workflow integrity';
-const REQUIREMENT_ROW = /^\s*-\s+\[([ xX])\]\s+\*\*([A-Z][A-Z0-9]+-\d+)\*\*/;
-const TRACE_ROW = /^\|\s*([A-Z][A-Z0-9]+-\d+)\s*\|([^|]*)\|([^|]*)\|\s*$/;
+const REQUIREMENT_ROW = /^(\s*-\s+)\[([ xX])\]\s+\*\*([A-Z][A-Z0-9]+-\d+)\*\*/;
+const TRACE_ROW = /^\s*\|\s*([A-Z][A-Z0-9]+-\d+)\s*\|/;
+const NEW_BLOCK = /^(?:\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|[|>]|<!--|```|---)|\*\*[^*]+:\*\*)/;
 const REQUIREMENTS_TEMPLATE = [
   '# Requirements: shipyard', '', '', '', '**Defined:** 2026-09-10', '**Core Value:**', '',
   '## v1 Requirements', '', REQUIREMENTS_HEADING, '',
@@ -740,7 +750,8 @@ const REQUIREMENTS_TEMPLATE = [
 
 function requirementRows(roadmapInfo, phases, evidenceByPhase) {
   const phaseForRequirement = requirementsPhaseMap(roadmapInfo, phases);
-  return roadmapInfo.requirements.map((req) => {
+  const unique = roadmapInfo.requirements.filter((req, i, all) => all.findIndex((other) => other.id === req.id) === i);
+  return unique.map((req) => {
     const number = phaseForRequirement.get(req.id);
     const evidence = number == null ? null : evidenceByPhase.get(number);
     const open = evidence && evidence.status === 'gaps_found' ? 'Blocked' : 'In Progress';
@@ -753,7 +764,7 @@ function requirementRows(roadmapInfo, phases, evidenceByPhase) {
   });
 }
 
-const requirementLine = (row, checked) => `- [${checked ? 'x' : ' '}] **${row.id}**: ${row.description}`;
+const requirementLine = (row, checked, prefix = '- ') => `${prefix}[${checked ? 'x' : ' '}] **${row.id}**: ${row.description}`;
 const traceLine = (row, status) => `| ${row.id} | ${row.phase} | ${status} |`;
 
 function lastInSection(lines, heading, pattern) {
@@ -767,9 +778,39 @@ function lastInSection(lines, heading, pattern) {
 
 const insertAfter = (lines, index, added) => lines.splice(index < 0 ? lines.length : index + 1, 0, ...added);
 
+function traceRows(lines) {
+  const start = lines.indexOf('## Traceability');
+  const found = [];
+  for (let i = start + 1; start >= 0 && i < lines.length && !/^#{1,2}\s/.test(lines[i]); i += 1) {
+    const match = lines[i].match(TRACE_ROW);
+    if (match) found.push({ index: i, id: match[1], cells: lines[i].split(/(?<!\\)\|/) });
+  }
+  return found;
+}
+
+function mergeRequirement(lines, index, item, row) {
+  const [matched, prefix, box] = item;
+  let end = index + 1;
+  while (end < lines.length && lines[end].trim() && !NEW_BLOCK.test(lines[end])) end += 1;
+  const body = lines.slice(index, end).join(' ').slice(matched.length).replace(/\s+/g, ' ').trim();
+  const checked = box !== ' ' || row.status === 'Complete';
+  if (body !== `: ${row.description}`) lines.splice(index, end - index, requirementLine(row, checked, prefix));
+  else if (checked && box === ' ') lines[index] = lines[index].replace('[ ]', '[x]');
+}
+
+function mergeTraceRow(cells, row) {
+  const next = [...cells];
+  const status = (next[3] || '').trim() === 'Complete' ? 'Complete' : row.status;
+  for (const [at, value] of [[2, row.phase], [3, status]]) {
+    if ((next[at] || '').trim() !== value) next[at] = ` ${value} `;
+  }
+  if (next.length < 5) next.push('');
+  return next.join('|');
+}
+
 function updateCoverage(lines) {
-  const ids = new Set(lines.map((line) => (line.match(REQUIREMENT_ROW) || [])[2]).filter(Boolean));
-  const phaseOf = new Map(lines.map((line) => line.match(TRACE_ROW)).filter(Boolean).map((row) => [row[1], row[2].trim()]));
+  const ids = new Set(lines.map((line) => (line.match(REQUIREMENT_ROW) || [])[3]).filter(Boolean));
+  const phaseOf = new Map(traceRows(lines).map((row) => [row.id, (row.cells[2] || '').trim()]));
   const mapped = [...ids].filter((id) => /^Phase\s+\d+/.test(phaseOf.get(id) || '')).length;
   const counts = {
     'v1 requirements': `${ids.size} total`,
@@ -788,28 +829,28 @@ function projectRequirements(rows, fingerprint, coreValue, owned = null) {
   const lines = (owned ?? REQUIREMENTS_TEMPLATE).split(/\r?\n/);
   const byId = new Map(rows.map((row) => [row.id, row]));
   const listed = new Set();
-  const traced = new Set();
   lines[2] = marker(fingerprint);
   for (let i = 0; i < lines.length; i += 1) {
     const item = lines[i].match(REQUIREMENT_ROW);
-    const trace = lines[i].match(TRACE_ROW);
     if (lines[i].startsWith('**Core Value:**')) lines[i] = `**Core Value:** ${coreValue}`;
     if (item) {
-      listed.add(item[2]);
-      const row = byId.get(item[2]);
-      if (row) lines[i] = requirementLine(row, item[1] !== ' ' || row.status === 'Complete');
+      listed.add(item[3]);
+      const row = byId.get(item[3]);
+      if (row) mergeRequirement(lines, i, item, row);
     }
-    if (trace) {
-      traced.add(trace[1]);
-      const row = byId.get(trace[1]);
-      if (row) lines[i] = traceLine(row, trace[3].trim() === 'Complete' ? 'Complete' : row.status);
-    }
+  }
+  if (!lines.includes('## Traceability')) lines.push('', '## Traceability', '', '| Requirement | Phase | Status |', '|---|---|---|');
+  const traced = new Set();
+  for (const { index, id, cells } of traceRows(lines)) {
+    traced.add(id);
+    const row = byId.get(id);
+    if (row) lines[index] = mergeTraceRow(cells, row);
   }
   let anchor = lastInSection(lines, REQUIREMENTS_HEADING, REQUIREMENT_ROW);
   if (anchor < 0) anchor = lines.findLastIndex((line) => REQUIREMENT_ROW.test(line));
   if (anchor < 0) anchor = lines.indexOf('## v1 Requirements');
   insertAfter(lines, anchor, rows.filter((row) => !listed.has(row.id)).map((row) => requirementLine(row, row.status === 'Complete')));
-  insertAfter(lines, lastInSection(lines, '## Traceability', /^\|/),
+  insertAfter(lines, lastInSection(lines, '## Traceability', /^\s*\|/),
     rows.filter((row) => !traced.has(row.id)).map((row) => traceLine(row, row.status)));
   updateCoverage(lines);
   return lines.join('\n');
@@ -1255,7 +1296,7 @@ function roadmapBlockFingerprint({ roadmapInfo, phases, evidenceByPhase, planRec
   ]);
 }
 
-function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
+function buildSnapshot({ phase: focusPhase = null, adoptNative = false, includeLeased = false,
   project = projectPaths(resolveSyncGraph([]).dir), deadline = Infinity, metrics } = {}) {
   if (Date.now() >= deadline) throw deadlineError('GSD build');
   if (metrics) metrics.gsd_builds += 1;
@@ -1318,7 +1359,7 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
     ['roadmap', roadmapBlockFp],
   ].sort((a, b) => a[0].localeCompare(b[0])));
   // @invariant: no phase file is written while a planning writer holds that phase; it is projected on a later run.
-  const leased = leasedPhaseDirs(project, existingDirs);
+  const leased = includeLeased ? new Set() : leasedPhaseDirs(project, existingDirs);
   for (const dirName of [...leased].sort()) warnings.push(`phase ${dirName} projection deferred: a planning writer holds that phase`);
   const expected = new Map();
   expected.set(path.join(planning, 'STATE.md'), renderState({ phases: phaseList, planRecords, evidenceByPhase, fingerprint: stateFp, coreValue, blockers, lastActivity, controller }));
@@ -1373,7 +1414,8 @@ function buildSnapshot({ phase: focusPhase = null, adoptNative = false,
 
 // @contract: lists marker-owned STATE, UAT and VERIFICATION files that hold exactly what this projection writes.
 function intactGeneratedFiles(graphDir) {
-  const snapshot = buildSnapshot({ project: projectPaths(graphDir) });
+  // @invariant: read-only, so held phases are compared too; the marker filter drops unowned files.
+  const snapshot = buildSnapshot({ project: projectPaths(graphDir), adoptNative: true, includeLeased: true });
   if (!snapshot.ok) return new Set();
   return new Set(snapshot.generated
     .filter((item) => /(?:[\\/]STATE|-UAT|-VERIFICATION)\.md$/.test(item.file)

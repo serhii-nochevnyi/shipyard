@@ -850,4 +850,72 @@ test('removed integration evidence changes the phase status and keeps the finish
   assert.match(after.requirements, /\| SYNC-01 \| Phase 1 \| Complete \|/);
 });
 
+const edit = (file, from, to) => {
+  const text = fs.readFileSync(file, 'utf8');
+  assert.ok(text.includes(from), `fixture anchor is missing: ${from}`);
+  fs.writeFileSync(file, text.replace(from, to));
+};
+
+test('a summary that is not the sync rendering of its facts is no merge record', () => {
+  const root = mergedProject();
+  const summary = phasePaths(root, 1, '01-foundation').summary;
+  edit(summary, '- PR: #101', '- PR: #999\n- Added by hand.');
+  observe(root, unfound('pending'));
+  const check = run(root, ['--check']);
+  assert.equal(check.status, 1, check.stdout);
+  assert.match(check.stdout, /01-01-SUMMARY\.md is missing or stale/);
+  assert.match(settle(root).p1_summary, /^- Delivery status: pending$/m);
+});
+
+test('trace rows are rewritten only inside the Traceability section', () => {
+  const root = mergedProject();
+  const table = '## Notes\n\n| Requirement | Owner | Note |\n|---|---|---|\n| SYNC-01 | platform | keep me |\n\n';
+  edit(requirementsFile(root), '## Out of Scope', `${table}## Out of Scope`);
+  assert.ok(settle(root).requirements.includes(table));
+});
+
+test('hand formatting of an owned requirements file survives the merge', () => {
+  const root = mergedProject();
+  const file = requirementsFile(root);
+  edit(file, '- [x] **SYNC-01**: Requirement for phase 1.', '  - [x] **SYNC-01**: Requirement\n    for phase 1.');
+  edit(file, '- [x] **SYNC-02**: Requirement for phase 2.', '  - [ ] **SYNC-02**: An older wording that\n    wraps onto a second line.');
+  edit(file, '| SYNC-01 | Phase 1 | Complete |', '  | SYNC-01 | Phase 1 | Complete | a note |');
+  edit(file, '| SYNC-02 | Phase 2 | Complete |', '| SYNC-02 | Phase 9 | In Progress | kept |');
+  const text = settle(root).requirements;
+  assert.ok(text.includes('\n  - [x] **SYNC-01**: Requirement\n    for phase 1.\n'), text);
+  assert.ok(text.includes('\n  - [x] **SYNC-02**: Requirement for phase 2.\n- [x] **SYNC-03**'), text);
+  assert.doesNotMatch(text, /wraps onto/);
+  assert.ok(text.includes('\n  | SYNC-01 | Phase 1 | Complete | a note |\n| SYNC-02 | Phase 2 | Complete | kept |\n'), text);
+  assert.equal(text.match(/\| SYNC-0[12] \|/g).length, 2);
+});
+
+test('a requirement id defined twice in the roadmap is listed once and checks clean', () => {
+  const root = multiPhaseProject();
+  edit(path.join(root, '.planning', 'ROADMAP.md'), '- **SYNC-02**', '- **SYNC-01** — A second wording.\n- **SYNC-02**');
+  const text = settle(root).requirements;
+  assert.equal(text.match(/\*\*SYNC-01\*\*/g).length, 1);
+  assert.equal(text.match(/\| SYNC-01 \|/g).length, 1);
+});
+
+test('the intact generated files include those of a phase a planning writer holds', () => {
+  const { createPlanningWriterLease } = require(path.join(ROOT, 'plugins', 'delivery-pipeline', 'scripts', 'planning-writer-lease.cjs'));
+  const root = fs.realpathSync(mergedProject());
+  const dir = path.join(root, '.planning', 'phases', '01-foundation');
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-gsd-lease-'));
+  assert.equal(run(root).status, 0);
+  const lease = createPlanningWriterLease({ stateRoot, worktree: root, phaseDir: dir });
+  const held = lease.acquire({ owner: 'claude', base_revision: 'rev' });
+  const prior = process.env.SHIPYARD_PLANNING_WRITER_ROOT;
+  process.env.SHIPYARD_PLANNING_WRITER_ROOT = stateRoot;
+  try {
+    const intact = sync.intactGeneratedFiles(path.join(root, '.planning', 'graph'));
+    assert.ok(intact.has(path.join(dir, '01-foundation-UAT.md')));
+    assert.ok(intact.has(path.join(dir, '01-foundation-VERIFICATION.md')));
+  } finally {
+    if (prior === undefined) delete process.env.SHIPYARD_PLANNING_WRITER_ROOT;
+    else process.env.SHIPYARD_PLANNING_WRITER_ROOT = prior;
+    lease.release(held);
+  }
+});
+
 done();

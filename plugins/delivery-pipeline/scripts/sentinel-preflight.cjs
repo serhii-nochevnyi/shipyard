@@ -140,7 +140,7 @@ function fetchGuardedBase(worktree, base, scratch, pin, env, target, retry, writ
 }
 
 // @invariant: fast-forward a checked-out base with merge --ff-only, not update-ref, or the tree goes stale.
-function fastForward(worktree, base, targetOid, env, authorize, guardedRetry, writeGit) {
+function fastForward(worktree, base, graphDir, targetOid, env, authorize, guardedRetry, writeGit) {
   const recovery = legacy => guardedRetry ? `retry through ${guardedRetry}` : legacy;
   const local = tryRevParse(worktree, `refs/heads/${base}`, env);
   if (local === null || local === targetOid) return targetOid;
@@ -154,6 +154,7 @@ function fastForward(worktree, base, targetOid, env, authorize, guardedRetry, wr
   authorize();
   if (currentBranch(worktree, env) === base) {
     try {
+      restoreProjection(worktree, graphDir, env, local, targetOid, writeGit);
       writeGit(['-c', 'core.hooksPath=/dev/null', 'merge', '--ff-only', '--no-edit', targetOid]);
     } catch {
       refuse(`checked-out local ${base} could not be fast-forwarded to ${targetOid}; `
@@ -174,8 +175,15 @@ function fastForward(worktree, base, targetOid, env, authorize, guardedRetry, wr
 }
 
 function statusEntries(worktree, env) {
-  const raw = gitStatusLines(worktree, ['status', '--porcelain=v1', '--untracked-files=all'], env);
-  return raw.split('\n').filter(Boolean).map((line) => ({ status: line.slice(0, 2), path: line.slice(3) }));
+  const fields = gitStatusLines(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], env).split('\0');
+  const entries = [];
+  for (let i = 0; i < fields.length; i += 1) {
+    if (!fields[i]) continue;
+    const status = fields[i].slice(0, 2);
+    entries.push({ status, path: fields[i].slice(3) });
+    if (/[RC]/.test(status)) entries.push({ status, path: fields[++i] });
+  }
+  return entries;
 }
 
 // @security: only an unstaged change that equals the sync's own output is tolerated; anything unproven refuses.
@@ -186,6 +194,15 @@ function projectionDrift(worktree, graphDir, env, entries) {
   try { intact = require('./gsd-sync.cjs').intactGeneratedFiles(graphDir); } catch { return new Set(); }
   const top = git(worktree, ['rev-parse', '--show-toplevel'], env);
   return new Set(modified.filter((entry) => intact.has(path.join(top, entry.path))).map((entry) => entry.path));
+}
+
+// @invariant: intact drift the incoming commits touch is restored before the merge; the next sync rewrites it.
+function restoreProjection(worktree, graphDir, env, from, to, writeGit) {
+  const drift = projectionDrift(worktree, graphDir, env, statusEntries(worktree, env));
+  if (!drift.size) return;
+  const incoming = gitStatusLines(worktree, ['diff', '--name-only', '--no-renames', '-z', from, to], env).split('\0');
+  const paths = incoming.filter((file) => drift.has(file)).map((file) => `:(top,literal)${file}`);
+  if (paths.length) writeGit(['-c', 'core.hooksPath=/dev/null', 'checkout', '--', ...paths]);
 }
 
 // @invariant: untracked files and intact projection drift are exempt; keepLocal also exempts edits outside .planning/.
@@ -285,7 +302,7 @@ function authorizedBase(params, worktree, base, graphDir, env, member, guard, up
         fetchBase(worktree, base, tracking, env, current, retry, writeGit);
         oid = git(worktree, ['rev-parse', '--verify', `${tracking}^{commit}`], env);
       }
-      if (updateLocal) fastForward(worktree, base, oid, env, authorizeCurrent, guard ? retry : null, writeGit);
+      if (updateLocal) fastForward(worktree, base, graphDir, oid, env, authorizeCurrent, guard ? retry : null, writeGit);
       disposition = 'applied';
       return oid;
     });
