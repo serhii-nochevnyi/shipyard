@@ -70,6 +70,54 @@ const os = require('node:os');
 const path = require('node:path');
 const { setupCodexHost, installKindEnv, dogfoodHome } = require('../../scripts/install-shipyard-marketplace.cjs');
 
+function spiedInstall(t, runtime) {
+  const cp = require('node:child_process');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-timeouts-'));
+  const installed = path.join(home, '.codex/plugins/cache/shipyard/shipyard/1');
+  fs.mkdirSync(installed, { recursive: true });
+  fs.writeFileSync(path.join(installed, 'package-build.json'), '{}');
+  const module = require.resolve('../../scripts/install-shipyard-marketplace.cjs');
+  const cached = require.cache[module], original = cp.spawnSync, calls = [];
+  t.after(() => {
+    cp.spawnSync = original;
+    require.cache[module] = cached;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  cp.spawnSync = (command, args, options) => {
+    const line = [path.basename(command), ...args.map(arg => path.basename(arg))].join(' ');
+    calls.push([line, options.timeout]);
+    const listed = { codex: { marketplaces: [], installed: [{ pluginId: 'shipyard@shipyard', enabled: true, version: '1' }] } };
+    return { status: 0, stdout: JSON.stringify(listed[command] || []) };
+  };
+  delete require.cache[module];
+  require(module).main([runtime], { env: { HOME: home, PATH: process.env.PATH } });
+  return calls;
+}
+
+test('gives the codex plugin list 300 s and each wrapper around one 600 s', t => {
+  const { CODEX_PLUGIN_LIST_TIMEOUT_MS, PLUGIN_LIST_WRAPPER_TIMEOUT_MS } =
+    require('../../scripts/install-shipyard-marketplace.cjs');
+  assert.equal(CODEX_PLUGIN_LIST_TIMEOUT_MS, 300000);
+  assert.equal(PLUGIN_LIST_WRAPPER_TIMEOUT_MS, 600000);
+  const calls = spiedInstall(t, 'codex');
+  const limits = line => [...new Set(calls.filter(call => call[0] === line).map(call => call[1]))];
+  assert.deepEqual(limits('codex plugin list --json'), [300000]);
+  assert.deepEqual(limits('codex plugin marketplace list --json'), [30000]);
+  assert.deepEqual(limits('codex plugin add shipyard@shipyard'), [300000]);
+  assert.deepEqual(limits(`${path.basename(process.execPath)} ensure-gsd-plugin.cjs codex`), [600000]);
+  assert.deepEqual(limits('bash ensure-gsd-core.sh --launch-bootstrap'), [600000]);
+});
+
+test('keeps the Claude list and script limits', t => {
+  const calls = spiedInstall(t, 'claude');
+  const limits = line => [...new Set(calls.filter(call => call[0] === line).map(call => call[1]))];
+  assert.deepEqual(limits('claude plugin list --json'), [30000]);
+  assert.deepEqual(limits('claude plugin marketplace list --json'), [30000]);
+  assert.deepEqual(limits(`${path.basename(process.execPath)} ensure-gsd-plugin.cjs claude`), [600000]);
+  assert.deepEqual(limits('bash ensure-gsd-core.sh claude'), [300000]);
+  assert.deepEqual(limits('bash install-shipyard-claude-hook.sh'), [300000]);
+});
+
 function localSource() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-source-'));
 }

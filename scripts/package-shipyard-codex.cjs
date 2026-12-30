@@ -46,7 +46,7 @@ function build(destination = path.join(root, 'plugins/shipyard')) {
       'Do not summarize or substitute its runtime policy, model selection, validation, gates, or receipts.\n');
   }
   write('hooks/hooks.json', JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command',
-    command: 'bash "${PLUGIN_ROOT}/host/scripts/ensure-gsd-core.sh" --launch-bootstrap', timeout: 360,
+    command: 'bash "${PLUGIN_ROOT}/host/scripts/ensure-gsd-core.sh" --launch-bootstrap', timeout: 600,
     statusMessage: 'Preparing Shipyard and GSD' }] }] } }, null, 2) + '\n');
   const hash = crypto.createHash('sha256');
   function walk(dir, prefix = '') {

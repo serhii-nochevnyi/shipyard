@@ -146,6 +146,23 @@ fs.writeFileSync(file,JSON.stringify(s));
   assert(fs.existsSync(path.join(out,'host/plugins/delivery-pipeline/scripts/model-policy.cjs')));
   const hooks=JSON.parse(fs.readFileSync(path.join(out,'hooks/hooks.json')));
   assert(hooks.hooks.SessionStart[0].hooks[0].command.includes('${PLUGIN_ROOT}'));
+  assert.equal(hooks.hooks.SessionStart[0].hooks[0].timeout, 600);
+  assert.equal(require('../../scripts/ensure-gsd-plugin.cjs').CODEX_PLUGIN_LIST_TIMEOUT_MS, 300000);
+  const spy = `const cp=require('node:child_process'),path=require('node:path'),calls=[];
+cp.spawnSync=(command,args,options)=>{calls.push([[path.basename(command),...args.map(a=>path.basename(a))].join(' '),options.timeout]);
+return {status:0,stdout:JSON.stringify({marketplaces:[{name:'gsd-core'}],installed:[{pluginId:'gsd-core@gsd-core',enabled:true,version:'1.14.0'}]})};};
+console.log=()=>{};
+require(process.env.TEST_BOOTSTRAP).bootstrap({packageRoot:process.env.TEST_PACKAGE});
+process.stdout.write(JSON.stringify(calls));`;
+  const spyHome = path.join(tmp, 'spy-home');
+  const spied = spawnSync(process.execPath, ['-e', spy], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: spyHome,
+    SHIPYARD_CODEX_CAPABILITIES_FILE: path.join(tmp, 'capabilities.json'), TEST_PACKAGE: out,
+    TEST_BOOTSTRAP: path.join(root, 'scripts/bootstrap-shipyard-plugin.cjs') } });
+  assert.equal(spied.status, 0, spied.stderr);
+  const limits = new Map(JSON.parse(spied.stdout));
+  assert.equal(limits.get('codex plugin list --json'), 300000);
+  assert.equal(limits.get('codex plugin marketplace list --json'), 180000);
+  assert.equal(limits.get('bash install-shipyard-codex.sh'), 600000);
   const claude=JSON.parse(fs.readFileSync(path.join(root,'plugins/delivery-pipeline/.claude-plugin/plugin.json')));
   assert.deepEqual(claude.dependencies,['gsd-core@gsd-core']);
   const market=JSON.parse(fs.readFileSync(path.join(root,'.claude-plugin/marketplace.json')));

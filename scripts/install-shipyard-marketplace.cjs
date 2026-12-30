@@ -7,7 +7,8 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { ensure } = require('./ensure-gsd-plugin.cjs');
+const { ensure, CODEX_PLUGIN_LIST_TIMEOUT_MS } = require('./ensure-gsd-plugin.cjs');
+const PLUGIN_LIST_WRAPPER_TIMEOUT_MS = 600000;
 function isolatedEnvironment(runtime, env, home) {
   for (const key of runtime === 'codex' ? ['CODEX_HOME'] : ['CLAUDE_HOME', 'CLAUDE_CONFIG_DIR'])
     if (env[key] !== undefined && (!env[key] || !path.isAbsolute(env[key]))) throw new Error(`isolation refusal: absolute ${key} required`);
@@ -26,12 +27,13 @@ function prepareDirectories(env) {
   for (const key of ['HOME', 'TMPDIR', 'npm_config_cache', 'npm_config_prefix'])
     fs.mkdirSync(env[key], { recursive: true, mode: 0o700 });
 }
-function run(command, args, env = process.env) {
-  const result = spawnSync(command, args, { env, stdio: 'inherit', timeout: 300000 });
+function run(command, args, env = process.env, timeout = 300000) {
+  const result = spawnSync(command, args, { env, stdio: 'inherit', timeout });
   if (result.error || result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed: ${result.error?.message || result.status}`);
 }
 function capture(command, args, env = process.env) {
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 30000, env });
+  const timeout = command === 'codex' && args.join(' ') === 'plugin list --json' ? CODEX_PLUGIN_LIST_TIMEOUT_MS : 30000;
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout, env });
   if (result.error || result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed`);
   return JSON.parse(result.stdout);
 }
@@ -233,7 +235,8 @@ function setupCodexHost(source, execute = run, read = capture, inspect = inspect
   const installed = candidates.find(p => fs.existsSync(path.join(p, 'package-build.json')));
   if (!installed) throw new Error('Marketplace Shipyard lacks native Codex packaging; update the marketplace source before continuing');
 try {
-    execute('bash', [path.join(installed, 'host/scripts/ensure-gsd-core.sh'), '--launch-bootstrap'], env);
+    execute('bash', [path.join(installed, 'host/scripts/ensure-gsd-core.sh'), '--launch-bootstrap'], env,
+      PLUGIN_LIST_WRAPPER_TIMEOUT_MS);
   } finally {
     isolatedEnvironment('codex', env, target.home);
   }
@@ -241,7 +244,8 @@ try {
 function ensureWithEnvironment(runtime, env, ensureRuntime, runCommand = run) {
   if (ensureRuntime === ensure) {
     // @contract: Run the unchanged ensure helper with CODEX_HOME supplied as child env.
-    runCommand(process.execPath, [path.join(__dirname, 'ensure-gsd-plugin.cjs'), runtime], env);
+    runCommand(process.execPath, [path.join(__dirname, 'ensure-gsd-plugin.cjs'), runtime], env,
+      PLUGIN_LIST_WRAPPER_TIMEOUT_MS);
     return;
   }
   return ensureRuntime(runtime, env);
@@ -291,7 +295,7 @@ function main(args, commands = {}) {
 }
 module.exports = { main, installCodexMarketplace, claudeMarketplaceMatches,
   claudeMarketplaceSource, installClaudeMarketplace, installKindEnv, setupCodexHost, dogfoodHome,
-  selectCodexTarget };
+  selectCodexTarget, CODEX_PLUGIN_LIST_TIMEOUT_MS, PLUGIN_LIST_WRAPPER_TIMEOUT_MS };
 if (require.main === module) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

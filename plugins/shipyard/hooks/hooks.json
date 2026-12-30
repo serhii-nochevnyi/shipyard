@@ -6,7 +6,7 @@
           {
             "type": "command",
             "command": "bash \"${PLUGIN_ROOT}/host/scripts/ensure-gsd-core.sh\" --launch-bootstrap",
-            "timeout": 360,
+            "timeout": 600,
             "statusMessage": "Preparing Shipyard and GSD"
           }
         ]

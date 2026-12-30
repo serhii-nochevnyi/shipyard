@@ -133,7 +133,7 @@ function bootstrap({ packageRoot = path.resolve(__dirname, '../..'), projectDir 
     childEnv.SHIPYARD_GSD_AUTO_INSTALL = coreVersion === gsd.version
       && fs.existsSync(path.join(home, 'gsd-core/bin/lib/runtime-artifact-conversion.cjs')) ? '0' : '1';
     const result = spawnSync('bash', [path.join(host, 'scripts/install-shipyard-codex.sh')],
-      { env: childEnv, stdio: 'inherit', timeout: 300000 });
+      { env: childEnv, stdio: 'inherit', timeout: 600000 });
     env = isolatedEnvironment('codex', process.env, home);
     Object.assign(process.env, env);
     if (result.error || result.status !== 0) throw new Error(`Shipyard host setup failed: ${result.error?.message || result.status}`);
