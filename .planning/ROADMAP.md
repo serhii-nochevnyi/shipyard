@@ -1083,7 +1083,7 @@ Plans:
 
 Plans:
 - [ ] 61-01-PLAN.md — write a checkable criterion into every repair plan
-- [ ] 61-02-PLAN.md — record in the graph which phases get the criterion rules
+- [ ] 61-02-PLAN.md — record in the graph which phases get the criterion rules and bound their criteria lists
 - [ ] 61-15-PLAN.md — state cited criteria in the validator test fixtures
 - [ ] 61-03-PLAN.md — refuse plans without listed and traceable criteria
 - [ ] 61-04-PLAN.md — judge listed criteria in the shared review normalizer
