@@ -36,7 +36,9 @@ delivered in v1.6.0. Work is limited to the Shipyard plugin, its installer, its 
 - **D-14** (refines D-07): a delivered ticket is a merged ticket. A phase with open pull requests and nothing merged gets the new rules; the release notes tell the operator to upgrade between epics.
 - **D-15** (refines D-09): the outbound check keeps its private empty `CODEX_HOME` and never uses the operator's Codex sign-in. A policy layer it cannot see counts as not detectable: warn, record, document.
 
-- **D-16** (refines D-04, operator decision 2026-12-30): in `report` mode criterion verdicts do not hold an epic on the enrolled Codex epic path (`--epic-enrollment`) either. Its aggregate review check keeps today's behaviour for every other finding and in `hold` mode. Plan 61-06 carries the change.
+- **D-16** (refines D-04, operator decision 2026-12-30): in `report` mode criterion verdicts do not hold an epic on the enrolled Codex epic path (`--epic-enrollment`) either. Its aggregate review check keeps today's behaviour for every other finding and in `hold` mode.
+  How it is met (planning note, follows from D-04): in `report` mode the normalizer records a `not met` in the criterion list and makes no blocking finding of it, so no reader of the verdict holds the epic and no review round is spent. `epic-runtime.cjs` and the round accounting stay unchanged; plan 61-06 proves it with a test on the enrolled path.
+- **Reading of D-01 with D-04** (planning note): the gate applies in `hold` mode, so the rule that a missing verdict makes the review `incomplete` applies there. In `report` mode missing verdicts are listed. A report-mode review with a missing or `not met` criterion does not satisfy the gate after the mode is set back to `hold`.
 - **D-17** (operator decision 2026-12-30): the 15 tickets are approved. The agent merges every ticket after review and fixes, merges the epic after the final reviews and releases 1.7.0. Every checkpoint in the plans is `merge`; the orchestrator records the pre-authorization.
 
 ## Planning mode
