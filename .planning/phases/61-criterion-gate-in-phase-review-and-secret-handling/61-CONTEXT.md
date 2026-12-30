@@ -36,6 +36,9 @@ delivered in v1.6.0. Work is limited to the Shipyard plugin, its installer, its 
 - **D-14** (refines D-07): a delivered ticket is a merged ticket. A phase with open pull requests and nothing merged gets the new rules; the release notes tell the operator to upgrade between epics.
 - **D-15** (refines D-09): the outbound check keeps its private empty `CODEX_HOME` and never uses the operator's Codex sign-in. A policy layer it cannot see counts as not detectable: warn, record, document.
 
+- **D-16** (refines D-04, operator decision 2026-12-30): in `report` mode criterion verdicts do not hold an epic on the enrolled Codex epic path (`--epic-enrollment`) either. Its aggregate review check keeps today's behaviour for every other finding and in `hold` mode. Plan 61-06 carries the change.
+- **D-17** (operator decision 2026-12-30): the 15 tickets are approved. The agent merges every ticket after review and fixes, merges the epic after the final reviews and releases 1.7.0. Every checkpoint in the plans is `merge`; the orchestrator records the pre-authorization.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: at most 15 tickets including one release ticket.

@@ -150,6 +150,11 @@ epics:
     repos: [null]
     phaseDir: '60-unattended-delivery-without-manual-repair'
     jira: null
+  '61':
+    branch: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    repos: [null]
+    phaseDir: '61-criterion-gate-in-phase-review-and-secret-handling'
+    jira: null
   '33-reduce-orchestration-context-and-transfer-sessions-safely':
     branch: epic/33-reduce-orchestration-context-and-transfer-sessions-safely
     repos: [null]
@@ -8718,4 +8723,334 @@ tickets:
     epic: epic/60-unattended-delivery-without-manual-repair
     primary_parent: T-60-14
     pr_base: ticket/T-60-14-release-shipyard-1-6-0-with-unattended-d
+    jira: null
+  T-61-01:
+    title: write a checkable criterion into every repair plan
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-01-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 1
+    declared_depends_on: []
+    depends_on: []
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/phase-repair.cjs, plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/phase-repair.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/phase-repair.test.cjs, tests/unit/code-review-core.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-61-01-write-a-checkable-criterion-into-every-r
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: null
+    pr_base: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    jira: null
+  T-61-02:
+    title: record which phases get the criterion rules and bound their criteria lists
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-02-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 2
+    declared_depends_on: [T-61-01]
+    depends_on: [T-61-01]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/delivery-pipeline/scripts/gsd-sync.cjs, plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/delivery-pipeline/scripts/frontmatter.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/gsd-sync.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/frontmatter.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/gate2-inputs-contract.test.cjs, tests/unit/frontmatter.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-02-record-which-phases-get-the-criterion-ru
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-01
+    pr_base: ticket/T-61-01-write-a-checkable-criterion-into-every-r
+    jira: null
+  T-61-15:
+    title: state cited criteria in the validator test fixtures
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-15-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 2
+    declared_depends_on: [T-61-01]
+    depends_on: [T-61-01]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [tests/smoke/graph-validator-smoke.sh, tests/unit/adr-bootstrap.test.cjs, tests/unit/independent-phase-graph.test.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-repair.test.cjs, tests/unit/rc55-exact-plan-paths.test.cjs, tests/unit/validate-graph-epic-jira.test.cjs, tests/live/live-round.sh]
+    risk: low
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-61-15-state-cited-criteria-in-the-validator-te
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-01
+    pr_base: ticket/T-61-01-write-a-checkable-criterion-into-every-r
+    jira: null
+  T-61-03:
+    title: refuse plans without listed and traceable criteria
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-03-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 3
+    declared_depends_on: [T-61-02, T-61-15]
+    depends_on: [T-61-02, T-61-15]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/delivery-pipeline/scripts/gsd-sync.cjs, plugins/delivery-pipeline/commands/decompose.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/gsd-sync.cjs, plugins/shipyard/host/plugins/delivery-pipeline/commands/decompose.md, plugins/shipyard/host/plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/skills/shipyard-decompose/SKILL.md, plugins/shipyard/skills/shipyard-delivery-rules/SKILL.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/smoke/graph-validator-smoke.sh, tests/unit/gate2-inputs-contract.test.cjs, tests/unit/phase-repair.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-03-refuse-plans-without-listed-and-traceabl
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-02
+    pr_base: ticket/T-61-02-record-which-phases-get-the-criterion-ru
+    jira: null
+  T-61-04:
+    title: judge listed criteria in the shared review normalizer
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-04-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 4
+    declared_depends_on: [T-61-03]
+    depends_on: [T-61-03]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/delivery-pipeline/scripts/frontmatter.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/code-review-core.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/frontmatter.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/code-review-core.test.cjs, tests/unit/code-review-parts.test.cjs, tests/unit/frontmatter.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-04-judge-listed-criteria-in-the-shared-revi
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-03
+    pr_base: ticket/T-61-03-refuse-plans-without-listed-and-traceabl
+    jira: null
+  T-61-05:
+    title: replay and project sealed criterion verdicts and state the reviewer rules
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-05-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 5
+    declared_depends_on: [T-61-04]
+    depends_on: [T-61-04]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/role-artifact.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/code-review.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/fixtures/code-review/artifact-fixture.cjs, tests/unit/role-artifact.test.cjs, tests/unit/judgment-contract.test.cjs, tests/unit/decision-reference-contract.test.cjs, tests/unit/review-cascade-contract.test.cjs, tests/unit/source-contract.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-05-replay-and-project-sealed-criterion-verd
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-04
+    pr_base: ticket/T-61-04-judge-listed-criteria-in-the-shared-revi
+    jira: null
+  T-61-06:
+    title: publish unmet and live-check criteria on the epic pull request
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-06-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 6
+    declared_depends_on: [T-61-05]
+    depends_on: [T-61-05]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/fixtures/code-review/artifact-fixture.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-61-06-publish-unmet-and-live-check-criteria-on
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-05
+    pr_base: ticket/T-61-05-replay-and-project-sealed-criterion-verd
+    jira: null
+  T-61-07:
+    title: require criterion verdicts from the final review on both runtimes
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-07-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 7
+    declared_depends_on: [T-61-06]
+    depends_on: [T-61-06]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-code-review-context.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-role-host.test.cjs, tests/unit/codex-code-review-context.test.cjs, tests/unit/code-review-parts.test.cjs, tests/unit/role-artifact.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-07-require-criterion-verdicts-from-the-fina
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-06
+    pr_base: ticket/T-61-06-publish-unmet-and-live-check-criteria-on
+    jira: null
+  T-61-08:
+    title: narrow the epic integrator to behaviour that spans tickets
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-08-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 8
+    declared_depends_on: [T-61-07]
+    depends_on: [T-61-07]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/references/integrator.md, docs/gsd_multilevel_delivery_pipeline.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/integrator.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-integrator-parts.test.cjs, tests/unit/codex-integrator-parts.test.cjs, tests/unit/integrator-reference.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/source-contract.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-61-08-narrow-the-epic-integrator-to-behaviour
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-07
+    pr_base: ticket/T-61-07-require-criterion-verdicts-from-the-fina
+    jira: null
+  T-61-09:
+    title: redact the secret shapes still readable in failure excerpts
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-09-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 9
+    declared_depends_on: [T-61-08]
+    depends_on: [T-61-08]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/command-runner.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/command-runner.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/command-runner.test.cjs, tests/unit/host-verification.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-09-redact-the-secret-shapes-still-readable
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-08
+    pr_base: ticket/T-61-08-narrow-the-epic-integrator-to-behaviour
+    jira: null
+  T-61-10:
+    title: deny the Claude file tools access to kept failure output
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-10-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 10
+    declared_depends_on: [T-61-09]
+    depends_on: [T-61-09]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-runtime-host.test.cjs, tests/unit/codex-arch-review-context.test.cjs, tests/unit/claude-role-host.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-10-deny-the-claude-file-tools-access-to-kep
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-09
+    pr_base: ticket/T-61-09-redact-the-secret-shapes-still-readable
+    jira: null
+  T-61-11:
+    title: deny kept failure output to every Codex launch
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-11-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 11
+    declared_depends_on: [T-61-10]
+    depends_on: [T-61-10]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/codex-runtime-host.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/unit/codex-decompose-host.test.cjs, tests/unit/codex-agent.test.cjs, tests/unit/codex-dispatch-adapter.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-11-deny-kept-failure-output-to-every-codex
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-10
+    pr_base: ticket/T-61-10-deny-the-claude-file-tools-access-to-kep
+    jira: null
+  T-61-12:
+    title: refuse or record cloud-managed Codex policy on sandbox grants
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-12-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 12
+    declared_depends_on: [T-61-11]
+    depends_on: [T-61-11]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-dispatch-adapter.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/codex-runtime-host.test.cjs, tests/unit/codex-dispatch-adapter.test.cjs, tests/unit/codex-decompose-host.test.cjs, docs/audits/phase61/cloud-policy-check.md]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-12-refuse-or-record-cloud-managed-codex-pol
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-11
+    pr_base: ticket/T-61-11-deny-kept-failure-output-to-every-codex
+    jira: null
+  T-61-13:
+    title: 'document grant refusals, kept output and the known sandbox limits'
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-13-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 13
+    declared_depends_on: [T-61-12]
+    depends_on: [T-61-12]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [README.md, '.planning/architecture/ADR-041-sandbox-opt-in-and-unattended-defects.md', tests/smoke/docs-smoke.sh]
+    risk: low
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-61-13-document-grant-refusals-kept-output-and
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-12
+    pr_base: ticket/T-61-12-refuse-or-record-cloud-managed-codex-pol
+    jira: null
+  T-61-14:
+    title: release version 1.7.0 with the criterion gate and secret handling
+    plan: '.planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-14-PLAN.md'
+    phase: '61'
+    repo: null
+    wave: 14
+    declared_depends_on: [T-61-13]
+    depends_on: [T-61-13]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [capabilities/delivery-pipeline/capability.json, plugins/delivery-pipeline/.claude-plugin/plugin.json, plugins/shipyard/host/capabilities/delivery-pipeline/capability.json, plugins/shipyard/host/plugins/delivery-pipeline/.claude-plugin/plugin.json, plugins/shipyard/.codex-plugin/plugin.json, plugins/shipyard/package-build.json, docs/releases/v1.7.0.md]
+    risk: medium
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-61-14-release-version-1-7-0-with-the-criterion
+    epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
+    primary_parent: T-61-13
+    pr_base: ticket/T-61-13-document-grant-refusals-kept-output-and
     jira: null
