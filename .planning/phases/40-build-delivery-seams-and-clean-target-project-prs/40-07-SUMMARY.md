@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e6913fe118eb2936b1384a459b05e8cbd1b1698d81b8cd544e67a05226a46ba0
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fa6dc64296739409a95f7d4f134877da1ea9032d8adf366bbfe562fc4b63079e
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e6913fe118eb2936b1384a459b05e8cbd1b1698d81b8cd544e67a05226a46ba0
+shipyard_source_fingerprint: fa6dc64296739409a95f7d4f134877da1ea9032d8adf366bbfe562fc4b63079e
 ---
 
 # Phase 40: Add the scrubbed boundary-fixture capture harness and the contract test that refuses inline shapes — Delivery Projection

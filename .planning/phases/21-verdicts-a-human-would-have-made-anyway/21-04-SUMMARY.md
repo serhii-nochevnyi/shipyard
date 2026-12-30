@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e46a8afc6cce14836359d95aca6e43caa1c87541b152387b7f1aeadb74acb999
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f9451404a7ce4e087c2ffabc4178e97a94c52b92d5cdeff6abc99d9bc65aa3dd
 phase: 21-verdicts-a-human-would-have-made-anyway
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e46a8afc6cce14836359d95aca6e43caa1c87541b152387b7f1aeadb74acb999
+shipyard_source_fingerprint: f9451404a7ce4e087c2ffabc4178e97a94c52b92d5cdeff6abc99d9bc65aa3dd
 ---
 
 # Phase 21: Degenerate green is detected on the diff — Delivery Projection

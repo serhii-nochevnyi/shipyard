@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d0a3b1b2ee6b018ccd5ca032be7b00c2904adb0dee2a4a6f926324de520e3d9b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ffc6ac02fbb8c10ec702caabb7ebc9e3ef13d629f93ef3662e156c46be844623
 phase: 26-positive-evidence-before-a-mutation
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d0a3b1b2ee6b018ccd5ca032be7b00c2904adb0dee2a4a6f926324de520e3d9b
+shipyard_source_fingerprint: ffc6ac02fbb8c10ec702caabb7ebc9e3ef13d629f93ef3662e156c46be844623
 ---
 
 # Phase 26: Workflow input is validated before any dispatch — Delivery Projection

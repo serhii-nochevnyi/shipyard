@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a808a8d9af402d240b0929bd8468b91ca824839e4014f77a3917543e234ac9b8
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5e8080f71f359c19d4853af3d126244f490064fd0355f1e3b2609fdae6a2a244
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 14
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a808a8d9af402d240b0929bd8468b91ca824839e4014f77a3917543e234ac9b8
+shipyard_source_fingerprint: 5e8080f71f359c19d4853af3d126244f490064fd0355f1e3b2609fdae6a2a244
 ---
 
 # Phase 45: Capture scrubber replaces Codex account identifiers, the scratch dir is a git repo, and the fixture scan rejects leaked account ids — Delivery Projection

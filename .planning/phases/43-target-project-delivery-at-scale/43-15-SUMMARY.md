@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 63274f70830d7b3c1270f3fa2b2ab17871e3c358f02b7751ab41fe40bee9191e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 257dfaeb678aaf01811c2c776c6092e7cae6dfacf7727ea6a917ce0683c37568
 phase: 43-target-project-delivery-at-scale
 plan: 15
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-29
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 63274f70830d7b3c1270f3fa2b2ab17871e3c358f02b7751ab41fe40bee9191e
+shipyard_source_fingerprint: 257dfaeb678aaf01811c2c776c6092e7cae6dfacf7727ea6a917ce0683c37568
 ---
 
 # Phase 43: deliver-dispatch builds research and decomposition requests from the investigation directory — Delivery Projection

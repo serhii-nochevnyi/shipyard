@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a5251e231df6d45fe0bbf109fd59aad9dd256244c6d6e939401f4a80569ec50d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d882929b8b02700568cb0831d83049e4fff899688ad734018d0c29f235fe325c
 phase: 27-the-conveyor-measures-its-own-state
 plan: 05
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a5251e231df6d45fe0bbf109fd59aad9dd256244c6d6e939401f4a80569ec50d
+shipyard_source_fingerprint: d882929b8b02700568cb0831d83049e4fff899688ad734018d0c29f235fe325c
 ---
 
 # Phase 27: A journal records what was applied, and refuses to be written around — Delivery Projection

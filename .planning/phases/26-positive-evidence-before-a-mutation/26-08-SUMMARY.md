@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 41eb4125f9026095d8ce9e7073e051f42370965f03ca147b0c9bcb68d16150f9
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 535bad4e6cc987873a394d8eed6b73dd6337436ba90260174ce065e7791ddc9e
 phase: 26-positive-evidence-before-a-mutation
 plan: 08
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 41eb4125f9026095d8ce9e7073e051f42370965f03ca147b0c9bcb68d16150f9
+shipyard_source_fingerprint: 535bad4e6cc987873a394d8eed6b73dd6337436ba90260174ce065e7791ddc9e
 ---
 
 # Phase 26: Jira identity is namespaced by repository — Delivery Projection

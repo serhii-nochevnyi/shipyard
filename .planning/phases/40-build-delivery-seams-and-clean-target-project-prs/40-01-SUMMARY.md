@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fbf9aecd3ce5e8b23721d1ef2dbbcf790d4748af41239c65c215956549d21cb8
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5a862253bcd21fc61b48c68cc5677b7085f790b0a0c62604f51b26681e431538
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 01
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: fbf9aecd3ce5e8b23721d1ef2dbbcf790d4748af41239c65c215956549d21cb8
+shipyard_source_fingerprint: 5a862253bcd21fc61b48c68cc5677b7085f790b0a0c62604f51b26681e431538
 ---
 
 # Phase 40: Make git-creating unit fixtures hermetic against global signing and fixed /tmp paths — Delivery Projection

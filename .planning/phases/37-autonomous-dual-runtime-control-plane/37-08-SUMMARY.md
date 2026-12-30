@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6bf85ea7eb56c6caf67bdf10098bfbce225845907cab84f6e154f33011fceb47
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 54d90345dd580040dc6a5456716cc2037410bde4df5009977dc51b7b3724c694
 phase: 37-autonomous-dual-runtime-control-plane
 plan: 08
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-22
+completed: 2026-09-21
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6bf85ea7eb56c6caf67bdf10098bfbce225845907cab84f6e154f33011fceb47
+shipyard_source_fingerprint: 54d90345dd580040dc6a5456716cc2037410bde4df5009977dc51b7b3724c694
 ---
 
 # Phase 37: Roll out and verify the autonomous control plane — Delivery Projection

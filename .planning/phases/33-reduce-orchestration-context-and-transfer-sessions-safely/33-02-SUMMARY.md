@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7667133642bece92598f4aaaf8592702543450a5332177c661e3925b18ace953
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bb8f24228682a7fbb03a201277829a1e7f9688d7048b56b56bab6369208b5e52
 phase: 33-reduce-orchestration-context-and-transfer-sessions-safely
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 7667133642bece92598f4aaaf8592702543450a5332177c661e3925b18ace953
+shipyard_source_fingerprint: bb8f24228682a7fbb03a201277829a1e7f9688d7048b56b56bab6369208b5e52
 ---
 
 # Phase 33: Validate bounded executor evidence at acceptance — Delivery Projection

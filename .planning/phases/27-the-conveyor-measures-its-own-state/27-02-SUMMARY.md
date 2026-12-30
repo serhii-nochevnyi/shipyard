@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 59437049043667ada2f466efed0da7e79d49b4e9b2f6f0cfd40a4704b8c28b02
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e72cb6b726c9e3ee2c36cdbb5d0746a9cac3f29df56fe84cb751867ae8afb652
 phase: 27-the-conveyor-measures-its-own-state
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 59437049043667ada2f466efed0da7e79d49b4e9b2f6f0cfd40a4704b8c28b02
+shipyard_source_fingerprint: e72cb6b726c9e3ee2c36cdbb5d0746a9cac3f29df56fe84cb751867ae8afb652
 ---
 
 # Phase 27: A verdict survives a head move it provably covers — Delivery Projection

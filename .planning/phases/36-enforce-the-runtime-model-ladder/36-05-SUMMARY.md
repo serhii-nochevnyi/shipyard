@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bb01df62f123d72807786a8e47f7d9f976dcb694a0521a963a71189a541abc91
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5b8729610b859fd72dae5fd1058dabc59392ff83d88de4849aa6e894a3b1786d
 phase: 36-enforce-the-runtime-model-ladder
 plan: 05
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-16
+completed: 2026-09-15
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bb01df62f123d72807786a8e47f7d9f976dcb694a0521a963a71189a541abc91
+shipyard_source_fingerprint: 5b8729610b859fd72dae5fd1058dabc59392ff83d88de4849aa6e894a3b1786d
 ---
 
 # Phase 36: Claude adapter and explicit workflow launch application — Delivery Projection

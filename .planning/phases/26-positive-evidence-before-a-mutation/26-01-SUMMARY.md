@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 44a30b61a38928fd5a1cac20d427e4a88f771919633628e2e812a4dd5146514e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0e047ea97cbb944251a23f5b15e56a60fd8178772badb9a4b54a3a7b4199e386
 phase: 26-positive-evidence-before-a-mutation
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 44a30b61a38928fd5a1cac20d427e4a88f771919633628e2e812a4dd5146514e
+shipyard_source_fingerprint: 0e047ea97cbb944251a23f5b15e56a60fd8178772badb9a4b54a3a7b4199e386
 ---
 
 # Phase 26: One ownership matcher, exact by construction — Delivery Projection

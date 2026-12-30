@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 60498239a903eeb1e0c33e214579b0a385acb7377a58cfcda0a4fcefc7271884
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7e5adf20d3dbd5be96131f7b5aedb5293a92ac07a3e8c72ff7272f0cbe65bd79
 phase: 46-refresh-native-runtime-model-ladder
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-10-01
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 60498239a903eeb1e0c33e214579b0a385acb7377a58cfcda0a4fcefc7271884
+shipyard_source_fingerprint: 7e5adf20d3dbd5be96131f7b5aedb5293a92ac07a3e8c72ff7272f0cbe65bd79
 ---
 
 # Phase 46: Migrate native ladder and coupled CI contracts atomically — Delivery Projection

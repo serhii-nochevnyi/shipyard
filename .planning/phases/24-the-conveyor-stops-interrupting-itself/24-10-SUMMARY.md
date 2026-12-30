@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c5ad70ec916251a91b74f152832fd70b761cb604d1b292e66178c63cc568ee3a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bbb62a8629cd69804f89f7ed0ba436680a918ae66c809bb0f71a6705659e78b9
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 10
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: c5ad70ec916251a91b74f152832fd70b761cb604d1b292e66178c63cc568ee3a
+shipyard_source_fingerprint: bbb62a8629cd69804f89f7ed0ba436680a918ae66c809bb0f71a6705659e78b9
 ---
 
 # Phase 24: The CI waiter tells a stall from an outage — Delivery Projection

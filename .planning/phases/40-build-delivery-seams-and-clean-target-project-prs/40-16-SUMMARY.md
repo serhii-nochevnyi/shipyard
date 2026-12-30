@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 13b4ee4904f1400ad3ebf669f2925205f1fa5000e6af7882ac1a3bebac7851a7
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a7dd69013edccf0f043997325409a00312064b48b4bd3e8326f974986ca4562e
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 16
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 13b4ee4904f1400ad3ebf669f2925205f1fa5000e6af7882ac1a3bebac7851a7
+shipyard_source_fingerprint: a7dd69013edccf0f043997325409a00312064b48b4bd3e8326f974986ca4562e
 ---
 
 # Phase 40: Add the sentinel preflight that establishes base and state preconditions or refuses naming the command — Delivery Projection

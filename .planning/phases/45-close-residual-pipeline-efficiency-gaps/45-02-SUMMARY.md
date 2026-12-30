@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ca4a10c17a03cb55c9447f184e64d36b0c8091fc1f95d63fca94bfbba8767ecd
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8d1fb0758ca23d7112c63ca6eceb1f916f53aa7dd358918996cca79874cae379
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 02
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: ca4a10c17a03cb55c9447f184e64d36b0c8091fc1f95d63fca94bfbba8767ecd
+shipyard_source_fingerprint: 8d1fb0758ca23d7112c63ca6eceb1f916f53aa7dd358918996cca79874cae379
 ---
 
 # Phase 45: Doctor classifies another checkout's dogfood cache as foreign instead of a release error — Delivery Projection

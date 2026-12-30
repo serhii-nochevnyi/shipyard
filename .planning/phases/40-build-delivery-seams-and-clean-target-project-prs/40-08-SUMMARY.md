@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0e987c3db2cf99057218b6c26b397384b3ad66260f923671a29b48e2f72f2d65
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c49dfb298ea4116fc29e9c8c02d9ffc92177d8b0812b4f0bd67483ded8149c04
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 08
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 0e987c3db2cf99057218b6c26b397384b3ad66260f923671a29b48e2f72f2d65
+shipyard_source_fingerprint: c49dfb298ea4116fc29e9c8c02d9ffc92177d8b0812b4f0bd67483ded8149c04
 ---
 
 # Phase 40: Capture the real Claude stream and make the Claude host tests replay it — Delivery Projection

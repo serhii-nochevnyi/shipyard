@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6aa7afb2007a672e9dd7dc360b3a8f53dc39f2916fe2694653c43fd3ca4e8415
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6b792e90937cb55be17d7d45b5e35ba1bb800bc4a1d7455abeacb5009ec9df8a
 phase: 43-target-project-delivery-at-scale
 plan: 17
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-29
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6aa7afb2007a672e9dd7dc360b3a8f53dc39f2916fe2694653c43fd3ca4e8415
+shipyard_source_fingerprint: 6b792e90937cb55be17d7d45b5e35ba1bb800bc4a1d7455abeacb5009ec9df8a
 ---
 
 # Phase 43: Record a sealed coverage entry for every trusted finalization and mechanical base-merge, plus the rollout marker — Delivery Projection

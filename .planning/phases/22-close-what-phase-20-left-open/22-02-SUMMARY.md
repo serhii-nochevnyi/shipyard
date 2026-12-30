@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3efa642ab718a81afebf77942e9575b9d8ea34009063652ce59aae0eebd7140b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: b95294ad62b6fe19a4bf488119b0f42e2772831d3df45b35f5cff299ecabdbf5
 phase: 22-close-what-phase-20-left-open
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 3efa642ab718a81afebf77942e9575b9d8ea34009063652ce59aae0eebd7140b
+shipyard_source_fingerprint: b95294ad62b6fe19a4bf488119b0f42e2772831d3df45b35f5cff299ecabdbf5
 ---
 
 # Phase 22: A reason guard checks the value, not the argument count — Delivery Projection

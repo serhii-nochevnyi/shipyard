@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1c25fe072a2a2614ca5627cf01aeb7b4a2e76da8000296970d4ef7db62056cf6
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8d99a07f2298317435389343fcdbaa162301449a702d3c3322c12d8a5c86bdeb
 phase: 20-autonomy-of-the-drive-to-green-loop
 plan: 05
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 1c25fe072a2a2614ca5627cf01aeb7b4a2e76da8000296970d4ef7db62056cf6
+shipyard_source_fingerprint: 8d99a07f2298317435389343fcdbaa162301449a702d3c3322c12d8a5c86bdeb
 ---
 
 # Phase 20: Attempt history handed to fixers as input — Delivery Projection

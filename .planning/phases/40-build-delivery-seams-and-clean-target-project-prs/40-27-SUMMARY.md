@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 714cd91fbea60d2ef049e4170b2b511ad4cf70deba82b4259bed441976b21860
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5ebbd72a070f884eb5a8d294f2f9cb564ba1d091a39be9d930693dc19c3aea0e
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 27
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 714cd91fbea60d2ef049e4170b2b511ad4cf70deba82b4259bed441976b21860
+shipyard_source_fingerprint: 5ebbd72a070f884eb5a8d294f2f9cb564ba1d091a39be9d930693dc19c3aea0e
 ---
 
 # Phase 40: A diamond child is ready only when its non-primary same-phase parents have landed in the epic — Delivery Projection

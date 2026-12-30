@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: afedbd8a0cead0e827e9926d47c52c2c997b2d8b5c740dc4c5b6ff09133d2801
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7d033d54bf7120e0d65c3a86840bbcd73904dec62295612bee9e548e1c129f66
 phase: 26-positive-evidence-before-a-mutation
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: afedbd8a0cead0e827e9926d47c52c2c997b2d8b5c740dc4c5b6ff09133d2801
+shipyard_source_fingerprint: 7d033d54bf7120e0d65c3a86840bbcd73904dec62295612bee9e548e1c129f66
 ---
 
 # Phase 26: gc removes only what is proven landed — Delivery Projection

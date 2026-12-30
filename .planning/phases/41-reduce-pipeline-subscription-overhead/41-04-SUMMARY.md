@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5a3a53bb95b1b0aeb81956b0d88e7c80614841ffc25b9de5fdb909c6abb94232
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c47facad5b9bdb2ec7401711d014bfc74d8d3664c3285346d2b86e25c4b6de83
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5a3a53bb95b1b0aeb81956b0d88e7c80614841ffc25b9de5fdb909c6abb94232
+shipyard_source_fingerprint: c47facad5b9bdb2ec7401711d014bfc74d8d3664c3285346d2b86e25c4b6de83
 ---
 
 # Phase 41: Accept asynchronous native child completion after parent wait timeouts — Delivery Projection

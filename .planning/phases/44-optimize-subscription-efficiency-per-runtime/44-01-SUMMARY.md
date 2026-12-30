@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 22b2b34c82c9834afa66f33afeae019ae54524f75ca31915be749c5bb8bf3498
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0e44b3eb041a9055945d4d788035b05be6461e6452f31f652bc2d316e8c4174f
 phase: 44-optimize-subscription-efficiency-per-runtime
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 22b2b34c82c9834afa66f33afeae019ae54524f75ca31915be749c5bb8bf3498
+shipyard_source_fingerprint: 0e44b3eb041a9055945d4d788035b05be6461e6452f31f652bc2d316e8c4174f
 ---
 
 # Phase 44: Parse saved Claude and Codex quota records into one whitelisted observation envelope — Delivery Projection

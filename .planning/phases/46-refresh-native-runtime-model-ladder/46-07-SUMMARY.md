@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a3eb8979180c35d17c6c0f78b14262e864f88e99fa2c6814bec74a049c596f00
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3c2fa9b2e13ac68e4fa3fbee05600dd50c06d462d37f6e82d0d3e9f46f36c784
 phase: 46-refresh-native-runtime-model-ladder
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-10-15
+completed: 2026-10-02
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a3eb8979180c35d17c6c0f78b14262e864f88e99fa2c6814bec74a049c596f00
+shipyard_source_fingerprint: 3c2fa9b2e13ac68e4fa3fbee05600dd50c06d462d37f6e82d0d3e9f46f36c784
 ---
 
 # Phase 46: Preserve versioned native identities in persisted run contracts — Delivery Projection

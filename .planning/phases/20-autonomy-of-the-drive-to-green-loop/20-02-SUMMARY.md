@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 34ce1750def6da4fe9d5304a7bf468332055675e08a5f36c14d7d58ba1ce47f6
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 156bcefcea081a07a092e66707a63a38fe24ac5b4de23789fb69a7a76c78ecdd
 phase: 20-autonomy-of-the-drive-to-green-loop
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 34ce1750def6da4fe9d5304a7bf468332055675e08a5f36c14d7d58ba1ce47f6
+shipyard_source_fingerprint: 156bcefcea081a07a092e66707a63a38fe24ac5b4de23789fb69a7a76c78ecdd
 ---
 
 # Phase 20: Model ladder reads signature state, not attempts, for repair roles — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c95ea14bac28bbe7b06b9fa04085c92a7c84c5bbd04cf9e7dcacca6e1f405180
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c9303df01d16a35c7eb4aec866c3e9452e5a0010af54c1f1714dbd9effa70379
 phase: 42-resume-trusted-finalization-without-executor-replay
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: c95ea14bac28bbe7b06b9fa04085c92a7c84c5bbd04cf9e7dcacca6e1f405180
+shipyard_source_fingerprint: c9303df01d16a35c7eb4aec866c3e9452e5a0010af54c1f1714dbd9effa70379
 ---
 
 # Phase 42: Accept bash and make in PLAN-pinned verification commands — Delivery Projection

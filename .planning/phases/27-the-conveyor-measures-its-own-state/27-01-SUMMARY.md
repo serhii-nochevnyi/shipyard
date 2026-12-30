@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1fc4649e03ef0daba08bcdf54ffe950e8ecd3d8dac0cba637e9b4c1659e15e6e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a7e3dd92b1b6817d1e3d84b260a994628a6de73c9cff018ec29c8aebea0dd8cd
 phase: 27-the-conveyor-measures-its-own-state
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 1fc4649e03ef0daba08bcdf54ffe950e8ecd3d8dac0cba637e9b4c1659e15e6e
+shipyard_source_fingerprint: a7e3dd92b1b6817d1e3d84b260a994628a6de73c9cff018ec29c8aebea0dd8cd
 ---
 
 # Phase 27: The cap counts agents, and the three capacity readers give one answer — Delivery Projection

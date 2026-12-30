@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ec400a6460090aefbba5587369e0bef0302b7d8d77c701e189f550ea6d01f0c4
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 50b88c3158d54bd9398a4931e4c5c15ad60692de748b80e6ef43b7ce2bd01063
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 02
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-26
+completed: 2026-09-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: ec400a6460090aefbba5587369e0bef0302b7d8d77c701e189f550ea6d01f0c4
+shipyard_source_fingerprint: 50b88c3158d54bd9398a4931e4c5c15ad60692de748b80e6ef43b7ce2bd01063
 ---
 
 # Phase 41: Carry bounded durable handoff evidence at safe boundaries — Delivery Projection

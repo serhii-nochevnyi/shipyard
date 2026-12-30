@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1dafd0d7b2d2c1331fad1da0cb335cde5282198f85b7bda8fdff5cfea2f3c7bb
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 49be67a749a7b1cc21beedd317e47f4f5c5a8ee76dd020a824de9caddf2879b5
 phase: 39-remove-conveyor-session-friction
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-24
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 1dafd0d7b2d2c1331fad1da0cb335cde5282198f85b7bda8fdff5cfea2f3c7bb
+shipyard_source_fingerprint: 49be67a749a7b1cc21beedd317e47f4f5c5a8ee76dd020a824de9caddf2879b5
 ---
 
 # Phase 39: Bootstrap a minimal GSD project from an accepted ADR — Delivery Projection

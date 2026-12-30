@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f0d4dc5a8e496bcdd6ec958522ceea312f1da5b6b4c5dd9cb018f56b54e6148b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a09bf9b0c73fd74a76b475cd82e4b5cd1367ac98099dd0f3585fce88eb46913b
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 14
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f0d4dc5a8e496bcdd6ec958522ceea312f1da5b6b4c5dd9cb018f56b54e6148b
+shipyard_source_fingerprint: a09bf9b0c73fd74a76b475cd82e4b5cd1367ac98099dd0f3585fce88eb46913b
 ---
 
 # Phase 40: Hosts write a pid+TTL in-flight record at launch and export their request validators — Delivery Projection

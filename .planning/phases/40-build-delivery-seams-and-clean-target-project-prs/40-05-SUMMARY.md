@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e319b7fb257484296b87c34993e008ef071d0dbc49bcb460b989a15b6a166f29
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a587c6c6298a3b8fe8651e9a9e72cbd2ade7b6798c9adf4566f694495f057c8d
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 05
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e319b7fb257484296b87c34993e008ef071d0dbc49bcb460b989a15b6a166f29
+shipyard_source_fingerprint: a587c6c6298a3b8fe8651e9a9e72cbd2ade7b6798c9adf4566f694495f057c8d
 ---
 
 # Phase 40: Codex tuning writes no Claude-only keys and doctor reads the Codex agents manifest — Delivery Projection

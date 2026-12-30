@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e9ac9204c632e340be824ce94d82d0e9d10aef220ed8759456580e797b4acf36
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ef254fa2aa44f37c0b41bc626bc86bbed707881c6cea0b68c66505dd582c5f86
 phase: 39-remove-conveyor-session-friction
 plan: 17
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e9ac9204c632e340be824ce94d82d0e9d10aef220ed8759456580e797b4acf36
+shipyard_source_fingerprint: ef254fa2aa44f37c0b41bc626bc86bbed707881c6cea0b68c66505dd582c5f86
 ---
 
 # Phase 39: Bound role packets to the ADRs and backlog entries their plans reference — Delivery Projection

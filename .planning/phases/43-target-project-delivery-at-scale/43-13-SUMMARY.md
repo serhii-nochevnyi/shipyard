@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 34fdf10104070b0f2b76d7e410bbf37cd58c4de86a01e69b7f023db7aecda3cc
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1084efc08e389c2808cea63eddb4ec0686ae2b473ffe319ca305d17851ed8eed
 phase: 43-target-project-delivery-at-scale
 plan: 13
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-29
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 34fdf10104070b0f2b76d7e410bbf37cd58c4de86a01e69b7f023db7aecda3cc
+shipyard_source_fingerprint: 1084efc08e389c2808cea63eddb4ec0686ae2b473ffe319ca305d17851ed8eed
 ---
 
 # Phase 43: Carry a conform verdict across a base-merge when the ticket's own patch is identical and every other path equals the new base — Delivery Projection

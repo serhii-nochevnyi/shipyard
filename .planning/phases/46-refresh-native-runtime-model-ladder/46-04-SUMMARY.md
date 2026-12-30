@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 42d2161beb6c60326e98de7ca171b7c1f63bd5009062c32a998a54dfcc723c5e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5f0c59f6fc3cfcacedab8a7129211c65ff9acf5387a02a396e20f2baf762da00
 phase: 46-refresh-native-runtime-model-ladder
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-10-01
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 42d2161beb6c60326e98de7ca171b7c1f63bd5009062c32a998a54dfcc723c5e
+shipyard_source_fingerprint: 5f0c59f6fc3cfcacedab8a7129211c65ff9acf5387a02a396e20f2baf762da00
 ---
 
 # Phase 46: Publish supported grid and isolated rollout instructions — Delivery Projection

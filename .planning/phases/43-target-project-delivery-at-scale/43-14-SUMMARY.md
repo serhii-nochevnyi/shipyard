@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8d5c5b95121217bc1fdc7d4e84d68fd28f614a6c75502c73c089f8e349a7313c
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ed441f147c4277797ec94cfe8f05692e4f0d01b6d1660072e942c8c772ba1336
 phase: 43-target-project-delivery-at-scale
 plan: 14
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8d5c5b95121217bc1fdc7d4e84d68fd28f614a6c75502c73c089f8e349a7313c
+shipyard_source_fingerprint: ed441f147c4277797ec94cfe8f05692e4f0d01b6d1660072e942c8c772ba1336
 ---
 
 # Phase 43: deliver-dispatch builds arch-review, ci-fix and review-fix requests that round-trip through the host validators — Delivery Projection

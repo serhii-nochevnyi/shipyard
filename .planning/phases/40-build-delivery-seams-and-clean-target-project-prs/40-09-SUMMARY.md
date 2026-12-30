@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 62ed3c60e5468717a018b0229bac6057fe58f5b34b75015c6fa0214a518bf870
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 48a0e9fda3951fd739c71e3ccc09ec86ec86f8c8adc727cba71c23224fdd6487
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 62ed3c60e5468717a018b0229bac6057fe58f5b34b75015c6fa0214a518bf870
+shipyard_source_fingerprint: 48a0e9fda3951fd739c71e3ccc09ec86ec86f8c8adc727cba71c23224fdd6487
 ---
 
 # Phase 40: Pass Codex child tasks by host-owned file path plus a digest the host verifies — Delivery Projection

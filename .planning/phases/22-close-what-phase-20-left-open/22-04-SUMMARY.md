@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 62206954967303bfe8e1136f6eaaaac5fb00d56ab7da146303906b203ad7406b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6c3a5f4d5a23867471455ae6a28e188c53fa247271faff660ec3fdca97fe6440
 phase: 22-close-what-phase-20-left-open
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-08-25
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 62206954967303bfe8e1136f6eaaaac5fb00d56ab7da146303906b203ad7406b
+shipyard_source_fingerprint: 6c3a5f4d5a23867471455ae6a28e188c53fa247271faff660ec3fdca97fe6440
 ---
 
 # Phase 22: A lock is held from the instant it exists — Delivery Projection

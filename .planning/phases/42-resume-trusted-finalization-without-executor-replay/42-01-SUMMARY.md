@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d7bf9e4372e596d78d49f6044a8926d51e81f902c7da1830dbf40ed923226671
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 167763945cec14b714d4cd48b036c4c2561bfcc68e693f46c3d652435dbebe66
 phase: 42-resume-trusted-finalization-without-executor-replay
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d7bf9e4372e596d78d49f6044a8926d51e81f902c7da1830dbf40ed923226671
+shipyard_source_fingerprint: 167763945cec14b714d4cd48b036c4c2561bfcc68e693f46c3d652435dbebe66
 ---
 
 # Phase 42: Resume authenticated completed execution through trusted finalization — Delivery Projection

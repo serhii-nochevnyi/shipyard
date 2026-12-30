@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: edea255f2fefa99e49108c3ef0de6e46f5a2d6099871b7f4b2401c0e481bc734
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 771f4bcc4a0e333a5e4a6a8a3872fee2cdb853522b43d7264f00c3343039e060
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 17
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: edea255f2fefa99e49108c3ef0de6e46f5a2d6099871b7f4b2401c0e481bc734
+shipyard_source_fingerprint: 771f4bcc4a0e333a5e4a6a8a3872fee2cdb853522b43d7264f00c3343039e060
 ---
 
 # Phase 40: Add the publish-time PR hygiene gate and the confirmed one-time .planning untrack migration — Delivery Projection

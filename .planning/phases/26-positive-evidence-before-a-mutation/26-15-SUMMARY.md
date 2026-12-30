@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8c570f73359ae1cd40e44fcec0b12af9c5d788d7edd5ddfda68dd6aed7cc15cd
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 37d31949bb3fee23a5497c9e8048c0ab1805e212cc358f6738ce626fb3221ade
 phase: 26-positive-evidence-before-a-mutation
 plan: 15
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 8c570f73359ae1cd40e44fcec0b12af9c5d788d7edd5ddfda68dd6aed7cc15cd
+shipyard_source_fingerprint: 37d31949bb3fee23a5497c9e8048c0ab1805e212cc358f6738ce626fb3221ade
 ---
 
 # Phase 26: The board is given the facts its predicates read — Delivery Projection

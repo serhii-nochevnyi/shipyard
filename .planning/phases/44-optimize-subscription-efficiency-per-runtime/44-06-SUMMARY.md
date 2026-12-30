@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d6d5a5ba85029b24aabc33db21d19173b904d32236a00d377f3f450e5ff6e852
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f446b7bed045588962c58258dbfc263c7dff8f2aac479a6d1ee5de8eeaf5e09d
 phase: 44-optimize-subscription-efficiency-per-runtime
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d6d5a5ba85029b24aabc33db21d19173b904d32236a00d377f3f450e5ff6e852
+shipyard_source_fingerprint: f446b7bed045588962c58258dbfc263c7dff8f2aac479a6d1ee5de8eeaf5e09d
 ---
 
 # Phase 44: Rotation advice compares model, effort, policy and instructions and records deduplicated shadow decisions — Delivery Projection

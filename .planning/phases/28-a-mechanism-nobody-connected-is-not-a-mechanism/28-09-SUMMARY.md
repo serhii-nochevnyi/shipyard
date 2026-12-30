@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f75919d27157c50a64c2c1bf71b87195c318d9ffe5456214fef9cb7f79fcc65a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f7acb46c58ad193c02ed959a23ae2d922e6e234eb70e7f6f56d280e53d358f9b
 phase: 28-a-mechanism-nobody-connected-is-not-a-mechanism
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-09
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f75919d27157c50a64c2c1bf71b87195c318d9ffe5456214fef9cb7f79fcc65a
+shipyard_source_fingerprint: f7acb46c58ad193c02ed959a23ae2d922e6e234eb70e7f6f56d280e53d358f9b
 ---
 
 # Phase 28: The wired-mechanism pin must fail when the caller goes, and the guard's row must carry the depth — Delivery Projection

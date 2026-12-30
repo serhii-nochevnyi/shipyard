@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 2d804aa25f664d74412885e348fa3948db4aeda55e5e571788b70e2979d201b6
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9f6da5d1dcc55b50bb893a16cee8b8caa1d6a09cb0e15819da44f3d9fe4d7276
 phase: 27-the-conveyor-measures-its-own-state
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 2d804aa25f664d74412885e348fa3948db4aeda55e5e571788b70e2979d201b6
+shipyard_source_fingerprint: 9f6da5d1dcc55b50bb893a16cee8b8caa1d6a09cb0e15819da44f3d9fe4d7276
 ---
 
 # Phase 27: The front says when it is behind, and one dispatch carries one base — Delivery Projection

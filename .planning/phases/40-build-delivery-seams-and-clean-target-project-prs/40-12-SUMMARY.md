@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bcc8a0f6b08f6670e8b54fcb675f8b24023671cf2705d9c6e8630c7b23ca7c31
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a58fcf4a48f6bd0575fd0ae6e6dd7e041e165441d5b15548dbcc281a5ea7f265
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 12
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bcc8a0f6b08f6670e8b54fcb675f8b24023671cf2705d9c6e8630c7b23ca7c31
+shipyard_source_fingerprint: a58fcf4a48f6bd0575fd0ae6e6dd7e041e165441d5b15548dbcc281a5ea7f265
 ---
 
 # Phase 40: Add the Codex research consumer that seals investigation research through the shared sealer — Delivery Projection

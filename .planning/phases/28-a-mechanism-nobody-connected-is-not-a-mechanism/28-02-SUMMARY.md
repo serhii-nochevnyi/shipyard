@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f25a5c6353daa68530ad32d19ff0a8ad0ed80472ba3304b0fe525bdb7bd0c63c
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 39eec8f79a48b949fff73f25348ada6952120ddc8243683de7f8827b92a4a433
 phase: 28-a-mechanism-nobody-connected-is-not-a-mechanism
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-09
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f25a5c6353daa68530ad32d19ff0a8ad0ed80472ba3304b0fe525bdb7bd0c63c
+shipyard_source_fingerprint: 39eec8f79a48b949fff73f25348ada6952120ddc8243683de7f8827b92a4a433
 ---
 
 # Phase 28: A signature's history is a set with adjacency, not a count — Delivery Projection

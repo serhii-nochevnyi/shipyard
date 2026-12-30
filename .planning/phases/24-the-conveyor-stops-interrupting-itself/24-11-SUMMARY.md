@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 89cfc5a1b7b1dc1f45e318a224a3b06b78362aeaaeaa06a3ffc8f10215930eb0
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 3d4bbd43e08acb2fd822e119676ba4723ac24d0f981f028779825475720e7f7f
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 11
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 89cfc5a1b7b1dc1f45e318a224a3b06b78362aeaaeaa06a3ffc8f10215930eb0
+shipyard_source_fingerprint: 3d4bbd43e08acb2fd822e119676ba4723ac24d0f981f028779825475720e7f7f
 ---
 
 # Phase 24: A resync writes the front it means — Delivery Projection

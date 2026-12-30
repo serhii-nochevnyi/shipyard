@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d55da4ec111f0a6c2bd5f3ee2b9b063119ec9203781a77484536016eb7e90565
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 1bc1e4f8b7b6b32b1e180331ca000ced1cbca44f4e2007a7127d67d0f2eff46c
 phase: 32-measure-usage-and-make-the-backlog-actionable
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-11
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d55da4ec111f0a6c2bd5f3ee2b9b063119ec9203781a77484536016eb7e90565
+shipyard_source_fingerprint: 1bc1e4f8b7b6b32b1e180331ca000ced1cbca44f4e2007a7127d67d0f2eff46c
 ---
 
 # Phase 32: Expose routing attribution eligibility in delivery stats — Delivery Projection

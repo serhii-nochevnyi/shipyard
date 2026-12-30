@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: ee7bf5ffdb6987145f9d78594e5ff61f0a34d9e061c9b061299b0b5a001e416e
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 79463e06b2c24d7c3186ee37041070841af8bc9ae8139dc491d19725da74d030
 phase: 31-not-every-ticket-is-available-work
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-14
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: ee7bf5ffdb6987145f9d78594e5ff61f0a34d9e061c9b061299b0b5a001e416e
+shipyard_source_fingerprint: 79463e06b2c24d7c3186ee37041070841af8bc9ae8139dc491d19725da74d030
 ---
 
 # Phase 31: Journal direct ticket overrides — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: f82e3b03b564597d4a748fabd5a1958db76e6617dfd42cfc50afbd048e8fe87f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8355b44600581d2e70432669b921801e47dde7218b9cf96c62b05ec8054298ff
 phase: 27-the-conveyor-measures-its-own-state
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: f82e3b03b564597d4a748fabd5a1958db76e6617dfd42cfc50afbd048e8fe87f
+shipyard_source_fingerprint: 8355b44600581d2e70432669b921801e47dde7218b9cf96c62b05ec8054298ff
 ---
 
 # Phase 27: An epic learns what landed under it, and a worktree is cut from what the board named — Delivery Projection

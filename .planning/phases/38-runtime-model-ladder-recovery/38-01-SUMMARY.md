@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 408da5318d961ee8afbc66ab995883ee0b935ab0ae2a885c4a744c7eb1df721a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 703b55b21516b0ef10b2586bb7a891a5903ff4e1db65d4c214bf5e7578428277
 phase: 38-runtime-model-ladder-recovery
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-23
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 408da5318d961ee8afbc66ab995883ee0b935ab0ae2a885c4a744c7eb1df721a
+shipyard_source_fingerprint: 703b55b21516b0ef10b2586bb7a891a5903ff4e1db65d4c214bf5e7578428277
 ---
 
 # Phase 38: Pin the current runtime model identifiers — Delivery Projection

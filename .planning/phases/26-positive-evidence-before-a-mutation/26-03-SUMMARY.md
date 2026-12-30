@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5835a284cdac6c4bbdf7618d6965d9ffdfdb209462f028584ec90928bde48257
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0c8574bda70856d39ac093f0fca42fefc85144c86131d4ca202b9f23430ec3e5
 phase: 26-positive-evidence-before-a-mutation
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5835a284cdac6c4bbdf7618d6965d9ffdfdb209462f028584ec90928bde48257
+shipyard_source_fingerprint: 0c8574bda70856d39ac093f0fca42fefc85144c86131d4ca202b9f23430ec3e5
 ---
 
 # Phase 26: Readiness needs positive evidence — Delivery Projection

@@ -1,13 +1,13 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 558be89be7c095890ec24157645aca872e031b601b77c3c21accb3a35269a8c3
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d5e8701ec385ad0e5ba7666ba8b29aa4470a09d1101b0b9b27e6e43a024b637c
 gsd_state_version: '1.0'
 status: planning
 progress:
-  total_phases: 29
-  completed_phases: 10
-  total_plans: 282
-  completed_plans: 253
-  percent: 89
+  total_phases: 33
+  completed_phases: 12
+  total_plans: 389
+  completed_plans: 389
+  percent: 100
 ---
 
 # Project State
@@ -21,16 +21,16 @@ See: .planning/PROJECT.md (updated by Shipyard GSD synchronization)
 
 ## Current Position
 
-Phase: 1 of 29 (Phase 20: Autonomy of the drive-to-green loop)
+Phase: 1 of 33 (Phase 20: Autonomy of the drive-to-green loop)
 Plan: 6 of 6 merged
 Status: pending
-Last activity: 2026-10-16 — Shipyard projection synchronized
+Last activity: 2026-12-30 — Shipyard projection synchronized
 
-Progress: [████████░░] 89%
+Progress: [██████████] 100%
 
 ## Performance Metrics
 
-- Total plans completed: 253
+- Total plans completed: 389
 - Average duration: not measured by the projection
 - Total execution time: not measured by the projection
 
@@ -66,7 +66,11 @@ Progress: [████████░░] 89%
 | 45 | 18 | 18 | gaps_found |
 | 46 | 6 | 6 | gaps_found |
 | 47 | 0 | 0 | pending |
-| 50 | 29 | 0 | pending |
+| 50 | 29 | 29 | pending |
+| 54 | 15 | 15 | pending |
+| 58 | 62 | 62 | pending |
+| 59 | 14 | 14 | passed |
+| 60 | 16 | 16 | passed |
 
 ## Accumulated Context
 
@@ -81,14 +85,14 @@ Review and resolve phase integration findings shown in the phase artifacts.
 
 ### Blockers/Concerns
 
-- T-50-01: delivery status is pending
-- T-50-02: delivery status is pr-open
-- T-50-03: delivery status is pending
-- T-50-04: delivery status is pr-open
-- T-50-05: delivery status is pr-open
-- T-50-06: delivery status is pr-open
-- T-50-07: delivery status is pending
-- T-50-08: delivery status is pending
+- Phase 20: INTEGRATION.md is missing
+- Phase 21: INTEGRATION.md is missing
+- Phase 22: INTEGRATION.md is missing
+- Phase 23: INTEGRATION.md is missing
+- Phase 24: integration evidence records a finding or failed verdict
+- Phase 26: verification evidence records a failed check
+- Phase 27: integration evidence records a finding or failed verdict
+- Phase 28: integration evidence records a finding or failed verdict
 
 ## Deferred Items
 
@@ -98,6 +102,6 @@ Review and resolve phase integration findings shown in the phase artifacts.
 
 ## Session Continuity
 
-Last session: 2026-10-16 08:24
+Last session: 2026-12-30 11:59
 Stopped at: Shipyard GSD projection synchronized from the delivery graph.
 Resume file: None

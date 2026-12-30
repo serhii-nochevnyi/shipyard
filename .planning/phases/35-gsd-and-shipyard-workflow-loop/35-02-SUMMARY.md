@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 08599c39142f96cbc22521278fc0445d33f7de57fd5c3ddc4337319d40692bc2
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: abb240f57b9e4abf5a4292afd87d041689ffdb8cb05971a307f4c241475aa61e
 phase: 35-gsd-and-shipyard-workflow-loop
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-11
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 08599c39142f96cbc22521278fc0445d33f7de57fd5c3ddc4337319d40692bc2
+shipyard_source_fingerprint: abb240f57b9e4abf5a4292afd87d041689ffdb8cb05971a307f4c241475aa61e
 ---
 
 # Phase 35: Wire synchronization into both GSD runtimes — Delivery Projection

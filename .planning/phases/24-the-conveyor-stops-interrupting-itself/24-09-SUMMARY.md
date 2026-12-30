@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 56a46bfaa7c885eaf86e1b817c1203d281a7bf479fe1e838c878037c20c01d14
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6746a841fded9ce714ee68a03f54bd46ab18af908428a15ebd081e6a15da9062
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 56a46bfaa7c885eaf86e1b817c1203d281a7bf479fe1e838c878037c20c01d14
+shipyard_source_fingerprint: 6746a841fded9ce714ee68a03f54bd46ab18af908428a15ebd081e6a15da9062
 ---
 
 # Phase 24: The stop gate blocks as often as the cascade needs — Delivery Projection

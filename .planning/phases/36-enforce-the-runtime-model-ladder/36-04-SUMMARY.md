@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 009c71feb8ea8c9be27febef572394d3f26e3c787efe7ef1a0a944873f40dcc2
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a517db17ec1b3793dfb243f3856f1ff4185b785d8ecb5b9e1004b1a8c016dbfd
 phase: 36-enforce-the-runtime-model-ladder
 plan: 04
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-15
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 009c71feb8ea8c9be27febef572394d3f26e3c787efe7ef1a0a944873f40dcc2
+shipyard_source_fingerprint: a517db17ec1b3793dfb243f3856f1ff4185b785d8ecb5b9e1004b1a8c016dbfd
 ---
 
 # Phase 36: Generate and validate the Codex bundle with the amended model ladder — Delivery Projection

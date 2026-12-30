@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 507e0a2625b24b6cc7d528e31b50e5124561136e1383fc3621ecc13c8d259ecc
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6c24fc01b8afb1fd152e0ff2629af1ac87a44de8acf63806a514b628031a479e
 phase: 43-target-project-delivery-at-scale
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 507e0a2625b24b6cc7d528e31b50e5124561136e1383fc3621ecc13c8d259ecc
+shipyard_source_fingerprint: 6c24fc01b8afb1fd152e0ff2629af1ac87a44de8acf63806a514b628031a479e
 ---
 
 # Phase 43: state-sync lists PRs by ticket head and open state and skips tickets whose merge into a landed epic is recorded; --full re-derives — Delivery Projection

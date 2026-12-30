@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6acc1052967f9c35e529c1fb3ffb26ba6a4b145c8305e4f274e684ddc27fdd71
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7afd30162532bdb170e39f3dee3299c42b9a17cbfbad2b6daf494c568236de78
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 16
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-10-01
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6acc1052967f9c35e529c1fb3ffb26ba6a4b145c8305e4f274e684ddc27fdd71
+shipyard_source_fingerprint: 7afd30162532bdb170e39f3dee3299c42b9a17cbfbad2b6daf494c568236de78
 ---
 
 # Phase 45: Close judgment recovery, native process proof, and pre-receipt writer fences — Delivery Projection

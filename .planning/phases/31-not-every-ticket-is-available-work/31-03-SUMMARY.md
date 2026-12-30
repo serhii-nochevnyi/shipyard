@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 72eadf5f5077af127fe35eaf2caa66e431fcd82a58b810e59a477bcdb9c6508a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 921d5ba96fec62d559e76a0d5d9c375d413f353ec4708f1451eaf00eb8e1b7e0
 phase: 31-not-every-ticket-is-available-work
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-14
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 72eadf5f5077af127fe35eaf2caa66e431fcd82a58b810e59a477bcdb9c6508a
+shipyard_source_fingerprint: 921d5ba96fec62d559e76a0d5d9c375d413f353ec4708f1451eaf00eb8e1b7e0
 ---
 
 # Phase 31: Define status and assignee eligibility without history — Delivery Projection

@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a340a93044879415bcd1f14e12d0b084f3fafba82d31aa9b18908cc92bfaa8a5
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8b52fdd3bf4f0cecbb1420bd515bfb4c20fbfaa75ff2fe644dbd07cdf85c3f78
 phase: 43-target-project-delivery-at-scale
 plan: 01
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a340a93044879415bcd1f14e12d0b084f3fafba82d31aa9b18908cc92bfaa8a5
+shipyard_source_fingerprint: 8b52fdd3bf4f0cecbb1420bd515bfb4c20fbfaa75ff2fe644dbd07cdf85c3f78
 ---
 
 # Phase 43: Register per-repository config keys for comment markers, reviewer bots, remedy workflows and the verification allow-list — Delivery Projection

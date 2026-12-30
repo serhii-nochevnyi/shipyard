@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9668e949df2669c3836cb69baccc06bf7c7564549f433416b3969e7aabbc4809
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9fb67734a12fff6c66d07b3f47452e496c55695c6a3ab9d694d9cf74ddbb4b89
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 03
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 9668e949df2669c3836cb69baccc06bf7c7564549f433416b3969e7aabbc4809
+shipyard_source_fingerprint: 9fb67734a12fff6c66d07b3f47452e496c55695c6a3ab9d694d9cf74ddbb4b89
 ---
 
 # Phase 40: Match tickets to PRs by the PR number recorded at creation, then the exact head branch — Delivery Projection

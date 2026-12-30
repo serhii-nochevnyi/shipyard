@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7253fa0f86e5bac7bc0991b40d4823eca8d101a8a5ee381d6093be8117037574
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 497c2b43e60fa4e0b71ada38d0aace14ade667886381188157e47db1376f92df
 phase: 29-the-tracker-is-a-projection-and-a-projection-is-driven
 plan: 07
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-11
+completed: 2026-09-10
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 7253fa0f86e5bac7bc0991b40d4823eca8d101a8a5ee381d6093be8117037574
+shipyard_source_fingerprint: 497c2b43e60fa4e0b71ada38d0aace14ade667886381188157e47db1376f92df
 ---
 
 # Phase 29: Wire it, pin the wiring, and keep it out of the tick rate — Delivery Projection

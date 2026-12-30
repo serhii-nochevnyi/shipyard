@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: db83c88c647956111b4278ecf28b9874cb3158797714d5d7df431813f9a2dae2
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6ab9fc88c0c8fa65421404c7ce1e84cd6537256c703dab23676dd49cf8b94114
 phase: 41-reduce-pipeline-subscription-overhead
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: db83c88c647956111b4278ecf28b9874cb3158797714d5d7df431813f9a2dae2
+shipyard_source_fingerprint: 6ab9fc88c0c8fa65421404c7ce1e84cd6537256c703dab23676dd49cf8b94114
 ---
 
 # Phase 41: Join deduplicated usage and recovery cost to verified outcomes — Delivery Projection

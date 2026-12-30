@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5c2e25248e06c4d0bd7975a5b1d9f15a56b4787d6f66264ebc7e23daaeeaf3d6
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 383f2ad029393cc374bbf2b6d9aa3fee63c2be0362fd41ed81d42c0e6413e32f
 phase: 26-positive-evidence-before-a-mutation
 plan: 13
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5c2e25248e06c4d0bd7975a5b1d9f15a56b4787d6f66264ebc7e23daaeeaf3d6
+shipyard_source_fingerprint: 383f2ad029393cc374bbf2b6d9aa3fee63c2be0362fd41ed81d42c0e6413e32f
 ---
 
 # Phase 26: Drift is judged against the base the ticket is cut from — Delivery Projection

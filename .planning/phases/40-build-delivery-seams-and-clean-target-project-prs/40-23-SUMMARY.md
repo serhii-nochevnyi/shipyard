@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 716c1c27c657750c63a8ba352455a635a83c1fe743e88d08d71fab8bd12dce72
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a40e1f80043dc8ef20f165714e9ead310ce7bdae09fd94bf1a0d6913d925e4d2
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 23
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-27
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 716c1c27c657750c63a8ba352455a635a83c1fe743e88d08d71fab8bd12dce72
+shipyard_source_fingerprint: a40e1f80043dc8ef20f165714e9ead310ce7bdae09fd94bf1a0d6913d925e4d2
 ---
 
 # Phase 40: Run one live round per runtime on an in-repo fixture project and gate releases on a fresh receipt — Delivery Projection

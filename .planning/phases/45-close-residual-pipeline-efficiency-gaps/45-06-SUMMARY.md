@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d5dcb4f7eba9e62be90b5b0862a503e3302de27d138dfaa7c24c50a47459d88d
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: eac624e027c797051e05ec0e7105ede45d0a3798d5530acfb4831a0b059584b7
 phase: 45-close-residual-pipeline-efficiency-gaps
 plan: 06
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-30
+completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d5dcb4f7eba9e62be90b5b0862a503e3302de27d138dfaa7c24c50a47459d88d
+shipyard_source_fingerprint: eac624e027c797051e05ec0e7105ede45d0a3798d5530acfb4831a0b059584b7
 ---
 
 # Phase 45: usage-report counts Codex host-stream turn.completed.usage records — Delivery Projection

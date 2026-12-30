@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 27a401d091a2f32337d09aa1c78689eb55eb0292f074e7d19ba1127f3d467e71
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 09b0ce72e89f15a6c2c3e48bfaab27dbf370e2dfb1a33fa1f5f2d5abacd886e3
 phase: 36-enforce-the-runtime-model-ladder
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-15
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 27a401d091a2f32337d09aa1c78689eb55eb0292f074e7d19ba1127f3d467e71
+shipyard_source_fingerprint: 09b0ce72e89f15a6c2c3e48bfaab27dbf370e2dfb1a33fa1f5f2d5abacd886e3
 ---
 
 # Phase 36: Strict Codex adapter and named model palette — Delivery Projection

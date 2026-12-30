@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a96818d5e5c3a58437a31a0dca3be20ab767f0ba4c4a50543988376222377597
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7a9f8e7ba61711184bd5c485134838d853c6cac15c1410ae9bcc96bda499d82b
 phase: 44-optimize-subscription-efficiency-per-runtime
 plan: 04
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a96818d5e5c3a58437a31a0dca3be20ab767f0ba4c4a50543988376222377597
+shipyard_source_fingerprint: 7a9f8e7ba61711184bd5c485134838d853c6cac15c1410ae9bcc96bda499d82b
 ---
 
 # Phase 44: Capture the Claude statusline input and add a byte-transparent statusline collector — Delivery Projection

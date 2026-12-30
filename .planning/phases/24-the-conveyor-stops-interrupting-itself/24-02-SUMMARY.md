@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 2bc76cb5cf21e19e720262fadd6a8d16e0a7a631d315d382eb1238a32902f193
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: dc1ec5e6d9fa781b6c6f35a7dcaf0fe873446f0f8f4b5ef01b9bc262e7cc2f5f
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 2bc76cb5cf21e19e720262fadd6a8d16e0a7a631d315d382eb1238a32902f193
+shipyard_source_fingerprint: dc1ec5e6d9fa781b6c6f35a7dcaf0fe873446f0f8f4b5ef01b9bc262e7cc2f5f
 ---
 
 # Phase 24: Check state has one vocabulary — Delivery Projection

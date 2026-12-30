@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e3650d275db193370709020580b4fa8122b4b67aef49b6e6a772057910b18a4f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a5db0971537e2f4f35db819da3cfc84a0ddc32dc5e48cbeb4d550133534b095e
 phase: 33-reduce-orchestration-context-and-transfer-sessions-safely
 plan: 09
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-17
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e3650d275db193370709020580b4fa8122b4b67aef49b6e6a772057910b18a4f
+shipyard_source_fingerprint: a5db0971537e2f4f35db819da3cfc84a0ddc32dc5e48cbeb4d550133534b095e
 ---
 
 # Phase 33: Recommend safe rotation and refuse unproven automation — Delivery Projection

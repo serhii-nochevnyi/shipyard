@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 5b1641a0f303dd8e5ed1efbb56c206148d2ae916b19f5c030f1622ea5a3cdb18
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8f2ff713d0ebec74a8b364e206a8b01cbbcfd21f9209557e3d93b170f812d04b
 phase: 30-a-ticket-you-cannot-reach-is-not-deliverable
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-12
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 5b1641a0f303dd8e5ed1efbb56c206148d2ae916b19f5c030f1622ea5a3cdb18
+shipyard_source_fingerprint: 8f2ff713d0ebec74a8b364e206a8b01cbbcfd21f9209557e3d93b170f812d04b
 ---
 
 # Phase 30: Use a full clone with all refs required for base resolution — Delivery Projection

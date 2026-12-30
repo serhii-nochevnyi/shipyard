@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 520a938b0151fe1463dbf86d72f9923594b236b131131d35f7fc40ba4d3c187b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: cdd5ed8e6d1973fa1f0cfa702b90284ca08c6bc09256bb402efa2f9fe159fe3e
 phase: 26-positive-evidence-before-a-mutation
 plan: 02
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 520a938b0151fe1463dbf86d72f9923594b236b131131d35f7fc40ba4d3c187b
+shipyard_source_fingerprint: cdd5ed8e6d1973fa1f0cfa702b90284ca08c6bc09256bb402efa2f9fe159fe3e
 ---
 
 # Phase 26: A corrupt configuration permits no mutation — Delivery Projection

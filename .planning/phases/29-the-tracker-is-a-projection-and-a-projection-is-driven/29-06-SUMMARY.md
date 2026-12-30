@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 611e1d7e956f2a61168810db6ce5d4100003ad7faf4f4d864c27fd45dc6ce270
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: fd8a7fb4bce7a539f625feb2af9b1589afc0ba594a5afbbf597e098c71f8b328
 phase: 29-the-tracker-is-a-projection-and-a-projection-is-driven
 plan: 06
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-10
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 611e1d7e956f2a61168810db6ce5d4100003ad7faf4f4d864c27fd45dc6ce270
+shipyard_source_fingerprint: fd8a7fb4bce7a539f625feb2af9b1589afc0ba594a5afbbf597e098c71f8b328
 ---
 
 # Phase 29: The acting half: resolve by target status, transition by id, never block — Delivery Projection

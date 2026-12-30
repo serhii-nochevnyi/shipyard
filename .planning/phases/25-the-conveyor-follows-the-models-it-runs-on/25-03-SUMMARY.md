@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 92faa49f9cdccea7cba64a4180f72be321eb890d386cfa095423604294367578
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7a256e48d68be67533509f873199d14f58ba378d0f3f861219b5bce9496c7f29
 phase: 25-the-conveyor-follows-the-models-it-runs-on
 plan: 03
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-08
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 92faa49f9cdccea7cba64a4180f72be321eb890d386cfa095423604294367578
+shipyard_source_fingerprint: 7a256e48d68be67533509f873199d14f58ba378d0f3f861219b5bce9496c7f29
 ---
 
 # Phase 25: The prose names the models the runtimes actually run — Delivery Projection

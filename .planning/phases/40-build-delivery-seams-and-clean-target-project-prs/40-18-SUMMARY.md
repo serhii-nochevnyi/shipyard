@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 42d2277ed5f20730a9c5470c5eb32d2da5206b22172b2c53275d4bd5c654f65a
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8c50b2a0e2f84e2cb94f192f3626772c24164463eada19dcaab8d5121f44daba
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 18
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 42d2277ed5f20730a9c5470c5eb32d2da5206b22172b2c53275d4bd5c654f65a
+shipyard_source_fingerprint: 8c50b2a0e2f84e2cb94f192f3626772c24164463eada19dcaab8d5121f44daba
 ---
 
 # Phase 40: Produce clean executor PR bodies and conventional host-finalized commits in target projects — Delivery Projection

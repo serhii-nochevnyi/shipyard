@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: e40cfc50b1afdd544a1a88b34803e510d65aac3c11c289a48f8feb95e4d12c3f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 9ead6fa0333cde0cbdd9ad6005331304b0e2d140956fd8381355b3c114a7bca3
 phase: 43-target-project-delivery-at-scale
 plan: 18
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: e40cfc50b1afdd544a1a88b34803e510d65aac3c11c289a48f8feb95e4d12c3f
+shipyard_source_fingerprint: 9ead6fa0333cde0cbdd9ad6005331304b0e2d140956fd8381355b3c114a7bca3
 ---
 
 # Phase 43: Run only declared repository remedy workflows before escalation and record their commits as chain links — Delivery Projection

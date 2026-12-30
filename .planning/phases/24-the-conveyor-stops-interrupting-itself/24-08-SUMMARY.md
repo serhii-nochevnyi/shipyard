@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d96627379ea0bb2f74f0c318b30069780898a79829b30ef85a9a001f87aeb049
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6af51328824fd9093202e49be69b1529bb4e756d0efa2338344b1ad662aed704
 phase: 24-the-conveyor-stops-interrupting-itself
 plan: 08
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-07
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: d96627379ea0bb2f74f0c318b30069780898a79829b30ef85a9a001f87aeb049
+shipyard_source_fingerprint: 6af51328824fd9093202e49be69b1529bb4e756d0efa2338344b1ad662aed704
 ---
 
 # Phase 24: A record is lifted only by a fact its owner moves — Delivery Projection

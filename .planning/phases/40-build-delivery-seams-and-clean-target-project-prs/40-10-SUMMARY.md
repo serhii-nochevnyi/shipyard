@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c8d9d5d2eef7287d5e799a744341e2983fe9e86f294095193620c1a36d421957
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 0f3546976b53a8c17615fa0909298159b1d71aa8c8260844ba4eb1cae8f9e1d8
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 10
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: c8d9d5d2eef7287d5e799a744341e2983fe9e86f294095193620c1a36d421957
+shipyard_source_fingerprint: 0f3546976b53a8c17615fa0909298159b1d71aa8c8260844ba4eb1cae8f9e1d8
 ---
 
 # Phase 40: Extract one shared sealer for research-result and decomposition-result envelopes and use it on Claude — Delivery Projection

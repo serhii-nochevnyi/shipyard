@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 6e2850987c39a7a46d65cafb51341b3c170940ed4a1b5800f509525fffb9d581
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 8cf6fde77342440d3ac9d6071958209947884a230f64b7de8df46d91203e943c
 phase: 43-target-project-delivery-at-scale
 plan: 05
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: 6e2850987c39a7a46d65cafb51341b3c170940ed4a1b5800f509525fffb9d581
+shipyard_source_fingerprint: 8cf6fde77342440d3ac9d6071958209947884a230f64b7de8df46d91203e943c
 ---
 
 # Phase 43: Keep an arch-review finding of unknown type as an informational note that never changes the verdict — Delivery Projection

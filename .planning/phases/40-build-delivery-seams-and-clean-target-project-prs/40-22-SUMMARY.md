@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: bb61acf7f4bed5f8f5d34f868c8dae979a2efb61b56ef931276ab9e0dd01c43b
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7ae44456e9c774dfa3080eec83f680358a4d56a10206e360ff3064c9e935f64f
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 22
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: bb61acf7f4bed5f8f5d34f868c8dae979a2efb61b56ef931276ab9e0dd01c43b
+shipyard_source_fingerprint: 7ae44456e9c774dfa3080eec83f680358a4d56a10206e360ff3064c9e935f64f
 ---
 
 # Phase 40: Stamp every dispatch with a provenance sidecar and refuse dogfood merges into a default branch — Delivery Projection

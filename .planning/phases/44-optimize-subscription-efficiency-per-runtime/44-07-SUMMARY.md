@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a8309c51ebcb030325820790f3b31d960c7cb25ee286e4047b85fc8204253a6f
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 7dac931ef4ee4469cb15858bd0b682a085efdcf9aa45053386534558539b05bb
 phase: 44-optimize-subscription-efficiency-per-runtime
 plan: 07
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-28
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a8309c51ebcb030325820790f3b31d960c7cb25ee286e4047b85fc8204253a6f
+shipyard_source_fingerprint: 7dac931ef4ee4469cb15858bd0b682a085efdcf9aa45053386534558539b05bb
 ---
 
 # Phase 44: Versioned effort-experiment schema and report with a human-only promotion decision — Delivery Projection

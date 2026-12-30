@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: c28b0e03c654829631854f8024af0bb482de79627e8e2bae627b8dd30373ba11
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: 584c096461e7d783a7301c5d9d9f2bad46c8c90ddbd0df8e975f2f783b0b381c
 phase: 43-target-project-delivery-at-scale
 plan: 19
 subsystem: shipyard delivery
@@ -23,7 +23,7 @@ duration: 0min
 completed: 2026-09-30
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: c28b0e03c654829631854f8024af0bb482de79627e8e2bae627b8dd30373ba11
+shipyard_source_fingerprint: 584c096461e7d783a7301c5d9d9f2bad46c8c90ddbd0df8e975f2f783b0b381c
 ---
 
 # Phase 43: The merge gate refuses heads the conveyor does not cover; PRs opened before release are journalled as legacy — Delivery Projection

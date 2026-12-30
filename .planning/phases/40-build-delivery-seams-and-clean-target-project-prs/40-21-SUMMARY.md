@@ -1,5 +1,5 @@
 ---
-# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a65bbd51058a7ac497d8238b0e8f8a0a8f958d887dc7557f822553847e0336ee
+# shipyard:gsd-sync generated; sync-version: 1; source fingerprint: adad606e8293a16df318553b952388bf5f37d5c5f03c259eabba98069e1fd662
 phase: 40-build-delivery-seams-and-clean-target-project-prs
 plan: 21
 subsystem: shipyard delivery
@@ -20,10 +20,10 @@ key-files:
 key-decisions:
   - "Shipyard delivery state is projected; no native executor claim is invented."
 duration: 0min
-completed: 2026-09-27
+completed: 2026-09-26
 status: complete
 shipyard_sync: delivery-projection
-shipyard_source_fingerprint: a65bbd51058a7ac497d8238b0e8f8a0a8f958d887dc7557f822553847e0336ee
+shipyard_source_fingerprint: adad606e8293a16df318553b952388bf5f37d5c5f03c259eabba98069e1fd662
 ---
 
 # Phase 40: Support a dogfood install root with recorded host provenance and a doctor cache-vs-release check — Delivery Projection
