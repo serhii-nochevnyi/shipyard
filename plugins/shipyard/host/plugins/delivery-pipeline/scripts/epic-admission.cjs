@@ -1154,16 +1154,22 @@ function assertGuardDuty(action, member) {
   }
 }
 
-// @security: Only a duty whose recorded Sentinel process is gone is released; one with no record may await dispatch.
+function trackedTreeClean(worktree, env) {
+  try { return git(worktree, ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=no'], env) === ''; }
+  catch { return false; }
+}
+
+// @security: Only a dead run's duty over a clean tree is released; a returned or unrecorded one may await dispatch.
 function releaseIdleDuties(ctx, ticket) {
   const idle = withView(ctx, ({ record, attempts }) => Object.values(attempts).filter(entry => {
     const runner = record.checkpoint.recovery.sentinel_actions?.[entry.attempt];
-    return entry.kind === 'duty' && entry.ticket === ticket && entry.status === 'registered' && runner
+    return entry.kind === 'duty' && entry.ticket === ticket && entry.status === 'registered' && runner && !runner.returned
       && !effectProcessPresent(runner.pid) && !(runner.group && effectProcessPresent(-runner.group));
-  }).map(entry => entry.attempt));
+  }).map(entry => ({ id: entry.attempt, worktree: entry.worktree })))
+    .filter(({ worktree }) => !worktree || trackedTreeClean(worktree, ctx.env));
   if (!idle.length) return;
   const { settleIdleRepair } = require('./base-merge.cjs');
-  for (const id of idle) settleIdleRepair({ graphDir: ctx.graphDir, id, env: ctx.env });
+  for (const { id } of idle) settleIdleRepair({ graphDir: ctx.graphDir, id, env: ctx.env });
 }
 
 function guardAdmit(input, options = {}) {
@@ -1183,8 +1189,7 @@ function guardAdmit(input, options = {}) {
   if (worktree && (fs.realpathSync(worktree) !== worktree || repositoryIdentity(worktree) !== member.common)) {
     hold('GUARD_DUTY_REFUSED', 'the registered duty worktree moved');
   }
-  releaseIdleDuties(ctx, member.ticket);
-  return withView(ctx, snapshot => {
+  const admissible = snapshot => {
     checkMemberSet(ctx, guardMembers(ctx, snapshot, { ticket: input.ticket }), [member]);
     if (parent) checkReservation(ctx, snapshot, attemptFor(snapshot, input.guard, 'guard'), [member]);
     if (input.action === 'retarget' && !Object.values(snapshot.record.checkpoint.handoff).some(handoff =>
@@ -1192,6 +1197,11 @@ function guardAdmit(input, options = {}) {
         && handoff.children[member.ticket].headOid === member.head_oid)) {
       hold('GUARD_DUTY_REFUSED', 'retarget requires a recorded merge handoff for the live child');
     }
+  };
+  withView(ctx, admissible);
+  releaseIdleDuties(ctx, member.ticket);
+  return withView(ctx, snapshot => {
+    admissible(snapshot);
     const entry = {
       kind: 'duty', attempt, epoch: ctx.binding.epoch, ticket: member.ticket, parent: input.guard || null,
       member, action: input.action, status: 'registered', worktree: worktree ?? null,

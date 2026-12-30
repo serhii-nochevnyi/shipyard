@@ -53,7 +53,7 @@ function run(root, args, opts = {}) {
   return { pid: r.pid, status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-const checks =(failing = 0, pending = 0, total = 3) => ({ total, failing, pending, none_reported: total === 0 });
+const checks = (failing = 0, pending = 0, total = 3) => ({ total, failing, pending, none_reported: total === 0 });
 const conform = { 'arch-review': 'conform', 'drift-check': 'fresh', checks: 'green' };
 const green = {
   status: 'pr-open', pr: 9, draft: false, checks: checks(), gate: conform,
@@ -3155,10 +3155,42 @@ process.exit(result.status ?? 1);
     });
   });
 
+  const claimStatus = () => scoped(() => {
+    const controller = createRunController();
+    return controller.readEffect(controller.attachEpic(f.graphDir, binding), duty).claim.status;
+  });
+  const record = runner => scoped(() => {
+    const controller = createRunController();
+    controller.updateEpic(controller.attachEpic(f.graphDir, binding), checkpoint => {
+      checkpoint.recovery.sentinel_actions = { [duty]: runner };
+    });
+  });
+
+  record({ pid: process.pid, epoch: binding.epoch });
+  const taken = f.invoke(['act', handoffParent, '--action', 'base-merge', '--duty', duty]);
+  assert.notStrictEqual(taken.status, 0, taken.stdout);
+  assert.match(taken.stderr, /is still running/);
+  assert.deepStrictEqual(epicRecord().checkpoint.recovery.sentinel_actions[duty], { pid: process.pid, epoch: binding.epoch });
+  record({ pid: gone, epoch: binding.epoch });
+
+  gitIn(worktree, ['fetch', '-q', '--no-tags', origin, `refs/heads/${handoffEpic}`]);
+  gitIn(worktree, ['merge', '-q', '--no-edit', base]);
+  const local = gitIn(worktree, ['rev-parse', 'HEAD']);
+  f.change(remote => { remote.prs[9].base.sha = seed; });
+  const pushed = f.invoke(['act', handoffParent, '--action', 'push']);
+  assert.notStrictEqual(pushed.status, 0, pushed.stdout);
+  assert.strictEqual(gitIn(worktree, ['rev-parse', 'HEAD']), local, pushed.stderr);
+  assert.strictEqual(gitIn(f.root, ['for-each-ref', 'refs/shipyard/unpublished']), '');
+  assert.strictEqual(claimStatus(), 'linked');
+  f.change(remote => { remote.prs[9].base.sha = base; });
+  gitIn(worktree, ['reset', '-q', '--hard', head]);
+
   const reused = repair();
   assert.strictEqual(reused.status, 0, reused.stderr);
   const { recovery } = epicRecord().checkpoint;
-  assert.deepStrictEqual(recovery.sentinel_actions[duty], { pid: reused.pid, epoch: binding.epoch });
+  const { group, ...runner } = recovery.sentinel_actions[duty];
+  assert.deepStrictEqual(runner, { pid: reused.pid, epoch: binding.epoch, returned: true });
+  assert.ok(Number.isSafeInteger(group) && group > 1 && group !== reused.pid, String(group));
   assert.strictEqual(recovery.base_repairs[duty].push_started, true);
   assert.deepStrictEqual(Object.values(recovery.admission.attempts).map(entry => entry.attempt), [duty]);
   assert.strictEqual(gitIn(origin, ['merge-base', f.branch, base]), base);

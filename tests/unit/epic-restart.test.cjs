@@ -2769,9 +2769,16 @@ exec '${realGit}' "$@"
     const controller = createRunController();
     controller.updateEpic(controller.attachEpic(f.graph, JSON.stringify(binding), { publication: true }), change);
   };
-  const recordRunner = (duty, pid) => update(checkpoint => {
-    checkpoint.recovery.sentinel_actions = { [duty]: { pid, epoch: binding.epoch } };
+  const recordRunner = (duty, pid, extra = {}) => update(checkpoint => {
+    checkpoint.recovery.sentinel_actions = { [duty]: { pid, epoch: binding.epoch, ...extra } };
   });
+  const reconcileAct = duty => {
+    const { owner } = createRunController().readEpic(bindEpic({ graphDir: f.graph, phase: 55 }));
+    const current = JSON.stringify({ ...binding, epoch: owner.epoch, lease_id: owner.lease_id });
+    return spawnSync(process.execPath, [path.resolve(__dirname, scripts, 'sentinel.cjs'), 'act', ticket,
+      '--action', 'reconcile', '--duty', duty, '--graph', f.graph, '--epic-binding', current, '--json'],
+    { cwd: f.root, encoding: 'utf8', timeout: 30000, env: { ...remote.env, SHIPYARD_EPIC_BINDING: current } });
+  };
   const startMerge = () => {
     const merged = spawnSync('git', ['-C', worktree, 'merge', '--no-edit', tip], { encoding: 'utf8' });
     assert.notEqual(merged.status, 0, merged.stdout);
@@ -2803,7 +2810,7 @@ exec '${realGit}' "$@"
     return { restart, evidence, result: await restart.reconcile(evidence()) };
   }
   return { ...f, ticket, branch, epic, origin, down, worktree, store, head, tip, statuses, binding, attempt, admit,
-    cascadeClaim, claimOf, update, recordRunner, startMerge, workspace, restartAfterLoss };
+    cascadeClaim, claimOf, update, recordRunner, reconcileAct, startMerge, workspace, restartAfterLoss };
 }
 
 const exitedProcess = () => spawnSync(process.execPath, ['-e', '']).pid;
@@ -2821,7 +2828,7 @@ test('nothing-published: admission of another action releases an abandoned duty 
     assert.deepEqual(f.workspace(), before);
   });
 
-test('nothing-published: admission keeps a duty with no process record, a live process or a merge in progress',
+test('nothing-published: admission keeps a duty that is unrecorded, running, returned, edited or merging',
   { timeout: 60000 }, async t => {
     const f = await strandedRepair(t);
     const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
@@ -2836,11 +2843,29 @@ test('nothing-published: admission keeps a duty with no process record, a live p
     refused();
     f.recordRunner(duty, process.pid);
     refused();
+    f.recordRunner(duty, exitedProcess(), { returned: true });
+    refused();
+    f.recordRunner(duty, exitedProcess());
+    fs.writeFileSync(path.join(f.worktree, 'owned.txt'), 'uncommitted edit\n');
+    refused();
+    fs.writeFileSync(path.join(f.worktree, 'owned.txt'), 'ticket\n');
     f.startMerge();
     f.recordRunner(duty, exitedProcess());
     refused();
     assert.equal(f.workspace().merging, true);
   });
+
+test('nothing-published: a refused admission settles no older duty', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  f.statuses[f.ticket].checks = { total: 1, failing: 0, pending: 0 };
+  publishFixture(f, f.statuses);
+  const { duty } = f.admit('guardAdmit', { action: 'review-fix' });
+  f.recordRunner(duty, exitedProcess());
+  const done = f.attempt('guardAdmit', { action: 'retarget' });
+  assert.notEqual(done.status, 0, done.stdout);
+  assert.match(done.stderr, /retarget requires a recorded merge handoff/);
+  assert.deepEqual(disposition(f, duty), ['linked', null]);
+});
 
 test('nothing-published: restart settles a duty that a lost coordinator never dispatched', { timeout: 60000 }, async t => {
   const f = await strandedRepair(t);
@@ -2889,10 +2914,25 @@ test('nothing-published: an operator receipt settles a cascade repair and nothin
   assert.deepEqual(f.workspace(), before);
 });
 
-for (const [subject, disturb] of [
-  ['a moved origin head', f => f.git('push', '-qf', f.origin, `${f.tip}:refs/heads/${f.branch}`)],
-  ['a started push', (f, duty) => f.update(checkpoint => { checkpoint.recovery.base_repairs = { [duty]: { push_started: true } }; })],
-  ['an unreadable origin', f => fs.writeFileSync(f.down, '')],
+test('nothing-published: restart holds on an operator receipt that does not match the claim', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const id = f.cascadeClaim();
+  f.startMerge();
+  const before = f.workspace();
+  const receipt = { digest: digest('stale'), reference: 'operator inspection', disposition: 'not_applied' };
+  const { result } = await f.restartAfterLoss({ effects: { [id]: receipt } });
+  assert.equal(result.restart.holds[0]?.message, 'the supplied receipt does not match the claim',
+    JSON.stringify(result.restart.holds));
+  assert.deepEqual(disposition(f, id), ['linked', null]);
+  assert.deepEqual(f.workspace(), before);
+});
+
+for (const [subject, disturb, reason] of [
+  ['a moved origin head', f => f.git('push', '-qf', f.origin, `${f.tip}:refs/heads/${f.branch}`),
+    /: the repair may have been published$/],
+  ['a started push', (f, duty) => f.update(checkpoint => { checkpoint.recovery.base_repairs = { [duty]: { push_started: true } }; }),
+    /: the repair may have been published$/],
+  ['an unreadable origin', f => fs.writeFileSync(f.down, ''), /: the repair evidence cannot be read: /],
 ]) {
   test(`nothing-published: restart settles nothing with ${subject}`, { timeout: 60000 }, async t => {
     const f = await strandedRepair(t);
@@ -2901,7 +2941,8 @@ for (const [subject, disturb] of [
     const before = f.workspace();
     const { result } = await f.restartAfterLoss();
     assert.equal(result.restart.holds[0]?.code, 'RESTART_EFFECT', JSON.stringify(result.restart.holds));
-    assert.equal(result.restart.holds[0].message, 'the existing claim has no proven disposition');
+    assert.match(result.restart.holds[0].message, /^the existing claim has no proven disposition: /);
+    assert.match(result.restart.holds[0].message, reason);
     assert.deepEqual(disposition(f, duty), ['linked', null]);
     assert.deepEqual(f.workspace(), before);
   });
@@ -2914,6 +2955,17 @@ test('nothing-published: restart holds while the recorded Sentinel process is al
   const { result } = await f.restartAfterLoss();
   assert.equal(result.restart.holds[0]?.code, 'RESTART_QUIESCENCE', JSON.stringify(result.restart.holds));
   assert.deepEqual(disposition(f, duty), ['linked', null]);
+});
+
+test('nothing-published: a Sentinel reconcile writes no runner record while a restart is pending', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
+  f.update(checkpoint => { checkpoint.recovery.base_repairs = { [duty]: { push_started: true } }; });
+  const { result } = await f.restartAfterLoss();
+  assert.equal(result.restart.stage, 'reconciling', JSON.stringify(result.restart.holds));
+  const done = f.reconcileAct(duty);
+  assert.doesNotMatch(done.stderr, /closed checkpoint intake/);
+  assert.match(done.stderr, /base-merge/, done.stdout);
 });
 
 test('nothing-published: restart settles a duty before its never-dispatched guard', { timeout: 60000 }, async t => {
