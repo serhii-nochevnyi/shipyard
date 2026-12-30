@@ -150,12 +150,13 @@ fs.writeFileSync(file,JSON.stringify(s));
   assert.equal(require('../../scripts/ensure-gsd-plugin.cjs').CODEX_PLUGIN_LIST_TIMEOUT_MS, 300000);
   const spy = `const cp=require('node:child_process'),path=require('node:path'),calls=[];
 cp.spawnSync=(command,args,options)=>{calls.push([[path.basename(command),...args.map(a=>path.basename(a))].join(' '),options.timeout]);
+if(process.env.TEST_BREAK_ISOLATION&&args.some(a=>a.endsWith('install-shipyard-codex.sh')))process.env.CODEX_HOME='relative';
 return {status:0,stdout:JSON.stringify({marketplaces:[{name:'gsd-core'}],installed:[{pluginId:'gsd-core@gsd-core',enabled:true,version:'1.14.0'}]})};};
 console.log=()=>{};
 require(process.env.TEST_BOOTSTRAP).bootstrap({packageRoot:process.env.TEST_PACKAGE});
 process.stdout.write(JSON.stringify(calls));`;
   const spyHome = path.join(tmp, 'spy-home');
-  const spyBootstrap = () => spawnSync(process.execPath, ['-e', spy], { encoding: 'utf8', env: { PATH: process.env.PATH,
+  const spyBootstrap = extra => spawnSync(process.execPath, ['-e', spy], { encoding: 'utf8', env: { PATH: process.env.PATH, ...extra,
     HOME: spyHome, SHIPYARD_CODEX_CAPABILITIES_FILE: path.join(tmp, 'capabilities.json'), TEST_PACKAGE: out,
     TEST_BOOTSTRAP: path.join(root, 'scripts/bootstrap-shipyard-plugin.cjs') } });
   const spied = spyBootstrap();
@@ -166,6 +167,10 @@ process.stdout.write(JSON.stringify(calls));`;
   assert.deepEqual(limits('codex plugin marketplace list --json'), [180000]);
   assert.deepEqual(limits('bash install-shipyard-codex.sh'), [600000]);
   const lock = path.join(spyHome, '.codex/shipyard-plugin/install.lock');
+  const refused = spyBootstrap({ TEST_BREAK_ISOLATION: '1' });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /isolation refusal/);
+  assert.equal(fs.existsSync(lock), false, 'a refused isolation check still releases the lock');
   fs.mkdirSync(lock);
   const old = new Date(Date.now() - 24 * 3600000);
   fs.utimesSync(lock, old, old);

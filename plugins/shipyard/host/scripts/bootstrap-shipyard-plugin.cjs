@@ -154,8 +154,8 @@ function bootstrap({ packageRoot = path.resolve(__dirname, '../..'), projectDir 
     fs.writeFileSync(marker, JSON.stringify({ build: metadata.digest, gsd: gsd.version, backup }, null, 2) + '\n');
     console.log('✓ Shipyard marketplace host ready. Start a new Codex session to load registered agents.');
   } finally {
-    isolatedEnvironment('codex', process.env, home);
-    fs.rmdirSync(lock);
+    try { isolatedEnvironment('codex', process.env, home); }
+    finally { fs.rmdirSync(lock); }
   }
 }
 module.exports = { bootstrap, migrationCandidates, installedFilesMatch };
