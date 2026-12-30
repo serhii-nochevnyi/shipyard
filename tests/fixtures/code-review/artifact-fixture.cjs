@@ -89,10 +89,11 @@ function retainPlanningInput(f, input, planningRoot = f.root, repo = null, optio
   const round = { round: input.result.review_round, scope: input.result.review_scope, priorHead: input.result.prior_head, extension, ...slotted };
   const roleContext = core.assemblePacket({ subject: input.ticket, identity: focused,
     exactDiff: { from: round.scope === 'delta' ? round.priorHead : mergeBase, to: head },
-    integrationBase: { commit: base }, ticketSet: input.result.ticket_set, planAcceptance: [], priorFindings, round,
+    integrationBase: { commit: base }, ticketSet: input.result.ticket_set, planAcceptance: options.planAcceptance ?? [], priorFindings, round,
     changeMetadata: options.changes ? { changes: options.changes } : {}, referenceDigest: referenceDigest.sha256, parts: options.parts, groups: options.parts });
   Object.assign(roleContext, { planning_reference: packets.resolvePlanningReference({ worktree: f.root, graphDir, repo }),
     dispositions_digest: dispositionsDigest, reference_digest: referenceDigest });
+  if (options.criterionGate) Object.assign(roleContext, { criterion_gate: true, code_review_mode: options.reviewMode ?? 'hold' });
   if (useCodex) roleContext.reference = { path: 'references/code-review.md', content: reference, ...referenceDigest };
   const packet = structuredClone(packets.decodeUniqueContent(packets.encodeUniqueContent(packets.buildContextPacket({ root: planningRoot,
     role: 'code-review', subject: input.ticket, sourceRevision: head, policy: policy.POLICY, policyHash: policy.POLICY_HASH,
@@ -103,7 +104,7 @@ function retainPlanningInput(f, input, planningRoot = f.root, repo = null, optio
   Object.assign(raw, binding, { ticket_set: packet.role_context.ticket_set,
     evidence_markdown: raw.evidence_markdown || fs.readFileSync(path.join(f.root, '.shipyard-code-review-evidence.md'), 'utf8') });
   const dispatchId = crypto.randomUUID();
-  const normalization = { round: round.round, scope: round.scope, priorFindings, extension, ...slotted,
+  const normalization = { round: round.round, scope: round.scope, priorFindings, extension, ...slotted, ...core.criterionOptions(roleContext),
     readSource: core.createSourceReader({ head, git: (args, maximum) => execFileSync('git', ['-C', f.root, ...args], { encoding: 'utf8', maxBuffer: maximum }) }) };
   const semantic = core.normalizeFinal(raw, options.parts ?? [], normalization);
   const { evidence_markdown: _markdown, host_context: _context, ...result } = semantic;

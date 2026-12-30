@@ -623,4 +623,28 @@ test('code-review reference states the lineage round, the sealed slot, the opera
   assert(!/Integer 1 through 3(?!\d)/.test(reference),'stale round-limit statement: Integer 1 through 3');
 });
 
+test('code-review reference states how to judge a criterion for an input that carries the gate', () => {
+  const core=require(path.join(PLUGIN,'scripts','code-review-core.cjs'));
+  const {productPathspec}=require(path.join(PLUGIN,'scripts','development-artifacts.cjs'));
+  const raw=fs.readFileSync(path.join(PLUGIN,'references/code-review.md'),'utf8');
+  const rows=raw.replace(/\s+/g,' ');
+  for(const row of ['| `criterion_gate` |','| `criteria_at` |','| `code_review_mode` |','| `criteria` |']) assert(rows.includes(row),'missing row: '+row);
+  assert.strictEqual(raw.split('\n## Criterion verdicts\n').length,2,'one criterion section');
+  const rules=raw.split('\n## Criterion verdicts\n')[1].split('\n## ')[0].replace(/\s+/g,' ');
+  for(const text of ['apply only when `role_context` carries `criterion_gate: true`',
+    'return `criteria`','`met`, `not met` or `not verifiable`',
+    'the range from `focused.merge_base` to `focused.head` (`git diff <merge_base>...<head>`)','a delta review included',
+    '`exact_diff` is the fix delta of a later round and is for findings only','stays `met`',
+    'is `not verifiable`, never `not met`, and its `evidence` names that path',
+    'needs a command run or a stand','speaks about one ticket\'s own diff','Plan verification commands stay with the host',
+    'A `not met` carries a complete `fix_ticket` with its `decision`','leave the `fix_ticket` out, never the verdict',
+    'at most '+core.CRITERION_EVIDENCE_BYTES+' bytes','names no pipeline identifier','The host drops any other entry',
+    'At most '+core.CRITERIA_MAX+' listed criteria are judged','answer the first '+core.CRITERIA_MAX+' in listed order',
+    'A criterion never changes `review_completeness`, `limitations` or `unresolved_sources`',
+    'A carried finding that has `criterion` takes no disposition']) assert(rules.includes(text),'missing criterion rule: '+text);
+  const excluded=productPathspec().filter(spec=>spec.startsWith(':(exclude)')).map(spec=>spec.slice(':(exclude)'.length));
+  assert(excluded.length>0);
+  for(const name of excluded) assert(rules.includes('`'+name+'`'),'missing excluded path: '+name);
+});
+
 done();
