@@ -738,6 +738,16 @@ branch's own upstream is insufficient. Refusals name `base`, `base_source` and
 `file:line` findings. The old Bash tool hook no longer infers pushes from command
 text; manual pushes require the native Git hook.
 
+When a parent ticket was squash merged into the epic, publishing its child applies
+only the child's own changes, measured from the sealed base, to the current epic
+tip. Three cases can still be held for a person. Publication is refused when the
+parent branch moved between executor launch and artifact sealing, because the
+sealed base is then not the commit the child was cut from. A publication recovered
+from an earlier owner epoch is refused unless the base it was prepared on is
+unchanged. A child that merged a newer epic commit, or whose parent was
+rewritten after the child was cut, is not repaired from its sealed base and may be
+held on a conflict or refused.
+
 Use `comment-policy.cjs check T-01-01 --worktree PATH --base BASE --head COMMIT`
 for a committed snapshot, or `--working-tree` for a consistent disk snapshot.
 These flags are mutually exclusive. Functional repository annotations can be

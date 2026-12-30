@@ -881,6 +881,18 @@ function reconcilePublication(argv, options) {
   return ticketPublication({ ticket, graphDir, worktree: attempt.worktree, input, options, reconcileOnly: true });
 }
 
+function preparedInParent(step, repo, prepared, head) {
+  if (prepared === head) return true;
+  let held = true;
+  try { step('git', ['cat-file', '-e', head + '^{commit}']); } catch { held = false; }
+  if (!held) {
+    const compared = effectJson(step, ['api', `repos/${repo}/compare/${prepared}...${head}`]);
+    return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === prepared;
+  }
+  try { step('git', ['merge-base', '--is-ancestor', prepared, head]); return true; }
+  catch { return false; }
+}
+
 function verifiedTicketBase(ctx, ticket, knownRow, attempt) {
   const { graphDir, owner, controller, step } = ctx;
   const { readPublished, matchesPublicationHead } = require('./wait-events.cjs');
@@ -941,7 +953,8 @@ function verifiedTicketBase(ctx, ticket, knownRow, attempt) {
   const fromMergedParent = handoff && selected.base === row.epic && handoff.target === row.epic
     && parentProof?.kind === 'open-parent' && parentProof.ticket === row.primary_parent
     && parentProof.number === handoff.parent.number && parentProof.branch === handoff.parent.branch
-    && original.base === handoff.parent.branch && original.oid === handoff.parent.headOid;
+    && original.base === handoff.parent.branch
+    && preparedInParent(step, ctx.repo.slug, original.oid, handoff.parent.headOid);
   if (!unchanged && !fromMergedParent || state[ticket]?.base_oid !== selected.oid
       || exactRemoteRef(step, selected.base) !== selected.oid) {
     fail('BASE_MOVED', 'the current base differs from the prepared base and its verified parent handoff');
@@ -1041,7 +1054,7 @@ function readBoundPublishArtifact(details, current, step, script, bodyFile, evid
     '--expected-base-commit', artifact_base_oid,
     '--boundary-store', boundary_store, '--dispatch-id', dispatch_id, '--artifact', artifact, '--artifact-digest', artifact_digest,
     ...(plan_path ? ['--plan-path', plan_path] : [])];
-  if (current === details.initial_head && artifact_base === details.base) {
+  if (current === details.initial_head && artifact_base === details.base && artifact_base_oid === details.base_oid) {
     const validated = JSON.parse(script('role-artifact', ['validate', ...flags]));
     if (validated.head !== current || validated.manifest?.base_commit !== artifact_base_oid
         || validated.envelope?.blocking_count !== 0 || validated.artifact_digest !== artifact_digest) {
@@ -1075,6 +1088,16 @@ function readBoundPublishArtifact(details, current, step, script, bodyFile, evid
   }
   fs.writeFileSync(bodyFile, read(roleArtifact.PR_BODY_NAME));
   fs.writeFileSync(evidenceFile, read(roleArtifact.EVIDENCE_NAME));
+}
+
+function sealedManifest(worktree, { dispatch_id: dispatchId, artifact_digest: artifactDigest }) {
+  const roleArtifact = require('./role-artifact.cjs');
+  const member = path.join(roleArtifact.ARTIFACT_ARCHIVE_DIR, crypto.createHash('sha256').update(dispatchId).digest('hex'),
+    roleArtifact.MANIFEST_NAME);
+  const pin = roleArtifact.authenticatedArchivePins(worktree).find(entry => entry.path === member);
+  if (!pin) return null;
+  if (pin.sha256 !== artifactDigest) fail('ARTIFACT_IDENTITY_MISMATCH', 'the sealed manifest has another artifact digest');
+  return JSON.parse(fs.readFileSync(path.join(worktree, pin.path)));
 }
 
 function matchingTicketPull(ctx, details, head) {
@@ -1204,11 +1227,19 @@ function legacyPublication({ ticket, graphDir, worktree, input, options, reconci
   }
   const script = (name, args) => step(process.execPath, [path.join(__dirname, `${name}.cjs`), ...args]);
   const gate = ['--worktree', worktree, '--base', base];
-  const runLocalGates = () => {
-    if (!step('git', ['log', '--oneline', `${baseOid}..HEAD`])) fail('PUBLISH_REFUSED', 'the ticket has no commits beyond its base');
-    script('scope-gate', [ticket, '--worktree', worktree, '--base', baseOid, '--graph', graphDir]);
-    script('comment-policy', ['check', ticket, '--worktree', worktree, '--base', baseOid,
+  const runLocalGates = (oid = baseOid) => {
+    if (!step('git', ['log', '--oneline', `${oid}..HEAD`])) fail('PUBLISH_REFUSED', 'the ticket has no commits beyond its base');
+    script('scope-gate', [ticket, '--worktree', worktree, '--base', oid, '--graph', graphDir]);
+    script('comment-policy', ['check', ticket, '--worktree', worktree, '--base', oid,
       '--head', currentHead(), '--project-root', projectRoot, '--json']);
+  };
+  // @contract: a claimless fallback binds its sealed base; one other than the publication base must be under the head.
+  const bindSealedBase = () => {
+    const sealed = fallback ? sealedManifest(worktree, details) : null;
+    if (!sealed || sealed.base_commit === baseOid) return;
+    try { step('git', ['merge-base', '--is-ancestor', sealed.base_commit, details.initial_head]); }
+    catch { fail('ARTIFACT_IDENTITY_MISMATCH', 'the sealed base is not an ancestor of the ticket head'); }
+    Object.assign(details, { artifact_base: sealed.base, artifact_base_oid: sealed.base_commit });
   };
   fs.mkdirSync(dispatchStateDir(options), { recursive: true, mode: 0o700 });
   const outDir = fs.mkdtempSync(path.join(dispatchStateDir(options), `publish-${ticket}-`));
@@ -1216,7 +1247,8 @@ function legacyPublication({ ticket, graphDir, worktree, input, options, reconci
   if (!previous) {
     requireClean(details.initial_head);
     matchingTicketPull(ctx, details, details.initial_head);
-    runLocalGates();
+    bindSealedBase();
+    runLocalGates(details.artifact_base_oid);
     readBoundPublishArtifact(details, details.initial_head, step, script, bodyFile, evidenceFile);
     controller.reserveEffect(owner, { intentId: id, action, head: details.initial_head, base: baseOid, details,
       target: bindEffectTarget({ worktree, ticket, branch, managedWorktree: worktree }) });

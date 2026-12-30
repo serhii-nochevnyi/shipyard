@@ -1449,7 +1449,53 @@ async function main(argv, pending = {}) {
         + 'CI still re-runs — a green is measured against a base.'
       : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
 
-    const merge = await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
+    function parentLanding() {
+      if (owner) {
+        if (!publishDetails.handoff_digest) return null;
+        const handoff = controller.readMergeHandoff(owner, t.primary_parent, undefined, { publication: true });
+        requireFact(handoff && digest(handoff) === publishDetails.handoff_digest, 'the publication repair parent handoff changed');
+        return { head: handoff.parent.headOid, landing: handoff.landingOid };
+      }
+      const board = readBoard(graph)[t.primary_parent];
+      const number = board?.pr_binding?.number || board?.pr
+        || require('./pr-ledger.cjs').readLedger(graph).entries[t.primary_parent]?.number;
+      if (!Number.isSafeInteger(number) || number < 1) return null;
+      const { livePullRequest } = require('./deliver-dispatch.cjs');
+      const pr = livePullRequest((_file, args) => ghProbe(worktree, args), repo.slug, number);
+      if (pr.merged !== true || pr.base.ref !== branchBase || pr.head.ref !== tickets[t.primary_parent]?.branch
+          || pr.head.repo?.full_name?.toLowerCase() !== repo.slug.toLowerCase()) return null;
+      return { head: pr.head.sha, landing: pr.merge_commit_sha };
+    }
+
+    function contains(commit, tip) {
+      if (commit === tip) return true;
+      if (git(['cat-file', '-e', `${tip}^{commit}`], { tolerate: true }).status === 0) return ancestor(commit, tip);
+      const compared = JSON.parse(ghProbe(worktree, ['api', `repos/${repo.slug}/compare/${commit}...${tip}`]));
+      return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === commit;
+    }
+
+    // @contract: a sealed base replaces the merge base only when the landing of the parent it came from is proven.
+    async function applyFromSealedBase() {
+      const sealed = publishDetails?.artifact_base_oid;
+      if (opts.stage !== 'pre-pr-merge' || !OID.test(sealed || '')
+          || ancestor(sealed, expectedBase) || !ancestor(sealed, initial)) return false;
+      const parent = parentLanding();
+      if (!parent || !OID.test(parent.landing || '')
+          || git(['merge-base', '--is-ancestor', parent.landing, expectedBase], { tolerate: true }).status !== 0
+          || !contains(sealed, parent.head)) return false;
+      const shared = git(['merge-base', '--all', initial, expectedBase], { tolerate: true });
+      if (shared.status !== 0 || !shared.out.split('\n').every(commit => ancestor(commit, sealed))) return false;
+      const applied = await mutate(['merge-tree', '--write-tree', `--merge-base=${sealed}`, initial, expectedBase], 'resolve', true);
+      if (applied.status === 1) return false;
+      requireFact(applied.status === 0, `the child changes could not be applied from the sealed base: ${applied.err}`);
+      const commit = (await mutate(['commit-tree', applied.out.split('\n')[0], '-p', initial, '-p', expectedBase,
+        ...(requiresSignature() ? ['-S'] : []), '-m', `Merge ${tracking} into ${branch}`], 'resolve')).out;
+      await mutate(['merge', '--ff-only', '--no-edit', '--no-autostash', commit], 'merge');
+      return true;
+    }
+
+    const sealedApplied = await applyFromSealedBase();
+    const merge = sealedApplied ? { status: 0, out: '' } : await mutate(['merge', '--no-edit', ...(!governed ? [] : ['--no-autostash']),
       ...(guarded && requiresSignature() ? ['--no-ff'] : []), exact ? preMergeBase : baseRef], 'merge', true);
     if (merge.status === 0) {
       const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';

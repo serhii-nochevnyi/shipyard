@@ -41,13 +41,15 @@ process.env.PATH = targetBin + path.delimiter + targetOldPath;
 process.on('exit', () => { process.env.PATH = targetOldPath; fs.rmSync(targetBin, {recursive:true,force:true}); });
 const { suite, test: runTest, done, assert } = require('./assert-harness.cjs');
 const d37Only = process.argv.includes('--code-review-d37-only');
-if (process.argv.slice(2).some(value => value !== '--code-review-d37-only') || process.argv.slice(2).length > 1)
-  throw new Error('Unknown code-review D37 selection');
+const selections = process.argv.slice(2);
+const nameFilter = selections[0]?.startsWith('--name=') ? selections[0].slice('--name='.length) : null;
+if (selections.length > 1 || selections.length && !d37Only && !nameFilter)
+  throw new Error('Unknown test selection');
 let d37Selected = 0;
 function test(name, callback) {
   const selected = name.startsWith('default hold guards phase architecture builders (');
   if (selected) d37Selected++;
-  if (d37Only && !selected) return;
+  if (d37Only && !selected || nameFilter && !name.includes(nameFilter)) return;
   return runTest(name, callback);
 }
 
@@ -3533,6 +3535,369 @@ if (path.basename(process.argv[1]) === 'git') {
     cleanup(f.root, area);
   }
 });
+
+const SQUASHED_REPO = 'acme/demo';
+const SQUASHED_EPIC = 'epic/demo';
+const SQUASHED_BRANCH = 'ticket/T-01-01-demo';
+const SQUASHED_PARENT_BRANCH = 'ticket/T-01-02-parent';
+
+function thingSource({ shared = 'seed', third = 'seed', last = 'seed' } = {}) {
+  return [`const shared = '${shared}';`, 'const first = 1;', 'const second = 2;', `const third = '${third}';`,
+    'const fourth = 4;', 'const fifth = 5;', 'const sixth = 6;', `const last = '${last}';`,
+    'module.exports = { shared, first, second, third, fourth, fifth, sixth, last };', ''].join('\n');
+}
+
+function squashedParentBins(area, { origin, model, effects }) {
+  const bin = path.join(area, 'bin');
+  fs.mkdirSync(bin);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(bin, 'git'), `#!${process.execPath}
+const fs = require('node:fs'), cp = require('node:child_process');
+const args = process.argv.slice(2);
+const op = args.find(arg => ['push', 'fetch', 'ls-remote'].includes(arg));
+if (op) for (let i = args.indexOf(op) + 1; i < args.length; i++) if (args[i] === 'origin') args[i] = ${JSON.stringify(origin)};
+const result = cp.spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+if (args.includes('merge') && (args.includes('--no-edit') || args.includes('--ff-only'))) {
+  fs.appendFileSync(${JSON.stringify(effects)}, 'merge\\n');
+}
+if (op === 'push' && result.status === 0) {
+  const [head, ref] = args.at(-1).split(':');
+  cp.spawnSync(${JSON.stringify(realGit)}, ['update-ref', 'refs/remotes/origin/' + ref.slice(11), head], { stdio: 'inherit' });
+  fs.appendFileSync(${JSON.stringify(effects)}, 'push\\n');
+  if (process.env.SQUASHED_LOST === 'push') process.exit(65);
+}
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const fs = require('node:fs'), cp = require('node:child_process');
+const args = process.argv.slice(2);
+const data = JSON.parse(fs.readFileSync(${JSON.stringify(model)}, 'utf8'));
+const reply = value => process.stdout.write(JSON.stringify(value));
+const flag = name => args[args.indexOf(name) + 1];
+const git = (...rest) => cp.execFileSync(${JSON.stringify(realGit)}, ['-C', ${JSON.stringify(origin)}, ...rest], { encoding: 'utf8' }).trim();
+const record = effect => {
+  fs.writeFileSync(${JSON.stringify(model)}, JSON.stringify(data));
+  fs.appendFileSync(${JSON.stringify(effects)}, effect + '\\n');
+  if (process.env.SQUASHED_LOST === effect) process.exit(65);
+};
+const endpoint = args.find(arg => arg.startsWith('repos/${SQUASHED_REPO}/'))?.slice('repos/${SQUASHED_REPO}/'.length);
+if (args[0] === 'label') {
+  data.labels.push({ name: args[2] });
+  record('label');
+} else if (args[0] === 'pr' && args[1] === 'create') {
+  const ref = name => ({ ref: name, sha: git('rev-parse', 'refs/heads/' + name), repo: { full_name: '${SQUASHED_REPO}' } });
+  data.pulls.push({ number: 77, state: 'open', draft: true, title: flag('--title'), html_url: 'https://github.com/${SQUASHED_REPO}/pull/77',
+    body: fs.readFileSync(flag('--body-file'), 'utf8'), head: ref(flag('--head')), base: ref(flag('--base')) });
+  record('create');
+  process.stdout.write('https://github.com/${SQUASHED_REPO}/pull/77\\n');
+} else if (endpoint === 'pulls') reply(args.includes('--slurp') ? [data.pulls] : data.pulls);
+else if (endpoint === 'labels') reply([data.labels]);
+else if (endpoint?.startsWith('pulls/')) {
+  if (process.env.SQUASHED_UNREADABLE === endpoint) process.exit(1);
+  reply(data.pulls.find(row => endpoint === 'pulls/' + row.number));
+} else if (endpoint?.startsWith('compare/')) {
+  const [from, to] = endpoint.slice('compare/'.length).split('...');
+  const base = git('merge-base', from, to);
+  reply({ status: from === to ? 'identical' : base === from ? 'ahead' : 'diverged', merge_base_commit: { sha: base } });
+} else process.exit(8);
+`, { mode: 0o755 });
+  return bin;
+}
+
+function squashedParentFixture(area, { claim = true, parentLater = false, parentMoved = false, epicLater = false,
+  childOutside = false, childMergedEpic = false, parentPr = {} } = {}) {
+  const child = 'T-01-01', parent = 'T-01-02';
+  const origin = path.join(area, 'origin.git'), root = path.join(area, 'project'), writer = path.join(area, 'writer');
+  const worktree = path.join(area, 'ticket'), stateDir = path.join(area, 'dispatch');
+  git(area, 'init', '--bare', '-q', origin);
+  initRepo(root);
+  writeShipyardManifest(root);
+  const graphDir = path.join(root, '.planning', 'graph');
+  const plan = '.planning/phases/01-demo/01-01-PLAN.md';
+  fs.mkdirSync(path.dirname(path.join(root, plan)), { recursive: true });
+  fs.writeFileSync(path.join(root, plan), PLAN_TEXT);
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'src', 'thing.js'), thingSource());
+  const declared = {
+    [child]: ticketRow({ title: 'Demo ticket', branch: SQUASHED_BRANCH, epic: SQUASHED_EPIC, pr_base: SQUASHED_PARENT_BRANCH,
+      primary_parent: parent, depends_on: [parent] }),
+    [parent]: ticketRow({ title: 'Parent ticket', branch: SQUASHED_PARENT_BRANCH, epic: SQUASHED_EPIC, pr_base: SQUASHED_EPIC,
+      files: ['src/thing.js', 'src/parent.js'] }),
+  };
+  writeJson(path.join(graphDir, 'tickets.json'), { tickets: declared });
+  commitAll(root, 'seed');
+  const seed = git(root, 'rev-parse', 'HEAD');
+  git(root, 'remote', 'add', 'origin', `https://github.com/${SQUASHED_REPO}.git`);
+  git(area, 'clone', '-q', root, writer);
+  git(writer, 'config', 'user.name', 'Parent Writer');
+  git(writer, 'config', 'user.email', 'parent@example.test');
+  git(writer, 'config', 'commit.gpgsign', 'false');
+  const write = (checkout, file, content, message) => {
+    fs.writeFileSync(path.join(checkout, file), content);
+    git(checkout, 'add', file);
+    git(checkout, 'commit', '-qm', message);
+    return git(checkout, 'rev-parse', 'HEAD');
+  };
+  git(writer, 'checkout', '-qb', SQUASHED_PARENT_BRANCH);
+  write(writer, 'src/parent.js', 'module.exports = 1;\n', 'parent module');
+  const cut = write(writer, 'src/thing.js', thingSource({ shared: 'parent', last: 'parent' }), 'parent change');
+  const takeParent = () => git(root, 'fetch', '-q', writer, `+${SQUASHED_PARENT_BRANCH}:${SQUASHED_PARENT_BRANCH}`);
+  takeParent();
+  git(root, 'worktree', 'add', '-qb', SQUASHED_BRANCH, worktree, SQUASHED_PARENT_BRANCH);
+  if (childOutside) write(worktree, 'src/outside.js', 'module.exports = 2;\n', 'file outside the ticket');
+  let initial = write(worktree, 'src/thing.js', thingSource({ shared: 'child', last: 'parent' }), 'ticket change');
+  let newerEpic = null;
+  if (childMergedEpic) {
+    git(writer, 'checkout', '-qb', 'newer', git(writer, 'commit-tree', `${cut}^{tree}`, '-p', seed, '-m', 'parent squash'));
+    newerEpic = write(writer, 'src/thing.js', thingSource({ shared: 'parent', third: 'epic', last: 'parent' }), 'newer epic change');
+    git(root, 'fetch', '-q', writer, 'newer');
+    assert.notEqual(spawnSync('git', ['-C', worktree, 'merge', '--no-edit', newerEpic]).status, 0);
+    initial = write(worktree, 'src/thing.js', thingSource({ shared: 'child', third: 'epic', last: 'parent' }), 'merge the newer epic');
+    git(writer, 'checkout', '-q', SQUASHED_PARENT_BRANCH);
+  }
+  const later =() => write(writer, 'src/thing.js', thingSource({ shared: 'parent', third: 'later', last: 'parent' }), 'later parent change');
+  if (parentMoved) {
+    later();
+    takeParent();
+  }
+
+  const { bindEpic, bindEffectTarget, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const runStore = require(path.join(scripts, 'run-store.cjs'));
+  const { createDispatchBoundary, createDurableRecorder } = require(path.join(scripts, 'dispatch-boundary.cjs'));
+  const roleArtifact = require(path.join(scripts, 'role-artifact.cjs'));
+  const recorder = createDurableRecorder(path.join(area, 'receipts'));
+  const boundary = createDispatchBoundary({ recorder, adapters: { claude: {
+    launch(resolution) {
+      const launch_id = 'squashed-parent-launch';
+      const verified = { boundary: 'adr-014.dispatch-boundary', status: 'verified', launch_id,
+        dispatch_id: resolution.dispatch_id, policy_hash: resolution.policy_hash };
+      return { receipt_type: 'adr-014.application', runtime: 'claude', role: 'executor', launch_id,
+        dispatch_id: resolution.dispatch_id, policy_hash: resolution.policy_hash, requested_model: resolution.requested_model,
+        requested_effort: resolution.requested_effort, applied_model: resolution.model, applied_effort: resolution.effort,
+        observed_model: resolution.model, observed_effort: resolution.effort, compliance: 'verified', compliance_proof: verified };
+    },
+  } } });
+  const { receipt } = boundary.dispatch({ runtime: 'claude', role: 'executor', signals: {} }, { ticket: child, worktree });
+  fs.writeFileSync(path.join(worktree, roleArtifact.PR_BODY_NAME), `Ticket: ${child}\n\nPublish the child of a squashed parent.\n`);
+  fs.writeFileSync(path.join(worktree, roleArtifact.EVIDENCE_NAME), 'Verification evidence\n');
+  const artifact = roleArtifact.seal({ ticket: child, role: 'executor', worktreePath: worktree, base: SQUASHED_PARENT_BRANCH,
+    recorder, dispatchId: receipt.dispatch_id, result: { status: 'committed', id: child, summary: 'Complete', blocking_count: 0 } });
+
+  const finalHead = parentLater ? later() : git(writer, 'rev-parse', SQUASHED_PARENT_BRANCH);
+  if (parentLater === 'fetched') git(root, 'fetch', '-q', writer, SQUASHED_PARENT_BRANCH);
+  const head = parentPr.headSha === 'seed' ? seed : finalHead;
+  const landing = newerEpic ? git(writer, 'rev-parse', `${newerEpic}^`)
+    : git(writer, 'commit-tree', `${finalHead}^{tree}`, '-p', seed, '-m', 'parent squash');
+  git(writer, 'checkout', '-qb', 'landed', newerEpic || landing);
+  const tip = epicLater ? write(writer, 'src/thing.js', thingSource({ shared: 'epic', last: 'parent' }), 'later epic change')
+    : newerEpic ? write(writer, 'src/thing.js', thingSource({ shared: 'parent', last: 'parent' }), 'revert the newer epic change')
+      : landing;
+  git(writer, 'push', '-q', origin, `${seed}:refs/heads/main`, `${tip}:refs/heads/${SQUASHED_EPIC}`, `${finalHead}:refs/pull/30/head`);
+  git(root, 'fetch', '-q', origin, `+refs/heads/${SQUASHED_EPIC}:refs/remotes/origin/${SQUASHED_EPIC}`);
+  git(root, 'update-ref', `refs/heads/${SQUASHED_EPIC}`, tip);
+  git(root, 'branch', '-qD', SQUASHED_PARENT_BRANCH);
+
+  const controller = createRunController({ leaseTtlMs: 120000 });
+  const claimId = 'successor-' + crypto.randomUUID();
+  let binding = null;
+  if (claim) {
+    const owner = controller.beginEpic(bindEpic({ graphDir, phase: 1 }));
+    binding = owner.binding;
+    const launch = 'dd-' + crypto.randomUUID();
+    const pid = 2147483647;
+    const output = path.join(stateDir, launch, 'result.jsonl');
+    writeJson(path.join(stateDir, launch, 'record.json'), { dispatch_id: launch, role: 'executor', ticket: child,
+      attempt: claimId, pid, graph_dir: graphDir, boundary_store: recorder.storeDir, result: output });
+    fs.writeFileSync(output, JSON.stringify({ ...artifact, id: child, status: 'committed', dispatch_id: receipt.dispatch_id,
+      boundary_store: recorder.storeDir }) + '\n');
+    const handoff = {
+      status: 'verified', outcome: 'external', repository: SQUASHED_REPO, epic: SQUASHED_EPIC, intentId: 'original-merge',
+      parent: { ticket: parent, number: 30, branch: SQUASHED_PARENT_BRANCH, headOid: head },
+      landingOid: landing, target: SQUASHED_EPIC, targetOid: tip, targetRef: 'refs/remotes/origin/' + SQUASHED_EPIC,
+      children: { [child]: { status: 'absent' } }, childBases: { [child]: SQUASHED_EPIC },
+    };
+    const predecessor = controller.reserveEffect(binding, { intentId: claimId, action: 'create',
+      target: bindEffectTarget({ worktree, branch: SQUASHED_BRANCH, ticket: child, managedWorktree: worktree }), base: cut });
+    assert.equal(controller.linkEffect(binding, claimId).granted, true);
+    controller.updateEpic(binding, checkpoint => {
+      checkpoint.handoff[parent] = handoff;
+      checkpoint.recovery.admission = { attempts: { [claimId]: {
+        kind: 'successor', attempt: claimId, status: 'native', epoch: binding.epoch, worktree, repository: 'github:' + SQUASHED_REPO,
+        checkout: { root, common: binding.repository, slug: SQUASHED_REPO },
+        ticket: child, branch: 'refs/heads/' + SQUASHED_BRANCH, head: cut, dispatch_id: launch, detached_pid: pid,
+        dispatched: 'linked', fingerprint: predecessor.claim.fingerprint,
+        plan: crypto.createHash('sha256').update(fs.readFileSync(path.join(root, plan))).digest('hex'),
+        base: { base: SQUASHED_PARENT_BRANCH, ref: 'refs/remotes/origin/' + SQUASHED_PARENT_BRANCH, oid: cut,
+          handoff_digest: null, inherited: {},
+          proof: { kind: 'open-parent', ticket: parent, number: 30, branch: SQUASHED_PARENT_BRANCH } },
+      } } };
+    });
+  }
+  publishEpicFixture(root, graphDir, declared, {
+    [parent]: { status: 'merged', branch: SQUASHED_PARENT_BRANCH, matched_by: 'head', ready: true, base: SQUASHED_EPIC, base_oid: tip,
+      pr: 30, pr_branch: SQUASHED_PARENT_BRANCH, head_sha: head, merged_into: SQUASHED_EPIC, merge_sha: landing,
+      pr_binding: { number: 30, branch: SQUASHED_PARENT_BRANCH, ticket: parent, repo: SQUASHED_REPO } },
+    [child]: { status: 'pending', branch: SQUASHED_BRANCH, matched_by: null, ready: true, base: SQUASHED_EPIC, base_oid: tip },
+  }, runStore.createGraphRunStore(graphDir));
+
+  const model = path.join(area, 'remote.json'), effects = path.join(area, 'effects.log');
+  const repoRef = (ref, sha) => ({ ref, sha, repo: { full_name: SQUASHED_REPO } });
+  writeJson(model, { labels: [], pulls: [{ number: 30, state: 'closed', draft: false, merged: true, merge_commit_sha: landing,
+    title: `${parent}: Parent ticket`, body: `Ticket: ${parent}`, html_url: `https://github.com/${SQUASHED_REPO}/pull/30`,
+    head: repoRef(SQUASHED_PARENT_BRANCH, head), base: repoRef(SQUASHED_EPIC, landing),
+    ...(parentPr.merged === false && { merged: false, merge_commit_sha: null }) }] });
+  const bin = squashedParentBins(area, { origin, model, effects });
+  const preload = path.join(area, 'preload.cjs');
+  fs.writeFileSync(preload, `
+    require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(area)} });
+    const script = require('node:path').basename(process.argv[1] || '');
+    if (['publish-gate.cjs', 'install-shipyard-git-hook.cjs'].includes(script)) process.exit(0);
+    if (script === 'reviewers.cjs') process.exit(9);
+  `);
+  const launcher = `require(${JSON.stringify(path.join(scripts, 'deliver-dispatch.cjs'))})
+    .main(process.argv.slice(2), process.stdout, { stateDir: process.argv[1] }).catch(error => {
+      console.error(error.message); process.exitCode = 1;
+    });`;
+  const argv = ['publish', child, '--graph-dir', graphDir, ...(claim ? ['--claim', claimId] : []),
+    '--boundary-store', recorder.storeDir, '--dispatch-id', receipt.dispatch_id,
+    '--artifact', artifact.artifact_ref, '--artifact-digest', artifact.artifact_digest];
+  const intent = claim ? 'publish-' + claimId : 'legacy-publish-' + require(path.join(scripts, 'run-controller.cjs')).digest(child);
+  return {
+    root, worktree, origin, graphDir, seed, cut, initial, head, landing, tip, argv, child,
+    publish(env = {}, args = argv) {
+      const ambient = Object.entries(process.env).filter(([key]) => !/^GIT_CONFIG_(COUNT|PARAMETERS|KEY_|VALUE_)/.test(key));
+      return spawnSync(process.execPath, ['-e', launcher, stateDir, ...args], { cwd: worktree, encoding: 'utf8', timeout: 90000,
+        env: { ...Object.fromEntries(ambient), PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload,
+          SHIPYARD_EPIC_BINDING: binding ? JSON.stringify(binding) : '', ...env } });
+    },
+    effects: () => fs.existsSync(effects) ? fs.readFileSync(effects, 'utf8').trim().split('\n') : [],
+    pulls: () => JSON.parse(fs.readFileSync(model, 'utf8')).pulls,
+    claimed: () => controller.readEffect(binding || bindEpic({ graphDir, phase: 1, membership: [child] }), intent).claim,
+  };
+}
+
+function squashedParentTest(name, options, body) {
+  epicDispatchTest(name, async () => {
+    const area = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'squashed-parent-')));
+    const originalUserInfo = os.userInfo;
+    os.userInfo = () => ({ homedir: area });
+    try { await body(squashedParentFixture(area, options)); }    finally {
+      os.userInfo = originalUserInfo;
+      cleanup(area);
+    }
+  });
+}
+
+function assertSquashedPublication(f, result, source) {
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).pr, 77);
+  const published = git(f.worktree, 'rev-parse', 'HEAD');
+  assert.deepEqual(git(f.worktree, 'rev-list', '--parents', '-n', '1', published).split(' ').slice(1), [f.initial, f.tip]);
+  assert.equal(git(f.worktree, 'show', `${published}:src/thing.js`), source.trim());
+  assert.equal(git(f.worktree, 'show', `${published}:src/parent.js`), 'module.exports = 1;');
+  assert.equal(git(f.origin, 'rev-parse', `refs/heads/${SQUASHED_BRANCH}`), published);
+  const opened = f.pulls().filter(pr => pr.number !== 30);
+  assert.deepEqual(opened.map(pr => [pr.draft, pr.base.ref, pr.head.sha]), [[true, SQUASHED_EPIC, published]]);
+  assert.deepEqual(f.effects(), ['merge', 'label', 'push', 'create']);
+}
+
+function assertNoPublication(f) {
+  assert.ok(!f.effects().includes('push') && !f.effects().includes('create'), f.effects().join());
+  assert.deepEqual(f.pulls().map(pr => pr.number), [30]);
+}
+
+function assertRefusedBeforeClaim(f, result, pattern) {
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.match(result.stderr, pattern);
+  assert.ok(!f.claimed(), 'nothing may be claimed');
+  assert.deepEqual(f.effects(), []);
+  assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.initial);
+  assertNoPublication(f);
+}
+
+function assertConflictLeft(f, result) {
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.match(result.stderr, /REAL conflict/);
+  assert.equal(git(f.worktree, 'rev-parse', 'MERGE_HEAD'), f.tip);
+  assert.equal(git(f.worktree, 'diff', '--name-only', '--diff-filter=U'), 'src/thing.js');
+  assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.initial);
+  assertNoPublication(f);
+}
+
+squashedParentTest('squashed-parent: a child that changed its parent line publishes onto the squashed epic', {}, f => {
+  assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', last: 'parent' }));
+});
+
+for (const parentLater of [true, 'fetched']) {
+  squashedParentTest(`squashed-parent: claim publication keeps a later parent commit, ${parentLater === true ? 'read by compare' : 'held locally'}`,
+    { parentLater }, f => {
+      const present = spawnSync('git', ['-C', f.root, 'cat-file', '-e', f.head]).status === 0;
+      assert.equal(present, parentLater === 'fetched');
+      assert.notEqual(f.head, f.cut);
+      assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', third: 'later', last: 'parent' }));
+    });
+}
+
+squashedParentTest('squashed-parent: no-claim publication reapplies the child changes on the squashed epic', { claim: false }, f => {
+  assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', last: 'parent' }));
+});
+
+squashedParentTest('squashed-parent: a child that merged a newer epic commit keeps the ordinary merge and a later epic revert',
+  { childMergedEpic: true }, f => {
+    assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', last: 'parent' }));
+  });
+
+for (const lost of ['push', 'create']) {
+  squashedParentTest(`squashed-parent: a publication that lost its ${lost} answer resumes without a second merge push or pull request`,
+    {}, f => {
+      assert.notEqual(f.publish({ SQUASHED_LOST: lost }).status, 0);
+      assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', last: 'parent' }));
+    });
+}
+
+squashedParentTest('squashed-parent-refusal: an epic change to the same line after the landing is left for a person',
+  { epicLater: true }, f => assertConflictLeft(f, f.publish()));
+
+for (const [label, parentPr] of [['is not merged', { merged: false }], ['head lacks the sealed base', { headSha: 'seed' }]]) {
+  squashedParentTest(`squashed-parent-refusal: no claim keeps the ordinary merge when the parent pull request ${label}`,
+    { claim: false, parentPr }, f => assertConflictLeft(f, f.publish()));
+}
+
+squashedParentTest('squashed-parent-refusal: claim publication holds a prepared base the parent head does not contain',
+  { parentPr: { headSha: 'seed' } }, f => assertRefusedBeforeClaim(f, f.publish(), /current base differs from the prepared base/));
+
+squashedParentTest('squashed-parent-refusal: an unreadable parent pull request stops the repair', { claim: false }, f => {
+  const result = f.publish({ SQUASHED_UNREADABLE: 'pulls/30' });
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.match(result.stderr, /GitHub evidence unavailable/);
+  assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.initial);
+  assert.deepEqual(f.effects(), []);
+  assertNoPublication(f);
+});
+
+for (const [claim, refusal] of [[false, /sealed base is not an ancestor/], [true, /artifact is not the bound original/]]) {
+  squashedParentTest(`squashed-parent-refusal: ${claim ? 'claim' : 'no-claim'} refuses a sealed base outside the ticket head before a claim`,
+    { claim, parentMoved: true }, f => assertRefusedBeforeClaim(f, f.publish(), refusal));
+}
+
+for (const claim of [true, false]) {
+  const path_ = claim ? 'claim' : 'no-claim';
+  squashedParentTest(`squashed-parent-refusal: ${path_} refuses another digest and a changed archive before a claim`, { claim }, f => {
+    const other = [...f.argv.slice(0, -1), 'a'.repeat(64)];
+    assertRefusedBeforeClaim(f, f.publish({}, other),
+      claim ? /does not bind this artifact and receipt/ : /sealed manifest has another artifact digest/);
+    const { ARTIFACT_ARCHIVE_DIR, PR_BODY_NAME } = require(path.join(scripts, 'role-artifact.cjs'));
+    const family = fs.readdirSync(path.join(f.worktree, ARTIFACT_ARCHIVE_DIR));
+    assert.equal(family.length, 1);
+    const body = path.join(f.worktree, ARTIFACT_ARCHIVE_DIR, family[0], PR_BODY_NAME);
+    fs.chmodSync(body, 0o600);
+    fs.appendFileSync(body, 'changed\n');
+    assertRefusedBeforeClaim(f, f.publish(), /archive/i);
+  });
+
+  squashedParentTest(`squashed-parent-refusal: ${path_} refuses a file outside the ticket scope before a claim`,
+    { claim, childOutside: true }, f => assertRefusedBeforeClaim(f, f.publish(), /src\/outside\.js/));
+}
 
 assert.equal(d37Selected, 2, 'exact dispatch D37 registration');
 test('a held red ticket refuses a pr-sentinel launch', async () => {
