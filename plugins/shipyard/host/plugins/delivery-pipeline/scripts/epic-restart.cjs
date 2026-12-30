@@ -808,7 +808,10 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
     return attempt?.kind === 'guard' && Object.values(attempt.native_dispatch?.mutations || {})
       .some(step => step.state === 'starting');
   };
-  outstanding.sort(([, left], [, right]) => Number(retainedGuard(left)) - Number(retainedGuard(right)));
+  // @invariant: A duty is settled before its guard is judged unsubmitted.
+  const rank = effect => retainedGuard(effect) ? 2 : Number(admitted[effect.intent_id]?.kind === 'guard');
+  outstanding.sort(([, left], [, right]) => rank(left) - rank(right));
+  const settled = new Set();
   for (const [key, effect] of outstanding) {
     const localStatus = before.checkpoint.intents[key]?.status;
     const splitCleanup = effect.operation.action === 'cleanup' && (localStatus === 'linked'
@@ -837,18 +840,27 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
       }
       continue;
     }
-    if (pair.claim?.status === 'linked' && pair.claim.epoch !== null
+    const neverDispatched = pair.claim && (effect.operation.action === 'base-repair'
+      ? !before.checkpoint.recovery.base_repairs?.[effect.intent_id]?.result
+      : attempt?.kind === 'duty' && attempt.status === 'registered' && !attempt.native_dispatch && !ciPreflight);
+    const supplied = neverDispatched && observedReceipt(evidence.effects, effect.intent_id, pair);
+    const settlement = neverDispatched && !supplied
+      ? await require('./base-merge.cjs').settleUnpublishedRepair({ graphDir, id: effect.intent_id, unable: true, observe: true,
+        env: { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(reference) } })
+      : null;
+    if (!supplied && !settlement?.observation && pair.claim?.status === 'linked' && pair.claim.epoch !== null
         && effect.operation.action === 'base-repair' && effect.operation.details.parent) continue;
     const claim = pair.claim || pair.local;
     const unsubmitted = !pair.claim && pair.local?.status === 'prepared'
       || attempt?.kind === 'guard' && attempt.status === 'registered' && !attempt.dispatched
         && pair.claim?.status === 'linked' && digest(pair.local) === digest(pair.claim)
-        && !Object.values(before.claims).some(child => child.status !== 'settled' && child.operation.details.parent === effect.intent_id);
+        && !Object.values(before.claims).some(child => child.status !== 'settled' && !settled.has(child.intent_id)
+          && child.operation.details.parent === effect.intent_id);
     const handoff = handoffs.effects.get(effect.intent_id);
     const verifiedHandoff = handoff && pair.claim?.status === 'linked' && effect.operation.action === handoff.action
       && effect.operation.head === handoff.head && effect.operation.base === handoff.base
       && effect.resources.some(entry => entry.kind === 'pr' && entry.value === handoff.pr);
-    let receipt;
+    let receipt = settlement?.observation;
     if (claim?.operation.action === 'review-rerequest' && !Object.hasOwn(claim.operation.details, 'duty')) {
       if (!pair.claim && pair.local?.status === 'prepared') {
         continuations[effect.intent_id] = { stage: 'unlinked', receipt: digest(pair.local) };
@@ -938,6 +950,7 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
     observedSettlements.set(digest(pair), receipt);
     try { controller.settleEffect(claim.epoch === null ? scope : reference, effect.intent_id); }
     finally { observedSettlements.delete(digest(pair)); }
+    settled.add(effect.intent_id);
   }
   for (const attempt of Object.values(before.checkpoint.recovery.admission?.attempts || {})) {
     if (attempt.status === 'invalid') continue;
@@ -977,7 +990,8 @@ async function reconcileEffects({ controller, scope, id, reference, repositories
   }
   for (const effect of Object.values(before.claims)) {
     const { ticket, parent, worktree, base } = effect.operation.details;
-    if (effect.status !== 'linked' || effect.epoch === null || effect.operation.action !== 'base-repair' || !parent) continue;
+    if (effect.status !== 'linked' || effect.epoch === null || effect.operation.action !== 'base-repair' || !parent
+        || settled.has(effect.intent_id)) continue;
     const verified = controller.readMergeHandoff(reference, parent, ticket, { publication: true });
     if (!verified || verified.children[ticket]?.status !== 'verified' || verified.target !== base) {
       hold('RESTART_REPAIR', 'the interrupted cascade has no confirmed parent and child', [ticket]);

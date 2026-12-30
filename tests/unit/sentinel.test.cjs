@@ -50,10 +50,10 @@ function run(root, args, opts = {}) {
     // below builds one; the cases that must stay hermetic pass the deny-all.
     env: { ...process.env, ...(opts.env || {}) },
   });
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  return { pid: r.pid, status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
-const checks = (failing = 0, pending = 0, total = 3) => ({ total, failing, pending, none_reported: total === 0 });
+const checks =(failing = 0, pending = 0, total = 3) => ({ total, failing, pending, none_reported: total === 0 });
 const conform = { 'arch-review': 'conform', 'drift-check': 'fresh', checks: 'green' };
 const green = {
   status: 'pr-open', pr: 9, draft: false, checks: checks(), gate: conform,
@@ -2563,6 +2563,7 @@ function handoffRemote() {
     const pr = remote.prs[number];
     answer({ number, state: pr.state.toUpperCase(), headRefName: pr.head.ref, headRefOid: pr.head.sha,
       baseRefName: pr.base.ref, baseRefOid: pr.base.sha, mergeStateStatus: 'CLEAN',
+      ...(remote.realGit ? { isCrossRepository: false } : {}),
       ...(remote.rerequest ? { reviewDecision: 'APPROVED' } : {}) });
   } else if (operation === 'pr merge') {
     remote.calls.push(args);
@@ -3028,6 +3029,139 @@ process.exit(result.status ?? 1);
   const journal = fs.readFileSync(path.join(f.graphDir, 'delivery-log.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
   assert.strictEqual(journal.filter(row => row.event === 'review_rerequest').length, 0);
   assert.strictEqual(journal.filter(row => row.event === 'base_merge' && row.ticket === handoffChild).length, 1);
+});
+
+test('a later base repair without --duty runs under the retained duty of a Sentinel run that is gone', () => {
+  const f = handoffFixture({ childCount: 0 });
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sentinel-retained-')));
+  roots.push(temp);
+  const origin = path.join(temp, 'origin.git'), writer = path.join(temp, 'writer'), worktree = path.join(temp, 'ticket');
+  gitIn(temp, ['init', '--bare', '-q', origin]);
+  gitIn(origin, ['config', 'receive.autogc', 'false']);
+  gitIn(temp, ['init', '-qb', 'main', writer]);
+  for (const dir of [writer, f.root]) {
+    gitIn(dir, ['config', 'user.name', 'Retained Test']);
+    gitIn(dir, ['config', 'user.email', 'retained@example.test']);
+    gitIn(dir, ['config', 'commit.gpgsign', 'false']);
+  }
+  const commit = (branch, from, file) => {
+    gitIn(writer, ['switch', '-qc', branch, from]);
+    writeIn(writer, file, file + '\n');
+    gitIn(writer, ['add', file]);
+    gitIn(writer, ['commit', '-qm', file]);
+    return gitIn(writer, ['rev-parse', 'HEAD']);
+  };
+  writeIn(writer, 'seed.txt', 'seed\n');
+  gitIn(writer, ['add', 'seed.txt']);
+  gitIn(writer, ['commit', '-qm', 'seed']);
+  const seed = gitIn(writer, ['rev-parse', 'HEAD']);
+  const head = commit(f.branch, seed, 'parent.txt');
+  const base = commit(handoffEpic, seed, 'new-base.txt');
+  gitIn(writer, ['push', '-q', origin, 'main', f.branch, handoffEpic]);
+  gitIn(f.root, ['fetch', '-q', '--no-tags', origin, `refs/heads/${f.branch}:refs/heads/${f.branch}`,
+    'refs/heads/main:refs/remotes/origin/main']);
+  gitIn(f.root, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  gitIn(f.root, ['update-ref', 'refs/heads/main', seed]);
+  gitIn(f.root, ['reset', '-q', '--hard', 'main']);
+  gitIn(f.root, ['worktree', 'add', '-q', worktree, f.branch]);
+  gitIn(f.root, ['update-ref', 'refs/remotes/origin/' + handoffEpic, seed]);
+
+  const scripts = path.dirname(SENTINEL);
+  const binding = JSON.parse(f.flags[3]);
+  const scoped = fn => {
+    const original = os.userInfo;
+    os.userInfo = () => ({ homedir: f.root });
+    try { return fn(); } finally { os.userInfo = original; }
+  };
+  const { bindEpic, createRunController } = require(path.join(scripts, 'run-controller.cjs'));
+  const epicRecord = () => scoped(() => createRunController().readEpic(bindEpic({ graphDir: f.graphDir, phase: 55 })));
+
+  f.tickets[handoffParent].files = ['parent.txt'];
+  Object.assign(f.state[handoffParent], { head_sha: head, base: handoffEpic, pr_base: handoffEpic, merge_scope: 'stacked',
+    repo_resolution: { executable: true, repository_root: f.root } });
+  writeIn(f.root, '.planning/graph/tickets.json', JSON.stringify({ tickets: f.tickets }));
+  scoped(() => {
+    const admission = require(path.join(scripts, 'epic-admission.cjs'));
+    const wait = require(path.join(scripts, 'wait-events.cjs'));
+    const { createGraphRunStore } = require(path.join(scripts, 'run-store.cjs'));
+    const { dependencyDigest } = require(path.join(scripts, 'front.cjs'));
+    const { projectPhaseDependencies } = require(path.join(scripts, 'phase-dependencies.cjs'));
+    const config = require(path.join(scripts, 'pipeline-config.cjs')).loadConfig(f.root).config;
+    const store = createGraphRunStore(f.graphDir);
+    const tickets = projectPhaseDependencies(f.tickets,
+      new Set(Object.values(store.read().epics).filter(epic => epic.mode === 'active'))).tickets;
+    f.state[handoffParent].dependency_digest = dependencyDigest(tickets[handoffParent]);
+    const observation = { tickets: Object.fromEntries(Object.entries(f.state).map(([id, row]) =>
+      [id, { status: row.status, pr: row.pr, head: row.head_sha }])),
+    scheduling: { maxConcurrentAgents: config.max_concurrent_agents, admission_policy: admission.policyFingerprint(config) } };
+    observation.admission = wait.candidateRevisions(null, admission.candidateDigests({
+      graphDir: f.graphDir, tickets, state: f.state, observation, ids: [handoffParent] }));
+    const board = JSON.stringify(f.state), front = JSON.stringify({ actionable: {}, waiting: {} });
+    const now = new Date().toISOString();
+    const previous = store.readPublicationHead();
+    writeIn(f.root, '.planning/graph/delivery-state.json', board);
+    writeIn(f.root, '.planning/graph/delivery-front.json', front);
+    writeIn(f.root, '.planning/graph/delivery-state-meta.json', JSON.stringify({ schema_version: wait.SCHEMA_VERSION,
+      generation: 2, observation_generation: 2, generated_at: now, observed_at: now,
+      observation_projection: observation, binding: { schema_version: wait.SCHEMA_VERSION, observation_generation: 2,
+        state_digest: wait.digest(board), front_digest: wait.digest(front), observation_digest: wait.digest(observation) } }));
+    assert.strictEqual(store.compareAndSetPublicationHead(previous, wait.publicationHead(f.graphDir)), true);
+  });
+  f.change(remote => {
+    remote.realGit = true;
+    remote.targetHead = base;
+    Object.assign(remote.prs[9], { title: handoffParent + ': Repair', body: 'Ticket: ' + handoffParent,
+      html_url: `https://github.com/${handoffRepo}/pull/9`, draft: false });
+    remote.prs[9].head.sha = head;
+    remote.prs[9].base.sha = base;
+  });
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(f.root, 'bin', 'git'), `#!${process.execPath}
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const operation = args.find(arg => ['fetch', 'push', 'ls-remote'].includes(arg));
+if (operation) for (let i = args.indexOf(operation) + 1; i < args.length; i++) {
+  if (['origin', 'https://github.com/${handoffRepo}.git'].includes(args[i])) args[i] = ${JSON.stringify(origin)};
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+if (operation === 'push' && result.status === 0) {
+  const remote = JSON.parse(fs.readFileSync(process.env.HANDOFF_REMOTE, 'utf8'));
+  remote.prs[9].head.sha = args.at(-1).split(':')[0];
+  fs.writeFileSync(process.env.HANDOFF_REMOTE, JSON.stringify(remote));
+}
+process.exit(result.status ?? 1);
+`, { mode: 0o755 });
+  Object.assign(f.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  const repair = () => f.invoke(['act', handoffParent, '--action', 'base-merge']);
+
+  const refused = repair();
+  assert.notStrictEqual(refused.status, 0, refused.stdout);
+  assert.match(refused.stderr, /repair requires the exact durable duty/);
+  assert.strictEqual(epicRecord().checkpoint.recovery.sentinel_actions, undefined);
+
+  const item = JSON.parse(f.invoke(['duty']).stdout).items.find(row => row.ticket === handoffParent);
+  assert.ok(!['base-merge', 'ci-fix'].includes(item.action), item.action);
+  const { duty } = scoped(() => require(path.join(scripts, 'epic-admission.cjs')).guardAdmit(
+    { graphDir: f.graphDir, ticket: handoffParent, action: 'finalize' },
+    { env: { ...process.env, ...f.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) },
+      observePr: () => ({ number: 9, state: 'OPEN', headRefName: f.branch, headRefOid: head,
+        baseRefName: handoffEpic, baseRefOid: base, isCrossRepository: false }) }));
+  const gone = spawnSync(process.execPath, ['-e', '']).pid;
+  scoped(() => {
+    const controller = createRunController();
+    controller.updateEpic(controller.attachEpic(f.graphDir, binding), checkpoint => {
+      checkpoint.recovery.sentinel_actions = { [duty]: { pid: gone, epoch: binding.epoch } };
+    });
+  });
+
+  const reused = repair();
+  assert.strictEqual(reused.status, 0, reused.stderr);
+  const { recovery } = epicRecord().checkpoint;
+  assert.deepStrictEqual(recovery.sentinel_actions[duty], { pid: reused.pid, epoch: binding.epoch });
+  assert.strictEqual(recovery.base_repairs[duty].push_started, true);
+  assert.deepStrictEqual(Object.values(recovery.admission.attempts).map(entry => entry.attempt), [duty]);
+  assert.strictEqual(gitIn(origin, ['merge-base', f.branch, base]), base);
 });
 
 for (const r of roots) {

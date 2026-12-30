@@ -2663,3 +2663,265 @@ test('coordinator runs three fresh Jira stages and a setup revocation never reac
     spawn() { nativeEffects++; } }), { code: 'TRACKER_REQUIRED' });
   assert.equal(nativeEffects, 0);
 });
+
+async function strandedRepair(t) {
+  const f = fixture(t);
+  const ticket = 'T-55-02';
+  const repo = 'fixture/disposable';
+  const { branch, epic } = f.rows[ticket];
+  const origin = path.join(f.area, 'origin.git');
+  const worktree = path.join(f.area, 'repair');
+  const store = path.join(f.area, 'capacity');
+  const git = (directory, ...args) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8' }).trim();
+  const commit = (directory, content) => {
+    fs.writeFileSync(path.join(directory, 'owned.txt'), content);
+    git(directory, 'add', 'owned.txt');
+    git(directory, 'commit', '-qm', content.trim());
+    return git(directory, 'rev-parse', 'HEAD');
+  };
+  const base = f.git('rev-parse', 'HEAD');
+  f.git('worktree', 'add', '-qb', branch, worktree, base);
+  const head = commit(worktree, 'ticket\n');
+  f.git('checkout', '-qb', epic, base);
+  const tip = commit(f.root, 'epic\n');
+  f.git('checkout', '-q', 'main');
+  f.git('push', '-q', 'origin', branch, epic);
+
+  const wrapper = path.join(f.area, 'git-bin');
+  const down = path.join(f.area, 'origin-down');
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(wrapper);
+  fs.writeFileSync(path.join(wrapper, 'git'), `#!/bin/sh
+for arg; do
+  shift
+  if [ "$listing" = 1 ] && [ "$arg" = origin ]; then arg='${origin}'; fi
+  if [ "$arg" = ls-remote ]; then listing=1; [ -e '${down}' ] && exit 1; fi
+  set -- "$@" "$arg"
+done
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+  const search = process.env.PATH;
+  process.env.PATH = wrapper + path.delimiter + search;
+  t.after(() => { process.env.PATH = search; });
+  f.git('remote', 'set-url', 'origin', 'git@github.com:' + repo + '.git');
+  f.git('config', 'protocol.allow', 'never');
+  f.git('config', 'protocol.file.allow', 'always');
+
+  const remoteRepo = { full_name: repo };
+  const pr = { number: 32, state: 'open', draft: false, title: ticket + ': Repair', body: 'Ticket: ' + ticket,
+    html_url: `https://github.com/${repo}/pull/32`,
+    head: { ref: branch, sha: head, repo: remoteRepo }, base: { ref: epic, sha: tip, repo: remoteRepo } };
+  const remote = startRetargetFixture(f, [pr]);
+  const statuses = { [ticket]: { status: 'pr-open', matched_by: 'head', branch, pr: pr.number, draft: false,
+    head_sha: head, base: epic, base_oid: tip, pr_base: epic, pr_base_sha: tip, merge_state: 'CLEAN',
+    checks: { total: 1, failing: 1, pending: 0 }, pr_binding: { ticket, repo, branch, number: pr.number } } };
+  f.admission = { oid: tip };
+  const controllerPath = path.resolve(__dirname, scripts, 'run-controller.cjs');
+  const predecessor = spawn(process.execPath, ['-e', `
+    const { bindEpic, createRunController } = require(${JSON.stringify(controllerPath)});
+    const { binding } = createRunController().beginEpic(bindEpic({ graphDir: process.argv[1], phase: 55 }));
+    console.log(JSON.stringify(binding));
+    setInterval(() => {}, 1000);
+  `, f.graph], { cwd: f.root, env: remote.env, stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(predecessor, 'exit');
+  t.after(() => { if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill('SIGKILL'); });
+  const [bound] = await Promise.race([once(predecessor.stdout, 'data'), exited]);
+  const binding = JSON.parse(bound);
+  publishFixture(f, statuses);
+
+  const node = (code, input, owner = binding) => spawnSync(process.execPath, ['-e', code, JSON.stringify(input)],
+    { cwd: f.root, encoding: 'utf8', timeout: 30000, env: { ...remote.env, SHIPYARD_EPIC_BINDING: JSON.stringify(owner),
+      SHIPYARD_CAPACITY_PROVIDER: 'openai', SHIPYARD_CAPACITY_ACCOUNT_SCOPE: 'fixture', SHIPYARD_CAPACITY_STORE: store } });
+  const live = { number: pr.number, state: 'OPEN', headRefName: branch, headRefOid: head, baseRefName: epic,
+    baseRefOid: tip, isCrossRepository: false };
+  const admissionPath = require.resolve(scripts + 'epic-admission.cjs');
+  const attempt = (call, input, owner) => node(`
+    const [input, live] = JSON.parse(process.argv[1]);
+    const admission = require(${JSON.stringify(admissionPath)});
+    process.stdout.write(JSON.stringify(admission.${call}(input, { observePr: () => live })));
+  `, [{ graphDir: f.graph, ticket, ...input }, live], owner);
+  const admit = (call, input, owner) => {
+    const done = attempt(call, input, owner);
+    assert.equal(done.status, 0, done.stderr);
+    return JSON.parse(done.stdout);
+  };
+  const cascadeClaim = () => {
+    const id = 'base-repair-' + digest([ticket, head, tip]);
+    const done = node(`
+      const [worktree, id, head, tip, details, related] = JSON.parse(process.argv[1]);
+      const { bindEffectTarget, createRunController } = require(${JSON.stringify(controllerPath)});
+      const { repositoryAndRoot } = require(${JSON.stringify(admissionPath)});
+      const controller = createRunController();
+      const owner = controller.attachEpic(details.graph, process.env.SHIPYARD_EPIC_BINDING, { publication: true });
+      const { common } = repositoryAndRoot(worktree);
+      delete details.graph;
+      controller.reserveEffect(owner, { intentId: id, action: 'base-repair', head, base: tip,
+        target: bindEffectTarget({ worktree, ticket: details.ticket, branch: details.branch,
+          canonicalBranch: details.branch, pr: details.pr, managedWorktree: worktree, relatedBranches: [related] }),
+        details: { ...details, common, worktree } });
+      controller.linkEffect(owner, id);
+    `, [worktree, id, head, tip, { graph: f.graph, ticket, repo, branch, pr: pr.number, base: epic, parent: 'T-55-03' }, epic]);
+    assert.equal(done.status, 0, done.stderr);
+    return id;
+  };
+  const claimOf = id => Object.values(createRepositoryEffectStore().read().intents).find(claim => claim.intent_id === id);
+  const update = change => {
+    const controller = createRunController();
+    controller.updateEpic(controller.attachEpic(f.graph, JSON.stringify(binding), { publication: true }), change);
+  };
+  const recordRunner = (duty, pid) => update(checkpoint => {
+    checkpoint.recovery.sentinel_actions = { [duty]: { pid, epoch: binding.epoch } };
+  });
+  const startMerge = () => {
+    const merged = spawnSync('git', ['-C', worktree, 'merge', '--no-edit', tip], { encoding: 'utf8' });
+    assert.notEqual(merged.status, 0, merged.stdout);
+    fs.writeFileSync(path.join(worktree, 'owned.txt'), 'resolved edit\n');
+  };
+  const workspace = () => ({
+    head: git(worktree, 'rev-parse', 'HEAD'),
+    merging: fs.existsSync(git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD')),
+    owned: fs.readFileSync(path.join(worktree, 'owned.txt'), 'utf8'),
+    unpublished: f.git('for-each-ref', '--format=%(refname)', 'refs/shipyard/unpublished'),
+  });
+  async function restartAfterLoss(extra = {}) {
+    predecessor.kill('SIGKILL');
+    await exited;
+    const restart = createRestart({ graphDir: f.graph, phase: 55, fixtureIO: { step(script, args) {
+      if (script === 'base-merge.cjs') return { stages: ['pre-pr-merge', 'pre-pr-reconcile'] };
+      if (script === 'state-sync.cjs') return publishFixture(f, statuses);
+      if (script === 'git') return true;
+      assert.equal(script, 'gh');
+      return JSON.parse(execFileSync('gh', args, { cwd: f.root, env: remote.env, encoding: 'utf8' }));
+    } } });
+    const proof = approval(restart.status().identity, Date.now());
+    const drained = restart.request('resume', proof);
+    const evidence = () => {
+      const observed = inventory(f, drained, proof, extra);
+      observed.repositories[0].worktrees = [f.root, worktree];
+      return observed;
+    };
+    return { restart, evidence, result: await restart.reconcile(evidence()) };
+  }
+  return { ...f, ticket, branch, epic, origin, down, worktree, store, head, tip, statuses, binding, attempt, admit,
+    cascadeClaim, claimOf, update, recordRunner, startMerge, workspace, restartAfterLoss };
+}
+
+const exitedProcess = () => spawnSync(process.execPath, ['-e', '']).pid;
+const disposition = (f, id) => [f.claimOf(id).status, f.claimOf(id).settlement?.disposition ?? null];
+
+test('nothing-published: admission of another action releases an abandoned duty with nothing to keep',
+  { timeout: 60000 }, async t => {
+    const f = await strandedRepair(t);
+    const first = f.admit('guardAdmit', { action: 'ci-fix' });
+    f.recordRunner(first.duty, exitedProcess());
+    const before = f.workspace();
+    const second = f.admit('guardAdmit', { action: 'review-fix' });
+    assert.notEqual(second.duty, first.duty);
+    assert.deepEqual(disposition(f, first.duty), ['settled', 'not_applied']);
+    assert.deepEqual(f.workspace(), before);
+  });
+
+test('nothing-published: admission keeps a duty with no process record, a live process or a merge in progress',
+  { timeout: 60000 }, async t => {
+    const f = await strandedRepair(t);
+    const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
+    const refused = () => {
+      const before = f.workspace();
+      const done = f.attempt('guardAdmit', { action: 'review-fix' });
+      assert.notEqual(done.status, 0, done.stdout);
+      assert.match(done.stderr, /the repository target is already reserved/);
+      assert.deepEqual(disposition(f, duty), ['linked', null]);
+      assert.deepEqual(f.workspace(), before);
+    };
+    refused();
+    f.recordRunner(duty, process.pid);
+    refused();
+    f.startMerge();
+    f.recordRunner(duty, exitedProcess());
+    refused();
+    assert.equal(f.workspace().merging, true);
+  });
+
+test('nothing-published: restart settles a duty that a lost coordinator never dispatched', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
+  const { restart, evidence, result } = await f.restartAfterLoss();
+  assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+  assert.deepEqual(disposition(f, duty), ['settled', 'not_applied']);
+  const completed = restart.complete(evidence());
+  assert.equal(completed.mode, 'active');
+  publishFixture(f, f.statuses);
+  const next = f.admit('guardAdmit', { action: 'ci-fix' }, completed.binding);
+  assert.notEqual(next.duty, duty);
+  const reserved = id => f.claimOf(id).resources.filter(item => ['pr', 'worktree'].includes(item.kind));
+  assert.deepEqual(reserved(next.duty), reserved(duty));
+});
+
+for (const merging of [false, true]) {
+  test(`nothing-published: restart settles a cascade repair with no recorded result${merging ? ' and a merge in progress' : ''}`,
+    { timeout: 60000 }, async t => {
+      const f = await strandedRepair(t);
+      const id = f.cascadeClaim();
+      if (merging) f.startMerge();
+      const { restart, evidence, result } = await f.restartAfterLoss();
+      assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+      assert.deepEqual(disposition(f, id), ['settled', 'not_applied']);
+      const kept = merging ? 'refs/shipyard/unpublished/' + id : '';
+      assert.deepEqual(f.workspace(), { head: f.head, merging: false, owned: 'ticket\n', unpublished: kept });
+      assert.equal(f.claimOf(id).settlement.evidence.unpublished, kept || null);
+      if (merging) assert.equal(f.git('show', kept + ':owned.txt'), 'resolved edit');
+      assert.equal(restart.complete(evidence()).mode, 'active');
+    });
+}
+
+test('nothing-published: an operator receipt settles a cascade repair and nothing is moved aside', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const id = f.cascadeClaim();
+  f.startMerge();
+  const before = f.workspace();
+  const controller = createRunController();
+  const owner = controller.attachEpic(f.graph, JSON.stringify(f.binding), { publication: true });
+  const receipt = { digest: digest(controller.readEffect(owner, id)), reference: 'operator inspection',
+    disposition: 'not_applied' };
+  const { result } = await f.restartAfterLoss({ effects: { [id]: receipt } });
+  assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+  assert.equal(f.claimOf(id).settlement.evidence.reference, 'operator inspection');
+  assert.deepEqual(f.workspace(), before);
+});
+
+for (const [subject, disturb] of [
+  ['a moved origin head', f => f.git('push', '-qf', f.origin, `${f.tip}:refs/heads/${f.branch}`)],
+  ['a started push', (f, duty) => f.update(checkpoint => { checkpoint.recovery.base_repairs = { [duty]: { push_started: true } }; })],
+  ['an unreadable origin', f => fs.writeFileSync(f.down, '')],
+]) {
+  test(`nothing-published: restart settles nothing with ${subject}`, { timeout: 60000 }, async t => {
+    const f = await strandedRepair(t);
+    const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
+    disturb(f, duty);
+    const before = f.workspace();
+    const { result } = await f.restartAfterLoss();
+    assert.equal(result.restart.holds[0]?.code, 'RESTART_EFFECT', JSON.stringify(result.restart.holds));
+    assert.equal(result.restart.holds[0].message, 'the existing claim has no proven disposition');
+    assert.deepEqual(disposition(f, duty), ['linked', null]);
+    assert.deepEqual(f.workspace(), before);
+  });
+}
+
+test('nothing-published: restart holds while the recorded Sentinel process is alive', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const { duty } = f.admit('guardAdmit', { action: 'ci-fix' });
+  f.recordRunner(duty, process.pid);
+  const { result } = await f.restartAfterLoss();
+  assert.equal(result.restart.holds[0]?.code, 'RESTART_QUIESCENCE', JSON.stringify(result.restart.holds));
+  assert.deepEqual(disposition(f, duty), ['linked', null]);
+});
+
+test('nothing-published: restart settles a duty before its never-dispatched guard', { timeout: 60000 }, async t => {
+  const f = await strandedRepair(t);
+  const { guard } = f.admit('guardAttempt', { runtime: 'codex' });
+  const { duty } = f.admit('guardAdmit', { action: 'ci-fix', guard });
+  const { result } = await f.restartAfterLoss({ capacity: { openai: { account: 'fixture', store: f.store } } });
+  assert.equal(result.restart.stage, 'publishing', JSON.stringify(result.restart.holds));
+  assert.deepEqual(disposition(f, duty), ['settled', 'not_applied']);
+  assert.deepEqual(disposition(f, guard), ['settled', 'not_applied']);
+});

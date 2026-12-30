@@ -2492,10 +2492,15 @@ async function act(id, action) {
     const parent = tickets[id].primary_parent;
     const handoff = owner && parent && controller.readMergeHandoff(owner, parent, id, { publication: upgradedLegacy });
     let duty = valueFlag('duty');
-    if (owner && !duty && !handoff) {
-      if (action !== 'base-merge' || !['base-merge', 'ci-fix'].includes(item?.action)) throw new Error('repair requires the exact durable duty');
-      const bucket = ['fix', 'finalize', 'merge'].find(name => epicView.front.actionable[name].includes(id));
-      duty = admit({ fix: 'ci-fix', finalize: 'finalize', merge: 'merge' }[bucket]).duty;
+    if (owner && (duty || !handoff)) {
+      ({ duty } = await repair.claimRepairDuty({ graphDir: GRAPH_DIR, ticket: id, action, duty, guard, env: remoteContext.env }, () => {
+        if (action !== 'base-merge' || !['base-merge', 'ci-fix'].includes(item?.action)) throw new Error('repair requires the exact durable duty');
+        const bucket = ['fix', 'finalize', 'merge'].find(name => epicView.front.actionable[name].includes(id));
+        return admit({ fix: 'ci-fix', finalize: 'finalize', merge: 'merge' }[bucket]);
+      }));
+      controller.updateEpic(owner, checkpoint => {
+        checkpoint.recovery.sentinel_actions = { ...checkpoint.recovery.sentinel_actions, [duty]: { pid: process.pid, epoch: owner.epoch } };
+      });
     }
     if (!owner && !['base-merge', 'ci-fix'].includes(item?.action) && action === 'base-merge') {
       throw new Error('the current legacy PR does not require base repair');
