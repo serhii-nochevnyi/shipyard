@@ -144,6 +144,33 @@ function bindingOf(ctx) {
     repository, repo, branch: match.branch, pr, head: live.headRefOid, base: live.baseRefOid });
 }
 
+const criterionFindingOf = (verdict, entry) => verdict.findings.find(finding => finding.criterion?.ticket === entry.ticket
+  && finding.criterion.index === entry.index);
+
+function criterionGaps({ criteria_gaps: gaps }) {
+  return { unanswered: gaps ? gaps.missing.length : 0, above: gaps ? Math.max(0, gaps.listed - core.CRITERIA_MAX) : 0 };
+}
+
+// @invariant: a blocking criterion finding means hold mode judged the verdict, so its other unmet entries are held.
+function criteriaLeftOpen(verdict) {
+  const unheld = verdict.findings.some(finding => finding.criterion && finding.blocking) ? []
+    : (verdict.criteria || []).filter(entry => entry.verdict === 'not met' && !criterionFindingOf(verdict, entry));
+  if (!verdict.criteria_gaps && !unheld.length) return null;
+  const { unanswered, above } = criterionGaps(verdict);
+  return { unanswered: unanswered + above, unheld: unheld.length };
+}
+
+function criteriaSummary(verdict, locate) {
+  const judged = value => verdict.criteria.filter(entry => entry.verdict === value);
+  const unmet = judged('not met'), live = judged('not verifiable'), { unanswered, above } = criterionGaps(verdict);
+  return { unmet: unmet.length, live_check: live.length, unanswered, above_maximum: above,
+    unmet_criteria: unmet.map(entry => {
+      const finding = criterionFindingOf(verdict, entry), locator = finding && locate(finding);
+      return { ticket: entry.ticket, index: entry.index, line_text: entry.line_text, ...(locator ? { disagreement: locator } : {}) };
+    }),
+    live_check_criteria: live.map(({ ticket, index, line_text, evidence }) => ({ ticket, index, line_text, evidence })) };
+}
+
 function status(input, options = {}) {
   const ctx = context(input, options);
   const { worktree, repository, mode, repo, live, pr, graph, match } = ctx;
@@ -184,7 +211,13 @@ function status(input, options = {}) {
   const finalVerdict = current && current.slot !== null;
   const counted = current && current.subject === binding.subject && countable.some(entry => entry.artifact_ref === current.artifact_ref
     && entry.head === current.head && entry.base_commit === current.base_commit);
-  if (finalVerdict && current.review_completeness === 'complete' && counted) {
+  const leftOpen = verdict => mode.mode === 'hold' ? criteriaLeftOpen(verdict) : null;
+  const addCriteria = verdict => {
+    if (!verdict?.criteria) return;
+    const readSource = core.createSourceReader({ git: args => git(worktree, args), head: verdict.head });
+    result.criteria = criteriaSummary(verdict, finding => originalLocator(finding, verdict, countable, ctx, readSource));
+  };
+  if (finalVerdict && current.review_completeness === 'complete' && counted && !leftOpen(current)) {
     Object.assign(result, { state: 'current', round: current.slot, slot: current.slot, scope: current.scope, verdict: current.verdict,
       blocking_count: current.blocking_count, warning_count: current.findings.filter(finding => finding.severity === 'WARNING').length,
       review_completeness: current.review_completeness, reuse: true,
@@ -192,18 +225,25 @@ function status(input, options = {}) {
       disagreement_suppressed: current.disagreement_suppressed, partitions_not_reviewed: current.partitions_not_reviewed,
       artifact_ref: current.artifact_ref, extension: current.extension ?? null, reason: current.verdict === 'pass' ? 'the complete verdict is current'
         : `the current verdict is ${current.verdict} with ${current.blocking_count} BLOCKERs` });
+    addCriteria(current);
     details.set(result, { mode, current, ctx, prior: countable, history });
     return Object.freeze(result);
   }
   const portionCurrent = current && current.slot === null;
   const incomplete = portionCurrent ? null : current || prior.filter(entry => entry.head === live.headRefOid
     && !countable.includes(entry)).at(-1);
+  const sealedAtHead = portionCurrent ? null : current
+    || prior.filter(entry => entry.head === live.headRefOid && entry.base_commit === live.baseRefOid).at(-1);
+  const open = sealedAtHead ? leftOpen(sealedAtHead) : null;
+  addCriteria(open ? sealedAtHead : incomplete);
   Object.assign(result, { state: next.state === 'limit' ? 'limit' : 'owed', round: next.slot, slot: next.slot,
     limit_reason: next.state === 'limit' ? next.reason : null, scope: next.scope || null,
     retry: !!incomplete, review_completeness: incomplete?.review_completeness || null,
     partitions_not_reviewed: incomplete?.partitions_not_reviewed ?? 0, reason: next.state === 'limit'
       ? refusal('limit', core.limitMessage(next), mode, { canExtend: ['spent', 'no-record', 'no-delta'].includes(next.reason) && extensionGrantable(history, live, next.limit), phase: match.phase, pr })
       : portionCurrent ? 'the current verdict is a portion review; a final review is owed'
+      : open ? `the sealed review leaves criteria open: ${open.unanswered} with no verdict, ${open.unheld} not met and not held;`
+        + ' run deliver-dispatch.cjs build code-review first'
       : `${incomplete ? (incomplete.review_completeness !== 'complete' ? 'the sealed review is incomplete'
         : 'the sealed delta has no complete full-scope lineage') + '; ' : ''}run deliver-dispatch.cjs build code-review first` });
   details.set(result, { mode, current, ctx, prior: countable, history });
@@ -296,13 +336,18 @@ function statusDescription(current) {
   };
   if (current.state === 'limit') return { state: 'pending',
     description: 'code review limit reached: no further review will run for this head' };
-  if (current.state === 'owed' && current.retry) return { state: 'pending',
-    description: `code review incomplete: ${count(current.partitions_not_reviewed)} partitions not reviewed` };
+  const unmet = () => current.criteria ? `, ${count(current.criteria.unmet)} unmet criteria` : '';
+  if (current.state === 'owed' && current.retry) {
+    const unanswered = current.criteria ? current.criteria.unanswered + current.criteria.above_maximum : 0;
+    return { state: 'pending', description: current.partitions_not_reviewed === 0 && unanswered
+      ? `code review incomplete: ${count(unanswered)} listed criteria with no verdict`
+      : `code review incomplete: ${count(current.partitions_not_reviewed)} partitions not reviewed` };
+  }
   if (current.state === 'current' && current.verdict === 'pass' && current.review_completeness === 'complete'
       && current.blocking_count === 0) return { state: 'success',
-    description: shown(`code review: no blocking issues, ${count(current.warning_count)} notes`) };
+    description: shown(`code review: no blocking issues, ${count(current.warning_count)} notes${unmet()}`) };
   if (current.state === 'current' && current.verdict === 'needs-fix') return { state: 'pending',
-    description: shown(`code review: ${count(current.blocking_count)} blocking issues, ${count(current.warning_count)} notes`) };
+    description: shown(`code review: ${count(current.blocking_count)} blocking issues, ${count(current.warning_count)} notes${unmet()}`) };
   throw new Error('publication requires a sealed verdict for the exact head or the limit state');
 }
 
@@ -349,6 +394,48 @@ function originalLocator(finding, sealed, prior, ctx, readSource) {
   return null;
 }
 
+const CRITERION_LINE_MAX = 300;
+const FINDINGS_ROOM = 30000;
+const quotedLine = value => JSON.stringify(clip(String(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+  .replace(/\s+/g, ' ').trim(), CRITERION_LINE_MAX));
+
+// @security: criterion text is posted only as one quoted line in a code block, screened on its own where hygiene applies.
+function criterionSections(sealed, { hidden, locate, room }) {
+  if (!sealed.criteria) return '';
+  const hygiene = require('./pr-hygiene.cjs');
+  const shown = (value, neutral) => {
+    const text = quotedLine(value);
+    return hidden && hygiene.internalLeakViolations('comment', text).length ? neutral : text;
+  };
+  const block = (title, lines) => `${title}\n\n${lines.map(line => `    ${line}\n`).join('')}\n`;
+  const line = entry => `line: ${shown(entry.line_text, '(criterion text withheld)')}`;
+  const evidence = entry => `evidence: ${shown(entry.evidence, '(evidence withheld)')}`;
+  const judged = value => sealed.criteria.filter(entry => entry.verdict === value);
+  const sections = [
+    ['Unmet criteria', judged('not met').map((entry, index) => {
+      const finding = criterionFindingOf(sealed, entry), locator = !hidden && finding && locate(finding);
+      return block(`Unmet criterion ${index + 1}${finding?.suppressed ? ' (recorded disagreement; not blocking)' : ''}`,
+        [line(entry), evidence(entry), ...(locator ? ['Recorded disagreement values (path, line_text, occurrence):',
+          JSON.stringify(locator)] : [])]);
+    })],
+    ['Criteria that need a live check', judged('not verifiable').map((entry, index) =>
+      block(`Live-check criterion ${index + 1}`, [line(entry), evidence(entry)]))],
+    ['Criteria with no verdict', (sealed.criteria_gaps?.missing || []).map((entry, index) =>
+      block(`Unanswered criterion ${index + 1}`, [line(entry)]))],
+  ];
+  let text = '';
+  for (const [title, blocks] of sections) {
+    if (!blocks.length) continue;
+    text += `${title}: ${blocks.length}\n\n`;
+    let included = 0;
+    while (included < blocks.length && text.length + blocks[included].length <= room) text += blocks[included++];
+    if (included < blocks.length) text += `and ${blocks.length - included} more not shown.\n\n`;
+  }
+  const { above } = criterionGaps(sealed);
+  if (above) text += `${above} listed criteria are above the maximum of ${core.CRITERIA_MAX} and were not judged.\n\n`;
+  return text;
+}
+
 function findingsComment(current, sealed, prior, ctx) {
   const readSource = core.createSourceReader({ git: args => git(ctx.worktree, args), head: sealed.head });
   const header = `<!-- code-review -->\nCode review — round ${sealed.round}, scope ${sealed.scope}\n`
@@ -362,7 +449,7 @@ function findingsComment(current, sealed, prior, ctx) {
     + `citations_unresolved: ${sealed.citations_unresolved}\n`
     + (stop ? `\n${exits}\n` : '')
     + (current.mode === 'report' ? '\nReport mode is on for the whole project and nothing is held; set delivery_pipeline.code_review back to "hold" when this PR merges.\n' : '');
-  const blocks = sealed.findings.map(finding => {
+  const blocks = sealed.findings.filter(finding => !finding.criterion).map(finding => {
     let text = `${finding.severity} [${finding.rule}] ${finding.path || '(unresolved path)'}:${finding.line || '?'}`
       + (finding.suppressed ? ' (recorded disagreement; not blocking)' : '') + '\n'
       + `${finding.summary}\n`;
@@ -377,7 +464,10 @@ function findingsComment(current, sealed, prior, ctx) {
     }
     return text + '\n';
   });
-  let body = header, included = 0;
+  const findingsRoom = Math.min(FINDINGS_ROOM, blocks.reduce((size, block) => size + block.length, 0));
+  let body = header + criterionSections(sealed, { hidden: require('./pr-hygiene.cjs').applies({ root: ctx.worktree }),
+    locate: finding => originalLocator(finding, sealed, prior, ctx, readSource),
+    room: 60000 - header.length - footer.length - findingsRoom - 512 }), included = 0;
   for (const block of blocks) {
     if (body.length + block.length + footer.length + 64 > 60000) break;
     body += block; included++;

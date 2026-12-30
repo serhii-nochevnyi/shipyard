@@ -1483,3 +1483,204 @@ test('D35 publication requires the completed original normalized answer', () => 
     assert.equal(flow.publish(f.input(), f.options).status.ok, true);
   } finally { f.cleanup(); }
 });
+
+const { planAcceptanceCriteria } = require(path.join(scripts, 'frontmatter.cjs'));
+const { classify } = require(path.join(scripts, 'phase-repair.cjs'));
+const artifactFixtures = require('../fixtures/code-review/artifact-fixture.cjs');
+const answered = (index, verdict = 'met', evidence = 'source.js holds it') => ({ ticket: 'T-52-01', index, verdict, evidence });
+const notMet = (index, evidence) => ({ ...answered(index, 'not met', evidence),
+  fix_ticket: { title: 'Meet criterion ' + index, scope: 'Make the criterion hold', files: ['source.js'], depends_on: [],
+    decision: { touches: [], changes: 'none' } } });
+const numbered = count => Array.from({ length: count }, (_, index) => `Behavior number ${index + 1} holds`);
+const setMode = (f, mode) => fs.writeFileSync(path.join(f.root, '.planning/config.json'),
+  JSON.stringify({ git: { base_branch: 'main' }, delivery_pipeline: { code_review: mode } }));
+const exempt = f => {
+  fs.mkdirSync(path.join(f.root, 'plugins/delivery-pipeline/.claude-plugin'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'plugins/delivery-pipeline/.claude-plugin/plugin.json'),
+    JSON.stringify({ name: 'shipyard' }));
+  fs.mkdirSync(path.join(f.root, '.git/info'), { recursive: true });
+  fs.appendFileSync(path.join(f.root, '.git/info/exclude'), 'plugins/\n');
+  assert.equal(hygiene.applies({ root: f.root }), false);
+};
+
+function sealCriteria(f, texts, criteria, { mode = 'report', complete = true, round = 1, prior = null, priorFindings = [] } = {}) {
+  const plan = f.graph.tickets['T-52-01'].plan;
+  const content = '# Plan\n\n## Acceptance criteria\n\n' + texts.map(text => '- ' + text).join('\n') + '\n';
+  fs.mkdirSync(path.dirname(path.join(f.root, plan)), { recursive: true });
+  fs.writeFileSync(path.join(f.root, plan), content);
+  fs.writeFileSync(path.join(f.root, 'round.txt'), String(round));
+  f.git(['add', 'round.txt']); f.git(['commit', '--quiet', '-m', 'round ' + round]);
+  f.writeGraph();
+  const binding = target.phaseBinding({ graph: f.graph, state: f.state, phase: 52,
+    repository: target.repositoryIdentity(f.root), branch: f.branch, pr: 52, head: f.live().headRefOid, base: f.base });
+  const answer = { ...raw(complete), criteria };
+  const request = f.rawInput(binding, round, prior, { ...raw(complete), criteria: [] });
+  artifactFixtures.setOriginalReview(request, answer, typeof priorFindings === 'function' ? priorFindings() : priorFindings);
+  return artifact.sealJudgment(artifactFixtures.retainPlanningInput(f, request, f.root, null, { criterionGate: true,
+    reviewMode: mode, planAcceptance: [{ id: 'T-52-01', path: plan, acceptance: planAcceptanceCriteria(content),
+      criteria_at: core.criterionAnchors(content) }] }));
+}
+
+function criteriaRun(texts, criteria, options, run) {
+  const f = fixture(null, options.mode || 'report');
+  try { sealCriteria(f, texts, criteria, options); run(f); } finally { f.cleanup(); }
+}
+const occurrences = (body, value) => body.split(value).length - 1;
+const openReason = (unanswered, unheld) => new RegExp(`^the sealed review leaves criteria open: ${unanswered} with no verdict, `
+  + `${unheld} not met and not held; run deliver-dispatch\\.cjs build code-review first$`);
+
+test('criteria: one unmet criterion is listed once, counted in the description and held in hold mode', () => {
+  criteriaRun(['Retries are guarded', 'Errors are reported'], [notMet(1, 'no retry guard'), answered(2)], { mode: 'hold' }, f => {
+    const published = flow.publish(f.input(), f.options);
+    assert.equal(published.status.description, 'code review: 1 blocking issues, 0 notes, 1 unmet criteria');
+    const body = f.comments[0].body;
+    assert.match(body, /Unmet criteria: 1/);
+    assert.equal(occurrences(body, 'Retries are guarded'), 1);
+    assert.equal(occurrences(body, 'no retry guard'), 1);
+    assert.doesNotMatch(body, /criterion-not-met|Errors are reported|T-52|PLAN\.md/);
+    assert.equal(flow.evaluateGate(f.input(), f.options).ok, false);
+    assert.equal(flow.status(f.input(), f.options).state, 'current');
+  });
+});
+
+for (const [name, texts, criteria, listed, description] of [
+  ['unmet', ['Retries are guarded'], [notMet(1, 'no retry guard')], /Unmet criteria: 1[\s\S]*Retries are guarded/, /1 unmet criteria$/],
+  ['unanswered', ['Retries are guarded', 'Errors are reported'], [answered(1)],
+    /Criteria with no verdict: 1[\s\S]*Errors are reported/, /0 unmet criteria$/],
+  ['above maximum', numbered(401), numbered(400).map((_, index) => answered(index + 1)),
+    /1 listed criteria are above the maximum of 400 and were not judged\./, /0 unmet criteria$/],
+]) {
+  test('criteria: report mode passes the gate and publishes the ' + name + ' criterion', () => {
+    criteriaRun(texts, criteria, {}, f => {
+      const gate = flow.evaluateGate(f.input(), f.options), current = flow.status(f.input(), f.options);
+      assert.equal(gate.ok, true); assert.equal(current.verdict, 'pass'); assert.equal(current.blocking_count, 0);
+      const published = flow.publish(f.input(), f.options);
+      assert.match(published.status.description, description);
+      assert.match(f.comments[0].body, listed);
+    });
+  });
+}
+
+test('criteria: a report-mode verdict with criteria left open is owed again in hold mode', () => {
+  for (const [texts, criteria, unanswered, unheld] of [
+    [['Retries are guarded', 'Errors are reported'], [answered(1)], 1, 0],
+    [['Retries are guarded'], [notMet(1, 'no retry guard')], 0, 1],
+  ]) criteriaRun(texts, criteria, {}, f => {
+    setMode(f, 'hold');
+    const gate = flow.evaluateGate(f.input(), f.options);
+    assert.equal(gate.ok, false); assert.equal(gate.state, 'owed');
+    assert.match(gate.reason, openReason(unanswered, unheld));
+  });
+});
+
+test('criteria: hold mode owes a sealed incomplete verdict and names the unanswered count', () => {
+  for (const [texts, criteria] of [
+    [['Retries are guarded', 'Errors are reported'], [answered(1)]],
+    [numbered(401), numbered(400).map((_, index) => answered(index + 1))],
+  ]) criteriaRun(texts, criteria, { mode: 'hold', complete: false }, f => {
+    const gate = flow.evaluateGate(f.input(), f.options);
+    assert.equal(gate.ok, false); assert.equal(gate.state, 'owed');
+    assert.match(gate.reason, openReason(1, 0));
+    const published = flow.publish(f.input(), f.options);
+    assert.equal(published.status.description, 'code review incomplete: 1 listed criteria with no verdict');
+  });
+});
+
+test('criteria: more unmet criteria than the finding bound stay held by the sealed verdict', () => {
+  const texts = numbered(130);
+  criteriaRun(texts, texts.map((_, index) => notMet(index + 1, 'not implemented')), { mode: 'hold' }, f => {
+    const result = flow.status(f.input(), f.options);
+    assert.equal(result.state, 'current'); assert.equal(result.criteria.unmet, 130);
+    assert.equal(flow.evaluateGate(f.input(), f.options).ok, false);
+  });
+});
+
+test('criteria: a disputed unmet criterion is marked as not blocking and stays current', () => {
+  criteriaRun(['Retries are guarded'], [notMet(1, 'no retry guard')], { mode: 'hold' }, f => {
+    const first = f.lookup(), plan = f.graph.tickets['T-52-01'].plan;
+    const locator = flow.status(f.input(), f.options).criteria.unmet_criteria[0].disagreement;
+    assert.deepEqual(locator, { path: plan, line_text: '- Retries are guarded', occurrence: 1 });
+    const file = JSON.stringify({ schema: 'shipyard.code-review-disagreements.v1',
+      entries: [{ ...locator, reason: 'Accepted behavior', recorded_by: 'operator' }] });
+    fs.writeFileSync(path.join(f.root, '.planning/phases', f.phase, 'code-review-disagreements.json'), file);
+    const carried = () => {
+      const head = f.git(['rev-parse', 'HEAD']);
+      const readSource = core.createSourceReader({ head, git: args => f.git(args) + '\n' });
+      const deltaDiff = f.git(['diff', '--unified=50', first.head, head, '--', 'round.txt']);
+      const disagreements = core.parseDisagreements(file,
+        { priorFindings: core.carryPriorFindings({ priorFindings: first.findings, deltaDiff, readSource }) });
+      assert.deepEqual(Object.values(disagreements).map(entry => entry.reason), ['Accepted behavior']);
+      return core.carryPriorFindings({ priorFindings: first.findings, deltaDiff, disagreements, readSource });
+    };
+    sealCriteria(f, ['Retries are guarded'], [notMet(1, 'no retry guard')],
+      { mode: 'hold', round: 2, prior: first.head, priorFindings: carried });
+    const result = flow.status(f.input(), f.options);
+    assert.equal(result.state, 'current', result.reason);
+    assert.equal(flow.evaluateGate(f.input(), f.options).ok, true);
+    flow.publish(f.input(), f.options);
+    assert.match(f.comments[0].body, /Unmet criterion 1 \(recorded disagreement; not blocking\)/);
+  });
+});
+
+test('criteria: a live-check criterion is listed with its evidence and holds nothing', () => {
+  criteriaRun(['The deployed hook fires'], [answered(1, 'not verifiable', 'secrets.env is excluded')], { mode: 'hold' }, f => {
+    assert.equal(flow.evaluateGate(f.input(), f.options).ok, true);
+    const result = flow.status(f.input(), f.options);
+    assert.deepEqual(result.criteria, { unmet: 0, live_check: 1, unanswered: 0, above_maximum: 0, unmet_criteria: [],
+      live_check_criteria: [{ ticket: 'T-52-01', index: 1, line_text: '- The deployed hook fires',
+        evidence: 'secrets.env is excluded' }] });
+    flow.publish(f.input(), f.options);
+    assert.match(f.comments[0].body,
+      /Criteria that need a live check: 1[\s\S]*The deployed hook fires[\s\S]*secrets\.env is excluded/);
+  });
+});
+
+test('criteria: hygiene screens each line and evidence on its own; an exempt repository keeps them', () => {
+  const texts = ['T-12-34 is closed', 'Phase 7 output is stable', 'Retries are guarded'];
+  const criteria = [notMet(1, 'no retry guard'), notMet(2, 'see .planning/phases/x/PLAN.md'), notMet(3, 'ticket/abc lacks it')];
+  criteriaRun(texts, criteria, {}, f => {
+    assert.equal(flow.publish(f.input(), f.options).comment.ok, true);
+    const body = f.comments[0].body;
+    assert.deepEqual(hygiene.internalLeakViolations('comment', body), []);
+    assert.equal(occurrences(body, '(criterion text withheld)'), 2);
+    assert.equal(occurrences(body, '(evidence withheld)'), 2);
+    assert.match(body, /no retry guard/); assert.match(body, /Retries are guarded/);
+    assert.equal(flow.status(f.input(), f.options).criteria.unmet_criteria[0].line_text, '- T-12-34 is closed');
+    exempt(f);
+    flow.publish(f.input(), f.options);
+    const open = f.comments[0].body;
+    assert.match(open, /T-12-34 is closed/); assert.match(open, /ticket\/abc lacks it/);
+    assert.doesNotMatch(open, /withheld/);
+  });
+});
+
+test('criteria: an exempt repository keeps the disagreement locator of an unmet criterion', () => {
+  criteriaRun(['Retries are guarded'], [notMet(1, 'no retry guard')], { mode: 'hold' }, f => {
+    exempt(f);
+    flow.publish(f.input(), f.options);
+    const locator = JSON.parse(f.comments[0].body.split('\n').find(line => line.startsWith('    {')).trim());
+    assert.deepEqual(locator, { path: f.graph.tickets['T-52-01'].plan, line_text: '- Retries are guarded', occurrence: 1 });
+  });
+});
+
+test('criteria: 400 criteria stay within the comment bound and the remainder is counted', () => {
+  const texts = numbered(400).map(text => text + ' ' + 'x'.repeat(280));
+  criteriaRun(texts, texts.map((_, index) => answered(index + 1, 'not verifiable', 'y'.repeat(150))), {}, f => {
+    assert.equal(flow.publish(f.input(), f.options).comment.ok, true);
+    const body = f.comments[0].body;
+    assert(body.length <= 60000);
+    const included = occurrences(body, '\nLive-check criterion ');
+    assert(included > 0 && included < 400);
+    assert.match(body, new RegExp(`and ${400 - included} more not shown\\.`));
+    assert.match(body, /citations_unresolved: 0/);
+  });
+});
+
+test('criteria: a hold-mode unmet criterion gives a fix-ticket row that phase repair admits', () => {
+  criteriaRun(['Retries are guarded'], [notMet(1, 'no retry guard')], { mode: 'hold' }, f => {
+    const [row] = flow.fixTickets(f.input(), f.options);
+    assert.equal(row.title, 'Meet criterion 1'); assert.equal(row.scope, 'Make the criterion hold');
+    assert.deepEqual(row.files, ['source.js']); assert(row.decision);
+    assert.equal(classify(row, { declarations: ['source.js'], adrLabels: {}, extraOwned: [] }).admit, true);
+  });
+});

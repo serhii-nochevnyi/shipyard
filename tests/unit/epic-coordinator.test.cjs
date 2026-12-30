@@ -1169,6 +1169,32 @@ if (require.main === module) {
     assert.deepEqual(f.calls, []);
   });
 
+  test('aggregate readiness accepts a report-mode review whose criteria are unmet or unanswered', async t => {
+    const core = require(path.join(scripts, 'code-review-core.cjs'));
+    const criteria = [1, 2].map(index => ({ ticket: 'T-57-01', index, path: '.planning/plan.md', line: index, occurrence: 1,
+      occurrences: 1, line_text: '- Behavior ' + index, text: 'Behavior ' + index, files: ['source.js'] }));
+    const answer = findings => ({ review_completeness: 'complete', limitations: [], unresolved_sources: [], findings,
+      dispositions: [], criteria: [{ ticket: 'T-57-01', index: 1, verdict: 'not met', evidence: 'no guard' }] });
+    const blocker = { id: 'model-blocker', rule: 'source-error', severity: 'BLOCKER', path: 'source.js', line: 1,
+      line_text: 'broken', summary: 'Broken source', failure_scenario: 'A caller fails.',
+      fix_ticket: { title: 'Repair', scope: 'Repair source', files: ['source.js'], depends_on: [] } };
+    const normalized = findings => {
+      const { verdict, blocking_count, review_completeness } = core.normalizeFinal(answer(findings), [], { round: 1,
+        scope: 'full', criteria, criteriaReportOnly: true, readSource: () => 'broken\n' });
+      return { verdict, blocking_count, review_completeness };
+    };
+    const f = aggregateFixture(t);
+    f.remote.pr = f.currentPr(false);
+    for (const attest of Object.values(f.review)) attest();
+    const status = f.seams.phaseReview.status;
+    let findings = [];
+    f.seams.phaseReview.status = input => ({ ...status(input), ...normalized(findings) });
+    assert.equal((await f.iterate()).reason, 'merge_aggregate_via_existing_policy');
+    findings = [blocker];
+    assert.equal((await f.iterate()).reason, 'aggregate_code_review_unverified');
+    assert.deepEqual(f.calls, []);
+  });
+
   test('aggregate readiness refuses later red CI on the same synthetic merge at the effect fence', async t => {
     const f = aggregateFixture(t);
     f.remote.pr = f.currentPr(true);
