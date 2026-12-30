@@ -43,6 +43,19 @@ function textRefusal(value, label, max) {
   const bytes = Buffer.byteLength(value);
   return bytes > max ? `${label} is ${bytes} UTF-8 bytes; the limit is ${max} bytes` : null;
 }
+// @security: reviewer text leaves here as one line without markup or plan syntax, bounded in UTF-8 bytes.
+function oneLine(text, maxBytes) {
+  const flat = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/[`<>[\]*"\\#]/g, '')
+    .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '').replace(/\s+/g, ' ').trim();
+  let cut = '';
+  let size = 0;
+  for (const point of flat) {
+    size += Buffer.byteLength(point);
+    if (size > maxBytes) break;
+    cut += point;
+  }
+  return cut.replace(/[\s_]+$/, '');
+}
 function requireText(value, label, max = 1024) {
   const refusal = textRefusal(value, label, max);
   if (refusal) fail('INVALID_RESULT', refusal);
@@ -698,4 +711,4 @@ function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(
 module.exports = { FIX_DECISION_CHANGES, FIX_DECISION_TOUCHES, fixDecision, PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
-  assemblePacket, reuseKey };
+  assemblePacket, reuseKey, oneLine };
