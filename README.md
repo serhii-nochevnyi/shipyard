@@ -746,7 +746,8 @@ sealed base is then not the commit the child was cut from. A publication recover
 from an earlier owner epoch is refused unless the base it was prepared on is
 unchanged. A child that merged a newer epic commit, or whose parent was
 rewritten after the child was cut, is not repaired from its sealed base and may be
-held on a conflict or refused.
+held on a conflict or refused. When the sealed base shows a conflict that an
+ordinary merge would hide, nothing is merged and publication is held.
 
 Use `comment-policy.cjs check T-01-01 --worktree PATH --base BASE --head COMMIT`
 for a committed snapshot, or `--working-tree` for a consistent disk snapshot.

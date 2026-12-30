@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, spawnSync, execFileSync } = require('node:child_process');
 
 const { computeFront, boardHolds, noCiHold, NO_CI_WHY } = require('./front.cjs');
 const { classify, isGreen, unavailableNote, withoutPdfReview, CHECK_FIELDS } = require('./check-state.cjs');
@@ -881,16 +881,29 @@ function reconcilePublication(argv, options) {
   return ticketPublication({ ticket, graphDir, worktree: attempt.worktree, input, options, reconcileOnly: true });
 }
 
-function preparedInParent(step, repo, prepared, head) {
-  if (prepared === head) return true;
+// @contract: a shallow clone cannot disprove ancestry, so GitHub decides what Git cannot.
+function containedIn(step, repo, commit, tip) {
+  if (commit === tip) return true;
+  try { step('git', ['merge-base', '--is-ancestor', commit, tip]); return true; } catch {}
   let held = true;
-  try { step('git', ['cat-file', '-e', head + '^{commit}']); } catch { held = false; }
-  if (!held) {
-    const compared = effectJson(step, ['api', `repos/${repo}/compare/${prepared}...${head}`]);
-    return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === prepared;
+  try { step('git', ['cat-file', '-e', tip + '^{commit}']); } catch { held = false; }
+  if (held && String(step('git', ['rev-parse', '--is-shallow-repository'])).trim() === 'false') return false;
+  let compared;
+  try { compared = effectJson(step, ['api', `repos/${repo}/compare/${commit}...${tip}`]); }
+  catch (error) {
+    if (/\(HTTP 404\)/.test(error.message)) return false;
+    throw error;
   }
-  try { step('git', ['merge-base', '--is-ancestor', prepared, head]); return true; }
-  catch { return false; }
+  return ['ahead', 'identical'].includes(compared?.status) && compared.merge_base_commit?.sha === commit;
+}
+
+function landedParent(step, { graphDir, parent, board, planned, repo, base }) {
+  const number = board?.pr_binding?.number || board?.pr || readLedger(graphDir).entries[parent]?.number;
+  if (!Number.isSafeInteger(number) || number < 1) return null;
+  const pr = livePullRequest(step, repo, number);
+  if (pr.merged !== true || pr.base.ref !== base || pr.head.ref !== (board?.pr_binding?.branch || board?.pr_branch || planned)
+      || pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) return null;
+  return { head: pr.head.sha, landing: pr.merge_commit_sha };
 }
 
 function verifiedTicketBase(ctx, ticket, knownRow, attempt) {
@@ -954,7 +967,7 @@ function verifiedTicketBase(ctx, ticket, knownRow, attempt) {
     && parentProof?.kind === 'open-parent' && parentProof.ticket === row.primary_parent
     && parentProof.number === handoff.parent.number && parentProof.branch === handoff.parent.branch
     && original.base === handoff.parent.branch
-    && preparedInParent(step, ctx.repo.slug, original.oid, handoff.parent.headOid);
+    && containedIn(step, ctx.repo.slug, original.oid, handoff.parent.headOid);
   if (!unchanged && !fromMergedParent || state[ticket]?.base_oid !== selected.oid
       || exactRemoteRef(step, selected.base) !== selected.oid) {
     fail('BASE_MOVED', 'the current base differs from the prepared base and its verified parent handoff');
@@ -1100,6 +1113,23 @@ function sealedManifest(worktree, { dispatch_id: dispatchId, artifact_digest: ar
   return JSON.parse(fs.readFileSync(path.join(worktree, pin.path)));
 }
 
+function requireSealedInputs(details, sealed) {
+  const { worktree, artifact, artifact_digest: artifactDigest, boundary_store: store, dispatch_id: dispatchId } = details;
+  let bound = false;
+  try {
+    bound = isInsidePath(worktree, fs.realpathSync(artifact)) && fs.lstatSync(artifact).isFile()
+      && crypto.createHash('sha256').update(fs.readFileSync(artifact)).digest('hex') === artifactDigest;
+  } catch {}
+  if (!bound) fail('ARTIFACT_IDENTITY_MISMATCH', 'the artifact path does not hold the sealed manifest');
+  const root = store && path.resolve(worktree, store);
+  const receipt = root && fs.existsSync(root)
+    ? require('./dispatch-boundary.cjs').createDurableRecorder(root).getVerifiedRecord(dispatchId)?.receipt : null;
+  if (receipt?.dispatch_id !== dispatchId || receipt.role !== 'executor' || receipt.compliance !== 'verified'
+      || receipt.launch_id !== sealed.producer_launch || receipt.policy_hash !== sealed.policy_hash) {
+    fail('ARTIFACT_IDENTITY_MISMATCH', 'the boundary store does not hold the receipt of the sealed artifact');
+  }
+}
+
 function matchingTicketPull(ctx, details, head) {
   const { repo, step, graphDir } = ctx;
   const { ticket, branch, marker, base, base_oid: baseOid } = details;
@@ -1233,12 +1263,37 @@ function legacyPublication({ ticket, graphDir, worktree, input, options, reconci
     script('comment-policy', ['check', ticket, '--worktree', worktree, '--base', oid,
       '--head', currentHead(), '--project-root', projectRoot, '--json']);
   };
+  const isAncestor = (from, to) => {
+    try { step('git', ['merge-base', '--is-ancestor', from, to]); return true; }
+    catch { return false; }
+  };
+  const fromLandedParent = sealed => {
+    const parent = landedParent(step, { graphDir, parent: row.primary_parent, board: state[row.primary_parent],
+      planned: graph.tickets[row.primary_parent]?.branch, repo: repo.slug, base });
+    if (!parent || !validOid(parent.landing) || !isAncestor(parent.landing, baseOid)) return false;
+    const before = step('git', ['rev-parse', '--verify', parent.landing + '^1^{commit}']);
+    return !containedIn(step, repo.slug, sealed, before) && containedIn(step, repo.slug, sealed, parent.head);
+  };
+  // @contract: an unproven sealed base goes on only to leave a conflict in the child's own changes for a person.
+  const leavesConflict = sealed => {
+    const merged = spawnSync('git', ['merge-tree', '--write-tree', '--name-only', '-z', details.initial_head, baseOid],
+      { cwd: worktree, env, encoding: 'utf8', timeout: 120000 });
+    if (merged.status !== 1 || isAncestor(sealed, baseOid)) return false;
+    const own = step('git', ['diff', '--no-renames', '--name-only', '-z', sealed, details.initial_head]).split('\0');
+    const paths = merged.stdout.split('\0').slice(1);
+    return paths.slice(0, paths.indexOf('')).some(name => own.includes(name));
+  };
   // @contract: a claimless fallback binds its sealed base; one other than the publication base must be under the head.
   const bindSealedBase = () => {
     const sealed = fallback ? sealedManifest(worktree, details) : null;
     if (!sealed || sealed.base_commit === baseOid) return;
-    try { step('git', ['merge-base', '--is-ancestor', sealed.base_commit, details.initial_head]); }
-    catch { fail('ARTIFACT_IDENTITY_MISMATCH', 'the sealed base is not an ancestor of the ticket head'); }
+    if (!isAncestor(sealed.base_commit, details.initial_head)) {
+      fail('ARTIFACT_IDENTITY_MISMATCH', 'the sealed base is not an ancestor of the ticket head');
+    }
+    requireSealedInputs(details, sealed);
+    if (!fromLandedParent(sealed.base_commit) && !leavesConflict(sealed.base_commit)) {
+      fail('STALE_ARTIFACT', 'artifact base commit differs from the publication base and is not proven part of the merged parent');
+    }
     Object.assign(details, { artifact_base: sealed.base, artifact_base_oid: sealed.base_commit });
   };
   fs.mkdirSync(dispatchStateDir(options), { recursive: true, mode: 0o700 });
@@ -3248,7 +3303,7 @@ module.exports = Object.freeze({
   aggregateCreatePinsVersion: 1,
   aggregateReadyIntent,
   bindingReference,
-  livePullRequest,
+  containedIn, landedParent, livePullRequest,
   checkPullRequest,
   epicOwnerRequired,
   verifyAggregateSubmission,

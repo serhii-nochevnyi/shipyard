@@ -3556,6 +3556,7 @@ const fs = require('node:fs'), cp = require('node:child_process');
 const args = process.argv.slice(2);
 const op = args.find(arg => ['push', 'fetch', 'ls-remote'].includes(arg));
 if (op) for (let i = args.indexOf(op) + 1; i < args.length; i++) if (args[i] === 'origin') args[i] = ${JSON.stringify(origin)};
+if (process.env.SQUASHED_OLD_GIT && args.some(arg => arg.startsWith('--merge-base='))) process.exit(129);
 const result = cp.spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
 if (args.includes('merge') && (args.includes('--no-edit') || args.includes('--ff-only'))) {
   fs.appendFileSync(${JSON.stringify(effects)}, 'merge\\n');
@@ -3597,6 +3598,10 @@ else if (endpoint?.startsWith('pulls/')) {
   reply(data.pulls.find(row => endpoint === 'pulls/' + row.number));
 } else if (endpoint?.startsWith('compare/')) {
   const [from, to] = endpoint.slice('compare/'.length).split('...');
+  try { git('cat-file', '-e', from + '^{commit}'); } catch {
+    process.stderr.write('gh: Not Found (HTTP 404)');
+    process.exit(1);
+  }
   const base = git('merge-base', from, to);
   reply({ status: from === to ? 'identical' : base === from ? 'ahead' : 'diverged', merge_base_commit: { sha: base } });
 } else process.exit(8);
@@ -3605,7 +3610,9 @@ else if (endpoint?.startsWith('pulls/')) {
 }
 
 function squashedParentFixture(area, { claim = true, parentLater = false, parentMoved = false, epicLater = false,
-  childOutside = false, childMergedEpic = false, parentPr = {} } = {}) {
+  childOutside = false, childMergedEpic = false, parentPr = {}, childSource = { shared: 'child', last: 'parent' },
+  epicSource = { shared: 'epic', last: 'parent' }, sealedBase = SQUASHED_PARENT_BRANCH, boardBranch = SQUASHED_PARENT_BRANCH,
+  shallow = false, epicReverts = false, sealOwnCommit = false, auditNote = false } = {}) {
   const child = 'T-01-01', parent = 'T-01-02';
   const origin = path.join(area, 'origin.git'), root = path.join(area, 'project'), writer = path.join(area, 'writer');
   const worktree = path.join(area, 'ticket'), stateDir = path.join(area, 'dispatch');
@@ -3633,6 +3640,7 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
   git(writer, 'config', 'user.email', 'parent@example.test');
   git(writer, 'config', 'commit.gpgsign', 'false');
   const write = (checkout, file, content, message) => {
+    fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
     fs.writeFileSync(path.join(checkout, file), content);
     git(checkout, 'add', file);
     git(checkout, 'commit', '-qm', message);
@@ -3640,12 +3648,14 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
   };
   git(writer, 'checkout', '-qb', SQUASHED_PARENT_BRANCH);
   write(writer, 'src/parent.js', 'module.exports = 1;\n', 'parent module');
+  if (boardBranch !== SQUASHED_PARENT_BRANCH) git(writer, 'branch', boardBranch);
   const cut = write(writer, 'src/thing.js', thingSource({ shared: 'parent', last: 'parent' }), 'parent change');
   const takeParent = () => git(root, 'fetch', '-q', writer, `+${SQUASHED_PARENT_BRANCH}:${SQUASHED_PARENT_BRANCH}`);
   takeParent();
   git(root, 'worktree', 'add', '-qb', SQUASHED_BRANCH, worktree, SQUASHED_PARENT_BRANCH);
   if (childOutside) write(worktree, 'src/outside.js', 'module.exports = 2;\n', 'file outside the ticket');
-  let initial = write(worktree, 'src/thing.js', thingSource({ shared: 'child', last: 'parent' }), 'ticket change');
+  if (auditNote) write(worktree, 'docs/audits/note.md', 'child note\n', 'audit note outside files_modified');
+  let initial = write(worktree, 'src/thing.js', thingSource(childSource), 'ticket change');
   let newerEpic = null;
   if (childMergedEpic) {
     git(writer, 'checkout', '-qb', 'newer', git(writer, 'commit-tree', `${cut}^{tree}`, '-p', seed, '-m', 'parent squash'));
@@ -3678,9 +3688,10 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
     },
   } } });
   const { receipt } = boundary.dispatch({ runtime: 'claude', role: 'executor', signals: {} }, { ticket: child, worktree });
+  if (sealOwnCommit) git(root, 'branch', sealedBase, `${initial}~1`);
   fs.writeFileSync(path.join(worktree, roleArtifact.PR_BODY_NAME), `Ticket: ${child}\n\nPublish the child of a squashed parent.\n`);
   fs.writeFileSync(path.join(worktree, roleArtifact.EVIDENCE_NAME), 'Verification evidence\n');
-  const artifact = roleArtifact.seal({ ticket: child, role: 'executor', worktreePath: worktree, base: SQUASHED_PARENT_BRANCH,
+  const artifact = roleArtifact.seal({ ticket: child, role: 'executor', worktreePath: worktree, base: sealedBase,
     recorder, dispatchId: receipt.dispatch_id, result: { status: 'committed', id: child, summary: 'Complete', blocking_count: 0 } });
 
   const finalHead = parentLater ? later() : git(writer, 'rev-parse', SQUASHED_PARENT_BRANCH);
@@ -3689,13 +3700,19 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
   const landing = newerEpic ? git(writer, 'rev-parse', `${newerEpic}^`)
     : git(writer, 'commit-tree', `${finalHead}^{tree}`, '-p', seed, '-m', 'parent squash');
   git(writer, 'checkout', '-qb', 'landed', newerEpic || landing);
-  const tip = epicLater ? write(writer, 'src/thing.js', thingSource({ shared: 'epic', last: 'parent' }), 'later epic change')
+  const tip = auditNote ? write(writer, 'docs/audits/note.md', 'epic note\n', 'later epic audit note')
+    : epicLater ? write(writer, 'src/thing.js', thingSource(epicSource), 'later epic change')
+    : epicReverts ? write(writer, 'src/thing.js', thingSource(), 'revert the parent lines')
     : newerEpic ? write(writer, 'src/thing.js', thingSource({ shared: 'parent', last: 'parent' }), 'revert the newer epic change')
       : landing;
   git(writer, 'push', '-q', origin, `${seed}:refs/heads/main`, `${tip}:refs/heads/${SQUASHED_EPIC}`, `${finalHead}:refs/pull/30/head`);
   git(root, 'fetch', '-q', origin, `+refs/heads/${SQUASHED_EPIC}:refs/remotes/origin/${SQUASHED_EPIC}`);
   git(root, 'update-ref', `refs/heads/${SQUASHED_EPIC}`, tip);
   git(root, 'branch', '-qD', SQUASHED_PARENT_BRANCH);
+  if (shallow) {
+    fs.writeFileSync(path.join(root, '.git', 'shallow'), `${finalHead}\n`);
+    assert.equal(spawnSync('git', ['-C', root, 'merge-base', '--is-ancestor', cut, finalHead]).status, 1);
+  }
 
   const controller = createRunController({ leaseTtlMs: 120000 });
   const claimId = 'successor-' + crypto.randomUUID();
@@ -3735,8 +3752,8 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
   }
   publishEpicFixture(root, graphDir, declared, {
     [parent]: { status: 'merged', branch: SQUASHED_PARENT_BRANCH, matched_by: 'head', ready: true, base: SQUASHED_EPIC, base_oid: tip,
-      pr: 30, pr_branch: SQUASHED_PARENT_BRANCH, head_sha: head, merged_into: SQUASHED_EPIC, merge_sha: landing,
-      pr_binding: { number: 30, branch: SQUASHED_PARENT_BRANCH, ticket: parent, repo: SQUASHED_REPO } },
+      pr: 30, pr_branch: boardBranch, head_sha: head, merged_into: SQUASHED_EPIC, merge_sha: landing,
+      pr_binding: { number: 30, branch: boardBranch, ticket: parent, repo: SQUASHED_REPO } },
     [child]: { status: 'pending', branch: SQUASHED_BRANCH, matched_by: null, ready: true, base: SQUASHED_EPIC, base_oid: tip },
   }, runStore.createGraphRunStore(graphDir));
 
@@ -3744,7 +3761,7 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
   const repoRef = (ref, sha) => ({ ref, sha, repo: { full_name: SQUASHED_REPO } });
   writeJson(model, { labels: [], pulls: [{ number: 30, state: 'closed', draft: false, merged: true, merge_commit_sha: landing,
     title: `${parent}: Parent ticket`, body: `Ticket: ${parent}`, html_url: `https://github.com/${SQUASHED_REPO}/pull/30`,
-    head: repoRef(SQUASHED_PARENT_BRANCH, head), base: repoRef(SQUASHED_EPIC, landing),
+    head: repoRef(boardBranch, head), base: repoRef(SQUASHED_EPIC, landing),
     ...(parentPr.merged === false && { merged: false, merge_commit_sha: null }) }] });
   const bin = squashedParentBins(area, { origin, model, effects });
   const preload = path.join(area, 'preload.cjs');
@@ -3867,13 +3884,61 @@ squashedParentTest('squashed-parent-refusal: claim publication holds a prepared 
   { parentPr: { headSha: 'seed' } }, f => assertRefusedBeforeClaim(f, f.publish(), /current base differs from the prepared base/));
 
 squashedParentTest('squashed-parent-refusal: an unreadable parent pull request stops the repair', { claim: false }, f => {
-  const result = f.publish({ SQUASHED_UNREADABLE: 'pulls/30' });
-  assert.notEqual(result.status, 0, result.stdout);
-  assert.match(result.stderr, /GitHub evidence unavailable/);
-  assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.initial);
-  assert.deepEqual(f.effects(), []);
-  assertNoPublication(f);
+  assertRefusedBeforeClaim(f, f.publish({ SQUASHED_UNREADABLE: 'pulls/30' }), /gh refused/);
 });
+
+function assertHeldUnchanged(f, result, pattern) {
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.match(result.stderr, pattern);
+  assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.initial);
+  assert.equal(spawnSync('git', ['-C', f.worktree, 'rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 1);
+  assertNoPublication(f);
+}
+
+for (const claim of [true, false]) {
+  const path_ = claim ? 'claim' : 'no-claim';
+  squashedParentTest(`squashed-parent-refusal: ${path_} holds an epic revert that the ordinary merge would override`,
+    { claim, epicReverts: true }, f => assertHeldUnchanged(f, f.publish(), /ordinary merge would hide that.*src\/thing\.js/));
+}
+
+squashedParentTest('squashed-parent-refusal: a sealed conflict in a path the ticket does not own is not taken from the epic',
+  { auditNote: true, childSource: { shared: 'parent', third: 'child', last: 'parent' } }, f => assertHeldUnchanged(f, f.publish(), /ordinary merge would hide that.*docs\/audits\/note\.md/));
+
+squashedParentTest('squashed-parent-refusal: an old Git without a chosen merge base falls back to the ordinary merge', {}, f => {
+  assertConflictLeft(f, f.publish({ SQUASHED_OLD_GIT: '1' }));
+});
+
+squashedParentTest('squashed-parent-refusal: no claim refuses an old epic commit as the sealed base before a claim',
+  { claim: false, sealedBase: 'main' }, f => assertRefusedBeforeClaim(f, f.publish(), /differs from the publication base/));
+
+for (const [label, parentPr] of [['is not merged', { merged: false }], ['head lacks the sealed base', { headSha: 'seed' }]]) {
+  squashedParentTest(`squashed-parent-refusal: no claim refuses a clean merge when the parent pull request ${label}`,
+    { claim: false, parentPr, childSource: { shared: 'parent', third: 'child', last: 'parent' } },
+    f => assertRefusedBeforeClaim(f, f.publish(), /not proven part of the merged parent/));
+}
+
+squashedParentTest('squashed-parent-refusal: a sealed commit GitHub does not know counts as outside the parent',
+  { claim: false, parentLater: true, childOutside: true, sealOwnCommit: true, sealedBase: 'own-commit' },
+  f => assertConflictLeft(f, f.publish()));
+
+squashedParentTest('squashed-parent-refusal: no claim refuses a wrong artifact path or boundary store before a claim',
+  { claim: false }, f => {
+    const swap = (flag, value) => f.argv.map((entry, i) => f.argv[i - 1] === flag ? value : entry);
+    assertRefusedBeforeClaim(f, f.publish({}, swap('--artifact', path.join(f.worktree, 'src', 'thing.js'))),
+      /does not hold the sealed manifest/);
+    const empty = fs.mkdtempSync(path.join(path.dirname(f.root), 'store-'));
+    assertRefusedBeforeClaim(f, f.publish({}, swap('--boundary-store', empty)), /does not hold the receipt/);
+  });
+
+squashedParentTest('squashed-parent: no claim finds the parent under the branch the board recorded',
+  { claim: false, boardBranch: 'ticket/T-01-02-recorded' }, f => {
+    assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', last: 'parent' }));
+  });
+
+squashedParentTest('squashed-parent: a shallow clone asks GitHub before it calls the sealed base absent from the parent',
+  { claim: false, shallow: true, parentLater: 'fetched' }, f => {
+    assertSquashedPublication(f, f.publish(), thingSource({ shared: 'child', third: 'later', last: 'parent' }));
+  });
 
 for (const [claim, refusal] of [[false, /sealed base is not an ancestor/], [true, /artifact is not the bound original/]]) {
   squashedParentTest(`squashed-parent-refusal: ${claim ? 'claim' : 'no-claim'} refuses a sealed base outside the ticket head before a claim`,
