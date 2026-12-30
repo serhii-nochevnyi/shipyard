@@ -11,8 +11,9 @@ const GSD_PLUGIN_REF = 'plugin';
 // @contract: Codex installs only local entries, so it reads a Shipyard-owned copy of GSD's prebuilt plugin ref.
 const MARKETPLACE = Object.freeze({ claude: GSD_REPO, codex: `${GSD_REPO}@${GSD_PLUGIN_REF}` });
 const CODEX_MARKETPLACE_DIR = 'shipyard-gsd-marketplace';
-function run(runtime, args, json = false) {
-  const result = spawnSync(runtime, args, { encoding: 'utf8', timeout: 180000,
+const CODEX_PLUGIN_LIST_TIMEOUT_MS = 300000;
+function run(runtime, args, json = false, timeout = 180000) {
+  const result = spawnSync(runtime, args, { encoding: 'utf8', timeout,
     maxBuffer: 8 * 1024 * 1024, stdio: json ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
   if (result.error || result.status !== 0) {
     throw new Error(`${runtime} ${args.join(' ')} failed: ${result.error?.message || result.stderr || result.status}`);
@@ -20,7 +21,8 @@ function run(runtime, args, json = false) {
   return json ? JSON.parse(result.stdout) : undefined;
 }
 function installed(runtime) {
-  const result = run(runtime, ['plugin', 'list', '--json'], true);
+  const result = run(runtime, ['plugin', 'list', '--json'], true,
+    runtime === 'codex' ? CODEX_PLUGIN_LIST_TIMEOUT_MS : undefined);
   return (runtime === 'codex' ? result.installed : result).find(p =>
     (p.pluginId || p.id) === 'gsd-core@gsd-core' &&
     (runtime !== 'claude' || p.scope === 'user'));
@@ -83,7 +85,8 @@ function ensure(runtime) {
   console.log(`✓ GSD marketplace plugin ${plugin.version} enabled for ${runtime}`);
   return plugin;
 }
-module.exports = { ensure, installed, codexMarketplace, MARKETPLACE, CODEX_MARKETPLACE_DIR };
+module.exports = { ensure, installed, codexMarketplace, MARKETPLACE, CODEX_MARKETPLACE_DIR,
+  CODEX_PLUGIN_LIST_TIMEOUT_MS };
 if (require.main === module) {
   try { ensure(process.argv[2]); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
