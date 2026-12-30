@@ -105,9 +105,7 @@ function legacyBranchOk(id, branch) {
   return branch === `ticket/${id}` || branch.startsWith(`ticket/${id}-`);
 }
 
-function branchFor(id, title, type, jira) {
-  const legacy = recordedLegacyBranch(id);
-  if (legacy) return legacy;
+function computedBranch(id, title, type, jira) {
   const slug = slugify(title);
   if (!hygiene) return slug ? `ticket/${id}-${slug}` : `ticket/${id}`;
   const prefix = jira ? `${jira}-` : '';
@@ -115,6 +113,22 @@ function branchFor(id, title, type, jira) {
   return slug ? `${kind}/${prefix}${slug}` : `${kind}/${prefix}${id}`;
 }
 const BRANCH_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9._/-]*[a-zA-Z0-9])?$/;
+const safeBranch = (name) => typeof name === 'string' && BRANCH_RE.test(name) && !name.includes('..');
+
+const previousView = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(GRAPH_DIR, 'tickets.json'), 'utf8')) || {};
+  } catch {
+    return {};
+  }
+})();
+
+// @security: a recorded name becomes a git ref, so it passes the safe character rule or is ignored.
+function recordedName(section, key) {
+  const rows = previousView[section];
+  const name = rows && Object.hasOwn(rows, key) ? rows[key]?.branch : null;
+  return safeBranch(name) ? name : null;
+}
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 // A path that leaves the repo root can never be delivered: the executor works in
@@ -194,7 +208,8 @@ for (const file of planFiles.sort()) {
     preauthorized: delivery.preauthorized === true,
     // default branch is derived from the ticket title (sanitized); an explicit
     // delivery.branch wins but must be a valid git ref chunk
-    branch: delivery.branch || branchFor(id, title, ticketType, jira),
+    branch: delivery.branch || recordedLegacyBranch(id) || recordedName('tickets', id)
+      || computedBranch(id, title, ticketType, jira),
     // optional projection into an external tracker (written back by
     // /shipyard:decompose Step 5); pass-through only — never a Gate 2 input
     jira,
@@ -214,10 +229,11 @@ for (const file of planFiles.sort()) {
   }
   if (delivery.branch) {
     const explicitBranch = String(delivery.branch);
-    if (!BRANCH_RE.test(explicitBranch) || explicitBranch.includes('..')) {
-      errors.push(`${id}: delivery.branch "${delivery.branch}" contains invalid characters — expected form: ${branchFor(id, title, ticketType, jira)}`);
+    const expected = recordedLegacyBranch(id) || computedBranch(id, title, ticketType, jira);
+    if (!safeBranch(explicitBranch)) {
+      errors.push(`${id}: delivery.branch "${delivery.branch}" contains invalid characters — expected form: ${expected}`);
     } else if (hygiene ? !HYGIENE_BRANCH_RE.test(explicitBranch) : !legacyBranchOk(id, explicitBranch)) {
-      errors.push(`${id}: delivery.branch "${delivery.branch}" does not match this project's branch naming rule — expected form: ${branchFor(id, title, ticketType, jira)}`);
+      errors.push(`${id}: delivery.branch "${delivery.branch}" does not match this project's branch naming rule — expected form: ${expected}`);
     }
   }
   if (!['low', 'medium', 'high'].includes(tickets[id].risk)) {
@@ -627,11 +643,11 @@ for (const id of order) {
     if (!matched) warnings.push(`delivery_pipeline.epic_jira."${name}" matches no phase in the graph (phases: ${Object.entries(epics).map(([phase, e]) => `${phase} / ${e.phaseDir}`).join(', ')})`);
   }
 }
-for (const e of Object.values(epics)) {
+for (const [phase, e] of Object.entries(epics)) {
   e.base = null;
-  e.branch = hygiene
+  e.branch = recordedName('epics', phase) || (hygiene
     ? `feat/${e.jira ? `${e.jira}-` : ''}${e.phaseDir.replace(/^\d+-?/, '')}`
-    : `epic/${e.phaseDir}`;
+    : `epic/${e.phaseDir}`);
 }
 for (const id of order) {
   const t = tickets[id];

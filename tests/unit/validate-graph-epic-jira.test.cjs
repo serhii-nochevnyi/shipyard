@@ -107,3 +107,27 @@ test('Gate 2 warns about a title that publication would refuse, until the ticket
   f.write('.planning/graph/delivery-state.json', JSON.stringify({ 'T-01-01': { status: 'merged' } }));
   assert.doesNotMatch(validate(f).output, /T-01-01: title will be refused/);
 });
+
+test('a second validation keeps the recorded ticket and epic branch names after a title and epic key change', (t) => {
+  const f = setup(t, { '1': 'APP-100' });
+  const first = validate(f);
+  assert.equal(first.result.status, 0, first.output);
+  const file = path.join(f.root, '.planning/phases/01-widgets/01-01-PLAN.md');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"Add widget T-01-01"', '"Rebuild the gizmo"'));
+  f.write('.planning/config.json', JSON.stringify({ delivery_pipeline: { epic_jira: { '1': 'APP-300' } } }));
+  plan(f, '01-widgets', 'T-01-02', null);
+  plan(f, '03-gizmos', 'T-03-01', null);
+  const second = validate(f);
+  assert.equal(second.result.status, 0, second.output);
+  const before = first.graph.tickets['T-01-01'];
+  const after = second.graph.tickets['T-01-01'];
+  assert.equal(after.title, 'Rebuild the gizmo');
+  assert.equal(after.branch, before.branch);
+  assert.equal(after.epic, before.epic);
+  assert.equal(after.pr_base, before.pr_base);
+  assert.equal(second.graph.epics['1'].branch, first.graph.epics['1'].branch);
+  assert.equal(second.graph.epics['1'].jira, 'APP-300');
+  assert.equal(second.graph.tickets['T-01-02'].branch, 'feat/add-widget-t-01-02');
+  assert.equal(second.graph.tickets['T-01-02'].epic, before.epic);
+  assert.equal(second.graph.epics['3'].branch, 'feat/gizmos');
+});
