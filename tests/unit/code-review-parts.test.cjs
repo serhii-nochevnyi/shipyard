@@ -319,3 +319,18 @@ test('the final review seals a valid decision on its own BLOCKER and an unresolv
   assert.equal(malformed.findings[0].severity, 'BLOCKER');
   assert.equal(Object.hasOwn(malformed.findings[0].fix_ticket, 'decision'), false);
 });
+
+test('a part-based final still needs every verdict and a part answer carries none', () => {
+  const criterion = index => ({ ticket: 'T-1', index, path: '.planning/phases/1-gate/01-01-PLAN.md', line: index, occurrence: 1,
+    occurrences: 1, line_text: '- criterion ' + index, text: '- criterion ' + index, files: ['a.js'] });
+  const options = { ...OPTIONS, criteria: [criterion(1), criterion(2)] };
+  const entries = [1, 2].map(index => ({ ticket: 'T-1', index, verdict: 'met', evidence: 'seen' }));
+  const parts = [part('complete')];
+  const short = core.normalizeFinal(final({ criteria: entries.slice(0, 1) }), parts, options);
+  assert.equal(short.verdict, 'incomplete');
+  assert.deepEqual(short.criteria_gaps.missing.map(gap => gap.index), [2]);
+  assert.equal(core.normalizeFinal(final({ criteria: entries }), parts, options).verdict, 'pass');
+  const answered = core.normalizePart({ part: 'part-1', review_completeness: 'complete', limitations: [], unresolved_sources: [],
+    summary: 'ok', findings: [], criteria: entries }, { id: 'part-1', ordinal: 1, paths: ['a.js'] });
+  assert.equal(Object.hasOwn(answered, 'criteria'), false);
+});
