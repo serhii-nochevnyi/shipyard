@@ -884,3 +884,17 @@ test('a sealed decision is a copy of the reviewer input, not the input itself', 
   input.findings[0].fix_ticket.decision.touches[0].label = 'R-99';
   assert.equal(sealed.findings[0].fix_ticket.decision.touches[0].label, 'R-12');
 });
+
+test('oneLine keeps identifiers and strips markup, controls and plan syntax', () => {
+  assert.equal(core.oneLine('keep not_met, drop _word_ and __init__', 200), 'keep not_met, drop word and init');
+  assert.equal(core.oneLine(' a\r\nb\u2028c\u0000d\u202ee\t`<[*"\\#]>`  f ', 200), 'a b c d e f');
+  assert.equal(core.oneLine('##``**', 200), '');
+});
+
+test('oneLine bounds its result in UTF-8 bytes without splitting a code point', () => {
+  assert.equal(core.oneLine('é'.repeat(5), 5), 'éé');
+  assert.equal(core.oneLine('a😀b', 4), 'a');
+  assert.equal(core.oneLine('a😀b', 5), 'a😀');
+  assert.equal(core.oneLine('ab cd', 3), 'ab');
+  assert.equal(core.oneLine('ab_cd', 3), 'ab');
+});
