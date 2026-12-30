@@ -8868,10 +8868,10 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/fixtures/code-review/artifact-fixture.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs]
-    risk: medium
-    human_checkpoint: false
-    checkpoint: null
+    files: [plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/delivery-pipeline/scripts/epic-runtime.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/phase-code-review.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/epic-runtime.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/fixtures/code-review/artifact-fixture.cjs, tests/unit/phase-code-review.test.cjs, tests/unit/phase-code-review-publish.test.cjs, tests/unit/epic-coordinator.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
     preauthorized: false
     branch: ticket/T-61-06-publish-unmet-and-live-check-criteria-on
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
