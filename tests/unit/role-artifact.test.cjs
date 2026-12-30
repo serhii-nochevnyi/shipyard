@@ -37,7 +37,9 @@ const selectionArgs = require.main === module ? process.argv.slice(2) : [];
 const d37Only = selectionArgs.includes('--code-review-d37-only');
 const reuseOnly = selectionArgs.includes('--code-review-reuse-only');
 const historyOnly = selectionArgs.includes('--rc55-history-only');
-if (selectionArgs.some(value => !['--code-review-d37-only', '--code-review-reuse-only', '--rc55-history-only'].includes(value)) || selectionArgs.length > 1)
+const criteriaOnly = selectionArgs.includes('--code-review-criteria-only');
+if (selectionArgs.some(value => !['--code-review-d37-only', '--code-review-reuse-only', '--rc55-history-only',
+  '--code-review-criteria-only'].includes(value)) || selectionArgs.length > 1)
   throw new Error('Unknown code-review D37 selection');
 let d37Selected = 0, reuseSelected = 0;
 const d37Case = name => [
@@ -58,7 +60,7 @@ function test(name, callback) {
   if (d37Case(name)) d37Selected++;
   if (name === 'code-review reuse refuses a moved base or reference contract and ticket-form subject') reuseSelected++;
   if (d37Only && !d37Case(name) || reuseOnly && name !== 'code-review reuse refuses a moved base or reference contract and ticket-form subject') return;
-  if (historyOnly && !name.startsWith('rc55 executor history')) return;
+  if (historyOnly && !name.startsWith('rc55 executor history') || criteriaOnly && !name.startsWith('code-review criteria: ')) return;
   runTest(name, () => {
     const current = pendingCase.then(callback);
     pendingCase = current.catch(() => {});
@@ -2778,6 +2780,230 @@ test('code-review carrier freshness authentic canonical lifecycle on both runtim
     os.homedir = savedHome; process.env.PATH = savedPath;
     for (const [key, value] of markers) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
+});
+
+suite('role-artifact — sealed criterion verdicts');
+
+const CRITERIA_TICKET = 'T-52-01';
+const CRITERIA_TEXTS = ['The pending record survives a retry.', 'The retry is logged.'];
+const answered = (index, verdict = 'met', evidence = 'source.js holds it') => ({ ticket: CRITERIA_TICKET, index, verdict, evidence });
+
+function criteriaFixture(texts = CRITERIA_TEXTS, { tracked = false } = {}) {
+  const fixtures = require('../fixtures/code-review/artifact-fixture.cjs');
+  const core = require('../../plugins/delivery-pipeline/scripts/code-review-core.cjs');
+  const { planAcceptanceCriteria } = require('../../plugins/delivery-pipeline/scripts/frontmatter.cjs');
+  const f = fixtures.fixture();
+  const plan = f.graph.tickets[CRITERIA_TICKET].plan;
+  const content = '# Plan\n\n## Acceptance criteria\n\n' + texts.map(text => '- ' + text).join('\n') + '\n';
+  fs.mkdirSync(path.dirname(path.join(f.root, plan)), { recursive: true });
+  fs.writeFileSync(path.join(f.root, plan), content);
+  if (tracked) f.git(['add', '-f', plan]);
+  const planAcceptance = [{ id: CRITERIA_TICKET, path: plan, acceptance: planAcceptanceCriteria(content),
+    criteria_at: core.criterionAnchors(content) }];
+  return { f, fixtures, core, plan, planAcceptance };
+}
+
+function criteriaInput({ f, fixtures, planAcceptance }, criteria, options = {}) {
+  const binding = f.advance(1);
+  const answer = { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [], dispositions: [],
+    ...(criteria ? { criteria } : {}) };
+  const input = f.input(binding, 1, null, answer);
+  fixtures.setOriginalReview(input, answer);
+  return fixtures.retainPlanningInput(f, input, f.root, null,
+    { ...(planAcceptance ? { criterionGate: true, planAcceptance } : {}), ...options });
+}
+
+const sealedCriteria = (entries, texts = CRITERIA_TEXTS) => entries.map(([index, verdict, evidence = 'source.js holds it']) =>
+  ({ ticket: CRITERIA_TICKET, index, verdict, evidence, line_text: '- ' + texts[index - 1] }));
+
+test('code-review criteria: a gated not met review seals, replays and projects its criteria', () => {
+  const value = criteriaFixture(), { f } = value;
+  try {
+    const input = criteriaInput(value, [answered(1, 'not met', 'no retry guard'), answered(2)]);
+    const expected = sealedCriteria([[1, 'not met', 'no retry guard'], [2, 'met']]);
+    assert.deepEqual(input.result.criteria, expected);
+    roleArtifact.sealJudgment(input);
+    const [prior] = historyOf(f), current = f.lookup();
+    assert.equal(prior.answer_authenticated, true);
+    assert.deepEqual(prior.criteria, expected);
+    assert.equal(Object.hasOwn(prior, 'criteria_gaps'), false);
+    assert.deepEqual(current.criteria, expected);
+    assert.equal(Object.hasOwn(current, 'criteria_gaps'), false);
+    assert.equal(current.blocking_count, 1);
+    assert.deepEqual(prior.findings.map(finding => finding.criterion), [{ ticket: CRITERIA_TICKET, index: 1 }]);
+  } finally { f.cleanup(); }
+});
+
+test('code-review criteria: a verdict edited after sealing does not authenticate', () => {
+  const value = criteriaFixture(), { f } = value;
+  try {
+    const input = criteriaInput(value, [answered(1, 'not met'), answered(2)]);
+    const edited = structuredClone(input.result);
+    edited.criteria[1].verdict = 'not verifiable';
+    assert.throws(() => roleArtifact.sealJudgment({ ...input, result: edited }),
+      error => error.code === 'REVIEW_NATIVE_INVALID' && /differs from original completed answer replay/.test(error.message));
+    const sealed = roleArtifact.sealJudgment(input);
+    const manifest = JSON.parse(fs.readFileSync(sealed.artifact_ref));
+    const file = path.join(f.root, manifest.files.findings.path);
+    const findings = JSON.parse(fs.readFileSync(file));
+    findings.criteria[1].verdict = 'not verifiable';
+    fs.writeFileSync(file, JSON.stringify(findings));
+    assert.throws(() => historyOf(f));
+    assert.equal(f.lookup(), null);
+  } finally { f.cleanup(); }
+});
+
+function sealedVerdicts(value, input) {
+  const sealed = roleArtifact.sealJudgment(input);
+  const history = historyOf(value.f), current = value.f.lookup();
+  assert.equal(history.at(-1).answer_authenticated, true);
+  assert.equal(current.artifact_digest, sealed.artifact_digest);
+  return { sealed, prior: history.at(-1), current };
+}
+
+const numbered = (count, padding = '') => Array.from({ length: count }, (_, index) => 'Criterion ' + (index + 1) + ' holds.' + padding);
+const allMet = (count, evidence) => Array.from({ length: count }, (_, index) => answered(index + 1, 'met', evidence));
+
+test('code-review criteria: an ungated result has no criteria key anywhere and replays', () => {
+  const value = criteriaFixture(), { f } = value;
+  try {
+    const input = criteriaInput({ ...value, planAcceptance: null }, [answered(1, 'not met'), answered(2)]);
+    const { sealed, prior, current } = sealedVerdicts(value, input);
+    const manifest = JSON.parse(fs.readFileSync(sealed.artifact_ref));
+    for (const stored of [input.result, prior, current, sealed.envelope, manifest,
+      JSON.parse(fs.readFileSync(path.join(f.root, manifest.files.findings.path)))])
+      assert.doesNotMatch(JSON.stringify(stored), /"criteria(_gaps)?":/);
+    assert.equal(current.verdict, 'pass');
+  } finally { f.cleanup(); }
+});
+
+for (const runtime of ['claude', 'codex'])
+  test('code-review criteria: 400 criteria seal within the archive and envelope bounds on ' + runtime, () => {
+    const texts = numbered(400, ' ' + 'x'.repeat(1100)), value = criteriaFixture(texts), { f } = value;
+    try {
+      const evidence = 'é'.repeat(80);
+      const input = criteriaInput(value, allMet(400, evidence), { runtime });
+      const { sealed, prior, current } = sealedVerdicts(value, input);
+      const manifest = JSON.parse(fs.readFileSync(sealed.artifact_ref));
+      assert.equal(prior.criteria.length, 400);
+      assert.equal(Buffer.byteLength(prior.criteria[399].line_text), 1024);
+      assert.equal(prior.criteria[399].evidence, evidence);
+      assert.deepEqual(current.criteria, prior.criteria);
+      assert.equal(current.verdict, 'pass');
+      assert.ok(Buffer.byteLength(JSON.stringify(sealed.envelope)) <= roleArtifact.ENVELOPE_MAX_BYTES);
+      assert.doesNotMatch(JSON.stringify([sealed.envelope, manifest]), /"criteria(_gaps)?":/);
+      for (const file of [sealed.artifact_ref, path.join(f.root, manifest.files.findings.path)])
+        assert.ok(fs.statSync(file).size <= 4 * 1024 * 1024);
+    } finally { f.cleanup(); }
+  });
+
+test('code-review criteria: a hold-mode review of 401 expected criteria seals as incomplete', () => {
+  const value = criteriaFixture(numbered(401)), { f } = value;
+  try {
+    const input = criteriaInput(value, allMet(400));
+    const { prior, current } = sealedVerdicts(value, input);
+    assert.equal(current.verdict, 'incomplete');
+    assert.equal(current.review_completeness, 'incomplete');
+    assert.equal(current.criteria.length, 400);
+    assert.deepEqual(prior.criteria_gaps, { listed: 401, missing: [] });
+    assert.deepEqual(current.criteria_gaps, prior.criteria_gaps);
+    assert.deepEqual(input.result.limitations, ['401 acceptance criteria are listed; only the first 400 can be judged']);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, texts, criteria, expected, gaps] of [
+  ['a missing verdict', CRITERIA_TEXTS, [answered(1)], sealedCriteria([[1, 'met']]),
+    { listed: 2, missing: [{ ticket: CRITERIA_TICKET, index: 2, line_text: '- ' + CRITERIA_TEXTS[1] }] }],
+  ['a not met verdict', CRITERIA_TEXTS, [answered(1, 'not met'), answered(2)],
+    sealedCriteria([[1, 'not met'], [2, 'met']]), undefined],
+  ['401 expected criteria', numbered(401), allMet(400),
+    sealedCriteria(allMet(400).map(entry => [entry.index, 'met']), numbered(401)), { listed: 401, missing: [] }],
+]) test('code-review criteria: report mode seals a complete pass with ' + name, () => {
+  const value = criteriaFixture(texts), { f } = value;
+  try {
+    const input = criteriaInput(value, criteria, { reviewMode: 'report' });
+    const { prior, current } = sealedVerdicts(value, input);
+    for (const verdict of [prior, current]) {
+      assert.equal(verdict.verdict, 'pass');
+      assert.equal(verdict.review_completeness, 'complete');
+      assert.deepEqual(verdict.findings, []);
+      assert.deepEqual(verdict.criteria, expected);
+      assert.deepEqual(verdict.criteria_gaps, gaps);
+    }
+  } finally { f.cleanup(); }
+});
+
+for (const tracked of [true, false])
+  test('code-review criteria: a disputed criterion carried into round 2 authenticates, plan tracked=' + tracked, () => {
+    const value = criteriaFixture(CRITERIA_TEXTS, { tracked }), { f, fixtures, core, plan, planAcceptance } = value;
+    try {
+      roleArtifact.sealJudgment(criteriaInput(value, [answered(1, 'not met'), answered(2)]));
+      assert.equal(f.git(['ls-files', '--', plan]), tracked ? plan : '');
+      const file = JSON.stringify({ schema: 'shipyard.code-review-disagreements.v1', entries: [{ path: plan,
+        line_text: '- ' + CRITERIA_TEXTS[0], occurrence: 1, reason: 'The queue already retries', recorded_by: 'operator' }] });
+      fs.writeFileSync(path.join(f.root, '.planning/phases', f.phase, 'code-review-disagreements.json'), file);
+      const binding = f.advance(2), prior = historyOf(f).at(-1), head = f.git(['rev-parse', 'HEAD']);
+      const readSource = core.createSourceReader({ head, git: (args, maximum) =>
+        execFileSync('git', ['-C', f.root, ...args], { encoding: 'utf8', maxBuffer: maximum }) });
+      const deltaDiff = f.git(['diff', '--unified=50', prior.head, head,
+        ...require('../../plugins/delivery-pipeline/scripts/development-artifacts.cjs').productPathspec()]);
+      const disagreements = core.parseDisagreements(file,
+        { priorFindings: core.carryPriorFindings({ priorFindings: prior, deltaDiff, readSource }) });
+      const priorFindings = core.carryPriorFindings({ priorFindings: prior, deltaDiff, disagreements, readSource });
+      assert.equal(priorFindings[0].identity === null, !tracked);
+      const answer = { review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [], dispositions: [],
+        criteria: [answered(1, 'not met'), answered(2)] };
+      const input = f.input(binding, 2, prior.head, { ...answer, criteria: [] });
+      fixtures.setOriginalReview(input, answer, priorFindings);
+      fixtures.retainPlanningInput(f, input, f.root, null, { criterionGate: true, planAcceptance });
+      const { current } = sealedVerdicts(value, input);
+      assert.equal(current.round, 2);
+      assert.equal(current.verdict, 'pass');
+      assert.equal(current.blocking_count, 0);
+      assert.equal(current.disagreement_suppressed, 1);
+      assert.deepEqual(current.findings.map(finding => [finding.criterion, finding.blocking, finding.suppressed]),
+        [[{ ticket: CRITERIA_TICKET, index: 1 }, false, true]]);
+      assert.equal(current.criteria[0].verdict, 'not met');
+    } finally { f.cleanup(); }
+  });
+
+for (const reviewMode of ['hold', 'report'])
+  test('code-review criteria: cut evidence and dropped entries replay in ' + reviewMode + ' mode', () => {
+    const texts = numbered(3), value = criteriaFixture(texts), { f } = value;
+    try {
+      const input = criteriaInput(value, [answered(1, 'met', 'a' + 'é'.repeat(200)), { ...answered(2), note: 'extra' },
+        answered(3, 'met'), answered(3, 'not met')], { reviewMode });
+      const { current } = sealedVerdicts(value, input);
+      assert.deepEqual(current.criteria, sealedCriteria([[1, 'met', 'a' + 'é'.repeat(79)]], texts));
+      assert.deepEqual(current.criteria_gaps, { listed: 3, missing: [2, 3].map(index =>
+        ({ ticket: CRITERIA_TICKET, index, line_text: '- ' + texts[index - 1] })) });
+      assert.equal(current.verdict, reviewMode === 'hold' ? 'incomplete' : 'pass');
+    } finally { f.cleanup(); }
+  });
+
+test('code-review criteria: a malformed finding criterion, criteria list or criteria_gaps is refused', () => {
+  const value = criteriaFixture(), { f } = value;
+  try {
+    const input = criteriaInput(value, [answered(1, 'not met')]);
+    const refused = (code, mutate) => {
+      const result = structuredClone(input.result);
+      mutate(result);
+      assert.throws(() => roleArtifact.sealJudgment({ ...input, result }), error => error.code === code, String(mutate));
+    };
+    for (const criterion of [null, 'T-52-01#1', { ticket: CRITERIA_TICKET }, { ticket: CRITERIA_TICKET, index: 0 },
+      { ticket: CRITERIA_TICKET, index: 1.5 }, { ticket: CRITERIA_TICKET, index: '1' }, { ticket: '', index: 1 },
+      { ticket: CRITERIA_TICKET, index: 1, extra: true }])
+      refused('INCOMPLETE_FINDING', result => { result.findings[0].criterion = criterion; });
+    const entry = input.result.criteria[0], gap = input.result.criteria_gaps.missing[0];
+    for (const criteria of [null, {}, Array(401).fill(entry), [null], [{ ...entry, extra: true }], [{ ...entry, index: 0 }],
+      [{ ...entry, verdict: 'unknown' }], [{ ...entry, evidence: 'x'.repeat(161) }], [{ ...entry, line_text: 'x'.repeat(1025) }]])
+      refused('INVALID_RESULT', result => { result.criteria = criteria; });
+    for (const gaps of [null, [], { listed: 0, missing: [] }, { listed: 1.5, missing: [] }, { listed: 2 },
+      { listed: 2, missing: {} }, { listed: 2, missing: [], extra: true }, { listed: 2, missing: Array(401).fill(gap) },
+      { listed: 2, missing: [{ ...gap, index: -1 }] }, { listed: 2, missing: [{ ...gap, line_text: 'x'.repeat(1025) }] }])
+      refused('INVALID_RESULT', result => { result.criteria_gaps = gaps; });
+    assert.ok(roleArtifact.sealJudgment(input).artifact_ref);
+  } finally { f.cleanup(); }
 });
 
 assert.equal(d37Selected, 14, 'exact role-artifact D37 registration');
