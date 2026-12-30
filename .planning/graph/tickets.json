@@ -16001,9 +16001,7 @@
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/unit/claude-integrator-parts.test.cjs",
         "tests/unit/codex-integrator-parts.test.cjs",
-        "tests/unit/integrator-reference.test.cjs",
-        "tests/unit/claude-role-host.test.cjs",
-        "tests/unit/source-contract.test.cjs"
+        "tests/unit/integrator-reference.test.cjs"
       ],
       "risk": "medium",
       "type": "tdd",
@@ -16077,8 +16075,7 @@
         "plugins/shipyard/package-build.json",
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/unit/claude-runtime-host.test.cjs",
-        "tests/unit/codex-arch-review-context.test.cjs",
-        "tests/unit/claude-role-host.test.cjs"
+        "tests/unit/codex-arch-review-context.test.cjs"
       ],
       "risk": "high",
       "type": "tdd",

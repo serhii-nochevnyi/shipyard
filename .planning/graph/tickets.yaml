@@ -8912,7 +8912,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/references/integrator.md, docs/gsd_multilevel_delivery_pipeline.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/integrator.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-integrator-parts.test.cjs, tests/unit/codex-integrator-parts.test.cjs, tests/unit/integrator-reference.test.cjs, tests/unit/claude-role-host.test.cjs, tests/unit/source-contract.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/delivery-pipeline/references/integrator.md, docs/gsd_multilevel_delivery_pipeline.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-role-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/references/integrator.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-integrator-parts.test.cjs, tests/unit/codex-integrator-parts.test.cjs, tests/unit/integrator-reference.test.cjs]
     risk: medium
     human_checkpoint: false
     checkpoint: null
@@ -8956,7 +8956,7 @@ tickets:
     dependency_epoch: null
     cross_phase_deps: []
     cross_repo_deps: []
-    files: [plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-runtime-host.test.cjs, tests/unit/codex-arch-review-context.test.cjs, tests/unit/claude-role-host.test.cjs]
+    files: [plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-runtime-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-runtime-host.test.cjs, tests/unit/codex-arch-review-context.test.cjs]
     risk: high
     human_checkpoint: true
     checkpoint: merge
