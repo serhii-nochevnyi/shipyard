@@ -678,6 +678,12 @@ function recordedMerge(root, plan) {
   return normalizeForHash(text) === rendered ? { text, pr, completed } : null;
 }
 
+// @contract: true only when a plan in these phase directories has a summary that recordedMerge accepts.
+function phaseHasRecordedMerge(root, phaseDirs) {
+  const paths = { root, phases: path.join(root, '.planning', 'phases') };
+  return collectPlans(paths, phaseDirs, Infinity).plans.some((plan) => recordedMerge(root, plan) !== null);
+}
+
 // @invariant: missing merge facts come from the recorded summary; a PR in another status or number replaces it.
 function effectiveObservation(entry, record) {
   const observed = { entry, keptSummary: null };
@@ -1566,6 +1572,7 @@ module.exports = {
   buildSnapshot,
   checkSnapshot,
   intactGeneratedFiles,
+  phaseHasRecordedMerge,
   run,
   marker,
   FILE_MARKER,

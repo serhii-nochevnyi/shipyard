@@ -309,12 +309,14 @@ function parseFrontmatter(text) {
 }
 
 const PLAN_LIST_ITEM = /^(?:[-*]|\d+\.)\s+/;
+const SUCCESS_CRITERIA = /^[ \t]*<success_criteria>([\s\S]*?)<\/success_criteria>/gim;
 
-function listItems(lines, wrapped) {
+function listItems(lines, wrapped, unlisted) {
   const items = [];
   for (const line of lines) {
     if (PLAN_LIST_ITEM.test(line.trim())) items.push(line.trim());
     else if (wrapped && items.length && /^\s+\S/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
+    else if (unlisted && line.trim()) unlisted.push(line.trim());
   }
   return items;
 }
@@ -330,9 +332,32 @@ function planSection(plan, name, wrapped = false) {
 // @contract: criteria are list items under "## Acceptance criteria" and in every GSD <success_criteria> block.
 function planAcceptanceCriteria(plan) {
   const criteria = planSection(plan, 'Acceptance criteria', true);
-  for (const match of String(plan).matchAll(/^[ \t]*<success_criteria>([\s\S]*?)<\/success_criteria>/gim))
+  for (const match of String(plan).matchAll(SUCCESS_CRITERIA))
     for (const line of listItems(match[1].split(/\r?\n/), true)) if (!criteria.includes(line)) criteria.push(line);
   return criteria;
 }
 
-module.exports = { parseFrontmatter, stripComment, splitFlow, scalar, planSection, planAcceptanceCriteria };
+// @contract: one entry per criteria section with text the parser does not return: the first such line.
+function planUnlistedCriteriaText(plan) {
+  const text = String(plan).replace(/<!--[\s\S]*?-->/g, '');
+  const found = [];
+  const judge = (lines, returned = Infinity) => {
+    const unlisted = [];
+    const items = listItems(lines, true, unlisted);
+    const first = unlisted[0] ?? items[returned];
+    if (first !== undefined) found.push(first);
+  };
+  const lines = text.replace(SUCCESS_CRITERIA, '').split(/\r?\n/);
+  const start = lines.findIndex((line) => /^#{2,3}\s+Acceptance criteria\s*$/i.test(line.trim()));
+  if (start >= 0) {
+    const level = lines[start].trim().match(/^#+/)[0].length;
+    const peer = new RegExp(`^#{1,${level}}\\s+`);
+    const end = lines.findIndex((line, index) => index > start && peer.test(line));
+    judge(lines.slice(start + 1, end < 0 ? lines.length : end), planSection(plan, 'Acceptance criteria', true).length);
+  }
+  for (const match of text.matchAll(SUCCESS_CRITERIA)) judge(match[1].split(/\r?\n/));
+  return found;
+}
+
+module.exports = { parseFrontmatter, stripComment, splitFlow, scalar, planSection, planAcceptanceCriteria,
+  planUnlistedCriteriaText };

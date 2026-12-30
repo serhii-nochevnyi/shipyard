@@ -6,7 +6,7 @@
 
 const path = require('path');
 const { suite, test, done, assert } = require('./assert-harness.cjs');
-const { parseFrontmatter, stripComment, planSection, planAcceptanceCriteria } =
+const { parseFrontmatter, stripComment, planSection, planAcceptanceCriteria, planUnlistedCriteriaText } =
   require(path.join(__dirname, '..', '..', 'plugins', 'delivery-pipeline', 'scripts', 'frontmatter.cjs'));
 
 const fm = (body) => parseFrontmatter(`---\n${body}\n---\n\n# Body\n`);
@@ -210,6 +210,39 @@ test('a heading above the GSD block keeps the heading result unchanged and adds 
   assert.deepStrictEqual(planAcceptanceCriteria(patched), planAcceptanceCriteria(gsd));
   assert.deepStrictEqual(planAcceptanceCriteria('## Acceptance criteria\n- one\n\n## Notes\n' + '<success_criteria>\n- one\n- extra\n</success_criteria>\n'),
     ['- one', '- extra']);
+});
+
+test('list items, wrapped lines, blank lines and HTML comments are not unlisted text', () => {
+  const plan = ['## Acceptance criteria', '', '<!-- a note', 'over two lines -->', '- [ ] one', '  wrapped onto a second line', '', '2. two <!-- aside -->', '',
+    '## Test strategy', 'prose outside the section', '<success_criteria>', '<!-- note -->', '* three', '</success_criteria>'].join('\n');
+  assert.deepStrictEqual(planUnlistedCriteriaText(plan), []);
+  assert.deepStrictEqual(planUnlistedCriteriaText('## Goal\nship it\n'), []);
+});
+
+test('the first unlisted line of each criteria section is returned', () => {
+  const plan = ['## Acceptance criteria', '- one', '### Later checks', '- two', '## Next', 'outside',
+    '<success_criteria>', '- three', 'Done when green.', 'And more.', '</success_criteria>',
+    '<success_criteria>', '| Case | Result |', '</success_criteria>'].join('\r\n');
+  assert.deepStrictEqual(planUnlistedCriteriaText(plan), ['### Later checks', 'Done when green.', '| Case | Result |']);
+  assert.deepStrictEqual(planAcceptanceCriteria(plan), ['- one', '- three']);
+});
+
+test('the acceptance section runs to the next heading of the same or a higher level', () => {
+  assert.deepStrictEqual(planUnlistedCriteriaText('## Acceptance criteria\n- one\n### Sub\n- two\n'), ['### Sub']);
+  assert.deepStrictEqual(planUnlistedCriteriaText('### Acceptance criteria\n- one\n#### Sub\n- two\n'), ['#### Sub']);
+  assert.deepStrictEqual(planUnlistedCriteriaText('### Acceptance criteria\n- one\n## Next\nprose\n'), []);
+  assert.deepStrictEqual(planUnlistedCriteriaText('### Acceptance criteria\n- one\n### Next\nprose\n'), []);
+});
+
+test('an item the parser loses behind a commented-out heading is returned', () => {
+  const plan = '## Acceptance criteria\n- a\n<!--\n### Deferred\n-->\n- b\n';
+  assert.deepStrictEqual(planAcceptanceCriteria(plan), ['- a']);
+  assert.deepStrictEqual(planUnlistedCriteriaText(plan), ['- b']);
+});
+
+test('a success_criteria block inside the acceptance section is judged once, as its own section', () => {
+  assert.deepStrictEqual(planUnlistedCriteriaText('## Acceptance criteria\n- a\n\n<success_criteria>\n- b\n</success_criteria>\n'), []);
+  assert.deepStrictEqual(planUnlistedCriteriaText('## Acceptance criteria\n- a\n\n<success_criteria>\nAll measurable.\n</success_criteria>\n'), ['All measurable.']);
 });
 
 done();

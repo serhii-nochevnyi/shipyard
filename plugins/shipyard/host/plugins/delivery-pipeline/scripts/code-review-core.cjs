@@ -8,6 +8,8 @@ const ROUND_CEILING = 5;
 const LINEAGE_BOUND = 32;
 const PORTION_BOUND = 24;
 const FINAL_BOUND = 8;
+// @contract: the most acceptance criteria one final phase review supports.
+const CRITERIA_MAX = 400;
 const INCOMPLETE_BOUND = 2;
 const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
 const PART_MAX_BYTES = 32 * 1024;
@@ -711,4 +713,4 @@ function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(
 module.exports = { FIX_DECISION_CHANGES, FIX_DECISION_TOUCHES, fixDecision, PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
-  assemblePacket, reuseKey, oneLine };
+  assemblePacket, reuseKey, oneLine, CRITERIA_MAX };
