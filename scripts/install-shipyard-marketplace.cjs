@@ -34,7 +34,9 @@ function run(command, args, env = process.env, timeout = 300000) {
 function capture(command, args, env = process.env) {
   const timeout = command === 'codex' && args.join(' ') === 'plugin list --json' ? CODEX_PLUGIN_LIST_TIMEOUT_MS : 30000;
   const result = spawnSync(command, args, { encoding: 'utf8', timeout, env });
-  if (result.error || result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed`);
+  if (result.error || result.status !== 0) {
+    throw new Error(`${command} ${args.join(' ')} failed: ${result.error?.message || result.stderr?.trim() || result.status}`);
+  }
   return JSON.parse(result.stdout);
 }
 function gitOut(cwd, args) {
@@ -226,7 +228,8 @@ function setupCodexHost(source, execute = run, read = capture, inspect = inspect
   let env = target.env;
   const home = path.resolve(pluginHome || target.home);
   let listed;
-  try { listed = read('codex', ['plugin', 'list', '--json'], env); } catch { throw new Error('Cannot verify installed Shipyard plugin'); }
+  try { listed = read('codex', ['plugin', 'list', '--json'], env); }
+  catch (error) { throw new Error(`Cannot verify installed Shipyard plugin: ${error.message}`, { cause: error }); }
   env = isolatedEnvironment('codex', env, target.home);
   const plugin = listed.installed.find(p => p.pluginId === 'shipyard@shipyard' && p.enabled);
   if (!plugin) throw new Error('Shipyard plugin is not installed and enabled');
@@ -245,7 +248,7 @@ function ensureWithEnvironment(runtime, env, ensureRuntime, runCommand = run) {
   if (ensureRuntime === ensure) {
     // @contract: Run the unchanged ensure helper with CODEX_HOME supplied as child env.
     runCommand(process.execPath, [path.join(__dirname, 'ensure-gsd-plugin.cjs'), runtime], env,
-      PLUGIN_LIST_WRAPPER_TIMEOUT_MS);
+      runtime === 'codex' ? PLUGIN_LIST_WRAPPER_TIMEOUT_MS : undefined);
     return;
   }
   return ensureRuntime(runtime, env);

@@ -10,6 +10,8 @@ const { spawnSync } = require('node:child_process');
 const { ensure } = require('./ensure-gsd-plugin.cjs');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+// @invariant: Exceeds any live lock holder: the hook allows 600 s, and an unwrapped run's child limits sum below this.
+const STALE_LOCK_MS = 3600000;
 
 function isolatedEnvironment(runtime, env, home) {
   for (const key of runtime === 'codex' ? ['CODEX_HOME'] : ['CLAUDE_HOME', 'CLAUDE_CONFIG_DIR'])
@@ -89,8 +91,12 @@ function bootstrap({ packageRoot = path.resolve(__dirname, '../..'), projectDir 
   fs.mkdirSync(stateDir, { recursive: true });
   const lock = path.join(stateDir, 'install.lock');
   try { fs.mkdirSync(lock); } catch (error) {
-    if (error.code === 'EEXIST') throw new Error(`Shipyard setup already running (lock: ${lock}); retry after it completes`);
-    throw error;
+    if (error.code !== 'EEXIST') throw error;
+    // @contract: A killed run never reaches finally, so its lock is reclaimed by age.
+    if (Date.now() - fs.statSync(lock).mtimeMs <= STALE_LOCK_MS)
+      throw new Error(`Shipyard setup already running (lock: ${lock}); retry after it completes`);
+    fs.rmdirSync(lock);
+    fs.mkdirSync(lock);
   }
   try {
     let previous;

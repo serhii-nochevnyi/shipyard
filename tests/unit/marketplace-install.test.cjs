@@ -155,14 +155,28 @@ console.log=()=>{};
 require(process.env.TEST_BOOTSTRAP).bootstrap({packageRoot:process.env.TEST_PACKAGE});
 process.stdout.write(JSON.stringify(calls));`;
   const spyHome = path.join(tmp, 'spy-home');
-  const spied = spawnSync(process.execPath, ['-e', spy], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: spyHome,
-    SHIPYARD_CODEX_CAPABILITIES_FILE: path.join(tmp, 'capabilities.json'), TEST_PACKAGE: out,
+  const spyBootstrap = () => spawnSync(process.execPath, ['-e', spy], { encoding: 'utf8', env: { PATH: process.env.PATH,
+    HOME: spyHome, SHIPYARD_CODEX_CAPABILITIES_FILE: path.join(tmp, 'capabilities.json'), TEST_PACKAGE: out,
     TEST_BOOTSTRAP: path.join(root, 'scripts/bootstrap-shipyard-plugin.cjs') } });
+  const spied = spyBootstrap();
   assert.equal(spied.status, 0, spied.stderr);
-  const limits = new Map(JSON.parse(spied.stdout));
-  assert.equal(limits.get('codex plugin list --json'), 300000);
-  assert.equal(limits.get('codex plugin marketplace list --json'), 180000);
-  assert.equal(limits.get('bash install-shipyard-codex.sh'), 600000);
+  const calls = JSON.parse(spied.stdout);
+  const limits = line => calls.filter(call => call[0] === line).map(call => call[1]);
+  assert.deepEqual(limits('codex plugin list --json'), [300000, 300000]);
+  assert.deepEqual(limits('codex plugin marketplace list --json'), [180000]);
+  assert.deepEqual(limits('bash install-shipyard-codex.sh'), [600000]);
+  const lock = path.join(spyHome, '.codex/shipyard-plugin/install.lock');
+  const age = minutes => { const at = new Date(Date.now() - minutes * 60000); fs.utimesSync(lock, at, at); };
+  fs.mkdirSync(lock);
+  age(50);
+  const held = spyBootstrap();
+  assert.notEqual(held.status, 0, 'a lock a live holder may own is kept');
+  assert.match(held.stderr, /Shipyard setup already running/);
+  assert(fs.existsSync(lock));
+  age(70);
+  const reclaimed = spyBootstrap();
+  assert.equal(reclaimed.status, 0, reclaimed.stderr);
+  assert.equal(fs.existsSync(lock), false);
   const claude=JSON.parse(fs.readFileSync(path.join(root,'plugins/delivery-pipeline/.claude-plugin/plugin.json')));
   assert.deepEqual(claude.dependencies,['gsd-core@gsd-core']);
   const market=JSON.parse(fs.readFileSync(path.join(root,'.claude-plugin/marketplace.json')));
