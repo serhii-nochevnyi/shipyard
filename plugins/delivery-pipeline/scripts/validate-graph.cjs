@@ -36,7 +36,7 @@ const { parse: parseDecl, mayIntersect, literalPrefix, GRAMMAR } = require(path.
 const { applies, conventionalType, CONVENTIONAL_TYPES, subjectViolations } = require(path.join(__dirname, 'pr-hygiene.cjs'));
 const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
 const { deliverPlan } = require('./plan-delivery.cjs');
-const { loadConfig, repoValue, epicJiraFor } = require(path.join(__dirname, 'pipeline-config.cjs'));
+const { loadConfig, repoValue, epicJiraFor, EPIC_JIRA_KEY_RE } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { normalizeTicketId, samePhase, projectPhaseDependencies, readIndependentEpics } = require('./phase-dependencies.cjs');
 
 const ROOT = process.cwd();
@@ -115,19 +115,66 @@ function computedBranch(id, title, type, jira) {
 const BRANCH_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9._/-]*[a-zA-Z0-9])?$/;
 const safeBranch = (name) => typeof name === 'string' && BRANCH_RE.test(name) && !name.includes('..');
 
+const warnings = [];
 const previousView = (() => {
+  const file = path.join(GRAPH_DIR, 'tickets.json');
   try {
-    return JSON.parse(fs.readFileSync(path.join(GRAPH_DIR, 'tickets.json'), 'utf8')) || {};
-  } catch {
-    return {};
+    const view = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (view && typeof view === 'object') return view;
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
   }
+  warnings.push(`previous view ${path.relative(ROOT, file)} cannot be read, so every branch name is computed again — restore it from git if names were already recorded`);
+  return {};
 })();
 
-// @security: a recorded name becomes a git ref, so it passes the safe character rule or is ignored.
-function recordedName(section, key) {
+const typedPrefix = (integration) => new RegExp(`^(?:${[integration, ...CONVENTIONAL_TYPES].join('|')})/`);
+const RECORDED_FORMS = { tickets: typedPrefix('ticket'), epics: typedPrefix('epic') };
+
+// @security: a recorded name becomes a git ref, so only a safe name in a Shipyard branch form is kept.
+function recordedName(section, key, label) {
   const rows = previousView[section];
   const name = rows && Object.hasOwn(rows, key) ? rows[key]?.branch : null;
-  return safeBranch(name) ? name : null;
+  if (name === null || name === undefined) return null;
+  if (safeBranch(name) && RECORDED_FORMS[section].test(name)) return name;
+  warnings.push(`${label}: recorded branch ${JSON.stringify(name)} is unsafe or not a Shipyard branch name, so it is ignored and the name is computed`);
+  return null;
+}
+
+const KEYED_NAME_RE = new RegExp(`^((?:${CONVENTIONAL_TYPES.join('|')})/)(?:[A-Z][A-Z0-9]+-\\d+-)?([^/]+)$`);
+
+function checkoutOf(repo) {
+  const { repositorySlug } = require('./comment-policy.cjs');
+  if (!repo || repo.toLowerCase() === repositorySlug(ROOT)?.toLowerCase()) return ROOT;
+  const config = loadConfig(ROOT);
+  const target = config.valid && config.config.repos[repo];
+  return target && repositorySlug(target)?.toLowerCase() === repo.toLowerCase() ? target : null;
+}
+
+// @contract: a checkout that cannot be read counts as holding the branch, so its name is not changed.
+function refExists(repo, name) {
+  const root = checkoutOf(repo);
+  if (!root) return true;
+  try {
+    return execFileSync('git', ['-C', root, 'for-each-ref', `refs/heads/${name}`, `refs/remotes/origin/${name}`],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== '';
+  } catch {
+    return true;
+  }
+}
+
+function started(id) {
+  const row = deliveryStateRows[id] || {};
+  return Boolean(row.pr || row.pr_branch || row.recorded_pr || row.unverified_pr)
+    || ['branched', 'pr-open', 'merged'].includes(row.status);
+}
+
+function withCurrentKey(name, jira, ids, repos) {
+  const parts = name && jira && EPIC_JIRA_KEY_RE.test(jira) ? KEYED_NAME_RE.exec(name) : null;
+  if (!parts) return name;
+  const renamed = `${parts[1]}${jira}-${parts[2]}`;
+  if (renamed === name || ids.some(started) || repos.some((repo) => refExists(repo, name))) return name;
+  return renamed;
 }
 const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
@@ -161,7 +208,6 @@ if (planFiles.length === 0) fail('no *-PLAN.md files under .planning/phases/');
 
 let tickets = {};
 const errors = [];
-const warnings = [];
 
 for (const file of planFiles.sort()) {
   const rel = path.relative(ROOT, file);
@@ -186,6 +232,7 @@ for (const file of planFiles.sort()) {
   const title = typeof fm.title === 'string' && fm.title.trim() ? fm.title.trim() : base;
   const ticketType = fm.type ?? 'implementation';
   const jira = delivery.jira != null ? String(delivery.jira) : null;
+  const repo = delivery.repo != null && String(delivery.repo).trim() ? String(delivery.repo).trim() : null;
   tickets[id] = {
     id,
     file: rel,
@@ -208,13 +255,14 @@ for (const file of planFiles.sort()) {
     preauthorized: delivery.preauthorized === true,
     // default branch is derived from the ticket title (sanitized); an explicit
     // delivery.branch wins but must be a valid git ref chunk
-    branch: delivery.branch || recordedLegacyBranch(id) || recordedName('tickets', id)
+    branch: delivery.branch || recordedLegacyBranch(id)
+      || withCurrentKey(recordedName('tickets', id, id), jira, [id], [repo])
       || computedBranch(id, title, ticketType, jira),
     // optional projection into an external tracker (written back by
     // /shipyard:decompose Step 5); pass-through only — never a Gate 2 input
     jira,
     // null = the project's own repo (where .planning/ lives)
-    repo: delivery.repo != null && String(delivery.repo).trim() ? String(delivery.repo).trim() : null,
+    repo,
     declaredWave: Number.isInteger(fm.wave) ? fm.wave : null,
   };
   // @contract: publication refuses these titles; only the row that has one is affected, so the graph stays valid.
@@ -415,16 +463,13 @@ for (const file of planFiles.sort()) {
       stdio: ['ignore', 'pipe', 'ignore'] }).split('\0').filter(Boolean);
   } catch { tracked = []; }
   const { caseCollisions } = require('./delivery-commit-finalizer.cjs');
-  const pathConfig = loadConfig(ROOT);
-  const { repositorySlug } = require('./comment-policy.cjs');
-  const ownRepository = repositorySlug(ROOT);
   const indices = new Map([[ROOT, tracked]]);
   for (const t of Object.values(tickets)) {
     if ((deliveryStateRows[t.id] || {}).status === 'merged') continue;
     let targetTracked = tracked;
-    if (t.repo && t.repo.toLowerCase() !== ownRepository?.toLowerCase()) {
-      const target = pathConfig.valid && pathConfig.config.repos[t.repo];
-      if (!target || repositorySlug(target)?.toLowerCase() !== t.repo.toLowerCase()) {
+    const target = checkoutOf(t.repo);
+    if (target !== ROOT) {
+      if (!target) {
         warnings.push(`${t.id}: exact tracked spelling cannot be checked until pipeline.repos maps ${t.repo} to its matching checkout`);
         continue;
       }
@@ -645,7 +690,8 @@ for (const id of order) {
 }
 for (const [phase, e] of Object.entries(epics)) {
   e.base = null;
-  e.branch = recordedName('epics', phase) || (hygiene
+  const phaseTickets = order.filter((id) => String(tickets[id].phase) === phase);
+  e.branch = withCurrentKey(recordedName('epics', phase, `phase ${phase}`), e.jira, phaseTickets, e.repos) || (hygiene
     ? `feat/${e.jira ? `${e.jira}-` : ''}${e.phaseDir.replace(/^\d+-?/, '')}`
     : `epic/${e.phaseDir}`);
 }

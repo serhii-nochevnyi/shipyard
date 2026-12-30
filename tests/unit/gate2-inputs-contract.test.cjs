@@ -151,6 +151,33 @@ for (const [name, view] of [
   assert.equal(r.status, 0, r.output);
   assert.equal(r.graph.tickets['T-01-01'].branch, 'feat/add-widget-01');
   assert.equal(r.graph.epics['1'].branch, 'feat/widgets');
+  if (name === 'corrupt' || name === 'null') assert.match(r.output, /warning: .*tickets\.json.*computed/);
+  if (name === 'unsafe' || name === 'mistyped') {
+    assert.match(r.output, /warning: T-01-01: recorded branch .* ignored/);
+    assert.match(r.output, /warning: phase 1: recorded branch .* ignored/);
+  }
+});
+
+for (const [ticket, epic] of [
+  ['main', 'master'],
+  ['master', 'main'],
+  ['develop', 'release/1.2'],
+  ['epic/01-widgets', 'ticket/T-01-01-x'],
+]) test(`a recorded ${ticket} or ${epic} is not a ticket or epic branch`, t => {
+  const { run, record } = branchFixture(t);
+  record({ 'T-01-01': ticket }, epic);
+  const r = run();
+  assert.equal(r.status, 0, r.output);
+  assert.equal(r.graph.tickets['T-01-01'].branch, 'feat/add-widget-01');
+  assert.equal(r.graph.epics['1'].branch, 'feat/widgets');
+  assert.match(r.output, /warning: T-01-01: recorded branch .* ignored/);
+});
+
+test('a first validation warns about no recorded name', t => {
+  const { run } = branchFixture(t);
+  const r = run();
+  assert.equal(r.status, 0, r.output);
+  assert.doesNotMatch(r.output, /recorded branch|previous view/);
 });
 
 test('two tickets ending with the same branch still fail', t => {
