@@ -1072,3 +1072,28 @@ Plans:
 - [ ] 60-13-PLAN.md — let the codex plugin list cover a cold profile
 - [ ] 60-15-PLAN.md — release abandoned repair claims from Sentinel, admission and restart
 - [ ] 60-14-PLAN.md — release shipyard 1.6.0 with unattended delivery fixes
+
+### Phase 61: Criterion gate in phase review and secret handling
+
+**Status**: operator-approved scope from accepted ADR-042 (INV-027 Gate 1, 2026-12-28), second of two phases (R-19)
+**Goal**: the final phase code review judges every acceptance criterion of every merged ticket and a criterion that is not met stops the epic, plans carry criteria traced to requirements, and the known secret-handling gaps are closed.
+**Requirements**: REQ-277, REQ-278, REQ-279, REQ-280, REQ-281, REQ-282, REQ-283, REQ-284, REQ-285, REQ-286, REQ-287
+**Depends on**: none declared; base `main` at `48dd58282` (v1.6.0)
+**Plans**: 15 plans
+
+Plans:
+- [ ] 61-01-PLAN.md — write a checkable criterion into every repair plan
+- [ ] 61-02-PLAN.md — record in the graph which phases get the criterion rules and bound their criteria lists
+- [ ] 61-15-PLAN.md — state cited criteria in the validator test fixtures
+- [ ] 61-03-PLAN.md — refuse plans without listed and traceable criteria
+- [ ] 61-04-PLAN.md — judge listed criteria in the shared review normalizer
+- [ ] 61-05-PLAN.md — replay and project sealed criterion verdicts and state the reviewer rules
+- [ ] 61-06-PLAN.md — publish unmet and live-check criteria on the epic pull request
+- [ ] 61-07-PLAN.md — require criterion verdicts from the final review on both runtimes
+- [ ] 61-08-PLAN.md — narrow the epic integrator to behaviour that spans tickets
+- [ ] 61-09-PLAN.md — redact the secret shapes still readable in failure excerpts
+- [ ] 61-10-PLAN.md — deny the Claude file tools access to kept failure output
+- [ ] 61-11-PLAN.md — deny kept failure output to every Codex launch
+- [ ] 61-12-PLAN.md — refuse or record cloud-managed Codex policy on sandbox grants
+- [ ] 61-13-PLAN.md — document grant refusals, kept output and the known sandbox limits
+- [ ] 61-14-PLAN.md — release version 1.7.0 with the criterion gate and secret handling

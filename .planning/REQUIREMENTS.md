@@ -256,6 +256,17 @@
 - [ ] **REQ-274**: Base merge: the base check expects the remote tip, a leftover `AUTO_MERGE` without a merge does not stop the run, and a claim with nothing published is settled.
 - [ ] **REQ-275**: Publication and planning state: a child of a merged parent can be published, the projection never unchecks a finished requirement or rewrites the record of a merged plan without new facts, and graph validation keeps the branch names already recorded.
 - [ ] **REQ-276**: Installer: the `codex plugin list` limit covers a cold profile.
+- [ ] **REQ-277**: Verdicts: the final phase code review returns `met`, `not met` or `not verifiable` with evidence for every acceptance criterion of every merged ticket. Every final review, delta included, judges every criterion. A missing verdict makes the review `incomplete` under the existing counters, so the host never accepts a `pass` without all verdicts.
+- [ ] **REQ-278**: Blocking: `not met` blocks on its own, without a file and line. This amends ADR-032 for criterion verdicts only. A wrong or impossible `not met` is answered through the existing disagreement record and then by a person; no command is added.
+- [ ] **REQ-279**: Live check: only a criterion that can be judged from the diff may block. A criterion that needs a command run or a stand is `not verifiable`, is sealed into the review result and is posted in the epic pull request comment. Plan verification commands stay checked by the host.
+- [ ] **REQ-280**: Reach: the gate applies to phase code review of epic phases with `code_review: hold`. In `report` mode verdicts are shown and nothing is held. Under `direct-to-main` there is no gate. For epic phases the integrator keeps only the check of behaviour that spans tickets; under `direct-to-main` it keeps its full acceptance sweep.
+- [ ] **REQ-281**: Criteria: a repair plan states a criterion that can be checked, never a reference to its Goal, and Gate 2 refuses a plan with no listed criterion.
+- [ ] **REQ-282**: Source: the source of criteria is the requirements held in the repository. Gate 2 checks that every requirement of the phase is in a plan and that plan criteria cite their requirement ids. An external story is first recorded as a requirement.
+- [ ] **REQ-283**: Migration: the new review and Gate 2 rules apply only to phases with no delivered ticket.
+- [ ] **REQ-284**: Secrets: the redaction shapes named by the phase 59 reviews are closed, and the kept failure output is denied to every Codex launch and to the Claude tools.
+- [ ] **REQ-285**: Cloud-managed Codex policy: where the outbound check can detect it, a grant is refused. Where it cannot, the grant applies, the host warns, records the fact and the README states the limit.
+- [ ] **REQ-286**: Documentation: the README states the grant refusals, and where raw output is kept and that it is unredacted.
+- [ ] **REQ-287**: Linux sockets: ADR-041 R-4 is restated: a Linux socket grant is refused in its sockets with a warning, not in the launch. No code changes.
 
 ## Out of Scope
 
@@ -513,6 +524,17 @@
 | REQ-274 | Phase 60 | Pending |
 | REQ-275 | Phase 60 | Pending |
 | REQ-276 | Phase 60 | Pending |
+| REQ-277 | Phase 61 | Pending |
+| REQ-278 | Phase 61 | Pending |
+| REQ-279 | Phase 61 | Pending |
+| REQ-280 | Phase 61 | Pending |
+| REQ-281 | Phase 61 | Pending |
+| REQ-282 | Phase 61 | Pending |
+| REQ-283 | Phase 61 | Pending |
+| REQ-284 | Phase 61 | Pending |
+| REQ-285 | Phase 61 | Pending |
+| REQ-286 | Phase 61 | Pending |
+| REQ-287 | Phase 61 | Pending |
 
 **Coverage:**
 - v1 requirements: 245 total
