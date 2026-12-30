@@ -1072,3 +1072,11 @@ Plans:
 - [ ] 60-13-PLAN.md — let the codex plugin list cover a cold profile
 - [ ] 60-15-PLAN.md — release abandoned repair claims from Sentinel, admission and restart
 - [ ] 60-14-PLAN.md — release shipyard 1.6.0 with unattended delivery fixes
+
+### Phase 61: Criterion gate in phase review and secret handling
+
+**Status**: operator-approved scope from accepted ADR-042 (INV-027 Gate 1, 2026-12-28), second of two phases (R-19)
+**Goal**: the final phase code review judges every acceptance criterion of every merged ticket and a criterion that is not met stops the epic, plans carry criteria traced to requirements, and the known secret-handling gaps are closed.
+**Requirements**: REQ-277, REQ-278, REQ-279, REQ-280, REQ-281, REQ-282, REQ-283, REQ-284, REQ-285, REQ-286, REQ-287
+**Depends on**: none declared; base `main` at `48dd58282` (v1.6.0)
+**Plans**: to be planned
