@@ -58,6 +58,85 @@ function foreignRepo(dir) {
 
 function noopRun() {}
 
+const GSD_SYNC = path.join(path.dirname(SCRIPT), 'gsd-sync.cjs');
+
+function projectionFixture() {
+  const f = fixture();
+  const planning = path.join(f.wt, '.planning');
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(planning, file)), { recursive: true });
+    fs.writeFileSync(path.join(planning, file), text);
+  };
+  write('PROJECT.md', '# shipyard\n\n## Core Value\nOne truthful workflow\n');
+  write('ROADMAP.md', ['# Roadmap: shipyard', '', '## Requirements', '', '- **SYNC-01** — State matches the graph.', '',
+    '## Phases', '', '### Phase 1: Foundation', '**Requirements**: SYNC-01', ''].join('\n'));
+  write('phases/01-foundation/01-01-PLAN.md', ['---', 'phase: 1', 'plan: 1', 'title: Projection',
+    'files_modified: [src.txt]', 'requirements: [SYNC-01]', 'delivery:', '  ticket: T-01-01', '---', '',
+    '## Goal', '', 'Project the merged plan.', ''].join('\n'));
+  write('phases/01-foundation/INTEGRATION.md',
+    '# Integration\n\nVerdict: passed\n\n## Verification evidence\n- node --test tests/unit/gsd-sync.test.cjs: exit 0\n');
+  write('graph/tickets.json', JSON.stringify({ tickets: { 'T-01-01': { phase: '1', branch: 'ticket/merged', pr_base: 'main' } } }));
+  const observe = (entry) => write('graph/delivery-state.json', JSON.stringify({ 'T-01-01': entry }));
+  const env = { ...process.env, SHIPYARD_PLANNING_WRITER_ROOT: path.join(f.dir, 'writers') };
+  const project = () => execFileSync(process.execPath, [GSD_SYNC, '--graph', f.graphDir], { cwd: f.wt, env, stdio: 'pipe' });
+  observe({ status: 'merged', pr: 7, since: '2026-09-10T10:00:00Z' });
+  project();
+  fs.writeFileSync(path.join(f.wt, '.gitignore'), '.planning/graph/delivery-state.json\n.planning/graph/*.lock\n');
+  git(f.wt, 'add', '.');
+  git(f.wt, 'commit', '--quiet', '-m', 'verified projection');
+  git(f.wt, 'push', '--quiet', 'origin', 'main');
+  const lostPr = () => {
+    observe({ branch: 'ticket/merged', pr: null, status: 'pending', since: '2026-12-01T00:00:00Z' });
+    project();
+  };
+  const preflight = (extra = {}) => {
+    const account = mock.method(os, 'userInfo', () => ({ homedir: f.dir }));
+    try { return pre.preflight({ worktree: f.wt, base: 'main', graphDir: f.graphDir, run: lostPr, ...extra }); }
+    finally { account.mock.restore(); }
+  };
+  const tracked = () => git(f.wt, 'status', '--porcelain', '--untracked-files=no');
+  return { ...f, planning, preflight, tracked };
+}
+
+suite('sentinel-preflight: projection drift (D-11)');
+
+test('a merged ticket whose PR is no longer found does not stop this round or the next', () => {
+  const f = projectionFixture();
+  f.preflight();
+  assert.strictEqual(f.tracked(), 'M .planning/STATE.md');
+  f.preflight();
+  f.preflight({ keepLocal: true });
+});
+
+const refusesOnly = (file) => (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes(file)
+  && !error.message.includes('.planning/STATE.md');
+
+test('a hand-edited tracked file still refuses beside the tolerated projection drift', () => {
+  const f = projectionFixture();
+  f.preflight();
+  for (const file of ['.planning/REQUIREMENTS.md', '.planning/phases/01-foundation/01-01-SUMMARY.md',
+    '.planning/phases/01-foundation/01-01-PLAN.md', '.planning/ROADMAP.md', 'src.txt']) {
+    const target = path.join(f.wt, file);
+    const original = fs.readFileSync(target, 'utf8');
+    fs.appendFileSync(target, '\nA hand edit.\n');
+    assert.throws(() => f.preflight(), refusesOnly(file), file);
+    fs.writeFileSync(target, original);
+  }
+  f.preflight();
+});
+
+test('a generated file the sync did not write, or a staged one, still refuses', () => {
+  const f = projectionFixture();
+  const stateFile = path.join(f.planning, 'STATE.md');
+  fs.appendFileSync(stateFile, '\nA hand edit.\n');
+  assert.throws(() => f.preflight({ run: noopRun }),
+    (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes('.planning/STATE.md'));
+  f.preflight();
+  git(f.wt, 'add', '.planning/STATE.md');
+  assert.throws(() => f.preflight(),
+    (error) => error.code === 'WORKTREE_DIRTY' && error.message.includes('.planning/STATE.md'));
+});
+
 suite('sentinel-preflight: single repository');
 
 test('unreachable origin refuses with a scoped preflight retry', () => {

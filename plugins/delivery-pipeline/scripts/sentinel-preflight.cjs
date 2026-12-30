@@ -178,10 +178,22 @@ function statusEntries(worktree, env) {
   return raw.split('\n').filter(Boolean).map((line) => ({ status: line.slice(0, 2), path: line.slice(3) }));
 }
 
-// @invariant: untracked files are exempt; tracked drift refuses unless the caller pins local edits (keepLocal).
-function assertNotDirty(worktree, env, keepLocal) {
-  const dirty = statusEntries(worktree, env).filter((entry) => entry.status !== '??'
+// @security: only an unstaged change that equals the sync's own output is tolerated; anything unproven refuses.
+function projectionDrift(worktree, graphDir, env, entries) {
+  const modified = entries.filter((entry) => entry.status === ' M' && entry.path.startsWith('.planning/'));
+  if (!modified.length) return new Set();
+  let intact;
+  try { intact = require('./gsd-sync.cjs').intactGeneratedFiles(graphDir); } catch { return new Set(); }
+  const top = git(worktree, ['rev-parse', '--show-toplevel'], env);
+  return new Set(modified.filter((entry) => intact.has(path.join(top, entry.path))).map((entry) => entry.path));
+}
+
+// @invariant: untracked files and intact projection drift are exempt; keepLocal also exempts edits outside .planning/.
+function assertNotDirty(worktree, graphDir, env, keepLocal) {
+  const tracked = statusEntries(worktree, env).filter((entry) => entry.status !== '??'
     && (!keepLocal || entry.path.startsWith('.planning/')));
+  const tolerated = projectionDrift(worktree, graphDir, env, tracked);
+  const dirty = tracked.filter((entry) => !tolerated.has(entry.path));
   if (dirty.length) {
     const graph = dirty.filter((entry) => entry.path.startsWith('.planning/graph/'));
     const state = graph.filter((entry) => !/^\.planning\/graph\/tickets\.(json|yaml)$/.test(entry.path));
@@ -305,11 +317,11 @@ function preflightSingle(params) {
     }
     legacy.foreign = true;
   }
-  if (guard) assertNotDirty(worktree, env, false);
+  if (guard) assertNotDirty(worktree, graphDir, env, false);
   const baseOid = authorizedBase(params, worktree, base, graphDir, env, member || legacy, guard, !(member || legacy)?.foreign);
   runSync(projectRoot, graphDir, params.run, guard ? { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(guard.binding) } : env);
   if (guard) verifyGuard({ graphDir, guard: guard.guard }, { ...params, env });
-  assertNotDirty(worktree, env, !guard && params.keepLocal === true);
+  assertNotDirty(worktree, graphDir, env, !guard && params.keepLocal === true);
   return { base_oid: baseOid, synced: true };
 }
 
@@ -364,7 +376,7 @@ function preflightGroup(params) {
     targets.push({ pr, repo, base, root });
   }
 
-  if (guard) assertNotDirty(projectWt, env, false);
+  if (guard) assertNotDirty(projectWt, resolvedGraphDir, env, false);
   for (const { pr, repo, base, root } of targets) {
     const key = `${commonDirectory(root, env)}\u0000${base}`;
     if (fetched.has(key)) continue;
@@ -377,7 +389,7 @@ function preflightGroup(params) {
   runSync(projectRoot, resolvedGraphDir, params.run,
     guard ? { ...env, SHIPYARD_EPIC_BINDING: JSON.stringify(guard.binding) } : env);
   if (guard) verifyGuard({ graphDir: resolvedGraphDir, guard: guard.guard }, { ...params, env });
-  assertNotDirty(projectWt, env, !guard && params.keepLocal === true);
+  assertNotDirty(projectWt, resolvedGraphDir, env, !guard && params.keepLocal === true);
   return { repos, synced: true };
 }
 
