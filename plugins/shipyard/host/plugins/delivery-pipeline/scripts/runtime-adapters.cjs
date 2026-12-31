@@ -16,7 +16,7 @@ const CODEX_MODEL_IDS = Object.freeze({
   ...(ciFixAstraPilot ? { astra63: CI_FIX_ASTRA_MODEL } : {}),
   luna: 'gpt-6-luna',
   astra: 'gpt-6-astra',
-  sol: 'gpt-6.2-sol',
+  sol: 'gpt-6.1-sol',
 });
 
 const CLAUDE_MODEL_ALIASES = Object.freeze({
@@ -25,7 +25,7 @@ const CLAUDE_MODEL_ALIASES = Object.freeze({
   fable: 'fable',
 });
 
-const ACTIVE_POLICY_VERSION = 'adr-014.v10';
+const ACTIVE_POLICY_VERSION = 'adr-014.v11';
 const ACTIVE_PALETTES = Object.freeze({ codex: CODEX_MODEL_IDS, claude: CLAUDE_MODEL_ALIASES });
 
 function recordedPolicyFor(version, activePolicyIdentity) {

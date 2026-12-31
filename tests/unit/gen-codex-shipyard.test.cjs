@@ -287,7 +287,7 @@ test('CI observation joins one current provider job to the live PR check', () =>
     host: { scope, capabilities: CAPABILITIES, recorder: createDurableRecorder(path.join(f.dir, 'receipts')),
       launchStatic(selection, context) {
         launches++;
-        assert.deepStrictEqual([selection.model, selection.reasoning_effort], ['gpt-6.2-sol', 'low']);
+        assert.deepStrictEqual([selection.model, selection.reasoning_effort], ['gpt-6.1-sol', 'low']);
         assert.match(context.prompt, /TypeError: selected failure/);
         throw Object.assign(new Error('Fixture reached native launch'), { code: 'FIXTURE_NATIVE_STOP' });
       } },
@@ -312,8 +312,8 @@ test('the capability declares the same palette the reader defaults to', () => {
   assert.ok(declared, 'capability.json must declare delivery_pipeline.codex_models');
   assert.strictEqual(declared.type, 'string', 'GSD accepts no array-typed config slice');
   assert.deepStrictEqual(pc.DEFAULT_CODEX_MODELS, [
-    { model: 'gpt-6.2-sol', effort: 'high', min_cli: '0.169.1' },
-    { model: 'gpt-6.2-sol', effort: 'xhigh', min_cli: '0.169.1' },
+    { model: 'gpt-6.1-sol', effort: 'high', min_cli: '0.169.1' },
+    { model: 'gpt-6.1-sol', effort: 'xhigh', min_cli: '0.169.1' },
   ]);
   const warnings = [];
   assert.deepStrictEqual(
@@ -1067,7 +1067,7 @@ esac
     assert.strictEqual(preflight.status, 0, preflight.stderr);
     assert.strictEqual(drift.status, 0, drift.stderr);
     const selection = JSON.parse(drift.stdout);
-    assert.deepStrictEqual([selection.model, selection.effort], ['gpt-6.2-sol', 'low']);
+    assert.deepStrictEqual([selection.model, selection.effort], ['gpt-6.1-sol', 'low']);
     assert.strictEqual(selection.policy_hash, installed.policy_hash);
     const exported = native(process.execPath, ['-e', 'console.log(require(process.argv[1]).POLICY_HASH)',
       path.join(scriptsPath(home), 'model-policy.cjs')], env);
