@@ -568,6 +568,13 @@ function criterionGateContext({ epics, binding, graphDir, worktree }) {
   return { criterion_gate: true, code_review_mode: mode };
 }
 
+// @security: only a valid epic-stacked config and a recorded criterion gate narrow the integrator sweep.
+function acceptanceSweep(graph, phase) {
+  const { valid, config } = require('./pipeline-config.cjs').loadConfig(path.resolve(graph.directory, '../..'));
+  return valid && config.integration_mode === 'epic-stacked' && graph.epics?.[phase]?.criterion_gate === true
+    ? 'cross-ticket' : 'full';
+}
+
 function criterionDirections(roleContext) {
   if (roleContext?.criterion_gate !== true) return [];
   const core = require('./code-review-core.cjs');
@@ -799,8 +806,9 @@ function prepareIntegrator(options, request, canonical, graph) {
   const synthetic = { plans: sources.plans, requiredRefs: sources.requiredRefs, files: sources.files };
   const plan = { id: subject, path: sources.plans[0].path, content: sources.plans.map((item) => item.content).join('\n'),
     acceptance: [], verification: [] };
+  const sweep = acceptanceSweep(graph, selection.rows[0].row.phase);
   const launchFor = ({ part, parts = [], refusal } = {}) => {
-    const roleContext = { phase, phase_number: phaseNumber, phase_contracts: phaseContracts,
+    const roleContext = { phase, phase_number: phaseNumber, acceptance_sweep: sweep, phase_contracts: phaseContracts,
       combined_diff: { base: defaultBase, base_commit: defaultOid, merge_base: mergeBase,
         merge_base_tree: mergeBaseTree, head: canonical.head, head_tree: canonical.headTree },
       integration_base: { ref: defaultBase, commit: defaultOid, tree: defaultBaseTree },

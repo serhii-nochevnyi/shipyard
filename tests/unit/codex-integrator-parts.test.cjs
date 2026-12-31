@@ -551,3 +551,26 @@ for (const critical of [true, false]) test('the real Codex runtime launches the 
     });
   } finally { cleanupFixture(f); }
 });
+
+for (const [name, gate, mode, sweep] of [
+  ['a gated epic phase gets the cross-ticket sweep', true, 'epic-stacked', 'cross-ticket'],
+  ['a phase recorded criterion_gate false keeps the full sweep', false, 'epic-stacked', 'full'],
+  ['a phase with no recorded criterion_gate keeps the full sweep', undefined, 'epic-stacked', 'full'],
+  ['a gated phase under direct-to-main keeps the full sweep', true, 'direct-to-main', 'full'],
+]) test('Codex: ' + name + ' in every part and the final', async () => {
+  const f = integratorFixture({ files: FILES });
+  try {
+    const file = path.join(f.root, '.planning/graph/tickets.json'), graph = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (gate !== undefined) graph.epics = { [graph.tickets[TICKET].phase]: { criterion_gate: gate } };
+    write(f.root, '.planning/graph/tickets.json', JSON.stringify(graph));
+    write(f.root, '.planning/config.json', JSON.stringify({ git: { base_branch: 'main' },
+      delivery_pipeline: { integration_mode: mode } }));
+    f.head = commit(f, 'chore: record sweep inputs');
+    git(f.root, ['update-ref', `refs/remotes/origin/${f.branch}`, f.head]);
+    await withHost(f, { partBudget: 5 }, async ({ calls, run }) => {
+      await run();
+      assert.equal(calls.length, 3);
+      assert.deepEqual(calls.map(call => call.packet.role_context.acceptance_sweep), [sweep, sweep, sweep]);
+    });
+  } finally { cleanupFixture(f); }
+});
