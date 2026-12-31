@@ -11,7 +11,8 @@ const { resolveIntegrationBranch, architectureTarget, phaseBinding, phaseRows, P
 const roleArtifact = require('./role-artifact.cjs');
 const core = require('./code-review-core.cjs');
 const packets = require('./context-packet.cjs');
-const { CODE_REVIEW_PACKET_TOKENS, codeReviewArchitecture, omittedPlanDirections } = require('./claude-role-host.cjs');
+const { CODE_REVIEW_PACKET_TOKENS, codeReviewArchitecture, omittedPlanDirections,
+  criterionGateContext, criterionDirections } = require('./claude-role-host.cjs');
 const { CODE_REVIEW_CONTRACT, INPUT_MAX_BYTES, EVIDENCE_MAX_BYTES, REVIEW_RESULT_BOUND, FILE_LIMITS, focusedChangeInventory,
   codexResultText, boundedBytes, file } = require('./codex-arch-review-context.cjs');
 const SCHEMA = 'shipyard.codex-code-review-context.v1';
@@ -175,10 +176,12 @@ function collect(scope, options) {
   const priorFindings = core.carryPriorFindings({ priorFindings: latest || [], deltaDiff: mappingDiff, readSource, disagreements });
   const plans = binding.rows.map(item => file(project, item.row.plan));
   const { planSection, planAcceptanceCriteria } = require('./frontmatter.cjs');
+  const gate = part ? null : criterionGateContext({ epics: graph.epics, binding, graphDir: directory, worktree });
   const planAcceptance = plans.map((plan, index) => {
     const acceptance = planAcceptanceCriteria(plan.content);
     return { id: binding.rows[index].id, path: plan.path, acceptance,
-      verification: planSection(plan.content, 'Verification commands'), ...(!acceptance.length && { content: plan.content }) };
+      verification: planSection(plan.content, 'Verification commands'), ...(!acceptance.length && { content: plan.content }),
+      ...(gate && { criteria_at: core.criterionAnchors(plan.content) }) };
   });
   const architecture = codeReviewArchitecture(project, plans);
   const reference = file(path.resolve(__dirname, '..'), 'references/code-review.md');
@@ -189,6 +192,7 @@ function collect(scope, options) {
     integrationBase: { ref: base, commit: live.baseRefOid, merge_base: mergeBase, tree: mergeBaseTree },
     ticketSet: binding.ticketSet, planAcceptance, priorFindings, round, changeMetadata,
     referenceDigest: reference.sha256, part, parts: options.parts, groups });
+  Object.assign(roleContext, gate);
   roleContext.dispositions_digest = disagreements.dispositions_digest;
   roleContext.reference = reference;
   roleContext.graph = { sha256: graphFile.sha256, state_sha256: stateFile.sha256 };
@@ -278,6 +282,7 @@ function prepare(scope, launch, options = {}) {
       'Return one JSON object with every host identity above (context_digest and launch_digest included, copied exactly), summary, findings, dispositions, review_completeness (complete|incomplete), limitations, unresolved_sources, and evidence_markdown.',
       'Classify severity as BLOCKER, WARNING or INFO; cite path, line and line_text. BLOCKER requires failure_scenario and a complete fix_ticket.',
       'Give every carried BLOCKER a disposition keyed by its ref. Report incomplete when necessary material is unresolved. ' + core.COMPLETENESS_RULE,
+      ...criterionDirections(prepared.packet.role_context),
       ...core.partDirections({ parts }),
       'Write no file: the host writes the evidence from evidence_markdown. ' + REVIEW_RESULT_BOUND]),
     ...omittedPlanDirections(prepared.packet),
@@ -461,7 +466,8 @@ function finish(value, dispatch, recorder) {
   if (Object.hasOwn(result, 'review_extension')) fail('code-review review_extension is reserved to the host', 'INVALID_RESULT');
   const normalized = core.normalizeFinal(roleArtifact.withoutHostTicketSet(result), prepared.parts ?? [], { round: prepared.round.round, scope: prepared.round.scope,
     slot: prepared.round.slot,
-    extension: prepared.round.extension ?? null, priorFindings: prepared.priorFindings, readSource: options.readSource });
+    extension: prepared.round.extension ?? null, priorFindings: prepared.priorFindings, readSource: options.readSource,
+    ...core.criterionOptions(prepared.packet.role_context) });
   normalized.ticket_set = structuredClone(prepared.binding.ticketSet);
   normalized.ticket_set_digest = prepared.binding.membership;
   const { evidence_markdown: evidenceMarkdown, host_context: _context, ...judgment } = normalized;
