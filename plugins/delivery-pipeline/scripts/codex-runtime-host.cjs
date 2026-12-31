@@ -9,6 +9,7 @@ const { CODEX_MODEL_IDS } = require('./runtime-adapters.cjs');
 const { createDurableRecorder, epicNativeSpawn, recordCodexSpawnRefusal, authorizeGatedCodexSpawn } = require('./dispatch-boundary.cjs');
 const { resolveHostEnvironment, launchEnvironment, resolveCodexHome, probeReasonToCode } = require('./runtime-context.cjs');
 const { codexPermissionArgs, CACHE_ENV_NAMES } = require('./executor-sandbox.cjs');
+const { keptOutputDenyPath } = require('./command-runner.cjs');
 
 const SCHEMA = 'shipyard.codex-runtime-host.v1';
 const VERSION = 1;
@@ -1397,7 +1398,8 @@ function createCodexCliLauncher(options = {}) {
   }
   const installedHost = resolveHostEnvironment({ scriptDir: __dirname, runtime: 'codex', env: { ...process.env, ...environment } });
   const archiveAuthority = require('./role-artifact.cjs').archiveAuthorityNamespace(true);
-  const hostProtectedPaths = normalizeProtectedPaths([archiveAuthority, ...(options.additionalProtectedPaths || [])]);
+  const hostProtectedPaths = normalizeProtectedPaths([archiveAuthority, keptOutputDenyPath(),
+    ...(options.additionalProtectedPaths || [])]);
   const extensionWritePaths = options.sandboxExtensions && Array.isArray(options.sandboxExtensions.allowWrite)
     ? options.sandboxExtensions.allowWrite.slice() : [];
   const taskDir = taskStateDir(options, scope);
