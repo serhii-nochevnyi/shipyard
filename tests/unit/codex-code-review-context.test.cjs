@@ -2051,3 +2051,173 @@ test('omitted plan review that is still over its bound is refused before launch'
     assert.throws(() => f.prepare(), { code: 'CONTEXT_PACKET_OVER_BOUND' });
   } finally { f.cleanup(); }
 });
+
+const CRITERION = 'Review the authenticated PR diff against ADR-014.';
+
+function gatedFixture({ gate = true, mode = 'hold', criteria } = {}) {
+  const f = fixture();
+  f.graph.epics = { 38: { branch: f.row.epic, phaseDir: '38-codex-arch-review', repos: [null], ...(gate !== null && { criterion_gate: gate }) } };
+  write(f.project, '.planning/graph/tickets.json', JSON.stringify(f.graph));
+  write(f.project, '.planning/config.json', JSON.stringify({ git: { base_branch: 'main' }, delivery_pipeline: { code_review: mode } }));
+  if (criteria) {
+    const plan = fs.readFileSync(path.join(f.project, f.row.plan), 'utf8')
+      .replace(`- ${CRITERION}`, criteria.map(text => `- ${text}`).join('\n'));
+    write(f.project, f.row.plan, plan); write(f.root, f.row.plan, plan);
+    git(f.root, ['add', f.row.plan]); git(f.root, ['commit', '-m', 'listed criteria']);
+    f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
+  }
+  return f;
+}
+
+const gatedTicket = f => Object.keys(f.graph.tickets)[0];
+const verdicts = (f, count, verdict = 'met', evidence = 'src/reviewed.txt holds it') =>
+  Array.from({ length: count }, (_, offset) => ({ ticket: gatedTicket(f), index: offset + 1, verdict, evidence }));
+const answering = answer => raw => { Object.assign(raw, structuredClone(answer)); };
+const directionsOf = value => value.launch.context.prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0];
+
+function assertReplays(f, count = 1) {
+  const history = artifact.priorCodeReviewVerdicts({ worktreePath: f.root, repository: target.repositoryIdentity(f.root),
+    phaseDir: '38-codex-arch-review', graphDir: f.graphDir });
+  assert.equal(history.length, count);
+  assert.ok(history.every(verdict => verdict.answer_authenticated));
+}
+
+for (const mode of ['hold', 'report'])
+test(`a gated Codex final with an unanswered criterion is sealed by ${mode} mode`, () => {
+  const f = gatedFixture({ mode });
+  try {
+    const r = review(f), packet = r.value.prepared.packet.role_context;
+    assert.equal(packet.criterion_gate, true);
+    assert.equal(packet.code_review_mode, mode);
+    assert.equal(packet.plan_acceptance[0].criteria_at.length, packet.plan_acceptance[0].acceptance.length);
+    assert.match(directionsOf(r.value), /Criterion gate:/);
+    assert.equal(r.result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.equal(r.result.result.review_completeness, mode === 'hold' ? 'incomplete' : 'complete');
+    assert.deepEqual(r.result.result.criteria, []);
+    assert.deepEqual(r.result.result.criteria_gaps,
+      { listed: 1, missing: [{ ticket: gatedTicket(f), index: 1, line_text: `- ${CRITERION}` }] });
+    assertReplays(f);
+  } finally { f.cleanup(); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`a gated Codex final with a not met criterion is judged by ${mode} mode`, () => {
+  const f = gatedFixture({ mode });
+  try {
+    const r = review(f, answering({ criteria: verdicts(f, 1, 'not met') }));
+    assert.equal(r.result.artifact.outcome, mode === 'hold' ? 'needs-fix' : 'pass');
+    assert.deepEqual(r.result.result.criteria.map(entry => entry.verdict), ['not met']);
+    assert.deepEqual(r.result.result.findings.map(finding => finding.criterion),
+      mode === 'hold' ? [{ ticket: gatedTicket(f), index: 1 }] : []);
+    assert.equal(r.result.result.findings.some(finding => finding.fix_ticket), mode === 'hold');
+    assertReplays(f);
+  } finally { f.cleanup(); }
+});
+
+test('a gated Codex delta round judges criteria from merge base to head and keeps an earlier one met', () => {
+  const f = gatedFixture();
+  try {
+    const first = review(f, answering({ findings: [blocker()], criteria: verdicts(f, 1) }));
+    assert.equal(first.result.artifact.outcome, 'needs-fix');
+    const earlier = f.pr.headRefOid;
+    f.commit(() => { const file = path.join(f.root, 'src/reviewed.txt');
+      fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('const value60 = 60;', 'const value60 = 61;')); });
+    const second = review(f, answering({ dispositions: [{ ref: 'P-01', disposition: 'resolved' }], criteria: verdicts(f, 1) }));
+    const packet = second.value.prepared.packet.role_context, directions = directionsOf(second.value);
+    assert.equal(packet.review_scope, 'delta');
+    assert.equal(packet.exact_diff.base, earlier);
+    assert.notEqual(packet.focused.merge_base, earlier);
+    assert.ok(directions.includes(`git diff ${earlier}...${f.pr.headRefOid}`));
+    assert.ok(directions.includes(`git diff ${packet.focused.merge_base}...${f.pr.headRefOid}`));
+    assert.equal(second.result.artifact.outcome, 'pass');
+    assert.deepEqual(second.result.result.criteria.map(entry => entry.verdict), ['met']);
+    assertReplays(f, 2);
+  } finally { f.cleanup(); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`a gated Codex phase above the criterion maximum is reviewed and sealed by ${mode} mode`, () => {
+  const criteria = Array.from({ length: core.CRITERIA_MAX + 1 }, (_, index) => `Criterion ${index + 1} holds.`);
+  const f = gatedFixture({ mode, criteria });
+  try {
+    const r = review(f, answering({ criteria: verdicts(f, core.CRITERIA_MAX) }));
+    const directions = directionsOf(r.value);
+    assert.ok(directions.includes(`first ${core.CRITERIA_MAX} in listed order`));
+    assert.ok(directions.includes(`at most ${core.CRITERION_EVIDENCE_BYTES} UTF-8 bytes`));
+    assert.equal(r.result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.equal(r.result.result.criteria.length, core.CRITERIA_MAX);
+    assert.deepEqual(r.result.result.criteria_gaps, { listed: criteria.length, missing: [] });
+    assertReplays(f);
+  } finally { f.cleanup(); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`a gated Codex answer with unusable criterion entries is sealed by ${mode} mode, not refused`, () => {
+  const f = gatedFixture({ mode, criteria: ['First holds.', 'Second holds.', 'Third holds.'] });
+  try {
+    const [first, second, third] = verdicts(f, 3);
+    const r = review(f, answering({ criteria: [{ ...first, evidence: 'x'.repeat(500) },
+      { ...second, note: 'extra' }, third, { ...third, verdict: 'not met' }] }));
+    assert.equal(r.result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.deepEqual(r.result.result.criteria.map(({ index, evidence }) => [index, evidence]),
+      [[1, 'x'.repeat(core.CRITERION_EVIDENCE_BYTES)]]);
+    assert.deepEqual(r.result.result.criteria_gaps.missing.map(gap => gap.index), [2, 3]);
+    assert.deepEqual(r.result.result.limitations, mode === 'hold'
+      ? [`listed acceptance criteria without a verdict: 2 (${gatedTicket(f)}#2, ${gatedTicket(f)}#3)`] : []);
+    assertReplays(f);
+  } finally { f.cleanup(); }
+});
+
+test('a gated Codex final keeps a not verifiable verdict and passes', () => {
+  const f = gatedFixture();
+  try {
+    const r = review(f, answering({ criteria: verdicts(f, 1, 'not verifiable') }));
+    assert.equal(r.result.artifact.outcome, 'pass');
+    assert.deepEqual(r.result.result.criteria.map(entry => entry.verdict), ['not verifiable']);
+    assert.equal(Object.hasOwn(r.result.result, 'criteria_gaps'), false);
+    assertReplays(f);
+  } finally { f.cleanup(); }
+});
+
+for (const [name, options, statuses] of [
+  ['a portion review', {}, { 'T-38-02': 'open' }],
+  ['a phase recorded without the gate', { gate: false }],
+  ['a phase with no recorded gate value', { gate: null }],
+]) test(`the Codex context gives ${name} no criterion field`, () => {
+  const f = gatedFixture(options);
+  try {
+    if (statuses) f.setStatuses(statuses);
+    const r = review(f), packet = r.value.prepared.packet.role_context;
+    assert.equal(Object.hasOwn(packet, 'criterion_gate'), false);
+    assert.equal(Object.hasOwn(packet, 'code_review_mode'), false);
+    assert.ok(packet.plan_acceptance.every(plan => !Object.hasOwn(plan, 'criteria_at')));
+    assert.doesNotMatch(directionsOf(r.value), /Criterion gate:/);
+    assert.equal(Object.hasOwn(r.result.result, 'criteria'), false);
+    assert.equal(r.result.artifact.outcome, 'pass');
+  } finally { f.cleanup(); }
+});
+
+test('gated Codex parts are told nothing about criteria and the final over them owes every verdict', () => {
+  const f = gatedFixture();
+  try {
+    fs.appendFileSync(path.join(f.root, 'src/reviewed.txt'), 'const added = 1;\n'); write(f.root, 'extra/a.txt', 'a\n');
+    git(f.root, ['add', 'src', 'extra']); git(f.root, ['commit', '-m', 'two directories']); f.pr.headRefOid = git(f.root, ['rev-parse', 'HEAD']);
+    const launch = extra => { const id = crypto.randomUUID(), v = f.prepare({ inflightDispatchId: id, partBudget: 3, ...extra }, { dispatch_id: id }); admit(f, v); return v; };
+    const groups = launch().prepared.groups;
+    assert.equal(groups.length, 2);
+    const parts = groups.map(group => {
+      const v = launch({ part: group.ordinal }), packet = v.prepared.packet.role_context;
+      assert.doesNotMatch(directionsOf(v), /Criterion gate:/);
+      assert.equal(Object.hasOwn(packet, 'criterion_gate'), false);
+      assert.ok(packet.plan_acceptance.every(plan => !Object.hasOwn(plan, 'criteria_at')));
+      const d = dispatchFixture(f, v);
+      return context.finish(v, d.dispatch, d.recorder);
+    });
+    const v = launch({ parts });
+    assert.match(directionsOf(v), /Criterion gate:/);
+    const d = dispatchFixture(f, v);
+    const sealed = context.finish(v, d.dispatch, d.recorder);
+    assert.equal(sealed.artifact.outcome, 'incomplete');
+    assert.equal(sealed.result.criteria_gaps.listed, 1);
+  } finally { f.cleanup(); }
+});

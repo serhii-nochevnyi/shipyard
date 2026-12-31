@@ -334,3 +334,19 @@ test('a part-based final still needs every verdict and a part answer carries non
     summary: 'ok', findings: [], criteria: entries }, { id: 'part-1', ordinal: 1, paths: ['a.js'] });
   assert.equal(Object.hasOwn(answered, 'criteria'), false);
 });
+
+test('only a gated final is told to judge criteria, over the whole epic and within both bounds; a part is told nothing', () => {
+  const { criterionDirections } = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
+  const focused = { merge_base: 'a'.repeat(40), head: 'b'.repeat(40) };
+  for (const context of [undefined, { focused }, { focused, criterion_gate: false }])
+    assert.deepEqual(criterionDirections(context), []);
+  const text = criterionDirections({ focused, criterion_gate: true }).join(' ');
+  for (const stated of [`git diff ${focused.merge_base}...${focused.head}`, '--name-status', 'role_context.change_metadata.changes',
+    'report findings from that delta as before', 'one entry {ticket, index, verdict, evidence, fix_ticket} is owed per listed criterion',
+    `for at most the first ${core.CRITERIA_MAX} in listed order`, 'met, not met or not verifiable',
+    `at most ${core.CRITERION_EVIDENCE_BYTES} UTF-8 bytes each and the host cuts longer text`,
+    'another property, another verdict word or a repeated key', 'counts as unanswered',
+    'Leave a fix_ticket out when space is short, never a verdict', 'No criterion makes the review incomplete'])
+    assert.ok(text.includes(stated), stated);
+  assert.doesNotMatch(core.partDirections({ part: { ordinal: 1, of: 2 } })[0], /criteri/i);
+});

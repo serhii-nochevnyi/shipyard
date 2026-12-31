@@ -4115,3 +4115,199 @@ test('omitted plan review that is still over its bound is refused before any Cla
     assert.equal(launches, 0);
   } finally { cleanupFixture(fixture); }
 });
+
+const CRITERION = 'host authenticates each role result';
+
+function gatedReview({ gate = true, mode = 'hold', criteria, ...options } = {}) {
+  const fixture = setupCodeReview(options);
+  const graph = JSON.parse(fs.readFileSync(path.join(fixture.root, '.planning/graph/tickets.json'), 'utf8'));
+  graph.epics = { 38: { branch: fixture.branch, phaseDir: PHASE, repos: [null], ...(gate !== null && { criterion_gate: gate }) } };
+  write(fixture.root, '.planning/graph/tickets.json', JSON.stringify(graph));
+  write(fixture.root, '.planning/config.json', JSON.stringify({ git: { base_branch: 'main' }, delivery_pipeline: { code_review: mode } }));
+  if (criteria) write(fixture.root, fixture.planPath,
+    planText().replace(`- ${CRITERION}`, criteria.map(text => `- ${text}`).join('\n')));
+  codeReviewCommit(fixture, ['.planning']);
+  return fixture;
+}
+
+const verdicts = (count, verdict = 'met', evidence = 'src/role.txt holds it') =>
+  Array.from({ length: count }, (_, offset) => ({ ticket: TICKET, index: offset + 1, verdict, evidence }));
+
+async function reviewWith(fixture, answer = {}) {
+  const launched = {};
+  const result = await runCodeReview(fixture, {
+    onLaunch(prompt, selection) {
+      Object.assign(launched, { prompt, selection, context: packetFromPrompt(prompt).role_context,
+        directions: prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0] });
+    },
+    mutateResult(raw) { Object.assign(raw, structuredClone(answer)); },
+  });
+  return { result, ...launched };
+}
+
+function assertReplays(fixture, count = 1) {
+  const history = reviewHistory(fixture);
+  assert.equal(history.length, count);
+  assert.ok(history.every(verdict => verdict.answer_authenticated));
+}
+
+for (const mode of ['hold', 'report'])
+test(`code-review gated final with an unanswered criterion is sealed by ${mode} mode`, async () => {
+  const fixture = gatedReview({ mode });
+  try {
+    const { result, context, selection } = await reviewWith(fixture);
+    assert.equal(context.criterion_gate, true);
+    assert.equal(context.code_review_mode, mode);
+    assert.equal(context.plan_acceptance[0].criteria_at.length, context.plan_acceptance[0].acceptance.length);
+    assert.deepEqual(selection.schema.properties.criteria, { type: 'array' });
+    assert.ok(selection.schema.required.includes('criteria'));
+    assert.equal(result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.equal(result.result.review_completeness, mode === 'hold' ? 'incomplete' : 'complete');
+    assert.deepEqual(result.result.limitations,
+      mode === 'hold' ? [`listed acceptance criteria without a verdict: 1 (${TICKET}#1)`] : []);
+    assert.deepEqual(result.result.criteria, []);
+    assert.deepEqual(result.result.criteria_gaps,
+      { listed: 1, missing: [{ ticket: TICKET, index: 1, line_text: `- ${CRITERION}` }] });
+    assertReplays(fixture);
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`code-review gated final with a not met criterion is judged by ${mode} mode`, async () => {
+  const fixture = gatedReview({ mode });
+  try {
+    const { result } = await reviewWith(fixture, { criteria: verdicts(1, 'not met') });
+    assert.equal(result.artifact.outcome, mode === 'hold' ? 'needs-fix' : 'pass');
+    assert.deepEqual(result.result.criteria.map(entry => entry.verdict), ['not met']);
+    assert.deepEqual(result.result.findings.map(finding => finding.criterion),
+      mode === 'hold' ? [{ ticket: TICKET, index: 1 }] : []);
+    assert.equal(result.result.findings.some(finding => finding.fix_ticket), mode === 'hold');
+    assert.equal(Object.hasOwn(result.result, 'criteria_gaps'), false);
+    assertReplays(fixture);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review gated delta round judges criteria from merge base to head and keeps an earlier one met', async () => {
+  const fixture = gatedReview({ coordinatorGraph: true });
+  try {
+    const first = await reviewWith(fixture, { findings: [codeFinding()], criteria: verdicts(1) });
+    assert.equal(first.result.artifact.outcome, 'needs-fix');
+    const earlier = fixture.head;
+    write(fixture.root, 'src/role.txt', 'fixed change\n'); codeReviewCommit(fixture);
+    const { result, context, directions } = await reviewWith(fixture,
+      { dispositions: [{ ref: 'P-01', disposition: 'resolved' }], criteria: verdicts(1) });
+    assert.equal(context.review_scope, 'delta');
+    assert.equal(context.exact_diff.base, earlier);
+    assert.notEqual(context.focused.merge_base, earlier);
+    assert.ok(directions.includes(`git diff ${earlier}...${fixture.head}`));
+    assert.ok(directions.includes(`git diff ${context.focused.merge_base}...${fixture.head}`));
+    assert.match(directions, /--name-status/);
+    assert.equal(result.artifact.outcome, 'pass');
+    assert.deepEqual(result.result.criteria.map(entry => entry.verdict), ['met']);
+    assertReplays(fixture, 2);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review gated round 2 carries a disputed criterion across a changed tracked plan and replays', async () => {
+  const fixture = gatedReview({ coordinatorGraph: true });
+  try {
+    const first = await reviewWith(fixture, { criteria: verdicts(1, 'not met') });
+    const [finding] = first.result.result.findings;
+    const disagreements = `.planning/phases/${PHASE}/code-review-disagreements.json`;
+    write(fixture.root, disagreements, JSON.stringify({ schema: 'shipyard.code-review-disagreements.v1', entries: [
+      { path: finding.path, line_text: finding.line_text, occurrence: finding.occurrence,
+        reason: 'The host already authenticates it.', recorded_by: 'maintainer' }] }));
+    write(fixture.root, fixture.planPath, planText(['- Added after the first round.']));
+    write(fixture.root, 'src/role.txt', 'fixed change\n');
+    codeReviewCommit(fixture, [disagreements, fixture.planPath, 'src/role.txt']);
+    const { result } = await reviewWith(fixture, { criteria: verdicts(1, 'not met') });
+    assert.equal(result.artifact.outcome, 'pass');
+    assert.equal(result.result.review_round, 2);
+    assert.equal(result.result.disagreement_suppressed, 1);
+    assertReplays(fixture, 2);
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const [name, options] of [
+  ['a portion review', { status: 'pr-open' }],
+  ['a phase recorded without the gate', { gate: false }],
+  ['a phase with no recorded gate value', { gate: null }],
+]) test(`code-review gives ${name} no criterion field`, async () => {
+  const fixture = gatedReview(options);
+  try {
+    const { result, context, selection, directions } = await reviewWith(fixture);
+    assert.equal(Object.hasOwn(context, 'criterion_gate'), false);
+    assert.equal(Object.hasOwn(context, 'code_review_mode'), false);
+    assert.equal(Object.hasOwn(context.plan_acceptance[0], 'criteria_at'), false);
+    assert.equal(Object.hasOwn(selection.schema.properties, 'criteria'), false);
+    assert.equal(selection.schema.required.includes('criteria'), false);
+    assert.doesNotMatch(directions, /Criterion gate:/);
+    assert.equal(Object.hasOwn(result.result, 'criteria'), false);
+    assert.equal(result.artifact.outcome, 'pass');
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`code-review gated phase above the criterion maximum is reviewed and sealed by ${mode} mode`, async () => {
+  const criteria = Array.from({ length: reviewCore.CRITERIA_MAX + 1 }, (_, index) => `Criterion ${index + 1} holds.`);
+  const fixture = gatedReview({ mode, criteria });
+  try {
+    const { result, directions } = await reviewWith(fixture, { criteria: verdicts(reviewCore.CRITERIA_MAX) });
+    assert.ok(directions.includes(`first ${reviewCore.CRITERIA_MAX} in listed order`));
+    assert.ok(directions.includes(`at most ${reviewCore.CRITERION_EVIDENCE_BYTES} UTF-8 bytes`));
+    assert.equal(result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.equal(result.result.criteria.length, reviewCore.CRITERIA_MAX);
+    assert.deepEqual(result.result.criteria_gaps, { listed: criteria.length, missing: [] });
+    assertReplays(fixture);
+  } finally { cleanupFixture(fixture); }
+});
+
+for (const mode of ['hold', 'report'])
+test(`code-review gated answer with unusable criterion entries is sealed by ${mode} mode, not refused`, async () => {
+  const fixture = gatedReview({ mode, criteria: ['First holds.', 'Second holds.', 'Third holds.'] });
+  const [first, second, third] = verdicts(3);
+  try {
+    const { result } = await reviewWith(fixture, { criteria: [{ ...first, evidence: 'x'.repeat(500) },
+      { ...second, note: 'extra' }, third, { ...third, verdict: 'not met' }] });
+    assert.equal(result.artifact.outcome, mode === 'hold' ? 'incomplete' : 'pass');
+    assert.deepEqual(result.result.criteria.map(({ index, evidence }) => [index, evidence]),
+      [[1, 'x'.repeat(reviewCore.CRITERION_EVIDENCE_BYTES)]]);
+    assert.deepEqual(result.result.criteria_gaps.missing.map(gap => gap.index), [2, 3]);
+    assert.deepEqual(result.result.limitations,
+      mode === 'hold' ? [`listed acceptance criteria without a verdict: 2 (${TICKET}#2, ${TICKET}#3)`] : []);
+    assertReplays(fixture);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review gated final keeps a not verifiable verdict and passes', async () => {
+  const fixture = gatedReview();
+  try {
+    const { result } = await reviewWith(fixture, { criteria: verdicts(1, 'not verifiable') });
+    assert.equal(result.artifact.outcome, 'pass');
+    assert.deepEqual(result.result.criteria.map(entry => entry.verdict), ['not verifiable']);
+    assert.equal(Object.hasOwn(result.result, 'criteria_gaps'), false);
+    assertReplays(fixture);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('code-review part reviewers are told nothing about criteria and the final over them owes every verdict', async () => {
+  const fixture = gatedReview();
+  for (const file of ['src/a/one.txt', 'src/b/two.txt', 'src/c/three.txt']) write(fixture.root, file, 'changed ' + file + '\n');
+  codeReviewCommit(fixture, ['src']);
+  const seen = [];
+  try {
+    const result = await runSplitReview(fixture, { onLaunch(prompt) {
+      seen.push({ directions: prompt.split('<AUTHENTICATED_CONTEXT_PACKET>')[0], context: packetFromPrompt(prompt).role_context });
+    } });
+    assert.equal(seen.length, 3);
+    for (const { directions, context } of seen.slice(0, 2)) {
+      assert.doesNotMatch(directions, /Criterion gate:/);
+      assert.equal(Object.hasOwn(context, 'criterion_gate'), false);
+      assert.equal(Object.hasOwn(context.plan_acceptance[0], 'criteria_at'), false);
+    }
+    assert.match(seen[2].directions, /Criterion gate:/);
+    assert.equal(seen[2].context.criterion_gate, true);
+    assert.equal(result.artifact.outcome, 'incomplete');
+    assert.equal(result.result.criteria_gaps.listed, 1);
+  } finally { cleanupFixture(fixture); }
+});
