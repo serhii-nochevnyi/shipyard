@@ -177,7 +177,7 @@ process.stdout.write(JSON.stringify(calls));`;
   const held = spyBootstrap();
   assert.notEqual(held.status, 0, 'an old lock is still refused');
   assert.match(held.stderr, /Shipyard setup already running/);
-  assert.equal(fs.statSync(lock).mtimeMs, old.getTime(), 'the old lock is left in place');
+  assert.equal(Math.round(fs.statSync(lock).mtimeMs), old.getTime(), 'the old lock is left in place');
   const claude=JSON.parse(fs.readFileSync(path.join(root,'plugins/delivery-pipeline/.claude-plugin/plugin.json')));
   assert.deepEqual(claude.dependencies,['gsd-core@gsd-core']);
   const market=JSON.parse(fs.readFileSync(path.join(root,'.claude-plugin/marketplace.json')));
