@@ -884,3 +884,376 @@ test('a sealed decision is a copy of the reviewer input, not the input itself', 
   input.findings[0].fix_ticket.decision.touches[0].label = 'R-99';
   assert.equal(sealed.findings[0].fix_ticket.decision.touches[0].label, 'R-12');
 });
+
+test('oneLine keeps identifiers and strips markup, controls and plan syntax', () => {
+  assert.equal(core.oneLine('keep not_met, drop _word_ and __init__', 200), 'keep not_met, drop word and init');
+  assert.equal(core.oneLine(' a\r\nb\u2028c\u0000d\u202ee\t`<[*"\\#]>`  f ', 200), 'a b c d e f');
+  assert.equal(core.oneLine('##``**', 200), '');
+});
+
+test('oneLine bounds its result in UTF-8 bytes without splitting a code point', () => {
+  assert.equal(core.oneLine('é'.repeat(5), 5), 'éé');
+  assert.equal(core.oneLine('a😀b', 4), 'a');
+  assert.equal(core.oneLine('a😀b', 5), 'a😀');
+  assert.equal(core.oneLine('ab cd', 3), 'ab');
+  assert.equal(core.oneLine('ab_cd', 3), 'ab');
+});
+
+const { planAcceptanceCriteria } = require('../../plugins/delivery-pipeline/scripts/frontmatter.cjs');
+const repair = require('../../plugins/delivery-pipeline/scripts/phase-repair.cjs');
+
+const PLAN_PATH = '.planning/phases/1-gate/01-01-PLAN.md';
+const planOf = items => ['# Plan', '', '## Acceptance criteria', '', ...items.map(item => '- ' + item), ''].join('\n');
+const PLAN = planOf(['alpha holds', 'beta holds', 'gamma holds']);
+const numbered = count => planOf(Array.from({ length: count }, (_, index) => `criterion ${index + 1} holds`));
+const gatedContext = ({ plan = PLAN, ticket = 'T-1', files = ['src/a.js'], mode } = {}) => ({ criterion_gate: true,
+  ...(mode === undefined ? {} : { code_review_mode: mode }),
+  ticket_set: [{ id: ticket, row: { files }, evidence: { status: 'merged' } }],
+  plan_acceptance: [{ id: ticket, path: PLAN_PATH, acceptance: planAcceptanceCriteria(plan), criteria_at: core.criterionAnchors(plan) }] });
+const expected = options => core.expectedCriteria(gatedContext(options));
+const verdictEntry = (verdict, index, extra = {}) => ({ ticket: 'T-1', index: index + 1, verdict, evidence: 'seen in src/a.js', ...extra });
+const answer = (verdicts, extra = {}) => ({ review_completeness: 'complete', limitations: [], unresolved_sources: [], findings: [], dispositions: [],
+  criteria: verdicts.map((verdict, index) => verdictEntry(verdict, index)), ...extra });
+const judge = (result, criteria, options = {}) => core.normalizeResult(result,
+  { round: 1, scope: 'full', priorFindings: [], readSource: () => null, criteria, ...options });
+const reportOnly = { criteriaReportOnly: true };
+const modelBlocker = (extra = {}) => ({ id: 'M-1', severity: 'BLOCKER', path: 'src/a.js', line: 3, summary: 's', failure_scenario: 'f',
+  fix_ticket: { title: 't', scope: 'x', files: ['src/a.js'] }, ...extra });
+
+test('criterion anchors give the identity that a citation of the same line gives', () => {
+  const plan = ['## Acceptance criteria', '- alpha  holds', '  across two lines', '- twin', '- twin', ''].join('\n');
+  const anchors = core.criterionAnchors(plan);
+  assert.deepEqual(anchors, [{ line: 2, occurrence: 1, occurrences: 1, line_text: '- alpha holds' },
+    { line: 4, occurrence: 1, occurrences: 2, line_text: '- twin' }, { line: 5, occurrence: 2, occurrences: 2, line_text: '- twin' }]);
+  for (const anchor of anchors) {
+    const cited = core.resolveCitation({ path: PLAN_PATH, line: anchor.line, readSource: () => plan });
+    assert.equal(core.lineIdentity({ path: PLAN_PATH, lineText: anchor.line_text, ordinal: anchor.occurrence }), cited.identity);
+    assert.deepEqual([anchor.line_text, anchor.occurrence, anchor.occurrences], [cited.line_text, cited.occurrence, cited.occurrences]);
+  }
+  const [long] = core.criterionAnchors(planOf(['é'.repeat(600)]));
+  assert.equal(long.line_text, '- ' + 'é'.repeat(511));
+});
+
+test('the expected list holds every criterion of every merged ticket and needs one anchor each', () => {
+  const context = gatedContext();
+  for (const criterion_gate of [undefined, false, 'true', 1]) assert.equal(core.expectedCriteria({ ...context, criterion_gate }), null);
+  assert.deepEqual(core.expectedCriteria(context)[1], { ticket: 'T-1', index: 2, path: PLAN_PATH, line: 6, occurrence: 1, occurrences: 1,
+    line_text: '- beta holds', text: '- beta holds', files: ['src/a.js'] });
+  const open = { id: 'T-2', row: { files: [] }, evidence: { status: 'open' } };
+  assert.equal(core.expectedCriteria({ ...context, ticket_set: [...context.ticket_set, open],
+    plan_acceptance: [...context.plan_acceptance, { id: 'T-2', path: PLAN_PATH, acceptance: ['- open'] }] }).length, 3);
+  for (const criteria_at of [undefined, [], context.plan_acceptance[0].criteria_at.slice(1)])
+    assert.throws(() => core.expectedCriteria({ ...context, plan_acceptance: [{ ...context.plan_acceptance[0], criteria_at }] }),
+      code('MISSING_JUDGMENT_CONTEXT'));
+});
+
+test('only a gated role context whose mode is report asks for report mode', () => {
+  assert.deepEqual(core.criterionOptions({ code_review_mode: 'report' }), {});
+  for (const [mode, criteriaReportOnly] of [['report', true], ['hold', false], [undefined, false]])
+    assert.deepEqual(core.criterionOptions(gatedContext({ mode })), { criteria: expected(), criteriaReportOnly });
+});
+
+test('a not met criterion blocks at its plan line and replaces a claimed pass', () => {
+  const result = judge(answer(['met', 'met', 'not met'], { verdict: 'pass' }), expected());
+  assert.equal(result.verdict, 'needs-fix');
+  assert.equal(result.blocking_count, 1);
+  assert.equal(result.findings.length, 1);
+  const [finding] = result.findings;
+  assert.deepEqual([finding.id, finding.rule, finding.severity, finding.criterion, finding.path, finding.line, finding.citation,
+    finding.classification, finding.blocking], ['criterion-T-1-3', 'criterion-not-met', 'BLOCKER', { ticket: 'T-1', index: 3 },
+    PLAN_PATH, 7, 'resolved', 'new', true]);
+  const cited = core.resolveCitation({ path: PLAN_PATH, line: 7, readSource: () => PLAN });
+  assert.deepEqual([finding.identity, finding.line_text, finding.occurrence], [cited.identity, cited.line_text, cited.occurrence]);
+  assert.ok(finding.summary && finding.failure_scenario);
+  assert.equal(result.demoted_for_evidence, 0);
+  assert.deepEqual(result.criteria.map(entry => entry.verdict), ['met', 'met', 'not met']);
+  assert.deepEqual(result.criteria[2], { ticket: 'T-1', index: 3, verdict: 'not met', evidence: 'seen in src/a.js', line_text: '- gamma holds' });
+  assert.equal(Object.hasOwn(result, 'criteria_gaps'), false);
+});
+
+test('a not met criterion without a model ticket gets a ticket that repair admits', () => {
+  const fixOf = options => judge(answer(['met', 'met', 'not met']), expected(options)).findings[0].fix_ticket;
+  const fix = fixOf();
+  assert.equal(fix.title, core.oneLine('- gamma holds', 200));
+  assert.match(fix.scope, /criterion 3 of ticket T-1\b.*gamma holds.*seen in src\/a\.js/);
+  assert.deepEqual([fix.files, fix.decision], [['src/a.js'], { touches: [], changes: 'none' }]);
+  assert.equal(repair.classify(fix, { declarations: ['src/a.js'] }).admit, true);
+  const inexact = ['src/*.js', 'src/a?.js', 'src/[id].js', 'src/{a,b}.js', 'docs/'];
+  assert.deepEqual(fixOf({ files: [...inexact, 'src/b.js'] }).files, ['src/b.js']);
+  assert.deepEqual(fixOf({ files: inexact }).files, [PLAN_PATH]);
+  assert.equal(fixOf({ files: Array.from({ length: 70 }, (_, index) => `src/${index}.js`) }).files.length, 64);
+  const long = judge(answer(['not met']), expected({ plan: planOf(['é'.repeat(900)]) })).findings[0];
+  assert.ok(Buffer.byteLength(long.fix_ticket.title) <= 200);
+  assert.ok(Buffer.byteLength(long.fix_ticket.scope) <= 1024);
+  assert.ok(Buffer.byteLength(long.summary) <= 1024);
+  const [first] = expected();
+  assert.equal(judge(answer(['not met']), [{ ...first, text: '``' }]).findings[0].fix_ticket.title, 'Meet an unmet acceptance criterion');
+});
+
+test('a model ticket is used on a not met criterion only when the finding checks accept it', () => {
+  const ticket = { title: 'Fix gamma', scope: 'Handle it', files: ['src/c.js'], decision: { touches: [], changes: 'changed' } };
+  const run = (fix_ticket, verdict = 'not met') => judge(answer([], { criteria: [verdictEntry(verdict, 0, { fix_ticket })] }),
+    expected().slice(0, 1));
+  assert.deepEqual(run(ticket).findings[0].fix_ticket, ticket);
+  assert.equal(Object.hasOwn(run({ ...ticket, decision: 'none' }).findings[0].fix_ticket, 'decision'), false);
+  const fallback = run(undefined).findings[0].fix_ticket;
+  for (const bad of [null, 'ticket', { ...ticket, files: [] }, { ...ticket, title: 't'.repeat(1025) }, { ...ticket, title: 'a\u0001b' },
+    { ...ticket, scope: 'a\u007fb' }, { ...ticket, files: ['src/c\u0000.js'] }, { ...ticket, depends_on: ['two words'] },
+    { ...ticket, depends_on: ['T\u0001'] }]) {
+    const result = run(bad);
+    assert.equal(result.blocking_count, 1);
+    assert.deepEqual(result.findings[0].fix_ticket, fallback);
+  }
+  assert.deepEqual(run({ ...ticket, scope: 'two\nlines', depends_on: ['T-2'] }).findings[0].fix_ticket,
+    { ...ticket, scope: 'two\nlines', depends_on: ['T-2'] });
+  for (const verdict of ['met', 'not verifiable']) assert.deepEqual(run(ticket, verdict).findings, []);
+});
+
+test('a missing verdict makes a hold review incomplete even with a claimed pass', () => {
+  const result = judge(answer(['met', 'met'], { verdict: 'pass' }), expected());
+  assert.deepEqual([result.verdict, result.review_completeness, result.blocking_count], ['incomplete', 'incomplete', 0]);
+  assert.equal(result.limitations.length, 1);
+  assert.match(result.limitations[0], /without a verdict: 1 \(T-1#3\)/);
+  assert.deepEqual(result.criteria_gaps, { listed: 3, missing: [{ ticket: 'T-1', index: 3, line_text: '- gamma holds' }] });
+});
+
+test('report mode lists a missing verdict and holds nothing', () => {
+  const result = judge(answer(['met', 'met']), expected(), reportOnly);
+  assert.deepEqual([result.verdict, result.review_completeness, result.limitations], ['pass', 'complete', []]);
+  assert.deepEqual(result.criteria_gaps, { listed: 3, missing: [{ ticket: 'T-1', index: 3, line_text: '- gamma holds' }] });
+});
+
+test('report mode records a not met with its evidence and makes no finding of it', () => {
+  const fix_ticket = { title: 'x', scope: 'y', files: ['src/a.js'] };
+  for (const verdict of [undefined, 'pass', 'needs-fix', 'incomplete']) {
+    const result = judge(answer([], { criteria: [verdictEntry('not met', 0, { fix_ticket })], ...(verdict && { verdict }) }),
+      expected().slice(0, 1), reportOnly);
+    assert.deepEqual([result.verdict, result.review_completeness, result.findings, result.blocking_count], ['pass', 'complete', [], 0]);
+    assert.deepEqual(result.criteria, [{ ticket: 'T-1', index: 1, verdict: 'not met', evidence: 'seen in src/a.js', line_text: '- alpha holds' }]);
+  }
+  const blocked = judge(answer(['not met', 'met', 'met'], { findings: [modelBlocker()] }), expected(), reportOnly);
+  assert.equal(blocked.verdict, 'needs-fix');
+  assert.deepEqual(blocked.findings.map(finding => finding.id), ['M-1']);
+});
+
+test('the criteria keys are written only by the normalizer and other verdict mismatches are refused', () => {
+  assert.deepEqual(review({ ...raw(), criteria: [verdictEntry('not met', 0)], criteria_gaps: { listed: 9 } }), review());
+  const gated = judge(answer(['met', 'met', 'met'], { criteria_gaps: { listed: 9 } }), expected());
+  assert.equal(Object.hasOwn(gated, 'criteria_gaps'), false);
+  assert.equal(gated.verdict, 'pass');
+  assert.throws(() => judge(answer(['met', 'met', 'met'], { verdict: 'needs-fix' }), expected()), code('JUDGMENT_OUTCOME_MISMATCH'));
+  assert.throws(() => judge(answer(['met'], { verdict: 'approved' }), expected()), code('JUDGMENT_OUTCOME_MISMATCH'));
+});
+
+test('not verifiable is kept in the result and never blocks', () => {
+  const result = judge(answer(Array(3).fill('not verifiable'), { verdict: 'pass' }), expected());
+  assert.deepEqual([result.verdict, result.findings], ['pass', []]);
+  assert.deepEqual(result.criteria.map(entry => entry.verdict), Array(3).fill('not verifiable'));
+});
+
+test('evidence over the bound is cut on a code point boundary and the entry counts', () => {
+  const bound = core.CRITERION_EVIDENCE_BYTES;
+  assert.equal(bound, 160);
+  for (const options of [{}, reportOnly])
+    for (const [evidence, kept] of [['a'.repeat(bound + 1), 'a'.repeat(bound)], ['a'.repeat(bound - 2) + '😀tail', 'a'.repeat(bound - 2)]]) {
+      const result = judge(answer([], { criteria: [verdictEntry('met', 0, { evidence })] }), expected().slice(0, 1), options);
+      assert.deepEqual([result.verdict, result.criteria[0].evidence], ['pass', kept]);
+    }
+});
+
+test('a malformed entry is dropped, never refused, and its criterion counts as missing', () => {
+  const bad = [verdictEntry('met', 2, { note: 'x' }), verdictEntry('passed', 2), verdictEntry('met', 2, { evidence: ' \n ' }),
+    verdictEntry('met', 2, { evidence: ' '.repeat(core.CRITERION_EVIDENCE_BYTES) + 'late' }), verdictEntry('met', 2, { evidence: 7 }),
+    'met', null, []];
+  for (const entry of bad) {
+    const value = answer(['met', 'met'], { verdict: 'pass' });
+    value.criteria.push(entry);
+    const held = judge(value, expected());
+    assert.equal(held.verdict, 'incomplete');
+    assert.match(held.limitations[0], /without a verdict: 1 \(/);
+    const shown = judge(value, expected(), reportOnly);
+    assert.deepEqual([shown.verdict, shown.limitations], ['pass', []]);
+    assert.deepEqual(shown.criteria_gaps.missing.map(gap => gap.index), [3]);
+  }
+});
+
+test('every entry of a repeated key is dropped whether or not the verdicts agree', () => {
+  for (const pair of [['met', 'not met'], ['not met', 'met'], ['not met', 'not met'], ['met', 'met']]) {
+    const value = answer(['met', 'met'], { verdict: 'needs-fix' });
+    value.criteria.push(...pair.map(verdict => verdictEntry(verdict, 2)));
+    const held = judge(value, expected());
+    assert.deepEqual([held.verdict, held.findings, held.criteria.length], ['incomplete', [], 2]);
+    assert.match(held.limitations[0], /without a verdict: 1 \(T-1#3\)/);
+    assert.deepEqual(judge(value, expected(), reportOnly).criteria_gaps.missing.map(gap => gap.index), [3]);
+  }
+});
+
+test('an entry for an unknown criterion is dropped and the others stand', () => {
+  for (const extra of [{ ticket: 'T-9' }, { index: 9 }, { index: '1' }]) {
+    const value = answer(['met', 'met', 'met'], { verdict: 'needs-fix' });
+    value.criteria.push({ ...verdictEntry('not met', 0), ...extra });
+    const result = judge(value, expected());
+    assert.deepEqual([result.verdict, result.findings, result.criteria.length], ['pass', [], 3]);
+  }
+});
+
+test('a missing or non-list criteria value leaves every criterion missing', () => {
+  for (const criteria of [undefined, null, 'met', { 0: verdictEntry('met', 0) }]) {
+    const held = judge(answer([], { criteria, verdict: 'pass' }), expected());
+    assert.deepEqual([held.verdict, held.criteria, held.criteria_gaps.missing.length], ['incomplete', [], 3]);
+  }
+});
+
+test('a claimed needs-fix that rests on a dropped not met is replaced, not refused', () => {
+  const value = answer([], { criteria: [verdictEntry('not met', 0, { reason: 'x' })], verdict: 'needs-fix' });
+  assert.equal(judge(value, expected().slice(0, 1)).verdict, 'incomplete');
+  assert.equal(judge(value, expected().slice(0, 1), reportOnly).verdict, 'pass');
+});
+
+test('host limitations take the place of the last entries of a full list', () => {
+  const limitations = Array.from({ length: 128 }, (_, index) => 'limit ' + index);
+  const result = judge(answer([], { review_completeness: 'incomplete', limitations }), expected({ plan: numbered(core.CRITERIA_MAX + 1) }));
+  assert.equal(result.limitations.length, 128);
+  assert.deepEqual(result.limitations.slice(0, 126), limitations.slice(0, 126));
+  assert.match(result.limitations[126], /without a verdict: 400 /);
+  assert.match(result.limitations[127], /401 .*400/);
+  assert.ok(result.limitations.every(text => Buffer.byteLength(text) <= 1024));
+});
+
+test('a full list of criteria with twenty complete tickets fits the result bound', () => {
+  const ticket = 'T-61-00000000001';
+  const fix_ticket = { title: 't'.repeat(120), scope: 's'.repeat(400), files: [1, 2, 3].map(n => `src/${n}`.padEnd(80, 'p')),
+    decision: { touches: [{ adr: 'ADR-042', label: 'R-1' }], changes: 'none' } };
+  const criteria = Array.from({ length: core.CRITERIA_MAX }, (_, index) => ({ ticket, index: index + 1,
+    verdict: index < 20 ? 'not met' : 'not verifiable', evidence: 'e'.repeat(core.CRITERION_EVIDENCE_BYTES),
+    ...(index < 20 ? { fix_ticket } : {}) }));
+  const value = answer([], { criteria, id: 'phase=1-gate;pr=1', pr: 1, head: 'a'.repeat(40), base_commit: 'b'.repeat(40),
+    merge_base: 'c'.repeat(40), base_tree: 'd'.repeat(40), ticket_set_digest: 'e'.repeat(64), context_digest: 'f'.repeat(64),
+    summary: 's'.repeat(500), evidence_markdown: 'm'.repeat(4096) });
+  assert.ok(Buffer.byteLength(JSON.stringify(value)) <= core.RESULT_MAX_BYTES);
+  const result = judge(value, expected({ plan: numbered(core.CRITERIA_MAX), ticket }));
+  assert.deepEqual([result.verdict, result.blocking_count, result.findings.length, result.criteria.length], ['needs-fix', 20, 20, 400]);
+  assert.deepEqual(result.findings[0].fix_ticket, fix_ticket);
+});
+
+test('a list above the maximum is incomplete in hold mode and listed in report mode', () => {
+  const criteria = expected({ plan: numbered(core.CRITERIA_MAX + 1) });
+  assert.equal(criteria.length, core.CRITERIA_MAX + 1);
+  for (const answered of [core.CRITERIA_MAX, core.CRITERIA_MAX + 1])
+    for (const verdict of ['pass', 'needs-fix']) {
+      const result = judge(answer(Array(answered).fill('met'), { verdict }), criteria);
+      assert.deepEqual([result.verdict, result.criteria.length, result.findings], ['incomplete', core.CRITERIA_MAX, []]);
+      assert.equal(result.limitations.length, 1);
+      assert.match(result.limitations[0], new RegExp(`401 .*${core.CRITERIA_MAX}`));
+      assert.deepEqual(result.criteria_gaps, { listed: 401, missing: [] });
+    }
+  const shown = judge(answer(Array(core.CRITERIA_MAX).fill('met'), { verdict: 'pass' }), criteria, reportOnly);
+  assert.deepEqual([shown.verdict, shown.review_completeness, shown.limitations, shown.criteria_gaps.listed], ['pass', 'complete', [], 401]);
+});
+
+test('unmet criteria come before model warnings within the finding bound', () => {
+  const warnings = count => Array.from({ length: count }, (_, index) => ({ id: 'W-' + index, severity: 'WARNING', summary: 'w' }));
+  const run = (unmet, findings) => judge(answer(Array(unmet).fill('not met'), { findings, verdict: 'pass' }),
+    expected({ plan: numbered(unmet) }));
+  const over = run(130, warnings(20));
+  assert.deepEqual([over.verdict, over.findings.length, over.blocking_count, over.finding_count, over.warnings_dropped, over.criteria.length],
+    ['needs-fix', 128, 128, 128, 20, 130]);
+  const partial = run(120, warnings(20));
+  assert.deepEqual([partial.findings.length, partial.blocking_count, partial.warnings_dropped], [128, 120, 12]);
+  const model = run(130, [modelBlocker(), ...warnings(2)]);
+  assert.deepEqual([model.findings.length, model.findings.filter(finding => finding.id === 'M-1').length, model.warnings_dropped],
+    [128, 1, 2]);
+  assert.equal(Object.hasOwn(run(3, warnings(2)), 'warnings_dropped'), false);
+});
+
+test('a model finding cannot take the id or the criterion of a host finding', () => {
+  const posing = modelBlocker({ id: 'criterion-T-1-3', criterion: { ticket: 'T-1', index: 3 } });
+  const result = judge(answer(['met', 'met', 'not met'], { findings: [posing] }), expected());
+  assert.equal(result.blocking_count, 2);
+  assert.deepEqual(result.findings.filter(finding => finding.criterion).map(finding => [finding.id, finding.rule]),
+    [['criterion-T-1-3', 'criterion-not-met']]);
+  assert.equal(new Set(result.findings.map(finding => finding.id)).size, 2);
+});
+
+const planReader = plan => file => file === PLAN_PATH ? plan : null;
+const carryCriteria = (sealed, readSource, disagreements) => core.carryPriorFindings({ priorFindings: sealed, deltaDiff: '',
+  readSource, disagreements });
+const disagree = (finding, prior) => core.parseDisagreements(JSON.stringify({ schema: 'shipyard.code-review-disagreements.v1',
+  entries: [{ path: finding.path, line_text: finding.line_text, occurrence: finding.occurrence, reason: 'wrong verdict',
+    recorded_by: 'operator' }] }), { priorFindings: prior });
+const readers = [['readable', planReader(PLAN)], ['unreadable', () => null]];
+
+for (const [label, readSource] of readers) {
+  test(`a recorded disagreement releases a not met criterion with the plan file ${label}`, () => {
+    const criteria = expected();
+    const unmet = answer(['met', 'met', 'not met']);
+    const first = judge(unmet, criteria, { readSource });
+    const prior = carryCriteria(first, readSource);
+    assert.deepEqual(prior[0].criterion, { ticket: 'T-1', index: 3 });
+    const disagreements = disagree(first.findings[0], prior);
+    let sealed = first;
+    for (const round of [2, 3]) {
+      sealed = judge({ ...unmet, verdict: 'needs-fix' }, criteria,
+        { round, readSource, priorFindings: carryCriteria(sealed, readSource, disagreements) });
+      assert.deepEqual([sealed.verdict, sealed.blocking_count, sealed.findings.length, sealed.disagreement_suppressed], ['pass', 0, 1, 1]);
+      const [finding] = sealed.findings;
+      assert.deepEqual([finding.suppressed, finding.blocking, finding.classification, finding.ref, finding.disagreement_identity,
+        finding.criterion], [true, false, 'prior', 'P-01', first.findings[0].identity, { ticket: 'T-1', index: 3 }]);
+      assert.deepEqual(sealed.dispositions, [{ ref: 'P-01', disposition: 'disputed', source: 'recorded_disagreement',
+        justification: 'wrong verdict' }]);
+      assert.equal(sealed.criteria[2].verdict, 'not met');
+    }
+    const met = judge(answer(['met', 'met', 'met']), criteria,
+      { round: 3, readSource, priorFindings: carryCriteria(sealed, readSource, disagreements) });
+    assert.deepEqual([met.verdict, met.findings.length, met.findings[0].suppressed], ['pass', 1, true]);
+  });
+
+  test(`a criterion finding needs no disposition and a later met drops it with the plan file ${label}`, () => {
+    const criteria = expected();
+    const first = judge(answer(['met', 'met', 'not met']), criteria, { readSource });
+    const priorFindings = carryCriteria(first, readSource);
+    const met = judge(answer(['met', 'met', 'met'], { verdict: 'pass' }), criteria, { round: 2, readSource, priorFindings });
+    assert.deepEqual([met.verdict, met.findings], ['pass', []]);
+    for (const dispositions of [[], [{ ref: 'P-01', disposition: 'resolved' }], [{ ref: 'P-01', disposition: 'bogus' }]]) {
+      const again = judge(answer(['met', 'met', 'not met'], { dispositions }), criteria, { round: 2, readSource, priorFindings });
+      assert.deepEqual([again.verdict, again.blocking_count, again.findings.length, again.dispositions], ['needs-fix', 1, 1, []]);
+      assert.deepEqual([again.findings[0].classification, again.findings[0].ref], ['prior', 'P-01']);
+    }
+    const shown = judge(answer(['met', 'met', 'not met']), criteria, { round: 2, readSource, priorFindings, ...reportOnly });
+    assert.deepEqual([shown.verdict, shown.findings], ['pass', []]);
+  });
+
+  test(`a review without the criteria list carries criterion findings unchanged with the plan file ${label}`, () => {
+    const first = judge(answer(['met', 'met', 'not met']), expected(), { readSource });
+    const priorFindings = carryCriteria(first, readSource);
+    for (const dispositions of [[], [{ ref: 'P-01', disposition: 'resolved' }]]) {
+      const portion = judge(answer([], { criteria: undefined, dispositions }), undefined, { round: 2, readSource, priorFindings });
+      assert.deepEqual([portion.verdict, portion.findings.length, portion.dispositions], ['needs-fix', 1, []]);
+      assert.deepEqual([portion.findings[0].criterion, portion.findings[0].fix_ticket, portion.findings[0].ref],
+        [{ ticket: 'T-1', index: 3 }, first.findings[0].fix_ticket, 'P-01']);
+      assert.equal(Object.hasOwn(portion, 'criteria'), false);
+    }
+    const released = judge(answer([], { criteria: undefined }), undefined,
+      { round: 2, readSource, priorFindings: carryCriteria(first, readSource, disagree(first.findings[0], priorFindings)) });
+    assert.deepEqual([released.verdict, released.findings[0].suppressed], ['pass', true]);
+  });
+}
+
+test('a disputed criterion is matched by its line when a plan edit moves its index', () => {
+  const first = judge(answer(['met', 'met', 'not met']), expected());
+  const disagreements = disagree(first.findings[0], carryCriteria(first, () => null));
+  const edited = expected({ plan: planOf(['zero holds', 'alpha holds', 'beta holds', 'gamma holds']) });
+  const second = judge(answer(['met', 'met', 'met', 'not met']), edited,
+    { round: 2, priorFindings: carryCriteria(first, () => null, disagreements) });
+  assert.deepEqual([second.verdict, second.findings.length], ['pass', 1]);
+  assert.deepEqual([second.findings[0].criterion, second.findings[0].suppressed], [{ ticket: 'T-1', index: 4 }, true]);
+});
+
+test('a model finding on a criterion line stays apart from the carried criterion finding', () => {
+  const readSource = planReader(PLAN);
+  const first = judge(answer(['met', 'met', 'not met']), expected(), { readSource });
+  const cited = { id: 'W-1', severity: 'WARNING', summary: 'plan wording', path: PLAN_PATH, line: 7 };
+  const second = judge(answer(['met', 'met', 'met'], { findings: [cited] }), expected(),
+    { round: 2, readSource, priorFindings: carryCriteria(first, readSource) });
+  assert.deepEqual(second.findings.map(finding => [finding.id, finding.classification]), [['W-1', 'new']]);
+});

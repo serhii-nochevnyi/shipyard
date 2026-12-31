@@ -2893,6 +2893,27 @@ function validateFixTicket(finding, index, role) {
   }
 }
 
+function criterionRef(value, keys) {
+  return object(value) && stable(Object.keys(value).sort()) === stable(keys)
+    && typeof value.ticket === 'string' && value.ticket.length > 0 && Number.isSafeInteger(value.index) && value.index >= 1;
+}
+
+// @contract: sealed criterion verdicts and gaps carry only host keys within the core bounds.
+function codeReviewCriteria({ criteria, criteria_gaps: gaps }) {
+  const core = require('./code-review-core.cjs');
+  const lineBound = entry => typeof entry.line_text === 'string' && bytes(entry.line_text) <= 1024;
+  const verdict = entry => criterionRef(entry, ['evidence', 'index', 'line_text', 'ticket', 'verdict']) && lineBound(entry)
+    && ['met', 'not met', 'not verifiable'].includes(entry.verdict)
+    && typeof entry.evidence === 'string' && bytes(entry.evidence) <= core.CRITERION_EVIDENCE_BYTES;
+  const gap = entry => criterionRef(entry, ['index', 'line_text', 'ticket']) && lineBound(entry);
+  const list = (value, valid) => Array.isArray(value) && value.length <= core.CRITERIA_MAX && value.every(valid);
+  if (criteria !== undefined && !list(criteria, verdict)) fail('INVALID_RESULT', 'invalid code-review criteria');
+  if (gaps !== undefined && !(object(gaps) && stable(Object.keys(gaps).sort()) === stable(['listed', 'missing'])
+      && Number.isSafeInteger(gaps.listed) && gaps.listed >= 1 && list(gaps.missing, gap)))
+    fail('INVALID_RESULT', 'invalid code-review criteria_gaps');
+  return { ...(criteria !== undefined ? { criteria } : {}), ...(gaps !== undefined ? { criteria_gaps: gaps } : {}) };
+}
+
 function completeCodeReviewFinding(finding, index, id) {
   const core = require('./code-review-core.cjs');
   const text = (value, label, maximum = 1024) => {
@@ -2944,6 +2965,8 @@ function completeCodeReviewFinding(finding, index, id) {
     if (finding.fix_ticket !== undefined) fail('INCOMPLETE_FINDING', 'only a BLOCKER carries fix_ticket');
   }
   if (finding.failure_scenario !== undefined) text(finding.failure_scenario, 'code-review failure scenario');
+  if (finding.criterion !== undefined && !criterionRef(finding.criterion, ['index', 'ticket']))
+    fail('INCOMPLETE_FINDING', 'a code-review criterion must be exactly {ticket, index} with a positive integer index');
   return { ...finding, id, rule: finding.rule || 'unlabelled' };
 }
 
@@ -3181,7 +3204,7 @@ function authenticateCodeReviewAnswer({ trusted, result, evidence, identity, ret
   }
   authenticateCarriedCodeReviewFindings({ trusted, identity, packet, prior, readSource, state: lineage });
   const options = { round: context.review_round, scope: context.review_scope, priorFindings: prior, readSource,
-    extension: context.review_extension ?? null, slot: context.review_slot };
+    extension: context.review_extension ?? null, slot: context.review_slot, ...core.criterionOptions(context) };
   const parts = context.parts ?? [];
   if (parts.length) core.assertPathPartition(context.change_metadata.changes, parts);
   const normalized = core.normalizeFinal(withoutHostTicketSet(original), parts, options);
@@ -3326,7 +3349,7 @@ function codeReviewResultData(result, metadata, input, identity, ticketSet) {
   return { role: 'code-review', subject, pr: result.pr, verdict: result.verdict, outcome: result.verdict,
     summary: roleText(result.summary || result.verdict, 'code-review summary'), ...findings, reviewed,
     ticket_set_digest: ticketSet.digest, dispositions: result.dispositions, ...codeReviewManifestFields(result),
-    partitions_total: coverage.length, partitions_not_reviewed: notReviewed };
+    ...codeReviewCriteria(result), partitions_total: coverage.length, partitions_not_reviewed: notReviewed };
 }
 
 function authenticatedCodeReviewRecord(worktree, record, repository, lineage = codeReviewReplayState()) {
@@ -3417,10 +3440,10 @@ function priorCodeReviewVerdicts({ worktreePath, repository, phaseDir, graphDir 
   return records.sort((a,b) => a.sealed_at.localeCompare(b.sealed_at)).map(({ head, base_commit, verdict, review_completeness,
     review_round, review_scope, prior_head, blocking_count, findings, dispositions, disagreement_suppressed,
     citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id,
-    review_slot }) => ({ head, base_commit, verdict,
+    review_slot, criteria, criteria_gaps }) => ({ head, base_commit, verdict,
     review_completeness, review_round, review_scope, prior_head, blocking_count, findings, dispositions,
     disagreement_suppressed, citations_unresolved, partitions_not_reviewed, sealed_at, artifact_ref, artifact_digest, coverage_range, answer_authenticated, dispatch_id,
-    ...(review_slot !== undefined ? { review_slot } : {}) }));
+    ...(review_slot !== undefined ? { review_slot } : {}), ...(criteria ? { criteria } : {}), ...(criteria_gaps ? { criteria_gaps } : {}) }));
 }
 
 function codeReviewPlanningReference({ worktree, graphDir, repo = null, phase, branch }) {
@@ -3613,7 +3636,8 @@ function currentCodeReviewVerdict({ worktreePath, pr, head, baseName, baseCommit
       prior_head: verdict.prior_head, extension: manifest.review_extension ?? null, head, base_commit: baseCommit, subject: binding.subject, dispatch_id: manifest.producer_dispatch,
       artifact_ref: verdict.artifact_ref, artifact_digest: verdict.artifact_digest, findings: verdict.findings,
       disagreement_suppressed: verdict.disagreement_suppressed, citations_unresolved: verdict.citations_unresolved,
-      partitions_not_reviewed: verdict.partitions_not_reviewed };
+      partitions_not_reviewed: verdict.partitions_not_reviewed, ...(verdict.criteria ? { criteria: verdict.criteria } : {}),
+      ...(verdict.criteria_gaps ? { criteria_gaps: verdict.criteria_gaps } : {}) };
   }
   packets.authenticatedPlanningRoot(root, planning);
   if (current) {

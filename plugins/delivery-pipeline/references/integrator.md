@@ -57,9 +57,12 @@ command-backed evidence is not verification.
 2. Emergent architecture violations: each PR conformed alone — does the
    combination still respect the ADRs (layering, interface contracts,
    error-handling policy)?
-3. Acceptance sweep: for every ticket, is each acceptance criterion actually
-   satisfied in merged code (not just claimed in the PR body)? Spot-verify
-   with the ticket's verification commands where cheap.
+3. Acceptance sweep: `role_context.acceptance_sweep` selects one of two sweeps.
+   - `full` (also when the field is absent): for every ticket, is each acceptance
+     criterion actually satisfied in merged code (not just claimed in the PR
+     body)? Spot-verify with the ticket's verification commands where cheap.
+   - `cross-ticket`: check only behaviour that needs more than one ticket to be
+     true. Leave single-ticket criteria to the phase code review.
 4. Untraced-mechanism sweep. A new module, state file, command, config key or contract that the combined diff adds and that no requirement and no ADR decision names (a ticket's acceptance criteria count as naming it) is a blocker: return it as a `violation` finding with `blocking: true`, `rule: "untraced-mechanism"`, a summary and `evidence` file:line, and do not return `passed`. Use `needs-fix` with a `fix-ticket` finding that removes it, or `human-review-required` when only a human can say whether the mechanism is wanted. Any other complexity remark is an `informational` finding with `blocking: false`.
 5. Return the integration evidence in `evidence_markdown`: findings, evidence,
    verdict. Cite file:line for every finding — "the sum looks fine" is not a

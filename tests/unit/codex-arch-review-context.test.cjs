@@ -963,6 +963,9 @@ test('both native profiles deny the entire trusted archive namespace across work
         for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep'])
           assert.equal(settings.permissions.deny.includes(tool + '(' + publicationsGlob + ')'), ['Edit', 'Write'].includes(tool));
         assert(settings.permissions.deny.some(rule => rule.includes('shipyard-claude-session-start-')));
+        const keptOutputGlob = '//' + keptOutput.split(path.sep).filter(Boolean).join('/') + '/**';
+        for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep'])
+          assert(settings.permissions.deny.includes(tool + '(' + keptOutputGlob + ')'));
       }
       for (const key of ['archiveAuthorityPath', 'archiveCataloguePath', 'archive_authority_path', 'archive_catalogue_path'])
         await assert.rejects(() => launch('No child path authority.', { ...selection, [key]: temporary }), /fixed by the trusted host/);

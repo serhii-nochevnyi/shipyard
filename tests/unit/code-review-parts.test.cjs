@@ -319,3 +319,34 @@ test('the final review seals a valid decision on its own BLOCKER and an unresolv
   assert.equal(malformed.findings[0].severity, 'BLOCKER');
   assert.equal(Object.hasOwn(malformed.findings[0].fix_ticket, 'decision'), false);
 });
+
+test('a part-based final still needs every verdict and a part answer carries none', () => {
+  const criterion = index => ({ ticket: 'T-1', index, path: '.planning/phases/1-gate/01-01-PLAN.md', line: index, occurrence: 1,
+    occurrences: 1, line_text: '- criterion ' + index, text: '- criterion ' + index, files: ['a.js'] });
+  const options = { ...OPTIONS, criteria: [criterion(1), criterion(2)] };
+  const entries = [1, 2].map(index => ({ ticket: 'T-1', index, verdict: 'met', evidence: 'seen' }));
+  const parts = [part('complete')];
+  const short = core.normalizeFinal(final({ criteria: entries.slice(0, 1) }), parts, options);
+  assert.equal(short.verdict, 'incomplete');
+  assert.deepEqual(short.criteria_gaps.missing.map(gap => gap.index), [2]);
+  assert.equal(core.normalizeFinal(final({ criteria: entries }), parts, options).verdict, 'pass');
+  const answered = core.normalizePart({ part: 'part-1', review_completeness: 'complete', limitations: [], unresolved_sources: [],
+    summary: 'ok', findings: [], criteria: entries }, { id: 'part-1', ordinal: 1, paths: ['a.js'] });
+  assert.equal(Object.hasOwn(answered, 'criteria'), false);
+});
+
+test('only a gated final is told to judge criteria, over the whole epic and within both bounds; a part is told nothing', () => {
+  const { criterionDirections } = require('../../plugins/delivery-pipeline/scripts/claude-role-host.cjs');
+  const focused = { merge_base: 'a'.repeat(40), head: 'b'.repeat(40) };
+  for (const context of [undefined, { focused }, { focused, criterion_gate: false }])
+    assert.deepEqual(criterionDirections(context), []);
+  const text = criterionDirections({ focused, criterion_gate: true }).join(' ');
+  for (const stated of [`git diff ${focused.merge_base}...${focused.head}`, '--name-status', 'role_context.change_metadata.changes',
+    'report findings from that delta as before', 'one entry {ticket, index, verdict, evidence, fix_ticket} is owed per listed criterion',
+    `for at most the first ${core.CRITERIA_MAX} in listed order`, 'met, not met or not verifiable',
+    `at most ${core.CRITERION_EVIDENCE_BYTES} UTF-8 bytes each and the host cuts longer text`,
+    'another property, another verdict word or a repeated key', 'counts as unanswered',
+    'Leave a fix_ticket out when space is short, never a verdict', 'No criterion makes the review incomplete'])
+    assert.ok(text.includes(stated), stated);
+  assert.doesNotMatch(core.partDirections({ part: { ordinal: 1, of: 2 } })[0], /criteri/i);
+});

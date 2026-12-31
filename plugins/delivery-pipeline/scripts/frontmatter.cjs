@@ -309,30 +309,70 @@ function parseFrontmatter(text) {
 }
 
 const PLAN_LIST_ITEM = /^(?:[-*]|\d+\.)\s+/;
+const SUCCESS_CRITERIA = /^[ \t]*<success_criteria>([\s\S]*?)<\/success_criteria>/gim;
 
-function listItems(lines, wrapped) {
-  const items = [];
-  for (const line of lines) {
-    if (PLAN_LIST_ITEM.test(line.trim())) items.push(line.trim());
-    else if (wrapped && items.length && /^\s+\S/.test(line)) items[items.length - 1] += ` ${line.trim()}`;
+function listEntries(lines, wrapped, unlisted) {
+  const entries = [];
+  for (const [index, line] of lines.entries()) {
+    if (PLAN_LIST_ITEM.test(line.trim())) entries.push({ text: line.trim(), index });
+    else if (wrapped && entries.length && /^\s+\S/.test(line)) entries[entries.length - 1].text += ` ${line.trim()}`;
+    else if (unlisted && line.trim()) unlisted.push(line.trim());
   }
-  return items;
+  return entries;
 }
 
-function planSection(plan, name, wrapped = false) {
+const listItems = (lines, wrapped, unlisted) => listEntries(lines, wrapped, unlisted).map((entry) => entry.text);
+
+function sectionEntries(plan, name, wrapped) {
   const lines = String(plan).split(/\r?\n/);
   const start = lines.findIndex((line) => new RegExp(`^#{2,3}\\s+${name}\\s*$`, 'i').test(line.trim()));
   if (start < 0) return [];
   const end = lines.findIndex((line, index) => index > start && /^#{2,3}\s+/.test(line));
-  return listItems(lines.slice(start + 1, end < 0 ? lines.length : end), wrapped);
+  return listEntries(lines.slice(start + 1, end < 0 ? lines.length : end), wrapped)
+    .map(({ text, index }) => ({ text, line: start + 2 + index }));
+}
+
+function planSection(plan, name, wrapped = false) {
+  return sectionEntries(plan, name, wrapped).map((entry) => entry.text);
 }
 
 // @contract: criteria are list items under "## Acceptance criteria" and in every GSD <success_criteria> block.
-function planAcceptanceCriteria(plan) {
-  const criteria = planSection(plan, 'Acceptance criteria', true);
-  for (const match of String(plan).matchAll(/^[ \t]*<success_criteria>([\s\S]*?)<\/success_criteria>/gim))
-    for (const line of listItems(match[1].split(/\r?\n/), true)) if (!criteria.includes(line)) criteria.push(line);
+function planAcceptanceCriteriaLines(plan) {
+  const source = String(plan);
+  const criteria = sectionEntries(source, 'Acceptance criteria', true);
+  for (const match of source.matchAll(SUCCESS_CRITERIA)) {
+    const opening = source.slice(0, match.index).split('\n').length;
+    for (const { text, index } of listEntries(match[1].split(/\r?\n/), true))
+      if (!criteria.some((entry) => entry.text === text)) criteria.push({ text, line: opening + index });
+  }
   return criteria;
 }
 
-module.exports = { parseFrontmatter, stripComment, splitFlow, scalar, planSection, planAcceptanceCriteria };
+function planAcceptanceCriteria(plan) {
+  return planAcceptanceCriteriaLines(plan).map((entry) => entry.text);
+}
+
+// @contract: one entry per criteria section with text the parser does not return: the first such line.
+function planUnlistedCriteriaText(plan) {
+  const text = String(plan).replace(/<!--[\s\S]*?-->/g, '');
+  const found = [];
+  const judge = (lines, returned = Infinity) => {
+    const unlisted = [];
+    const items = listItems(lines, true, unlisted);
+    const first = unlisted[0] ?? items[returned];
+    if (first !== undefined) found.push(first);
+  };
+  const lines = text.replace(SUCCESS_CRITERIA, '').split(/\r?\n/);
+  const start = lines.findIndex((line) => /^#{2,3}\s+Acceptance criteria\s*$/i.test(line.trim()));
+  if (start >= 0) {
+    const level = lines[start].trim().match(/^#+/)[0].length;
+    const peer = new RegExp(`^#{1,${level}}\\s+`);
+    const end = lines.findIndex((line, index) => index > start && peer.test(line));
+    judge(lines.slice(start + 1, end < 0 ? lines.length : end), planSection(plan, 'Acceptance criteria', true).length);
+  }
+  for (const match of text.matchAll(SUCCESS_CRITERIA)) judge(match[1].split(/\r?\n/));
+  return found;
+}
+
+module.exports = { parseFrontmatter, stripComment, splitFlow, scalar, planSection, planAcceptanceCriteria,
+  planAcceptanceCriteriaLines, planUnlistedCriteriaText };

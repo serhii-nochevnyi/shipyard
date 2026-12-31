@@ -52,3 +52,12 @@ test('the Claude loader and all generated Codex integrator rungs carry the part-
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('the reference names acceptance_sweep and states both sweeps', () => {
+  const text = fs.readFileSync(path.resolve(__dirname, '../../plugins/delivery-pipeline/references/integrator.md'), 'utf8')
+    .replace(/\s+/g, ' ');
+  assert.ok(text.includes('`role_context.acceptance_sweep` selects one of two sweeps'));
+  assert.ok(text.includes('`full` (also when the field is absent): for every ticket, is each acceptance criterion'));
+  assert.ok(text.includes('`cross-ticket`: check only behaviour that needs more than one ticket to be true'));
+  assert.ok(text.includes('Leave single-ticket criteria to the phase code review.'));
+});

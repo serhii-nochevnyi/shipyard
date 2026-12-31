@@ -621,8 +621,12 @@ Notes on the review mechanics:
 After all the phase's tickets are merged — a separate integrator agent reads all the PRs,
 the diff of the milestone branch/main, the ADRs, and checks: coherence, the absence
 of duplication between tickets, conformance to the ADRs, actual coverage of the acceptance
-criteria. The verdict `passed | needs-fix | human-review-required` goes into
-`INTEGRATION.md`; `needs-fix` spawns fix tickets that go through the same
+criteria. Which criteria it covers depends on the phase. For a phase delivered through an
+epic branch whose final code review judges every acceptance criterion, the integrator
+checks only behaviour that needs more than one ticket to be true and leaves
+single-ticket criteria to that review. Otherwise, including every `direct-to-main`
+phase, it sweeps every criterion of every ticket. The verdict
+`passed | needs-fix | human-review-required` goes into `INTEGRATION.md`; `needs-fix` spawns fix tickets that go through the same
 delivery loop (section 6.1) — this is the feedback cycle.
 
 On both runtimes the integrator packet carries the changed-path inventory and the merged

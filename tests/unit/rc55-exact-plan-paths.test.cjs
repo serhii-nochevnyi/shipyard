@@ -26,6 +26,10 @@ delivery:
 ---
 ## Goal
 Repair.
+
+## Acceptance criteria
+
+- REQ-1: the path is repaired.
 `);
   const check = () => spawnSync(process.execPath, [validator], { cwd: f.root, env: f.env, encoding: 'utf8' });
   for (const file of ['tests/main_unit/Package/Existing.php', 'tests/main_unit/Package/New.php']) {

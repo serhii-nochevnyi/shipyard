@@ -33,6 +33,8 @@ const PLAN_MAX_BYTES = 256 * 1024;
 const SOURCES_MAX_BYTES = 1024 * 1024;
 const PDF_REPORT_MAX_BYTES = 4 * 1024 * 1024;
 const BULLETS_MAX = 8;
+const CRITERION_TITLE_BYTES = 200;
+const CRITERION_FILES = 3;
 const VALIDATOR_TIMEOUT_MS = 120000;
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const VERBS = Object.freeze({
@@ -423,7 +425,14 @@ function titleOf(fix) {
   return subjectViolations(named).length === 0 ? named : FALLBACK_TITLE;
 }
 
-// @security: reviewer text is block-quoted, so it can never open a plan section, a command or a criterion.
+function criterionOf(requirements, fixTitle, files) {
+  const line = core.oneLine(fixTitle, CRITERION_TITLE_BYTES);
+  const more = files.length > CRITERION_FILES ? ` and ${files.length - CRITERION_FILES} more files` : '';
+  const change = line === '' ? `to ${files.slice(0, CRITERION_FILES).join(', ')}${more}` : `"${line}"`;
+  return `- ${requirements.join(', ')}: the change ${change} is present in the diff.`;
+}
+
+// @security: the Goal is block-quoted; outside it, reviewer text is only the one cleaned line in the criterion.
 function blockQuote(text) {
   return text
     .replace(/\r\n|[\r\u0085\u2028\u2029\u000b\u000c]/g, '\n')
@@ -432,7 +441,7 @@ function blockQuote(text) {
     .map((line) => (line === '' ? '>' : `> ${line}`));
 }
 
-function renderPlan({ prefix, number, title, dependsOn, files, requirements, ticket, repo, scope, bullets }) {
+function renderPlan({ prefix, number, title, dependsOn, files, requirements, ticket, repo, scope, bullets, fixTitle }) {
   const quoted = (list) => `[${list.map((entry) => `"${entry}"`).join(', ')}]`;
   const verification = bullets.length > 0 ? ['', '## Verification commands', '', ...bullets.map((bullet) => `- \`${bullet}\``)] : [];
   return `${[
@@ -440,7 +449,7 @@ function renderPlan({ prefix, number, title, dependsOn, files, requirements, tic
     'files_modified:', ...files.map((file) => `  - "${file}"`), `requirements: ${quoted(requirements)}`,
     'delivery:', `  ticket: ${ticket}`, '  risk: low', '  human_checkpoint: false', ...(repo === null ? [] : [`  repo: "${repo}"`]), '---',
     '## Goal', '', ...blockQuote(scope), '', '## Scope', '', ...files.map((file) => `- \`${file}\``), '',
-    '## Acceptance criteria', '', '- Every file listed in Scope is changed as the Goal describes, and no other file is changed.',
+    '## Acceptance criteria', '', criterionOf(requirements, fixTitle, files),
     ...verification,
   ].join('\n')}\n`;
 }
@@ -493,7 +502,7 @@ function planAdmissions({ fixes, rows, root, phaseReal, prefix, repo, declaratio
     ])].filter((id) => ID_PATTERN.test(id)).sort();
     const file = path.join(phaseReal, `${prefix}-${pad(number)}-PLAN.md`);
     const text = renderPlan({
-      prefix, number: pad(number), title: titleOf(fix), dependsOn, files: fix.files, requirements, ticket, repo, scope: fix.scope, bullets,
+      prefix, number: pad(number), title: titleOf(fix), dependsOn, files: fix.files, requirements, ticket, repo, scope: fix.scope, bullets, fixTitle: fix.title,
     });
     admitted.push({ fix, ticket, file, text, dependsOn, requirements });
     number += 1;

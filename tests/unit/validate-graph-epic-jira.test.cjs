@@ -25,6 +25,10 @@ delivery:
 ${jira ? `  jira: ${jira}\n` : ''}---
 ## Goal
 Build.
+
+## Acceptance criteria
+
+- REQ-1: the widget is built.
 `);
 }
 

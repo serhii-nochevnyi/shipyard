@@ -102,9 +102,10 @@ function bootstrapDeliveryProject(adrContent) {
   fs.writeFileSync(path.join(dir, 'src', 'example.js'), 'module.exports = {};\n');
   fs.writeFileSync(path.join(phaseDir, '01-01-PLAN.md'), [
     '---', 'phase: 1', 'plan: 1', 'title: "Projection"',
-    'files_modified: [src/example.js]', 'requirements: [REQ-01]',
+    'files_modified: [src/example.js]', 'requirements: [REQ-01, REQ-02, REQ-03]',
     'delivery:', '  ticket: T-01-01', '  risk: low', '---', '',
-    '## Goal', '', 'Wire the bootstrapped project into gsd-sync.',
+    '## Goal', '', 'Wire the bootstrapped project into gsd-sync.', '',
+    '## Acceptance criteria', '', '- REQ-01, REQ-02, REQ-03: gsd-sync sees the bootstrapped project.',
   ].join('\n'));
 
   const graphResult = spawnSync(process.execPath, [VALIDATE_GRAPH], { cwd: dir, encoding: 'utf8', env });

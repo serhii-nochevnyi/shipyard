@@ -2,12 +2,19 @@
 
 const crypto = require('node:crypto');
 const path = require('node:path');
+const { planAcceptanceCriteriaLines } = require('./frontmatter.cjs');
 const CONTRACT_ID = 'shipyard.phase-code-review.v1';
 const ROUND_CAP = 3;
 const ROUND_CEILING = 5;
 const LINEAGE_BOUND = 32;
 const PORTION_BOUND = 24;
 const FINAL_BOUND = 8;
+// @contract: the most acceptance criteria one final phase review supports.
+const CRITERIA_MAX = 400;
+// @contract: the evidence of one criterion verdict is cut to this many UTF-8 bytes.
+const CRITERION_EVIDENCE_BYTES = 160;
+const CRITERION_VERDICTS = Object.freeze(['met', 'not met', 'not verifiable']);
+const CRITERION_KEYS = Object.freeze(['ticket', 'index', 'verdict', 'evidence', 'fix_ticket']);
 const INCOMPLETE_BOUND = 2;
 const PART_BUDGET = Object.freeze({ claude: 40000, codex: 10000 });
 const PART_MAX_BYTES = 32 * 1024;
@@ -42,6 +49,22 @@ function textRefusal(value, label, max) {
   if (typeof value !== 'string' || value.trim() === '') return `${label} must be a non-empty string`;
   const bytes = Buffer.byteLength(value);
   return bytes > max ? `${label} is ${bytes} UTF-8 bytes; the limit is ${max} bytes` : null;
+}
+function cutBytes(text, maxBytes) {
+  let cut = '';
+  let size = 0;
+  for (const point of text) {
+    size += Buffer.byteLength(point);
+    if (size > maxBytes) break;
+    cut += point;
+  }
+  return cut;
+}
+// @security: reviewer text leaves here as one line without markup or plan syntax, bounded in UTF-8 bytes.
+function oneLine(text, maxBytes) {
+  const flat = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/[`<>[\]*"\\#]/g, '')
+    .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '').replace(/\s+/g, ' ').trim();
+  return cutBytes(flat, maxBytes).replace(/[\s_]+$/, '');
 }
 function requireText(value, label, max = 1024) {
   const refusal = textRefusal(value, label, max);
@@ -81,20 +104,23 @@ function lineIdentity({ path: file, lineText, ordinal }) {
     fail('INVALID_RESULT', 'a source identity requires a path, non-empty source line and positive ordinal');
   return hash([normalized, normalizeSourceLine(lineText), String(ordinal)].join('\n'));
 }
+function sourceRows(source) {
+  const lines = source.split('\n'), counts = new Map();
+  if (source.endsWith('\n')) lines.pop();
+  const rows = lines.map(raw => {
+    const text = normalizeSourceLine(raw), rank = (counts.get(text) || 0) + 1;
+    counts.set(text, rank);
+    return { text, rank };
+  });
+  return { rows, counts };
+}
 const sourceIndexes = new WeakMap();
 function indexSource(readSource, file, source) {
   const byFile = sourceIndexes.get(readSource) || sourceIndexes.set(readSource, new Map()).get(readSource);
   let index = byFile.get(file);
   if (index?.source !== source) {
     if (Buffer.byteLength(source) > SOURCE_MAX_BYTES || source.includes('\0')) return null;
-    const lines = source.split('\n'), counts = new Map();
-    if (source.endsWith('\n')) lines.pop();
-    const rows = lines.map(raw => {
-      const text = normalizeSourceLine(raw), rank = (counts.get(text) || 0) + 1;
-      counts.set(text, rank);
-      return { text, rank };
-    });
-    byFile.set(file, index = { source, rows, counts });
+    byFile.set(file, index = { source, ...sourceRows(source) });
   }
   return index;
 }
@@ -166,6 +192,96 @@ function boundedList(value, label) {
   if (!Array.isArray(value) || value.length > 128 || value.some(text => !bounded(text)))
     fail('INVALID_RESULT', `${label} must have at most 128 strings of at most 1024 bytes`);
   return value;
+}
+// @contract: an anchor takes its line text and rank from the same rule a citation of that line uses.
+function criterionAnchors(planContent) {
+  const source = String(planContent), { rows, counts } = sourceRows(source);
+  return planAcceptanceCriteriaLines(source).map(({ line }) => {
+    const { text, rank } = rows[line - 1];
+    return { line, occurrence: rank, occurrences: counts.get(text), line_text: cutBytes(text, 1024).trimEnd() };
+  });
+}
+// @contract: every input comes from the role context, so replay computes the same list.
+function expectedCriteria(roleContext) {
+  if (roleContext?.criterion_gate !== true) return null;
+  const { plan_acceptance: plans, ticket_set: ticketSet } = roleContext;
+  if (!Array.isArray(plans) || !Array.isArray(ticketSet))
+    fail('MISSING_JUDGMENT_CONTEXT', 'the criterion gate requires plan_acceptance and ticket_set');
+  const merged = new Map(ticketSet.filter(entry => entry?.evidence?.status === 'merged').map(entry => [entry.id, entry]));
+  return plans.flatMap(plan => {
+    const ticket = merged.get(plan.id);
+    if (!ticket) return [];
+    const { id, path: file, acceptance, criteria_at: anchors } = plan;
+    if (!Array.isArray(acceptance) || !Array.isArray(anchors) || anchors.length !== acceptance.length)
+      fail('MISSING_JUDGMENT_CONTEXT', `the criterion gate requires one criteria_at anchor per criterion of ${id}`);
+    return anchors.map(({ line, occurrence, occurrences, line_text }, position) => ({ ticket: id, index: position + 1, path: file,
+      line, occurrence, occurrences, line_text, text: acceptance[position], files: ticket.row?.files ?? [] }));
+  });
+}
+function criterionOptions(roleContext) {
+  const criteria = expectedCriteria(roleContext);
+  return criteria ? { criteria, criteriaReportOnly: roleContext.code_review_mode === 'report' } : {};
+}
+const criterionKey = ({ ticket, index }) => JSON.stringify([ticket, index]);
+// @security: model entries only fill host keys; a malformed or repeated entry is dropped and never refuses.
+function judgeCriteria(answered, expected) {
+  const entries = Array.isArray(answered) ? answered : [];
+  const named = new Map();
+  for (const entry of entries) {
+    if (!object(entry) || typeof entry.ticket !== 'string' || !positive(entry.index)) continue;
+    named.set(criterionKey(entry), named.has(criterionKey(entry)) ? null : entry);
+  }
+  const verdicts = [], missing = [];
+  for (const criterion of expected.slice(0, CRITERIA_MAX)) {
+    const entry = named.get(criterionKey(criterion));
+    const usable = entry && Object.keys(entry).every(key => CRITERION_KEYS.includes(key))
+      && CRITERION_VERDICTS.includes(entry.verdict) && typeof entry.evidence === 'string';
+    const evidence = usable ? cutBytes(entry.evidence, CRITERION_EVIDENCE_BYTES) : '';
+    if (evidence.trim()) verdicts.push({ criterion, verdict: entry.verdict, evidence, fixTicket: entry.fix_ticket });
+    else missing.push(criterion);
+  }
+  return { listed: expected.length, verdicts, missing, above: expected.length > CRITERIA_MAX,
+    dropped: entries.length > verdicts.length };
+}
+function criterionLimitations({ listed, missing, above }) {
+  const keys = missing.slice(0, 8).map(({ ticket, index }) => `${ticket}#${index}`).join(', ');
+  return [
+    ...(missing.length ? [`listed acceptance criteria without a verdict: ${missing.length} (${keys}${missing.length > 8 ? ', ...' : ''})`] : []),
+    ...(above ? [`${listed} acceptance criteria are listed; only the first ${CRITERIA_MAX} can be judged`] : []),
+  ].map(text => cutBytes(text, 1024));
+}
+const sealable = text => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text);
+function sealableFixTicket(value) {
+  return completeFixTicket(value) && [value.title, value.scope, ...value.files, ...(value.depends_on ?? [])].every(sealable);
+}
+function criterionFixTicket({ ticket, index, files }, plan, wanted, seen) {
+  const exact = files.filter(file => bounded(file) && sealable(file) && !/[*?[{]|\/$/.test(file)).slice(0, 64);
+  return { title: wanted || 'Meet an unmet acceptance criterion',
+    scope: cutBytes(`Meet acceptance criterion ${index} of ticket ${ticket}, judged not met by the final review. `
+      + `Criterion: ${wanted} Evidence: ${seen}`, 1024),
+    files: exact.length ? exact : [plan], decision: { touches: [], changes: 'none' } };
+}
+// @security: only the host sets the criterion field of a finding.
+function criterionFinding({ criterion, evidence, fixTicket }) {
+  const { ticket, index, line, occurrence, occurrences, line_text, text } = criterion;
+  const file = normalizeCitedPath(criterion.path);
+  const wanted = oneLine(text, 200), seen = oneLine(evidence, CRITERION_EVIDENCE_BYTES);
+  const label = `acceptance criterion ${index} of ${ticket}`;
+  return { id: `criterion-${ticket}-${index}`, rule: 'criterion-not-met', severity: 'BLOCKER', criterion: { ticket, index },
+    path: file, line, summary: cutBytes(`Not met: ${label}. ${wanted}`, 1024),
+    failure_scenario: cutBytes(`The reviewed head does not meet ${label}. ${seen}`, 1024),
+    fix_ticket: sealableFixTicket(fixTicket) ? sealedFixTicket(fixTicket) : criterionFixTicket(criterion, file, wanted, seen),
+    citation: 'resolved', line_text, occurrence, occurrences,
+    identity: lineIdentity({ path: file, lineText: line_text, ordinal: occurrence }), classification: 'new', blocking: true };
+}
+// @invariant: unmet criteria displace only warnings within the finding bound, and one blocking finding always stays.
+function fitFindings(unmet, findings) {
+  if (!unmet.length || unmet.length + findings.length <= 128) return [...unmet, ...findings];
+  const droppable = finding => finding.severity === 'WARNING' && !finding.suppressed;
+  const fixed = findings.filter(finding => !droppable(finding)).length;
+  const hosted = unmet.slice(0, Math.max(findings.some(finding => finding.blocking) ? 0 : 1, 128 - fixed));
+  let room = 128 - fixed - hosted.length;
+  return [...hosted, ...findings.filter(finding => !droppable(finding) || room-- > 0)];
 }
 function changePath(change) { return change.new_path ?? change.old_path; }
 const PORTION_OWED_PERCENT = 75;
@@ -302,7 +418,8 @@ function normalizeFinal(result, parts, options) {
     fail('JUDGMENT_OUTCOME_MISMATCH', 'an unresolved part BLOCKER requires a blocking finding');
   return own.length ? { ...normalized, part_dispositions: own.map(({ ref, disposition, justification }) => ({ ref, disposition, justification })) } : normalized;
 }
-function normalizeResult(result, { round, slot, scope, priorFindings = [], readSource, extension = null } = {}) {
+function normalizeResult(result, { round, slot, scope, priorFindings = [], readSource, extension = null,
+  criteria, criteriaReportOnly = false } = {}) {
   if (!object(result) || !Array.isArray(result.findings) || result.findings.length > 128)
     fail('INVALID_RESULT', 'review requires at most 128 findings');
   if (Object.hasOwn(result, 'review_slot')) fail('INVALID_RESULT', 'review_slot is reserved to the host');
@@ -310,7 +427,12 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
   if (slot !== undefined && slot !== null && !(Number.isSafeInteger(slot) && slot >= 1 && slot <= ROUND_CEILING && slot <= round))
     fail('INVALID_RESULT', 'invalid review slot');
   validateReviewExtension(extension, slot === undefined ? round : slot);
-  const limitations = boundedList(result.limitations, 'limitations');
+  const { criteria: answered, criteria_gaps: _hostOnly, ...answer } = result;
+  const judged = criteria ? judgeCriteria(answered, criteria) : null;
+  const claimedLimitations = boundedList(result.limitations, 'limitations');
+  const hostLimitations = judged && !criteriaReportOnly ? criterionLimitations(judged) : [];
+  const limitations = hostLimitations.length
+    ? [...claimedLimitations.slice(0, 128 - hostLimitations.length), ...hostLimitations] : claimedLimitations;
   const unresolvedSources = boundedList(result.unresolved_sources, 'unresolved_sources');
   if (!['complete', 'incomplete'].includes(result.review_completeness)) fail('INVALID_RESULT', 'review_completeness must be complete or incomplete');
   const complete = result.review_completeness === 'complete' && limitations.length === 0 && unresolvedSources.length === 0;
@@ -321,7 +443,7 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
   for (const prior of priorFindings) {
     if (!bounded(prior.ref, 64) || priorByRef.has(prior.ref)) fail('INVALID_RESULT', 'prior finding refs must be unique');
     priorByRef.set(prior.ref, prior);
-    if (prior.identity) priorByIdentity.set(prior.identity, prior);
+    if (prior.identity && !prior.criterion) priorByIdentity.set(prior.identity, prior);
   }
   const ids = new Set();
   const returned = [];
@@ -355,6 +477,7 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
   if ((result.dispositions || []).length > 128) fail('JUDGMENT_OUTCOME_MISMATCH', 'too many dispositions');
   for (const entry of result.dispositions || []) {
     const prior = priorByRef.get(entry?.ref);
+    if (prior?.criterion) continue;
     if (!object(entry) || !prior || prior.severity !== 'BLOCKER' || prior.disagreement || dispositionMap.has(entry.ref)
         || !['resolved', 'unresolved', 'disputed'].includes(entry.disposition)
         || (entry.disposition !== 'resolved' && !bounded(entry.justification))
@@ -364,9 +487,18 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
     dispositionMap.set(entry.ref, { ref: entry.ref, disposition: entry.disposition, source: 'reviewer',
       ...(entry.justification === undefined ? {} : { justification: entry.justification }) });
   }
-  const findings = returned.filter(finding => finding.classification === 'new');
+  const matchedRefs = new Set();
+  const unmet = (judged && !criteriaReportOnly ? judged.verdicts.filter(entry => entry.verdict === 'not met') : []).map(entry => {
+    const finding = criterionFinding(entry);
+    const prior = priorFindings.find(value => value.criterion && !matchedRefs.has(value.ref)
+      && [value.disagreement_identity, value.stored_identity, value.identity].includes(finding.identity));
+    if (!prior) return finding;
+    matchedRefs.add(prior.ref);
+    return { ...finding, classification: 'prior', ref: prior.ref };
+  });
+  let findings = returned.filter(finding => finding.classification === 'new');
   for (const prior of priorFindings) {
-    const matches = returned.filter(finding => finding.ref === prior.ref);
+    const matches = [...returned, ...unmet].filter(finding => finding.ref === prior.ref);
     const carried = () => {
       const { stored_identity, delta_touch, disagreement, disposition, ref, ...finding } = prior;
       return { ...finding, ref, classification: 'prior', citation: prior.identity ? 'resolved' : 'missing',
@@ -381,6 +513,8 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
         disagreement_identity: prior.disagreement_identity || prior.stored_identity,
         suppressed: true, blocking: false, classification: 'prior', ref: prior.ref });
       stats.disagreement_suppressed++;
+    } else if (prior.criterion) {
+      findings.push(...(judged ? matches : [carried()]));
     } else if (prior.severity === 'BLOCKER') {
       const disposition = dispositionMap.get(prior.ref);
       if (!disposition) fail('JUDGMENT_OUTCOME_MISMATCH', `missing disposition for ${prior.ref}`);
@@ -392,6 +526,9 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
       findings.push({ ...finding, severity: 'WARNING', blocking: false });
     }
   }
+  const before = findings;
+  findings = fitFindings(unmet.filter(finding => finding.classification === 'new'), findings);
+  const warningsDropped = before.filter(finding => !findings.includes(finding)).length;
   if (findings.length > 128) fail('INVALID_RESULT', 'normalized review exceeds 128 findings');
   const reservedIds = new Set(findings.map(finding => finding.id));
   const finalIds = new Set();
@@ -406,12 +543,18 @@ function normalizeResult(result, { round, slot, scope, priorFindings = [], readS
   }
   const blockingCount = findings.filter(finding => finding.blocking).length;
   const verdict = complete ? (blockingCount ? 'needs-fix' : 'pass') : 'incomplete';
-  if (result.verdict !== undefined && (!VERDICTS.includes(result.verdict) || result.verdict !== verdict))
+  const overridden = judged && (judged.dropped || judged.above || judged.missing.length > 0
+    || judged.verdicts.some(entry => entry.verdict === 'not met'));
+  if (result.verdict !== undefined && (!VERDICTS.includes(result.verdict) || (!overridden && result.verdict !== verdict)))
     fail('JUDGMENT_OUTCOME_MISMATCH', 'claimed verdict differs from completeness or blocking findings');
-  return { ...result, findings, dispositions: [...dispositionMap.values()], verdict, blocking_count: blockingCount, finding_count: findings.length,
+  return { ...answer, findings, dispositions: [...dispositionMap.values()], verdict, blocking_count: blockingCount, finding_count: findings.length,
     review_round: round, review_scope: scope, review_completeness: complete ? 'complete' : 'incomplete',
-    limitations, unresolved_sources: unresolvedSources, ...stats, ...(extension ? { review_extension: extension } : {}),
-    ...(slot !== undefined ? { review_slot: slot } : {}) };
+    limitations, unresolved_sources: unresolvedSources, ...stats, ...(warningsDropped ? { warnings_dropped: warningsDropped } : {}),
+    ...(judged ? { criteria: judged.verdicts.map(({ criterion: { ticket, index, line_text }, verdict: judgement, evidence }) =>
+      ({ ticket, index, verdict: judgement, evidence, line_text })) } : {}),
+    ...(judged && (judged.above || judged.missing.length) ? { criteria_gaps: { listed: judged.listed,
+      missing: judged.missing.map(({ ticket, index, line_text }) => ({ ticket, index, line_text })) } } : {}),
+    ...(extension ? { review_extension: extension } : {}), ...(slot !== undefined ? { review_slot: slot } : {}) };
 }
 function countableVerdicts({ priorVerdicts, head, isAncestor }) {
   const countable = [], heads = new Set();
@@ -622,7 +765,7 @@ function carryPriorFindings({ priorFindings, deltaDiff, disagreements = {}, read
       disposition: (sealed.dispositions || []).find(value => value.ref === finding.ref)?.disposition || finding.disposition || null,
       ref: 'P-' + String(index+1).padStart(2,'0'), delta_touch: false, stored_identity: storedIdentity, identity: null,
       ...(finding.disagreement_identity ? { disagreement_identity: finding.disagreement_identity } : {}),
-      disagreement: null };
+      ...(finding.criterion ? { criterion: finding.criterion } : {}), disagreement: null };
     if (!storedIdentity) return entry;
     const mapped = mapLineThroughDiff(finding.path, finding.line, deltaDiff);
     if (mapped.touched) return { ...entry, delta_touch: true };
@@ -698,4 +841,4 @@ function reuseKey({ head, baseCommit, contractDigest: contract }) { return hash(
 module.exports = { FIX_DECISION_CHANGES, FIX_DECISION_TOUCHES, fixDecision, PORTION_OWED_PERCENT, changeWeight, portionOwed, CONTRACT_ID, ROUND_CAP, ROUND_CEILING, LINEAGE_BOUND, PORTION_BOUND, FINAL_BOUND, INCOMPLETE_BOUND, finalSet, reviewBudget, validateReviewExtension, extensionState, limitMessage, PART_BUDGET, PART_MAX_BYTES, PART_LIMITS, PART_SCHEMA, RESULT_MAX_BYTES, RESULT_BOUND, COMPLETENESS_RULE, pathGroups, assertPathPartition, normalizePart, settleParts, normalizeFinal, readGit, partDirections, runParts, SOURCE_MAX_BYTES, SEVERITIES, VERDICTS, contractDigest, normalizeResult,
   normalizeSourceLine, normalizeCitedPath, lineIdentity, resolveCitation, createSourceReader, countableVerdicts,
   lineageComplete, coverageComplete, nextRound, roundLookup, repairAllowed, mapLineThroughDiff, carryPriorFindings, parseDisagreements, loadDisagreements,
-  assemblePacket, reuseKey };
+  assemblePacket, reuseKey, oneLine, CRITERIA_MAX, CRITERION_EVIDENCE_BYTES, criterionAnchors, expectedCriteria, criterionOptions };

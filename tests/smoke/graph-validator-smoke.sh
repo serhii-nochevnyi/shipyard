@@ -47,6 +47,8 @@ plan() {
     echo '---'
     echo '## Goal'
     echo 'x'
+    echo '## Acceptance criteria'
+    echo "- ${reqs:-The change} holds."
   } > "$WORK/$proj/.planning/phases/${file}"
 }
 
@@ -226,6 +228,9 @@ delivery:
 ---
 ## Goal
 x
+<success_criteria>
+- REQ-1 holds.
+</success_criteria>
 EOF
 if out="$(run_validator comments)"; then
   files="$(node -e 'console.log(JSON.stringify(require(process.argv[1]).tickets["T-01-01"].files))' \
@@ -494,6 +499,9 @@ delivery:
   ticket: T-01-01
 ---
 x
+<success_criteria>
+- REQ-1 holds.
+</success_criteria>
 EOF
 rejects brokenfm 'unterminated flow' "a malformed frontmatter line is reported with its location"
 
@@ -782,6 +790,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
+<success_criteria>
+- REQ-1 holds.
+</success_criteria>
 EOF
 cat > "$WORK/hygieneproject/.planning/phases/02-crash-fix/01-PLAN.md" <<'EOF'
 ---
@@ -799,6 +810,9 @@ delivery:
   jira: MYD-123
 ---
 Goal: x
+<success_criteria>
+- REQ-2 holds.
+</success_criteria>
 EOF
 if out="$(run_validator hygieneproject)"; then
   j="$WORK/hygieneproject/.planning/graph/tickets.json"
@@ -839,6 +853,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
+<success_criteria>
+- REQ-1 holds.
+</success_criteria>
 EOF
 if out="$(run_validator shipyardproject)"; then
   node -e '
@@ -869,6 +886,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
+<success_criteria>
+- REQ-1 holds.
+</success_criteria>
 EOF
 cat > "$WORK/dupslug/.planning/phases/01-x/02-PLAN.md" <<'EOF'
 ---
@@ -885,6 +905,9 @@ delivery:
   human_checkpoint: false
 ---
 Goal: x
+<success_criteria>
+- REQ-2 holds.
+</success_criteria>
 EOF
 rejects dupslug 'DUPLICATE_BRANCH' "two tickets whose titles collapse to the same slug fail with DUPLICATE_BRANCH"
 rejects dupslug 'T-01-01, T-01-02' "…and the error names both colliding ticket ids"
@@ -926,6 +949,36 @@ if run_validator globs >/dev/null 2>&1; then
 else
   bad "a plan with glob paths validates" "$(run_validator globs || true)"
 fi
+
+# @contract: a sparseplan fixture lists only the criteria passed as its last argument.
+sparseplan() {
+  mkdir -p "$WORK/$1/.planning/phases/${2%%/*}"
+  printf -- '---\nphase: %s\ntitle: "Ticket %s"\ntype: implementation\ndepends_on: []\nfiles_modified: [src/a.ts]\nrequirements: [%s]\ndelivery:\n  ticket: %s\n  risk: low\n  human_checkpoint: false\n---\n## Goal\nx\n%b' \
+    "${2%%-*}" "$3" "$4" "$3" "${5:-}" > "$WORK/$1/.planning/phases/$2"
+}
+
+mkproj nocriteria
+sparseplan nocriteria '01-x/01-PLAN.md' T-01-01 REQ-1
+rejects nocriteria '01-x/01-PLAN.md: lists no acceptance criterion' "a fresh phase refuses a plan that lists no criterion"
+
+mkproj delivered
+sparseplan delivered '01-x/01-PLAN.md' T-01-01 REQ-1
+mkdir -p "$WORK/delivered/.planning/graph"
+echo '{"tickets":{"T-01-01":{"status":"merged"}}}' > "$WORK/delivered/.planning/graph/delivery-state.json"
+if out="$(run_validator delivered)"; then
+  ok "the same plan in a phase with a delivered ticket passes"
+else
+  bad "the same plan in a phase with a delivered ticket passes" "$out"
+fi
+
+mkproj uncited
+sparseplan uncited '01-x/01-PLAN.md' T-01-01 'REQ-1, REQ-2' '## Acceptance criteria\n- REQ-1 holds.\n'
+rejects uncited 'requirement REQ-2 is cited by no acceptance criterion' "a plan requirement that no criterion cites is refused"
+
+mkproj uncarried
+plan uncarried '01-x/01-PLAN.md' T-01-01 '' 'src/a.ts' REQ-1
+printf '### Phase 1: X\n**Requirements**: REQ-1, REQ-9\n' > "$WORK/uncarried/.planning/ROADMAP.md"
+rejects uncarried 'ROADMAP requirement REQ-9 is in no plan' "a ROADMAP phase requirement that no plan carries is refused"
 
 # ── 9. graph-gate applicability (it runs at plan:post in EVERY GSD project) ──
 echo "graph-gate applicability"

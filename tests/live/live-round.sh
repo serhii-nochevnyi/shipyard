@@ -194,6 +194,7 @@ host_request() {
       + " Write one PLAN.md per ticket (01-01-PLAN.md, 01-02-PLAN.md). Each has YAML frontmatter with phase: 1, plan, title, type: implementation, wave, depends_on, files_modified, requirements"
       + " and a delivery block (ticket: T-01-<MM>, risk: low, human_checkpoint: false), then these Markdown sections as ## headings with bullet lists:"
       + " Goal, Context (Reads), Scope, Out of scope, Acceptance criteria, Test strategy, Verification commands."
+      + " Each Acceptance criteria list cites the requirement ids of its plan."
       + " Verification commands are scoped to files_modified and runnable offline. For the code ticket, use node --test tests/greeting.test.cjs"
       + ". Each verification command bullet must be an entire bare line containing only a dash, a space and the exact command in backticks: - `node --test tests/greeting.test.cjs`. Put explanations outside command bullets."
       + " Put all acceptance assertions in that owned test file. The fixture approves only node --test and node -e sandbox prefixes;"

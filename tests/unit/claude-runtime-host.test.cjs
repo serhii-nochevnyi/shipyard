@@ -244,6 +244,11 @@ test('executor sandbox extensions widen writes and network only for writable lau
       if (readOnly) assert.equal(settings.sandbox.network, undefined);
       else assert.deepEqual(settings.sandbox.network, { allowedDomains: ['registry.npmjs.org'] });
       assert.ok(settings.sandbox.filesystem.denyWrite.length >= 2);
+      const keptOutput = path.join(fs.realpathSync(os.homedir()), '.local', 'state', 'shipyard', 'verification-output');
+      const keptOutputGlob = `//${keptOutput.split(path.sep).filter(Boolean).join('/')}/**`;
+      for (const tool of ['Read', 'Edit', 'Write', 'Glob', 'Grep']) {
+        assert.ok(settings.permissions.deny.includes(`${tool}(${keptOutputGlob})`), `${tool} is denied under the kept output directory`);
+      }
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   }
   assert.throws(() => createClaudeCliLauncher({ scope: SCOPE, sandboxExtensions: { allowWrite: ['relative/path'] } }),

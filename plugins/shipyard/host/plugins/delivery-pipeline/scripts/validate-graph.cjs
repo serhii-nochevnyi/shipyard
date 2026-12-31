@@ -28,7 +28,9 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { parseFrontmatter } = require(path.join(__dirname, 'frontmatter.cjs'));
+const { parseFrontmatter, planAcceptanceCriteria, planUnlistedCriteriaText } = require(path.join(__dirname, 'frontmatter.cjs'));
+const { CRITERIA_MAX } = require(path.join(__dirname, 'code-review-core.cjs'));
+const { phaseHasRecordedMerge, parseRoadmap, parsePhaseRequirements } = require(path.join(__dirname, 'gsd-sync.cjs'));
 // The ONE ownership matcher. Gate 2's overlap check, the scope gate and
 // base-merge all ask it, so a declaration that passes here is one all three can
 // answer exactly — see path-owner.cjs for what the old prefix stump got wrong.
@@ -81,10 +83,12 @@ function committedBaseRef(root) {
 }
 const hygiene = applies({ root: ROOT, ref: committedBaseRef(ROOT) || undefined });
 
+let deliveryStateRead = false;
 const deliveryStateRows = (() => {
   try {
     const raw = fs.readFileSync(path.join(GRAPH_DIR, 'delivery-state.json'), 'utf8');
     const parsed = JSON.parse(raw);
+    deliveryStateRead = Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
     return (parsed && parsed.tickets) ? parsed.tickets : (parsed || {});
   } catch {
     return {};
@@ -116,6 +120,7 @@ const BRANCH_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9._/-]*[a-zA-Z0-9])?$/;
 const safeBranch = (name) => typeof name === 'string' && BRANCH_RE.test(name) && !name.includes('..');
 
 const warnings = [];
+let previousViewUnreadable = false;
 const previousView = (() => {
   const file = path.join(GRAPH_DIR, 'tickets.json');
   try {
@@ -124,6 +129,7 @@ const previousView = (() => {
   } catch (error) {
     if (error.code === 'ENOENT') return {};
   }
+  previousViewUnreadable = true;
   warnings.push(`previous view ${path.relative(ROOT, file)} cannot be read, so every branch name is computed again — restore it from git if names were already recorded`);
   return {};
 })();
@@ -207,6 +213,8 @@ for (const phaseDir of fs.readdirSync(PHASES_DIR).sort()) {
 if (planFiles.length === 0) fail('no *-PLAN.md files under .planning/phases/');
 
 let tickets = {};
+const planTexts = new Map();
+const planRequirements = new Map();
 const errors = [];
 
 for (const file of planFiles.sort()) {
@@ -229,6 +237,8 @@ for (const file of planFiles.sort()) {
   const id = normalizeTicketId(delivery.ticket, fm.phase ?? fPhase) || normalizeTicketId(base, fPhase);
   if (tickets[id]) { errors.push(`${rel}: duplicate ticket id ${id} (also in ${tickets[id].file})`); continue; }
 
+  planTexts.set(id, deliveryInput.plan.content);
+  planRequirements.set(id, (Array.isArray(fm.requirements) ? fm.requirements : []).map((r) => String(r).trim()).filter(Boolean));
   const title = typeof fm.title === 'string' && fm.title.trim() ? fm.title.trim() : base;
   const ticketType = fm.type ?? 'implementation';
   const jira = delivery.jira != null ? String(delivery.jira) : null;
@@ -417,7 +427,7 @@ for (const file of planFiles.sort()) {
   // blocks on it, but the import path (deliver.md Step 0) can materialize plans
   // without GSD ever running — so Gate 2 must own this too, as a hard error.
   if (!Array.isArray(fm.requirements) || fm.requirements.length === 0) {
-    errors.push(`${id}: frontmatter has no requirements[] — reference ROADMAP requirement ids (or the external tracker id for imported plans)`);
+    errors.push(`${id}: frontmatter has no requirements[] — reference ROADMAP requirement ids; first record an external story as a requirement in ROADMAP.md`);
   } else {
     for (const r of fm.requirements) {
       if (/#/.test(String(r))) {
@@ -639,6 +649,101 @@ for (const t of Object.values(tickets)) {
   }
 }
 
+const phaseMembers = new Map();
+for (const [id, t] of Object.entries(tickets)) {
+  const phase = String(t.phase);
+  if (!phaseMembers.has(phase)) phaseMembers.set(phase, []);
+  phaseMembers.get(phase).push(id);
+}
+// @contract: criterion_gate is kept once written; undefined means no evidence yet, so no field is written.
+function criterionGate(phase, ids) {
+  const epics = previousView.epics || {};
+  const known = Object.hasOwn(epics, phase);
+  if (typeof epics[phase]?.criterion_gate === 'boolean') return epics[phase].criterion_gate;
+  let cause = 'has no local delivery evidence';
+  try {
+    if (ids.some((id) => mergedIds.has(id))) return false;
+    if (phaseHasRecordedMerge(ROOT, [...new Set(ids.map((id) => tickets[id].phaseDir))])) return false;
+    if ((!known && !previousViewUnreadable) || deliveryStateRead) return true;
+  } catch (error) {
+    cause = `has no readable delivery evidence (${error.message})`;
+  }
+  warnings.push(`phase ${phase} ${cause}, so the old rules apply to this run and the next run decides`);
+  return undefined;
+}
+const criterionGates = new Map();
+const newlyRecorded = [];
+// @contract: an id is cited only as a whole token: no letter, digit, "_" or "-" on either side.
+const citesId = (criterion, id) => new RegExp(
+  `(?<![\\p{L}\\p{N}_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'u').test(criterion);
+for (const [phase, ids] of phaseMembers) {
+  const gate = criterionGate(phase, ids);
+  if (gate === undefined) continue;
+  criterionGates.set(phase, gate);
+  const row = previousView.epics?.[phase];
+  if (row && typeof row.criterion_gate !== 'boolean') newlyRecorded.push(phase);
+}
+const quotedLine = (line) => {
+  let quoted = '';
+  for (const point of line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')) {
+    if (Buffer.byteLength(quoted + point) > 120) break;
+    quoted += point;
+  }
+  return quoted;
+};
+for (const [phase, gate] of criterionGates) {
+  if (!gate) continue;
+  let listed = 0;
+  for (const id of phaseMembers.get(phase)) {
+    const content = planTexts.get(id);
+    const criteria = planAcceptanceCriteria(content);
+    listed += criteria.length;
+    if (!criteria.length) {
+      errors.push(`${tickets[id].file}: lists no acceptance criterion — add list items under "## Acceptance criteria" that cite the plan's requirement ids`);
+    } else {
+      for (const req of planRequirements.get(id)) {
+        if (criteria.some((criterion) => citesId(criterion, req))) continue;
+        errors.push(`${tickets[id].file}: requirement ${req} is cited by no acceptance criterion — add a list item under "## Acceptance criteria" that names ${req}`);
+      }
+    }
+    for (const line of planUnlistedCriteriaText(content)) {
+      warnings.push(`${tickets[id].file}: a criteria section holds text that is not read as a criterion, starting "${quotedLine(line)}" — only list items are judged`);
+    }
+  }
+  if (listed > CRITERIA_MAX) {
+    errors.push(`phase ${phase} lists ${listed} acceptance criteria; one final review supports at most ${CRITERIA_MAX} — split the phase`);
+  }
+}
+// @contract: a gated phase carries every id on its ROADMAP requirement line; no file, heading or line checks nothing.
+const roadmapPhases = new Map();
+for (const [phase, ids] of phaseMembers) {
+  const match = phase.match(/^(?:phase[-_ ]*)?(\d+)(?!\.?\d)/i);
+  if (!match) continue;
+  const row = roadmapPhases.get(Number(match[1])) || { gated: true, carried: new Set() };
+  row.gated &&= criterionGates.get(phase) === true;
+  for (const id of ids) for (const req of planRequirements.get(id)) row.carried.add(req);
+  roadmapPhases.set(Number(match[1]), row);
+}
+const gatedPhases = [...roadmapPhases].filter(([, row]) => row.gated).sort(([a], [b]) => a - b);
+if (gatedPhases.length) {
+  let roadmap = '';
+  try {
+    roadmap = parseRoadmap(fs.readFileSync(path.join(ROOT, '.planning', 'ROADMAP.md'), 'utf8')).clean;
+  } catch (error) {
+    if (error.code !== 'ENOENT') errors.push(`.planning/ROADMAP.md cannot be read, so phase requirements cannot be checked: ${error.message}`);
+  }
+  for (const [number, { carried }] of gatedPhases) {
+    for (const req of new Set(parsePhaseRequirements(roadmap, number))) {
+      if (carried.has(req)) continue;
+      errors.push(`phase ${number}: ROADMAP requirement ${req} is in no plan — add it to requirements[] of a plan in this phase and cite it in an acceptance criterion`);
+    }
+  }
+}
+if (newlyRecorded.length) {
+  warnings.push(`criterion_gate was recorded for phase(s) ${newlyRecorded.sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).join(', ')} — ` +
+    'the tracked graph (.planning/graph/tickets.json and tickets.yaml) changed and must be committed before delivery');
+}
+
 if (errors.length) {
   console.error(`validate-graph: INVALID (${errors.length} error(s))`);
   for (const e of errors) console.error(`  - ${e}`);
@@ -737,6 +842,7 @@ const view = {
 };
 for (const [phase, e] of Object.entries(epics)) {
   view.epics[phase] = { branch: e.branch, base: e.base, repos: e.repos, phaseDir: e.phaseDir, jira: e.jira };
+  if (criterionGates.has(phase)) view.epics[phase].criterion_gate = criterionGates.get(phase);
 }
 for (const id of order) {
   const t = tickets[id];

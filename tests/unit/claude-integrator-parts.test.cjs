@@ -322,3 +322,27 @@ test('the shared integrator freshness check refuses a moved head, default base, 
     assert.throws(() => revalidateIntegrator(options, prepared, false), { code: 'STALE_CONTEXT' });
   } finally { cleanupFixture(fixture); }
 });
+
+const SWEEP_CASES = [
+  ['a gated epic phase gets the cross-ticket sweep', true, 'epic-stacked', 'cross-ticket'],
+  ['a phase recorded criterion_gate false keeps the full sweep', false, 'epic-stacked', 'full'],
+  ['a phase with no recorded criterion_gate keeps the full sweep', undefined, 'epic-stacked', 'full'],
+  ['a gated phase under direct-to-main keeps the full sweep', true, 'direct-to-main', 'full'],
+];
+
+for (const [name, gate, mode, sweep] of SWEEP_CASES) test(name + ' in every part and the final', async () => {
+  const fixture = integratorFixture({ files: FILES });
+  try {
+    const file = path.join(fixture.root, '.planning/graph/tickets.json'), graph = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (gate !== undefined) graph.epics = { [graph.tickets[TICKET].phase]: { criterion_gate: gate } };
+    write(fixture.root, '.planning/graph/tickets.json', JSON.stringify(graph));
+    write(fixture.root, '.planning/config.json', JSON.stringify({ git: { base_branch: 'main' },
+      delivery_pipeline: { integration_mode: mode, code_review: 'report' } }));
+    fixture.head = commit(fixture, 'chore: record sweep inputs');
+    git(fixture.root, ['update-ref', `refs/remotes/origin/${fixture.branch}`, fixture.head]);
+    const contexts = [];
+    await runIntegrator(fixture, { onLaunch(prompt) { contexts.push(packetFromPrompt(prompt).role_context); } }, 5);
+    assert.equal(contexts.length, 3);
+    assert.deepEqual(contexts.map(context => context.acceptance_sweep), [sweep, sweep, sweep]);
+  } finally { cleanupFixture(fixture); }
+});

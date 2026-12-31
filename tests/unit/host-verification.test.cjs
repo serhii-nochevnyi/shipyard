@@ -898,6 +898,12 @@ test('a stream cut by the shared buffer limit or a timeout loses its partial las
   }
 });
 
+test('the excerpt masks an escaped JSON password printed by a failing command', (t) => {
+  const { attempt } = keptFixture(t);
+  const printed = `body ${JSON.stringify(JSON.stringify({ password: ['plain', 'value'].join('') }))}\n`;
+  assert.equal(excerptOf(attempt({ result: failing('', printed) })), 'body "{\\"password\\":\\"[REDACTED]\\"}"');
+});
+
 const UNPRINTABLE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 
 test('the excerpt of coloured output is plain text with a coloured key redacted', (t) => {
