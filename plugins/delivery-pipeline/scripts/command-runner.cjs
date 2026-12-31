@@ -42,14 +42,20 @@ const HEADER_QUOTED = [
   /("[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
   /('[\w-]*(?:authorization|cookie)[ \t]*[:=][ \t]*)(?![:="' \t\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
 ];
+const HEADER_PAIR = [
+  /((["'])[\w-]*?(?:authorization|cookie|api[-_]?key|[-_](?:token|secret))\2\s*,\s*")(?=[^"\n])[^"\\\n]*(?:\\.[^"\\\n]*)*/gi,
+  /((["'])[\w-]*?(?:authorization|cookie|api[-_]?key|[-_](?:token|secret))\2\s*,\s*')(?=[^'\n])[^'\\\n]*(?:\\.[^'\\\n]*)*/gi,
+];
 const HEADER_BARE = /((?:authorization|cookie)["']?[ \t]*[:=][ \t]*)(?![:="' \t\n]|\[REDACTED\]["'])[^\n]+/gi;
 // @security: the bounded tail keeps repeated URLs linear; digits before the first slash are a port.
 const URL_SLASH_PASSWORD = /(:\/\/[^\s/?#:"[]*:)(?!\d{1,5}\/)[^\s?#"@/]+\/[^\s?#"]{0,512}@/g;
 const URL_TOKEN = /(:\/\/)(?!git@)[^\s/?#:"'<>]+@(?=[^\s/?#"'@]*(?:[/?#\s"']|$))/g;
-const SECRET_FLAG_NAME = '--[\\w-]*?(?:password|passwd|token|secret|api[-_]?key|(?:access|private)[-_]?key|authorization|cookie)';
+const SECRET_FLAG_NAME = '--[\\w-]*?(?:password|passwd|token|secret|api[-_]?key|(?:access|private|secret)[-_]?key|credentials?|authorization|cookie)';
 const SECRET_FLAG = new RegExp(`^${SECRET_FLAG_NAME}$`, 'i');
 const FLAG_VALUE = new RegExp(`((?<![\\w-])${SECRET_FLAG_NAME}(?![\\w-])[ \\t]+)(?!--)("[^"\\n]*"|'[^'\\n]*'|[^\\s"']+)`, 'gi');
-const CAMEL_FIELD = /(?<![\w.-])(?=[A-Za-z0-9]*?(?:[Kk]ey|[Ss]ecret|[Tt]oken|[Pp]assw|[Cc]redential))([A-Za-z][A-Za-z0-9]*)(["']?[ \t]*:[ \t]*)("[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/g;
+const COLON_FIELD = /(?<![\w.-])(?=[\w.-]*?(?:key|secret|token|passw|credential))([\w.-]+)(["']?[ \t]*:[ \t]*)("[^"\\\n]*(?:\\.[^"\\\n]*)*"|'[^'\\\n]*(?:\\.[^'\\\n]*)*'|"[^"\n]*"|'[^'\n]*'|["']?[^\s"':,][^\s"',]*)/gi;
+const SECRET_WORDS = /(?:^|[_.-])(?:(?:secret|passw(?:or)?d|credential)s?(?=[_.-]|\d*$)|(?:api|access|secret|private|auth|client|signing|encryption)[_.-]?keys?\d*$|token(?:[_.-]value)?\d*$)/i;
+const SOURCE_POSITION = /^\d+(?::\d+)*\)?:?(?:[/?#]|$)/;
 const CAMEL_SECRET = /(?:api|access|secret|private|auth|client|signing|encryption)Keys?$|[a-z0-9]Token$|(?:[Ss]ecret|[Pp]assw(?:or)?d|[Cc]redential)s?(?=[A-Z]|$)/;
 const PACKAGE_TOKEN = /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{30}[A-Za-z0-9]*|glpat-[A-Za-z0-9_-]{8}[A-Za-z0-9_-]*|xox[abeoprs]-[A-Za-z0-9-]{8}[A-Za-z0-9-]*)/g;
 
@@ -64,8 +70,19 @@ function redactAssignment(match, name, separator, value) {
   return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
 }
 
-function redactCamelField(match, name, separator, value) {
-  if (!/[a-z][A-Z]/.test(name) || !CAMEL_SECRET.test(name)) return match;
+function isCamelSecret(name) {
+  return /[a-z][A-Z]/.test(name) && CAMEL_SECRET.test(name);
+}
+
+function isSecretName(name) {
+  return SECRET_WORDS.test(name) || isCamelSecret(name);
+}
+
+// @contract: a number glued by a colon to a file name or a URL host is a position or a port, not a secret.
+function redactColonField(match, name, separator, value, offset, text) {
+  if (!isSecretName(name)) return match;
+  if (separator === ':' && SOURCE_POSITION.test(value)
+    && (name.includes('.') || (/[/@]/.test(text[offset - 1] || '') && !isCamelSecret(name)))) return match;
   const quote = /^["']/.test(value) ? value[0] : '';
   return `${name}${separator}${quote}[REDACTED]${quote && value.endsWith(quote) ? quote : ''}`;
 }
@@ -88,6 +105,39 @@ function redactWebToken(run) {
   return [...parts.slice(0, index), `${parts[index].slice(0, start)}[REDACTED]`].join('.');
 }
 
+const ESCAPED_FIELD = /(?<![\w.-])([\w.-]+)(\\+)(["'])[ \t]*:[ \t]*\2\3/g;
+const ESCAPED_NAME = /(?:authorization|cookie|api[-_]?key|token|password|secret)$/i;
+
+// @contract: a quote closes an escaped value only at the opener's escaping depth or a shallower one.
+function escapedValueEnd(text, start, depth, quote) {
+  let slashes = 0;
+  for (let at = start; at < text.length; at++) {
+    const char = text[at];
+    if (char === '\n') return at;
+    if (char === quote && (slashes < depth || slashes % (2 * depth + 2) === depth)) return at - Math.min(slashes, depth);
+    slashes = char === '\\' ? slashes + 1 : 0;
+  }
+  return text.length;
+}
+
+function redactEscapedFields(text) {
+  let out = '';
+  let copied = 0;
+  ESCAPED_FIELD.lastIndex = 0;
+  for (let found = ESCAPED_FIELD.exec(text); found; found = ESCAPED_FIELD.exec(text)) {
+    const [, name, slashes, quote] = found;
+    if (!ESCAPED_NAME.test(name) && !isSecretName(name)) continue;
+    const start = ESCAPED_FIELD.lastIndex;
+    const end = escapedValueEnd(text, start, slashes.length, quote);
+    if (end > start) {
+      out += `${text.slice(copied, start)}[REDACTED]`;
+      copied = end;
+      ESCAPED_FIELD.lastIndex = end;
+    }
+  }
+  return out + text.slice(copied);
+}
+
 // @security: removes control characters before redaction so that none can split a secret; line breaks stay boundaries.
 function plainText(value) {
   return String(value || '')
@@ -98,8 +148,8 @@ function plainText(value) {
 
 // @security: every pattern here must stay linear on large untrusted text.
 function redact(value) {
-  const headers = [...HEADER_QUOTED, HEADER_BARE].reduce((text, pattern) => text.replace(pattern, '$1[REDACTED]'),
-    String(value || '').replace(TERMINAL_ESCAPE, '').replace(PRIVATE_KEY_BLOCK, '[REDACTED]'));
+  const headers = [...HEADER_PAIR, ...HEADER_QUOTED, HEADER_BARE].reduce((text, pattern) => text.replace(pattern, '$1[REDACTED]'),
+    redactEscapedFields(String(value || '').replace(TERMINAL_ESCAPE, '').replace(PRIVATE_KEY_BLOCK, '[REDACTED]')));
   return headers
     .replace(/(Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
     .replace(/((?:--?|["']?)(?:api[_-]?key|token|password|secret|authorization|cookie)["']?\s*[=:]\s*["']?)[^\s,"']+/gi, '$1[REDACTED]')
@@ -110,7 +160,7 @@ function redact(value) {
     .replace(FLAG_VALUE, redactFlagValue)
     .replace(ASSIGNMENT, redactAssignment)
     .replace(ENV_FIELD, redactAssignment)
-    .replace(CAMEL_FIELD, redactCamelField)
+    .replace(COLON_FIELD, redactColonField)
     .replace(PACKAGE_TOKEN, '[REDACTED]')
     .replace(FORGE_TOKEN, '[REDACTED]')
     .replace(PROVIDER_KEY, '[REDACTED]')
