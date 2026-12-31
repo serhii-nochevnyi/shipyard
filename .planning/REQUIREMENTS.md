@@ -1,6 +1,6 @@
 # Requirements: shipyard
 
-<!-- shipyard:gsd-sync generated; sync-version: 1; source fingerprint: d6a32cb8cf2483d9008580d6b649091fb142c7ab1b00834c42db5d1848ed67d7 -->
+<!-- shipyard:gsd-sync generated; sync-version: 1; source fingerprint: a99a4d0dd18bcbad1af564d58863e3a32913f6bd2e6fc30370a315ea615b821a -->
 
 **Defined:** 2026-09-10
 **Core Value:** Keep delivery decisions truthful, resumable, and synchronized between the Shipyard conveyor and native GSD workflows.
@@ -537,8 +537,8 @@
 | REQ-287 | Phase 61 | Pending |
 
 **Coverage:**
-- v1 requirements: 245 total
-- Mapped to phases: 242
+- v1 requirements: 256 total
+- Mapped to phases: 253
 - Unmapped: 3 ⚠️
 
 ---
