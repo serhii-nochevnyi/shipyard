@@ -924,6 +924,106 @@ test('camelCase colon fields and space-separated secret flags lose their value',
   assert.equal(result.command.includes(value), false);
 });
 
+test('an escaped JSON password printed by a failing command is absent from its diagnostic', () => {
+  const value = joined('plain', 'value');
+  const printed = JSON.stringify(JSON.stringify({ password: value }));
+  const result = runBounded(process.execPath, ['-e', 'process.stderr.write(process.argv[1]); process.exit(1)', printed],
+    { timeoutMs: 5000 });
+  assert.equal(result.status, 1);
+  assert.equal(diagnostic(result), 'exited 1; stderr: "{\\"password\\":\\"[REDACTED]\\"}"');
+  assert.equal(result.command.includes(value), false);
+});
+
+const secretValue = joined('plain', 'value');
+
+function assertMasked(cases) {
+  for (const [shape, expected] of cases) {
+    const input = shape.replaceAll('V', secretValue);
+    assert.equal(redact(input), expected, shape);
+    assert.equal(displayCommand('tool', [input]), 'tool ' + expected, shape);
+  }
+}
+
+test('escaped and double-escaped JSON secrets are masked', () => {
+  assertMasked([
+    [String.raw`{\"password\":\"V\"}`, String.raw`{\"password\":\"[REDACTED]\"}`],
+    [String.raw`{\"client_secret\": \"V\"}`, String.raw`{\"client_secret\": \"[REDACTED]\"}`],
+    [String.raw`{\"apiKey\":\"V\"}`, String.raw`{\"apiKey\":\"[REDACTED]\"}`],
+    [String.raw`{\"authorization\":\"Basic V\"}`, String.raw`{\"authorization\":\"[REDACTED]\"}`],
+    [String.raw`{\"set-cookie\":\"sid=V; Path=/\"}`, String.raw`{\"set-cookie\":\"[REDACTED]\"}`],
+    [String.raw`{\\\"password\\\":\\\"V\\\"}`, String.raw`{\\\"password\\\":\\\"[REDACTED]\\\"}`],
+    [String.raw`{\"secret_key\":\"V\",\"ok\":true}`, String.raw`{\"secret_key\":\"[REDACTED]\",\"ok\":true}`],
+    [String.raw`{\"password\":\"V\\\"V\\\\\",\"ok\":true}`, String.raw`{\"password\":\"[REDACTED]\",\"ok\":true}`],
+    [String.raw`{\\\"password\\\":\\\"V\\\\\\\"V\\\"}`, String.raw`{\\\"password\\\":\\\"[REDACTED]\\\"}`],
+    [String.raw`{\"body\":\"{\\\"password\\\":\\\"V\\\"}\"}`,
+      String.raw`{\"body\":\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"}`],
+    [String.raw`{\"password\":\"V`, String.raw`{\"password\":\"[REDACTED]`],
+    [`${String.raw`{\"password\":\"V`}\nnext line`, `${String.raw`{\"password\":\"[REDACTED]`}\nnext line`],
+  ]);
+});
+
+test('header pair lists are masked on one line and across lines without a broken quote', () => {
+  const pairs = [
+    [`[ 'Authorization', 'Basic V' ]`, `[ 'Authorization', '[REDACTED]' ]`],
+    [`["x-api-key","V"]`, `["x-api-key","[REDACTED]"]`],
+    [`[ 'cookie', 'sid=V' ]`, `[ 'cookie', '[REDACTED]' ]`],
+    [`['Proxy-Authorization','Basic V']`, `['Proxy-Authorization','[REDACTED]']`],
+  ];
+  const lines = (text) => text.replace(/^\[ ?/, '[\n  ').replace(/,(?: )?/, ',\n  ').replace(/ ?\]$/, '\n]');
+  assertMasked(pairs);
+  assertMasked(pairs.map((pair) => pair.map(lines)));
+  assertMasked([
+    [`[ 'Host', 'a.example', 'Authorization', 'Basic V', 'Cookie', 'sid=V' ]`,
+      `[ 'Host', 'a.example', 'Authorization', '[REDACTED]', 'Cookie', '[REDACTED]' ]`],
+    [`[["Set-Cookie", "sid=V; t=\\"V\\""], ["accept", "text/html"]]`,
+      `[["Set-Cookie", "[REDACTED]"], ["accept", "text/html"]]`],
+  ]);
+});
+
+test('the secret-key and credential flags are masked in text and in argument lists', () => {
+  for (const flag of ['--secret-key', '--credentials', '--credential']) {
+    assert.equal(redact(`run ${flag} ${secretValue} --verbose`), `run ${flag} [REDACTED] --verbose`);
+    assert.equal(redact(`run ${flag} "${secretValue} tail" end`), `run ${flag} "[REDACTED]" end`);
+    assert.equal(displayCommand('tool', [flag, secretValue, '--verbose']), 'tool ' + flag + ' [REDACTED] --verbose');
+  }
+});
+
+test('snake and kebab case secret colon fields are masked', () => {
+  const names = ['secret_key', 'aws_access_key', 'aws_secret_access_key', 'private_key', 'credentials', 'db_passwd',
+    'token_value', 'secret-key'];
+  assertMasked([
+    ...names.map((name) => [`${name}: V`, `${name}: [REDACTED]`]),
+    [`{"secret_key":"V"}`, `{"secret_key":"[REDACTED]"}`],
+    [`{"secret-access-key":"V"}`, `{"secret-access-key":"[REDACTED]"}`],
+    [`{'secret_key': 'V'}`, `{'secret_key': '[REDACTED]'}`],
+    [`secret_key: "V"`, `secret_key: "[REDACTED]"`],
+    [`{"private_key":"V\\"V","ok":true}`, `{"private_key":"[REDACTED]","ok":true}`],
+    [`app.secret_key: V`, `app.secret_key: [REDACTED]`],
+  ]);
+});
+
+test('camel-case fields stay masked after a slash, an at sign or a trailing backslash', () => {
+  assertMasked([
+    ['see /privateKey:12345', 'see /privateKey:[REDACTED]'],
+    ['app@dbCredentials:12', 'app@dbCredentials:[REDACTED]'],
+    ['privateKey: "V V\\"', 'privateKey: "[REDACTED]"'],
+    ["privateKey: 'V V\\'", "privateKey: '[REDACTED]'"],
+  ]);
+});
+
+test('keys, counts and paths that only look like secrets stay unchanged', () => {
+  for (const text of ['primary_key: id', 'sort_key: created_at', 'cache_key: abc', 'key: value', 'token_count: 12',
+    'max_tokens: 4096', '--keys-file path', '--credential-helper osxkeychain', 'monkey: banana',
+    `['content-type', 'text/plain']`, 'at load (/w/lib/secret-store.js:12:5)', 'src/secrets.py:12: in load',
+    'http://secrets.internal:8200/v1/health', String.raw`{\"max_tokens\":\"4096\",\"primary_key\":\"id\"}`]) {
+    assert.equal(redact(text), text);
+    assert.equal(displayCommand('tool', [text]), 'tool ' + text);
+  }
+  for (const flags of [['--keys-file', 'path'], ['--credential-helper', 'osxkeychain']]) {
+    assert.equal(displayCommand('tool', flags), ['tool', ...flags].join(' '));
+  }
+});
+
 test('ordinary words holding key or token and plain URLs stay unchanged', () => {
   for (const text of ['primaryKey: userId', 'cacheKey: build-one', 'maxTokens: 4096', 'tokenizer: basic',
     'monkeyPatch: enabled', 'run --token-file path/to/file', 'run --password --verbose', 'run --keyboard dvorak',
@@ -955,6 +1055,12 @@ test('the added patterns redact a megabyte of adversarial input within 3 seconds
   inputs.push(`cookie:${fill(' ')}`, `cookie: "${fill('\\')}`, `'${fill('a')}cookie`, `://${fill('@')}`,
     `://a:b/${fill('@')}`, `://a:${fill('/')}`, `--${fill('a-')}`, `--token${fill(' ')}`, `a${fill('Key')}: x`,
     `${fill('aSecret')}:`);
+  inputs.push(...['\\', '\\"', 'a\\":\\"', 'password\\":\\"', 'password\\":\\"x ', 'password\\\\\\":\\\\\\"', '"cookie",',
+    "'cookie', '", '"x-api-key","\\', '["authorization",\n', 'secret_key:', 'secret_key: ', 'secret_key: "',
+    'secret_key: "\\', 'secret.a:1', '_token_value:', '//secret_key:1', '--secret-key ', '--credentials "'].map(fill));
+  inputs.push(`password${fill('\\')}`, `password\\":\\"${fill('\\')}`, `password\\\\\\":\\\\\\"${fill('\\\\\\\\\\"')}`,
+    `"cookie"${fill(' ')}`, `"cookie",${fill('\n')}`, `'cookie', '${fill('\\')}`, `secret_key:${fill(' ')}`,
+    `secret${fill('_a')}`, `a${fill('-key')}: x`, `${fill('secret.')}:1`, `"${fill('-token')}`);
   for (const input of inputs) {
     const started = process.hrtime.bigint();
     redact(input);
