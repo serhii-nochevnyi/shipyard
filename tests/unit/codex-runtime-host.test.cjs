@@ -1701,6 +1701,38 @@ test('a grant read path inside a protected path is refused before any launch', (
   assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
 }));
 
+const keptOutputDirectory = () => path.join(fs.realpathSync(os.homedir()), '.local', 'state', 'shipyard', 'verification-output');
+
+test('a launch without caller paths denies the kept output directory, read-only or writing', () => withGrantFixture(async (f) => {
+  const kept = keptOutputDirectory();
+  for (const sandbox of ['read-only', 'workspace-write']) {
+    const { result, args } = await grantLaunch(f, undefined, {}, sandbox);
+    assert.ok(result.runtime_evidence.sandbox_evidence.protected_paths.includes(kept), sandbox + ' evidence');
+    const [filesystem] = configValue(args, 'permissions.shipyard-runtime.filesystem');
+    assert.ok(filesystem.includes(JSON.stringify(kept) + '="deny"'), sandbox + ' filesystem argument');
+  }
+}));
+
+test('a caller that passes the kept output directory gets it listed once', () => withGrantFixture(async (f) => {
+  const kept = keptOutputDirectory();
+  const { result, args } = await grantLaunch(f, undefined, { additionalProtectedPaths: [kept] });
+  assert.equal(result.runtime_evidence.sandbox_evidence.protected_paths.filter((entry) => entry === kept).length, 1);
+  const [filesystem] = configValue(args, 'permissions.shipyard-runtime.filesystem');
+  assert.equal(filesystem.split(JSON.stringify(kept) + '=').length - 1, 1);
+}));
+
+test('a grant that reads the kept output directory, an entry inside it or its parent is refused before any launch', () => withGrantFixture(async (f) => {
+  const kept = keptOutputDirectory();
+  for (const entry of [kept, path.join(kept, 'run'), path.dirname(kept)]) {
+    const calls = [];
+    const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls) }));
+    await assert.rejects(launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max', sandbox_mode: 'workspace-write',
+      dispatch_id: 'kept-output-grant', sandboxGrant: { ...cacheGrant(f), cacheRead: [entry] } }),
+    (error) => error.code === 'INVALID_INPUT' && /overlaps a protected signer path/.test(error.message), entry);
+    assert.equal(calls.length, 0);
+  }
+}));
+
 async function hostReceipt(f, sandboxGrant, extra = {}) {
   const dispatchId = 'grant-receipt';
   const resolution = policy.resolveDispatch({ runtime: 'codex', role: 'executor', dispatch_id: dispatchId });
