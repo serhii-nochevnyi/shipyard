@@ -1449,8 +1449,18 @@ const denying = () => ({
 
 function grantOptions(f, extra = {}) {
   return { scope: { ...SCOPE, worktree: f.root }, capabilities, transcriptDir: null, env: { CODEX_HOME: f.codeHome },
-    platform: 'darwin', runTempRoot: f.runTempRoot, outboundChecks: denying(), ...extra };
+    platform: 'darwin', runTempRoot: f.runTempRoot, outboundChecks: denying(), writeWarning: () => {}, ...extra };
 }
+
+const recordingWarnings = () => {
+  const lines = [];
+  return { lines, writeWarning: (line) => { lines.push(line); } };
+};
+const layerOf = (source) => ({ name: source, version: 'sha256:0', config: {} });
+const LOCAL_LAYERS = [layerOf({ type: 'sessionFlags' }), layerOf({ type: 'user', file: '/codex/config.toml' }),
+  layerOf({ type: 'system', file: '/etc/codex/config.toml' })];
+const cloudLayered = (name) => () => ({ ...effectiveSettings(),
+  layers: [...LOCAL_LAYERS, layerOf({ type: 'enterpriseManaged', id: 'layer-1', name })] });
 
 function recordingSpawn(f, calls, model = 'gpt-6-luna', effort = 'max') {
   return (executable, args, options) => {
@@ -1525,7 +1535,9 @@ test('a loopback-only grant has local binding and no unix socket, read rule, wri
 test('a launch without a grant, on Linux or read-only keeps the ordinary arguments, environment and evidence', () => withGrantFixture(async (f) => {
   let checked = 0;
   const outboundChecks = { direct: () => { checked++; }, proxy: () => { checked++; }, settings: () => { checked++; } };
-  const plain = await grantLaunch(f, undefined, { outboundChecks });
+  const warnings = recordingWarnings();
+  const { writeWarning } = warnings;
+  const plain = await grantLaunch(f, undefined, { outboundChecks, writeWarning });
   const sandbox = plain.result.runtime_evidence.sandbox_evidence;
   assert.deepEqual(Object.keys(sandbox), ['profile', 'base_profile', 'protected_paths']);
   const start = plain.args.indexOf('default_permissions="shipyard-runtime"') - 1;
@@ -1533,13 +1545,14 @@ test('a launch without a grant, on Linux or read-only keeps the ordinary argumen
   assert.deepEqual(plain.args.slice(start, start + expected.length), expected);
   assert.ok(!plain.args.some((value) => value.includes('network_proxy') || value.includes('.network=')));
   assert.ok(!plain.args.includes('--ignore-rules'));
-  const linux = await grantLaunch(f, fullGrant(f), { outboundChecks, platform: 'linux' });
+  const linux = await grantLaunch(f, fullGrant(f), { outboundChecks, writeWarning, platform: 'linux' });
   assert.deepEqual(linux.args, plain.args);
   assert.deepEqual(linux.env, plain.env);
   assert.deepEqual(linux.result.runtime_evidence.sandbox_evidence, sandbox);
-  const readOnly = await grantLaunch(f, fullGrant(f), { outboundChecks }, 'read-only');
+  const readOnly = await grantLaunch(f, fullGrant(f), { outboundChecks, writeWarning }, 'read-only');
   assert.equal(readOnly.env.TMPDIR, plain.env.TMPDIR);
   assert.deepEqual(Object.keys(readOnly.result.runtime_evidence.sandbox_evidence), ['profile', 'base_profile', 'protected_paths']);
+  assert.deepEqual(warnings.lines, []);
   assert.equal(checked, 0);
   assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
 }));
@@ -1623,6 +1636,9 @@ const OUTBOUND_REFUSALS = {
   'the proxy feature is not enabled': { settings: layered((config) => { config.features.network_proxy = { enabled: false }; }) },
   'the proxy feature is absent': { settings: layered((config) => { config.features = {}; }) },
   'another default profile is effective': { settings: layered((config) => { config.default_permissions = 'other'; }) },
+  'a cloud-managed config layer is visible': { settings: cloudLayered('Workspace policy') },
+  'a disabled cloud-managed config layer is visible': { settings: () => ({ ...effectiveSettings(),
+    layers: [{ ...layerOf({ type: 'enterpriseManaged', id: 'layer-1', name: 'Workspace policy' }), disabledReason: 'off' }] }) },
 };
 
 for (const [name, override] of Object.entries(OUTBOUND_REFUSALS)) {
@@ -1640,6 +1656,79 @@ for (const [name, override] of Object.entries(OUTBOUND_REFUSALS)) {
     assert.deepEqual(fs.readdirSync(f.runTempRoot), []);
   }));
 }
+
+async function cloudRefusal(f, layerName) {
+  const calls = [];
+  const warnings = recordingWarnings();
+  const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, calls),
+    outboundChecks: { ...denying(), settings: cloudLayered(layerName) }, writeWarning: warnings.writeWarning }));
+  const error = await launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max', sandbox_mode: 'workspace-write',
+    dispatch_id: 'cloud-grant', sandboxGrant: fullGrant(f) }).then(() => null, (failure) => failure);
+  assert.equal(error?.code, 'SANDBOX_OUTBOUND_UNVERIFIED');
+  assert.match(error.message, /cloud-managed \(enterpriseManaged\) Codex policy layer/);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(warnings.lines, []);
+  return error.message;
+}
+
+test('a cloud-layer refusal names the layer, cleaned and bounded', () => withGrantFixture(async (f) => {
+  assert.match(await cloudRefusal(f, 'Workspace policy'), /"Workspace policy"/);
+  const hostile = 'Org\u001b[31m\npolicy\u202e\u2028\u0085' + 'x'.repeat(500);
+  const message = await cloudRefusal(f, hostile);
+  assert.match(message, /"Org \[31m policy x+"/);
+  assert.doesNotMatch(message, /[\p{C}\p{Zl}\p{Zp}]/u);
+  assert.equal(/"([^"]*)"/.exec(message)[1].length, 80);
+  for (const unnamed of ['', '\u0000\n', undefined, 7]) assert.doesNotMatch(await cloudRefusal(f, unnamed), /"/);
+  assert.doesNotMatch(await cloudRefusal(f, 'a' + '\u{1F600}'.repeat(100)), /[\p{C}\p{Zl}\p{Zp}]/u);
+  assert.match(await cloudRefusal(f, 'say "allowed"'), /: "say allowed"$/);
+}));
+
+test('a granted launch passes with only session, user and system layers', () => withGrantFixture(async (f) => {
+  const settings = () => ({ ...effectiveSettings(), layers: LOCAL_LAYERS });
+  const { calls } = await grantLaunch(f, fullGrant(f), { outboundChecks: { ...denying(), settings } });
+  assert.equal(calls.length, 1);
+}));
+
+test('a passing granted launch warns once and records that a cloud policy is not detectable', () => withGrantFixture(async (f) => {
+  for (const grant of [fullGrant(f), cacheGrant(f), loopbackGrant(f)]) {
+    const warnings = recordingWarnings();
+    let started;
+    const launch = createCodexCliLauncher(grantOptions(f, { spawn: recordingSpawn(f, []),
+      writeWarning: warnings.writeWarning }));
+    const result = await launch('run the scoped task', { model: 'gpt-6-luna', effort: 'max', sandbox_mode: 'workspace-write',
+      dispatch_id: 'warned-grant', sandboxGrant: grant, onSessionStarted: (value) => { started = value; } });
+    assert.equal(warnings.lines.length, 1);
+    assert.match(warnings.lines[0], /^shipyard: warning: a cloud-managed Codex policy cannot be detected[^\n]*\n$/);
+    assert.equal(result.runtime_evidence.sandbox_evidence.cloud_policy, 'not-detectable');
+    assert.deepStrictEqual(result.runtime_evidence.sandbox_evidence, started.runtime_launch.sandbox_evidence);
+  }
+}));
+
+test('the runtime host passes its warning writer to the launcher', () => withGrantFixture(async (f) => {
+  const warnings = recordingWarnings();
+  const { receipt } = await hostReceipt(f, fullGrant(f), { writeWarning: warnings.writeWarning });
+  assert.equal(warnings.lines.length, 1);
+  assert.equal(receipt.runtime_evidence.sandbox_evidence.cloud_policy, 'not-detectable');
+}));
+
+test('the default warning writer is stderr', () => withGrantFixture(async (f) => {
+  const original = process.stderr.write;
+  const seen = [];
+  process.stderr.write = function write(chunk, ...rest) {
+    if (!String(chunk).startsWith('shipyard: warning: ')) return original.call(this, chunk, ...rest);
+    seen.push(String(chunk));
+    return true;
+  };
+  try {
+    await grantLaunch(f, fullGrant(f), { writeWarning: undefined });
+  } finally { process.stderr.write = original; }
+  assert.equal(seen.length, 1);
+}));
+
+test('a warning writer that is not a function is refused', () => withGrantFixture(async (f) => {
+  assert.throws(() => createCodexCliLauncher(grantOptions(f, { writeWarning: 'stderr' })),
+    (error) => error.code === 'INVALID_INPUT');
+}));
 
 const socketGrant = (f) => ({ ...fullGrant(f), cacheRead: [], cacheEnv: {}, loopback: false });
 const LOCAL_BINDING = {
