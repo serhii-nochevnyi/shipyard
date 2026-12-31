@@ -1301,6 +1301,11 @@ const OUTBOUND_CHECKS = Object.freeze({
   proxy: (request) => probeSandbox('proxy', request),
   settings: readSandboxSettings,
 });
+const LAYER_NAME_LIMIT = 80;
+// @contract: a passing check cannot prove that no cloud policy applies, so grant evidence always says so.
+const CLOUD_POLICY = 'not-detectable';
+const CLOUD_POLICY_WARNING = 'shipyard: warning: a cloud-managed Codex policy cannot be detected; '
+  + 'the sandbox grant applies and the launch evidence records cloud_policy "' + CLOUD_POLICY + '"\n';
 
 function probeOutcome(output, kind) {
   let value;
@@ -1324,8 +1329,20 @@ function managedTables(requirements) {
   ];
 }
 
+// @security: a visible cloud-managed layer refuses, even when disabled; its name is untrusted text.
+function cloudLayerRefusal(layers) {
+  const layer = Array.isArray(layers) ? layers.find((entry) => entry?.name?.type === 'enterpriseManaged') : undefined;
+  if (!layer) return null;
+  const given = typeof layer.name.name === 'string' ? layer.name.name : '';
+  const cleaned = given.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\s"]+/g, ' ').trim();
+  const name = Array.from(cleaned).slice(0, LAYER_NAME_LIMIT).join('');
+  return 'a cloud-managed (enterpriseManaged) Codex policy layer is in force' + (name ? ': "' + name + '"' : '');
+}
+
 // @security: a domain, dangerous flag, foreign socket or ungranted local binding from any layer refuses the launch.
 function settingsRefusal(result, { socketPaths, loopback }) {
+  const cloud = cloudLayerRefusal(result?.layers);
+  if (cloud) return cloud;
   const config = result?.config;
   if (!object(config)) return 'the effective settings are unreadable';
   if (config.default_permissions !== PERMISSION_PROFILE) return 'another default permission profile is effective';
@@ -1410,6 +1427,8 @@ function createCodexCliLauncher(options = {}) {
   if (Object.values(outboundChecks).some((check) => typeof check !== 'function')) {
     fail('INVALID_INPUT', 'outbound checks must be functions');
   }
+  const writeWarning = options.writeWarning ?? ((line) => process.stderr.write(line));
+  if (typeof writeWarning !== 'function') fail('INVALID_INPUT', 'writeWarning must be a function');
 
   return async function launch(prompt, launchOptions = {}) {
     if (!object(launchOptions)) fail('INVALID_INPUT', 'Codex launch options must be an object');
@@ -1509,7 +1528,8 @@ function createCodexCliLauncher(options = {}) {
       protected_paths: protectedPaths,
       ...(evidenceWritePath ? { evidence_write_path: evidenceWritePath } : {}),
       ...(access.writePaths.length ? { write_paths: [...access.writePaths] } : {}),
-      ...(grant ? { grant: { read_paths: [...access.readPaths], socket_paths: [...access.socketPaths], loopback: access.loopback } } : {}),
+      ...(grant ? { grant: { read_paths: [...access.readPaths], socket_paths: [...access.socketPaths], loopback: access.loopback },
+        cloud_policy: CLOUD_POLICY } : {}),
     });
     const args = [
       'exec', '--json', '--model', model,
@@ -1535,6 +1555,7 @@ function createCodexCliLauncher(options = {}) {
       try {
         await verifyOutboundDenied({ checks: outboundChecks, executable, args, cwd: scope.worktree, env,
           socketPaths: access.socketPaths, loopback: access.loopback, root: options.runTempRoot });
+        writeWarning(CLOUD_POLICY_WARNING);
       } catch (error) {
         nativeSpawnFailures.set(error, { dispatchId: launchOptions.dispatch_id, runId: scope.run_id, worktree: scope.worktree });
         throw error;
@@ -1925,6 +1946,7 @@ function createCodexRuntimeHost(options = {}) {
   const launcher = createCodexCliLauncher({
     runTempRoot: options.runTempRoot,
     outboundChecks: options.outboundChecks,
+    writeWarning: options.writeWarning,
     platform: options.platform,
     onAuthorized: (dispatchId, access) => { if (dispatchId) authorizations.set(dispatchId, access); },
     scope,

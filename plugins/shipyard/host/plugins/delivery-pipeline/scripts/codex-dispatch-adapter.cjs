@@ -156,9 +156,10 @@ function validateRuntimeEvidence(evidence, selection, resolution, authorization)
       || !object(sandboxEvidence) || !readOnlyValid
       || Object.keys(sandboxEvidence).some((key) => ![
         'profile', 'base_profile', 'protected_paths', 'read_only_protected_paths', 'evidence_write_path',
-        'write_paths', 'grant',
+        'write_paths', 'grant', 'cloud_policy',
       ].includes(key))
       || !same(recorded.write_paths, writePaths.length ? writePaths : undefined) || !recordedGrant
+      || (Object.hasOwn(recorded, 'cloud_policy') && !(proxy && recorded.cloud_policy === 'not-detectable'))
       || sandboxEvidence.profile !== 'shipyard-runtime'
       || sandboxEvidence.base_profile !== expectedProfileParent
       || !Array.isArray(protectedPaths) || !protectedPaths.length

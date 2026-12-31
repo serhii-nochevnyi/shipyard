@@ -447,6 +447,27 @@ test('runtime receipt refuses permissions the host never authorized, whatever th
   }
 });
 
+const cloudPolicy = (value) => (evidence) => {
+  evidence.sandbox_evidence.cloud_policy = value;
+  return evidence;
+};
+
+test('runtime receipt accepts a granted launch with or without the cloud policy record', () => {
+  for (const tamper of [undefined, cloudPolicy('not-detectable')]) {
+    assert.equal(dispatchPermitted(grantedLaunch(), GRANTED, tamper).receipt.compliance, 'verified');
+  }
+});
+
+test('runtime receipt refuses another cloud policy value, or the record without a grant', () => {
+  for (const [shape, authorization, value] of [
+    ...['detected', 'absent', 'none', '', null, true, undefined].map((value) => [grantedLaunch(), GRANTED, value]),
+    [extensionLaunch(), EXTENSION, 'not-detectable'], [{ writes: [], record: {} }, null, 'not-detectable'],
+  ]) {
+    assert.throws(() => dispatchPermitted(shape, authorization, cloudPolicy(value)),
+      (error) => error.code === 'MISSING_RECEIPT', String(value));
+  }
+});
+
 test('runtime receipt requires ignored execpolicy rules exactly when the launch carries a grant', () => {
   const ruled = (evidence) => {
     evidence.command.args = evidence.command.args.filter((value) => value !== '--ignore-rules');
