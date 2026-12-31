@@ -878,6 +878,37 @@ receive no part of a grant; the host prints a warning that names the layer and t
 reason. No layer is granted unix sockets there. Only the host verification sandbox
 is granted cache reads and loopback, proven by the CI fixture.
 
+When a grant is refused:
+
+- A Codex launch with a grant combined with automatic approval is refused,
+  because automatic review could approve network access that the proxy blocked.
+- A Codex launch with a grant is refused when outbound access is not proven
+  denied, including when the check cannot run.
+- A granted read path that covers a protected path, the kept output included, is
+  refused.
+- The same repository configured twice is refused, for example under two keys
+  that differ only in letter case.
+
+A cloud-delivered Codex policy is refused when the check can see it, as an
+`enterpriseManaged` configuration layer, disabled or not; otherwise the grant
+applies with a warning and the launch evidence records
+`cloud_policy: "not-detectable"`. A missing layer is not proof that no cloud
+policy applies. The check was made with `codex-cli 0.180.0` on macOS without a
+sign-in, and saw no such layer. It could try no signed-in app-server and no
+enterprise-managed account, so the layer was never observed. It is unknown
+whether an app-server without a sign-in fetches the cloud policy at all, and the
+check's own filtered network could have stopped a fetch. Other Codex versions,
+Linux and a layer delivered by MDM were not tried. The record is
+`docs/audits/phase61/cloud-policy-check.md`.
+
+The output of a failed host verification command is kept in
+`~/.local/state/shipyard/verification-output`. It is raw and unredacted, private
+to the account, and at most 1 MiB per stream. Files are removed after 14 days at
+the next write, so they stay longer when nothing else is kept. A repair executor
+receives an excerpt of at most 2 KiB. Only the repair excerpt is redacted, and
+only for known shapes of secrets, so treat the kept files as if they hold
+secrets. Model sandboxes and Claude file tools are denied that directory.
+
 The grant in force at dispatch is the one host verification applies and records.
 Editing, adding or removing it afterwards refuses the run at the next check, so
 dispatch again. When verification ran, the host verification record names the

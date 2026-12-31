@@ -133,4 +133,25 @@ grep -q 'OLD_STOP_CMD' scripts/install-shipyard-claude-hook.sh || fail "Claude i
 grep -q 'usage-attribution\.cjs' README.md || fail "README misses usage attribution"
 grep -q 'usage-report\.cjs' README.md || fail "README misses usage report"
 
+grants_section="$(awk '/^### Per-repository sandbox grants$/{on=1; next} on && /^#+ /{exit} on' README.md | tr '\n' ' ' | tr -s ' ')"
+for statement in \
+  'combined with automatic approval is refused' \
+  'outbound access is not proven denied' \
+  'read path that covers a protected path, the kept output included, is refused' \
+  'same repository configured twice is refused' \
+  '~/.local/state/shipyard/verification-output' \
+  'unredacted' \
+  'private to the account' \
+  'at most 1 MiB per stream' \
+  'removed after 14 days at the next write' \
+  'Only the repair excerpt is redacted, and only for known shapes' \
+  'Model sandboxes and Claude file tools are denied that directory' \
+  'refused when the check can see it' \
+  'otherwise the grant applies with a warning and the launch evidence records `cloud_policy: "not-detectable"`' \
+  '`codex-cli 0.180.0`' \
+  'no signed-in app-server and no enterprise-managed account'
+do
+  grep -qF -- "$statement" <<<"$grants_section" || fail "README sandbox grants section misses: $statement"
+done
+
 echo "docs smoke passed"
