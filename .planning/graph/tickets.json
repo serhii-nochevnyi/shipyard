@@ -3604,7 +3604,7 @@
       ],
       "cross_repo_deps": [],
       "unreachable_paths": false,
-      "missing_paths": true,
+      "missing_paths": false,
       "files": [
         ".planning/architecture/ADR-011-ROLLOUT.md",
         ".planning/architecture/ADR-012-task-level-model-ladder.md",
@@ -15795,7 +15795,8 @@
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/smoke/graph-validator-smoke.sh",
         "tests/unit/gate2-inputs-contract.test.cjs",
-        "tests/unit/phase-repair.test.cjs"
+        "tests/unit/phase-repair.test.cjs",
+        "tests/unit/adr-bootstrap.test.cjs"
       ],
       "risk": "high",
       "type": "tdd",
@@ -16237,6 +16238,38 @@
       "epic": "epic/61-criterion-gate-in-phase-review-and-secret-handling",
       "primary_parent": "T-61-13",
       "pr_base": "ticket/T-61-13-document-grant-refusals-kept-output-and",
+      "jira": null
+    },
+    "T-61-16": {
+      "title": "Correct the report-mode exit for enrolled Codex epics in the 1.7.0 notes",
+      "plan": ".planning/phases/61-criterion-gate-in-phase-review-and-secret-handling/61-16-PLAN.md",
+      "phase": "61",
+      "repo": null,
+      "wave": 15,
+      "declared_depends_on": [
+        "T-61-14"
+      ],
+      "depends_on": [
+        "T-61-14"
+      ],
+      "dependency_mode": "legacy",
+      "dependency_epoch": null,
+      "cross_phase_deps": [],
+      "cross_repo_deps": [],
+      "unreachable_paths": false,
+      "missing_paths": true,
+      "files": [
+        "docs/releases/v1.7.0.md"
+      ],
+      "risk": "low",
+      "type": "implementation",
+      "human_checkpoint": false,
+      "checkpoint": null,
+      "preauthorized": false,
+      "branch": "ticket/T-61-16-correct-the-report-mode-exit-for-enrolle",
+      "epic": "epic/61-criterion-gate-in-phase-review-and-secret-handling",
+      "primary_parent": "T-61-14",
+      "pr_base": "ticket/T-61-14-release-version-1-7-0-with-the-criterion",
       "jira": null
     }
   }
