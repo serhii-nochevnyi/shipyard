@@ -819,6 +819,7 @@ function createClaudeCliLauncher(options = {}) {
       const evidenceGlob = `//${evidenceDirectory.split(path.sep).filter(Boolean).join('/')}/**`;
       const archiveGlob = `//${archiveAuthority.split(path.sep).filter(Boolean).join('/')}/**`;
       const publicationsGlob = `//${publications.split(path.sep).filter(Boolean).join('/')}/**`;
+      const keptOutputGlob = `//${keptOutput.split(path.sep).filter(Boolean).join('/')}/**`;
       const settings = JSON.stringify({
         sandbox: {
           enabled: true,
@@ -834,7 +835,7 @@ function createClaudeCliLauncher(options = {}) {
         permissions: {
           blockReadsOutsideWorkingDirectories: true,
           deny: ['Read', 'Edit', 'Write', 'Glob', 'Grep'].flatMap((tool) =>
-            [evidenceGlob, archiveGlob, ...(['Edit', 'Write'].includes(tool) ? [publicationsGlob] : [])].map(glob => `${tool}(${glob})`)),
+            [evidenceGlob, archiveGlob, keptOutputGlob, ...(['Edit', 'Write'].includes(tool) ? [publicationsGlob] : [])].map(glob => `${tool}(${glob})`)),
         },
         hooks: {
           SessionStart: [{
