@@ -2,6 +2,6 @@
   "schema": "shipyard.runtime-file-digests.v1",
   "files": {
     "plugins/delivery-pipeline/scripts/claude-dispatch-adapter.cjs": "9d0682e37ee5d7a45d620eaaf6fc2b9e2b23ff0adc8bbed4e86d097cb9f3ba07",
-    "plugins/delivery-pipeline/scripts/runtime-adapters.cjs": "8aae9a47f4935f7fd00ae02aab2a695c027801685b0aee3503c18844ae336c9b"
+    "plugins/delivery-pipeline/scripts/runtime-adapters.cjs": "91473a3ebf1997104ba7e35d1ffa8a6c47fceef233e541f21b4d0ae89cc619bf"
   }
 }

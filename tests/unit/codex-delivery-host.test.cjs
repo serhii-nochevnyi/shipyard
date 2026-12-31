@@ -59,11 +59,11 @@ const { SCRATCH_FILES } = require('../../plugins/delivery-pipeline/scripts/conve
 const { codexCapabilities } = require('../smoke/installed-launch/lib.cjs');
 
 const capabilities = {
-  supportedModels: ['gpt-6-luna', 'gpt-6.2-sol'],
+  supportedModels: ['gpt-6-luna', 'gpt-6.1-sol'],
   supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   supportedSelections: [
-    { model: 'gpt-6.2-sol', effort: 'low' },
-    { model: 'gpt-6.2-sol', effort: 'high' },
+    { model: 'gpt-6.1-sol', effort: 'low' },
+    { model: 'gpt-6.1-sol', effort: 'high' },
   ],
 };
 const finalizerFile = path.join(__dirname, '../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs');
@@ -462,7 +462,7 @@ test('dynamic executor resolves Sol/low through the boundary with worktree write
     });
     const call = f.calls[0];
     assert.equal(call.method, 'dynamic');
-    assert.equal(call.selection.model, 'gpt-6.2-sol');
+    assert.equal(call.selection.model, 'gpt-6.1-sol');
     assert.equal(call.selection.reasoning_effort, 'low');
     assert.equal(call.context.sandbox_mode, 'workspace-write');
     assert.equal(call.context.run_id, f.scope.run_id);
@@ -474,7 +474,7 @@ test('dynamic executor resolves Sol/low through the boundary with worktree write
       /Leave changes uncommitted\. The trusted host will stage, sign, and verify the commit\.\n\n<TICKET-CONTRACT path="\.planning\/PLAN\.md"/);
     assert.match(call.context.prompt, /# approved plan/);
     assert.equal(result.receipt.compliance, 'verified');
-    assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
+    assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
     assert.equal(result.receipt.applied_effort, 'low');
     assert.equal(result.artifact.status, 'committed');
     assert.equal(result.artifact.commit, git(f.root, 'rev-parse', 'HEAD'));
@@ -526,7 +526,7 @@ test('production runtime host receives the scoped prompt and records native mode
   const transcript = captured('tests/fixtures/captured/codex-agent-stream-parent.jsonl', { '<SESSION-2>': session })
     .split('\n').filter(Boolean).map((line) => {
       const record = JSON.parse(line);
-      if (record.type === 'turn_context') Object.assign(record.payload, { model: 'gpt-6.2-sol', effort: 'low' });
+      if (record.type === 'turn_context') Object.assign(record.payload, { model: 'gpt-6.1-sol', effort: 'low' });
       if (record.payload?.type === 'task_complete') record.payload.last_agent_message = final;
       if (record.payload?.type === 'message' && record.payload.phase === 'final_answer')
         record.payload.content.forEach(block => { block.text = final; });
@@ -578,7 +578,7 @@ test('production runtime host receives the scoped prompt and records native mode
       },
     }).run({ role: 'executor', context: { prompt: 'Edit the scoped file.' } });
     assert.ok(received.join('').includes('Edit the scoped file.'));
-    assert.equal(result.receipt.applied_model, 'gpt-6.2-sol');
+    assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
     assert.equal(result.receipt.applied_effort, 'low');
     assert.equal(result.receipt.runtime_evidence.native_session_evidence.session_id, session);
     assert.equal(result.artifact.status, 'committed');
@@ -602,7 +602,7 @@ test('generated static role uses its immutable file and declared read-only sandb
     const call = f.calls[0];
     assert.equal(call.method, 'static');
     assert.equal(call.selection.agent_file, f.file);
-    assert.equal(call.selection.model, 'gpt-6.2-sol');
+    assert.equal(call.selection.model, 'gpt-6.1-sol');
     assert.equal(call.selection.reasoning_effort, 'high');
     assert.equal(call.selection.sandbox_mode, 'read-only');
     assert.equal(result.receipt.agent_file_digest, f.fileDigest);
@@ -1235,7 +1235,7 @@ test('typed GSD delivery goes through the host-owned typed callback', async () =
       context: { prompt: 'Create the approved phase plan.' },
     });
     assert.equal(f.calls[0].method, 'typed');
-    assert.equal(f.calls[0].selection.model, 'gpt-6.2-sol');
+    assert.equal(f.calls[0].selection.model, 'gpt-6.1-sol');
     assert.equal(f.calls[0].selection.reasoning_effort, 'high');
     assert.equal(result.receipt.gsd_launch_mechanism, 'typed-gsd-callback');
     assert.ok(f.host.recorder.getVerifiedRecord(result.receipt.dispatch_id));
@@ -1887,7 +1887,7 @@ test('Codex retries one failed plan command with sealed diagnostics and binds th
     run_id: f.scope.run_id, repository_id: 'shipyard/test', phase: f.scope.phase,
     ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai',
     owner_id: controllerOwner,
-    dispatch: { dispatch_id: 'verification-retry-initial', role: 'executor', model: 'gpt-6.2-sol', effort: 'low' },
+    dispatch: { dispatch_id: 'verification-retry-initial', role: 'executor', model: 'gpt-6.1-sol', effort: 'low' },
   }));
   let checks = 0;
   try {
@@ -1938,7 +1938,7 @@ function leaseController(f, clock, ownerId) {
   controller.begin(createRunScope({
     run_id: f.scope.run_id, repository_id: 'shipyard/test', phase: f.scope.phase,
     ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai', owner_id: 'lease-owner',
-    dispatch: { dispatch_id: 'lease-initial', role: 'executor', model: 'gpt-6.2-sol', effort: 'low' },
+    dispatch: { dispatch_id: 'lease-initial', role: 'executor', model: 'gpt-6.1-sol', effort: 'low' },
   }));
   return controller;
 }
@@ -1973,7 +1973,7 @@ test('verification-limit: the legacy Codex runner gets one hour and a run that t
   controller.begin(createRunScope({
     run_id: f.scope.run_id, repository_id: 'shipyard/test', phase: f.scope.phase,
     ticket: f.scope.ticket, worktree: f.root, runtime: 'codex', provider: 'openai', owner_id: 'limit-owner',
-    dispatch: { dispatch_id: 'limit-initial', role: 'executor', model: 'gpt-6.2-sol', effort: 'low' },
+    dispatch: { dispatch_id: 'limit-initial', role: 'executor', model: 'gpt-6.1-sol', effort: 'low' },
   }));
   const limits = [];
   try {
@@ -3351,7 +3351,7 @@ for (const pilot of [false, true]) {
       const expected = JSON.parse(selected.stdout);
       assert.equal(expected.policy_hash, installed.policy.POLICY_HASH);
       assert.equal(expected.policy_hash, result.receipt.policy_hash);
-      assert.deepEqual([result.receipt.applied_model, result.receipt.applied_effort], ['gpt-6.2-sol', 'low']);
+      assert.deepEqual([result.receipt.applied_model, result.receipt.applied_effort], ['gpt-6.1-sol', 'low']);
       assert.equal(f.calls.length, 1);
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   });
@@ -3841,7 +3841,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         const applied = { model: _args[_args.indexOf('--model') + 1], effort,
           agent_file: !launchRole.agent_file || effort === 'low' ? launchRole.agent_file
             : launchRole.agent_file.replace('.toml', effort === 'high' ? '-repeat.toml' : '-deep.toml') };
-        if (mutation === 'ci-pilot-native-mismatch' && launches > 1) applied.model = 'gpt-6.2-sol';
+        if (mutation === 'ci-pilot-native-mismatch' && launches > 1) applied.model = 'gpt-6.1-sol';
         if (executing) assert.equal(applied.agent_file, null, 'executor uses the original dynamic native launch');
         const final = JSON.stringify(executing
           ? { id: f.scope.ticket, status: 'ready', summary: 'Implemented the covered source correction.', blocking_count: 0 } : output);
@@ -4626,7 +4626,7 @@ exec gpg "$@"
           return buildCurrentCiRequest();
         };
         const first = await run();
-        assert.equal(first.receipt.applied_model, 'gpt-6.2-sol');
+        assert.equal(first.receipt.applied_model, 'gpt-6.1-sol');
         assert.equal(first.receipt.applied_effort, 'low');
         assert.equal(first.publication.status, 'confirmed');
         assert.equal(first.ci_outcome.signature,
@@ -4911,7 +4911,7 @@ exec gpg "$@"
         } else {
           successor = await run(launch);
         }
-        assert.equal(successor.receipt.applied_model, pilot ? 'gpt-6.3-astra' : 'gpt-6.2-sol');
+        assert.equal(successor.receipt.applied_model, pilot ? 'gpt-6.3-astra' : 'gpt-6.1-sol');
         assert.equal(successor.receipt.applied_effort, baseAgain ? 'low' : 'high');
         assert.equal(successor.ci_outcome.previous_dispatch_id, baseAgain ? undefined : first.receipt.dispatch_id);
         if (!baseAgain) assert.equal(successor.boundary_store, first.boundary_store);
@@ -4920,7 +4920,7 @@ exec gpg "$@"
         assert.ok(ciLogReads.every(endpoint => /\/jobs\/(310|320)\/logs$/.test(endpoint)));
         if (mutation === 'ci-pilot-chain') {
           const final = await run(buildNext({ rerun: true, markRed: true }));
-          assert.deepEqual([final.receipt.applied_model, final.receipt.applied_effort], ['gpt-6.2-sol', 'xhigh']);
+          assert.deepEqual([final.receipt.applied_model, final.receipt.applied_effort], ['gpt-6.1-sol', 'xhigh']);
           assert.equal(final.ci_outcome.previous_dispatch_id, successor.receipt.dispatch_id);
           assert.equal(final.boundary_store, first.boundary_store);
           const exhausted = await run(buildNext({ rerun: true, markRed: true }));
@@ -6852,7 +6852,7 @@ function operationalEscalationHistoryRegression(mutation) {
   const variants = {
     attempt: { event: 'attempt' }, 'fix-round': { event: 'fix_round' },
     'native-escalation': { role: 'review-fix', native_status: 'completed' },
-    'marker-extra-fields': { model: 'gpt-6.2-sol', status: 'passed', hypothesis: 'claimed completion',
+    'marker-extra-fields': { model: 'gpt-6.1-sol', status: 'passed', hypothesis: 'claimed completion',
       artifact_ref: 'claimed-artifact', dispatch_id: 'claimed-dispatch' },
     'foreign-pr': { pr: 471 }, 'foreign-identity': { repository: 'foreign/repository' },
     'pre-pr': { pr: null }, 'pre-pr-attempt': { pr: null, event: 'attempt' },
@@ -7249,7 +7249,7 @@ async function codeReviewEntryFixture(action, config = {}) {
   const agentManifest = path.join(agentDir, '.shipyard-manifest.json'); fs.writeFileSync(agentManifest, JSON.stringify(manifest));
   const recorder = createDurableRecorder(path.join(storage, 'receipts'));
   const calls = [];
-  const host = { scope, capabilities: { supportedModels: ['gpt-6.2-sol'], supportedEfforts: ['high', 'xhigh'] }, recorder,
+  const host = { scope, capabilities: { supportedModels: ['gpt-6.1-sol'], supportedEfforts: ['high', 'xhigh'] }, recorder,
     launch() { assert.fail('code review must launch statically'); },
     launchStatic(selection, context) {
       calls.push({ selection, context });

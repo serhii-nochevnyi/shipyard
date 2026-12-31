@@ -1653,7 +1653,7 @@ for (const tracked of [true, false]) {
           agent_digests: { [selection.agent_file]: createHash('sha256').update(agent).digest('hex') },
         }));
         const host = { scope: request.scope, recorder, capabilities: {
-          supportedModels: ['gpt-6.2-sol', 'gpt-6-luna'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+          supportedModels: ['gpt-6.1-sol', 'gpt-6-luna'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
         }, launchStatic(applied, context) {
           nativeEffects++;
           context.onCompleted({ launch_id: 'codex-offline', last_agent_message: JSON.stringify(requested) });

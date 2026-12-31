@@ -210,3 +210,10 @@ historical aggregates report them as stale. A version that is neither active nor
 retired stays a refusal everywhere. Integrity checks (hash,
 size, head sha) on current records are unchanged, and no historical dispatch is
 relabeled.
+
+## Amendment 2026-12-31: Codex Sol is `gpt-6.1-sol`
+
+The Codex Sol model is `gpt-6.1-sol` instead of `gpt-6.2-sol`, at the same rungs
+and efforts. The operator decided this after `gpt-6.2-sol` repeatedly answered
+that it was at capacity. The active policy version is `adr-014.v11`, and
+`adr-014.v10` joins the retired versions.
