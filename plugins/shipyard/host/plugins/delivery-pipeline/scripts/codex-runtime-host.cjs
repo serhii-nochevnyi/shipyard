@@ -257,6 +257,7 @@ function parseCodexStream(raw) {
   let turnCount = 0;
   let usageCount = 0;
   let failure = null;
+  let notice = null;
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let record;
@@ -270,17 +271,22 @@ function parseCodexStream(raw) {
     }
     if (record.type === 'turn.completed') {
       turnCount++;
-      if (object(record.usage)) usageCount++;
+      if (object(record.usage)) {
+        usageCount++;
+        notice = null;
+      }
     }
     if (record.type === 'turn.failed' || record.type === 'error') {
-      failure = record.error && record.error.message || record.message || 'Codex turn failed';
+      const message = record.error && record.error.message || record.message || 'Codex turn failed';
+      if (record.type === 'turn.failed') failure = message;
+      else notice = message;
     }
   }
   if (!records.length) fail('RUNTIME_EVIDENCE_MISSING', 'Codex output contained no JSON records');
   if (!sessions.size) fail('RUNTIME_EVIDENCE_MISSING', 'Codex output did not report a thread identity');
   if (sessions.size > 1) fail('RUNTIME_EVIDENCE_INVALID', 'Codex output reported conflicting thread identities');
   if (!turnCount || !usageCount) fail('RUNTIME_EVIDENCE_MISSING', 'Codex output did not report a completed turn with usage');
-  if (failure) fail('RUNTIME_EVIDENCE_INVALID', failure);
+  if (failure || notice) fail('RUNTIME_EVIDENCE_INVALID', failure || notice);
   return freeze({
     records: freeze(records),
     session_id: [...sessions][0],

@@ -6,7 +6,8 @@
   "fixtures": [
     "tests/fixtures/captured/codex-agent-stream-parent.jsonl",
     "tests/fixtures/captured/codex-agent-stream-child.jsonl",
-    "tests/fixtures/captured/codex-agent-stream-exec.jsonl"
+    "tests/fixtures/captured/codex-agent-stream-exec.jsonl",
+    "tests/fixtures/captured/codex-agent-stream-error-notice.jsonl"
   ],
   "legacy": [],
   "consumers": [

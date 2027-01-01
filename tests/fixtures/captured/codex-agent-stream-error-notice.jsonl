@@ -1,0 +1,6 @@
+{"shipyard_fixture":{"boundary":"codex-agent-stream","cli":"codex","cli_version":"codex-cli 0.157.1","scrubbed":true,"elided":true}}
+{"type":"thread.started","thread_id":"<SESSION-1>"}
+{"type":"turn.started"}
+{"type":"error","message":"Transient provider notice; the turn continues."}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"OK"}}
+{"type":"turn.completed","usage":{"input_tokens":20391,"cached_input_tokens":6912,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}
