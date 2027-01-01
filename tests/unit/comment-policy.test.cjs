@@ -796,4 +796,150 @@ for (const [name, [file, ...lines]] of Object.entries(CLOSED_REGIONS)) {
   });
 }
 
+suite('comment-policy — cleanup of one ticket\'s uncommitted work');
+
+const MIRROR = 'plugins/shipyard/host/';
+
+function write(repo, files) {
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(repo, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+}
+
+function dirtyFixture(base, dirty, committed = {}) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-comment-cleanup-'));
+  git(repo, ['init', '-q', '-b', 'main']);
+  write(repo, { 'src/seed.txt': 'seed\n', ...base });
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-qm', 'base']);
+  git(repo, ['checkout', '-qb', 'ticket/T-01-01']);
+  if (Object.keys(committed).length) {
+    write(repo, committed);
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-qm', 'committed']);
+  }
+  write(repo, dirty);
+  return repo;
+}
+
+const clean = (repo, files, extra = {}) => commentPolicy.cleanWorkingTree({
+  worktree: repo, base: 'main', files_modified: files, ...extra,
+});
+
+const refsAndHead = (repo) => [git(repo, ['for-each-ref']), git(repo, ['rev-parse', 'HEAD']),
+  git(repo, ['diff', '--cached', '--name-only'])];
+
+test('the helper removes narration from new and tracked uncommitted files without creating a ref', () => {
+  const repo = dirtyFixture({ 'src/app.js': 'const value = 1;\n' }, {
+    'src/app.js': 'const value = 1;\n// narrate the change\nconst next = value;\n',
+    'src/new.js': '// narrate the new file\nmodule.exports = 1;\n',
+  });
+  const before = refsAndHead(repo);
+  assert.deepStrictEqual(clean(repo, ['src/app.js', 'src/new.js']), { removed: 2, remaining: [] });
+  assert.strictEqual(read(repo, 'src/app.js'), 'const value = 1;\nconst next = value;\n');
+  assert.strictEqual(read(repo, 'src/new.js'), 'module.exports = 1;\n');
+  assert.deepStrictEqual(refsAndHead(repo), before);
+});
+
+test('the helper changes nothing outside the declared scope', () => {
+  const outside = '// committed narration outside the scope\nconst other = 1;\n';
+  const repo = dirtyFixture({}, { 'src/app.js': '// narrate\nconst value = 1;\n' }, { 'other/parent.js': outside });
+  assert.deepStrictEqual(clean(repo, ['src/app.js']), { removed: 1, remaining: [] });
+  assert.strictEqual(read(repo, 'other/parent.js'), outside);
+  assert.throws(() => clean(dirtyFixture({}, { 'other/loose.js': outside }), ['src/app.js']), /out-of-scope/);
+});
+
+test('a finding that needs judgement stays, with the line number it has after cleanup', () => {
+  const repo = dirtyFixture({}, {
+    'src/app.js': '// narrate\nconst value = 1;\nconst next = value; // inline explanation\n',
+  });
+  assert.deepStrictEqual(clean(repo, ['src/app.js']), { removed: 1, remaining: [
+    { path: 'src/app.js', line: 2, text: 'const next = value; // inline explanation' },
+  ] });
+});
+
+test('a file with a generated copy keeps every line and reports its findings', () => {
+  const content = '// narrate the source\nconst answer = 1;\n';
+  const repo = dirtyFixture({}, { 'scripts/tool.cjs': content, [`${MIRROR}scripts/tool.cjs`]: content });
+  assert.deepStrictEqual(clean(repo, ['scripts/tool.cjs', `${MIRROR}scripts/tool.cjs`]),
+    { removed: 0, remaining: [{ path: 'scripts/tool.cjs', line: 1, text: '// narrate the source' }] });
+  assert.strictEqual(read(repo, 'scripts/tool.cjs'), content);
+  assert.strictEqual(read(repo, `${MIRROR}scripts/tool.cjs`), content);
+});
+
+test('a generated copy that differs from its source is a finding, not an error', () => {
+  const repo = dirtyFixture({}, {
+    'src/app.js': '// narrate\nconst value = 1;\n',
+    'scripts/tool.cjs': 'const answer = 2;\n',
+    [`${MIRROR}scripts/tool.cjs`]: 'const answer = 1;\n',
+  });
+  const result = clean(repo, ['src/app.js', 'scripts/tool.cjs', `${MIRROR}scripts/tool.cjs`]);
+  assert.strictEqual(result.removed, 0);
+  assert.strictEqual(result.remaining.length, 1);
+  assert.strictEqual(result.remaining[0].path, `${MIRROR}scripts/tool.cjs`);
+  assert.match(result.remaining[0].text, /regenerate the package/);
+  assert.strictEqual(read(repo, 'src/app.js'), '// narrate\nconst value = 1;\n');
+});
+
+function markedFixture() {
+  const repo = dirtyFixture({}, { 'src/app.js': '// @ai-generated model=x\n// narrate\nconst value = 1;\n' });
+  git(repo, ['remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-comment-project-'));
+  write(projectRoot, { '.planning/graph/tickets.json': JSON.stringify({
+    tickets: { 'T-01-01': { files: ['src/app.js'] } },
+  }) });
+  return { repo, projectRoot };
+}
+
+const runCleanup = (repo, extra) => {
+  const env = { ...process.env };
+  delete env.SHIPYARD_GRAPH_DIR;
+  delete env.SHIPYARD_PROJECT_ROOT;
+  return run(repo, args('clean', repo, ['--working-tree', '--apply', ...extra]), env);
+};
+
+test('the helper keeps a line that carries a configured comment marker', () => {
+  const { repo, projectRoot } = markedFixture();
+  configureMarkers(projectRoot, { 'acme/app': ['@ai-generated'] });
+  assert.deepStrictEqual(clean(repo, ['src/app.js'], { projectRoot }), { removed: 1, remaining: [] });
+  assert.strictEqual(read(repo, 'src/app.js'), '// @ai-generated model=x\nconst value = 1;\n');
+});
+
+test('clean --working-tree --apply cleans a dirty tree, keeps marked lines and commits nothing', () => {
+  const { repo, projectRoot } = markedFixture();
+  configureMarkers(projectRoot, { 'acme/app': ['@ai-generated'] });
+  const head = git(repo, ['rev-parse', 'HEAD']);
+  const result = runCleanup(repo, ['--project-root', projectRoot, '--json']);
+  assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.strictEqual(report.removed, 1);
+  assert.deepStrictEqual(report.remaining, []);
+  assert.strictEqual(read(repo, 'src/app.js'), '// @ai-generated model=x\nconst value = 1;\n');
+  assert.strictEqual(git(repo, ['rev-parse', 'HEAD']), head);
+  assert.strictEqual(git(repo, ['status', '--porcelain', '--untracked-files=all']), '?? src/app.js');
+});
+
+test('clean --working-tree --apply exits 1 and lists what is left', () => {
+  const { repo, projectRoot } = markedFixture();
+  write(repo, { 'src/app.js': 'const value = 1; // inline explanation\n' });
+  const result = runCleanup(repo, ['--graph', path.join(projectRoot, '.planning', 'graph')]);
+  assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /src\/app\.js:1/);
+});
+
+test('cleanup of uncommitted work deletes nothing on an invalid project config and names it', () => {
+  const { repo, projectRoot } = markedFixture();
+  const configFile = path.join(projectRoot, '.planning', 'config.json');
+  fs.writeFileSync(configFile, '{ invalid json');
+  const before = read(repo, 'src/app.js');
+  assert.throws(() => clean(repo, ['src/app.js'], { projectRoot }),
+    (error) => error.message === `clean --apply refused: invalid project config at ${configFile}`);
+  const result = runCleanup(repo, ['--project-root', projectRoot]);
+  assert.strictEqual(result.status, 2, result.stdout + result.stderr);
+  assert.ok(result.stderr.includes(configFile), result.stderr);
+  assert.strictEqual(read(repo, 'src/app.js'), before);
+});
+
 done();

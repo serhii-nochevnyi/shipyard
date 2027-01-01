@@ -3162,4 +3162,297 @@ test('a repair of assigned work is not refused for a near-miss plan', async () =
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
 });
 
+suite('claude-delivery-host — comment cleanup and findings retry (REQ-290, REQ-296)');
+
+const COMMENT_PLAN = '# Repair plan\n\n## Verification commands\n\n- `node check.cjs`\n';
+const TOOL = 'scripts/tool.cjs';
+const TOOL_COPY = `plugins/shipyard/host/${TOOL}`;
+const COMMENT_FILES = ['src/owned.txt', 'src/app.js', 'src/new.js', TOOL, TOOL_COPY];
+const NARRATED = 'const value = 1;\n// narrate the change\nconst next = value;\n';
+const CLEANED = 'const value = 1;\nconst next = value;\n';
+const INLINE = 'const value = 1; // inline explanation\n';
+const INLINE_FINDING = { path: 'src/app.js', line: 1, text: INLINE.trim() };
+
+function writeTree(root, files) {
+  for (const [name, content] of Object.entries(files)) {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+}
+
+const readText = (worktree, name) => fs.readFileSync(path.join(worktree, name), 'utf8');
+const committedText = (worktree, name) => execFileSync('git', ['-C', worktree, 'show', `HEAD:${name}`], { encoding: 'utf8' });
+
+const commentFindingsIn = (prompt) => {
+  const found = /<COMMENT-POLICY-FINDINGS>\n([^\n]*)\n<\/COMMENT-POLICY-FINDINGS>/.exec(prompt);
+  return found ? JSON.parse(found[1]) : null;
+};
+
+function commentFixture(config = {}) {
+  const fixture = repairFixture(config);
+  sshSigning(fixture.root, fixture.worktree);
+  writeTree(fixture.worktree, { 'src/app.js': 'const value = 1;\n' });
+  git(fixture.worktree, 'add', '.');
+  git(fixture.worktree, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'tracked source');
+  git(fixture.worktree, 'branch', '-f', 'main');
+  fixture.args.prs[0].expected_head = git(fixture.worktree, 'rev-parse', 'HEAD');
+  const file = path.join(fixture.graphDir, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(file, 'utf8'));
+  graph.tickets['T-38-03'].files = COMMENT_FILES;
+  fs.writeFileSync(file, JSON.stringify(graph));
+  return fixture;
+}
+
+function commentExecutor(rounds) {
+  const fixture = commentFixture();
+  const runId = 'run-comment-executor';
+  const controller = owner(fixture.root, fixture.worktree, 'T-38-03', runId);
+  fs.writeFileSync(fixture.planPath, COMMENT_PLAN);
+  const prompts = [];
+  const verified = [];
+  const evidence = new WeakMap();
+  const host = createClaudeDeliveryHost({
+    graphDir: fixture.graphDir, controller, storageRoot: path.join(fixture.root, 'comment-storage'),
+    verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+    hostVerificationRunner: { run() {
+      verified.push(readText(fixture.worktree, 'src/app.js'));
+      return { status: 0, stdout: '', stderr: '' };
+    } },
+    runtimeHost: {
+      ...fixture.runtimeHost,
+      scope: { run_id: runId, ticket: 'T-38-03', worktree: fixture.worktree },
+      async agent(prompt, launchOptions) {
+        prompts.push(prompt);
+        rounds[prompts.length - 1](fixture.worktree);
+        writeTree(fixture.worktree, { '.shipyard-pr-body.md': 'Ticket: T-38-03\n\nDone.\n',
+          '.shipyard-evidence.md': 'complete evidence\n' });
+        const result = { id: 'T-38-03', status: 'committed', summary: `round ${prompts.length}`, blocking_count: 0 };
+        evidence.set(result, transcriptEvidence({ launch_id: `comment-${crypto.randomUUID()}`,
+          applied_model: launchOptions.model, applied_effort: launchOptions.effort,
+          observed_model: launchOptions.model, observed_effort: launchOptions.effort }));
+        return result;
+      },
+      applicationEvidence: ({ result }) => evidence.get(result),
+      capabilities: CLAUDE_CAPABILITIES,
+    },
+  });
+  const ticket = { id: 'T-38-03', title: 'Comment cleanup', planPath: fixture.planPath, branch: 'ticket/T-38-03',
+    worktreePath: fixture.worktree, prBase: 'main', model: CLAUDE_EXECUTOR.model, effort: CLAUDE_EXECUTOR.effort };
+  return { ...fixture, host, controller, runId, prompts, verified, ticket,
+    run: () => host.run('executors', { tickets: [ticket] }) };
+}
+
+const removeFixture = (fixture) => fs.rmSync(fixture.root, { recursive: true, force: true });
+
+test('comments: a Claude executor result with a cleanable comment is cleaned, verified and signed', async () => {
+  const fixture = commentExecutor([(worktree) => writeTree(worktree, {
+    'src/app.js': NARRATED, 'src/new.js': '// narrate the new file\nmodule.exports = 1;\n',
+  })]);
+  try {
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'committed', JSON.stringify(result));
+    assert.equal(fixture.prompts.length, 1);
+    assert.deepEqual(fixture.verified, [CLEANED]);
+    assert.equal(committedText(fixture.worktree, 'src/app.js'), CLEANED);
+    assert.equal(committedText(fixture.worktree, 'src/new.js'), 'module.exports = 1;\n');
+    git(fixture.worktree, 'cat-file', 'commit', 'HEAD');
+    assert.match(git(fixture.worktree, 'cat-file', 'commit', 'HEAD'), /BEGIN SSH SIGNATURE/);
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a host run keeps a line that carries a marker configured for the project', async () => {
+  const marked = '// @ai-generated model=x\nmodule.exports = 1;\n';
+  const fixture = commentExecutor([(worktree) => writeTree(worktree, {
+    'src/app.js': NARRATED, 'src/new.js': marked.replace('module', '// narrate\nmodule'),
+  })]);
+  try {
+    git(fixture.worktree, 'remote', 'add', 'origin', 'git@github.com:acme/app.git');
+    writeTree(fixture.root, { '.planning/config.json': JSON.stringify({
+      delivery_pipeline: { comment_markers: { 'acme/app': ['@ai-generated'] } },
+    }) });
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'committed', JSON.stringify(result));
+    assert.equal(committedText(fixture.worktree, 'src/new.js'), marked);
+    assert.equal(committedText(fixture.worktree, 'src/app.js'), CLEANED);
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a finding that needs judgement goes back to the executor once with its path, line and text', async () => {
+  const fixture = commentExecutor([
+    (worktree) => writeTree(worktree, { 'src/app.js': INLINE }),
+    (worktree) => writeTree(worktree, { 'src/app.js': CLEANED }),
+  ]);
+  try {
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'committed', JSON.stringify(result));
+    assert.equal(fixture.prompts.length, 2);
+    assert.equal(commentFindingsIn(fixture.prompts[0]), null);
+    assert.deepEqual(commentFindingsIn(fixture.prompts[1]), [INLINE_FINDING]);
+    assert.ok(!fixture.prompts[1].includes('HOST-VERIFICATION-FAILURE'));
+    assert.deepEqual(fixture.verified, [CLEANED]);
+    assert.equal(fixture.controller.status(fixture.runId).retry.attempts, 1);
+    assert.equal(committedText(fixture.worktree, 'src/app.js'), CLEANED);
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: the same executor finding twice refuses the run and signs nothing', async () => {
+  const inline = (worktree) => writeTree(worktree, { 'src/app.js': INLINE });
+  const fixture = commentExecutor([inline, inline]);
+  try {
+    const head = git(fixture.worktree, 'rev-parse', 'HEAD');
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'verification_failed', JSON.stringify(result));
+    assert.equal(result.retryable, true);
+    assert.equal(result.pushed, false);
+    assert.match(result.evidence_digest, /^[0-9a-f]{64}$/);
+    assert.ok(result.command.length);
+    assert.match(result.summary, /src\/app\.js:1/);
+    assert.equal(fixture.prompts.length, 2);
+    assert.deepEqual(fixture.verified, []);
+    assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD'), head);
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a finding in a mirrored file is left byte-identical, retried and signed once the source is fixed', async () => {
+  const narrated = '// narrate the source\nconst answer = 1;\n';
+  const seen = [];
+  const fixture = commentExecutor([
+    (worktree) => writeTree(worktree, { [TOOL]: narrated, [TOOL_COPY]: narrated }),
+    (worktree) => {
+      seen.push(readText(worktree, TOOL), readText(worktree, TOOL_COPY));
+      writeTree(worktree, { [TOOL]: 'const answer = 1;\n', [TOOL_COPY]: 'const answer = 1;\n' });
+    },
+  ]);
+  try {
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'committed', JSON.stringify(result));
+    assert.deepEqual(seen, [narrated, narrated]);
+    assert.deepEqual(commentFindingsIn(fixture.prompts[1]), [{ path: TOOL, line: 1, text: '// narrate the source' }]);
+    assert.equal(committedText(fixture.worktree, TOOL), 'const answer = 1;\n');
+    assert.equal(committedText(fixture.worktree, TOOL_COPY), 'const answer = 1;\n');
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a request that supplies commentFindings is refused before any launch', () => {
+  const fixture = commentFixture();
+  try {
+    const commentFindings = [INLINE_FINDING];
+    assert.throws(() => fixture.host.run('fix-round', { prs: [{ ...fixture.args.prs[0], commentFindings }] }),
+      /commentFindings is host-owned/);
+    assert.throws(() => validateRequest('executors', { schema: REQUEST_SCHEMA,
+      scope: { run_id: 'run-38-03', ticket: 'T-38-03', phase: 38, worktree: fixture.worktree },
+      args: { tickets: [{ id: 'T-38-03', worktreePath: fixture.worktree, commentFindings }] } }),
+    /commentFindings is host-owned/);
+    assert.equal(fixture.launches(), 0);
+  } finally { removeFixture(fixture); }
+});
+
+function commentRepair(rounds, { role = 'ci-fix', hostOptions = {} } = {}) {
+  const review = role === 'review-fix';
+  const calls = { published: 0, actions: 0 };
+  const config = { status: 'fixed', needsReviewFix: review,
+    ...(review ? { result: { review_dispositions: [{ thread_id: 'thread-1', action: 'reply-and-resolve',
+      reply: 'Fixed.', evidence: { command: 'node --test guard.test.cjs', result: 'exit 0' } }] } } : {}),
+    hostOptions: {
+      ...(review ? {
+        fetchReviewFeedback() { return { pr: 303, threads: [{ id: 'thread-1', comments: ['Check the guard.'] }] }; },
+        applyReviewActions() { calls.actions++; return { applied: true }; },
+      } : {}),
+      publishRepair() { calls.published++; return { pushed: true }; },
+      ...hostOptions,
+    } };
+  const fixture = commentFixture(config);
+  const launch = fixture.runtimeHost.agent;
+  fixture.runtimeHost.agent = async (prompt, launchOptions) => {
+    rounds[fixture.prompts.length](fixture.worktree);
+    return launch(prompt, launchOptions);
+  };
+  const host = createClaudeDeliveryHost({
+    graphDir: fixture.graphDir, controller: fixture.controller, runtimeHost: fixture.runtimeHost,
+    storageRoot: path.join(fixture.root, 'comment-repair-storage'),
+    getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
+      headRefOid: git(fixture.worktree, 'rev-parse', 'HEAD'), baseRefName: 'main' }),
+    ...config.hostOptions,
+  });
+  return { ...fixture, calls, head: git(fixture.worktree, 'rev-parse', 'HEAD'),
+    run: () => host.run('fix-round', fixture.args) };
+}
+
+for (const role of ['ci-fix', 'review-fix']) {
+  test(`comments: a ${role} finding goes back to the fixer once and the clean result is signed`, async () => {
+    const fixture = commentRepair([
+      (worktree) => writeTree(worktree, { 'src/app.js': INLINE }),
+      (worktree) => writeTree(worktree, { 'src/app.js': NARRATED }),
+    ], { role });
+    try {
+      const [result] = await fixture.run();
+      assert.equal(result.status, 'fixed', JSON.stringify(result));
+      assert.equal(fixture.prompts.length, 2);
+      assert.deepEqual(commentFindingsIn(fixture.prompts[1]), [INLINE_FINDING]);
+      assert.ok(!fixture.prompts[1].includes('HOST-VERIFICATION-FAILURE'));
+      assert.equal(committedText(fixture.worktree, 'src/app.js'), CLEANED);
+      assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD^'), fixture.head);
+      assert.equal(fixture.calls.published, 1);
+      assert.equal(fixture.calls.actions, role === 'review-fix' ? 1 : 0);
+    } finally { removeFixture(fixture); }
+  });
+
+  test(`comments: a ${role} finding that stays refuses the run, signs nothing and pushes nothing`, async () => {
+    const inline = (worktree) => writeTree(worktree, { 'src/app.js': INLINE });
+    const fixture = commentRepair([inline, inline], { role });
+    try {
+      const [result] = await fixture.run();
+      assert.equal(result.status, 'verification_failed', JSON.stringify(result));
+      assert.equal(fixture.prompts.length, 2);
+      assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD'), fixture.head);
+      assert.deepEqual(fixture.calls, { published: 0, actions: 0 });
+    } finally { removeFixture(fixture); }
+  });
+}
+
+test('comments: a verification failure of a repair is still not retried', async () => {
+  const fixture = commentRepair([(worktree) => writeTree(worktree, { 'src/app.js': CLEANED })], { hostOptions: {
+    verificationAllowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+    hostVerificationRunner: { run() { return { status: 7, stdout: '', stderr: 'failed' }; } },
+  } });
+  try {
+    planWithCheck(fixture);
+    const [result] = await fixture.run();
+    assert.equal(result.status, 'verification_failed', JSON.stringify(result));
+    assert.equal(fixture.prompts.length, 1);
+    assert.deepEqual(fixture.calls, { published: 0, actions: 0 });
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a repair signs the verified tree and the finalizer refuses files changed after verification', async () => {
+  const { scopedTree, finalizeDeliveryCommit } = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs');
+  for (const changeAfterVerification of [false, true]) {
+    let expected;
+    let verifiedTree;
+    const fixture = commentRepair([(worktree) => writeTree(worktree, { 'src/app.js': NARRATED })], { hostOptions: {
+      finalizeCommit(input) {
+        expected = input.expectedTree;
+        verifiedTree = scopedTree(input).tree;
+        if (changeAfterVerification) fs.appendFileSync(path.join(input.worktree, 'src', 'app.js'), 'const late = 1;\n');
+        return finalizeDeliveryCommit(input);
+      },
+    } });
+    try {
+      if (changeAfterVerification) {
+        await assert.rejects(fixture.run(), /scoped tree differs from expectedTree/);
+        assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD'), fixture.head);
+        assert.equal(fixture.calls.published, 0);
+      } else {
+        const [result] = await fixture.run();
+        assert.equal(result.status, 'fixed', JSON.stringify(result));
+        assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD^{tree}'), expected);
+        assert.equal(committedText(fixture.worktree, 'src/app.js'), CLEANED);
+      }
+      assert.match(expected, /^[0-9a-f]{40}$/);
+      assert.equal(expected, verifiedTree);
+    } finally { removeFixture(fixture); }
+  }
+});
+
 done();
