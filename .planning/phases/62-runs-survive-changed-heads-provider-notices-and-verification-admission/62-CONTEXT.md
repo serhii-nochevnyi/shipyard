@@ -61,6 +61,14 @@ These answer the open questions of 62-RESEARCH.md and win over it.
 - **P-10** (D-01, D-13): no raw stream of a failing run was retained. The fixture is built from the record shapes the parser
   reads; it proves the parser behaviour, not the order of records in a real run, and the ticket says so.
 
+- **P-11** (D-03): the host deletes no comment in a file that has a generated mirror in the repository. Such a finding goes to
+  the agent in the bounded retry, and the agent fixes the source and regenerates the package.
+- **P-12** (operator; D-05): a moved base in an epic-coordinator run, including claimed and recovered-epoch publication,
+  stays refused in this phase and is designed in the next phase of ADR-043.
+- **P-13** (planning note from checker findings, not an operator decision; D-05): a stuck ticket is not an accepted limit. When a claimless publication is refused with
+  nothing pushed and no pull request, its claim is settled as not applied, so that a later run can publish. A claim the
+  same command needs in order to finish is held. No check is weakened for it.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: at most 15 tickets including one release ticket.
@@ -102,6 +110,7 @@ These answer the open questions of 62-RESEARCH.md and win over it.
 <deferred>
 ## Out of scope
 
+- A moved base in an epic-coordinator run (P-12): next phase.
 - ADR-043 R-13 to R-18 (review results, decision ids, long CI logs, shared CI, sentinel access, second repository): the
   next phase.
 - The items closed in the INV-028 ledger.

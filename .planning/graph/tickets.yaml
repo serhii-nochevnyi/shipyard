@@ -155,6 +155,11 @@ epics:
     repos: [null]
     phaseDir: '61-criterion-gate-in-phase-review-and-secret-handling'
     jira: null
+  '62':
+    branch: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    repos: [null]
+    phaseDir: '62-runs-survive-changed-heads-provider-notices-and-verification-admission'
+    jira: null
   '33-reduce-orchestration-context-and-transfer-sessions-safely':
     branch: epic/33-reduce-orchestration-context-and-transfer-sessions-safely
     repos: [null]
@@ -9075,4 +9080,334 @@ tickets:
     epic: epic/61-criterion-gate-in-phase-review-and-secret-handling
     primary_parent: T-61-14
     pr_base: ticket/T-61-14-release-version-1-7-0-with-the-criterion
+    jira: null
+  T-62-01:
+    title: treat a Codex stream error notice followed by a completed turn as recovered
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-01-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 1
+    declared_depends_on: []
+    depends_on: []
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-runtime-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/fixtures/captured/codex-agent-stream-error-notice.jsonl, tests/fixtures/captured/boundaries/codex-agent-stream.json, tests/unit/codex-runtime-host.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-62-01-treat-a-codex-stream-error-notice-follow
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: null
+    pr_base: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    jira: null
+  T-62-02:
+    title: stop reading heredoc bodies and open strings as removable comments
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-02-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 2
+    declared_depends_on: [T-62-01]
+    depends_on: [T-62-01]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/comment-policy.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-62-02-stop-reading-heredoc-bodies-and-open-str
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-01
+    pr_base: ticket/T-62-01-treat-a-codex-stream-error-notice-follow
+    jira: null
+  T-62-03:
+    title: move check scratch files aside and refuse near-miss verification commands with their output
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-03-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 3
+    declared_depends_on: [T-62-02]
+    depends_on: [T-62-02]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/validate-graph.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/host-verification.test.cjs, tests/unit/phase47-host-assignment.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/smoke/graph-validator-smoke.sh]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-03-move-check-scratch-files-aside-and-refus
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-02
+    pr_base: ticket/T-62-02-stop-reading-heredoc-bodies-and-open-str
+    jira: null
+  T-62-04:
+    title: remove cleanable comments before Claude verification and sign the verified repair tree
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-04-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 4
+    declared_depends_on: [T-62-03]
+    depends_on: [T-62-03]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/workflows/fix-round.mjs, plugins/delivery-pipeline/workflows/executors.mjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/workflows/fix-round.mjs, plugins/shipyard/host/plugins/delivery-pipeline/workflows/executors.mjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/comment-policy.test.cjs, tests/unit/claude-delivery-host.test.cjs, tests/unit/workflows-args.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-04-remove-cleanable-comments-before-claude
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-03
+    pr_base: ticket/T-62-03-move-check-scratch-files-aside-and-refus
+    jira: null
+  T-62-05:
+    title: remove cleanable comments before Codex verification and retry judgement findings once
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-05-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 5
+    declared_depends_on: [T-62-04]
+    depends_on: [T-62-04]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/codex-delivery-host.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-05-remove-cleanable-comments-before-codex-v
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-04
+    pr_base: ticket/T-62-04-remove-cleanable-comments-before-claude
+    jira: null
+  T-62-06:
+    title: retry a comment finding once in coordinator runs
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-06-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 6
+    declared_depends_on: [T-62-05]
+    depends_on: [T-62-05]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/dispatch-boundary.cjs, plugins/delivery-pipeline/scripts/epic-admission.cjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/dispatch-boundary.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/epic-admission.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/dispatch-boundary.test.cjs, tests/unit/epic-admission.test.cjs, tests/unit/epic-coordinator.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/unit/claude-delivery-host.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-06-retry-a-comment-finding-once-in-coordina
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-05
+    pr_base: ticket/T-62-05-remove-cleanable-comments-before-codex-v
+    jira: null
+  T-62-07:
+    title: state the comment policy in every executor and fixer prompt and drop the amend instruction
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-07-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 7
+    declared_depends_on: [T-62-06]
+    depends_on: [T-62-06]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/workflows/fix-round.mjs, plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/delivery-pipeline/commands/deliver.md, plugins/delivery-pipeline/references/pr-sentinel.md, plugins/delivery-pipeline/references/ci-fix.md, plugins/delivery-pipeline/references/review-fix.md, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/host/plugins/delivery-pipeline/workflows/fix-round.mjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/comment-policy.cjs, plugins/shipyard/host/plugins/delivery-pipeline/commands/deliver.md, plugins/shipyard/host/plugins/delivery-pipeline/references/pr-sentinel.md, plugins/shipyard/host/plugins/delivery-pipeline/references/ci-fix.md, plugins/shipyard/host/plugins/delivery-pipeline/references/review-fix.md, plugins/shipyard/host/plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, docs/gsd_multilevel_delivery_pipeline.md, tests/unit/workflows-args.test.cjs, tests/unit/comment-policy.test.cjs, tests/unit/codex-delivery-host.test.cjs, tests/unit/deliver-dispatch.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-62-07-state-the-comment-policy-in-every-execut
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-06
+    pr_base: ticket/T-62-06-retry-a-comment-finding-once-in-coordina
+    jira: null
+  T-62-08:
+    title: count an informational checker result as a pass and keep checker commands at the worktree root
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-08-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 8
+    declared_depends_on: [T-62-07]
+    depends_on: [T-62-07]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/checker-result.cjs, plugins/delivery-pipeline/scripts/codex-planning-context-host.cjs, plugins/delivery-pipeline/commands/decompose.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/checker-result.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-planning-context-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/commands/decompose.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/checker-binding-handoff.test.cjs, tests/unit/claude-decompose-host.test.cjs, tests/unit/codex-decompose-host.test.cjs, tests/unit/codex-planning-context-host.test.cjs, tests/unit/claude-runtime-host.test.cjs]
+    risk: medium
+    human_checkpoint: false
+    checkpoint: null
+    preauthorized: false
+    branch: ticket/T-62-08-count-an-informational-checker-result-as
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-07
+    pr_base: ticket/T-62-07-state-the-comment-policy-in-every-execut
+    jira: null
+  T-62-09:
+    title: verify and journal base merges that carry unfinished work
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-09-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 9
+    declared_depends_on: [T-62-08]
+    depends_on: [T-62-08]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/delivery-pipeline/scripts/log-event.cjs, plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/log-event.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/run-controller.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/base-merge.test.cjs, tests/unit/log-event.test.cjs, tests/unit/run-controller.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-09-verify-and-journal-base-merges-that-carr
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-08
+    pr_base: ticket/T-62-08-count-an-informational-checker-result-as
+    jira: null
+  T-62-10:
+    title: continue a resolved base-merge conflict and verify it before push
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-10-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 10
+    declared_depends_on: [T-62-09]
+    depends_on: [T-62-09]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/sentinel.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/base-merge.test.cjs, tests/unit/sentinel.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-10-continue-a-resolved-base-merge-conflict
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-09
+    pr_base: ticket/T-62-09-verify-and-journal-base-merges-that-carr
+    jira: null
+  T-62-11:
+    title: rebuild declared generated files to resolve their merge conflicts
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-11-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 11
+    declared_depends_on: [T-62-10]
+    depends_on: [T-62-10]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/pipeline-config.cjs, plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/host/plugins/delivery-pipeline/scripts/pipeline-config.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/host-verification.cjs, plugins/shipyard/host/plugins/delivery-pipeline/skills/delivery-rules/SKILL.md, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, README.md, tests/unit/pipeline-config.test.cjs, tests/unit/base-merge.test.cjs, tests/unit/host-verification.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-11-rebuild-declared-generated-files-to-reso
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-10
+    pr_base: ticket/T-62-10-continue-a-resolved-base-merge-conflict
+    jira: null
+  T-62-12:
+    title: merge a moved base inside a Claude delivery run
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-12-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 12
+    declared_depends_on: [T-62-11]
+    depends_on: [T-62-11]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/delivery-pipeline/scripts/run-controller.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/claude-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/run-controller.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/claude-delivery-host.test.cjs, tests/unit/base-merge.test.cjs, tests/unit/run-controller.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-12-merge-a-moved-base-inside-a-claude-deliv
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-11
+    pr_base: ticket/T-62-11-rebuild-declared-generated-files-to-reso
+    jira: null
+  T-62-13:
+    title: merge a moved base inside a Codex delivery run and accept verified merges in repair history
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-13-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 13
+    declared_depends_on: [T-62-12]
+    depends_on: [T-62-12]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/delivery-pipeline/scripts/ci-fix-context.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/codex-delivery-host.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/ci-fix-context.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/codex-delivery-host.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-13-merge-a-moved-base-inside-a-codex-delive
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-12
+    pr_base: ticket/T-62-12-merge-a-moved-base-inside-a-claude-deliv
+    jira: null
+  T-62-14:
+    title: merge a base that moved after sealing before a claimless publication
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-14-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 14
+    declared_depends_on: [T-62-13]
+    depends_on: [T-62-13]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/deliver-dispatch.cjs, plugins/shipyard/host/plugins/delivery-pipeline/scripts/base-merge.cjs, plugins/shipyard/package-build.json, plugins/shipyard/.codex-plugin/plugin.json, tests/unit/deliver-dispatch.test.cjs, tests/unit/base-merge.test.cjs]
+    risk: high
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-14-merge-a-base-that-moved-after-sealing-be
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-13
+    pr_base: ticket/T-62-13-merge-a-moved-base-inside-a-codex-delive
+    jira: null
+  T-62-15:
+    title: release version 1.8.0
+    plan: '.planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-15-PLAN.md'
+    phase: '62'
+    repo: null
+    wave: 15
+    declared_depends_on: [T-62-14]
+    depends_on: [T-62-14]
+    dependency_mode: legacy
+    dependency_epoch: null
+    cross_phase_deps: []
+    cross_repo_deps: []
+    files: [plugins/delivery-pipeline/.claude-plugin/plugin.json, capabilities/delivery-pipeline/capability.json, plugins/shipyard/host/plugins/delivery-pipeline/.claude-plugin/plugin.json, plugins/shipyard/host/capabilities/delivery-pipeline/capability.json, plugins/shipyard/.codex-plugin/plugin.json, plugins/shipyard/package-build.json, docs/releases/v1.8.0.md]
+    risk: medium
+    human_checkpoint: true
+    checkpoint: merge
+    preauthorized: false
+    branch: ticket/T-62-15-release-version-1-8-0
+    epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
+    primary_parent: T-62-14
+    pr_base: ticket/T-62-14-merge-a-base-that-moved-after-sealing-be
     jira: null

@@ -75,3 +75,8 @@
 **What was rejected:** Keeping the earlier figure.
 
 **Scope fence:** An estimate, not a limit on a single ticket.
+
+## Moved base in epic-coordinator runs goes to the second phase
+
+Found while phase 62 was planned (2027-01-01): the coordinator path has no designed way to advance an admitted base.
+The operator moved it into the second phase of ADR-043; phase 62 keeps the refusal.
