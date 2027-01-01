@@ -43,8 +43,10 @@ These answer the open questions of 62-RESEARCH.md and win over it.
   to the epic coordinator), the same single bounded retry is added for judgement comment findings. Only a repeat refuses. In an epic-coordinator run (operator, second answer) the
   coordinator dispatches that one retry as a new attempt that carries the finding and counts it in its existing
   checkpoint, with no new command. A stored field or contract this needs is in scope; it is named in the plan.
-- **P-3** (operator; D-06): only an uncommitted resolution is continued, staged or unstaged, under the existing ownership
-  checks. A resolution the person committed goes to a person as today.
+- **P-3** (operator, revised 2027-01-01; D-06): an uncommitted resolution, staged or unstaged, is continued. A resolution
+  the person committed is already accepted by the code under its ownership checks and stays accepted; the earlier answer
+  rested on the wrong premise that it was not. Either one passes plan verification before anything is pushed, and the
+  conflict message stays truthful about both ways.
 - **P-4** (operator; D-05, D-08): plan verification runs on a base merge that touches unfinished agent work, on a continued
   resolution and on a generated-file rebuild. A routine clean base merge of an already published pull request is unchanged.
 - **P-5** (D-08): the ADR-020 merge-time coverage gate was removed in earlier work and is not restored. D-08 is met by the
@@ -68,6 +70,12 @@ These answer the open questions of 62-RESEARCH.md and win over it.
 - **P-13** (planning note from checker findings, not an operator decision; D-05): a stuck ticket is not an accepted limit. When a claimless publication is refused with
   nothing pushed and no pull request, its claim is settled as not applied, so that a later run can publish. A claim the
   same command needs in order to finish is held. No check is weakened for it.
+
+- **P-14** (planning note from checker findings; D-05, D-08, P-4): `base-merge` itself decides whether plan verification is
+  required, with one predicate, and no caller can skip it by leaving out an argument. Only a clean merge onto an already
+  published pull request head, with no recorded conflicts and no generated-file rebuild, is exempt. Coordinator paths are
+  unchanged (P-12). Verification runs outside the shared Git lock; the head and base pins are rechecked under the lock
+  before a push.
 
 ## Planning mode
 
