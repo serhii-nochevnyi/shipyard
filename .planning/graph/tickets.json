@@ -16658,7 +16658,7 @@
       "jira": null
     },
     "T-62-09": {
-      "title": "verify and journal base merges that carry unfinished work",
+      "title": "base-merge decides and verifies merges that carry unfinished work",
       "plan": ".planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-09-PLAN.md",
       "phase": "62",
       "repo": null,
@@ -16688,7 +16688,8 @@
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/unit/base-merge.test.cjs",
         "tests/unit/log-event.test.cjs",
-        "tests/unit/run-controller.test.cjs"
+        "tests/unit/run-controller.test.cjs",
+        "tests/unit/deliver-dispatch.test.cjs"
       ],
       "risk": "high",
       "type": "tdd",
@@ -16866,7 +16867,7 @@
       "jira": null
     },
     "T-62-14": {
-      "title": "merge a base that moved after sealing before a claimless publication",
+      "title": "verify every claimless publication merge and refuse unverified results",
       "plan": ".planning/phases/62-runs-survive-changed-heads-provider-notices-and-verification-admission/62-14-PLAN.md",
       "phase": "62",
       "repo": null,
@@ -16891,7 +16892,10 @@
         "plugins/shipyard/package-build.json",
         "plugins/shipyard/.codex-plugin/plugin.json",
         "tests/unit/deliver-dispatch.test.cjs",
-        "tests/unit/base-merge.test.cjs"
+        "tests/unit/base-merge.test.cjs",
+        "tests/unit/files-contract.test.cjs",
+        "tests/unit/verdict-carry.test.cjs",
+        "tests/smoke/worktree-gates-smoke.sh"
       ],
       "risk": "high",
       "type": "tdd",
