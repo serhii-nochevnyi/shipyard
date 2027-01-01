@@ -203,7 +203,7 @@ function unlisted(argv, allowList) {
   return entries.some((entry) => admitsArgv(entry, argv)) ? null : { kind: 'unmatched' };
 }
 
-// @contract: only a phase with no merged ticket is refused for a near miss.
+// @contract: only a phase with nothing merged is refused for a near miss.
 function phaseDelivered(tickets, board, ticket) {
   const phase = tickets?.[ticket]?.phase;
   const rows = board?.tickets || board || {};

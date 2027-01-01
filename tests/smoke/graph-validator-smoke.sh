@@ -1073,17 +1073,23 @@ if out="$(run_validator verifrepo)"; then ok "the repository's own allow-list en
 mkproj nearmiss
 plan nearmiss "01-x/01-PLAN.md" T-01-01 "" "a.txt" "R1"
 plan nearmiss "01-x/02-PLAN.md" T-01-02 "" "b.txt" "R2"
+plan nearmiss "01-x/03-PLAN.md" T-01-03 "" "c.txt" "R3"
 printf '%s\n' '## Verification commands' '- `node --test a.test.cjs`' >> "$WORK/nearmiss/.planning/phases/01-x/01-PLAN.md"
 printf '%s\n' '## Verification commands' '- `node --test a.test.cjs b.test.cjs`' >> "$WORK/nearmiss/.planning/phases/01-x/02-PLAN.md"
+printf '%s\n' '## Verification commands' '- `node --test a.test.cjs b.test.cjs c.test.cjs`' >> "$WORK/nearmiss/.planning/phases/01-x/03-PLAN.md"
 printf '%s\n' '{"pipeline":{"verification_commands":{"default":[{"argv":["node","--test","a.test.cjs","b.test.cjs"],"profile":"host"}]}}}' > "$WORK/nearmiss/.planning/config.json"
 near_text='near miss of the configured host command `node --test a.test.cjs b.test.cjs`'
-rejects nearmiss "T-01-01: .*\`node --test a.test.cjs\` would be refused.*$near_text" "a near miss blocks Gate 2 while no ticket of its phase is merged"
+rejects nearmiss "T-01-01: .*\`node --test a.test.cjs\` would be refused.*$near_text" "a strict prefix of a host command blocks Gate 2 while no ticket of its phase is merged"
+rejects nearmiss "T-01-03: .*\`node --test a.test.cjs b.test.cjs c.test.cjs\` would be refused.*$near_text" "a strict extension of a host command blocks Gate 2 while no ticket of its phase is merged"
 mkdir -p "$WORK/nearmiss/.planning/graph"
 printf '%s\n' '{"tickets":{"T-01-02":{"status":"merged"}}}' > "$WORK/nearmiss/.planning/graph/delivery-state.json"
 if out="$(run_validator nearmiss)"; then
   grep -q "warning: T-01-01: .*\`node --test a.test.cjs\` .*$near_text" <<<"$out" \
-    && ok "the same near miss is a warning once a sibling ticket is merged" \
-    || bad "the same near miss is a warning once a sibling ticket is merged" "$out"
+    && ok "a strict prefix is a warning once a sibling ticket is merged" \
+    || bad "a strict prefix is a warning once a sibling ticket is merged" "$out"
+  grep -q "warning: T-01-03: .*\`node --test a.test.cjs b.test.cjs c.test.cjs\` .*$near_text" <<<"$out" \
+    && ok "a strict extension is a warning once a sibling ticket is merged" \
+    || bad "a strict extension is a warning once a sibling ticket is merged" "$out"
 else
   bad "a near miss in a phase with a merged ticket does not fail Gate 2" "$out"
 fi
