@@ -261,6 +261,54 @@ test('a second thread identity in the stream is refused', () => {
     (error) => error.code === 'RUNTIME_EVIDENCE_INVALID' && /conflicting thread identities/.test(error.message));
 });
 
+const NOTICE_FIXTURE = 'tests/fixtures/captured/codex-agent-stream-error-notice.jsonl';
+
+function noticeRecords() {
+  return fs.readFileSync(path.resolve(__dirname, '../..', NOTICE_FIXTURE), 'utf8')
+    .split('\n').filter(Boolean).map((line) => JSON.parse(line));
+}
+
+function jsonl(records) {
+  return records.map((record) => JSON.stringify(record)).join('\n') + '\n';
+}
+
+test('an error notice followed by a completed turn with usage is accepted', () => {
+  const parsed = parseCodexStream(jsonl(noticeRecords()));
+  assert.equal(parsed.session_id, '<SESSION-1>');
+  assert.equal(parsed.turns, 1);
+  assert.equal(parsed.usage_records, 1);
+});
+
+test('an error notice not cleared by a later completed turn with usage is refused', () => {
+  const records = noticeRecords();
+  const notice = records.find((record) => record.type === 'error');
+  const completed = records.find((record) => record.type === 'turn.completed');
+  const refused = (stream) => assert.throws(() => parseCodexStream(jsonl(stream)),
+    (error) => error.code === 'RUNTIME_EVIDENCE_INVALID' && error.message.includes(notice.message));
+  refused([...records.filter((record) => record !== notice), notice]);
+  const { usage, ...bare } = completed;
+  assert.ok(usage);
+  refused([...records.filter((record) => record !== notice), notice, bare]);
+});
+
+test('a stream whose only turn never completed is still refused after a notice', () => {
+  const records = noticeRecords().filter((record) => record.type !== 'turn.completed');
+  assert.throws(() => parseCodexStream(jsonl(records)),
+    (error) => error.code === 'RUNTIME_EVIDENCE_MISSING');
+});
+
+test('a failed turn stays fatal before or after a completed turn', () => {
+  const records = noticeRecords();
+  const notice = records.find((record) => record.type === 'error');
+  const failed = { ...notice, type: 'turn.failed' };
+  const rest = records.filter((record) => record !== notice);
+  const before = records.map((record) => record === notice ? failed : record);
+  for (const stream of [before, [...rest, failed]]) {
+    assert.throws(() => parseCodexStream(jsonl(stream)),
+      (error) => error.code === 'RUNTIME_EVIDENCE_INVALID' && error.message.includes(notice.message));
+  }
+});
+
 test('parses thread and completed-turn evidence', () => {
   const parsed = parseCodexStream(stream());
   const native = parseNativeCodexTranscript(sessionTranscript(parsed.session_id), parsed.session_id);
