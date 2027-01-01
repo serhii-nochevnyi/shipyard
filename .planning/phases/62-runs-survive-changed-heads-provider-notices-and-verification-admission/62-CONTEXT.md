@@ -32,6 +32,35 @@ Shipyard plugin, its installer scripts, its tests and its documentation.
 - **D-13** (ADR-043 R-19): Reproduction: the causes of R-1, R-2, R-5 (fix round), R-12 (denied tools), R-17 and R-18 are reproduced by the first ticket of each before the change. A cause that does not reproduce is closed with that result, except R-1: that failure was observed repeatedly, so a fixture that disproves the record order returns to the operator with the captured stream. In this phase that covers D-01, D-02, the fix-round part of D-05 and the denied
   plan-checker tools of D-12.
 
+## Planning resolutions (2027-01-01)
+
+These answer the open questions of 62-RESEARCH.md and win over it.
+
+- **P-1** (operator; D-05, D-08): when the base moves after the agent result is sealed, the sealed result stays as it is and
+  the host journals a record of the base merge with the verification evidence for the new head. No sealed artifact is
+  rewritten and no archive rule is added. Inside one host run the base is merged before the first seal.
+- **P-2** (operator; D-03): where no in-host retry exists today (Claude ci-fix and review-fix, Codex review-fix, runs bound
+  to the epic coordinator), the same single bounded retry is added for judgement comment findings. Only a repeat refuses. In an epic-coordinator run (operator, second answer) the
+  coordinator dispatches that one retry as a new attempt that carries the finding and counts it in its existing
+  checkpoint, with no new command. A stored field or contract this needs is in scope; it is named in the plan.
+- **P-3** (operator; D-06): only an uncommitted resolution is continued, staged or unstaged, under the existing ownership
+  checks. A resolution the person committed goes to a person as today.
+- **P-4** (operator; D-05, D-08): plan verification runs on a base merge that touches unfinished agent work, on a continued
+  resolution and on a generated-file rebuild. A routine clean base merge of an already published pull request is unchanged.
+- **P-5** (D-08): the ADR-020 merge-time coverage gate was removed in earlier work and is not restored. D-08 is met by the
+  journal entry, the verification evidence and acceptance of such a merge by the Codex repair history.
+- **P-6** (D-05, D-06): when verification fails on the merged tree, the local commits are kept, nothing is pushed and a
+  person gets the redacted output.
+- **P-7** (D-07): each `generated_files` entry has `paths` and `argv`. `make package-shipyard-codex` passed in the
+  verification sandbox of the installed 1.7.0 (no grant, tree unchanged), so no sandbox or allow-list change is needed.
+- **P-8** (D-10): an exact match of any configured entry is admitted. A near miss is judged against `host` entries only. A
+  delivered ticket is a merged ticket. An unmatched command is always a warning.
+- **P-9** (D-12, D-13): the tool denial is reproduced from retained decomposition-role transcripts: 819 Bash calls refused
+  for lack of approval out of about 8700, mostly compound commands that start with `cd`. The permission mode and the tool
+  list are not widened. The checker prompt gets one sentence: run commands from the worktree root, without `cd`.
+- **P-10** (D-01, D-13): no raw stream of a failing run was retained. The fixture is built from the record shapes the parser
+  reads; it proves the parser behaviour, not the order of records in a real run, and the ticket says so.
+
 ## Planning mode
 
 - `--tdd`, granularity `fine`, `--skip-ui`. Architecture level Minimal: at most 15 tickets including one release ticket.
