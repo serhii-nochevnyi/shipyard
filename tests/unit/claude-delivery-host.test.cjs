@@ -1964,13 +1964,14 @@ const HOST_LIST = [
   { argv: ['node', 'host.cjs'], profile: 'host', timeout_ms: 600000 },
 ];
 
-async function executorLaunchPrompt(planText, ticketFields = {}, allowList = HOST_LIST_ALLOW) {
+async function executorLaunchPrompt(planText, ticketFields = {}, allowList = HOST_LIST_ALLOW,
+  prepare = () => {}, prompts = []) {
   const fixture = repairFixture();
   const runId = 'run-executor-host-list';
-  const prompts = [];
   try {
     sshSigning(fixture.root, fixture.worktree);
     fs.writeFileSync(fixture.planPath, planText);
+    prepare(fixture);
     const host = createClaudeDeliveryHost({
       graphDir: fixture.graphDir, controller: owner(fixture.root, fixture.worktree, 'T-38-03', runId),
       storageRoot: path.join(fixture.root, 'list-storage'), verificationAllowList: allowList,
@@ -2064,6 +2065,15 @@ function hostileOutput() {
   } };
 }
 
+function assertFailedOutput(field, { marker, secret }) {
+  const lines = field.split('\n');
+  assert.deepEqual([lines[0], lines[1], lines.at(-1)], ['<FAILED-COMMAND-OUTPUT>', OUTPUT_LABEL, '</FAILED-COMMAND-OUTPUT>']);
+  assert.equal(field.match(/<\s*\/?\s*FAILED-COMMAND-OUTPUT/gi).length, 2);
+  assert.ok(Buffer.byteLength(lines.slice(2, -1).join('\n'), 'utf8') <= 2048);
+  assert.ok(field.includes(`${marker} on stderr`) && field.includes('[REDACTED]'), field);
+  assert.ok(!field.includes(secret), 'the secret is not in the refused result');
+}
+
 async function excerptRetry({ streams, passes }) {
   const fixture = repairFixture();
   const runId = 'run-executor-failed-output';
@@ -2108,7 +2118,8 @@ async function excerptRetry({ streams, passes }) {
       branch: 'ticket/T-38-03', worktreePath: fixture.worktree, prBase: 'main',
       model: CLAUDE_EXECUTOR.model, effort: CLAUDE_EXECUTOR.effort,
     }] });
-    const surfaces = [JSON.stringify(result), JSON.stringify(controller.status(runId)), JSON.stringify(published),
+    const surfaces = [JSON.stringify(result, (key, value) => (key === 'failed_output' ? undefined : value)),
+      JSON.stringify(controller.status(runId)), JSON.stringify(published),
       retryReasons.join('\n'), git(fixture.worktree, 'log', '--all', '--format=%B'), ...fileTexts(fixture.root)];
     return { prompts, retryReasons, result, surfaces };
   } finally {
@@ -2117,7 +2128,7 @@ async function excerptRetry({ streams, passes }) {
 }
 
 for (const passes of [true, false]) {
-  test(`executor repair carries the redacted failed output only in its prompt: retry ${passes ? 'passes' : 'fails'}`, async () => {
+  test(`executor repair carries the redacted failed output in its prompt and a refused result: retry ${passes ? 'passes' : 'fails'}`, async () => {
     const { marker, secret, streams } = hostileOutput();
     const { prompts, retryReasons, result, surfaces } = await excerptRetry({ streams, passes });
     assert.equal(result[0].status, passes ? 'committed' : 'verification_failed');
@@ -2133,6 +2144,8 @@ for (const passes of [true, false]) {
       assert.ok(block.includes(text), `missing ${text}`);
     }
     assert.ok(!prompts.join('\n').includes(secret), 'the secret reaches no prompt');
+    if (passes) assert.equal(result[0].failed_output, undefined);
+    else assertFailedOutput(result[0].failed_output, { marker, secret });
     assert.equal(retryReasons.length, 1);
     assert.match(retryReasons[0], /^host verification failed; one bounded executor repair: \{"attempt":1,/);
     for (const surface of surfaces) {
@@ -3104,5 +3117,49 @@ for (const [program, script, status] of [
     } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
   });
 }
+
+const NEAR_ALLOW = [{ argv: ['node', 'a.test.cjs', 'b.test.cjs'], profile: 'host' }];
+const NEAR_PLAN = '# Repair plan\n\n## Verification commands\n\n- `node a.test.cjs`\n';
+
+function phaseSibling(fixture, status) {
+  const graphFile = path.join(fixture.graphDir, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
+  graph.tickets['T-38-03'].phase = '38';
+  graph.tickets['T-38-02'] = { ...graph.tickets['T-38-03'], branch: 'ticket/T-38-02' };
+  fs.writeFileSync(graphFile, JSON.stringify(graph));
+  const boardFile = path.join(fixture.graphDir, 'delivery-state.json');
+  const board = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+  board['T-38-02'] = { branch: 'ticket/T-38-02', base: 'main', status };
+  fs.writeFileSync(boardFile, JSON.stringify(board));
+}
+
+test('executor launch refuses a near-miss plan until the phase has a merged ticket', async () => {
+  const prompts = [];
+  await assert.rejects(() => executorLaunchPrompt(NEAR_PLAN, {}, NEAR_ALLOW,
+    (fixture) => phaseSibling(fixture, 'pr-open'), prompts),
+  (error) => error.status === 'hold' && error.retryable === false && /near miss/.test(error.message));
+  assert.equal(prompts.length, 0);
+  const prompt = await executorLaunchPrompt(NEAR_PLAN, {}, NEAR_ALLOW, (fixture) => phaseSibling(fixture, 'merged'));
+  assert.deepEqual(listedCommands(prompt).map(({ argv, profile }) => ({ argv, profile })),
+    [{ argv: ['node', 'a.test.cjs'], profile: 'sandbox' }]);
+});
+
+test('a repair of assigned work is not refused for a near-miss plan', async () => {
+  const fixture = repairFixture({ status: 'fixed', changeCode: true,
+    hostOptions: { verificationAllowList: NEAR_ALLOW,
+      verificationTreeDigest() { return 'same'; },
+      verificationRunner: { run() { return { status: 0, stdout: '', stderr: '' }; } },
+      signingFingerprint() { return 'A'.repeat(40); },
+      finalizeCommit(input) { return { commit: 'signed', verificationEvidenceDigest: input.verificationEvidenceDigest }; },
+      publishRepair() { return { pushed: true }; },
+    } });
+  try {
+    phaseSibling(fixture, 'pr-open');
+    fs.writeFileSync(fixture.planPath, NEAR_PLAN);
+    fixture.args.prs[0].plan_sha256 = crypto.createHash('sha256').update(NEAR_PLAN).digest('hex');
+    const [result] = await fixture.host.run('fix-round', fixture.args);
+    assert.equal(result.status, 'fixed', JSON.stringify(result));
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }); }
+});
 
 done();

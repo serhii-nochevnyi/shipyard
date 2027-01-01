@@ -1859,6 +1859,8 @@ test('Codex host verification refuses an admitted failure without finalizing', a
     assert.deepEqual(result.command, ['node', 'check.cjs']);
     assert.match(result.evidence_digest, /^[0-9a-f]{64}$/);
     assert.equal(result.retryable, true);
+    assert.equal(result.failed_output,
+      ['<FAILED-COMMAND-OUTPUT>', OUTPUT_LABEL, 'failed', '</FAILED-COMMAND-OUTPUT>'].join('\n'));
     assert.deepEqual(result.receipt, f.host.recorder.getVerifiedRecord(result.receipt.dispatch_id).receipt);
     assert.equal(finalized, 0);
   } finally { clean(f); }
@@ -2101,17 +2103,21 @@ async function codexRetry({ streams, passes }) {
         return { status: passes && checks > 1 ? 0 : 7, ...streams, backend: { kind: 'host' } };
       } },
     });
-    const surfaces = [JSON.stringify(result), JSON.stringify(runStatus(f)), written.join(''),
+    const stripped = (value) => JSON.stringify(value, (key, item) => (key === 'failed_output' ? undefined : item));
+    const lines = written.join('').split('\n').filter(Boolean);
+    const surfaces = [stripped(result), JSON.stringify(runStatus(f)),
+      ...lines.map((line) => stripped(JSON.parse(line))),
       git(f.root, 'log', '--all', '--format=%B'),
       ...[f.root, f.project, f.storageRoot, f.host.recorder.storeDir].flatMap(fileTexts)];
-    return { result, surfaces, prompts: f.calls.map((call) => call.context.prompt) };
+    return { result, surfaces, printed: lines.map((line) => JSON.parse(line)).at(-1),
+      prompts: f.calls.map((call) => call.context.prompt) };
   } finally { clean(f); }
 }
 
 for (const passes of [true, false]) {
-  test(`Codex repair carries the redacted failed output only in its prompt: retry ${passes ? 'passes' : 'fails'}`, async () => {
+  test(`Codex repair carries the redacted failed output in its prompt and a refused result: retry ${passes ? 'passes' : 'fails'}`, async () => {
     const { marker, secret, streams } = hostileOutput();
-    const { result, prompts, surfaces } = await codexRetry({ streams, passes });
+    const { result, prompts, surfaces, printed } = await codexRetry({ streams, passes });
     if (passes) assert.equal(result.artifact.status, 'committed');
     else assert.equal(result.status, 'verification_failed');
     assert.equal(prompts.length, 2);
@@ -2127,6 +2133,16 @@ for (const passes of [true, false]) {
       assert.ok(block.includes(text), `missing ${text}`);
     }
     assert.ok(!prompts.join('\n').includes(secret), 'the secret reaches no prompt');
+    assert.equal(printed.failed_output, result.failed_output);
+    if (passes) assert.equal(result.failed_output, undefined);
+    else {
+      const field = result.failed_output.split('\n');
+      assert.deepEqual([field[0], field[1], field.at(-1)],
+        ['<FAILED-COMMAND-OUTPUT>', OUTPUT_LABEL, '</FAILED-COMMAND-OUTPUT>']);
+      assert.equal(result.failed_output.match(/<\s*\/?\s*FAILED-COMMAND-OUTPUT/gi).length, 2);
+      assert.ok(result.failed_output.includes(`${marker} on stderr`) && result.failed_output.includes('[REDACTED]'));
+      assert.ok(!result.failed_output.includes(secret), 'the secret is not in the refused result');
+    }
     assert.ok(surfaces.some((surface) => surface.includes('one bounded executor repair')), 'the retry reason was inspected');
     for (const surface of surfaces) {
       assert.ok(!surface.includes(marker), `excerpt leaked into ${surface.slice(0, 200)}`);
@@ -7671,5 +7687,34 @@ for (const variant of ['success', 'missing-body', 'missing-evidence', 'malformed
     } finally { fs.linkSync = link; clean(f); }
   });
 }
+
+const NEAR_ALLOW = [{ argv: ['node', 'a.test.cjs', 'b.test.cjs'], profile: 'host' }];
+const NEAR_PLAN = '# Repair plan\n\n## Verification commands\n\n- `node a.test.cjs`\n';
+
+test('recovery of assigned work is not refused for a near-miss plan', async () => {
+  const f = fixture();
+  const overrides = { verification: undefined, verificationAllowList: NEAR_ALLOW,
+    verificationRunner: { run() { return { status: 0, stdout: '', stderr: '' }; } } };
+  const boardFile = path.join(f.graphDir, 'delivery-state.json');
+  const sibling = (status) => fs.writeFileSync(boardFile, JSON.stringify({
+    ...JSON.parse(fs.readFileSync(boardFile, 'utf8')), 'T-38-02': { status } }));
+  try {
+    const graphFile = path.join(f.graphDir, 'tickets.json');
+    const graph = JSON.parse(fs.readFileSync(graphFile, 'utf8'));
+    graph.tickets['T-38-04'].phase = '38';
+    graph.tickets['T-38-02'] = { ...graph.tickets['T-38-04'], branch: 'ticket/T-38-02' };
+    fs.writeFileSync(graphFile, JSON.stringify(graph));
+    fs.writeFileSync(f.plan, NEAR_PLAN);
+    sibling('merged');
+    let refused;
+    await assert.rejects(() => delivery(f, { ...overrides,
+      finalizeCommit() { throw Object.assign(new Error('gpg: signing failed'), { code: 'SIGNING_FAILED' }); },
+    }).run({ role: 'executor', context: { prompt: 'Implement.' } }), (error) => { refused = error; return true; });
+    assert.match(refused.candidate_id, /^[0-9a-f]{64}$/, refused.message);
+    sibling('pr-open');
+    const resumed = await recovery(f, overrides).resumeFinalization(refused.candidate_id, liveScope(f));
+    assert.equal(resumed.status, 'committed');
+  } finally { clean(f); }
+});
 
 done();

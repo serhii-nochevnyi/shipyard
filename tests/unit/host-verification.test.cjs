@@ -325,13 +325,48 @@ test('inspectPlan agrees with assignPlan on absent allow-lists, empty plans and 
   assert.throws(() => assignPlan('# Plan\n', [{ argv: ['make'] }]), (error) => error.status === 'hold');
 });
 
+const PAIR = [{ argv: ['node', '--test', 'a.cjs', 'b.cjs'], profile: 'host', timeout_s: 600 }];
+const listed = (...commands) => ['## Verification commands', ...commands.map((command) => `- \`${command}\``), ''].join('\n');
+const findings = (command, allowList) => inspectPlan(listed(command), allowList)
+  .map(({ kind, configured }) => (configured ? { kind, configured } : { kind }));
+
+test('a strict prefix or extension of a host command is a near miss and an equal argv is admitted', () => {
+  const near = [{ kind: 'near_miss', configured: 'node --test a.cjs b.cjs' }];
+  assert.deepEqual(findings('node --test a.cjs', PAIR), near);
+  assert.deepEqual(findings('node --test a.cjs b.cjs c.cjs', PAIR), near);
+  assert.deepEqual(findings('node --test a.cjs b.cjs', PAIR), []);
+  assert.deepEqual(findings('node --test a.cjs', [...PAIR, { argv: ['node', '--test', 'a.cjs'], profile: 'sandbox' }]), []);
+  assert.deepEqual(findings('node --test a.cjs', [...PAIR, { argv: ['node', '--test'] }]), near);
+  assert.deepEqual(findings('node --test b.cjs', PAIR), [{ kind: 'unmatched' }]);
+  assert.deepEqual(findings('node --test a.cjs c.cjs', PAIR), [{ kind: 'unmatched' }]);
+  assert.deepEqual(findings('node --test a.cjs', [{ argv: ['node', '--test', 'a.cjs', 'b.cjs'] }]), [{ kind: 'unmatched' }]);
+  assert.deepEqual(findings('make check fast', [{ argv: ['make', 'check'] }]), []);
+  for (const allowList of [null, undefined, []]) assert.deepEqual(findings('node --test a.cjs', allowList), []);
+  for (const command of ['node --test a.cjs', 'node --test a.cjs b.cjs c.cjs']) {
+    assert.equal(admit(planCommands(listed(command)), PAIR).commands[0].profile, 'sandbox', command);
+  }
+  const [problem] = inspectPlan(listed('node --test a.cjs'), PAIR);
+  assert.equal(problem.command, 'node --test a.cjs');
+  assert.match(problem.reason, /node --test a\.cjs b\.cjs/);
+});
+
+test('a near miss or an unmatched command does not stop the assignment size check', () => {
+  const oversized = `node ${'x'.repeat(16384)}`;
+  for (const first of ['node --test a.cjs', 'node other.cjs']) {
+    const kinds = inspectPlan(listed(first, oversized), PAIR).map((problem) => problem.kind);
+    assert.equal(kinds.at(-1), 'hold', first);
+    assert.equal(kinds.length, 3, first);
+  }
+});
+
 test('new PLAN commands default to sandbox without approval and still require passing evidence', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verification-default-sandbox-'));
   const planText = '## Verification commands\n- `node --test new.test.cjs`';
   try {
-    for (const allowList of [undefined, null, [], [{ argv: ['node', '--test', 'old.test.cjs'], profile: 'host' }],
-      [{ argv: ['node', '--test'], profile: 'host' }]]) {
-      assert.deepEqual(inspectPlan(planText, allowList), []);
+    for (const [allowList, kinds] of [[undefined, []], [null, []], [[], []],
+      [[{ argv: ['node', '--test', 'old.test.cjs'], profile: 'host' }], ['unmatched']],
+      [[{ argv: ['node', '--test'], profile: 'host' }], ['near_miss']]]) {
+      assert.deepEqual(inspectPlan(planText, allowList).map((problem) => problem.kind), kinds);
       const assigned = assignPlan(planText, allowList);
       assert.equal(assigned[0].profile, 'sandbox');
       assert.equal(assigned[0].timeout_ms, 3600000);
@@ -1337,6 +1372,84 @@ test('scoped edits are put back when the command also wrote outside the scope', 
   assert.equal(result.tree_after, null);
   assert.equal(fs.readFileSync(path.join(worktree, 'src', 'a.txt'), 'utf8'), 'a');
   assert.equal(fs.readFileSync(path.join(worktree, 'other.txt'), 'utf8'), 'command');
+});
+
+function setAside(worktree, name) {
+  const directory = path.join(worktree, path.dirname(name));
+  const holding = fs.readdirSync(directory).filter((entry) => entry.startsWith(`${path.basename(name)}.shipyard-replaced-`));
+  assert.equal(holding.length, 1, name);
+  return fs.readFileSync(path.join(directory, holding[0], 'replaced'), 'utf8');
+}
+
+const absent = (worktree, name) => assert.equal(fs.existsSync(path.join(worktree, name)), false, name);
+
+test('an untracked file a sandboxed command creates outside the declared paths is set aside and the command passes', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a', 'other/keep.txt': 'k', '.gitignore': 'ignored.log\n' });
+  write(worktree, { 'src/a.txt': 'executor', 'src/new.txt': 'executor' });
+  const before = statusOf(worktree);
+  t.mock.method(process.stderr, 'write', () => true);
+  const { failure, result } = verified(root, worktree, { ...scoped(worktree), ...changing(() => {
+    write(worktree, { 'other/made.log': 'made', 'stray file.txt': 'stray', 'new/deep/out.txt': 'deep',
+      'ignored.log': 'ignored', '.shipyard-evidence.md': 'scratch' });
+  }) });
+  assert.equal(failure, null);
+  assert.equal(result.outcome, 'passed');
+  assert.equal(result.tree_after, result.tree_before);
+  for (const [name, text] of [['other/made.log', 'made'], ['stray file.txt', 'stray'], ['new/deep/out.txt', 'deep']]) {
+    assert.equal(setAside(worktree, name), text, name);
+    absent(worktree, name);
+  }
+  assert.equal(fs.readFileSync(path.join(worktree, 'ignored.log'), 'utf8'), 'ignored');
+  assert.equal(fs.readFileSync(path.join(worktree, '.shipyard-evidence.md'), 'utf8'), 'scratch');
+  assert.equal(statusOf(worktree).replace('?? .shipyard-evidence.md\n', ''), before);
+});
+
+test('a tracked edit outside the declared paths still fails and the new file is kept aside', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a', 'other.txt': 'o' });
+  t.mock.method(process.stderr, 'write', () => true);
+  const { failure, result } = verified(root, worktree, { ...scoped(worktree), ...changing(() => {
+    write(worktree, { 'other.txt': 'command', 'stray.txt': 'stray' });
+  }) });
+  assert.match(failure.message, /changed scoped tree/);
+  assert.equal(result.outcome, 'failed');
+  assert.equal(fs.readFileSync(path.join(worktree, 'other.txt'), 'utf8'), 'command');
+  assert.equal(setAside(worktree, 'stray.txt'), 'stray');
+});
+
+test('a command that fails for its own reason stays failed and its new file is still kept', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a' });
+  t.mock.method(process.stderr, 'write', () => true);
+  const { failure, result } = verified(root, worktree, { ...scoped(worktree), sandboxRunner: { run() {
+    write(worktree, { 'stray.txt': 'stray' });
+    return { status: 4, stdout: '', stderr: '' };
+  } } });
+  assert.equal(failure.retryable, true);
+  assert.equal(result.status, 4);
+  assert.equal(result.tree_after, result.tree_before);
+  assert.equal(setAside(worktree, 'stray.txt'), 'stray');
+});
+
+test('only a file the command itself created outside the declared paths is set aside', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a' });
+  write(worktree, { 'earlier.txt': 'earlier' });
+  t.mock.method(process.stderr, 'write', () => true);
+  const stable = { treeDigest: () => 'stable', files_modified: ['src/**'] };
+  assert.equal(verified(root, worktree, { ...stable, ...changing(() => write(worktree, { 'later.txt': 'later' })) }).failure, null);
+  assert.equal(fs.readFileSync(path.join(worktree, 'earlier.txt'), 'utf8'), 'earlier');
+  assert.equal(setAside(worktree, 'later.txt'), 'later');
+  const refused = verified(root, worktree, { ...scoped(worktree), sandboxRunner: { run() { assert.fail('refused before it ran'); } } });
+  assert.equal(refused.result.outcome, 'failed');
+  assert.equal(fs.readFileSync(path.join(worktree, 'earlier.txt'), 'utf8'), 'earlier');
+});
+
+test('a host profile command and a run without declared paths move nothing', (t) => {
+  const { root, worktree } = committed(t, { 'src/a.txt': 'a' });
+  const host = verified(root, worktree, { ...scoped(worktree), allowList: [{ argv: ['node', 'check.cjs'], profile: 'host' }],
+    hostRunner: { run() { write(worktree, { 'stray.txt': 'stray' }); return passing(); } } });
+  assert.equal(host.result.outcome, 'failed');
+  assert.equal(fs.readFileSync(path.join(worktree, 'stray.txt'), 'utf8'), 'stray');
+  assert.equal(verified(root, worktree, changing(() => write(worktree, { 'more.txt': 'more' }))).failure, null);
+  assert.equal(fs.readFileSync(path.join(worktree, 'more.txt'), 'utf8'), 'more');
 });
 
 test('a replaced node_modules link leaves the scoped tree as it was, so later checks pass', (t) => {
