@@ -201,7 +201,7 @@ test('PLAN, approval or candidate changes after assignment refuse before host as
 });
 
 test('new PLAN commands are assigned to sandbox before native dispatch without allowlist approval', async (t) => {
-  for (const entries of [null, [], [{ argv: ['node'], profile: 'host' }]]) {
+  for (const entries of [null, [], [{ argv: ['node', '--version'], profile: 'host' }]]) {
     const f = fixture(t);
     fs.appendFileSync(f.plan, '- `node new-test.cjs`\n- `sh check.sh`\n');
     await assert.rejects(() => f.run({ plan_sha256: digest(fs.readFileSync(f.plan)) },
@@ -213,4 +213,26 @@ test('new PLAN commands are assigned to sandbox before native dispatch without a
     assert.deepEqual(assignment.commands[2].argv, ['node', 'new-test.cjs']);
     assert.deepEqual(assignment.commands[3].argv, ['sh', 'check.sh']);
   }
+});
+
+function phased(f, sibling) {
+  const graphDir = path.join(f.project, '.planning', 'graph');
+  const row = { branch: 'ticket/T-47-04', pr_base: 'main', plan: '.planning/PLAN.md', files: ['owned.txt'], phase: '47' };
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets: { 'T-47-04': row,
+    'T-47-03': { ...row, branch: 'ticket/T-47-03' }, 'T-46-01': { ...row, branch: 'ticket/T-46-01', phase: '46' } } }));
+  fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), JSON.stringify({
+    'T-47-04': { branch: 'ticket/T-47-04', base: 'main', status: 'pending' }, [sibling]: { status: 'merged' },
+  }));
+}
+
+test('a near-miss PLAN command is refused before native dispatch until the phase has a merged ticket', async (t) => {
+  const verificationAllowList = [{ argv: [...hostArgv, 'tests/unit/extra.test.cjs'], profile: 'host' }];
+  const f = fixture(t);
+  phased(f, 'T-46-01');
+  await assert.rejects(() => f.run({}, { verificationAllowList }), (error) => error.code === 'VERIFICATION_FAILED'
+    && error.status === 'hold' && error.retryable === false && /near miss/.test(error.message));
+  assert.equal(f.calls.length, 0);
+  phased(f, 'T-47-03');
+  await assert.rejects(() => f.run({}, { verificationAllowList }), { code: 'RUNTIME_UNAVAILABLE' });
+  assert.equal(f.calls.length, 1);
 });

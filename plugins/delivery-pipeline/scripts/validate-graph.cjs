@@ -36,7 +36,7 @@ const { phaseHasRecordedMerge, parseRoadmap, parsePhaseRequirements } = require(
 // answer exactly — see path-owner.cjs for what the old prefix stump got wrong.
 const { parse: parseDecl, mayIntersect, literalPrefix, GRAMMAR } = require(path.join(__dirname, 'path-owner.cjs'));
 const { applies, conventionalType, CONVENTIONAL_TYPES, subjectViolations } = require(path.join(__dirname, 'pr-hygiene.cjs'));
-const { inspectPlan } = require(path.join(__dirname, 'host-verification.cjs'));
+const { inspectPlan, phaseDelivered } = require(path.join(__dirname, 'host-verification.cjs'));
 const { deliverPlan } = require('./plan-delivery.cjs');
 const { loadConfig, repoValue, epicJiraFor, EPIC_JIRA_KEY_RE } = require(path.join(__dirname, 'pipeline-config.cjs'));
 const { normalizeTicketId, samePhase, projectPhaseDependencies, readIndependentEpics } = require('./phase-dependencies.cjs');
@@ -460,8 +460,13 @@ for (const file of planFiles.sort()) {
     try { problems = inspectPlan(fs.readFileSync(path.join(ROOT, t.file), 'utf8'), allowList); }
     catch (error) { errors.push(`${t.id}: ${t.file}: ${error.message}`); continue; }
     for (const problem of problems) {
-      errors.push(`${t.id}: ${t.file}: verification command ${problem.command === null ? '' : '`' + problem.command + '` '}`
-        + `would be refused by the delivery host — ${problem.reason}`);
+      const subject = `${t.id}: ${t.file}: verification command ${problem.command === null ? '' : '`' + problem.command + '` '}`;
+      if (problem.kind === 'unmatched'
+          || (problem.kind === 'near_miss' && phaseDelivered(tickets, deliveryStateRows, t.id))) {
+        warnings.push(`${subject}runs in the sandbox — ${problem.reason}`);
+      } else {
+        errors.push(`${subject}would be refused by the delivery host — ${problem.reason}`);
+      }
     }
   }
 }

@@ -12,7 +12,8 @@ const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs')
 const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
-  failureReason: verificationFailureReason, grantIdentity, failureExcerpt, planCommands, admit } = require('./host-verification.cjs');
+  failureReason: verificationFailureReason, grantIdentity, failureExcerpt, planCommands, admit, refuseNearMiss,
+  delimitedOutput } = require('./host-verification.cjs');
 const { loadConfig, repoValue, resolveDispatch } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
 const { isDurableRecorder, consumeEpicAdmission, withEpicAdmission, epicNativeSpawn, nativeTarget } = require('./dispatch-boundary.cjs');
@@ -692,6 +693,9 @@ function executorCommitInput(options, entry) {
       + `node ${path.join(__dirname, 'base-merge.cjs')} ${entry.id} --worktree ${worktree} --base ${baseRef.replace(/^(?:refs\/remotes\/)?origin\//, '')} (without an open PR: git -C ${worktree} merge ${baseRef})`);
   }
   const verification = verificationInput(options, worktree, row);
+  refuseNearMiss(verification.planText, verification.verificationAllowList, {
+    tickets: readGraphFile(options, 'tickets.json', worktree).tickets,
+    board: readGraphFile(options, 'delivery-state.json', worktree), ticket: entry.id });
   const scope = ticketScope(options, row, entry.id, worktree);
   return Object.freeze({
     ticket: entry.id,
@@ -1118,10 +1122,12 @@ function createClaudeDeliveryHost(options = {}) {
         if (!verificationFailure) throw error;
         const failed = verificationFailure;
         verificationFailure = null;
+        const output = delimitedOutput(failedOutputExcerpt({ ...options, scope }, failed.error.evidence_digest));
         return [Object.freeze({ id: scope.ticket, status: 'verification_failed', pushed: false,
           command: failed.error.command, evidence_digest: failed.error.evidence_digest,
           retryable: failed.error.retryable === true,
-          summary: failed.error.message.slice(0, 500), receipt: failed.receipt })];
+          summary: failed.error.message.slice(0, 500), receipt: failed.receipt,
+          ...(output ? { failed_output: output } : {}) })];
       };
       const workflow = grant ? register(grant) : registered;
       const runWorkflow = (argsForAttempt) => {
