@@ -267,6 +267,18 @@
 - [ ] **REQ-285**: Cloud-managed Codex policy: where the outbound check can detect it, a grant is refused. Where it cannot, the grant applies, the host warns, records the fact and the README states the limit.
 - [ ] **REQ-286**: Documentation: the README states the grant refusals, and where raw output is kept and that it is unredacted.
 - [ ] **REQ-287**: Linux sockets: ADR-041 R-4 is restated: a Linux socket grant is refused in its sockets with a warning, not in the launch. No code changes.
+- [ ] **REQ-288**: Provider notice: in the Codex stream an `error` record followed by a completed turn is recovered. `turn.failed`, a non-zero exit and a stream with no completed turn stay fatal. No retry and no provider switch is added. The cause is reproduced with a fixture first; a fixture that disproves the record order returns to the operator with the captured stream.
+- [ ] **REQ-289**: Heredocs: the comment scanner does not read a heredoc body as comments, and cleanup never deletes inside an ambiguous region. The cause is reproduced with a test first; a cause that does not reproduce is closed with that result.
+- [ ] **REQ-290**: Cleanup before sealing: both runtimes remove cleanable comments before verification and signing. The amend-and-republish instruction is removed. A finding that needs judgement goes into the existing single retry of the executor or fixer, and only a repeat refuses. REQ-289 lands first.
+- [ ] **REQ-291**: Executor rule: every executor and fixer prompt on both runtimes states the comment policy.
+- [ ] **REQ-292**: Moved base: when the base moves after work was done, the host merges the new base, reruns the plan verification and reseals. Work is not discarded and no gate accepts an unverified base. A merge conflict goes to a person. This replaces ADR-039's rejection of merging the live base before publication, because verification now runs on the merged tree. The loss of work in a fix round is reproduced with a test first.
+- [ ] **REQ-293**: Resolved conflict: the base merge continues a conflict that a person resolved, runs the plan verification on the resolved tree before pushing and settles its claim.
+- [ ] **REQ-294**: Generated files: a repository names its generated paths and their rebuild command in the `generated_files` project key, keyed by `owner/repo`. A merge conflict confined to those paths is resolved by running that command, never by taking one side. The command runs under the same admission and sandbox as plan verification commands, and a change outside the declared paths refuses.
+- [ ] **REQ-295**: Coverage: a merge commit made under REQ-292, REQ-293 or REQ-294 is a covered link only when the host journals it and plan verification passed on its resulting tree. Review verdicts are not carried to the new head unless the existing identical-patch rule holds.
+- [ ] **REQ-296**: Repair signing: the repair path passes the verified tree to the commit finalizer.
+- [ ] **REQ-297**: Admission: a plan command that is a strict prefix or extension of a configured host command is refused at Gate 2 and at assignment. A command that matches no entry of a non-empty allow-list is reported as a warning. A failing host verification shows its redacted output in the refusal. The refusal applies only to phases with no delivered ticket.
+- [ ] **REQ-298**: Scratch files: an untracked out-of-scope file that appears during a sandboxed verification command is moved aside and never deleted.
+- [ ] **REQ-299**: Checker verdict: `issues_found` whose findings are all informational counts as `pass`, and the reported verdict stays sealed. A warning or a blocker still stops. The reported denial of plan-checker tools is reproduced first and its result is recorded.
 
 ## Out of Scope
 
@@ -535,10 +547,22 @@
 | REQ-285 | Phase 61 | Pending |
 | REQ-286 | Phase 61 | Pending |
 | REQ-287 | Phase 61 | Pending |
+| REQ-288 | Phase 62 | Pending |
+| REQ-289 | Phase 62 | Pending |
+| REQ-290 | Phase 62 | Pending |
+| REQ-291 | Phase 62 | Pending |
+| REQ-292 | Phase 62 | Pending |
+| REQ-293 | Phase 62 | Pending |
+| REQ-294 | Phase 62 | Pending |
+| REQ-295 | Phase 62 | Pending |
+| REQ-296 | Phase 62 | Pending |
+| REQ-297 | Phase 62 | Pending |
+| REQ-298 | Phase 62 | Pending |
+| REQ-299 | Phase 62 | Pending |
 
 **Coverage:**
-- v1 requirements: 256 total
-- Mapped to phases: 253
+- v1 requirements: 268 total
+- Mapped to phases: 265
 - Unmapped: 3 ⚠️
 
 ---

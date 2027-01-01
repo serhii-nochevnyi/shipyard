@@ -1098,3 +1098,11 @@ Plans:
 - [ ] 61-12-PLAN.md — refuse or record cloud-managed Codex policy on sandbox grants
 - [ ] 61-13-PLAN.md — document grant refusals, kept output and the known sandbox limits
 - [ ] 61-14-PLAN.md — release version 1.7.0 with the criterion gate and secret handling
+
+### Phase 62: Runs survive changed heads, provider notices and verification admission
+
+**Status**: operator-approved scope from accepted ADR-043 (INV-028 Gate 1, 2027-01-01), first of two phases (R-20)
+**Goal**: a recovered provider notice, a removed comment, a moved base, a resolved or generated conflict and a near-miss verification command no longer stop an unattended run or discard finished work, and an informational checker verdict passes.
+**Requirements**: REQ-288, REQ-289, REQ-290, REQ-291, REQ-292, REQ-293, REQ-294, REQ-295, REQ-296, REQ-297, REQ-298, REQ-299
+**Depends on**: none declared; base `main` at `55d8c89ae` (v1.7.0)
+**Plans**: to be planned
