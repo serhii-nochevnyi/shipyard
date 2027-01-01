@@ -9,7 +9,8 @@ const { createClaudeRuntimeHost, probeClaudeRuntime } = require('./claude-runtim
 const { registerClaudeWorkflowHost } = require('./claude-workflow-host.cjs');
 const { claudeRepairFeedback } = require('./repair-work-context.cjs');
 const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs');
-const { finalizeDeliveryCommit } = require('./delivery-commit-finalizer.cjs');
+const { finalizeDeliveryCommit, scopedTree } = require('./delivery-commit-finalizer.cjs');
+const { cleanWorkingTree } = require('./comment-policy.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason, grantIdentity, failureExcerpt, planCommands, admit, refuseNearMiss,
@@ -137,6 +138,9 @@ function assertScopedWork(name, args, scope) {
     : name === 'fix-round' ? args.prs : null;
   if (Array.isArray(entries)) {
     if (entries.length > 1) reject('one scoped runtime host may launch only one ticket or PR');
+    if (entries.some((entry) => object(entry) && Object.hasOwn(entry, 'commentFindings'))) {
+      reject('commentFindings is host-owned');
+    }
     for (const entry of entries) {
       if (!object(entry) || entry.id !== scope.ticket
           || path.resolve(entry.worktreePath || '') !== path.resolve(scope.worktree || '')) {
@@ -766,6 +770,21 @@ function verifyCommit(options, commit) {
   }
 }
 
+// @contract: a finding left after cleanup refuses the attempt before verification, in the retryable shape.
+function cleanTicketComments(options, commit) {
+  const { remaining } = cleanWorkingTree({ worktree: commit.worktree, base: commit.expectedBase,
+    expectedHead: commit.expectedHead, files_modified: commit.files_modified, caseOnlyRenames: commit.caseOnlyRenames,
+    projectRoot: path.resolve(graphDirectory(options, commit.worktree), '..', '..') });
+  if (!remaining.length) return;
+  options.renewLease(false);
+  const places = remaining.map((finding) => `${finding.path}:${finding.line}`).join(', ');
+  throw Object.assign(new Error(`comment policy findings remain for ${commit.ticket}: ${places}`), {
+    code: 'VERIFICATION_FAILED', status: 'verification_failed', retryable: true, commentFindings: remaining,
+    command: ['comment-policy.cjs', 'clean', commit.ticket, '--working-tree'],
+    evidence_digest: crypto.createHash('sha256').update(JSON.stringify(remaining)).digest('hex'),
+  });
+}
+
 function sealPlanningResearch(input, options, scope) {
   const root = path.join(storageDirectory({ ...options, scope }), 'planning-artifacts');
   return sealResearch({ root, scope: { worktree: scope.worktree }, lines: input });
@@ -834,6 +853,8 @@ function withHiddenRepairArtifacts(worktree, action) {
 function finalizedRepair(options, repair) {
   const expectedSigner = (options.signingFingerprint || signingFingerprint)(repair.worktree);
   return withHiddenRepairArtifacts(repair.worktree, () => {
+    if (!repair.resumeCommitted) cleanTicketComments(options, repair);
+    const expectedTree = scopedTree(repair).tree;
     const verified = verifyCommit(options, repair);
     const finalized = repairEffect(options, repair, 'sign', repair.expectedHead, () =>
       (options.finalizeCommit || finalizeDeliveryCommit)({
@@ -846,6 +867,7 @@ function finalizedRepair(options, repair) {
       files_modified: repair.files_modified,
       caseOnlyRenames: repair.caseOnlyRenames,
       graphDir: graphDirectory(options, repair.worktree),
+      expectedTree,
       verificationEvidenceDigest: verified.digest,
     }));
     return commitVerificationMatches(finalized, verified.digest);
@@ -950,9 +972,11 @@ function createClaudeDeliveryHost(options = {}) {
       const files = roleArtifact.inspectExecutorOutput({ ...input.artifact, result: input.result,
         recorder: runtime.recorder, dispatchId: input.record.receipt.dispatch_id });
       commit = require('./delivery-commit-finalizer.cjs').executorCandidate(commit);
-      const expectedTree = require('./delivery-commit-finalizer.cjs').scopedTree(commit).tree;
+      let expectedTree;
       let verified;
       try {
+        if (!commit.resumeCommitted) cleanTicketComments({ ...options, scope, renewLease }, commit);
+        expectedTree = scopedTree(commit).tree;
         verified = verifyCommit({ ...options, scope, renewLease }, commit);
         if (commit.resumeCommitted && verified.outcome !== 'passed') reject('clean executor resume requires fresh approved verification commands');
       }
@@ -1127,6 +1151,7 @@ function createClaudeDeliveryHost(options = {}) {
           command: failed.error.command, evidence_digest: failed.error.evidence_digest,
           retryable: failed.error.retryable === true,
           summary: failed.error.message.slice(0, 500), receipt: failed.receipt,
+          ...(failed.error.commentFindings ? { commentFindings: failed.error.commentFindings } : {}),
           ...(output ? { failed_output: output } : {}) })];
       };
       const workflow = grant ? register(grant) : registered;
@@ -1138,6 +1163,23 @@ function createClaudeDeliveryHost(options = {}) {
         return Promise.resolve().then(() => withEpicAdmission(epic,
           () => workflow.run(name, { args: finalArgs }))).catch(verificationResult);
       };
+      const nextAttempt = (entry, failure, fields) => {
+        const previous = failure.receipt?.dispatch_id || entry.dispatch_id || entry.dispatchId;
+        return { ...entry, ...fields, dispatch_id: `dispatch-${crypto.randomUUID()}`,
+          ...(typeof previous === 'string' && previous ? { previous_dispatch_id: previous } : {}) };
+      };
+      // @contract: a repair is retried once, for comment findings only, and never in a coordinator run.
+      const retryRepairComments = (result) => {
+        const failure = retryableVerificationFailure(result);
+        if (!failure?.commentFindings || epic
+            || !scheduleVerificationRetry(suppliedController, scope.run_id, verificationFailureContext(failure))) {
+          return result;
+        }
+        committedRepairs.delete(repair.ticket);
+        reviewActions.delete(repair.ticket);
+        return runWorkflow({ ...deliveredArgs, prs: [nextAttempt(deliveredArgs.prs[0], failure,
+          { commentFindings: failure.commentFindings })] });
+      };
       if (!repair) {
         return (async () => {
           let result = await runWorkflow(deliveredArgs);
@@ -1147,16 +1189,10 @@ function createClaudeDeliveryHost(options = {}) {
           if (!failure || epic) return result;
           const diagnostic = verificationFailureContext(failure);
           if (!scheduleVerificationRetry(suppliedController, scope.run_id, diagnostic)) return result;
-          const ticket = deliveredArgs.tickets[0];
-          const previousDispatchId = failure.receipt?.dispatch_id || ticket.dispatch_id || ticket.dispatchId;
-          const retryTicket = {
-            ...ticket,
-            verificationFailure: diagnostic,
-            verificationFailureExcerpt: failedOutputExcerpt({ ...options, scope }, failure.evidence_digest) || undefined,
-            dispatch_id: `dispatch-${crypto.randomUUID()}`,
-            ...(typeof previousDispatchId === 'string' && previousDispatchId
-              ? { previous_dispatch_id: previousDispatchId } : {}),
-          };
+          const retryTicket = nextAttempt(deliveredArgs.tickets[0], failure, failure.commentFindings
+            ? { commentFindings: failure.commentFindings }
+            : { verificationFailure: diagnostic,
+              verificationFailureExcerpt: failedOutputExcerpt({ ...options, scope }, failure.evidence_digest) || undefined });
           result = await runWorkflow({ ...deliveredArgs, tickets: [retryTicket] });
           return result;
         })();
@@ -1165,7 +1201,7 @@ function createClaudeDeliveryHost(options = {}) {
       let launched;
       try { launched = runWorkflow(deliveredArgs); }
       catch (error) { repairActive = false; ciCustody = null; return Promise.resolve(verificationResult(error)); }
-      return Promise.resolve(launched).then(async (result) => {
+      return Promise.resolve(launched).then(retryRepairComments).then(async (result) => {
         const bounded = result && result[0];
         if (!bounded || (bounded.status !== 'fixed' && !(bounded.status === 'no-op' && baseCommit))) {
           if (epic && bounded?.receipt && ['no-op', 'escalate'].includes(bounded.status)) epic.complete(bounded);

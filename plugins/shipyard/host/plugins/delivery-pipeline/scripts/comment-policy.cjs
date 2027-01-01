@@ -9,6 +9,8 @@ const { execFileSync } = require('node:child_process');
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 
 const MAX_MARKER_LENGTH = 120;
+const GENERATED_PREFIX = 'plugins/shipyard/host/';
+const MAX_REMAINING_FINDINGS = 64;
 const MARKER_PATTERN = /^@(invariant|security|contract)\s*:/i;
 const BUILTIN_MARKERS = ['@invariant:', '@security:', '@contract:'];
 const COMMENT_MARKER_REGEX_METACHARS = new Set(['\\', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|']);
@@ -808,9 +810,8 @@ function analyze(worktree, base, options = {}) {
       if (!/^100(?:644|755) blob /.test(mode)) throw new Error(`changed path is not a regular committed file: ${relative}`);
     }
     const content = workingTree ? fs.readFileSync(file) : Buffer.from(git(worktree, ['show', `${head}:${relative}`]));
-    const generatedPrefix = 'plugins/shipyard/host/';
-    if (relative.startsWith(generatedPrefix)) {
-      const source = relative.slice(generatedPrefix.length);
+    if (relative.startsWith(GENERATED_PREFIX)) {
+      const source = relative.slice(GENERATED_PREFIX.length);
       if (!['scripts/', 'plugins/delivery-pipeline/', 'capabilities/delivery-pipeline/']
         .some(prefix => source.startsWith(prefix))) {
         throw new Error(`unrecognized generated Shipyard path: ${relative}`);
@@ -820,7 +821,8 @@ function analyze(worktree, base, options = {}) {
         ? (fs.existsSync(canonical) && !fs.lstatSync(canonical).isSymbolicLink() ? fs.readFileSync(canonical) : null)
         : Buffer.from(git(worktree, ['show', `${head}:${source}`]));
       if (!canonicalContent || !content.equals(canonicalContent)) {
-        throw new Error(`generated Shipyard package differs from canonical source: ${relative}`);
+        throw Object.assign(new Error(`generated Shipyard package differs from canonical source: ${relative}`),
+          { code: 'GENERATED_COPY_DIFFERS', path: relative });
       }
       skipped.push({ path: relative, reason: 'verified-generated-copy' });
       continue;
@@ -928,16 +930,16 @@ function flag(argv, name) {
 }
 
 function argumentsFor(argv) {
-  const valueFlags = new Set(['--worktree', '--base', '--project-root', '--head']);
+  const valueFlags = new Set(['--worktree', '--base', '--project-root', '--head', '--graph']);
   const positionals = argv.filter((value, index) => !value.startsWith('--') && !valueFlags.has(argv[index - 1]));
   const command = positionals[0];
   const ticket = positionals[1];
   if (!['check', 'clean'].includes(command) || !ticket) {
-    throw new Error('usage: comment-policy.cjs check|clean <ticket> --worktree <path> --base <ref> [--project-root <path>] [--head <commit>|--working-tree] [--json] [--apply]');
+    throw new Error('usage: comment-policy.cjs check|clean <ticket> --worktree <path> --base <ref> [--project-root <path>] [--head <commit>|--working-tree] [--graph <dir>] [--json] [--apply]');
   }
   const worktree = flag(argv, 'worktree');
   const base = flag(argv, 'base');
-  if (!worktree || !base) throw new Error('usage: comment-policy.cjs check|clean <ticket> --worktree <path> --base <ref> [--project-root <path>] [--head <commit>|--working-tree] [--json] [--apply]');
+  if (!worktree || !base) throw new Error('usage: comment-policy.cjs check|clean <ticket> --worktree <path> --base <ref> [--project-root <path>] [--head <commit>|--working-tree] [--graph <dir>] [--json] [--apply]');
   return {
     command,
     ticket,
@@ -994,6 +996,102 @@ function printClean(result, ticket, before, removed = []) {
   if (!result.ok) console.error('comment-policy: manual comments remain; remove or justify them before push');
 }
 
+function assertCleanupConfig(projectRoot) {
+  const config = loadConfig(projectRoot);
+  if (config.valid) return;
+  const invalidConfigPath = config.error && config.error.file ? config.error.file : config.file;
+  throw new Error(`clean --apply refused: invalid project config at ${invalidConfigPath}`);
+}
+
+function removalPlan(worktree, file, cleanable, markers, docblocks) {
+  const target = contained(worktree, file.path);
+  if (!fs.lstatSync(target).isFile()) return null;
+  const bytes = fs.readFileSync(target);
+  const content = bytes.toString('utf8');
+  if (!Buffer.from(content).equals(bytes)) return null;
+  const scanned = scanText(content, file.language, markers, docblocks, file.path);
+  const lines = new Set();
+  for (const finding of cleanable) {
+    const item = scanned[finding.line - 1];
+    if (!item || !item.comment || !item.cleanable || item.text.trim().slice(0, 160) !== finding.text) return null;
+    lines.add(finding.line);
+  }
+  return { target, lines, next: content.split('\n').filter((_, index) => !lines.has(index + 1)).join('\n') };
+}
+
+const boundedFinding = (file, line, text) => ({ path: file.slice(0, 512), line, text: text.slice(0, 160) });
+
+// @security: deletes only cleanable lines, only in declared files without a generated copy; creates no ref.
+function cleanWorkingTree({ worktree, base, files_modified: declared, expectedHead, caseOnlyRenames, projectRoot = null }) {
+  if (projectRoot) assertCleanupConfig(projectRoot);
+  const { scopedTree, scopeMatcher } = require('./delivery-commit-finalizer.cjs');
+  const snapshot = scopedTree({ worktree, files_modified: declared, expectedHead, caseOnlyRenames });
+  const commit = git(worktree, ['-c', 'user.name=shipyard', '-c', 'user.email=shipyard@invalid',
+    'commit-tree', snapshot.tree, '-p', snapshot.head, '-m', 'comment cleanup snapshot']).trim();
+  let report;
+  try {
+    report = analyze(worktree, base, { head: commit, projectRoot });
+  } catch (error) {
+    if (error.code !== 'GENERATED_COPY_DIFFERS') throw error;
+    return { removed: 0, remaining: [boundedFinding(error.path, 1,
+      'generated copy differs from its source; regenerate the package')] };
+  }
+  let ignoreCase = false;
+  try { ignoreCase = git(worktree, ['config', '--type=bool', '--get', 'core.ignorecase']).trim() === 'true'; } catch {}
+  const { covered } = scopeMatcher(declared, ignoreCase);
+  const repo = repositorySlug(worktree);
+  const markers = extraMarkers({ projectRoot, repo });
+  const docblocks = docblockRules({ projectRoot, repo });
+  const plans = [];
+  const remaining = [];
+  for (const file of report.files.filter((entry) => covered(entry.path))) {
+    const findings = file.findings.filter((finding) => finding.kind !== 'edited_comment');
+    const generated = fs.existsSync(path.join(worktree, GENERATED_PREFIX, file.path));
+    const cleanable = generated ? [] : findings.filter((finding) => finding.kind === 'cleanable');
+    const plan = cleanable.length ? removalPlan(worktree, file, cleanable, markers, docblocks) : null;
+    if (plan) plans.push(plan);
+    let above = 0;
+    for (const finding of findings) {
+      if (plan && plan.lines.has(finding.line)) above++;
+      else remaining.push(boundedFinding(file.path, finding.line - above, finding.text));
+    }
+  }
+  for (const plan of plans) fs.writeFileSync(plan.target, plan.next);
+  return { removed: plans.reduce((total, plan) => total + plan.lines.size, 0),
+    remaining: remaining.slice(0, MAX_REMAINING_FINDINGS) };
+}
+
+function ticketFiles(argv, input, projectRoot) {
+  const { resolveGraphDir, declaredFiles } = require('./graph-dir.cjs');
+  const own = projectRoot && path.join(projectRoot, '.planning', 'graph');
+  const explicit = argv.includes('--graph') || process.env.SHIPYARD_GRAPH_DIR;
+  const graphDir = !explicit && own && fs.existsSync(path.join(own, 'tickets.json'))
+    ? own : resolveGraphDir(argv, input.worktree).dir;
+  let files;
+  try {
+    const graph = JSON.parse(fs.readFileSync(path.join(graphDir, 'tickets.json'), 'utf8'));
+    files = declaredFiles(graph.tickets?.[input.ticket], input.ticket, graphDir);
+  } catch (error) {
+    throw new Error(`clean --working-tree --apply cannot read the ticket graph at ${graphDir}: ${error.message}`);
+  }
+  if (!files.length) throw new Error(`clean --working-tree --apply found no declared files for ${input.ticket} in ${graphDir}`);
+  return files;
+}
+
+function cleanUncommitted(argv, input, projectRoot) {
+  const outcome = cleanWorkingTree({ worktree: input.worktree, base: input.base,
+    files_modified: ticketFiles(argv, input, projectRoot), projectRoot });
+  const ok = !outcome.remaining.length;
+  if (input.json) {
+    console.log(JSON.stringify({ ticket: input.ticket, command: 'clean', apply: true, working_tree: true, ok, ...outcome }, null, 2));
+  } else {
+    console.log(`comment-policy: ${input.ticket} removed ${outcome.removed} comment line(s) from the working tree; nothing was committed`);
+    if (!ok) console.error('comment-policy: findings remain; remove or rewrite them before push');
+    for (const finding of outcome.remaining) console.error(`  - ${finding.path}:${finding.line} ${finding.text}`);
+  }
+  return ok ? 0 : 1;
+}
+
 function applyCleanup(input, before) {
   const dirty = git(input.worktree, ['status', '--porcelain', '--untracked-files=no']).trim();
   if (dirty) throw new Error('clean --apply requires a clean tracked worktree; commit the change before cleanup');
@@ -1028,12 +1126,9 @@ function main(argv = process.argv.slice(2)) {
     head: input.head,
   };
   if (input.command === 'clean' && input.head) throw new Error('clean does not accept --head; check a pinned commit without changing disk');
-  if (input.command === 'clean' && input.apply && options.projectRoot) {
-    const config = loadConfig(options.projectRoot);
-    if (!config.valid) {
-      const invalidConfigPath = config.error && config.error.file ? config.error.file : config.file;
-      throw new Error(`clean --apply refused: invalid project config at ${invalidConfigPath}`);
-    }
+  if (input.command === 'clean' && input.apply && options.projectRoot) assertCleanupConfig(options.projectRoot);
+  if (input.command === 'clean' && input.apply && input.workingTree) {
+    return cleanUncommitted(argv, input, options.projectRoot);
   }
   const before = analyze(input.worktree, input.base, options);
   if (input.command === 'check') {
@@ -1080,6 +1175,7 @@ module.exports = {
   scanText,
   parseDiff,
   analyze,
+  cleanWorkingTree,
   argumentsFor,
   main,
 };
