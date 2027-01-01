@@ -675,4 +675,125 @@ test('slashes inside a regex literal are not comments, and a real comment after 
   assert.strictEqual(commentPolicy.scanText('x = /a/ // why', 'c-like')[0].comment, true, 'a language without regex literals');
 });
 
+const text = (...lines) => `${lines.join('\n')}\n`;
+
+function scanned(file, ...lines) {
+  return commentPolicy.scanText(text(...lines), commentPolicy.languageFor(file), [], null, file);
+}
+
+const reported = (file, ...lines) => scanned(file, ...lines).filter((row) => row.comment).map((row) => row.line);
+const removable = (file, ...lines) => scanned(file, ...lines).filter((row) => row.cleanable).map((row) => row.line);
+
+function cleaned(file, lines) {
+  const repo = fixture({ 'src/keep.txt': 'base\n' }, { [file]: text(...lines) });
+  const result = run(repo, args('clean', repo, ['--apply', '--json']));
+  assert.ok(result.status === 0 || result.status === 1, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  const entry = report.before.files.find((item) => item.path === file);
+  const kinds = Object.fromEntries(entry.findings.map((item) => [item.line, item.kind]));
+  return { after: read(repo, file), kinds };
+}
+
+const HEREDOC_SHAPES = {
+  'quoted word': ['run.sh', 'cat > "$out" <<\'EOF\'', '# Heading', 'EOF'],
+  'substitution inside double quotes': ['run.sh', 'msg="$(cat <<\'EOF\'', '# Heading', 'EOF', ')"'],
+  'tab-indented dash form': ['run.sh', 'cat <<-END', '\t# Heading', '\tEND'],
+  'two openers on one line': ['run.sh', 'cat <<A <<"B"', '# first', 'A', '# second', 'B'],
+  'escaped word': ['run.bash', 'cat <<\\EOF', '# Heading', 'EOF'],
+  'unbalanced quote in the body': ['run.zsh', 'cat <<EOF', "it's", '# Heading', 'EOF'],
+  'ruby squiggly': ['a.rb', 'x = <<~SQL', '  # Heading', '  SQL'],
+  perl: ['a.pl', 'print <<"END";', '# Heading', 'END'],
+  php: ['a.php', '$x = <<<EOT', '// Heading', '  EOT;'],
+  'php nowdoc': ['a.php', "$x = <<<'EOT'", '/* Heading', 'EOT;'],
+  dockerfile: ['Dockerfile', 'RUN <<EOF', '# Heading', 'EOF'],
+  makefile: ['Makefile', 'all:', '\tcat <<EOF', '# Heading', '\tEOF'],
+  'yaml block': ['a.yml', 'run: |', '  cat <<EOF', '  # Heading', '  EOF'],
+};
+
+for (const [name, [file, ...lines]] of Object.entries(HEREDOC_SHAPES)) {
+  test(`a terminated heredoc body holds no comment: ${name}`, () => {
+    assert.deepStrictEqual(reported(file, ...lines), []);
+  });
+}
+
+test('clean --apply keeps a heredoc body and removes the comment after its terminator', () => {
+  const lines = ['cat <<EOF', '# Heading', 'EOF'];
+  const result = cleaned('src/run.sh', [...lines, '# narration']);
+  assert.strictEqual(result.after, text(...lines));
+  assert.deepStrictEqual(result.kinds, { 4: 'cleanable' });
+});
+
+test('clean --apply keeps every line after an unterminated heredoc', () => {
+  const lines = ['cat <<EOF', '# Heading', 'echo x', '# narration'];
+  const result = cleaned('src/run.sh', lines);
+  assert.strictEqual(result.after, text(...lines));
+  assert.deepStrictEqual(result.kinds, { 2: 'manual', 4: 'manual' });
+});
+
+test('here-strings, arithmetic shifts and shifts without heredocs open nothing', () => {
+  assert.deepStrictEqual(removable('run.sh', 'a=$((1 << n))', '# narration'), [2]);
+  assert.deepStrictEqual(removable('run.sh', '(( a <<= n ))', '# narration'), [2]);
+  assert.deepStrictEqual(removable('run.sh', 'echo "$((1<<n))"', '# narration'), [2]);
+  assert.deepStrictEqual(removable('run.sh', 'grep x <<<"$y"', '# narration'), [2]);
+  assert.deepStrictEqual(removable('a.py', 'c = a << b', '# narration'), [2]);
+  assert.deepStrictEqual(removable('a.yml', 'base:', '  <<: *defaults', '# narration'), [3]);
+  assert.deepStrictEqual(removable('a.rb', 'class << self', '# narration'), [2]);
+  assert.deepStrictEqual(removable('run.sh', '# see <<EOF', '# narration'), [1, 2]);
+});
+
+const KEPT_REGIONS = {
+  'shell single-quoted string': ['a.sh', "x='a", '# content', "b'"],
+  'shell double-quoted string': ['a.sh', 'x="a \\" b', '# content', '"'],
+  'shell single quote without escapes': ['a.sh', "x='a\\' y='", '# content', "'"],
+  'yaml quoted value': ['a.yml', 'msg: "a', '  # content', '  b"'],
+  'yaml quoted list item': ['a.yaml', "- 'a", '  # content', "  b'"],
+  'powershell string': ['a.ps1', '$x = "a `" b', '# content', '"'],
+  'env value': ['.env', 'KEY="a', '# content', 'b"'],
+  'conf value': ['a.conf', "log_format main 'a", '# content', "b';"],
+  'fish string': ['a.fish', "set x 'a\\' b", '# content', "'"],
+  'yaml block scalar': ['a.yml', 'message: |', '  ## Coverage report'],
+  'yaml folded block with markers': ['a.yml', 'message: &a !t >2- # note', '', '  # content'],
+  'yaml indicator alone': ['a.yml', 'message:', '  |', '  # content'],
+  'yaml root block': ['a.yml', '--- |', '# content'],
+  'powershell double here-string': ['a.ps1', '$x = @"', "it's", '# content', '"@'],
+  'powershell single here-string': ['a.ps1', "$x = @'", '# content', "'@"],
+  'powershell block comment': ['a.ps1', '<#', '# content', '#>'],
+  'properties continuation': ['a.properties', 'key=a \\', '# content'],
+  'makefile define': ['Makefile', 'define BODY', '# content', 'endef'],
+  'ruby percent literal': ['a.rb', 'x = %w[', '# content', ']'],
+  'ruby data section': ['a.rb', '__END__', '# content'],
+  'perl qw literal': ['a.pl', 'my @a = qw(', '# content', ');'],
+  'perl pod': ['a.pm', '=head1 NAME', '# content', '=cut'],
+  'perl data section': ['a.pl', '__DATA__', '# content'],
+};
+
+for (const [name, [file, ...lines]] of Object.entries(KEPT_REGIONS)) {
+  test(`clean --apply keeps a comment-like line in a ${name}`, () => {
+    const result = cleaned(`src/${file}`, lines);
+    assert.strictEqual(result.after, text(...lines));
+    const kinds = Object.values(result.kinds);
+    assert.ok(kinds.length > 0 && kinds.every((kind) => kind === 'manual'), JSON.stringify(result.kinds));
+  });
+}
+
+const CLOSED_REGIONS = {
+  'yaml block scalar': ['a.yml', 'a:', '  message: |', '    text', '  # narration'],
+  'powershell here-string': ['a.ps1', '$x = @"', "it's", '"@', '# narration'],
+  'powershell block comment': ['a.ps1', '<#', "it's", '#>', '# narration'],
+  'yaml plain apostrophe': ['a.yml', "msg: it's fine", '# narration'],
+  'shell quoted multi-line string': ['a.sh', "x='a", "b'", '# narration'],
+  'shell comment apostrophe': ['a.sh', "echo hi # it's", '# narration'],
+  'makefile define': ['Makefile', 'define BODY', "it's", 'endef', '# narration'],
+  'ruby percent literal': ['a.rb', 'x = %w[', "it's", ']', '# narration'],
+  'perl pod': ['a.pl', '=head1 NAME', "it's", '=cut', '# narration'],
+  'properties even backslashes': ['a.properties', 'key=a\\\\', '# narration'],
+};
+
+for (const [name, [file, ...lines]] of Object.entries(CLOSED_REGIONS)) {
+  test(`clean --apply removes a real comment after a ${name}`, () => {
+    const result = cleaned(`src/${file}`, lines);
+    assert.strictEqual(result.after, text(...lines.slice(0, -1)));
+  });
+}
+
 done();
