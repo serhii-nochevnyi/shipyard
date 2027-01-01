@@ -176,18 +176,281 @@ function regexLiteralEnd(line, start, scanned) {
   return -1;
 }
 
-function scanText(text, language, extraMarkers = [], docblocks = null) {
+const FILE_TYPES = new Map([
+  ['.sh', 'shell'], ['.bash', 'shell'], ['.zsh', 'shell'], ['.fish', 'fish'], ['.php', 'php'],
+  ['.rb', 'ruby'], ['.rake', 'ruby'], ['.pl', 'perl'], ['.pm', 'perl'], ['.ps1', 'powershell'],
+  ['.yml', 'yaml'], ['.yaml', 'yaml'], ['.env', 'env'], ['.properties', 'properties'],
+  ['.ini', 'ini'], ['.cfg', 'ini'], ['.conf', 'conf'],
+]);
+const SPECIAL_TYPES = new Map([
+  ['Dockerfile', 'docker'], ['Makefile', 'make'], ['GNUmakefile', 'make'],
+  ['.gitignore', 'ignore'], ['.dockerignore', 'ignore'], ['.env', 'env'],
+]);
+const HEREDOC_TYPES = new Set(['shell', 'ruby', 'perl', 'docker', 'make']);
+const SUBSTITUTION_TYPES = new Set(['shell', 'docker', 'make', 'yaml-block']);
+const VALUE_QUOTE_TYPES = new Set(['yaml', 'env', 'properties', 'ini', 'conf']);
+const PAIRED_DELIMITERS = { '(': ')', '[': ']', '{': '}', '<': '>' };
+const PHP_HEREDOC = /<<<[ \t]*(["']?)([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)\1\s*$/;
+const YAML_BLOCK = /(?:^\s*|(?:^|\s)-\s+|[:?]\s+|^---\s+)(?:[&!]\S*\s+)*[|>][-+0-9]*\s*$/;
+const MAKE_DEFINE = /^\s*(?:(?:override|export|private)\s+)*define\s/;
+
+function fileType(file) {
+  if (!file) return null;
+  const base = path.basename(file);
+  return SPECIAL_TYPES.get(base) || FILE_TYPES.get(path.extname(base).toLowerCase()) || null;
+}
+
+const indentOf = (line) => line.length - line.trimStart().length;
+
+// @contract: only a quote that begins a value or list item opens a string in data files.
+function opensValue(prefix, type) {
+  if (type === 'yaml') return /(?:^\s*|(?:^|\s)-\s+|[:?]\s+|[[{,]\s*)(?:[&!]\S*\s+)*$/.test(prefix);
+  if (type === 'conf' && /\s$/.test(prefix)) return true;
+  return /(?:^\s*|[=:]\s*|(?:^|\s)-\s+|[[{,]\s*)$/.test(prefix);
+}
+
+function heredocOpener(line, start, type) {
+  let i = start + 2;
+  const dash = line[i] === '-';
+  const squiggle = line[i] === '~' && (type === 'ruby' || type === 'perl');
+  if (dash || squiggle) i++;
+  const spaced = /^[ \t]*/.exec(line.slice(i))[0].length;
+  if (spaced && (type === 'ruby' || (type === 'perl' && !/["'`]/.test(line[i + spaced] || '')))) return null;
+  i += spaced;
+  if (!(type === 'shell' ? /[^\s<>|&;()=]/ : /[A-Za-z_\\'"`]/).test(line[i] || '')) return null;
+  let word = '';
+  while (i < line.length && !/[\s<>|&;()]/.test(line[i])) {
+    const ch = line[i];
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const close = line.indexOf(ch, i + 1);
+      if (close === -1) break;
+      word += line.slice(i + 1, close);
+      i = close + 1;
+    } else if (ch === '\\') {
+      word += line[i + 1] || '';
+      i += 2;
+    } else if ((type === 'ruby' || type === 'perl') && !/\w/.test(ch)) {
+      break;
+    } else {
+      word += ch;
+      i++;
+    }
+  }
+  return word ? { word, dash, squiggle, end: i } : null;
+}
+
+function literalOpener(line, i, type) {
+  const before = line[i - 1] || '';
+  if (type === 'ruby' && line[i] === '%' && !/[\w)\]}]/.test(before)) {
+    const match = /^%([qQwWiIxrs]?)([^\w\s])/.exec(line.slice(i));
+    if (match && (match[1] || match[2] !== '=')) return { open: match[2], length: match[0].length };
+  }
+  if (type === 'perl' && line[i] === 'q' && !/[\w$@%&:>{-]/.test(before)) {
+    const match = /^q[qwx]?(?:#|\s*[^\w\s=,;)\]}>#])/.exec(line.slice(i));
+    if (match) return { open: match[0].slice(-1), length: match[0].length };
+  }
+  return null;
+}
+
+// @contract: tokenizes one line, carrying open strings in stack and heredoc openers in pending.
+function scanRegionLine(line, type, stack, pending) {
+  const substitution = SUBSTITUTION_TYPES.has(type);
+  const heredocs = HEREDOC_TYPES.has(type) || type === 'yaml-block';
+  const escape = type === 'powershell' ? '`' : '\\';
+  let i = 0;
+  while (i < line.length) {
+    const top = stack[stack.length - 1] || { kind: 'code' };
+    const ch = line[i];
+    const literal = top.kind === 'code' ? literalOpener(line, i, type) : null;
+    if (top.kind === 'sq') {
+      if (top.escapes && ch === '\\') i++;
+      else if (ch === '\'') stack.pop();
+    } else if (top.kind === 'lit') {
+      if (ch === '\\') i++;
+      else if (ch === top.close && top.depth) top.depth--;
+      else if (ch === top.close) stack.pop();
+      else if (ch === top.open) top.depth++;
+    } else if (top.kind === 'arith') {
+      if (ch === '(') top.depth++;
+      else if (ch === ')' && top.depth) top.depth--;
+      else if (ch === ')') {
+        stack.pop();
+        if (line[i + 1] === ')') i++;
+      }
+    } else if (ch === escape) {
+      i++;
+    } else if (substitution && line.startsWith('$((', i)) {
+      stack.push({ kind: 'arith', depth: 0 });
+      i += 2;
+    } else if (substitution && line.startsWith('$(', i)) {
+      stack.push({ kind: 'code', close: ')', depth: 0 });
+      i++;
+    } else if (substitution && ch === '`') {
+      if (top.close === '`') stack.pop();
+      else stack.push({ kind: 'code', close: '`', depth: 0 });
+    } else if (top.kind === 'dq') {
+      if (ch === '"') stack.pop();
+    } else if (ch === '#' && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) {
+      return i;
+    } else if (type === 'powershell' && line.startsWith('<#', i)) {
+      return i;
+    } else if (literal) {
+      const close = PAIRED_DELIMITERS[literal.open];
+      stack.push({ kind: 'lit', open: close ? literal.open : null, close: close || literal.open, depth: 0 });
+      i += literal.length - 1;
+    } else if (ch === '\'' || ch === '"') {
+      if (!VALUE_QUOTE_TYPES.has(type) || opensValue(line.slice(0, i), type)) {
+        const escapes = ['fish', 'ruby', 'perl', 'ignore'].includes(type) || (substitution && line[i - 1] === '$');
+        stack.push(ch === '"' ? { kind: 'dq' } : { kind: 'sq', escapes });
+      }
+    } else if (substitution && line.startsWith('((', i)) {
+      stack.push({ kind: 'arith', depth: 0 });
+      i++;
+    } else if (ch === '(') {
+      if (top.close === ')') top.depth++;
+    } else if (ch === ')') {
+      if (top.close === ')' && top.depth) top.depth--;
+      else if (top.close === ')') stack.pop();
+    } else if (line.startsWith('<<<', i)) {
+      i += 2;
+    } else if (heredocs && line.startsWith('<<', i)) {
+      const opener = heredocOpener(line, i, type === 'yaml-block' ? 'shell' : type);
+      if (opener) pending.push(opener);
+      i = opener ? opener.end - 1 : i + 1;
+    }
+    i++;
+  }
+  return line.length;
+}
+
+function terminates(line, opener, type, indent) {
+  let candidate = line.slice(Math.min(indent, indentOf(line))).replace(/\r$/, '');
+  const word = opener.word.replace(/\r$/, '');
+  if (type === 'php') {
+    candidate = candidate.trimStart();
+    return candidate.startsWith(word) && !/^[\w\u0080-\uffff]/.test(candidate.slice(word.length));
+  }
+  if (opener.squiggle || (opener.dash && type === 'ruby')) candidate = candidate.trimStart();
+  else if (opener.dash) candidate = candidate.replace(/^\t+/, '');
+  else if (type === 'make') candidate = candidate.replace(/^\t/, '');
+  return candidate === word;
+}
+
+function yamlBlock(lines, index, head) {
+  let ref = indentOf(lines[index]);
+  if (/^---\s/.test(head)) ref = -1;
+  else if (/^\s*(?:[&!]\S*\s+)*[|>]/.test(head)) {
+    const key = lines.slice(0, index).findLast((entry) => entry.trim() && !entry.trimStart().startsWith('#'));
+    ref = key === undefined ? -1 : indentOf(key);
+  }
+  return { ref, indent: null, stack: [] };
+}
+
+// @security: heredoc bodies are content; anything that may be string content must never be removed.
+function findRegions(lines, type) {
+  const content = new Set();
+  const unsure = new Set();
+  if (!type) return { content, unsure };
+  const unsureFrom = (start) => {
+    for (let rest = start; rest < lines.length; rest++) unsure.add(rest);
+  };
+  const stack = [];
+  const pending = [];
+  let until = null;
+  let block = null;
+  let defines = 0;
+  let continued = false;
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].replace(/\r$/, '');
+
+    if (block) {
+      const ends = block.ref < 0 ? /^(?:---|\.\.\.)(?:\s|$)/.test(line) : line.trim() && indentOf(line) <= block.ref;
+      if (ends) block = null;
+    }
+    if (block) {
+      unsure.add(index);
+      if (block.indent === null && line.trim()) block.indent = indentOf(line);
+      scanRegionLine(line, 'yaml-block', block.stack, pending);
+    } else if (until) {
+      unsure.add(index);
+      if (until.test(line)) until = null;
+      continue;
+    } else if (type === 'php') {
+      const match = !/^\s*(?:\/\/|#|\*|\/\*)/.test(line) && PHP_HEREDOC.exec(line);
+      if (match) pending.push({ word: match[2] });
+    } else if (type === 'make' && (defines || MAKE_DEFINE.test(line))) {
+      unsure.add(index);
+      if (MAKE_DEFINE.test(line)) defines++;
+      else if (/^\s*endef\b/.test(line)) defines--;
+      continue;
+    } else if (type === 'perl' && /^=[A-Za-z]/.test(line) && !/^=cut\b/.test(line)) {
+      unsure.add(index);
+      until = /^=cut\b/;
+      continue;
+    } else if ((type === 'ruby' || type === 'perl') && /^__(?:END|DATA)__\s*$/.test(line)) {
+      unsureFrom(index);
+      break;
+    } else {
+      let code = line;
+      if (stack.length) unsure.add(index);
+      if (type === 'properties') {
+        if (continued) unsure.add(index);
+        continued = /\\*$/.exec(line)[0].length % 2 === 1;
+      }
+      if (type === 'powershell') {
+        const here = /@(["'])\s*$/.exec(line);
+        if (here) {
+          until = new RegExp(`^${here[1]}@`);
+          code = line.slice(0, here.index);
+        } else if (line.includes('<#')) {
+          unsure.add(index);
+          if (!line.slice(line.lastIndexOf('<#') + 2).includes('#>')) until = /#>(?!.*<#)/;
+        }
+      }
+      const commentAt = scanRegionLine(code, type, stack, pending);
+      const head = line.slice(0, commentAt);
+      if (type === 'yaml' && !stack.length && YAML_BLOCK.test(head)) block = yamlBlock(lines, index, head);
+    }
+
+    if (!pending.length) continue;
+    const top = stack[stack.length - 1];
+    if ((top && top.kind !== 'code') || (type !== 'php' && /\\*$/.exec(line)[0].length % 2 === 1)) continue;
+    const indent = block ? block.indent || 0 : 0;
+    for (const opener of pending.splice(0)) {
+      let end = index + 1;
+      while (end < lines.length && !terminates(lines[end], opener, type, indent)) end++;
+      if (end >= lines.length) {
+        unsureFrom(index + 1);
+        return { content, unsure };
+      }
+      for (let body = index + 1; body < end; body++) content.add(body);
+      if (type !== 'php') content.add(end);
+      index = type === 'php' ? end - 1 : end;
+    }
+  }
+  return { content, unsure };
+}
+
+function scanText(text, language, extraMarkers = [], docblocks = null, file = null) {
   const spec = SPECS[language];
   if (!spec) throw new Error(`unsupported language: ${language}`);
   const lines = text.split('\n');
   const state = { block: null, quote: null };
   const scanned = [];
+  const regions = findRegions(lines, fileType(file));
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const line = lines[lineIndex];
     const fragments = [];
     let code = false;
     let i = 0;
+
+    if (regions.content.has(lineIndex)) {
+      scanned.push({ line: lineIndex + 1, text: line, code: Boolean(line.trim()), comment: false,
+        protected: false, cleanable: false, fragments });
+      continue;
+    }
 
     while (i < line.length) {
       if (state.block) {
@@ -301,7 +564,7 @@ function scanText(text, language, extraMarkers = [], docblocks = null) {
     const hasComment = normal.length > 0;
     const protectedOnly = fragments.length > 0 && !hasComment;
     const commentOnly = hasComment && !code;
-    const cleanable = commentOnly
+    const cleanable = commentOnly && !regions.unsure.has(lineIndex)
       && normal.every((fragment) => !fragment.block
         || (fragment.openedHere && fragment.closedHere));
 
@@ -566,12 +829,13 @@ function analyze(worktree, base, options = {}) {
       skipped.push({ path: relative, reason: 'binary-file' });
       continue;
     }
-    const scanned = scanText(content.toString('utf8'), language, configuredMarkers, configuredDocblocks);
+    const scanned = scanText(content.toString('utf8'), language, configuredMarkers, configuredDocblocks, relative);
     let baseScanned = [];
     if (change.edited.size) {
       try {
         const baseContent = git(worktree, ['show', `${preimage}:${change.preimagePath}`]);
-        baseScanned = scanText(baseContent, languageFor(change.preimagePath), configuredMarkers, configuredDocblocks);
+        baseScanned = scanText(baseContent, languageFor(change.preimagePath), configuredMarkers,
+          configuredDocblocks, change.preimagePath);
       } catch {}
     }
     const findings = [];
@@ -742,7 +1006,7 @@ function applyCleanup(input, before) {
     if (!lines.length) continue;
     const target = contained(input.worktree, file.path);
     const content = fs.readFileSync(target, 'utf8');
-    const scanned = scanText(content, file.language);
+    const scanned = scanText(content, file.language, [], null, file.path);
     for (const line of lines) {
       const item = scanned[line - 1];
       if (!item || !item.comment || !item.cleanable) throw new Error(`file changed while cleaning: ${file.path}:${line}`);
