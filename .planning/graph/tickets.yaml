@@ -9141,7 +9141,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-03-move-check-scratch-files-aside-and-refus
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-02
@@ -9163,7 +9163,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-04-remove-cleanable-comments-before-claude
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-03
@@ -9185,7 +9185,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-05-remove-cleanable-comments-before-codex-v
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-04
@@ -9207,7 +9207,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-06-retry-a-comment-finding-once-in-coordina
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-05
@@ -9273,7 +9273,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-09-verify-and-journal-base-merges-that-carr
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-08
@@ -9295,7 +9295,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-10-continue-a-resolved-base-merge-conflict
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-09
@@ -9317,7 +9317,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-11-rebuild-declared-generated-files-to-reso
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-10
@@ -9339,7 +9339,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-12-merge-a-moved-base-inside-a-claude-deliv
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-11
@@ -9361,7 +9361,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-13-merge-a-moved-base-inside-a-codex-delive
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-12
@@ -9383,7 +9383,7 @@ tickets:
     risk: high
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-14-merge-a-base-that-moved-after-sealing-be
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-13
@@ -9405,7 +9405,7 @@ tickets:
     risk: medium
     human_checkpoint: true
     checkpoint: merge
-    preauthorized: false
+    preauthorized: true
     branch: ticket/T-62-15-release-version-1-8-0
     epic: epic/62-runs-survive-changed-heads-provider-notices-and-verification-admission
     primary_parent: T-62-14
