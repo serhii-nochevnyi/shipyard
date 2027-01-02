@@ -3634,6 +3634,8 @@ function squashedParentFixture(area, { claim = true, parentLater = false, parent
       files: ['src/thing.js', 'src/parent.js'] }),
   };
   writeJson(path.join(graphDir, 'tickets.json'), { tickets: declared });
+  writeJson(path.join(root, '.planning/config.json'), { delivery_pipeline: { verification_commands: {
+    default: [{ argv: ['node', '-e', '1'], profile: 'host' }] } } });
   commitAll(root, 'seed');
   const seed = git(root, 'rev-parse', 'HEAD');
   git(root, 'remote', 'add', 'origin', `https://github.com/${SQUASHED_REPO}.git`);

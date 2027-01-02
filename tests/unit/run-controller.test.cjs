@@ -732,3 +732,36 @@ test('a review-request reservation is refused every reviewer action and settles 
     assert.deepEqual(settled.settlement.evidence, evidence);
   }
 });
+
+test('a publication repair result keeps the verification fields and refuses a differing second record', (t) => {
+  const fixture = epicFixture(t, [[['T-55-01', 'ticket/one']]]);
+  const worktree = fs.realpathSync(fixture.worktree);
+  require('node:child_process').execFileSync('git', ['-C', worktree, 'symbolic-ref', 'HEAD', 'refs/heads/ticket/one']);
+  const { bindEffectTarget } = require(controllerScript);
+  const ctl = createRunController();
+  const scope = bindEpic({ graphDir: fixture.dirs[0], phase: 55 });
+  const head = 'a'.repeat(40), base = 'b'.repeat(40), id = 'legacy-publish-evidence';
+  const details = { ticket: 'T-55-01', repository: 'github:shipyard/example', initial_ref: 'refs/heads/ticket/one',
+    graph_dir: fixture.dirs[0], phase: 55, worktree, base: 'main', base_oid: base, initial_head: head };
+  ctl.reserveEffect(scope, { intentId: id, action: 'legacy-publish', head, base, details,
+    target: bindEffectTarget({ worktree, ticket: 'T-55-01', branch: 'ticket/one', managedWorktree: worktree }) });
+  ctl.stagedEffect(scope, id, 'legacy-publish', claim => {
+    claim.progress = { repair: { stage: 'pre-pr-merge' } };
+    claim.runner = { id: 'runner', pid: process.pid, epoch: null };
+  });
+  const inputs = { stage: 'pre-pr-merge', ticket: 'T-55-01', worktree, base: 'main' };
+  const result = { disposition: 'applied', head: 'c'.repeat(40), base,
+    verification_evidence: 'd'.repeat(64), merged_tree: 'e'.repeat(40) };
+  const { merged_tree: _tree, ...withoutTree } = result;
+  const { verification_evidence: _evidence, ...withoutEvidence } = result;
+  for (const partial of [withoutTree, withoutEvidence, { ...result, verification_evidence: 'short' }]) {
+    assert.throws(() => ctl.recordPublishRepair(scope, id, inputs, partial), { code: 'EFFECT_HELD' });
+  }
+  assert.deepEqual(ctl.recordPublishRepair(scope, id, inputs, result).repair.result, result);
+  assert.deepEqual(ctl.recordPublishRepair(scope, id, inputs, { ...result }).repair.result, result);
+  for (const changed of [{ ...result, verification_evidence: 'f'.repeat(64) }, { ...result, merged_tree: 'f'.repeat(40) },
+    { disposition: 'applied', head: result.head, base }]) {
+    assert.throws(() => ctl.recordPublishRepair(scope, id, inputs, changed), { code: 'EFFECT_HELD' });
+  }
+  assert.deepEqual(ctl.readPublishRepair(scope, id, inputs).repair.result, result);
+});

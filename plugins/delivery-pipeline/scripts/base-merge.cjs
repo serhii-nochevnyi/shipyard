@@ -38,6 +38,7 @@
 // so ownership is answered by path-owner.cjs and by nothing local to this file.
 //
 const fs = require('fs');
+const os = require('node:os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const crypto = require('node:crypto');
@@ -58,6 +59,8 @@ const UNPUBLISHED = 'refs/shipyard/unpublished/';
 const UNFINISHED = ['MERGE_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer'];
 const GIT_CONTROLS = ['maintenance.auto=false', 'gc.auto=0', 'submodule.recurse=false', 'core.fsmonitor=false', 'rerere.enabled=false', 'receive.autogc=false'];
 const FETCH_CONTROLS = ['fetch.bundleURI=', 'fetch.writeCommitGraph=false'];
+const RELOCK_MS = 10000;
+const MAX_PLAN_BYTES = 8 * 1024 * 1024;
 const FETCH_FLAGS = ['--no-auto-maintenance', '--refmap=', '--no-prune', '--no-prune-tags',
   '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules'];
 const LOCAL_UPLOAD = '--upload-pack=git -c maintenance.auto=false -c gc.auto=0 upload-pack';
@@ -202,6 +205,80 @@ function gitLifetime(repo, operation, callback) {
       return { status: error.status, out: (error.stdout || '').trim(), raw: error.stdout || '', err: (error.stderr || '').trim() };
     }
   }));
+}
+
+async function relock(repo, operation, callback) {
+  const until = Date.now() + RELOCK_MS;
+  for (;;) {
+    let entered = false;
+    try { return await gitLifetime(repo, operation, run => { entered = true; return callback(run); }); }
+    catch (error) {
+      if (entered) throw error;
+      if (!['GIT_GUARD_HELD', 'GIT_CONTROL_BUSY'].includes(error.code) || Date.now() >= until) {
+        throw new Error(`the Git lock was not retaken after verification; nothing was recorded or pushed: ${error.message}`);
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+}
+
+function verificationStateRoot() {
+  return path.join(fs.realpathSync(os.userInfo().homedir), '.local', 'state', 'shipyard', 'delivery-effects');
+}
+
+// @contract: returns null when nothing is runnable; a named PLAN that cannot be read refuses.
+function verificationPlan(graph, row) {
+  const named = row.plan || row.file;
+  if (!named) return null;
+  const project = path.resolve(graph, '../..');
+  let planText;
+  try {
+    const file = path.resolve(project, named);
+    const stat = fs.lstatSync(file);
+    requireFact(stat.isFile() && stat.size <= MAX_PLAN_BYTES, 'it is not a bounded regular file');
+    planText = fs.readFileSync(file, 'utf8');
+  } catch (error) { throw new Error(`the ticket PLAN ${named} cannot be read: ${error.message}`); }
+  if (!require('./host-verification.cjs').planCommands(planText).length) return null;
+  return { project, planText, planSha256: crypto.createHash('sha256').update(planText).digest('hex') };
+}
+
+// @security: counts only an authenticated record of the same subject and PLAN, every command passed on this tree.
+function passingEvidence(stateRoot, evidence, { ticket, planSha256, tree }) {
+  if (!/^[0-9a-f]{64}$/.test(evidence || '')) return false;
+  const { readEvidence } = require('./host-verification.cjs');
+  const record = readEvidence(path.join(stateRoot, 'verification', `${evidence}.json`), evidence);
+  return Boolean(record && record.ticket === ticket && record.plan_sha256 === planSha256
+    && record.verification === 'configured' && record.results.length
+    && record.results.every(result => result.outcome === 'passed' && result.tree_after === tree));
+}
+
+// @security: same allow-list, admission, grant and scoped tree as the delivery hosts' verification.
+function verifyMergedCommit({ plan, head, tree, ticket, row, worktree, declared }) {
+  const { loadConfig, repoValue } = require('./pipeline-config.cjs');
+  const { resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
+  const { verifyPlan, failureExcerpt, delimitedOutput } = require('./host-verification.cjs');
+  const { scopedTree } = require('./delivery-commit-finalizer.cjs');
+  const stateRoot = verificationStateRoot();
+  let evidence;
+  try {
+    const config = loadConfig(plan.project);
+    requireFact(config.valid !== false, `the project verification configuration is invalid: ${config.error?.message}`);
+    requireFact(scopedTree({ worktree, expectedHead: head, files_modified: declared }).tree === tree,
+      'the worktree differs from the merged commit');
+    const grant = resolveSandboxGrant(config, { repo: ticketRepoSlug(row, worktree), layer: 'verifier', readOnly: false,
+      worktree, protectedPaths: [require('./role-artifact.cjs').archiveAuthorityNamespace(true),
+        require('./phase-code-review.cjs').publicationsRoot()] });
+    evidence = verifyPlan({ planText: plan.planText, planSha256: plan.planSha256, ticket, worktree, stateRoot, grant,
+      allowList: repoValue(config, 'verification_commands', row.repo || null), expectedHead: head,
+      files_modified: declared }).digest;
+    requireFact(passingEvidence(stateRoot, evidence, { ticket, planSha256: plan.planSha256, tree }),
+      'the passing run does not cover the merged tree');
+  } catch (error) {
+    const output = delimitedOutput(failureExcerpt(stateRoot, error.evidence_digest));
+    throw new Error(`verification of merged commit ${head} failed, nothing was recorded or pushed: ${error.message}`
+      + (output ? `\n${output}` : ''));
+  }
+  return { verification_evidence: evidence, merged_tree: tree };
 }
 
 // @contract: a duty report lies between the base the duty was issued for and the repaired base.
@@ -1121,6 +1198,72 @@ async function main(argv, pending = {}) {
     }
   }
 
+  let verified = null;
+  const treeOf = commit => git(['show', '-s', '--format=%T', commit]).out;
+  const originHead = () => {
+    try { return remoteOid(repo, branch, env); } catch { return null; }
+  };
+
+  function publishedHead(before) {
+    if (prePr) return false;
+    if (guarded) return before === initial;
+    const recorded = row.pr || row.pr_binding?.number || require('./pr-ledger.cjs').readLedger(graph).entries[ticket]?.number;
+    return Boolean(recorded) && remoteOid(repo, branch, env) === before;
+  }
+
+  // @security: a fact that cannot be read means "needs verification"; no caller input switches this off.
+  function needsVerification(before, result, pinned) {
+    if (result === before || owner) return false;
+    try {
+      const automatic = git(['merge-tree', '--write-tree', before, pinned], { tolerate: true });
+      return !(publishedHead(before) && !receipt?.conflicts?.length && automatic.status === 0
+        && automatic.out === treeOf(result));
+    } catch { return true; }
+  }
+
+  // @contract: returns the evidence fields of a result, or the verification still to run outside the Git lock.
+  function verificationDue(before, result, pinned) {
+    if (verified?.head === result) return { fields: verified.fields };
+    if (!needsVerification(before, result, pinned)) return { fields: {} };
+    const plan = verificationPlan(graph, t);
+    if (!plan) return { fields: {} };
+    const tree = treeOf(result);
+    const evidence = receipt?.verification_evidence;
+    if (receipt?.merged_tree === tree
+        && passingEvidence(verificationStateRoot(), evidence, { ticket, planSha256: plan.planSha256, tree })) {
+      return { fields: { verification_evidence: evidence, merged_tree: tree } };
+    }
+    return { run: { head: result, tree, plan } };
+  }
+
+  function rereadClaim() {
+    const current = controller.readEffect(owner || scope, selector).claim;
+    requireFact(current?.fingerprint === claim.fingerprint, 'the repair reservation changed during verification');
+    claim = current;
+  }
+
+  // @security: the stage checks run again under the lock before a verified merge is recorded or reported.
+  function confirmVerified(expected, pinned, published) {
+    requireFact(head() === expected, 'the head moved during verification; nothing was recorded or pushed');
+    if (guarded) {
+      receipt = readReceipt();
+      requireFact(receipt && receipt.fingerprint === fingerprint, 'the existing repair belongs to a different target');
+      rereadClaim();
+      authority({ mutation: true });
+      proveResult(expected);
+      return;
+    }
+    if (governed) {
+      authority();
+      requireFact(oid(tracking) === pinned && remoteOid(repo, branchBase, env) === pinned,
+        'the base moved during verification; nothing was recorded or pushed');
+      requireFact(originHead() === published, 'the remote ticket branch moved during verification');
+    } else {
+      requireFact(oid(resolveBaseRef(worktree, base)) === pinned, 'the base moved during verification');
+    }
+    clean();
+  }
+
   function ancestor(from, to) {
     const result = git(['merge-base', '--is-ancestor', from, to], { tolerate: true });
     requireFact(result.status === 0 || result.status === 1, 'Git ancestry is unreadable');
@@ -1164,9 +1307,10 @@ async function main(argv, pending = {}) {
     requireFact(delta.split('\0').filter(Boolean).every(owns), 'the repair result changes paths outside the ticket');
   }
 
-  function settleRepair(result) {
+  function settleRepair(result, fields) {
     const settler = createRunController({ observeEffect: () => ({ owner_quiescent: true, disposition: 'applied',
-      evidence: { ticket, repo: subject.repo, pr: subject.pr, branch, base: branchBase, base_oid: expectedBase, head: result } }) });
+      evidence: { ticket, repo: subject.repo, pr: subject.pr, branch, base: branchBase, base_oid: expectedBase,
+        head: result, ...fields } }) });
     const session = owner ? settler.attachEpic(graph, binding, { publication: true }) : scope;
     settler.settleEffect(session, selector);
   }
@@ -1190,6 +1334,10 @@ async function main(argv, pending = {}) {
       enableRawGit();
       Object.assign(env, RAW_GIT);
     }
+    if (verified) {
+      requireFact(head() === verified.head, 'the head moved during verification; nothing was recorded or pushed');
+      rereadClaim();
+    }
     if (!guarded) {
       authority();
       initial = exact?.head || head();
@@ -1207,7 +1355,11 @@ async function main(argv, pending = {}) {
         return;
       }
       proveResult(actual);
-      controller.recordPublishRepair(owner || scope, selector, subjectForPublish, { disposition: 'applied', head: actual, base: expectedBase });
+      const due = verificationDue(initial, actual, expectedBase);
+      if (due.run) return { run: due.run };
+      if (due.fields.verification_evidence) saveReceipt(due.fields);
+      controller.recordPublishRepair(owner || scope, selector, subjectForPublish,
+        { disposition: 'applied', head: actual, base: expectedBase, ...due.fields });
       return;
     }
     if (opts.stage === 'reconcile' || opts.stage === 'publish') {
@@ -1232,13 +1384,27 @@ async function main(argv, pending = {}) {
         return;
       }
       proveResult(actual);
+      if (opts.stage === 'publish') requireFact(receipt.result === actual, 'publish requires a verified recorded clean repair result');
+      const pushed = liveHead === actual;
+      let fields = {};
+      if (!(pushed && claim.settlement?.disposition === 'applied')) {
+        let due = { fields };
+        try { due = verificationDue(initial, actual, expectedBase); }
+        catch (error) {
+          if (!pushed) throw error;
+          console.error(`base-merge: ${error.message}`);
+        }
+        // @contract: origin already holds a pushed result, so a failed run only leaves it without evidence.
+        if (due.run) return { run: due.run, optional: pushed };
+        fields = due.fields;
+      }
       if (opts.stage === 'reconcile') {
-        saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out,
-          adopted_epoch: writable ? owner?.epoch ?? null : null, ...(liveHead === actual ? { pushed: true } : {}) });
-        if (liveHead === actual) settleRepair(actual);
+        saveReceipt({ result: actual, tree: treeOf(actual),
+          adopted_epoch: writable ? owner?.epoch ?? null : null, ...(pushed ? { pushed: true } : {}), ...fields });
+        if (pushed) settleRepair(actual, fields);
       } else {
-        requireFact(receipt.result === actual, 'publish requires a verified recorded clean repair result');
-        if (liveHead !== actual) {
+        if (fields.verification_evidence) saveReceipt(fields);
+        if (!pushed) {
           requireFact(await runRepairGates(actual), 'repair publication gates failed');
           authority({ mutation: true });
           saveReceipt({ push_started: true });
@@ -1255,7 +1421,7 @@ async function main(argv, pending = {}) {
           authority({ remoteHead: actual });
         }
         if (!receipt.pushed) saveReceipt({ pushed: true });
-        settleRepair(actual);
+        settleRepair(actual, fields);
       }
       console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, previous_head: initial, pushed: receipt.pushed === true, effect: selector,
         pr: subject.pr, base: branchBase, repo: subject.repo }));
@@ -1346,15 +1512,26 @@ async function main(argv, pending = {}) {
         requireFact(retired.status === 0, 'the private base fetch ref could not be retired');
       }
     }
-    const finishMerge = async () => {
-      if (!guarded) return {};
-      authority();
-      const actual = head();
-      proveResult(actual);
-      saveReceipt({ result: actual, tree: git(['show', '-s', '--format=%T', actual]).out });
-      if (prePr) controller.recordPublishRepair(owner || scope, selector, subjectForPublish,
-        { disposition: 'applied', head: actual, base: expectedBase });
-      return { head: actual, effect: selector };
+    const finishMerge = (before, pinned, report) => {
+      const record = fields => {
+        if (!guarded) return report({});
+        const actual = head();
+        saveReceipt({ result: actual, tree: treeOf(actual), ...fields });
+        if (prePr) controller.recordPublishRepair(owner || scope, selector, subjectForPublish,
+          { disposition: 'applied', head: actual, base: expectedBase, ...fields });
+        return report({ head: actual, effect: selector });
+      };
+      if (guarded) {
+        authority();
+        proveResult(head());
+      }
+      const due = verificationDue(before, head(), pinned);
+      if (!due.run) return record(due.fields);
+      const published = guarded ? null : originHead();
+      return { run: due.run, confirm() {
+        confirmVerified(due.run.head, pinned, published);
+        record(verified.fields);
+      } };
     };
     if (resolvePending) {
       const mergeHead = path.resolve(worktree, git(['rev-parse', '--git-path', 'MERGE_HEAD']).out);
@@ -1373,9 +1550,9 @@ async function main(argv, pending = {}) {
       requireFact(!git(['diff', '--name-only', '-z', '--diff-filter=U']).raw && !git(['diff', '--name-only', '-z']).raw,
         'conflict resolution is incomplete');
       await mutate(['commit', '--no-edit'], 'commit');
-      const result = await finishMerge();
-      console.log(JSON.stringify({ ticket, result: 'resolved scoped conflicts', ...result }));
-      return;
+      return finishMerge(initial, expectedBase, result => {
+        console.log(JSON.stringify({ ticket, result: 'resolved scoped conflicts', ...result }));
+      });
     }
     // @invariant: A failed status probe cannot establish tracked cleanliness.
     let dirtyCheck;
@@ -1514,14 +1691,14 @@ async function main(argv, pending = {}) {
       ...(guarded && requiresSignature() ? ['--no-ff'] : []), exact ? preMergeBase : baseRef], 'merge', true);
     if (merge.status === 0) {
       const msg = /Already up to date/i.test(merge.out) ? 'already up to date' : 'merged cleanly';
-      const repaired = await finishMerge();
-      const carry = prePr ? null : carryVerdict();
-      if (asJson) console.log(JSON.stringify({ ticket, base: baseRef, requested_base: base, result: msg, taken_from_base: [], unresolved: [], contested: [], ...repaired, carry }, null, 2));
-      else {
-        console.log(`base-merge: ${ticket} — ${msg} with ${baseRef}`);
-        if (carry) console.log(carryLine(carry));
-      }
-      return;
+      return finishMerge(preMergeHead, preMergeBase, repaired => {
+        const carry = prePr ? null : carryVerdict();
+        if (asJson) console.log(JSON.stringify({ ticket, base: baseRef, requested_base: base, result: msg, taken_from_base: [], unresolved: [], contested: [], ...repaired, carry }, null, 2));
+        else {
+          console.log(`base-merge: ${ticket} — ${msg} with ${baseRef}`);
+          if (carry) console.log(carryLine(carry));
+        }
+      });
     }
 
     function nulPaths(result) {
@@ -1567,13 +1744,13 @@ async function main(argv, pending = {}) {
       try { clean = statusIgnoringScratch(worktree, { untracked: 'no' }); }
       catch { fail(`merge commit ${actual} exists but tracked cleanliness failed; refused`); }
       if (!clean.ok || clean.entries.length) fail(`merge commit ${actual} exists but tracked changes remain; refused`);
-      const repaired = await finishMerge();
-      const carry = prePr ? null : carryVerdict();
-      const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved without content changes',
-        taken_from_base: [], unresolved: [], contested: [], ...repaired, carry };
-      if (asJson) console.log(JSON.stringify(payload, null, 2));
-      else console.log(`base-merge: ${ticket} — ${payload.result} with ${baseRef}`);
-      return;
+      return finishMerge(preMergeHead, preMergeBase, repaired => {
+        const carry = prePr ? null : carryVerdict();
+        const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved without content changes',
+          taken_from_base: [], unresolved: [], contested: [], ...repaired, carry };
+        if (asJson) console.log(JSON.stringify(payload, null, 2));
+        else console.log(`base-merge: ${ticket} — ${payload.result} with ${baseRef}`);
+      });
     }
 
     const taken = [];
@@ -1619,25 +1796,40 @@ async function main(argv, pending = {}) {
     }
 
     await mutate(['commit', '--no-edit'], 'commit');
-    const repaired = await finishMerge();
-    const carry = prePr ? null : carryVerdict();
-    const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved mechanically', taken_from_base: taken, unresolved: [], contested: [], ...repaired, carry };
-    if (asJson) console.log(JSON.stringify(payload, null, 2));
-    else {
-      console.log(`base-merge: ${ticket} — merged ${baseRef}; ${taken.length} undeclared path(s) taken from the base:`);
-      for (const p of taken) console.log(`  - ${p}`);
-      console.log('Push without --force. The PR diff now narrows to this ticket\'s own work.');
-      if (carry) console.log(carryLine(carry));
-    }
-
+    return finishMerge(preMergeHead, preMergeBase, repaired => {
+      const carry = prePr ? null : carryVerdict();
+      const payload = { ticket, base: baseRef, requested_base: base, result: 'resolved mechanically', taken_from_base: taken, unresolved: [], contested: [], ...repaired, carry };
+      if (asJson) console.log(JSON.stringify(payload, null, 2));
+      else {
+        console.log(`base-merge: ${ticket} — merged ${baseRef}; ${taken.length} undeclared path(s) taken from the base:`);
+        for (const p of taken) console.log(`  - ${p}`);
+        console.log('Push without --force. The PR diff now narrows to this ticket\'s own work.');
+        if (carry) console.log(carryLine(carry));
+      }
+    });
   }
-  if (!governed) return mergeWork();
-  return gitLifetime(repo, selector || `legacy-repair-${ticket}`, protectedRepair);
+
+  const operation = selector || `legacy-repair-${ticket}`;
+  const outcome = governed ? await gitLifetime(repo, operation, protectedRepair) : await mergeWork();
+  if (!outcome?.run) return outcome;
+  // @invariant: plan commands run here, with the shared Git lock released.
+  try {
+    verified = { head: outcome.run.head,
+      fields: verifyMergedCommit({ ...outcome.run, ticket, row: t, worktree, declared }) };
+  } catch (error) {
+    if (!outcome.optional) throw error;
+    console.error(`base-merge: ${error.message}`);
+    verified = { head: outcome.run.head, fields: {} };
+  }
+  const resume = outcome.confirm || protectedRepair;
+  const finished = governed ? await relock(repo, operation, resume) : await resume();
+  requireFact(!finished?.run, 'the merged commit changed during verification; nothing was recorded or pushed');
+  return finished;
 }
 
 module.exports = Object.freeze({ dutyContext, gitEnvironment, gitArgs, gitLifetime, gitProbe, includesBase,
   isolatedFetch, livePull, refAuthority, remoteOid, requireFact, ticketPulls, ghProbe, settleUnpublishedRepair,
-  settleIdleRepair, claimRepairDuty });
+  settleIdleRepair, claimRepairDuty, passingEvidence, verificationPlan, verificationStateRoot });
 
 async function cli(argv) {
   const pending = {};
