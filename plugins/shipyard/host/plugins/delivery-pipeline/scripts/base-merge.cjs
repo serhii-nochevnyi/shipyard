@@ -942,6 +942,8 @@ async function main(argv, pending = {}) {
   };
   const present = name => fs.existsSync(path.resolve(worktree, git(['rev-parse', '--git-path', name]).out));
   const dirty = () => git(['status', '--porcelain=v1', '-z', '--untracked-files=no']).raw;
+  const reservedConflict = () => present('MERGE_HEAD')
+    && fs.readFileSync(path.resolve(worktree, git(['rev-parse', '--git-path', 'MERGE_HEAD']).out), 'utf8') === expectedBase + '\n';
   let keptAutoMerge = false;
   const clean = () => {
     requireFact(!dirty(), 'tracked repair worktree is dirty');
@@ -1286,6 +1288,22 @@ async function main(argv, pending = {}) {
     return digest(rows.sort((a, b) => a[0].localeCompare(b[0])));
   }
 
+  // @invariant: A refused resolution is not staged, so the conflict keeps its index stages.
+  function requireResolved(owned) {
+    const check = git(['diff', '--no-color', '--check', 'HEAD', '--', ...owned], { tolerate: true });
+    requireFact(check.status === 0 || check.status === 2, `the conflict resolution cannot be checked: ${check.err}`);
+    const marked = [...new Set(check.out.split('\n').map(line => /^(.*):\d+: leftover conflict marker$/.exec(line)?.[1])
+      .filter(Boolean))];
+    requireFact(!marked.length, `conflict markers remain, so nothing was staged: ${marked.join(', ')}`);
+    const unmerged = git(['diff', '--name-only', '-z', '--diff-filter=U']).raw.split('\0').filter(Boolean);
+    if (!unmerged.length) return;
+    // @security: A conflict without markers that still reads as the merge left it was resolved by nobody.
+    const edited = git(['diff', '--no-renames', '--name-only', '-z', 'AUTO_MERGE', '--', ...unmerged], { tolerate: true });
+    const untouched = unmerged.filter(name => edited.status !== 0 || !edited.raw.split('\0').includes(name));
+    requireFact(!untouched.length, `conflicts are still unresolved, so nothing was staged: ${untouched.join(', ')}; `
+      + 'edit the file, or settle it with `git add` or `git rm`');
+  }
+
   function proveResult(result) {
     clean();
     requireFact(result && oid(tracking) === expectedBase && ancestor(initial, result) && ancestor(expectedBase, result),
@@ -1373,6 +1391,10 @@ async function main(argv, pending = {}) {
       const writable = writableRepair();
       await retireStaleAutoMerge(run, () => authority({ remoteHead: liveHead }), writable);
       const released = claim.settlement?.disposition === 'not_applied';
+      if (opts.stage === 'reconcile' && !owner && !released && actual === initial && receipt.conflicts?.length && reservedConflict()) {
+        console.log(JSON.stringify({ ticket, stage: opts.stage, head: actual, disposition: 'resolution_pending', effect: selector }));
+        return;
+      }
       if (opts.stage === 'reconcile' && actual === initial && (released
           || !receipt?.result && (!receipt || oid(tracking) !== expectedBase || !ancestor(expectedBase, initial)))) {
         clean();
@@ -1534,9 +1556,7 @@ async function main(argv, pending = {}) {
       } };
     };
     if (resolvePending) {
-      const mergeHead = path.resolve(worktree, git(['rev-parse', '--git-path', 'MERGE_HEAD']).out);
-      requireFact(oid(tracking) === expectedBase && fs.readFileSync(mergeHead, 'utf8') === expectedBase + '\n',
-        'worktree does not hold the reserved conflict');
+      requireFact(oid(tracking) === expectedBase && reservedConflict(), 'worktree does not hold the reserved conflict');
       const owned = receipt.conflicts;
       requireFact(receipt.conflict_index === conflictEvidence(owned), 'the reserved non-conflict index changed');
       const changed = git(['diff', '--name-only', '-z']).raw.split('\0').filter(Boolean);
@@ -1545,7 +1565,9 @@ async function main(argv, pending = {}) {
       const staged = git(['diff', '--cached', '--name-only', '-z']).raw.split('\0').filter(Boolean);
       const scope = git(['diff', '--name-only', '-z', initial, expectedBase]).raw.split('\0').filter(Boolean);
       requireFact(staged.every(name => owned.includes(name) || scope.includes(name)), 'conflict resolution staging escaped its scope');
-      await mutate(['add', '--', ...owned], 'resolve');
+      requireResolved(owned);
+      const addable = owned.filter(name => fs.existsSync(path.join(worktree, name)) || git(['ls-files', '--', name]).raw);
+      if (addable.length) await mutate(['add', '--', ...addable], 'resolve');
       git(['diff', '--cached', '--check']);
       requireFact(!git(['diff', '--name-only', '-z', '--diff-filter=U']).raw && !git(['diff', '--name-only', '-z']).raw,
         'conflict resolution is incomplete');
@@ -1625,6 +1647,18 @@ async function main(argv, pending = {}) {
       ? `The architecture verdict CARRIED onto ${c.to.slice(0, 7)} (${c.carry}). `
         + 'CI still re-runs — a green is measured against a base.'
       : `No verdict carried — ${c.reason}. Architecture review: ${c.architecture}.`);
+
+    function conflictAdvice(recorded) {
+      const action = `\`sentinel.cjs act ${ticket} --action base-merge --graph ${graph}\``;
+      if (owner) return 'resolve them on their merits, then `git add` and commit the merge.';
+      if (!guarded) return 'resolve them on their merits. This run recorded no conflict: to have the resolution verified, '
+        + `run \`git merge --abort\` and use ${action}.`;
+      if (!recorded) return 'resolve them on their merits. This run recorded no conflict, so no repair run continues the resolution.';
+      if (prePr) return 'resolve them on their merits, `git add` and commit the merge. '
+        + 'An uncommitted resolution is not continued before publication.';
+      return 'resolve them on their merits and `git add` them, then commit the merge or leave it uncommitted, '
+        + `and run ${action} again. The plan verification runs before anything is pushed.`;
+    }
 
     function parentLanding() {
       if (owner) {
@@ -1771,18 +1805,19 @@ async function main(argv, pending = {}) {
     }
 
     if (real.length) {
-      if (guarded) {
-        const conflicts = real.filter(owns);
-        if (conflicts.length === real.length) saveReceipt({ conflicts, conflict_index: conflictEvidence(conflicts) });
-      }
+      const recorded = guarded && real.every(owns);
+      if (recorded) saveReceipt({ conflicts: real, conflict_index: conflictEvidence(real) });
       const payload = { ticket, base: baseRef, requested_base: base, result: 'conflicts remain', taken_from_base: taken, unresolved: real, contested, carry: null };
-      if (asJson) console.log(JSON.stringify(payload, null, 2));
-      else {
+      const advice = conflictAdvice(recorded);
+      if (asJson) {
+        console.log(JSON.stringify(payload, null, 2));
+        if (!owner) console.error(`base-merge: ${ticket} — conflicts remain in ${real.join(', ')}: ${advice}`);
+      } else {
         console.error(`base-merge: ${ticket} — ${taken.length} path(s) taken from ${baseRef}, ${real.length} REAL conflict(s) left:`);
         for (const p of real) console.error(`  - ${p}`);
         console.error('');
         console.error('These are files the ticket declares, so its side is not a stale snapshot —');
-        console.error('resolve them on their merits, then `git add` and commit the merge.');
+        console.error(advice);
         console.error('The merge is deliberately left in progress; nothing was committed.');
         if (contested.length) {
           console.error('');

@@ -1055,7 +1055,7 @@ process.exit(result.status ?? 1);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.b), f.seed);
 });
 
-function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond = false, checked = false } = {}) {
+function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond = false, checked = false, conflict = false } = {}) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-real-publication-')));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project'), worktree = path.join(temp, 'ticket'), origin = path.join(temp, 'origin.git');
@@ -1115,7 +1115,8 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond =
   const initial = git(worktree, 'rev-parse', 'HEAD');
   git(root, 'switch', '-qc', base);
   write(path.join(root, 'parent.js'), 'module.exports = 3;\n');
-  git(root, 'add', 'parent.js');
+  if (conflict) write(path.join(root, 'owned.js'), 'module.exports = 5;\n');
+  git(root, 'add', 'parent.js', ...(conflict ? ['owned.js'] : []));
   git(root, 'commit', '-qm', 'parent squash');
   const baseOid = git(root, 'rev-parse', 'HEAD');
   git(root, 'push', origin, base, ...(diamond ? [parentBranch, alias] : []));
@@ -2529,4 +2530,97 @@ test('verification: an unowned pre-publication merge pushes only after the comma
   assert.equal(result.merged_tree, f.git(f.worktree, 'rev-parse', actual + '^{tree}'));
   assert.deepEqual(f.check.runs().at(-1), { head: actual, locked: false });
   assert.deepEqual(effects(), ['merge', 'push', 'create']);
+});
+
+const repairText = (f, json, env = {}, ticket = f.id, checkout = f.a, base = f.refs.a, extra = []) =>
+  require('node:child_process').spawnSync(process.execPath, [script, ticket, '--worktree', checkout, '--base', base,
+    '--graph', f.graph, '--stage', 'merge', ...extra, ...(json ? ['--json'] : [])],
+  { cwd: checkout, env: { ...f.env, ...env }, encoding: 'utf8', timeout: 60000 });
+
+for (const json of [true, false]) test(`conflict message: a repair merge names the route that continues it, ${
+  json ? 'beside its JSON' : 'in its text'}`, t => {
+  const f = linkedRepair(t);
+  f.advance(f.refs.a, 'owned.txt');
+  const refused = repairText(f, json);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /`git add` them, then commit the merge or leave it uncommitted, and run `sentinel\.cjs act T-55-01 --action base-merge --graph [^`]+` again\. The plan verification runs before anything is pushed\./);
+});
+
+for (const json of [true, false]) test(`conflict message: a coordinator-bound repair ${
+  json ? 'adds nothing beside its JSON' : 'keeps its text'} and still refuses an uncommitted resolution`, t => {
+  const f = linkedRepair(t, { hosted: true, ownedB: true });
+  const duty = memberDuty(f);
+  memberBase(f);
+  f.advance(f.refs.b, 'owned.txt');
+  const flags = ['--duty', duty.selector];
+  const refused = repairText(f, json, duty.env, f.idB, f.b, f.refs.b, flags);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.doesNotMatch(refused.stderr, /sentinel\.cjs|uncommitted|recorded no conflict/);
+  if (json) assert.equal(refused.stderr, '');
+  else assert.match(refused.stderr, /resolve them on their merits, then `git add` and commit the merge\./);
+  fs.writeFileSync(path.join(f.b, 'owned.txt'), 'resolved\n');
+  const reconciled = f.run(f.idB, f.b, f.refs.b, flags, duty.env, 'reconcile');
+  assert.notEqual(reconciled.status, 0, reconciled.stdout);
+  assert.match(reconciled.stderr, /tracked repair worktree is dirty/);
+  assert.equal(f.git(f.b, 'rev-parse', 'HEAD'), f.initialB);
+});
+
+test('conflict message: the form without a stage records no conflict and names the verified route', t => {
+  const f = formFixture(t);
+  f.git('switch', '-q', 'epic/49-policy');
+  f.commit('owned.txt', 'base\n');
+  f.git('push', '-q', 'origin', 'epic/49-policy');
+  f.git('switch', '-q', 'ticket/T-49-02');
+  const refused = f.run();
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.match(refused.stderr, /This run recorded no conflict: to have the resolution verified, run `git merge --abort` and use `sentinel\.cjs act T-49-02 --action base-merge --graph [^`]+`\./);
+  assert.doesNotMatch(refused.stderr, /uncommitted/);
+});
+
+test('conflict message: a pre-publication merge asks for a commit and does not continue an uncommitted resolution', t => {
+  const f = prePrDispatchFixture(t, { legacy: true, conflict: true });
+  const call = invocation => require('node:child_process').spawnSync(process.execPath, invocation.args, invocation.options);
+  const refused = call(f.publish());
+  assert.notEqual(refused.status, 0, refused.stdout);
+  assert.match(refused.stderr, /`git add` and commit the merge\. An uncommitted resolution is not continued before publication\./);
+  assert.doesNotMatch(refused.stderr, /sentinel\.cjs|leave it uncommitted/);
+  const head = f.git(f.worktree, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(f.worktree, 'owned.js'), 'module.exports = 6;\n');
+  const again = call(f.reconcile());
+  assert.notEqual(again.status, 0, again.stdout);
+  assert.match(again.stderr, /tracked repair worktree is dirty/);
+  assert.equal(f.git(f.worktree, 'rev-parse', 'HEAD'), head);
+  assert.equal(fs.readFileSync(f.effects, 'utf8'), '');
+});
+
+test('resume: an untouched or marked conflict and an edit outside it are refused before anything is staged', t => {
+  const v = verifying(t);
+  v.f.advance(v.f.refs.a, 'owned.txt');
+  assert.equal(v.step('merge').status, 1);
+  const stages = () => v.f.git(v.f.a, 'ls-files', '--stage');
+  const resolve = (file, value) => fs.writeFileSync(path.join(v.f.a, file), value);
+  const before = stages();
+  const refused = pattern => {
+    const done = v.step('merge');
+    assert.notEqual(done.status, 0, done.stdout);
+    assert.match(done.stderr, pattern);
+    assert.equal(stages(), before);
+    assert.ok(mergePending(v.f, v.f.a));
+    assert.equal(v.remoteHead(), v.f.initial);
+  };
+  refused(/conflict markers remain, so nothing was staged: owned\.txt/);
+  resolve('owned.txt', 'resolved\n>>>>>>> leftover\n');
+  refused(/conflict markers remain, so nothing was staged: owned\.txt/);
+  resolve('owned.txt', 'resolved\n');
+  const incoming = fs.readFileSync(path.join(v.f.a, 'base-a.txt'), 'utf8');
+  resolve('base-a.txt', 'edited beside the conflict\n');
+  refused(/edits paths outside the authorized conflict/);
+  resolve('base-a.txt', incoming);
+  assert.deepEqual(v.check.runs(), []);
+  assert.equal(passed(v.step('reconcile')).disposition, 'resolution_pending');
+  assert.equal(stages(), before);
+  passed(v.step('merge'));
+  passed(v.step('publish'));
+  assert.equal(v.remoteHead(), v.headOf());
+  assert.equal(v.check.runs().length, 1);
 });

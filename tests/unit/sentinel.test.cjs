@@ -3196,6 +3196,309 @@ process.exit(result.status ?? 1);
   assert.strictEqual(gitIn(origin, ['merge-base', f.branch, base]), base);
 });
 
+suite('base-merge action — a resolved conflict is verified before it is pushed');
+
+function resolutionProject({ removedByBase = false } = {}) {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-resolution-')));
+  roots.push(temp);
+  const root = path.join(temp, 'project'), origin = path.join(temp, 'origin.git');
+  const worktree = path.join(temp, 'ticket'), bin = path.join(temp, 'bin');
+  const id = 'T-01-01', branch = 'ticket/T-01-01-x', base = 'epic/01-x', slug = 'acme/demo';
+  const url = `https://github.com/${slug}.git`, plan = '.planning/phases/01-x/01-01-PLAN.md';
+  const graph = path.join(root, '.planning', 'graph');
+  const gitBin = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const git = (cwd, ...args) => execFileSync(gitBin, ['-C', cwd, ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  fs.mkdirSync(root);
+  fs.mkdirSync(bin);
+  git(temp, 'init', '--bare', '-q', origin);
+  git(root, 'init', '-qb', 'main');
+  for (const [key, value] of [['user.name', 'Resolution Test'], ['user.email', 'resolution@example.test'],
+    ['commit.gpgsign', 'false']]) git(root, 'config', key, value);
+  writeIn(root, 'owned.txt', 'seed\n');
+  writeIn(root, 'outside.txt', 'seed\n');
+  git(root, 'add', '.');
+  git(root, 'commit', '-qm', 'seed');
+  const seed = git(root, 'rev-parse', 'HEAD');
+  git(root, 'branch', base);
+  git(root, 'worktree', 'add', '-qb', branch, worktree);
+  writeIn(worktree, 'owned.txt', 'ticket\n');
+  git(worktree, 'commit', '-qam', 'ticket change');
+  const initial = git(worktree, 'rev-parse', 'HEAD');
+  git(root, 'switch', '-q', base);
+  if (removedByBase) git(root, 'rm', '-q', 'owned.txt');
+  else {
+    writeIn(root, 'owned.txt', 'base\n');
+    git(root, 'add', 'owned.txt');
+  }
+  git(root, 'commit', '-qm', 'base change');
+  const tip = git(root, 'rev-parse', 'HEAD');
+  git(root, 'switch', '-q', 'main');
+  git(root, 'remote', 'add', 'origin', origin);
+  git(root, 'push', '-q', 'origin', base, branch);
+  git(root, 'update-ref', `refs/remotes/origin/${base}`, seed);
+  git(root, 'config', 'remote.origin.url', url);
+  fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '.planning/\n');
+
+  const log = path.join(temp, 'verify.log'), failing = path.join(temp, 'verify-fail'), check = path.join(temp, 'check.cjs');
+  fs.writeFileSync(check, `const fs = require('fs');
+const head = require('child_process').execFileSync(${JSON.stringify(gitBin)}, ['rev-parse', 'HEAD'], { encoding: 'utf8' });
+fs.appendFileSync(${JSON.stringify(log)}, head);
+if (fs.existsSync(${JSON.stringify(failing)})) {
+  console.error('verification broke');
+  process.exit(1);
+}
+`);
+  writeIn(root, plan, `## Verification commands\n\n- \`node ${check}\`\n`);
+  writeIn(root, '.planning/config.json', JSON.stringify({ delivery_pipeline: {
+    verification_commands: { default: [{ argv: ['node', check], profile: 'host' }] } } }));
+  writeIn(root, '.planning/graph/tickets.json', JSON.stringify({ tickets: {
+    [id]: { phase: 1, files: ['owned.txt'], branch, epic: base, plan } }, epics: {} }));
+  writeIn(root, '.planning/graph/delivery-state.json', JSON.stringify({ [id]: { status: 'pr-open', pr: 9, branch,
+    repo: slug, base, pr_base: base, epic: base, head_sha: initial, draft: false, checks: checks(),
+    pr_binding: { ticket: id, number: 9, branch, repo: slug } } }));
+
+  const preload = path.join(temp, 'home.cjs');
+  fs.writeFileSync(preload, `const os = require('os');
+os.userInfo = () => ({ homedir: ${JSON.stringify(temp)} });
+os.homedir = () => ${JSON.stringify(temp)};
+`);
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    ls-remote|fetch|push) exec "${gitBin}" -c "url.${origin}.insteadOf=${url}" "$@" ;;
+  esac
+done
+exec "${gitBin}" "$@"
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}
+const at = ref => require('child_process').execFileSync(${JSON.stringify(gitBin)},
+  ['-C', ${JSON.stringify(origin)}, 'rev-parse', 'refs/heads/' + ref], { encoding: 'utf8' }).trim();
+const branch = ${JSON.stringify(branch)}, base = ${JSON.stringify(base)}, slug = ${JSON.stringify(slug)};
+const pr = { number: 9, state: 'open', draft: false, title: '${id}: resolution', body: 'Ticket: ${id}',
+  html_url: 'https://github.com/' + slug + '/pull/9', head: { ref: branch, sha: at(branch), repo: { full_name: slug } },
+  base: { ref: base, sha: at(base), repo: { full_name: slug } } };
+const args = process.argv.slice(2);
+const endpoint = (args.find(arg => arg.startsWith('repos/')) || '').split('?')[0];
+const answer = value => console.log(JSON.stringify(value));
+if (args[0] === 'pr' && args[1] === 'view') {
+  answer({ number: 9, state: 'OPEN', headRefName: branch, headRefOid: pr.head.sha, baseRefName: base,
+    baseRefOid: pr.base.sha, isCrossRepository: false, mergeStateStatus: 'DIRTY', reviewDecision: null,
+    commits: [], files: [] });
+} else if (args[1] === 'graphql') {
+  answer({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+} else if (endpoint === 'repos/' + slug + '/pulls') answer(args.includes('--slurp') ? [[pr]] : [pr]);
+else if (endpoint === 'repos/' + slug + '/pulls/9') answer(pr);
+else if (endpoint === 'repos/' + slug + '/pulls/9/reviews') answer([]);
+else { console.error('resolution gh: unhandled call: ' + args.join(' ')); process.exit(1); }
+`, { mode: 0o755 });
+
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SHIPYARD_')));
+  Object.assign(env, { PATH: bin + path.delimiter + process.env.PATH, NODE_OPTIONS: '--require=' + preload });
+  const lines = file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n') : [];
+  const act = (action = 'base-merge') => spawnSync(process.execPath,
+    [SENTINEL, 'act', id, '--action', action, '--graph', graph], { cwd: root, env, encoding: 'utf8', timeout: 300000 });
+  const head = () => git(worktree, 'rev-parse', 'HEAD');
+  const remoteHead = () => git(origin, 'rev-parse', `refs/heads/${branch}`);
+  const pending = () => fs.existsSync(git(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'MERGE_HEAD'));
+  const stages = () => git(worktree, 'ls-files', '--stage');
+  const claims = () => {
+    const { createRepositoryEffectStore } = require(path.join(path.dirname(SENTINEL), 'run-store.cjs'));
+    const original = os.userInfo;
+    try {
+      os.userInfo = () => ({ homedir: temp });
+      return Object.values(createRepositoryEffectStore().read().intents)
+        .filter(entry => entry.operation.action === 'base-repair');
+    } finally { os.userInfo = original; }
+  };
+  const conflict = () => {
+    const refused = act();
+    assert.notStrictEqual(refused.status, 0, refused.stdout);
+    assert.ok(pending(), refused.stderr);
+    assert.notStrictEqual(git(worktree, 'ls-files', '--unmerged'), '');
+    return refused;
+  };
+  const untouched = (refused, before) => {
+    assert.notStrictEqual(refused.status, 0, refused.stdout);
+    assert.strictEqual(stages(), before, refused.stderr);
+    assert.ok(pending(), refused.stderr);
+    assert.strictEqual(remoteHead(), initial);
+    assert.deepStrictEqual(lines(log), []);
+  };
+  return { root, origin, worktree, git, id, base, initial, tip, act, conflict, untouched, head, remoteHead, pending, stages,
+    claims, runs: () => lines(log),
+    journal: () => lines(path.join(graph, 'delivery-log.jsonl')).map(line => JSON.parse(line))
+      .filter(row => row.event === 'base_merge'),
+    fail: value => value ? fs.writeFileSync(failing, '') : fs.rmSync(failing, { force: true }),
+    write: (relative, value) => writeIn(worktree, relative, value) };
+}
+
+const settledAsApplied = (f, result) => {
+  const [claim, ...others] = f.claims();
+  assert.deepStrictEqual(others, []);
+  assert.deepStrictEqual([claim.status, claim.settlement?.disposition], ['settled', 'applied']);
+  const { verification_evidence: evidence } = claim.settlement.evidence;
+  assert.match(evidence, /^[0-9a-f]{64}$/);
+  assert.deepStrictEqual(f.journal().map(row => [row.head, row.verification_evidence, row.merged_tree]),
+    [[result, evidence, f.git(f.worktree, 'rev-parse', `${result}^{tree}`)]]);
+};
+
+const commitResolution = f => f.git(f.worktree, 'commit', '-q', '--no-edit');
+const RESOLUTIONS = {
+  unstaged: f => f.write('owned.txt', 'resolved\n'),
+  staged: f => {
+    f.write('owned.txt', 'resolved\n');
+    f.git(f.worktree, 'add', 'owned.txt');
+  },
+  committed: f => {
+    f.write('owned.txt', 'resolved\n');
+    f.git(f.worktree, 'add', 'owned.txt');
+    commitResolution(f);
+  },
+};
+const REMOVALS = {
+  unstaged: f => fs.rmSync(path.join(f.worktree, 'owned.txt')),
+  staged: f => f.git(f.worktree, 'rm', '-q', 'owned.txt'),
+  committed: f => {
+    f.git(f.worktree, 'rm', '-q', 'owned.txt');
+    commitResolution(f);
+  },
+};
+
+function continuesResolution(resolve) {
+  const f = resolutionProject();
+  f.conflict();
+  resolve(f);
+  const done = f.act();
+  assert.strictEqual(done.status, 0, done.stderr);
+  const result = JSON.parse(done.stdout);
+  assert.strictEqual(result.pushed, true, done.stdout);
+  assert.strictEqual(f.remoteHead(), result.head);
+  assert.strictEqual(f.git(f.worktree, 'show', '-s', '--format=%P', result.head), `${f.initial} ${f.tip}`);
+  assert.deepStrictEqual(f.runs(), [result.head]);
+  settledAsApplied(f, result.head);
+}
+
+for (const [form, resolve] of Object.entries(REMOVALS)) {
+  test(`removal of the conflicted file (${form}) is verified, pushed and settles the claim`,
+    () => continuesResolution(resolve));
+}
+
+for (const [form, resolve] of Object.entries(RESOLUTIONS)) {
+  test(`${form} resolution is verified on the merged commit, pushed and settles the claim`,
+    () => continuesResolution(resolve));
+
+  test(`${form} resolution with a failing plan command stays local and is pushed only after it passes`, () => {
+    const f = resolutionProject();
+    f.conflict();
+    resolve(f);
+    f.fail(true);
+    const refused = f.act();
+    assert.notStrictEqual(refused.status, 0, refused.stdout);
+    assert.match(refused.stderr, /check\.cjs: failed/);
+    assert.match(refused.stderr, /verification broke/);
+    const local = f.head();
+    assert.notStrictEqual(local, f.initial);
+    assert.strictEqual(f.remoteHead(), f.initial);
+    assert.deepStrictEqual(f.runs(), [local]);
+    assert.deepStrictEqual(f.journal(), []);
+    assert.deepStrictEqual(f.claims().map(claim => claim.status), ['linked']);
+    f.fail(false);
+    const done = f.act();
+    assert.strictEqual(done.status, 0, done.stderr);
+    assert.strictEqual(f.remoteHead(), local);
+    assert.deepStrictEqual(f.runs(), [local, local]);
+    settledAsApplied(f, local);
+  });
+}
+
+test('the reconcile action only reports a pending resolution', () => {
+  const f = resolutionProject();
+  f.conflict();
+  f.write('owned.txt', 'resolved\n');
+  const before = f.stages();
+  const reported = f.act('reconcile');
+  assert.strictEqual(reported.status, 0, reported.stderr);
+  assert.strictEqual(JSON.parse(reported.stdout).disposition, 'resolution_pending', reported.stdout);
+  assert.strictEqual(f.stages(), before);
+  assert.strictEqual(f.head(), f.initial);
+  assert.strictEqual(f.remoteHead(), f.initial);
+  assert.ok(f.pending());
+  assert.deepStrictEqual(f.runs(), []);
+});
+
+test('an untouched conflict keeps its index stages', () => {
+  const f = resolutionProject();
+  f.conflict();
+  const before = f.stages();
+  const refused = f.act();
+  f.untouched(refused, before);
+  assert.match(refused.stderr, /conflict markers remain.*owned\.txt/s);
+});
+
+test('a conflict that left no marker is not taken as resolved until a person says so', () => {
+  const f = resolutionProject({ removedByBase: true });
+  f.conflict();
+  const before = f.stages();
+  const refused = f.act();
+  f.untouched(refused, before);
+  assert.match(refused.stderr, /still unresolved.*owned\.txt/s);
+  f.git(f.worktree, 'add', 'owned.txt');
+  const done = f.act();
+  assert.strictEqual(done.status, 0, done.stderr);
+  assert.strictEqual(f.remoteHead(), f.head());
+  assert.strictEqual(f.git(f.worktree, 'show', 'HEAD:owned.txt'), 'ticket');
+});
+
+test('a conflict that left no marker is resolved by removing the file', () => {
+  const f = resolutionProject({ removedByBase: true });
+  f.conflict();
+  fs.rmSync(path.join(f.worktree, 'owned.txt'));
+  const done = f.act();
+  assert.strictEqual(done.status, 0, done.stderr);
+  assert.strictEqual(f.remoteHead(), f.head());
+  assert.strictEqual(f.git(f.worktree, 'ls-tree', '--name-only', 'HEAD', 'owned.txt'), '');
+});
+
+for (const staged of [false, true]) test(`a leftover conflict marker in ${
+  staged ? 'a staged' : 'an unstaged'} resolution is refused before anything is staged`, () => {
+  const f = resolutionProject();
+  f.conflict();
+  f.write('owned.txt', 'resolved\n>>>>>>> leftover\n');
+  if (staged) f.git(f.worktree, 'add', 'owned.txt');
+  const before = f.stages();
+  const refused = f.act();
+  f.untouched(refused, before);
+  assert.match(refused.stderr, /conflict markers remain.*owned\.txt/s);
+});
+
+for (const staged of [false, true]) test(`${staged ? 'a staged' : 'an unstaged'} edit outside the conflict paths is refused`, () => {
+  const f = resolutionProject();
+  f.conflict();
+  f.write('owned.txt', 'resolved\n');
+  f.write('outside.txt', 'edited\n');
+  if (staged) f.git(f.worktree, 'add', 'owned.txt', 'outside.txt');
+  const before = f.stages();
+  const refused = f.act();
+  f.untouched(refused, before);
+  assert.match(refused.stderr, staged ? /reserved non-conflict index changed/ : /outside the authorized conflict/);
+});
+
+test('a base that moved since the conflict keeps the resolution at its unpublished ref', () => {
+  const f = resolutionProject();
+  f.conflict();
+  f.write('owned.txt', 'resolved\n');
+  const [{ intent_id: earlier }] = f.claims();
+  const later = f.git(f.root, 'commit-tree', `${f.tip}^{tree}`, '-p', f.tip, '-m', 'later base');
+  f.git(f.root, 'push', '-q', f.origin, `${later}:refs/heads/${f.base}`);
+  const again = f.act();
+  assert.notStrictEqual(again.status, 0, again.stdout);
+  assert.strictEqual(f.git(f.worktree, 'show', `refs/shipyard/unpublished/${earlier}:owned.txt`), 'resolved');
+  assert.strictEqual(f.git(f.worktree, 'rev-parse', 'MERGE_HEAD'), later);
+  assert.strictEqual(f.remoteHead(), f.initial);
+  assert.deepStrictEqual(f.claims().find(claim => claim.intent_id === earlier).settlement.disposition, 'not_applied');
+});
+
 for (const r of roots) {
   try { execFileSync('rm', ['-rf', r]); } catch { /* best effort */ }
 }
