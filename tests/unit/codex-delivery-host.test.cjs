@@ -2269,6 +2269,25 @@ test('comment policy: the Codex executor gets a remaining finding in exactly one
   } finally { clean(f); }
 });
 
+test('comment policy: an admitted Codex retry accepts a dirty worktree only on the recorded head and scoped tree', async () => {
+  const f = fixture();
+  try {
+    const files = ['src/owned.txt', 'src/code.js'];
+    declareFiles(f, files);
+    writeSources({ 'src/code.js': REFUSED_SOURCE })(f.root);
+    const { head, tree } = require(finalizerFile).scopedTree({ worktree: f.root, expectedHead: f.base, files_modified: files });
+    const admitted = comment_retry => commentExecutorRun(f, { epicAdmission: { kind: 'successor', dispatchId: 'comment-initial',
+      inspect() {}, entry: { comment_retry, plan: crypto.createHash('sha256').update(fs.readFileSync(f.plan)).digest('hex'),
+        base: { ref: 'main', oid: f.base, inherited: [] } } } });
+    const retry = { previous: 'successor-first', findings: [REFUSED_FINDING], head, tree };
+    await assert.rejects(admitted(undefined), { code: 'WORKTREE_NOT_READY', message: /already has changes/ });
+    for (const moved of [{ tree: '0'.repeat(40) }, { head: '0'.repeat(40) }])
+      await assert.rejects(admitted({ ...retry, ...moved }), { code: 'WORKTREE_NOT_READY', message: /recorded head and scoped tree/ });
+    await assert.rejects(admitted(retry), { code: 'NATIVE_ADMISSION_REQUIRED', message: /invalid native host authority/ });
+    assert.equal(f.calls.length, 0);
+  } finally { clean(f); }
+});
+
 test('comment policy: a repeated finding refuses the Codex executor and signs nothing', async () => {
   const f = fixture();
   try {
@@ -3537,6 +3556,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
   const fixerRole = ci ? 'ci-fix' : 'review-fix';
   const policyComment = mutation?.includes('policy-comment-') ? mutation.split('policy-comment-')[1] : null;
   const commentPrompts = [];
+  const admission = policyComment === 'coordinator' ? stubAdmission(f.graphDir) : null;
   const legacyRepeat = mutation === 'ci-legacy-signing-repeat';
   const legacyTakeover = mutation === 'ci-legacy-signing-takeover';
   const legacyCandidate = legacyRepeat || legacyTakeover || mutation === 'ci-legacy-signing-candidate';
@@ -4040,7 +4060,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           if (launches === 2 && policyComment !== 'interrupted')
             assert.equal(fs.readFileSync(file, 'utf8'), REFUSED_SOURCE, 'the retry keeps the fixer changes');
           fs.writeFileSync(file, policyComment === 'cleanup' ? CLEANABLE_SOURCE
-            : launches === 1 || policyComment === 'repeat' ? REFUSED_SOURCE : CLEAN_SOURCE);
+            : launches === 1 || ['repeat', 'coordinator'].includes(policyComment) ? REFUSED_SOURCE : CLEAN_SOURCE);
         }
         if (mutation === 'foreign-dirty') fs.writeFileSync(path.join(f.root, 'outside.txt'), 'foreign mutation');
         if (mutation === 'self-commit') { git(f.root, 'add', 'src/owned.txt'); git(f.root, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'unauthorized producer commit'); }
@@ -4245,8 +4265,21 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           { ...hostOptions, preflightStderr: { write() {} } });
       }
       grant?.configure(f);
-      const running = createCodexDeliveryHost(hostOptions).run(request);
+      if (admission) admission.dispatchId = 'dd-' + crypto.randomUUID();
+      const running = admission ? hostPastAdmission().createCodexDeliveryHost({ ...hostOptions, epicAdmission: admission }).run(request)
+        : createCodexDeliveryHost(hostOptions).run(request);
       return grant ? running.then((result) => { grant.finished(result); return result; }) : running;
+    };
+    const assertCoordinatorComment = async again => {
+      assert.equal((await run()).status, 'verification_failed');
+      const [finding] = admission.settled;
+      assert.deepEqual([finding.findings, finding.head], [[REFUSED_FINDING], f.base]);
+      assert.equal(launches, 1);
+      admission.entry.comment_retry = { previous: 'duty-first', ...finding };
+      assert.equal((await again()).status, 'verification_failed');
+      assert.deepEqual([launches, pushes, admission.settled.length], [2, 0, 2]);
+      assertCommentBlock(commentPrompts[1], [REFUSED_FINDING]);
+      assert.equal(git(f.root, 'rev-parse', 'HEAD'), f.base);
     };
     if (ci) {
       const readLineage = () => {
@@ -4263,6 +4296,10 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
         const { scope: _scope, graph_dir: _graph, ...request } = built;
         return request;
       };
+      if (admission) {
+        await assertCoordinatorComment(() => run(buildCurrentCiRequest()));
+        return;
+      }
       if (policyComment) {
         const attempts = () => readLineage().ledger.attempts;
         if (policyComment === 'tree-edited') {
@@ -5402,6 +5439,10 @@ exec gpg "$@"
         if (['ci-cross-job', 'ci-cross-check', 'ci-injected-log', 'ci-injected-digest', 'ci-duplicate-name', 'ci-superseded'].includes(mutation))
           assert.deepEqual(ciLogReads, []);
       }
+      return;
+    }
+    if (admission) {
+      await assertCoordinatorComment(run);
       return;
     }
     if (policyComment) {
@@ -7851,9 +7892,30 @@ for (const mutation of ['ci-source', 'ci-source-replaced-head', 'ci-repeat', 'ci
 
 for (const mutation of ['policy-comment-cleanup', 'policy-comment-retry', 'policy-comment-repeat', 'policy-comment-tree-edited',
   'ci-policy-comment-retry', 'ci-policy-comment-repeat', 'ci-policy-comment-interrupted', 'ci-policy-comment-budget',
-  'ci-policy-comment-tree-edited']) {
+  'ci-policy-comment-tree-edited', 'policy-comment-coordinator', 'ci-policy-comment-coordinator']) {
   test('comment policy: native fixer ' + mutation, () =>
     withGraphDirEnv(undefined, () => originalFixerFixture('source', mutation)));
+}
+
+function stubAdmission(graphDir) {
+  const settled = [];
+  return { kind: 'duty', settled, entry: {}, env: {}, graphDir, receiptDirectory: () => path.join(graphDir, 'receipts'),
+    inspect() {}, beginCiPreflight() {}, fence() {}, liveRepair() {},
+    completeWithFinding(finding) { settled.push(finding); return settled.length === 1; } };
+}
+
+// @contract: a fresh host instance whose admission gate accepts a stub authority; the cached modules are restored.
+function hostPastAdmission() {
+  const boundaryFile = require.resolve('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
+  const hostFile = require.resolve('../../plugins/delivery-pipeline/scripts/codex-delivery-host.cjs');
+  const boundary = require(boundaryFile), cached = require.cache[hostFile];
+  require.cache[boundaryFile].exports = { ...boundary, withEpicAdmission: (_authority, launch) => launch() };
+  delete require.cache[hostFile];
+  try { return require(hostFile); }
+  finally {
+    require.cache[boundaryFile].exports = boundary;
+    require.cache[hostFile] = cached;
+  }
 }
 
 for (const mutation of ['ci-lease-recovery-no-source', 'ci-lease-recovery-takeover']) {

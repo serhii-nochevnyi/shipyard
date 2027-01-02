@@ -306,6 +306,22 @@ function consumeEpicAdmission(subject, options = {}) {
       });
     }
   };
+  const assertNativeStopped = native => {
+    const { effectProcessPresent } = require('./run-controller.cjs');
+    if (native.child_pid && effectProcessPresent(-native.child_pid)) {
+      refuse('RECONCILE_REQUIRED', 'native descendants are still running');
+    }
+    if (Object.values(native.mutations || {}).some(step => step.state === 'starting')) {
+      refuse('RECONCILE_REQUIRED', 'an original repair mutation still needs independent reconciliation');
+    }
+  };
+  const reconcileApplied = receiptDigest => {
+    admission.reconcileAttempt(inputs, { ...settings, observeReceipt: proof => {
+      if (proof.entry?.native_dispatch?.receipt_digest !== receiptDigest) return null;
+      return { attempt: selector, disposition: 'applied', quiescent: true, receipt_digest: receiptDigest };
+    } });
+    finishParentHandback();
+  };
   const authority = Object.freeze({
     binding, graphDir, kind, entry: deepFreeze(snapshot(entry)), checked: deepFreeze(snapshot(checked)),
     dispatchId, ticket: entry.ticket, link, env: authorityEnv, inspect, fence,
@@ -532,15 +548,9 @@ function consumeEpicAdmission(subject, options = {}) {
     },
     complete(result, pending = []) {
       const currentReceipt = authority.receipt();
-      const { effectProcessPresent } = require('./run-controller.cjs');
       fence(['native'], current => {
         const native = current.native_dispatch;
-        if (native.child_pid && effectProcessPresent(-native.child_pid)) {
-          refuse('RECONCILE_REQUIRED', 'native descendants are still running');
-        }
-        if (Object.values(native.mutations || {}).some(step => step.state === 'starting')) {
-          refuse('RECONCILE_REQUIRED', 'an original repair mutation still needs independent reconciliation');
-        }
+        assertNativeStopped(native);
         native.result_digest = digest(result);
         native.receipt_digest = digest(currentReceipt);
         native.pending_duties = pending;
@@ -555,11 +565,26 @@ function consumeEpicAdmission(subject, options = {}) {
         if (released.coverage !== 'shared' || released.reason) refuse('CAPACITY_HELD', 'guard capacity needs recovery');
         return;
       }
-      admission.reconcileAttempt(inputs, { ...settings, observeReceipt: proof => {
-        if (proof.entry?.native_dispatch?.receipt_digest !== digest(currentReceipt)) return null;
-        return { attempt: selector, disposition: 'applied', quiescent: true, receipt_digest: digest(currentReceipt) };
-      } });
-      finishParentHandback();
+      reconcileApplied(digest(currentReceipt));
+    },
+    // @security: records no result digest, so no reader takes a settled finding for a committed result.
+    completeWithFinding({ findings, head, tree }) {
+      if (kind === 'guard' || !Array.isArray(findings) || !findings.length
+          || ![head, tree].every(oid => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid || ''))) {
+        refuse('RECONCILE_REQUIRED', 'a comment finding needs its attempt, findings, head and scoped tree');
+      }
+      const receiptDigest = digest(authority.receipt());
+      const settled = fence(['native'], (current, _now, facts) => {
+        const native = current.native_dispatch;
+        assertNativeStopped(native);
+        if (admission.commentRetryUsed(facts.epics[keyOf(record)].checkpoint.recovery.admission.attempts, current)) return false;
+        current.comment_finding = { findings: structuredClone(findings), head, tree };
+        native.receipt_digest = receiptDigest;
+        native.quiescent = true;
+        return true;
+      });
+      if (settled) reconcileApplied(receiptDigest);
+      return settled;
     },
   });
   epicAuthorities.add(authority);
@@ -630,6 +655,10 @@ async function guardNativeResult(epic, admitted, evidence, options) {
   const capacity = epicCapacity(epic.env, graphDir, options.now).snapshot();
   if (!entry?.worktree || capacity.coverage !== 'shared' || capacity.free < 1
       || (entry.action !== 'arch-review' && evidence === undefined)) return null;
+  const settledFinding = () => {
+    const duty = storedDuty();
+    return duty?.status === 'settled' && Boolean(duty.comment_finding);
+  };
   const env = { ...epic.env, SHIPYARD_EPIC_DUTY: admitted.duty };
   delete env.SHIPYARD_EPIC_ATTEMPT;
   const runtime = epic.link.runtime;
@@ -666,6 +695,7 @@ async function guardNativeResult(epic, admitted, evidence, options) {
               && !current.native_dispatch && !current.runtime) return { ci_outcome: result.ci_outcome };
           return result;
         } catch (error) {
+          if (settledFinding()) return null;
           const current = storedDuty();
           if (current?.status === 'registered' && !current.native_dispatch && !current.runtime
               && /shared capacity slot/.test(String(error.stderr || error.message))) return null;
@@ -685,6 +715,7 @@ async function guardNativeResult(epic, admitted, evidence, options) {
       if (storedDuty()?.status !== 'settled') throw error;
       refuse('RECONCILE_REQUIRED', 'the completed duty lacks its bounded host result');
     }
+    if (settledFinding()) return { retry: true };
     if (recoveredBeforeLaunch) return { status: 'interrupted_before_native_result', preflight: true };
     if (response === null) return null;
     const row = Array.isArray(response) && response.length === 1 ? response[0] : response;
@@ -756,9 +787,13 @@ async function applyGuardRequests(epic, requests = [], options = {}) {
       if (NATIVE_GUARD_DUTIES.has(duty)) {
         // @invariant: refusing an incompatible authenticated duty must not reserve a child.
         assertGuardDuty(duty, member);
-        const admitted = epic.mutate(ticket + '-' + duty, observe, () =>
-          guardAdmit({ ...input, action: duty }, settings));
-        const nested = await guardNativeResult(epic, admitted, evidence, options);
+        const admit = stage => epic.mutate(stage, observe, () => guardAdmit({ ...input, action: duty }, settings));
+        let admitted = admit(ticket + '-' + duty);
+        let nested = await guardNativeResult(epic, admitted, evidence, options);
+        if (nested?.retry) {
+          admitted = admit(ticket + '-' + duty + '-retry');
+          nested = await guardNativeResult(epic, admitted, evidence, options);
+        }
         if (nested && !nested.handback) {
           performed.push({ ticket, duty, status: 'complete', duty_id: admitted.duty,
             ...(nested.preflight && { outcome: nested.status }) });

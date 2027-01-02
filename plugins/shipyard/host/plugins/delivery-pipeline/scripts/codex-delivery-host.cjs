@@ -1418,8 +1418,9 @@ function executorPreflight(options, scope, expectedPlanSha256, ci, assigning = f
   const dirty = readGit(['status', '--porcelain=v1', '--untracked-files=all'])
     .split('\n').filter(Boolean).filter((entry) =>
       !(entry.startsWith('?? ') && isScratch(entry.slice(3), { forJudge: false })));
-  if (dirty.length) fail('WORKTREE_NOT_READY', 'executor worktree already has changes');
   const epic = options.epicAdmission;
+  const retry = epic?.entry?.comment_retry;
+  if (dirty.length && !retry) fail('WORKTREE_NOT_READY', 'executor worktree already has changes');
   if (epic?.kind === 'successor') epic.inspect();
   const baseRef = effectiveBaseRef(worktree, file, scope.ticket, snapshot, ci, undefined, epic);
   const plan = planSnapshot(file, snapshot.row);
@@ -1457,6 +1458,7 @@ function executorPreflight(options, scope, expectedPlanSha256, ci, assigning = f
   if (ci && (commit.expectedBase !== ci.subject.base_head || commit.expectedHead !== ci.subject.head
       || snapshot.sha256 !== ci.subject.graph_sha256))
     fail('CI_FIX_SUBJECT_CHANGED', 'CI preflight differs from its authenticated head, base or graph');
+  if (retry) assertRetryBaseline({ commit, ...(ci && { expectedRole: 'ci-fix' }) }, options, retry);
   const stateRoot = hostStateRoot(options, scope);
   const commonDir = fs.realpathSync(readGit(['rev-parse', '--path-format=absolute', '--git-common-dir']));
   const prepared = { commit, graphFile: file, graphDigest: snapshot.sha256, plan, delivery, verification, baseRef,
@@ -2696,14 +2698,23 @@ function prepareRepair(options, scope, context) {
     fail('REPAIR_FEEDBACK_OVERFLOW', 'prompt budget exhausted: the repair prompt takes ' + promptBytes + ' of ' + MAX_REPAIR_PROMPT_BYTES + ' bytes');
   const result = Object.freeze({ ...prepared, expectedRole: 'review-fix', repair: subject, prompt });
   repairPredecessors.set(result, { ...history, selected: previous });
-  return result;
+  const retry = options.epicAdmission?.entry?.comment_retry;
+  return retry ? commentRetryRepair(result, retry.findings) : result;
+}
+
+// @contract: a predecessor receipt is single-use, so a comment retry runs as a first occurrence.
+function commentRetryRepair(prepared, findings, predecessor = {}) {
+  const retry = Object.freeze({ ...prepared, commentRetry: true, prompt: commentRepairPrompt(prepared.prompt, findings, true) });
+  repairPredecessors.set(retry, { ...repairPredecessors.get(prepared), ...predecessor });
+  return retry;
 }
 
 function preparedRepairSignals(prepared) {
   const prior = repairPredecessors.get(prepared)?.selected;
   if (!repairPredecessors.has(prepared)) fail('REPAIR_SUBJECT_REQUIRED', 'repair signals require original host preparation');
-  return { inputTokens: Math.ceil(Buffer.byteLength(prepared.prompt) / 4), signatureState: prepared.repair.signature_state,
-    ...(prepared.repair.signature_state !== 'first' ? { priorApplied: prior.receipt } : {}) };
+  const signatureState = prepared.commentRetry ? 'first' : prepared.repair.signature_state;
+  return { inputTokens: Math.ceil(Buffer.byteLength(prepared.prompt) / 4), signatureState,
+    ...(signatureState !== 'first' ? { priorApplied: prior.receipt } : {}) };
 }
 
 
@@ -5037,7 +5048,9 @@ function createCodexDeliveryHost(options = {}) {
         return next;
       };
       if (committing) {
-        context.prompt = committingPrompt(originalPrompt);
+        const carried = epic?.entry?.comment_retry;
+        context.prompt = committingPrompt(carried
+          ? commentRepairPrompt(originalPrompt, carried.findings, request.role === 'ci-fix') : originalPrompt);
         if (prepared.verificationAssignment) context.verification_assignment = prepared.verificationAssignment;
       } else if (!repairPrepared && TICKET_DELIVERY_ROLES.has(request.role)) {
         const delivery = ticketDelivery(options, fs.realpathSync(scope.worktree), scope.ticket, context.plan_sha256,
@@ -5111,7 +5124,8 @@ function createCodexDeliveryHost(options = {}) {
                 combined_prompt_sha256: sha256(instructions + '\n\n' + boundContext.prompt.trim()),
                 instructions_sha256: sha256(instructions), agent_file_digest: selection.agent_file_digest,
                 native_home: path.resolve(resolveCodexHome({ scriptDir: __dirname, env: options.env || process.env })) }));
-              recheckRepair(repairPrepared, options, repairBaseline ? { baseline: repairBaseline } : { clean: true });
+              const recorded = repairBaseline || epic?.entry?.comment_retry;
+              recheckRepair(repairPrepared, options, recorded ? { baseline: recorded } : { clean: true });
               return runtimeHost.launchStatic(selection, boundContext);
             }
             if (request.role === 'executor') {
@@ -5264,18 +5278,16 @@ function createCodexDeliveryHost(options = {}) {
           const reference = retainRepairAttempt(repairPrepared, sealed, output, repairRecorder, result.receipt.dispatch_id);
           const signed = delta.length ? await finalizedArtifact(result, repairPrepared, { ...options, scope, recorder: repairRecorder }) : result;
           if (signed.status === 'verification_failed') {
+            if (epic && signed.commentFindings)
+              epic.completeWithFinding({ findings: signed.commentFindings, ...scopedTreeOf(repairPrepared, options) });
             if (epic || repairBaseline || !signed.commentFindings) return signed;
             repairBaseline = scopedTreeOf(repairPrepared, options);
             if (!scheduleVerificationRetry(options.controller, scope.run_id, verificationFailureContext(signed))) return signed;
-            const retry = Object.freeze({ ...repairPrepared,
-              prompt: commentRepairPrompt(repairPrepared.prompt, signed.commentFindings, true) });
-            repairPredecessors.set(retry, { ...repairPredecessors.get(repairPrepared), reference });
-            repairPrepared = retry;
+            repairPrepared = commentRetryRepair(repairPrepared, signed.commentFindings, { reference });
             repairCompleted = undefined;
             roleArtifact.prepareRoleArtifact({ role: 'review-fix', worktreePath: scope.worktree });
-            // @contract: a predecessor receipt is single-use, so the comment retry runs as a first occurrence.
-            request.signals = { inputTokens: preparedRepairSignals(retry).inputTokens, signatureState: 'first' };
-            result = await launch(newDispatchId(), retryContext(retry.prompt));
+            request.signals = preparedRepairSignals(repairPrepared);
+            result = await launch(newDispatchId(), retryContext(repairPrepared.prompt));
             continue;
           }
           const actionSubject = delta.length ? publishSignedRepair(repairPrepared, signed, options) : repairPrepared;
@@ -5365,6 +5377,7 @@ function createCodexDeliveryHost(options = {}) {
           complete({ status: 'refused', outcome: 'verification_failed', receipt_sha256: evidence.digest,
             ...(recorded ? { comment_finding: { findings: artifact.commentFindings, head: recorded.head, tree: recorded.tree } } : {}) });
           const refused = Object.freeze({ ...artifact, ...terminal });
+          if (epic && recorded) epic.completeWithFinding({ findings: artifact.commentFindings, ...recorded });
           if (!recorded || epic || ciBaseline) return refused;
           const next = inspectCi(options, scope, ciSelector);
           if (!next.decision.commentRetry) return Object.freeze({ ...refused, ci_outcome: ciOutcome(next.subject, next.decision) });
@@ -5404,6 +5417,8 @@ function createCodexDeliveryHost(options = {}) {
         }
       }
       if (epic && artifact.artifact?.status === 'committed') epic.complete(artifact.artifact);
+      if (epic && artifact.commentFindings)
+        epic.completeWithFinding({ findings: artifact.commentFindings, ...scopedTreeOf(prepared, options) });
       return artifact;
     },
   });
@@ -5726,7 +5741,7 @@ async function launchRole(parsed, scope, options, stdout, codeReview = {}) {
     fail('UNSUPPORTED_ROLE', 'typed GSD role does not match the delivery role');
   }
   const dispatchId = archDispatchId || codeDispatchId || request.dispatch_id || newDispatchId();
-  let resolution = preparedRepair && preparedRepair.repair.signature_state !== 'first'
+  let resolution = preparedRepair && preparedRepairSignals(preparedRepair).signatureState !== 'first'
     ? resolvePreparedRepair(preparedRepair, dispatchId, options, options.host?.capabilities || options.capabilities || {})
     : policy.resolveDispatch({ runtime: 'codex', role: request.role,
       signals: preparedRepair ? preparedRepairSignals(preparedRepair) : request.signals, dispatch_id: dispatchId });
