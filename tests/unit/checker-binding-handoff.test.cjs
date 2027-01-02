@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { verifyTaskRelay, writeTaskFile } = require('../../plugins/delivery-pipeline/scripts/codex-runtime-host.cjs');
-const { parseCheckerResult, sealCheckerResult } = require('../../plugins/delivery-pipeline/scripts/checker-result.cjs');
+const { checkerPasses, parseCheckerResult, sealCheckerResult } = require('../../plugins/delivery-pipeline/scripts/checker-result.cjs');
 
 const pass = { verdict: 'pass', summary: 'Checked plans.', findings: [] };
 
@@ -83,3 +83,35 @@ for (const verdict of ['pass', 'issues_found', 'blocked']) {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 }
+
+function sealFindings(findings, check) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'checker-info-'));
+  try {
+    const receipt = { dispatch_id: 'info-checker', compliance: 'verified', gsd_role: 'gsd-plan-checker' };
+    const raw = JSON.stringify({ ...pass, verdict: 'issues_found', findings });
+    check(sealCheckerResult({ raw, receipt, root: path.join(root, 'archive'), phaseDir: root, sourceRevision: 'b'.repeat(40) }));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+const info = { severity: 'info', message: 'Advisory note.' };
+
+test('issues_found with only info findings seals as completed and keeps the reported verdict', () => {
+  sealFindings([info, info], result => {
+    assert.equal(result.status, 'completed');
+    assert.equal(result.verdict, 'issues_found');
+    assert.equal(JSON.parse(fs.readFileSync(result.artifact_index.path)).verdict, 'issues_found');
+  });
+});
+
+for (const severity of ['warning', 'blocker']) {
+  test('issues_found with one info and one ' + severity + ' finding stays issues_found', () => {
+    sealFindings([info, { severity, message: 'Must be fixed.' }], result => assert.equal(result.status, 'issues_found'));
+  });
+}
+
+test('the pass predicate refuses empty issues_found, non-info pass and blocked', () => {
+  for (const value of [{ verdict: 'issues_found', findings: [] }, { verdict: 'issues_found' },
+    { verdict: 'pass', findings: [{ severity: 'warning' }] }, { verdict: 'blocked', findings: [info] }]) {
+    assert.equal(checkerPasses(value), false);
+  }
+  assert.equal(checkerPasses(pass), true);
+});

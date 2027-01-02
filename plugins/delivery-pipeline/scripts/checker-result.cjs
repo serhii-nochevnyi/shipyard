@@ -20,7 +20,8 @@ const schema = Object.freeze({
 const instructions = '\nReturn your checker conclusion as a single JSON object, without Markdown or surrounding prose: '
   + '{"verdict":"pass|issues_found|blocked","summary":"short explanation","findings":[{"severity":"blocker|warning|info","message":"finding"}]}. '
   + 'Use an empty findings array when there are no findings. A launch/evidence binding failure means blocked, even if the plans look correct. '
-  + 'Never infer pass from successful process completion or a verified application receipt.';
+  + 'Never infer pass from successful process completion or a verified application receipt. '
+  + 'Run commands from the worktree root, without `cd`.';
 
 function refuse(message) {
   const error = new Error('checker-result: ' + message);
@@ -29,6 +30,12 @@ function refuse(message) {
 }
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+// @contract: only `pass`, or `issues_found` with info findings alone, advances planning.
+function checkerPasses({ verdict, findings } = {}) {
+  if (!Array.isArray(findings) || findings.some(finding => finding?.severity !== 'info')) return false;
+  return verdict === 'pass' || (verdict === 'issues_found' && findings.length > 0);
+}
 
 function parseCheckerResult(raw) {
   const bytes = typeof raw === 'string' ? raw : JSON.stringify(raw);
@@ -75,8 +82,8 @@ function sealCheckerResult({ raw, receipt, root, sourceRevision, phaseDir }) {
     if (error.code !== 'EEXIST' || !fs.readFileSync(file).equals(report)) throw error;
   }
   return Object.freeze({ schema: 'shipyard.checker-result.v1',
-    status: semantic.verdict === 'pass' ? 'completed' : semantic.verdict, ...semantic,
+    status: checkerPasses(semantic) ? 'completed' : semantic.verdict, ...semantic,
     receipt, artifact_index: { path: file, bytes: report.length, sha256 } });
 }
 
-module.exports = Object.freeze({ schema, instructions, parseCheckerResult, sealCheckerResult });
+module.exports = Object.freeze({ schema, instructions, checkerPasses, parseCheckerResult, sealCheckerResult });

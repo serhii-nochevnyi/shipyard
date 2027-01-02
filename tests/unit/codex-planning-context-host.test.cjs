@@ -143,6 +143,11 @@ test('refuses a moved source revision before invoking the host', async () => {
   } finally { f.clean(); }
 });
 
+function checkerOutcome(...severities) {
+  return { gsd_role: 'gsd-plan-checker', schema: 'shipyard.checker-result.v1', status: 'completed',
+    verdict: 'issues_found', findings: severities.map((severity) => ({ severity, message: 'note' })) };
+}
+
 for (const [name, result, code] of [
   ['blocked', { status: 'blocked', summary: 'primary refusal' }, 'PLANNING_REFUSED'],
   ['verification_failed', { status: 'verification_failed' }, 'PLANNING_REFUSED'],
@@ -150,6 +155,9 @@ for (const [name, result, code] of [
   ['checker missing verdict', { gsd_role: 'gsd-plan-checker' }, 'CHECKER_VERDICT_UNVERIFIED'],
   ['checker receipt alone', { gsd_role: 'gsd-plan-checker', status: 'completed' }, 'CHECKER_VERDICT_UNVERIFIED'],
   ['checker issues', { gsd_role: 'gsd-plan-checker', status: 'issues_found', verdict: 'issues_found' }, 'PLANNING_REFUSED'],
+  ['checker informational only passes the verdict gate', checkerOutcome('info'), 'UNVERIFIED_RECEIPT'],
+  ['checker info and warning', checkerOutcome('info', 'warning'), 'CHECKER_VERDICT_UNVERIFIED'],
+  ['checker info and blocker', checkerOutcome('info', 'blocker'), 'CHECKER_VERDICT_UNVERIFIED'],
   ['checker blocked', { gsd_role: 'gsd-plan-checker', status: 'blocked', verdict: 'blocked' }, 'PLANNING_REFUSED'],
   ['foreign receipt', { status: 'completed', receipt: { dispatch_id: 'foreign', compliance: 'verified' } }, 'UNVERIFIED_RECEIPT'],
   ['forged receipt', { status: 'completed', receipt: { compliance: 'verified', gsd_role: 'gsd-planner', policy_hash: policy.POLICY_HASH } }, 'UNVERIFIED_RECEIPT'],
