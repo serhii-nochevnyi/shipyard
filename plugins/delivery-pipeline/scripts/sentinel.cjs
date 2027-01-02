@@ -2383,7 +2383,7 @@ async function repairChild(ticket, pr, worktree, { parent, duty, stage, refresh,
     catch (error) {
       if (!/no verified merge reservation|requires a durable repair result/.test(error.stderr || '')) throw error;
     }
-    if (!result || result.disposition === 'not_applied') await invoke('merge');
+    if (!result || ['not_applied', 'resolution_pending'].includes(result.disposition)) await invoke('merge');
   }
   const published = await invoke('publish');
   const live = exactPr(pr.repo, pr.number);
