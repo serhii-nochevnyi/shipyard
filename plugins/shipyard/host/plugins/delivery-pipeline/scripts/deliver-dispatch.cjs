@@ -20,6 +20,7 @@ const codexHost = require('./codex-delivery-host.cjs');
 const claudeRoleHost = require('./claude-role-host.cjs');
 const sentinelPreflight = require('./sentinel-preflight.cjs');
 const prHygiene = require('./pr-hygiene.cjs');
+const { COMMENT_POLICY_SENTENCE } = require('./comment-policy.cjs');
 const { recordPr, readLedger } = require('./pr-ledger.cjs');
 const { buildContextPacket } = require('./context-packet.cjs');
 const modelPolicy = require('./model-policy.cjs');
@@ -224,7 +225,7 @@ function buildCodexExecutorRequest({ id, row, worktreePath, planSha256, attempt 
     signals: buildSignals(row),
     context: {
       prompt: `Implement ticket ${id}${row.title ? ` (${row.title})` : ''} exactly as its delivered PLAN describes, `
-        + 'within its files_modified, and run its Verification commands to green.',
+        + `within its files_modified, and run its Verification commands to green. ${COMMENT_POLICY_SENTENCE}`,
       plan_sha256: planSha256,
     },
   };

@@ -42,6 +42,7 @@ const {
   createClaudeWorkflowDispatch,
 } = require('../../plugins/delivery-pipeline/scripts/claude-dispatch-adapter.cjs');
 const roleArtifact = require('../../plugins/delivery-pipeline/scripts/role-artifact.cjs');
+const { COMMENT_POLICY_SENTENCE } = require('../../plugins/delivery-pipeline/scripts/comment-policy.cjs');
 
 const WORKFLOWS = path.join(
   __dirname, '..', '..', 'plugins', 'delivery-pipeline', 'workflows'
@@ -797,7 +798,9 @@ test('fix-round prompt requires the comment gate before a repair push', async ()
   assert.strictEqual(calls.length, 1);
   assert.match(calls[0].prompt, /node \/x\/scripts\/comment-policy\.cjs check T-99-01/);
   assert.match(calls[0].prompt, /comment-policy\.cjs clean T-99-01/);
-  assert.match(calls[0].prompt, /amend the commit/);
+  assert.match(calls[0].prompt, /clean T-99-01 [^\n]*--working-tree --apply[^\n]*commit once/);
+  assert.doesNotMatch(calls[0].prompt, /amend the commit/);
+  assert.ok(calls[0].prompt.includes(COMMENT_POLICY_SENTENCE));
 });
 
 test('executor critical selection is resolved by signals and preserves Claude Sonnet/xhigh', async () => {
@@ -1433,6 +1436,16 @@ test('drift-gate.mjs gives each ticket in one multi-ticket call its own delivery
   assert.match(delivered, /<TICKET-CONTRACT/);
   assert.ok(!undelivered.includes('<TICKET-CONTRACT'));
   assert.match(undelivered, /Then read the ticket contract \(plan file\): \/p\/99-02-PLAN\.md/);
+});
+
+test('fix-round host-finalize prompt states the comment policy sentence', async () => {
+  const { calls } = await run('fix-round', {
+    prs: [{ ...PR, planDelivery: DELIVERED }],
+    ciFixRefPath: '/x/ci-fix.md', reviewFixRefPath: '/x/review-fix.md', reinitScript: '/x/scripts/reviewers.cjs',
+    hostFinalizesCommit: true, ciFixRefContent: '# ci-fix', reviewFixRefContent: '# review-fix',
+    reviewFeedback: [{ id: 'thread-1' }],
+  });
+  assert.ok(calls[0].prompt.includes(COMMENT_POLICY_SENTENCE));
 });
 
 test('fix-round.mjs (trusted-host mode) embeds the delivered contract ahead of the repair references', async () => {

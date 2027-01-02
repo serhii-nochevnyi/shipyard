@@ -59,9 +59,11 @@ required directives, licence/generated markers, and short one-line
 `@invariant:`, `@security:`, or `@contract:` markers up to 120 characters.
 Explanatory, historical, ticket, and multi-line comments block publication.
 Before a PR push, the conveyor runs `scripts/comment-policy.cjs` over added
-code/config lines. Its explicit `clean --apply` action removes only listed
-full-line additions; review the dry-run first, then rerun verification and
-amend the commit.
+code/config lines. The delivery host removes cleanable comments before
+verification and signing, except in files that have a generated copy, whose
+findings come back to the agent; do not amend or push for cleanup. A role that
+commits for itself runs `comment-policy.cjs clean <ticket> --working-tree --apply`
+(with `--worktree` and `--base`), reruns Verification, then commits once.
 
 `scripts/publish-gate.cjs` is the shared CI and host hook entrypoint. The
 installed Claude `PreToolUse` hook invokes it for every `git push`.

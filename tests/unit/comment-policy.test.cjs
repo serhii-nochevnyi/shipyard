@@ -608,6 +608,7 @@ test('dry-run previews removable lines and apply removes only full-line addition
   assert.strictEqual(applied.status, 0, applied.stdout + applied.stderr);
   const appliedReport = JSON.parse(applied.stdout);
   assert.strictEqual(appliedReport.removed.length, 2);
+  assert.strictEqual('requires_amend' in appliedReport, false);
   assert.strictEqual(appliedReport.after.ok, true);
   assert.strictEqual(read(repo, 'src/app.js'), 'const value = 1;\nmodule.exports = value;\n');
 

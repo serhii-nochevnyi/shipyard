@@ -38,9 +38,9 @@ function writeJson(file, value) { write(file, JSON.stringify(value, null, 2) + '
 
 // Exact bytes, including names, detect overwrites that a length-only snapshot
 // misses. Used for both refusal atomicity and foreign ownership assertions.
-function snapshot(dir) {
+function snapshot(dir, skip) {
   if (!fs.existsSync(dir)) return null;
-  return fs.readdirSync(dir).sort().map((name) => {
+  return fs.readdirSync(dir).filter((name) => name !== skip).sort().map((name) => {
     const file = path.join(dir, name);
     const stat = fs.lstatSync(file);
     return [name, stat.isSymbolicLink() ? ['symlink', fs.readlinkSync(file)]
@@ -1135,12 +1135,13 @@ esac
     const original = file && read(file);
     if (file && changed === null) fs.rmSync(file);
     else if (file) write(file, changed);
-    const before = snapshot(pilot);
+    // @invariant: a real Codex app-server keeps cloning into .tmp after discovery returns.
+    const before = snapshot(pilot, '.tmp');
     const invocationLog = read(invocations);
     const bootstrap = native('/bin/bash', [launcher, '--launch-bootstrap'], pilotEnv, project);
     assert.notStrictEqual(bootstrap.status, 0);
     assert.match(bootstrap.stderr, /Marketplace SessionStart.*isolated Astra CI pilot/);
-    assert.deepStrictEqual(snapshot(pilot), before);
+    assert.deepStrictEqual(snapshot(pilot, '.tmp'), before);
     assert.strictEqual(read(invocations), invocationLog);
     if (file) {
       const { preflight, drift } = start(pilot, pilotEnv);
@@ -1149,13 +1150,13 @@ esac
       write(file, original);
     }
   }
-  const installedBefore = snapshot(pilot);
+  const installedBefore = snapshot(pilot, '.tmp');
   caps.supportedSelections.at(-1).effort = 'xhigh';
   writeJson(f.capabilitiesFile, caps);
   const refused = install(f, 2, { pilotRoot: pilot });
   assert.notStrictEqual(refused.status, 0);
   assert.match(refused.stderr, /ci-fix\/repeat|gpt-6.3-astra\/high/);
-  assert.deepStrictEqual(snapshot(pilot), installedBefore);
+  assert.deepStrictEqual(snapshot(pilot, '.tmp'), installedBefore);
   assert.strictEqual(start(pilot, pilotEnv).drift.status, 0);
   const rollback = start(controlEnv.CODEX_HOME, controlEnv);
   assert.strictEqual(rollback.preflight.status, 0, rollback.preflight.stderr);

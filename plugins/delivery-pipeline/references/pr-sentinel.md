@@ -234,17 +234,24 @@ node $SHIPYARD_ROOT/scripts/failure-signature.cjs verdict <T> --signature <sig> 
 Only the boundary-dispatched fixer may now act: use `gh run view <run-id>
 --log-failed` for the real failing assertion, reproduce it in the ticket's
 worktree with the plan's Verification commands, make the SMALLEST fix inside the
-ticket's `files_modified` scope, re-verify locally, commit `fix(<T>): <what was
-wrong>`, and run the pre-push comment gate:
+ticket's `files_modified` scope and re-verify locally. Before committing, remove
+cleanable comments from the uncommitted work:
+
+```bash
+node $SHIPYARD_ROOT/scripts/comment-policy.cjs clean <T> --working-tree --apply \
+  --worktree <worktree> --base <base ref> --json
+```
+
+Remove or rewrite by hand any finding it still lists, rerun Verification, then
+commit once as `fix(<T>): <what was wrong>` and run the pre-push comment gate:
 
 ```bash
 node $SHIPYARD_ROOT/scripts/comment-policy.cjs check <T> \
   --worktree <worktree> --base <base ref> --json
 ```
 
-If it blocks, preview `clean <T>` and use `clean --apply` only after reviewing
-the listed full-line additions. Rerun Verification, amend the commit and run
-the check again. Push only after it passes. A fix that needs out-of-scope changes is
+Push only after it passes; never amend or force-push for comment cleanup. A fix
+that needs out-of-scope changes is
 `escalate: out-of-scope` — park the PR, keep the others moving. Follow
 `references/ci-fix.md` — it is the same contract.
 

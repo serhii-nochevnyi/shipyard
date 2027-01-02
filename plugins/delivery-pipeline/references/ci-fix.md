@@ -101,7 +101,18 @@ local checks. The commit and push instructions below apply to Claude.
    failing check at the cost of the ticket's own. For a CI-only check the second
    is all you can run; that is a partial verification and must be reported as
    one, not written up as green.
-6. Commit with a message referencing the ticket id, e.g.
+6. Comment cleanup comes before the commit. When a delivery host finalizes your
+   work, it removes cleanable comments before verification and signing, except in
+   files that have a generated copy, whose findings come back to you; do not
+   amend or push for cleanup. When you commit for yourself, first run:
+
+   ```
+   node <plugin-root>/scripts/comment-policy.cjs clean <ticket> --working-tree --apply \
+     --worktree <your worktree> --base <base ref> --json
+   ```
+
+   Remove or rewrite by hand any finding it still lists, rerun Verification, then
+   commit once with a message referencing the ticket id, e.g.
    `fix(T-01-02): <what was actually wrong>`. Before pushing, run the mandatory
    comment gate against the PR base:
 
@@ -110,10 +121,7 @@ local checks. The commit and push instructions below apply to Claude.
      --worktree <your worktree> --base <base ref> --json
    ```
 
-   A non-zero result blocks the push. Preview cleanup with `clean <ticket>`;
-   after reviewing its output, `clean --apply` may remove only listed full-line
-   additions. It leaves inline and multiline comments for manual handling. If
-   cleanup runs, rerun Verification, amend the commit, and run the check again.
+   A non-zero result blocks the push.
    Return the verified candidate to the trusted repair publisher after the gate passes.
    **If the PR is APPROVED** (`gh pr view <n> --json reviewDecision`), your push
    dismisses that approval — silently, from the reviewer's side. Push anyway (a

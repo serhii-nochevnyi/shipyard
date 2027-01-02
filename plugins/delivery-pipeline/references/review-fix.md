@@ -95,6 +95,17 @@ and escalate rather than cycle through one of them again.
    `shipyard.repair-result.v1` evidence.
 
 ## After all threads
+- Comment cleanup comes before the commit. When a delivery host finalizes your
+  work, it removes cleanable comments before verification and signing, except in
+  files that have a generated copy, whose findings come back to you; do not
+  amend or push for cleanup. When you commit for yourself, first run:
+
+  ```
+  node <plugin-root>/scripts/comment-policy.cjs clean <ticket> --working-tree --apply \
+    --worktree <your worktree> --base <base ref> --json
+  ```
+
+  Remove or rewrite by hand any finding it still lists and rerun Verification.
 - One commit for all accepted fixes: `review(T-XX-YY): address review round N`.
 - Before pushing, run the mandatory comment gate against the PR base:
 
@@ -103,10 +114,7 @@ and escalate rather than cycle through one of them again.
     --worktree <your worktree> --base <base ref> --json
   ```
 
-  A non-zero result blocks the push. Preview cleanup with `clean <ticket>`;
-  after reviewing its output, `clean --apply` may remove only listed full-line
-  additions. It leaves inline and multiline comments for manual handling. If
-  cleanup runs, rerun Verification, amend the commit, and run the check again.
+  A non-zero result blocks the push.
   Return the verified candidate to the trusted repair publisher after the gate passes. **If the PR is APPROVED**, the push dismisses
   that approval — push anyway (an open thread on an approved PR is real work),
   but leave a PR comment naming what changed and that the approval was dismissed

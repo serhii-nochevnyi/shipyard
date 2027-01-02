@@ -1084,10 +1084,10 @@ prints `0 agents` the project config does not parse: fix the file.
      ticket's attempt again, because only a new attempt reads the extension. When it
      refuses, or a fourth file is needed, re-plan with the path declared or
      escalate;
-   - comment policy: `comment-policy.cjs clean <T> --worktree <worktree> --base
-     <state[T].base> --json` previews, review the lines, `clean --apply --json`
-     (full-line additions only), rerun the ticket Verification, amend the commit and
-     rerun `publish`; a remaining manual finding is a refusal;
+   - comment policy: the delivery host removes cleanable comments before
+     verification and signing, except in files that have a generated copy, whose
+     findings come back to the agent; do not amend or push for cleanup. A finding
+     that remains is a refusal;
    - hygiene (every repository except Shipyard's own, whose `plugin.json` `name` is
      `"shipyard"`): fix the named violation (title format, a leaked internal
      identifier, a diff path under `.planning/`/`.shipyard/`); the body is the
