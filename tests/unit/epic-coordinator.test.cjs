@@ -1678,6 +1678,59 @@ if (require.main === module) {
     assert.deepEqual(counts, { launches: 1, publications: 1 });
   });
 
+  test('a settled comment finding gets one further successor launch and a repeat gets none', async t => {
+    const fx = executorPublication(t);
+    const { ticket, attempts, state, actionable, adapter, counts } = fx;
+    const { commentRetryFor } = require(path.join(scripts, 'epic-admission.cjs'));
+    state[ticket] = { status: 'pending', base: 'main', base_oid: fx.base };
+    actionable.execute = [ticket];
+    const finding = { findings: [{ path: 'owned.txt', line: 1, text: '// narrate' }], head: fx.base, tree: sha('9') };
+    const claims = [];
+    Object.assign(adapter.seams, { executor: true, admission: {
+      scopedFront: () => ({ candidates: Object.values(attempts).some(entry => entry.status !== 'settled') ? [] : [ticket] }),
+      trackerChallenge(input) {
+        const claim = input.claim || 'successor-' + randomUUID();
+        if (!attempts[claim]) {
+          const entry = fx.claimFor(claim);
+          attempts[claim] = { ...entry, ...commentRetryFor(attempts, entry) };
+          claims.push(claim);
+        }
+        return { claim, stage: input.stage, tracker_required: false, challenge: 'nonce-' + input.stage,
+          expires_at: Date.now() + 60_000 };
+      },
+      prepare(input) {
+        const entry = Object.assign(fx.prepare(attempts[input.claim]), { status: 'setup' });
+        return { claim: input.claim, graph_dir: fx.f.graph, worktree: fx.worktree, base: entry.base };
+      },
+      confirmSetup(input) {
+        const entry = Object.assign(attempts[input.claim], { status: 'prepared' });
+        return { claim: input.claim, graph_dir: fx.f.graph, worktree: fx.worktree, base: entry.base, status: 'prepared' };
+      },
+    } });
+    adapter.seams.boundary.reconcileEpicNative = async () => {};
+    adapter.seams.dispatcher.launch = argv => {
+      const entry = attempts[argv[argv.indexOf('--claim') + 1]];
+      const { dispatch_id } = fx.settle(entry, 'failed');
+      Object.assign(entry, counts.launches++ ? { status: 'native' } : { comment_finding: finding });
+      return { dispatch_id };
+    };
+
+    const first = await adapter.iterate();
+    assert.deepEqual([first.kind, first.action?.kind], ['effect_requested', 'launch_successor'], JSON.stringify(first));
+    assert.equal(attempts[claims[0]].comment_retry, undefined);
+
+    const second = await adapter.iterate();
+    assert.deepEqual([second.kind, second.action?.kind], ['effect_requested', 'launch_successor'], JSON.stringify(second));
+    assert.equal(claims.length, 2);
+    assert.deepEqual(attempts[claims[1]].comment_retry, { previous: claims[0], ...finding });
+
+    for (let round = 0; round < 2; round++) {
+      const after = await adapter.iterate();
+      assert.deepEqual([after.kind, after.reason], ['hold', 'linked_native_disposition_unverified'], JSON.stringify(after));
+    }
+    assert.deepEqual({ launches: counts.launches, claims: claims.length }, { launches: 2, claims: 2 });
+  });
+
   for (const prior of ['released', 'failed']) {
     test('publication selects the one committed retry after a ' + prior + ' executor attempt in the same epoch', async t => {
       const fx = executorPublication(t);

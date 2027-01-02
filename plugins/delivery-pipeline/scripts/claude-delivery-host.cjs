@@ -11,6 +11,7 @@ const { claudeRepairFeedback } = require('./repair-work-context.cjs');
 const { loadClaudeReferenceContent } = require('./claude-reference-content.cjs');
 const { finalizeDeliveryCommit, scopedTree } = require('./delivery-commit-finalizer.cjs');
 const { cleanWorkingTree } = require('./comment-policy.cjs');
+const { statusIgnoringScratch } = require('./conveyor-scratch.cjs');
 const commitSigner = require('./commit-signer.cjs');
 const { verifyPlan, retryableFailure, failureContext, scheduleRetry: scheduleVerificationRetry,
   failureReason: verificationFailureReason, grantIdentity, failureExcerpt, planCommands, admit, refuseNearMiss,
@@ -701,7 +702,7 @@ function executorCommitInput(options, entry) {
     tickets: readGraphFile(options, 'tickets.json', worktree).tickets,
     board: readGraphFile(options, 'delivery-state.json', worktree), ticket: entry.id });
   const scope = ticketScope(options, row, entry.id, worktree);
-  return Object.freeze({
+  const commit = Object.freeze({
     ticket: entry.id,
     worktree,
     graphDir: graphDirectory(options, worktree),
@@ -717,6 +718,26 @@ function executorCommitInput(options, entry) {
     ...verification,
     planDelivery: deliverPlan({ graphDir: graphDirectory(options, worktree), row, worktree }),
   });
+  if (epic) assertCoordinatorBaseline(commit, epic.entry.comment_retry);
+  return commit;
+}
+
+// @security: a coordinator attempt accepts a dirty worktree only on the head and scoped tree its predecessor recorded.
+function assertCoordinatorBaseline(commit, retry, evidence) {
+  if (!retry) {
+    const status = statusIgnoringScratch(commit.worktree, { forJudge: false });
+    const bound = evidence && path.resolve(commit.worktree, evidence);
+    if (!status.ok || status.entries.some((entry) => path.resolve(commit.worktree, entry.path) !== bound)) {
+      reject('worktree already has changes');
+    }
+    return;
+  }
+  const now = currentScopedTree(commit);
+  if (now.head !== retry.head || now.tree !== retry.tree) reject('comment retry requires the recorded head and scoped tree');
+}
+
+function currentScopedTree(commit) {
+  return withHiddenRepairArtifacts(commit.worktree, () => scopedTree(commit));
 }
 
 function verificationInput(options, worktree, row) {
@@ -1065,6 +1086,7 @@ function createClaudeDeliveryHost(options = {}) {
         prepared.set(args.tickets[0].id, commit);
         deliveredArgs = { ...args, tickets: [{ ...withHostVerification(args.tickets[0], commit), prBase: commit.baseRef,
           ...(epic ? { dispatch_id: epic.dispatchId } : {}),
+          ...(epic?.entry.comment_retry ? { commentFindings: epic.entry.comment_retry.findings } : {}),
           planDelivery: commit.planDelivery }] };
       }
       if (name === 'drift-gate' && Array.isArray(args.tickets)) {
@@ -1099,6 +1121,7 @@ function createClaudeDeliveryHost(options = {}) {
           ciCustody = { selector, prepared, role: boundRole };
         }
         repair = pinVerificationGrant(options, scope, repairPreflight(options, entry));
+        if (epic) assertCoordinatorBaseline(repair, epic.entry?.comment_retry, ciCustody?.selector.evidence_path);
         const { verificationGrant } = repair;
         grant = sandboxGrant(options, scope, repair, 'claude');
         committedRepairs.delete(repair.ticket);
@@ -1135,6 +1158,7 @@ function createClaudeDeliveryHost(options = {}) {
         reviewFeedbacks.set(repair.ticket, feedback);
         deliveredArgs = { ...args, prs: [{ ...withHostVerification(args.prs[0], repair), planDelivery: repair.planDelivery,
           ...(epic ? { dispatch_id: epic.dispatchId } : {}),
+          ...(epic?.entry?.comment_retry ? { commentFindings: epic.entry.comment_retry.findings } : {}),
           ...(ciCustody ? { ...(ciCustody.role === 'ci-fix'
             ? { failureLog: ciCustody.prepared.evidence.text }
             : { reviewEvidence: { path: ciCustody.prepared.evidence.path, sha256: ciCustody.prepared.evidence.sha256 } }),
@@ -1168,9 +1192,13 @@ function createClaudeDeliveryHost(options = {}) {
         return { ...entry, ...fields, dispatch_id: `dispatch-${crypto.randomUUID()}`,
           ...(typeof previous === 'string' && previous ? { previous_dispatch_id: previous } : {}) };
       };
-      // @contract: a repair is retried once, for comment findings only, and never in a coordinator run.
+      const settleCommentFinding = (findings, commit) => {
+        if (epic && findings) epic.completeWithFinding({ findings, ...currentScopedTree(commit) });
+      };
+      // @contract: a repair is retried once, for comment findings only; a coordinator run settles them instead.
       const retryRepairComments = (result) => {
         const failure = retryableVerificationFailure(result);
+        settleCommentFinding(failure?.commentFindings, repair);
         if (!failure?.commentFindings || epic
             || !scheduleVerificationRetry(suppliedController, scope.run_id, verificationFailureContext(failure))) {
           return result;
@@ -1184,6 +1212,7 @@ function createClaudeDeliveryHost(options = {}) {
         return (async () => {
           let result = await runWorkflow(deliveredArgs);
           if (epic && result?.[0]?.status === 'committed') epic.complete(result[0]);
+          settleCommentFinding(result?.[0]?.commentFindings, prepared.get(result?.[0]?.id));
           const failure = name === 'executors' && Array.isArray(deliveredArgs.tickets)
             && deliveredArgs.tickets.length === 1 ? retryableVerificationFailure(result) : null;
           if (!failure || epic) return result;

@@ -559,3 +559,110 @@ test('an unknown sibling checkout is named instead of printing an incomplete com
   assert.ok(line.includes('a local checkout of acme/missing'), stdout);
   assert.ok(!line.includes('epic-branch.sh'), line);
 });
+
+function retryLedgerFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'epic-comment-retry-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(os, 'userInfo', () => ({ homedir: root }));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'Shipyard Unit Tests'], ['user.email', 'unit-tests@shipyard.invalid'],
+    ['commit.gpgsign', 'false']]) git('config', key, value);
+  git('remote', 'add', 'origin', 'git@github.com:acme/demo.git');
+  const graphDir = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graphDir, { recursive: true });
+  fs.writeFileSync(path.join(root, '.planning', 'config.json'), JSON.stringify({
+    git: { base_branch: 'main' }, delivery_pipeline: { gsd_sync: false },
+    pipeline: { integration_mode: 'epic-stacked', max_concurrent_agents: 1 },
+  }));
+  fs.writeFileSync(path.join(root, '.planning', 'a.md'), 'A plan\n');
+  fs.writeFileSync(path.join(root, 'a.txt'), 'base\n');
+  git('add', '.');
+  git('commit', '-qm', 'seed');
+  const head = git('rev-parse', 'HEAD');
+  const ticket = 'T-01-01';
+  const tickets = { [ticket]: { phase: '1', title: 'A', branch: 'ticket/a', epic: 'epic/a', pr_base: 'epic/a',
+    depends_on: [], files: ['a.txt'], plan: '.planning/a.md' } };
+  fs.writeFileSync(path.join(graphDir, 'tickets.json'), JSON.stringify({ tickets }));
+  const controller = createRunController({ leaseTtlMs: 120_000 });
+  const { binding } = controller.beginEpic(bindEpic({ graphDir, phase: 1 }));
+  transitionGitGuard(root, facts => ({ ...facts, intakeClosed: true, inventoryComplete: true, processes: [] }));
+
+  const script = name => require('../../plugins/delivery-pipeline/scripts/' + name + '.cjs');
+  const { publicationHead, digest, SCHEMA_VERSION } = script('wait-events');
+  const { config } = script('pipeline-config').loadConfig(root);
+  const row = tickets[ticket];
+  const state = { [ticket]: { status: 'pending', branch: row.branch, base: 'epic/a', base_oid: head, ready: true,
+    dependency_epoch: binding.epoch, dependency_mode: 'independent',
+    dependency_digest: script('run-store').digest([row.branch, row.epic, null, row.depends_on, undefined]) } };
+  const observation = { scheduling: { admission_policy: script('epic-admission').policyFingerprint(config),
+    maxConcurrentAgents: 1, autoMerge: false }, tickets: { [ticket]: { status: 'pending', pr: null, head: null } } };
+  const projected = script('phase-dependencies').projectPhaseDependencies(tickets,
+    new Set([{ identity: { phase: 1 }, membership: [ticket], owner: { epoch: binding.epoch } }])).tickets;
+  observation.admission = candidateRevisions(null, script('epic-admission').candidateDigests({
+    graphDir, tickets: projected, state, observation, ids: [ticket] }));
+  const board = JSON.stringify(state);
+  const front = JSON.stringify({ actionable: {}, waiting: {} });
+  const at = new Date().toISOString();
+  fs.writeFileSync(path.join(graphDir, 'delivery-state.json'), board);
+  fs.writeFileSync(path.join(graphDir, 'delivery-front.json'), front);
+  fs.writeFileSync(path.join(graphDir, 'delivery-state-meta.json'), JSON.stringify({
+    schema_version: SCHEMA_VERSION, generation: 1, observed_at: at, generated_at: at,
+    observation_generation: 1, observation_projection: observation,
+    binding: { schema_version: SCHEMA_VERSION, state_digest: digest(board), front_digest: digest(front),
+      observation_digest: digest(observation), observation_generation: 1 },
+  }));
+  const store = createGraphRunStore(graphDir);
+  store.transact(facts => { facts.publication_head = publicationHead(graphDir); });
+
+  const env = { ...process.env, SHIPYARD_EPIC_BINDING: JSON.stringify(binding) };
+  const key = script('run-store').epicKey(binding);
+  const attempts = () => store.read().epics[key].checkpoint.recovery.admission.attempts;
+  return {
+    attempts,
+    claim() {
+      const { claim } = trackerChallenge({ ticket, stage: 'claim', graphDir }, { env });
+      return attempts()[claim];
+    },
+    settle(attempt, fields = {}) {
+      store.transact(facts => {
+        Object.assign(facts.epics[key].checkpoint.recovery.admission.attempts[attempt], { status: 'settled', ...fields });
+      });
+    },
+  };
+}
+
+const commentFinding = { findings: [{ path: 'a.txt', line: 1, text: '// narrate' }], head: 'a'.repeat(40), tree: 'b'.repeat(40) };
+
+test('a settled comment finding is carried by exactly one next successor of the same ticket and plan', t => {
+  const f = retryLedgerFixture(t);
+  const first = f.claim();
+  assert.equal(first.comment_retry, undefined);
+  f.settle(first.attempt, { comment_finding: commentFinding });
+
+  const retry = f.claim();
+  assert.notEqual(retry.attempt, first.attempt);
+  assert.deepEqual(retry.comment_retry, { previous: first.attempt, ...commentFinding });
+  assert.throws(() => f.claim(), { code: 'TRACKER_PENDING' });
+  assert.equal(Object.keys(f.attempts()).length, 2, 'a pending retry claim is not duplicated');
+  f.settle(retry.attempt);
+
+  const after = f.claim();
+  assert.equal(after.comment_retry, undefined, 'the subject already used its one retry');
+  assert.equal(Object.values(f.attempts()).filter(entry => entry.comment_retry).length, 1);
+});
+
+test('the comment retry of a successor is counted across epochs and only for its own plan', t => {
+  const f = retryLedgerFixture(t);
+  const first = f.claim();
+  f.settle(first.attempt, { comment_finding: commentFinding, plan: 'another-plan' });
+  const second = f.claim();
+  assert.equal(second.comment_retry, undefined, 'a finding of another PLAN is not carried');
+
+  f.settle(second.attempt, { comment_finding: commentFinding, epoch: second.epoch + 7 });
+  const retry = f.claim();
+  assert.deepEqual(retry.comment_retry, { previous: second.attempt, ...commentFinding }, 'an earlier epoch still counts');
+
+  f.settle(retry.attempt, { epoch: retry.epoch + 7 });
+  assert.equal(f.claim().comment_retry, undefined, 'a retry used in another epoch is still used');
+});

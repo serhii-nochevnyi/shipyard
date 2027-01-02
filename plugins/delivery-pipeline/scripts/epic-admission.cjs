@@ -259,6 +259,23 @@ function sameCandidate(entry, facts, snapshot) {
     && snapshot.policy === entry.policy && facts.watermark >= entry.watermark;
 }
 
+function sameRetrySubject(entry, subject) {
+  if (entry.kind !== subject.kind || entry.ticket !== subject.ticket) return false;
+  return subject.kind === 'successor' ? entry.plan === subject.plan
+    : entry.action === subject.action && entry.member.head_oid === subject.member.head_oid;
+}
+
+// @invariant: one comment retry per subject, counted over every stored attempt of every epoch.
+function commentRetryUsed(attempts, subject) {
+  return Object.values(attempts).some(entry => entry.comment_retry && sameRetrySubject(entry, subject));
+}
+
+function commentRetryFor(attempts, subject) {
+  if (commentRetryUsed(attempts, subject)) return {};
+  const found = Object.values(attempts).find(entry => entry.comment_finding && sameRetrySubject(entry, subject));
+  return found ? { comment_retry: { previous: found.attempt, ...structuredClone(found.comment_finding) } } : {};
+}
+
 function trackerChallenge(input, options = {}) {
   const ctx = context(input, options);
   return withView(ctx, snapshot => {
@@ -280,10 +297,12 @@ function trackerChallenge(input, options = {}) {
       else {
         if (prior) prior.status = 'invalid';
         const attempt = 'successor-' + crypto.randomUUID();
+        const subject = { kind: 'successor', ticket: id, plan: facts.plan };
         entry = snapshot.attempts[attempt] = {
-          kind: 'successor', attempt, status: 'pending', ticket: id, jira: facts.jira, policy: snapshot.policy,
-          repository: facts.member.repository, epoch: snapshot.record.owner.epoch, plan: facts.plan,
+          ...subject, attempt, status: 'pending', jira: facts.jira, policy: snapshot.policy,
+          repository: facts.member.repository, epoch: snapshot.record.owner.epoch,
           revision: facts.revision, digest: facts.digest, reset_epoch: facts.reset_epoch, watermark: facts.watermark,
+          ...commentRetryFor(snapshot.attempts, subject),
         };
       }
     }
@@ -1216,7 +1235,7 @@ function guardAdmit(input, options = {}) {
       head: member.head_oid, base: member.base, branch: 'refs/heads/' + member.canonical_branch,
       details: { parent: entry.parent, member_digest: digest(member) },
     }, false);
-    snapshot.attempts[attempt] = entry;
+    snapshot.attempts[attempt] = Object.assign(entry, commentRetryFor(snapshot.attempts, entry));
     return { duty: attempt, graph_dir: ctx.graphDir, ticket: entry.ticket, action: entry.action };
   });
 }
@@ -1376,7 +1395,7 @@ function reconcileAttempt(input, options = {}) {
 module.exports = Object.freeze({
   advanceDispatch, authorizeGuardRef, baseProtectedByOther, candidateDigests, confirmSetup, consumeDuty, consumeGuard, consumeNative,
   assertGuardDuty,
-  checkGuardTargets, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
+  checkGuardTargets, commentRetryFor, commentRetryUsed, commonDirectory, guardAdmit, guardAttempt, guardOwnerMode, hasUpgradedLegacyPr, inspectNative, legacyGuardCapacity, policyFingerprint, prepare, reconcileAttempt,
   recordTracker, repositoryAndRoot, reserveGuardRef, resolveClaimBase, scopedFront, settleGuardRef, shellQuote, targetMode,
   trackerChallenge, unpublishedCommit, verifyDuty, verifyGuard, verifyGuardMember, retiredAttemptVersion: 1,
 });

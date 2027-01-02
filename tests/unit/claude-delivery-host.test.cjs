@@ -3296,6 +3296,58 @@ test('comments: a finding that needs judgement goes back to the executor once wi
   } finally { removeFixture(fixture); }
 });
 
+test('comments: a coordinator Claude attempt accepts a dirty worktree only on the recorded head and scoped tree', async () => {
+  const fixture = commentExecutor([]);
+  try {
+    writeTree(fixture.worktree, { 'src/app.js': INLINE });
+    const head = git(fixture.worktree, 'rev-parse', 'HEAD');
+    const { tree } = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs')
+      .scopedTree({ worktree: fixture.worktree, expectedHead: head, files_modified: COMMENT_FILES });
+    const admitted = (comment_retry) => createClaudeDeliveryHost({
+      graphDir: fixture.graphDir, controller: fixture.controller, runtimeHost: { ...fixture.runtimeHost,
+        scope: { run_id: fixture.runId, ticket: 'T-38-03', worktree: fixture.worktree } },
+      storageRoot: path.join(fixture.root, 'admitted-storage'),
+      epicAdmission: { kind: 'successor', dispatchId: `dispatch-${fixture.runId}`, inspect() { return this.entry; },
+        entry: { comment_retry, plan: crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex'),
+          base: { base: 'main', ref: 'main', oid: head, inherited: [] } } },
+    }).run('executors', { tickets: [{ ...fixture.ticket,
+      planSha256: crypto.createHash('sha256').update(fs.readFileSync(fixture.planPath)).digest('hex') }] });
+    const retry = { previous: 'successor-first', findings: [INLINE_FINDING], head, tree };
+    const launched = async (comment_retry) => admitted(comment_retry);
+    await assert.rejects(launched(undefined), /already has changes/);
+    for (const moved of [{ tree: '0'.repeat(40) }, { head: '0'.repeat(40) }])
+      await assert.rejects(launched({ ...retry, ...moved }), /recorded head and scoped tree/);
+    await assert.rejects(launched(retry), /invalid native host authority/);
+    assert.equal(fixture.prompts.length, 0);
+  } finally { removeFixture(fixture); }
+});
+
+test('comments: a coordinator Claude repair holds the same rule and leaves its failure evidence out of it', async () => {
+  const entry = {};
+  const fixture = commentRepair([], { hostOptions: {
+    epicAdmission: { kind: 'duty', dispatchId: 'dispatch-admitted', entry, inspect() { return entry; } } } });
+  try {
+    const admitted = async (comment_retry) => { entry.comment_retry = comment_retry; return fixture.run(); };
+    const evidence = path.join(fixture.worktree, 'ci-evidence.log');
+    fs.writeFileSync(evidence, 'the job is red\n');
+    fixture.args.prs[0].failureEvidence = { path: evidence,
+      sha256: crypto.createHash('sha256').update(fs.readFileSync(evidence)).digest('hex') };
+    await assert.rejects(admitted(undefined), /invalid native host authority/);
+    fs.unlinkSync(evidence);
+    const bound = path.join(fixture.worktree, 'dist', '.shipyard-ci-failure.log');
+    fixture.args.prs[0].failureEvidence = { path: bound,
+      sha256: crypto.createHash('sha256').update(fs.readFileSync(bound)).digest('hex') };
+    writeTree(fixture.worktree, { 'src/app.js': INLINE });
+    const { tree } = require('../../plugins/delivery-pipeline/scripts/delivery-commit-finalizer.cjs')
+      .scopedTree({ worktree: fixture.worktree, expectedHead: fixture.head, files_modified: COMMENT_FILES });
+    const retry = { previous: 'duty-first', findings: [INLINE_FINDING], head: fixture.head, tree };
+    await assert.rejects(admitted(undefined), /already has changes/);
+    await assert.rejects(admitted({ ...retry, tree: '0'.repeat(40) }), /recorded head and scoped tree/);
+    await assert.rejects(admitted(retry), /invalid native host authority/);
+    assert.equal(fixture.prompts.length, 0);
+  } finally { removeFixture(fixture); }
+});
+
 test('comments: the same executor finding twice refuses the run and signs nothing', async () => {
   const inline = (worktree) => writeTree(worktree, { 'src/app.js': INLINE });
   const fixture = commentExecutor([inline, inline]);
@@ -3348,7 +3400,51 @@ test('comments: a request that supplies commentFindings is refused before any la
   } finally { removeFixture(fixture); }
 });
 
-function commentRepair(rounds, { role = 'ci-fix', hostOptions = {} } = {}) {
+// @contract: a fresh host instance whose admission gate accepts a stub authority; the cached modules are restored.
+function hostPastAdmission() {
+  const boundaryFile = require.resolve('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
+  const hostFile = require.resolve('../../plugins/delivery-pipeline/scripts/claude-delivery-host.cjs');
+  const boundary = require(boundaryFile), cached = require.cache[hostFile];
+  require.cache[boundaryFile].exports = { ...boundary, withEpicAdmission: (_authority, launch) => launch() };
+  delete require.cache[hostFile];
+  try { return require(hostFile); }
+  finally {
+    require.cache[boundaryFile].exports = boundary;
+    require.cache[hostFile] = cached;
+  }
+}
+
+for (const role of ['ci-fix', 'review-fix']) {
+  test(`comments: a coordinator Claude ${role} settles its finding and the next attempt receives it`, async () => {
+    const entry = {};
+    const settled = [];
+    const inline = (worktree) => writeTree(worktree, { 'src/app.js': INLINE });
+    const authority = { kind: 'duty', dispatchId: `dispatch-${crypto.randomUUID()}`, entry, inspect() { return entry; },
+      completeWithFinding(finding) { settled.push(finding); return settled.length === 1; } };
+    const fixture = commentRepair([inline, inline], { role, create: hostPastAdmission().createClaudeDeliveryHost,
+      hostOptions: { epicAdmission: authority } });
+    try {
+      const file = path.join(fixture.worktree, 'dist', role === 'ci-fix' ? '.shipyard-ci-failure.log' : '.review.json');
+      if (role === 'review-fix') fs.writeFileSync(file, '{}\n');
+      fixture.args.prs[0][role === 'ci-fix' ? 'failureEvidence' : 'reviewEvidence'] = { path: file,
+        sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+      const [first] = await fixture.run();
+      assert.equal(first.status, 'verification_failed', JSON.stringify(first));
+      assert.equal(fixture.prompts.length, 1);
+      assert.deepEqual([settled[0].findings, settled[0].head], [[INLINE_FINDING], fixture.head]);
+      entry.comment_retry = { previous: 'duty-first', ...settled[0] };
+      authority.dispatchId = `dispatch-${crypto.randomUUID()}`;
+      const [second] = await fixture.run();
+      assert.equal(second.status, 'verification_failed', JSON.stringify(second));
+      assert.deepEqual(commentFindingsIn(fixture.prompts[1]), [INLINE_FINDING]);
+      assert.equal(fixture.prompts.length, 2);
+      assert.equal(git(fixture.worktree, 'rev-parse', 'HEAD'), fixture.head);
+      assert.deepEqual(fixture.calls, { published: 0, actions: 0 });
+    } finally { removeFixture(fixture); }
+  });
+}
+
+function commentRepair(rounds, { role = 'ci-fix', hostOptions = {}, create = createClaudeDeliveryHost } = {}) {
   const review = role === 'review-fix';
   const calls = { published: 0, actions: 0 };
   const config = { status: 'fixed', needsReviewFix: review,
@@ -3368,7 +3464,7 @@ function commentRepair(rounds, { role = 'ci-fix', hostOptions = {} } = {}) {
     rounds[fixture.prompts.length](fixture.worktree);
     return launch(prompt, launchOptions);
   };
-  const host = createClaudeDeliveryHost({
+  const host = create({
     graphDir: fixture.graphDir, controller: fixture.controller, runtimeHost: fixture.runtimeHost,
     storageRoot: path.join(fixture.root, 'comment-repair-storage'),
     getPullRequest: () => ({ number: 303, state: 'OPEN', headRefName: 'ticket/T-38-03',
