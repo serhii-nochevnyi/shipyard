@@ -319,6 +319,7 @@ for (const [gsdRole, logicalRole, sandbox] of [
         assert.match(result.artifact_index.sha256, /^[a-f0-9]{64}$/);
       } else {
         assert.match(f.calls[0].context.prompt, /Return your checker conclusion/);
+        assert.match(f.calls[0].context.prompt, /Run commands from the worktree root, without `cd`\./);
         assert.equal(result.verdict, 'pass');
       }
     } finally { f.clean(); }
@@ -2723,6 +2724,22 @@ test('a seal names the repository identity when the request supplies none and ke
     assert.equal(legacy.repository, 'owner/repo');
     assert.equal(sealScope({ worktree: root, phase: 38, repository: { repository_id: 'owner/repo' } }, output, 's').repository, 'owner/repo');
   } finally { fs.rmSync(base, { recursive: true, force: true }); }
+});
+
+test('checker callback completes an informational-only result and keeps its verdict', async () => {
+  const f = fixture();
+  try {
+    const originalLaunch = f.host.launchTypedGsd;
+    f.host.launchTypedGsd = async (selection, context) => ({
+      ...await originalLaunch(selection, context),
+      last_agent_message: JSON.stringify({ verdict: 'issues_found', summary: 'Advisory only.',
+        findings: [{ severity: 'info', message: 'Note.' }] }),
+    });
+    const result = await f.create().run({ gsd_role: 'gsd-plan-checker', prompt: 'Check the original plan.' });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.verdict, 'issues_found');
+    assert.equal(JSON.parse(fs.readFileSync(result.artifact_index.path)).verdict, 'issues_found');
+  } finally { f.clean(); }
 });
 
 for (const verdict of ['pass', 'issues_found', 'blocked', 'missing']) {

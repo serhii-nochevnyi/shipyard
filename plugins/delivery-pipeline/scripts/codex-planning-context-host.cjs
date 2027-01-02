@@ -10,6 +10,7 @@ const { normalizeScope } = require('./codex-runtime-host.cjs');
 const { validateContextPacket } = require('./context-packet.cjs');
 const modelPolicy = require('./model-policy.cjs');
 const { createDurableRecorder } = require('./dispatch-boundary.cjs');
+const { checkerPasses } = require('./checker-result.cjs');
 const { isDeepStrictEqual } = require('node:util');
 
 const MAX_ARGS_BYTES = 4 * 1024 * 1024;
@@ -204,7 +205,7 @@ function completedResult(waited, scope, request, options) {
       'original planning result has no semantic completion');
   }
   if (request.gsd_role === 'gsd-plan-checker'
-      && (result.schema !== 'shipyard.checker-result.v1' || result.verdict !== 'pass')) {
+      && (result.schema !== 'shipyard.checker-result.v1' || !checkerPasses(result))) {
     refuse('CHECKER_VERDICT_UNVERIFIED', 'original checker result has no explicit semantic pass');
   }
   const receipt = result.receipt;

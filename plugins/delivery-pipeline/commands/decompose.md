@@ -307,12 +307,14 @@ The checker returns `shipyard.checker-result.v1` with an explicit `verdict`
 (`pass`, `issues_found`, or `blocked`), a short summary, findings, its independently
 verified application receipt, and an `artifact_index` for the original result,
 receipt/transcript references and checked PLAN digests. A verified receipt
-proves the launch, not a positive checker conclusion. Only `verdict: pass` with
-`status: completed` may advance to Gate 2. Missing/invalid semantic output refuses
+proves the launch, not a positive checker conclusion. Only `status: completed`
+may advance to Gate 2: `verdict: pass`, or `verdict: issues_found` whose findings
+are all `info` (the reported verdict stays sealed). Any `warning` or `blocker`
+finding stops. Missing/invalid semantic output refuses
 with `CHECKER_VERDICT_UNVERIFIED`; retain negative results and retry only the
 failed checker, preserving accepted researcher/planner output and PLAN bytes.
-An `issues_found` verdict is not a retry: it starts a revision cycle (Step 2,
-item 6).
+An `issues_found` verdict with a `warning` or `blocker` finding is not a retry:
+it starts a revision cycle (Step 2, item 6).
 
 Codex relay proof must be the first standalone `TASK_SHA256=<computed digest>`
 forwarded text item of the first tool call after reading the exact TASK_FILE.
@@ -507,7 +509,8 @@ context first, then one callback set, then materialization verification.
    file-overlap guarantee for that entry.
 6. Revision loop. The checker is read-only, like GSD's own `gsd-plan-checker`:
    it never edits `CONTEXT.md` or any `PLAN.md`, and a checker that changes a
-   phase file is refused with `FOREIGN_EDIT`. On `verdict: issues_found`,
+   phase file is refused with `FOREIGN_EDIT`. On `verdict: issues_found` with a
+   `warning` or `blocker` finding (only informational findings advance),
    re-dispatch `gsd-planner` through the host as a revision (same context and
    signals, the checker findings in its prompt, a new dispatch and receipt) so
    the planner re-seals `CONTEXT.md` and every `PLAN.md`, then dispatch a fresh
@@ -525,8 +528,9 @@ context first, then one callback set, then materialization verification.
    when Nyquist validation is on and the research has a `## Validation
    Architecture` section, the host seeds it from the runtime's GSD template
    before the planner launches (GSD plan-phase step 5.5) and never overwrites it.
-   Run at most 3 revision cycles; if the checker still returns `issues_found`,
-   or returns `blocked` at any point, stop with a BLOCK for a human. Never run
+   Run at most 3 revision cycles; if the checker still returns `issues_found`
+   with a `warning` or `blocker` finding, or returns `blocked` at any point,
+   stop with a BLOCK for a human. Never run
    `/gsd-plan-review-convergence` inside the checker callback, never open an
    opaque Skill, never skip the loop as a tuning choice, and never synthesize a
    convergence result without a verified checker receipt.

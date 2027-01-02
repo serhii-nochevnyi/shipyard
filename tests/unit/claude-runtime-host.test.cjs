@@ -627,6 +627,15 @@ test('typed GSD launch applies --agent and proves it in SessionStart and agent-s
     assert.ok(capturedArgs.includes('--strict-mcp-config'));
     assert.equal(capturedArgs[capturedArgs.indexOf('--tools') + 1], 'Bash,Read,Glob,Grep');
     assert.equal(capturedArgs[capturedArgs.indexOf('--allowedTools') + 1], 'Bash,Read,Glob,Grep');
+    assert.equal(capturedArgs[capturedArgs.indexOf('--permission-mode') + 1], 'dontAsk');
+    assert.equal(capturedArgs[capturedArgs.indexOf('--permission-prompts') + 1], 'none');
+    assert.equal(capturedArgs[capturedArgs.indexOf('--setting-sources') + 1], '');
+    const settings = JSON.parse(capturedArgs[capturedArgs.indexOf('--settings') + 1]);
+    assert.deepEqual(Object.keys(settings.permissions), ['blockReadsOutsideWorkingDirectories', 'deny']);
+    assert.equal(settings.permissions.blockReadsOutsideWorkingDirectories, true);
+    assert.equal(settings.sandbox.enabled, true);
+    assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
+    assert.equal(settings.sandbox.autoAllowBashIfSandboxed, true);
     assert.deepEqual(result.applicationEvidence.gsd_agent_evidence, {
       schema: 'shipyard.gsd-agent-application.v1',
       runtime: 'claude',

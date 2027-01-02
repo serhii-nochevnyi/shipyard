@@ -1534,3 +1534,17 @@ for (const verdict of ['pass', 'issues_found', 'blocked', 'missing']) {
     } finally { f.clean(); }
   });
 }
+
+test('Claude plan checker prompt keeps commands at the worktree root', async () => {
+  const f = preparedPhaseFixture();
+  try {
+    const { deps, calls } = successDependencies(f, { store: path.join(f.root, 'store'),
+      mutateEvidence(value) {
+        value.output = { verdict: 'issues_found', summary: 'Advisory only.', findings: [{ severity: 'info', message: 'Note.' }] };
+      } });
+    const result = await runDecomposition(request(f.worktree, 'gsd-plan-checker'), deps);
+    assert.match(calls[0].prompt, /Run commands from the worktree root, without `cd`\./);
+    assert.equal(result.status, 'completed');
+    assert.equal(result.verdict, 'issues_found');
+  } finally { f.clean(); }
+});
