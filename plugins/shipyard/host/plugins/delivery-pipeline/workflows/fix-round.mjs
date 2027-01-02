@@ -138,6 +138,7 @@ const hostFinalizesCommit = argv && argv.hostFinalizesCommit === true
 // Stated here because this path builds prompts deterministically and therefore
 // bypasses the skill's language block (see executors.mjs for the full reasoning).
 const artifactLanguage = (argv && argv.artifactLanguage) || 'English'
+const commentPolicySentence = 'Keep added code comments to required directives, licence/generated markers, or one-line @invariant:, @security:, or @contract: markers of at most 120 characters. Do not add explanatory, historical, ticket, or multi-line comments; remove narration that repeats the code.'
 
 // BEFORE the reference-path check, on purpose: a round with no PRs dispatches
 // nobody, so it needs no reference to hand anybody. Checked the other way round,
@@ -341,6 +342,7 @@ function buildPrompt(p) {
         `</ATTEMPT-HISTORY>`,
       ] : []),
       ...commentFindingLines(p.commentFindings),
+      commentPolicySentence,
       `Write complete hypotheses, changed paths, verification commands and outputs, review dispositions, and unresolved findings to ${p.worktreePath}/.shipyard-repair-evidence.md.`,
       `Every checkable claim must name the command and relevant output or exit status. Keep edits within the ticket's files_modified scope.`,
       `Language: write artifacts in ${artifactLanguage}.`,
@@ -398,11 +400,11 @@ function buildPrompt(p) {
   steps.push(
     ``,
     `Rule zero: every checkable claim about the codebase, a test, delivery state, or a completed action must name the exact command that checked it and the relevant path, output, or exit status. If a claim cannot be checked by a command, label it as an assumption or unknown and state the next check. A claim without command-backed evidence is not verification.`,
-    `Keep added code comments to required directives, licence/generated markers, or one-line @invariant:, @security:, or @contract: markers of at most 120 characters. Do not add explanatory, historical, ticket, or multi-line comments; remove narration that repeats the code.`,
+    commentPolicySentence,
     ``,
     `Language: every artifact you produce — code, comments, commit messages, review replies — is written in ${artifactLanguage}, regardless of the language used elsewhere in this project.`,
     ``,
-    `If you changed code: run the ticket's Verification commands to green — those, scoped as written, never the project's full suite or its e2e run (CI owns those, and this loop re-runs on every round) — then commit atomically referencing ${p.id}. Before pushing, run: node ${commentPolicyScript} check ${p.id} --worktree ${p.worktreePath} --base ${p.base || p.prBase} --json. A non-zero result blocks the push: preview with node ${commentPolicyScript} clean ${p.id} --worktree ${p.worktreePath} --base ${p.base || p.prBase} --json, review the listed lines, and use node ${commentPolicyScript} clean ${p.id} --worktree ${p.worktreePath} --base ${p.base || p.prBase} --apply --json only for those full-line additions. Rerun Verification, amend the commit, and run the check again. Push once only after it passes. Set pushed=true.`,
+    `If you changed code: run the ticket's Verification commands to green — those, scoped as written, never the project's full suite or its e2e run (CI owns those, and this loop re-runs on every round). Before committing, run: node ${commentPolicyScript} clean ${p.id} --worktree ${p.worktreePath} --base ${p.base || p.prBase} --working-tree --apply --json. It removes cleanable comments from the uncommitted work; remove or rewrite by hand any finding it still lists. Rerun Verification, then commit once, referencing ${p.id}. Before pushing, run: node ${commentPolicyScript} check ${p.id} --worktree ${p.worktreePath} --base ${p.base || p.prBase} --json. A non-zero result blocks the push: do not amend or force-push for comment cleanup; return status "escalate". Push once only after it passes. Set pushed=true.`,
     `If you only replied to threads without a code change: pushed=false, status "fixed".`,
     `If nothing needed doing: status "no-op".`,
     `Return only id, pr, pushed, status, notes, and hypothesis. Do not return receipts, application evidence, artifact paths, or complete evidence text; the trusted host seals those from the authenticated dispatch and the evidence file.`,

@@ -9,6 +9,7 @@ const { execFileSync } = require('node:child_process');
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 
 const MAX_MARKER_LENGTH = 120;
+const COMMENT_POLICY_SENTENCE = 'Keep added code comments to required directives, licence/generated markers, or one-line @invariant:, @security:, or @contract: markers of at most 120 characters. Do not add explanatory, historical, ticket, or multi-line comments; remove narration that repeats the code.';
 const GENERATED_PREFIX = 'plugins/shipyard/host/';
 const MAX_REMAINING_FINDINGS = 64;
 const MARKER_PATTERN = /^@(invariant|security|contract)\s*:/i;
@@ -992,7 +993,7 @@ function printClean(result, ticket, before, removed = []) {
     }
     return;
   }
-  console.log(`comment-policy: ${ticket} removed ${removed.length} comment line(s); rerun verification, amend the commit, and run check again`);
+  console.log(`comment-policy: ${ticket} removed ${removed.length} comment line(s); rerun verification, commit the removal without amending, and run check again`);
   if (!result.ok) console.error('comment-policy: manual comments remain; remove or justify them before push');
 }
 
@@ -1159,7 +1160,6 @@ function main(argv = process.argv.slice(2)) {
     after,
     ok: after.ok,
     json: input.json,
-    requires_amend: removed.length > 0,
   };
   printClean(result, input.ticket, before, removed);
   return result.ok ? 0 : 1;
@@ -1167,6 +1167,7 @@ function main(argv = process.argv.slice(2)) {
 
 module.exports = {
   MAX_MARKER_LENGTH,
+  COMMENT_POLICY_SENTENCE,
   repositorySlug,
   extraMarkers,
   languageFor,

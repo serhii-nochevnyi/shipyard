@@ -600,10 +600,12 @@ Notes on the review mechanics:
   supported code/config files. Publication allows only required directives,
   licence/generated markers, and one-line `@invariant:`, `@security:`,
   or `@contract:` markers up to 120 characters. Explanatory, historical,
-  ticket, and multi-line comments block publication. The dry-run `clean`
-  command previews removable full-line additions; `clean --apply` is explicit,
-  leaves inline/multiline comments untouched, and requires verification plus an
-  amended commit before the gate is retried.
+  ticket, and multi-line comments block publication. The delivery host removes
+  cleanable full-line additions before verification and signing, except in files
+  that have a generated copy, whose findings come back to the agent; nobody
+  amends or pushes for cleanup. A role that commits for itself runs `clean
+  --working-tree --apply`, reruns verification, then commits once. Inline and
+  multiline comments are left for manual handling.
 - Both bots can be wrong: the fix agent is obliged to **verify every
   comment against the code** and has the right to respond with a reasoned disagreement. The goal
   of the cycle is "no unresolved threads", not "all the bots' whims fulfilled".

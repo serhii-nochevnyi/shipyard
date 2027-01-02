@@ -31,7 +31,7 @@ const { retryableFailure: retryableVerificationFailure, failureContext, schedule
   failureReason: verificationFailureReason } = hostVerification;
 const { loadConfig, repoValue } = require('./pipeline-config.cjs');
 const { resolveExecutorSandbox, resolveSandboxGrant, ticketRepoSlug } = require('./executor-sandbox.cjs');
-const { cleanWorkingTree } = require('./comment-policy.cjs');
+const { cleanWorkingTree, COMMENT_POLICY_SENTENCE } = require('./comment-policy.cjs');
 const { createRunScope } = require('./run-scope.cjs');
 const { createRunController, renewVerifiedLease, DEFAULT_LEASE_TTL_MS } = require('./run-controller.cjs');
 const { hintForError, stripControl } = require('./refusal-hints.cjs');
@@ -2688,6 +2688,7 @@ function prepareRepair(options, scope, context) {
     + 'Each reply, evidence.command and evidence.result must be a nonempty string of at most 4096 bytes; no additional disposition or evidence fields are allowed. '
     + 'Only unresolved thread IDs can be resolved. If status="escalate", every disposition must use reply or escalate; '
     + 'reply-and-resolve is forbidden for ALL findings in that result, including findings individually repaired. Escalations remain unresolved.\n'
+    + COMMENT_POLICY_SENTENCE + '\n'
     + canonical({ work_context: repairWorkContext(subject, history.history), files_modified: prepared.commit.files_modified })
     + planDeliveryBlock(prepared.delivery, prepared.plan.path) + verificationAssignmentBlock(prepared.verificationAssignment);
   const subjectBytes = Buffer.byteLength(canonical(subject)), promptBytes = Buffer.byteLength(prompt);
@@ -5037,7 +5038,8 @@ function createCodexDeliveryHost(options = {}) {
       const committingPrompt = base => base + '\n\nYou are an executor already dispatched inside the active coordinator-owned Shipyard delivery loop. The coordinator owns setup and dispatch. Do not restart shipyard-route, bootstrap, marketplace installation, investigate, decomposition, or a second delivery orchestrator. Implement the delivered PLAN within files_modified and the existing sandbox boundaries. Leave changes uncommitted. The trusted host will stage, sign, and verify the commit.'
         + planDeliveryBlock(prepared.delivery, prepared.plan.path)
         + verificationAssignmentBlock(prepared.verificationAssignment)
-        + (request.role === 'executor' ? executorResultPrompt(prepared) : '');
+        + (request.role === 'executor' ? executorResultPrompt(prepared) : '')
+        + '\n\n' + COMMENT_POLICY_SENTENCE;
       const retryContext = retryPrompt => {
         const next = { ...originalContext };
         for (const [name, value] of [['run_id', scope.run_id], ['ticket', scope.ticket], ['phase', scope.phase],

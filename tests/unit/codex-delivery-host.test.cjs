@@ -24,6 +24,7 @@ const policy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs
 const { createDurableRecorder } = require('../../plugins/delivery-pipeline/scripts/dispatch-boundary.cjs');
 const { createPlanningWriterLease } = require('../../plugins/delivery-pipeline/scripts/planning-writer-lease.cjs');
 const { runBounded } = require('../../plugins/delivery-pipeline/scripts/command-runner.cjs');
+const { COMMENT_POLICY_SENTENCE } = require('../../plugins/delivery-pipeline/scripts/comment-policy.cjs');
 const {
   createCodexDeliveryHost,
   createFinalizationRecoveryHost,
@@ -474,6 +475,7 @@ test('dynamic executor resolves Sol/low through the boundary with worktree write
     assert.match(call.context.prompt,
       /Leave changes uncommitted\. The trusted host will stage, sign, and verify the commit\.\n\n<TICKET-CONTRACT path="\.planning\/PLAN\.md"/);
     assert.match(call.context.prompt, /# approved plan/);
+    assert.ok(call.context.prompt.includes(COMMENT_POLICY_SENTENCE));
     assert.equal(result.receipt.compliance, 'verified');
     assert.equal(result.receipt.applied_model, 'gpt-6.1-sol');
     assert.equal(result.receipt.applied_effort, 'low');
@@ -4166,6 +4168,7 @@ async function originalFixerFixture(outcome, mutation, evolution = null, histori
           assert.ok(String(prompt).includes('If status="escalate", every disposition must use reply or escalate'));
           assert.ok(String(prompt).includes('reply-and-resolve is forbidden for ALL findings in that result'));
           }
+          assert.ok(String(prompt).includes(COMMENT_POLICY_SENTENCE));
           if (policyComment) commentPrompts.push(String(prompt).trim());
           user.payload.content = [{ type: 'input_text', text: mutation === 'native-context' ? 'Repair a foreign subject.' : String(prompt).trim() }];
         }, end() {

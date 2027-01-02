@@ -75,6 +75,7 @@ const { parseRequest, REQUEST_SCHEMA: ROLE_REQUEST_SCHEMA } = require('../../plu
 const { validateContextPacket } = require('../../plugins/delivery-pipeline/scripts/context-packet.cjs');
 const modelPolicy = require('../../plugins/delivery-pipeline/scripts/model-policy.cjs');
 const prHygiene = require('../../plugins/delivery-pipeline/scripts/pr-hygiene.cjs');
+const { COMMENT_POLICY_SENTENCE } = require('../../plugins/delivery-pipeline/scripts/comment-policy.cjs');
 
 suite('deliver-dispatch — front-to-dispatch entry point');
 
@@ -1176,6 +1177,7 @@ test('a Codex request passes the real validateArgs', async () => {
     });
     assert.equal(captured.scope.ticket, fixture.id);
     assert.equal(captured.scope.worktree, fs.realpathSync(fixture.root));
+    assert.ok(captured.context.prompt.includes(COMMENT_POLICY_SENTENCE));
     const { resolution } = validateArgs({ role: captured.role, signals: captured.signals, context: captured.context });
     assert.equal(resolution.role, 'executor');
   } finally {
