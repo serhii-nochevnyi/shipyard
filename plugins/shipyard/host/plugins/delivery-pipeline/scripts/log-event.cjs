@@ -257,7 +257,8 @@ function coerce(v) {
 // `signature` is failure-signature.cjs's four hex characters and appears on
 // nineteen journal lines, and a rule that matched hex-looking values would refuse
 // every one of them. Add a key here when a writer starts recording a second sha.
-const SHA_FIELDS = new Set(['head', 'head_sha']);
+const SHA_FIELDS = new Set(['head', 'head_sha', 'merged_tree']);
+const EVIDENCE_FIELDS = ['verification_evidence', 'merged_tree'];
 const FULL_SHA = /^[0-9a-fA-F]{40}$/;
 
 const rec = { ts: new Date().toISOString(), event };
@@ -293,8 +294,10 @@ for (const pair of pairs) {
     rec[key] = raw.toLowerCase();
     continue;
   }
-  rec[key] = coerce(raw);
+  rec[key] = key === 'verification_evidence' ? raw : coerce(raw);
 }
+for (const key of EVIDENCE_FIELDS) if (rec[key] === '') delete rec[key];
+const supplied = EVIDENCE_FIELDS.filter((key) => rec[key] !== undefined);
 
 // The fields a DECLARED event needs to be worth reading back. Warned about, not
 // refused — same rule as the role check below, and for the same reason: losing a
@@ -424,6 +427,13 @@ function journalAuthority() {
   const { createRepositoryEffectStore, epicKey } = require('./run-store.cjs');
   const { dutyContext, gitEnvironment, includesBase, remoteOid, requireFact } = require('./base-merge.cjs');
   requireFact(!(duty && effect), 'journal requires one authority selector');
+  requireFact(event !== 'base_merge' || !(duty || effect) || !supplied.length,
+    'base_merge takes verification_evidence and merged_tree from the settled claim, not from the caller');
+  let proven = {};
+  const prove = (proof) => {
+    proven = proof.verification_evidence
+      ? { verification_evidence: proof.verification_evidence, merged_tree: proof.merged_tree } : {};
+  };
   const markers = Object.values(createRepositoryEffectStore().read().protections);
   let rows = {};
   let board = {};
@@ -494,6 +504,7 @@ function journalAuthority() {
           && proof?.ticket === ticket && proof.pr === rec.pr && proof.head === auth.live.head.sha && proof.base === rec.base
           && holdsBase(row.entry.worktree, proof, auth.live.base.sha) && rec.head === proof.head,
         'base_merge requires the authenticated completed push');
+        prove(proof);
       } else {
         requireFact(rec.head === auth.live.head.sha || rec.head_sha === auth.live.head.sha,
           'the journal requires the exact validated PR head');
@@ -501,7 +512,7 @@ function journalAuthority() {
       }
     };
     check();
-    return { check, id: duty, commit: auth.owner
+    return { check, id: duty, proven: () => proven, commit: auth.owner
       ? write => auth.controller.updateEpic(auth.owner, () => { auth.get(); write(); })
       : null };
   }
@@ -534,9 +545,10 @@ function journalAuthority() {
       && proof.base === rec.base && proof.base === live.base.ref && proof.branch === live.head.ref
       && holdsBase(claim.operation.details.worktree, proof, live.base.sha),
     'journal effect does not establish a completed push on the exact live PR');
+    prove(proof);
   };
   check();
-  return { check, id: effect, commit: owner ? write => controller.updateEpic(owner, () => {
+  return { check, id: effect, proven: () => proven, commit: owner ? write => controller.updateEpic(owner, () => {
     const { claim } = controller.readEffect(owner, effect);
     requireFact(claim?.status === 'settled' && claim.settlement.evidence.head === rec.head,
       'the completed effect changed before the journal append');
@@ -544,20 +556,59 @@ function journalAuthority() {
   }) : write => write() };
 }
 
+// @security: without a claim the two evidence fields count only against an authenticated passing run of this tree.
+function claimlessEvidence() {
+  if (event !== 'base_merge' || selectors['--duty'] || selectors['--effect'] || !supplied.length) return false;
+  const { gitEnvironment, gitProbe, passingEvidence, requireFact, verificationPlan, verificationStateRoot } =
+    require('./base-merge.cjs');
+  requireFact(supplied.length === EVIDENCE_FIELDS.length, 'verification_evidence and merged_tree are recorded together');
+  const ticket = typeof rec.ticket === 'string' ? rec.ticket.toUpperCase() : null;
+  const graph = fs.realpathSync(GRAPH_DIR);
+  const row = JSON.parse(fs.readFileSync(path.join(graph, 'tickets.json'), 'utf8')).tickets?.[ticket];
+  requireFact(row, 'the ticket is not in the graph');
+  let view = {};
+  try { view = JSON.parse(fs.readFileSync(path.join(graph, 'delivery-state.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const board = (view.tickets || view)[ticket];
+  const plan = verificationPlan(graph, row);
+  requireFact(plan && passingEvidence(verificationStateRoot(), rec.verification_evidence,
+    { ticket, planSha256: plan.planSha256, tree: rec.merged_tree }),
+  'no authenticated passing run of this ticket and PLAN covers merged_tree');
+  requireFact(FULL_SHA.test(rec.head), 'the merged head is required');
+  const env = gitEnvironment();
+  const tree = [board?.repo_resolution?.repository_root, plan.project, process.cwd()].filter(Boolean).reduce((found, root) => {
+    if (found) return found;
+    try { return gitProbe(root, ['rev-parse', '--verify', `${rec.head}^{tree}`], env).trim(); } catch { return null; }
+  }, null);
+  requireFact(tree === rec.merged_tree, 'merged_tree is not the tree of the named head');
+  if (rec.pr !== undefined) {
+    const recorded = [board?.pr, board?.pr_binding?.number,
+      require('./pr-ledger.cjs').readLedger(graph).entries[ticket]?.number];
+    requireFact(Number.isSafeInteger(rec.pr) && recorded.includes(rec.pr), 'pr is not the recorded PR of the ticket');
+  }
+  return true;
+}
+
+let refusedBy = 'verification evidence';
 try {
+  const claimless = claimlessEvidence();
+  refusedBy = 'duty authority';
   const authority = journalAuthority();
   if (authority?.id) rec.intent_id = authority.id;
   const append = () => {
-    if (authority?.id && fs.existsSync(LOG)) {
+    Object.assign(rec, authority?.proven?.());
+    if ((authority?.id || claimless) && fs.existsSync(LOG)) {
       const lines = fs.readFileSync(LOG, 'utf8').trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line));
-      const prior = lines.find(line => line.event === rec.event && line.intent_id === authority.id
+      const same = (line) => {
+        const { ts: _old, ...before } = line;
+        const { ts: _new, ...after } = rec;
+        return require('./run-controller.cjs').digest(before) === require('./run-controller.cjs').digest(after);
+      };
+      if (claimless && !authority?.id && lines.some(same)) return;
+      const prior = authority?.id && lines.find(line => line.event === rec.event && line.intent_id === authority.id
         && line.ticket === rec.ticket && line.pr === rec.pr && (event !== 'attempt' || line.n === rec.n));
       if (prior) {
-        const { ts: _old, ...before } = prior;
-        const { ts: _new, ...after } = rec;
-        if (require('./run-controller.cjs').digest(before) !== require('./run-controller.cjs').digest(after)) {
-          throw new Error('journal selector was already recorded with different evidence');
-        }
+        if (!same(prior)) throw new Error('journal selector was already recorded with different evidence');
         return;
       }
     }
@@ -569,9 +620,12 @@ try {
     authority.check();
     withLock(lockDirFor(path.resolve(GRAPH_DIR, '../..')), 'state', () => authority.commit(append),
       { label: 'epic duty journal' });
+  } else if (claimless) {
+    const { withLock, lockDirFor } = require('./lock.cjs');
+    withLock(lockDirFor(path.resolve(GRAPH_DIR, '../..')), 'state', append, { label: 'evidence journal' });
   } else append();
 } catch (error) {
-  console.error(`log-event: duty authority refused: ${error.message}`);
+  console.error(`log-event: ${refusedBy} refused: ${error.message}`);
   process.exit(1);
 }
 // Relative only while it stays inside cwd; a `--graph` elsewhere otherwise

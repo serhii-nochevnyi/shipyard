@@ -2133,13 +2133,17 @@ function createRunController(options = {}) {
         repair.progress = checkpointData({ mutation_started: observed.mutation_started, head: observed.head ?? null });
       }
       if (result !== undefined) {
+        const verified = result?.verification_evidence !== undefined || result?.merged_tree !== undefined;
         if (repair.result && stable(repair.result) !== stable(result)
             || !object(result) || !['applied', 'not_applied'].includes(result.disposition)
             || !validOid(result.head) || result.base !== details.base_oid
+            || verified && (result.disposition !== 'applied' || !validOid(result.merged_tree)
+              || !/^[0-9a-f]{64}$/.test(result.verification_evidence || ''))
             || result.disposition === 'not_applied' && (stage !== 'pre-pr-reconcile' || result.head !== details.initial_head)) {
           refuse('EFFECT_HELD', 'the helper result contradicts the reserved repair');
         }
-        repair.result = checkpointData({ disposition: result.disposition, head: result.head, base: result.base });
+        repair.result = checkpointData({ disposition: result.disposition, head: result.head, base: result.base,
+          ...(verified && { verification_evidence: result.verification_evidence, merged_tree: result.merged_tree }) });
       }
       return { id, ...clone(details), repair: clone(repair) };
     });

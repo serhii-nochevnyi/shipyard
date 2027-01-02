@@ -1055,7 +1055,7 @@ process.exit(result.status ?? 1);
   assert.equal(f.git(f.root, 'rev-parse', 'origin/' + f.refs.b), f.seed);
 });
 
-function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond = false } = {}) {
+function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond = false, checked = false } = {}) {
   const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'shipyard-real-publication-')));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const root = path.join(temp, 'project'), worktree = path.join(temp, 'ticket'), origin = path.join(temp, 'origin.git');
@@ -1082,7 +1082,11 @@ function prePrDispatchFixture(t, { legacy = false, rootTicket = false, diamond =
   git(root, 'init', '-qb', 'main');
   for (const [key, value] of Object.entries({ 'user.name': 'Publish Test', 'user.email': 'publish@example.test',
     'commit.gpgsign': 'false' })) git(root, 'config', key, value);
-  write(path.join(root, plan), '---\nphase: 55\nplan: 14\nfiles_modified: ["owned.js"]\n---\n\n## Verification commands\n\n- `node -e "1"`\n');
+  const check = checked ? checkScript(temp, gitBin, path.join(root, '.git/shipyard-git.lock/owner.json')) : null;
+  write(path.join(root, plan), '---\nphase: 55\nplan: 14\nfiles_modified: ["owned.js"]\n---\n\n## Verification commands\n\n'
+    + `- \`${check ? check.argv.join(' ') : 'node -e "1"'}\`\n`);
+  json(path.join(root, '.planning/config.json'), { delivery_pipeline: { verification_commands: { default: [
+    { argv: check ? check.argv : ['node', '-e', '1'], profile: 'host' }] } } });
   json(path.join(root, 'plugins/delivery-pipeline/.claude-plugin/plugin.json'), { name: 'shipyard' });
   write(path.join(root, 'owned.js'), 'module.exports = 1;\n');
   git(root, 'add', '.');
@@ -1333,7 +1337,7 @@ else if (args[0] === 'label') {
   });
   const stage = (id, action, callback) => scoped(() => controller.stagedEffect(scope, id, action, callback));
   const review = id => scoped(() => controller.readEffect(scope, id).claim);
-  return { git, worktree, origin, branch, initial, baseOid, effects, barrier, release, model, takeover, reconcile, effectProcessPresent,
+  return { git, worktree, origin, branch, initial, baseOid, effects, barrier, release, model, takeover, reconcile, effectProcessPresent, check,
     carrierHead, settlePreUpgrade, recovery, reserveReview, review, stage, publish: extra => launch(args, extra),
     claim: () => scoped(() => controller.readEffect(scope, intent).claim) };
 }
@@ -2168,3 +2172,361 @@ function repairsAndPublishesAfter(f, duty, env) {
   }
   assert.equal(f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branchB), f.git(f.b, 'rev-parse', 'HEAD'));
 }
+
+const CHECK_PLAN = '.planning/phases/55-verify/55-01-PLAN.md';
+
+function checkScript(dir, gitBin, lock) {
+  const log = path.join(dir, 'verify.jsonl'), mode = path.join(dir, 'verify-mode'), file = path.join(dir, 'check.cjs');
+  fs.writeFileSync(file, `const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const git = (...args) => execFileSync(${JSON.stringify(gitBin)}, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ head: git('rev-parse', 'HEAD'), locked: fs.existsSync(${JSON.stringify(lock)}) }) + '\\n');
+const mode = fs.existsSync(${JSON.stringify(mode)}) ? fs.readFileSync(${JSON.stringify(mode)}, 'utf8') : '';
+if (mode === 'fail') {
+  console.log('password=hunter2-not-for-output');
+  console.error('verification broke');
+  process.exit(1);
+}
+if (mode) git(...JSON.parse(mode));
+`);
+  return {
+    argv: ['node', file],
+    runs: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [],
+    set: value => fs.writeFileSync(mode, typeof value === 'string' ? value : JSON.stringify(value)),
+    clear: () => fs.rmSync(mode, { force: true }),
+  };
+}
+
+function writeCheckPlan(root, argv) {
+  fs.mkdirSync(path.dirname(path.join(root, CHECK_PLAN)), { recursive: true });
+  fs.writeFileSync(path.join(root, CHECK_PLAN), `## Verification commands\n\n- \`${argv.join(' ')}\`\n`);
+  fs.writeFileSync(path.join(root, '.planning/config.json'), JSON.stringify({ delivery_pipeline: {
+    verification_commands: { default: [{ argv, profile: 'host' }] } } }));
+}
+
+function verifying(t, options) {
+  const f = linkedRepair(t, options);
+  const check = checkScript(f.temp, f.gitBin, lockOwner(f));
+  writeCheckPlan(f.root, check.argv);
+  const file = path.join(f.graph, 'tickets.json');
+  const graph = JSON.parse(fs.readFileSync(file));
+  for (const id of [f.id, f.idB]) graph.tickets[id].plan = CHECK_PLAN;
+  fs.writeFileSync(file, JSON.stringify(graph));
+  const home = path.join(f.temp, 'home.cjs');
+  fs.writeFileSync(home, `require('node:os').homedir = () => ${JSON.stringify(f.temp)};`);
+  const step = (stage, env = {}) => f.run(f.id, f.a, f.refs.a, [],
+    { NODE_OPTIONS: `${f.env.NODE_OPTIONS} --require=${home}`, ...env }, stage);
+  const claim = () => baseRepairs(f)[0];
+  const receiptFile = () => path.resolve(f.a, f.git(f.a, 'rev-parse', '--git-path', `shipyard-${claim().intent_id}.json`));
+  const receipt = () => JSON.parse(fs.readFileSync(receiptFile(), 'utf8'));
+  const amend = change => {
+    const next = receipt();
+    change(next);
+    fs.writeFileSync(receiptFile(), JSON.stringify(next));
+  };
+  const remoteHead = () => f.git(f.origin, 'rev-parse', 'refs/heads/' + f.refs.branch);
+  const headOf = () => f.git(f.a, 'rev-parse', 'HEAD');
+  const treeOf = commit => f.git(f.a, 'rev-parse', commit + '^{tree}');
+  return { f, check, step, claim, receipt, amend, remoteHead, headOf, treeOf };
+}
+
+function passed(result) {
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+function hostEvidence(f) {
+  const stateRoot = path.join(f.temp, '.local', 'state', 'shipyard', 'delivery-effects');
+  return { stateRoot, ...require(path.join(scripts, 'host-verification.cjs')) };
+}
+
+test('verification: a merge that takes an undeclared path runs the PLAN on the merged commit and publishes only then', t => {
+  const v = verifying(t, { conflict: true });
+  const merged = passed(v.step('merge'));
+  assert.equal(merged.result, 'resolved mechanically');
+  assert.deepEqual(v.check.runs(), [{ head: merged.head, locked: false }]);
+  assert.equal(v.remoteHead(), v.f.initial);
+  const { verification_evidence: evidence, merged_tree: tree } = v.receipt();
+  assert.match(evidence, /^[0-9a-f]{64}$/);
+  assert.equal(tree, v.treeOf(merged.head));
+  passed(v.step('publish'));
+  assert.equal(v.check.runs().length, 1);
+  assert.equal(v.remoteHead(), merged.head);
+  const { settlement } = v.claim();
+  assert.equal(settlement.disposition, 'applied');
+  assert.equal(settlement.evidence.verification_evidence, evidence);
+  assert.equal(settlement.evidence.merged_tree, tree);
+});
+
+test('verification: the journal copies the evidence of a verified merge from its settled claim', t => {
+  const v = verifying(t, { conflict: true });
+  const merged = passed(v.step('merge'));
+  const published = passed(v.step('publish'));
+  const journal = extra => require('node:child_process').spawnSync(process.execPath, [path.join(scripts, 'log-event.cjs'),
+    'base_merge', `ticket=${v.f.id}`, 'pr=14', `base=${v.f.refs.a}`, `head=${merged.head}`, `repo=${v.f.slug}`, ...extra,
+    '--graph', v.f.graph, '--effect', published.effect], { cwd: v.f.a, env: v.f.env, encoding: 'utf8', timeout: 60000 });
+  const supplied = journal([`merged_tree=${v.treeOf(merged.head)}`]);
+  assert.notEqual(supplied.status, 0);
+  assert.match(supplied.stderr, /from the settled claim, not from the caller/);
+  assert.deepEqual(journaled(v.f.graph), []);
+  const logged = journal([]);
+  assert.equal(logged.status, 0, logged.stderr);
+  const { evidence } = v.claim().settlement;
+  assert.deepEqual(journaled(v.f.graph).map(row => [row.verification_evidence, row.merged_tree]),
+    [[evidence.verification_evidence, v.treeOf(merged.head)]]);
+});
+
+test('verification: a failing command keeps the local merge, pushes nothing and prints redacted output', t => {
+  const v = verifying(t, { conflict: true });
+  v.check.set('fail');
+  const refused = v.step('merge');
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /check\.cjs: failed/);
+  assert.match(refused.stderr, /verification broke/);
+  assert.doesNotMatch(refused.stdout + refused.stderr, /hunter2/);
+  assert.equal(refused.stdout, '');
+  const local = v.headOf();
+  assert.notEqual(local, v.f.initial);
+  assert.equal(v.remoteHead(), v.f.initial);
+  assert.deepEqual(outcomes(baseRepairs(v.f)), [['linked', null]]);
+  assert.equal(v.receipt().result, undefined);
+  assert.equal(v.receipt().verification_evidence, undefined);
+  assert.notEqual(v.step('publish').status, 0);
+  assert.notEqual(v.step('reconcile').status, 0);
+  assert.equal(v.remoteHead(), v.f.initial);
+  assert.equal(v.headOf(), local);
+  v.check.clear();
+  passed(v.step('reconcile'));
+  passed(v.step('publish'));
+  assert.equal(v.remoteHead(), local);
+  assert.equal(v.check.runs().length, 3);
+});
+
+test('verification: a clean merge onto the published head runs no command', t => {
+  const v = verifying(t);
+  v.check.set('fail');
+  const merged = passed(v.step('merge'));
+  assert.equal(merged.result, 'merged cleanly');
+  passed(v.step('publish'));
+  assert.deepEqual(v.check.runs(), []);
+  assert.equal(v.remoteHead(), merged.head);
+  assert.equal(v.receipt().verification_evidence, undefined);
+  assert.equal(v.claim().settlement.evidence.merged_tree, undefined);
+});
+
+for (const [name, arrange] of [
+  ['the head', v => ['-C', v.f.a, 'commit', '-q', '--allow-empty', '-m', 'moved during verification']],
+  ['the tracking ref', v => ['-C', v.f.a, 'update-ref', 'refs/remotes/origin/' + v.f.refs.a, v.f.seed]],
+  ['the remote base', v => {
+    const writer = path.join(v.f.temp, 'writer');
+    v.f.git(writer, 'switch', '-q', v.f.refs.a);
+    v.f.git(writer, 'commit', '-q', '--allow-empty', '-m', 'later base');
+    return ['-C', writer, 'push', '-q', 'origin', v.f.refs.a];
+  }],
+  ['the live head', v => ['-C', v.f.a, 'push', '-q', '--force', v.f.origin, `${v.f.seed}:refs/heads/${v.f.refs.branch}`]],
+]) test(`verification: a move of ${name} during the command records and pushes nothing`, t => {
+  const v = verifying(t, { conflict: true });
+  v.check.set(arrange(v));
+  const refused = v.step('merge');
+  assert.notEqual(refused.status, 0, refused.stdout);
+  assert.equal(refused.stdout, '');
+  assert.equal(v.check.runs().length, 1);
+  assert.equal(v.receipt().result, undefined);
+  assert.equal(v.receipt().verification_evidence, undefined);
+  assert.equal(v.remoteHead(), name === 'the live head' ? v.f.seed : v.f.initial);
+});
+
+test('verification: a forged or foreign digest in the receipt does not count', t => {
+  const v = verifying(t, { conflict: true });
+  const merged = passed(v.step('merge'));
+  const genuine = v.receipt().verification_evidence;
+  const { stateRoot, readEvidence, evidence } = hostEvidence(v.f);
+  const record = readEvidence(path.join(stateRoot, 'verification', genuine + '.json'), genuine);
+  const foreign = evidence(record.results, { stateRoot, ticket: 'T-99-99', plan_sha256: record.plan_sha256 }).digest;
+  const writer = path.join(v.f.temp, 'writer');
+  v.f.git(writer, 'switch', '-q', v.f.refs.a);
+  v.f.git(writer, 'commit', '-q', '--allow-empty', '-m', 'later base');
+  v.amend(receipt => { receipt.verification_evidence = foreign; });
+  v.check.set(['-C', writer, 'push', '-q', 'origin', v.f.refs.a]);
+  assert.notEqual(v.step('publish').status, 0);
+  assert.equal(v.check.runs().length, 2);
+  assert.equal(v.remoteHead(), v.f.initial);
+  assert.equal(v.receipt().verification_evidence, foreign);
+  v.f.git(v.f.origin, 'update-ref', 'refs/heads/' + v.f.refs.a, v.f.advancedA);
+  v.check.clear();
+  v.amend(receipt => { receipt.verification_evidence = 'f'.repeat(64); });
+  passed(v.step('publish'));
+  assert.equal(v.check.runs().length, 3);
+  assert.equal(v.remoteHead(), merged.head);
+  const replaced = v.claim().settlement.evidence.verification_evidence;
+  assert.match(replaced, /^[0-9a-f]{64}$/);
+  assert.notEqual(replaced, 'f'.repeat(64));
+  assert.equal(v.receipt().verification_evidence, replaced);
+});
+
+for (const passes of [true, false]) test(`verification: a result origin already holds settles ${
+  passes ? 'with the evidence of a passing run' : 'without evidence after a failing run'}`, t => {
+  const v = verifying(t, { conflict: true });
+  const merged = passed(v.step('merge'));
+  v.amend(receipt => {
+    delete receipt.verification_evidence;
+    delete receipt.merged_tree;
+    receipt.push_started = true;
+  });
+  v.f.git(v.f.a, 'push', '-q', v.f.origin, `${merged.head}:refs/heads/${v.f.refs.branch}`);
+  if (!passes) v.check.set('fail');
+  passed(v.step('reconcile'));
+  const { settlement } = v.claim();
+  assert.equal(settlement.disposition, 'applied');
+  assert.equal(settlement.evidence.merged_tree, passes ? v.treeOf(merged.head) : undefined);
+  assert.equal(v.check.runs().length, 2);
+});
+
+for (const holder of ['briefly', 'for good']) test(`verification: a Git lock held ${holder} after the command ${
+  holder === 'briefly' ? 'is retried' : 'refuses with nothing recorded'}`, t => {
+  const v = verifying(t, { conflict: true });
+  const lock = path.dirname(lockOwner(v.f));
+  const take = path.join(v.f.temp, 'take-lock.cjs');
+  fs.writeFileSync(take, `const fs = require('node:fs');
+fs.mkdirSync(${JSON.stringify(lock)});
+fs.writeFileSync(${JSON.stringify(path.join(lock, 'owner.json'))}, JSON.stringify({ token: 'other', pid: process.pid,
+  operation: 'other-repair', group: null, repair_supervisor: true, repair_protocol: 'other', quiescent: false }));
+${holder === 'briefly' ? `require('node:child_process').spawn(process.execPath, ['-e',
+  'setTimeout(() => require("node:fs").rmSync(process.argv[1], { recursive: true, force: true }), 2000)', ${JSON.stringify(lock)}],
+  { detached: true, stdio: 'ignore' }).unref();` : ''}
+`);
+  const file = path.join(v.f.temp, 'check.cjs');
+  fs.appendFileSync(file, `require(${JSON.stringify(take)});\n`);
+  const result = v.step('merge');
+  if (holder === 'briefly') {
+    passed(result);
+    assert.match(v.receipt().verification_evidence, /^[0-9a-f]{64}$/);
+  } else {
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, '');
+    assert.equal(v.receipt().result, undefined);
+    assert.equal(v.remoteHead(), v.f.initial);
+  }
+});
+
+function formFixture(t, { origin = true } = {}) {
+  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'base-form-')));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const root = path.join(temp, 'project'), remote = path.join(temp, 'origin.git');
+  const gitBin = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const git = (...args) => execFileSync(gitBin, ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }).trim();
+  const ticket = 'T-49-02', branch = 'ticket/T-49-02', base = 'epic/49-policy';
+  fs.mkdirSync(root);
+  git('init', '-q', '-b', 'main');
+  for (const [key, value] of Object.entries({ 'user.name': 'Test', 'user.email': 'test@example.test',
+    'commit.gpgsign': 'false' })) git('config', key, value);
+  const commit = (file, value) => {
+    fs.writeFileSync(path.join(root, file), value);
+    git('add', file);
+    git('commit', '-qm', file);
+    return git('rev-parse', 'HEAD');
+  };
+  commit('seed.txt', 'seed\n');
+  git('branch', base);
+  git('switch', '-qc', branch);
+  const published = commit('owned.txt', 'ticket\n');
+  git('switch', '-q', base);
+  commit('base.txt', 'base\n');
+  if (origin) {
+    execFileSync(gitBin, ['init', '--bare', '-q', remote]);
+    git('remote', 'add', 'origin', remote);
+    git('push', '-q', 'origin', base, branch);
+  }
+  git('switch', '-q', branch);
+  fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '.planning/\n');
+  const check = checkScript(temp, gitBin, path.join(root, '.git', 'shipyard-git.lock', 'owner.json'));
+  writeCheckPlan(root, check.argv);
+  const graph = path.join(root, '.planning', 'graph');
+  fs.mkdirSync(graph);
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: {
+    [ticket]: { phase: 49, files: ['owned.txt'], branch, epic: base, plan: CHECK_PLAN } } }));
+  fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({ [ticket]: { pr: 9, branch } }));
+  const preload = path.join(temp, 'home.cjs');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(temp)} });
+require('node:os').homedir = () => ${JSON.stringify(temp)};`);
+  const run = () => require('node:child_process').spawnSync(process.execPath, [script, ticket, '--worktree', root,
+    '--base', base, '--graph', graph, ...(origin ? [] : ['--no-fetch']), '--json'],
+  { encoding: 'utf8', timeout: 60000, env: { ...process.env, NODE_OPTIONS: '--require=' + preload,
+    GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+  return { git, commit, check, run, published };
+}
+
+test('verification: the form without a stage on the published head runs no command', t => {
+  const f = formFixture(t);
+  f.check.set('fail');
+  assert.equal(passed(f.run()).result, 'merged cleanly');
+  assert.deepEqual(f.check.runs(), []);
+});
+
+for (const origin of [true, false]) test(`verification: the form without a stage ${
+  origin ? 'on an unpushed commit' : 'without an origin'} reports success only after the command passes`, t => {
+  const f = formFixture(t, { origin });
+  if (origin) f.commit('owned.txt', 'unpushed\n');
+  const before = f.git('rev-parse', 'HEAD');
+  f.check.set('fail');
+  const refused = f.run();
+  assert.notEqual(refused.status, 0);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /verification broke/);
+  assert.notEqual(f.git('rev-parse', 'HEAD'), before);
+  assert.equal(f.check.runs().length, 1);
+  f.check.clear();
+  f.git('reset', '-q', '--hard', before);
+  const merged = passed(f.run());
+  assert.equal(merged.result, 'merged cleanly');
+  assert.deepEqual(f.check.runs().at(-1), { head: f.git('rev-parse', 'HEAD'), locked: false });
+});
+
+test('verification: a PLAN that cannot be read refuses and a PLAN without commands merges as before', t => {
+  const v = verifying(t, { conflict: true });
+  fs.rmSync(path.join(v.f.root, CHECK_PLAN));
+  const refused = v.step('merge');
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /PLAN .* cannot be read/);
+  assert.equal(v.receipt().result, undefined);
+  fs.writeFileSync(path.join(v.f.root, CHECK_PLAN), '# nothing to run\n');
+  passed(v.step('reconcile'));
+  assert.equal(v.receipt().verification_evidence, undefined);
+  passed(v.step('publish'));
+  assert.deepEqual(v.check.runs(), []);
+});
+
+test('verification: a coordinator-bound publication runs no command', t => {
+  const f = prePrDispatchFixture(t, { checked: true });
+  f.check.set('fail');
+  const invocation = f.publish();
+  const published = require('node:child_process').spawnSync(process.execPath, invocation.args, invocation.options);
+  assert.equal(published.status, 0, published.stderr);
+  assert.deepEqual(f.check.runs(), []);
+  assert.equal(f.claim().progress.repair.result.merged_tree, undefined);
+});
+
+test('verification: an unowned pre-publication merge pushes only after the command passes and records its evidence', t => {
+  const f = prePrDispatchFixture(t, { legacy: true, checked: true });
+  const call = invocation => require('node:child_process').spawnSync(process.execPath, invocation.args, invocation.options);
+  const effects = () => fs.readFileSync(f.effects, 'utf8').trim().split('\n');
+  f.check.set('fail');
+  const refused = call(f.publish());
+  assert.notEqual(refused.status, 0);
+  assert.equal(f.check.runs().length, 1);
+  assert.deepEqual(effects(), ['merge']);
+  assert.equal(f.claim().progress.repair.result, undefined);
+  f.check.clear();
+  const reconciled = call(f.reconcile());
+  assert.equal(reconciled.status, 0, reconciled.stderr);
+  const published = call(f.publish());
+  assert.equal(published.status, 0, published.stderr);
+  const actual = f.git(f.worktree, 'rev-parse', 'HEAD');
+  const { result } = f.claim().progress.repair;
+  assert.equal(result.head, actual);
+  assert.match(result.verification_evidence, /^[0-9a-f]{64}$/);
+  assert.equal(result.merged_tree, f.git(f.worktree, 'rev-parse', actual + '^{tree}'));
+  assert.deepEqual(f.check.runs().at(-1), { head: actual, locked: false });
+  assert.deepEqual(effects(), ['merge', 'push', 'create']);
+});

@@ -42,6 +42,7 @@ const lines = (g) => {
 // characters, because that is what `gate_status` records and a reader holding
 // only the journal cannot lengthen an abbreviation.
 const FULL = 'a'.repeat(39) + '1';
+const EVIDENCE = ['verification_evidence', 'merged_tree'];
 
 suite('log-event — the journal lands beside its graph');
 
@@ -599,6 +600,29 @@ Module._load = function(request, parent, ...args) {
     }
     assert.strictEqual(lines(graph).length, 1);
     assert.strictEqual(JSON.parse(lines(graph)[0]).intent_id, fix);
+    assert.deepStrictEqual(EVIDENCE.filter(key => key in JSON.parse(lines(graph)[0])), []);
+
+    const checked = 'duty-00000000-0000-0000-0000-000000000003';
+    const proven = { verification_evidence: '1'.repeat(64), merged_tree: 'd'.repeat(40) };
+    registration(checked, 'review-fix');
+    observed = { owner_quiescent: true, disposition: 'applied', evidence: { ticket: child, repo, pr: 14,
+      branch: childBranch, base: 'main', base_oid: baseOid, head: FULL, ...proven } };
+    controller.settleEffect(owner, checked);
+    for (const [key, value] of Object.entries(proven)) {
+      const refused = run(project, [...row, `${key}=${value}`, '--duty', checked], current);
+      assert.notStrictEqual(refused.status, 0, key);
+      assert.match(refused.stderr, /from the settled claim, not from the caller/);
+    }
+    assert.strictEqual(lines(graph).length, 1);
+    for (let i = 0; i < 2; i++) {
+      const result = run(project, [...row, '--duty', checked], current);
+      assert.strictEqual(result.status, 0, result.stderr);
+    }
+    assert.strictEqual(lines(graph).length, 2);
+    const verified = JSON.parse(lines(graph)[1]);
+    assert.deepStrictEqual([verified.intent_id, verified.verification_evidence, verified.merged_tree],
+      [checked, proven.verification_evidence, proven.merged_tree]);
+    fs.writeFileSync(path.join(graph, 'delivery-log.jsonl'), lines(graph)[0] + '\n');
 
     const reuseScan = ticket => ['reuse_scan', 'ticket=' + ticket, 'hits=0', 'verdict=fresh', '--graph', graph];
     assert.notStrictEqual(run(project, reuseScan(protectedPrePr), env).status, 0);
@@ -622,6 +646,80 @@ Module._load = function(request, parent, ...args) {
     os.userInfo = original;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+suite('log-event — a claimless base_merge carries only authenticated verification evidence');
+
+function evidenceFixture() {
+  const { dir, project, graph } = scratch();
+  const ticket = 'T-62-01', planFile = '.planning/phases/62-x/62-01-PLAN.md';
+  const planText = '## Verification commands\n\n- `node -e 1`\n';
+  fs.mkdirSync(path.dirname(path.join(project, planFile)), { recursive: true });
+  fs.writeFileSync(path.join(project, planFile), planText);
+  fs.writeFileSync(path.join(graph, 'tickets.json'), JSON.stringify({ tickets: { [ticket]: { plan: planFile } } }));
+  fs.writeFileSync(path.join(graph, 'delivery-state.json'), JSON.stringify({ [ticket]: { pr: 41 } }));
+  const git = (...args) => require('node:child_process').execFileSync('git', ['-C', project,
+    '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  git('init', '-qb', 'main');
+  git('add', '-A');
+  git('commit', '-qm', 'merged');
+  const head = git('rev-parse', 'HEAD'), tree = git('rev-parse', 'HEAD^{tree}');
+  const preload = path.join(dir, 'home.cjs');
+  fs.writeFileSync(preload, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(dir)} });\n`);
+  const { evidence } = require(path.join(path.dirname(SCRIPT), 'host-verification.cjs'));
+  const passed = { argv: ['node', '-e', '1'], outcome: 'passed', tree_after: tree };
+  const record = ({ results = [passed], ...meta } = {}) => evidence(results, {
+    stateRoot: path.join(fs.realpathSync(dir), '.local', 'state', 'shipyard', 'delivery-effects'), ticket,
+    plan_sha256: require('node:crypto').createHash('sha256').update(planText).digest('hex'), ...meta,
+  }).digest;
+  const journal = (pairs) => run(project, ['base_merge', 'ticket=' + ticket, 'base=main', 'head=' + head, ...pairs],
+    { NODE_OPTIONS: '--require=' + preload, SHIPYARD_EPIC_BINDING: undefined });
+  return { dir, project, graph, tree, passed, record, journal };
+}
+
+test('a claimless record with a passing run is accepted with and without the recorded PR, once each', () => {
+  const f = evidenceFixture();
+  const pairs = ['verification_evidence=' + f.record(), 'merged_tree=' + f.tree];
+  for (const args of [pairs, pairs, [...pairs, 'pr=41'], [...pairs, 'pr=41']]) {
+    const result = f.journal(args);
+    assert.strictEqual(result.status, 0, result.stderr);
+  }
+  const rows = lines(f.graph).map(line => JSON.parse(line));
+  assert.deepStrictEqual(rows.map(row => [row.pr, row.merged_tree, 'verification_evidence=' + row.verification_evidence]),
+    [[undefined, f.tree, pairs[0]], [41, f.tree, pairs[0]]]);
+});
+
+test('a claimless record that no authenticated evidence supports is refused', () => {
+  const f = evidenceFixture();
+  const good = f.record(), tree = 'merged_tree=' + f.tree;
+  const proof = (digest) => 'verification_evidence=' + digest;
+  const cases = {
+    'one field only': [proof(good)],
+    'the other field only': [tree],
+    'unknown digest': [proof('2'.repeat(64)), tree],
+    'another ticket': [proof(f.record({ ticket: 'T-62-02' })), tree],
+    'another PLAN': [proof(f.record({ plan_sha256: '3'.repeat(64) })), tree],
+    'another tree in the run': [proof(f.record({ results: [{ ...f.passed, tree_after: 'd'.repeat(40) }] })), tree],
+    'a failed result': [proof(f.record({ results: [f.passed, { ...f.passed, outcome: 'failed' }] })), tree],
+    'nothing configured': [proof(f.record({ results: [], configured: false })), tree],
+    'a tree the head does not have': [proof(f.record({ results: [{ ...f.passed, tree_after: 'e'.repeat(40) }] })),
+      'merged_tree=' + 'e'.repeat(40)],
+    'a PR of another ticket': [proof(good), tree, 'pr=42'],
+  };
+  for (const [name, args] of Object.entries(cases)) {
+    const result = f.journal(args);
+    assert.notStrictEqual(result.status, 0, name);
+    assert.match(result.stderr, /verification evidence refused/, name);
+  }
+  assert.deepStrictEqual(lines(f.graph), []);
+});
+
+test('a routine base_merge records neither evidence field', () => {
+  const f = evidenceFixture();
+  const result = f.journal(['pr=41', 'verification_evidence=', 'merged_tree=']);
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.deepStrictEqual(EVIDENCE.filter(key => key in JSON.parse(lines(f.graph)[0])), []);
 });
 
 done();
